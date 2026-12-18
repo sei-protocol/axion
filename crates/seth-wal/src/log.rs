@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 const HEADER: usize = 4 + 8 + 8;
 const LOCK: &str = "lock";
+const REPLACEMENT: &str = "replacement";
+const STAGED: &str = "replacement.tmp";
 
 /// Records by index, as `Log::open` reads them back.
 pub type Records = Vec<(u64, Vec<u8>)>;
@@ -41,15 +43,12 @@ impl Log {
         let lock = File::create(dir.join(LOCK))?;
         lock.try_lock()
             .map_err(|e| invalid(format!("{}: in use: {e}", dir.display())))?;
-        let mut segments = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            let Some(first) = name.to_str().and_then(|n| n.strip_suffix(".log")) else {
-                continue;
-            };
-            segments.push(first.parse().map_err(|_| invalid(format!("{name:?}")))?);
+        let mut segments = read_segments(dir)?;
+        if let Some(index) = replacement_index(dir)? {
+            install_replacement(dir, index, &segments)?;
+            segments.clear();
+            segments.push(index);
         }
-        segments.sort_unstable();
         let mut records = Vec::new();
         let mut next = None;
         let mut written = 0;
@@ -162,14 +161,9 @@ impl Log {
             self.file = Some(Arc::new(file));
             self.written = 0;
         }
-        let mut frame = Vec::with_capacity(HEADER + record.len());
-        frame.extend_from_slice(&len.to_le_bytes());
-        frame.extend_from_slice(&index.to_le_bytes());
-        frame.extend_from_slice(&check(index, record));
-        frame.extend_from_slice(record);
         let mut file: &File = self.file.as_deref().expect("a segment is open");
-        file.write_all(&frame)?;
-        self.written += frame.len() as u64;
+        file.write_all(&frame(index, len, record))?;
+        self.written += HEADER as u64 + u64::from(len);
         self.next = Some(index + 1);
         Ok(())
     }
@@ -215,6 +209,32 @@ impl Log {
         synced?;
         self.next = None;
         Ok(())
+    }
+
+    /// Replaces the log with one durable record at `index`, even across
+    /// an interruption. Reopen the log if replacement fails.
+    pub fn replace(&mut self, index: u64, record: &[u8]) -> Result<()> {
+        self.usable()?;
+        let len =
+            u32::try_from(record.len()).map_err(|_| invalid("record of 4 GiB or more".into()))?;
+        let result = (|| {
+            stage_replacement(&self.dir, &frame(index, len, record))?;
+            self.file = None;
+            install_replacement(&self.dir, index, &self.segments)?;
+            let file = OpenOptions::new()
+                .append(true)
+                .open(segment(&self.dir, index))?;
+            self.segments.clear();
+            self.segments.push(index);
+            self.file = Some(Arc::new(file));
+            self.written = HEADER as u64 + u64::from(len);
+            self.next = Some(index + 1);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed.store(true, Relaxed);
+        }
+        result
     }
 
     fn remove_segments(&mut self, count: usize) -> Result<()> {
@@ -267,6 +287,63 @@ fn usable(failed: &AtomicBool, dir: &Path) -> Result<()> {
 
 fn segment(dir: &Path, first: u64) -> PathBuf {
     dir.join(format!("{first:020}.log"))
+}
+
+fn read_segments(dir: &Path) -> Result<Vec<u64>> {
+    let mut segments = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(first) = name.to_str().and_then(|n| n.strip_suffix(".log")) else {
+            continue;
+        };
+        segments.push(first.parse().map_err(|_| invalid(format!("{name:?}")))?);
+    }
+    segments.sort_unstable();
+    Ok(segments)
+}
+
+fn stage_replacement(dir: &Path, frame: &[u8]) -> Result<()> {
+    let staged = dir.join(STAGED);
+    let mut file = File::create(&staged)?;
+    file.write_all(frame)?;
+    file.sync_all()?;
+    fs::rename(staged, dir.join(REPLACEMENT))?;
+    File::open(dir)?.sync_all()
+}
+
+fn replacement_index(dir: &Path) -> Result<Option<u64>> {
+    let path = dir.join(REPLACEMENT);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match decode(&bytes, 0) {
+        Some((index, _, end)) if end == bytes.len() => Ok(Some(index)),
+        _ => Err(invalid(format!("{}: corrupt replacement", path.display()))),
+    }
+}
+
+fn install_replacement(dir: &Path, index: u64, old: &[u64]) -> Result<()> {
+    let directory = File::open(dir)?;
+    // Make the replacement durable before removing old segments, then
+    // make their removal durable before publishing the new segment.
+    directory.sync_all()?;
+    for &first in old {
+        fs::remove_file(segment(dir, first))?;
+    }
+    directory.sync_all()?;
+    fs::rename(dir.join(REPLACEMENT), segment(dir, index))?;
+    directory.sync_all()
+}
+
+fn frame(index: u64, len: u32, record: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(HEADER + record.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&index.to_le_bytes());
+    frame.extend_from_slice(&check(index, record));
+    frame.extend_from_slice(record);
+    frame
 }
 
 /// The record framed at `at` in `bytes`, if a whole valid one is there.
@@ -347,6 +424,35 @@ mod tests {
         drop(log);
         let (_, records) = Log::open(dir.path(), 64).unwrap();
         assert_eq!(records, [(100, b"anew".to_vec())]);
+    }
+
+    #[test]
+    fn a_replacement_survives_interrupted_segment_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let (mut log, _) = Log::open(path, 1).unwrap();
+        log.append(0, b"first").unwrap();
+        log.append(1, b"second").unwrap();
+        log.append(2, b"third").unwrap();
+        log.sync().unwrap();
+        drop(log);
+
+        fs::write(path.join(STAGED), b"partial frame").unwrap();
+        let (log, records) = Log::open(path, 1).unwrap();
+        assert_eq!(indices(&records), [0, 1, 2]);
+        stage_replacement(path, &frame(5, 3, b"new")).unwrap();
+        File::open(path).unwrap().sync_all().unwrap();
+        fs::remove_file(segment(path, 1)).unwrap();
+        drop(log);
+
+        let (mut log, records) = Log::open(path, 1).unwrap();
+        assert_eq!(records, [(5, b"new".to_vec())]);
+        assert_eq!(log.first(), Some(5));
+        log.append(6, b"next").unwrap();
+        log.sync().unwrap();
+        drop(log);
+        let (_, records) = Log::open(path, 1).unwrap();
+        assert_eq!(indices(&records), [5, 6]);
     }
 
     #[test]

@@ -66,6 +66,30 @@ fn a_frozen_state_reads_through_its_layer_until_saved() {
 }
 
 #[test]
+fn a_delete_of_an_absent_row_is_not_saved() {
+    let mut state = FlatState::over(Arc::new(flat::Entries::new()), LtHash::new()).unwrap();
+    let addr = [1; 20];
+    let mut write = flat::Write {
+        key: storage_key(&addr, &[0; 32]).to_vec(),
+        value: None,
+    };
+    let empty = state.checksum();
+    state.apply(1, std::slice::from_ref(&write)).unwrap();
+    assert_eq!(state.checksum(), empty);
+    assert_eq!(state.freeze().changes().count(), 0);
+
+    state.apply(2, std::slice::from_ref(&write)).unwrap();
+    write.value = Some(vec![1; 32]);
+    state.apply(3, std::slice::from_ref(&write)).unwrap();
+    assert_eq!(state.storage(&addr, &[0; 32]).unwrap(), [1; 32]);
+    assert_ne!(state.checksum(), empty);
+    write.value = None;
+    state.apply(4, &[write]).unwrap();
+    assert_eq!(state.checksum(), empty);
+    assert_eq!(state.freeze().changes().count(), 0);
+}
+
+#[test]
 fn deletes_only_the_base_rows_it_must() {
     let key = |addr: u8| flat::physical_key("evm", &balance_key(&[addr; 20])).1;
     let write = |addr: u8, value: Option<u8>| flat::Write {
@@ -102,6 +126,7 @@ fn deletes_only_the_base_rows_it_must() {
     for value in [None, Some(2), None] {
         apply(&mut state, &mut want, 1, value);
     }
+    apply(&mut state, &mut want, 1, None);
     // A new row deleted and written again reads as written.
     for value in [Some(3), None, Some(4)] {
         apply(&mut state, &mut want, 2, value);

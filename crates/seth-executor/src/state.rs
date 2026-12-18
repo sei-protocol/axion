@@ -219,7 +219,7 @@ impl Shard {
         for (key, old, new) in changes {
             if based {
                 if new.is_none() {
-                    if !self.fresh.remove(&key) {
+                    if old.is_some() && !self.fresh.remove(&key) {
                         self.deleted.insert(key.clone());
                     }
                 } else if !self.deleted.remove(&key) && old.is_none() {

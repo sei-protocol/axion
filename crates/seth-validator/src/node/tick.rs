@@ -1,0 +1,286 @@
+/// As in sei-tendermint's data state: the most finalised roads without an
+/// AppQC, and lane blocks in them, a member holds before it stops producing
+/// lane blocks and proposing. It always takes two roads.
+const MAX_ROAD_BLOCKS: u64 = 100;
+
+/// The roads a member may take part in back to back before
+/// `road_interval` paces it.
+const PACE_BURST: u32 = 5;
+
+/// How often at most a timed out view is logged.
+const TIMEOUT_LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// Paces the roads a member takes part in as sei-chain's consensus does,
+/// with `rate.NewLimiter(rate.Every(interval), PACE_BURST)`.
+struct Pace {
+    interval: Duration,
+    /// When the next turn is due once the burst is spent.
+    due: Option<Instant>,
+}
+
+impl Pace {
+    /// Takes a turn asked for at `now`, returning when it may start.
+    fn reserve(&mut self, now: Instant) -> Instant {
+        if self.interval.is_zero() {
+            return now;
+        }
+        let due = self.due.map_or(now, |d| d.max(now));
+        self.due = Some(due + self.interval);
+        due.checked_sub(self.interval * (PACE_BURST - 1))
+            .map_or(now, |at| at.max(now))
+    }
+}
+
+/// Whether `st` has room for another finalised road: fewer than
+/// [`MAX_ROAD_BLOCKS`] roads from the first without an AppQC and at most
+/// the committee's lane buffer in them, or fewer than two such roads. The
+/// count starts no earlier than the road a member opens at, as it holds no
+/// votes for the roads before.
+fn has_room(st: &State) -> bool {
+    room(st, st.consensus.index())
+}
+
+/// Whether `st` has room for road `index`, as in [`has_room`].
+fn room(st: &State, index: u64) -> bool {
+    let from = st.app.next().max(st.opened);
+    let unchecked = index.saturating_sub(from);
+    if !(2..MAX_ROAD_BLOCKS).contains(&unchecked) {
+        return unchecked < 2;
+    }
+    // Each verified range counts once, even if its blocks have not arrived.
+    let lane_blocks: u64 = st
+        .qcs
+        .iter()
+        .filter(|q| road_of(q).is_some_and(|r| r >= from))
+        .filter_map(|q| q.vote.as_ref()?.header.as_ref())
+        .flat_map(|h| &h.lane_ranges)
+        .map(|r| {
+            r.next
+                .unwrap_or_default()
+                .saturating_sub(r.first.unwrap_or_default())
+        })
+        .sum();
+    let c = &st.epoch.committee;
+    lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
+}
+
+impl Node {
+    /// Proposes, produces lane blocks and times views out until an error.
+    pub async fn run(self: Arc<Self>) -> Result<()> {
+        tokio::try_join!(
+            self.clone().tick_loop(),
+            self.clone().timer(),
+            self.clone().serve_synced()
+        )?;
+        Ok(())
+    }
+
+    async fn tick_loop(self: Arc<Self>) -> Result<()> {
+        let mut tick = tokio::time::interval(self.tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut views = self.view.subscribe();
+        let mut available_since = None;
+        loop {
+            // A view entered on a TimeoutQC is proposed in at once, as its
+            // road has already waited out a view.
+            let ticked = tokio::select! {
+                _ = tick.tick() => true,
+                r = views.changed() => {
+                    r.map_err(other)?;
+                    if views.borrow_and_update().is_none_or(|v| v.number == 0) {
+                        continue;
+                    }
+                    false
+                }
+            };
+            if let Some(written) = self.produce_lane_block(ticked, &mut available_since)? {
+                self.sync_and_vote(written).await?;
+            }
+            let mut st = self.lock();
+            let st = &mut *st;
+            self.tip_vote(st);
+            if st.held.is_some_and(|at| at <= Instant::now()) {
+                self.release(st)?;
+            }
+            if st.held.is_some() || !has_room(st) {
+                continue;
+            }
+            if let Some(proposal) = Self::proposal(st)? {
+                Stats::bump(&self.stats.proposals);
+                let step = st.consensus.on_proposal(proposal.clone()).map_err(other)?;
+                self.apply_consensus_step(st, step)?;
+                self.persister.send(ConsensusMsg {
+                    t: Some(Msg::Proposal(proposal)),
+                })?;
+            }
+        }
+    }
+
+    /// A view change can trigger a proposal but only a tick seals a lane block.
+    /// Acquire the blocks lock under the state lock to preserve append order,
+    /// then release state before writing. Neither lock crosses the sync await.
+    fn produce_lane_block(
+        &self,
+        ticked: bool,
+        available_since: &mut Option<Instant>,
+    ) -> Result<Option<(BlockHeader, Syncer)>> {
+        let mut guard = self.lock();
+        let st = &mut *guard;
+        if !ticked {
+            return Ok(None);
+        }
+        self.send_overdue(st);
+        if !st.lanes.has_capacity()
+            || st.epoch.committee.member(&self.key).is_none()
+            || !has_room(st)
+        {
+            *available_since = None;
+            return Ok(None);
+        }
+        // Time waiting for lane capacity does not fill a partial block.
+        let since = available_since.get_or_insert_with(Instant::now);
+        let payload = self.lock_mempool().seal_ready(
+            since.elapsed() >= st.pace.interval,
+            st.tally.limits.buffer(),
+        );
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        *available_since = Some(Instant::now());
+        let block = st.lanes.produce(payload).map_err(other)?;
+        let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
+        let n = header.and_then(|h| h.block_number).unwrap_or_default();
+        st.unsynced = Some(n);
+        st.produced.push_back((n, Instant::now()));
+        let mut blocks = self.lock_blocks();
+        drop(guard);
+        let written = self.append_lane_block(&mut blocks, &self.key, &block)?;
+        Stats::bump(&self.stats.lane_blocks);
+        Ok(Some(written))
+    }
+
+    /// Build a proposal from the lane certificates available under the state lock.
+    /// The caller handles the local vote before queuing the proposal for broadcast.
+    fn proposal(st: &mut State) -> Result<Option<autobahn::FullProposal>> {
+        let (mut cuts, tip_votes) = if hot::enabled() {
+            let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
+            st.tips.cuts(&st.epoch, &st.lanes, first)
+        } else {
+            Default::default()
+        };
+        let qcs = if hot::enabled() {
+            cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect()
+        } else {
+            st.tally.usable()
+        };
+        let Some(mut p) = st
+            .consensus
+            .propose(SystemTime::now(), &qcs)
+            .map_err(other)?
+        else {
+            return Ok(None);
+        };
+        // The tip votes and headers that certify the LaneQCs taken.
+        let lanes = p.lane_qcs.iter().filter_map(|q| lane_of(q.header()?));
+        let headers = lanes.filter_map(|lane| cuts.remove(&lane));
+        p.tip_headers = headers.flat_map(|cut| cut.headers).collect();
+        if hot::enabled() && !p.lane_qcs.is_empty() {
+            p.tip_votes = tip_votes;
+        }
+        Ok(Some(p))
+    }
+
+    /// Whether this member, connected to a quorum, has no connection to the
+    /// leader of a view it has not yet timed out. Waiting out the view timeout
+    /// for a leader it cannot hear from only stalls the road.
+    fn leader_unreachable(&self, st: &State) -> bool {
+        let leader = st.consensus.leader();
+        let connected = |key: &[u8; 32]| st.heard.get(key).is_some_and(|h| h.connections > 0);
+        let committee = &st.epoch.committee;
+        let reached: u64 = committee
+            .members()
+            .iter()
+            .filter(|m| m.key == self.key || connected(&m.key))
+            .map(|m| m.weight)
+            .sum();
+        leader != self.key
+            && !st.consensus.timed_out()
+            && !connected(&leader)
+            && reached >= committee.quorum()
+    }
+
+    async fn timer(self: Arc<Self>) -> Result<()> {
+        // Views can time out every few seconds while consensus is stuck, so
+        // one line stands for those since the last.
+        let mut logged: Option<Instant> = None;
+        let mut unlogged = 0u64;
+        loop {
+            let mut changed = self.changed.subscribe();
+            let (view, held, unreachable) = {
+                let st = self.lock();
+                (
+                    st.consensus.view(),
+                    st.held.is_some(),
+                    self.leader_unreachable(&st),
+                )
+            };
+            // A view's timer starts once consensus takes up its road.
+            if held {
+                changed.changed().await.map_err(other)?;
+                continue;
+            }
+            let deadline = tokio::time::sleep(if unreachable {
+                Duration::ZERO
+            } else {
+                self.view_timeout
+            });
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => {
+                        let mut st = self.lock();
+                        if st.consensus.view() == view {
+                            // Taken first: this member's vote may end the view.
+                            let v = st.consensus.summary();
+                            let step = st.consensus.on_view_timeout(view).map_err(other)?;
+                            // Its timer runs again while the view lasts, but
+                            // only the first run votes; later ones resend it.
+                            if step.persist.is_some() {
+                                Stats::bump(&self.stats.views_timed_out);
+                                unlogged += 1;
+                            }
+                            if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
+                                tracing::warn!(
+                                    road = v.view.index,
+                                    view = v.view.number,
+                                    leader = hex(&v.leader),
+                                    proposal = v.proposal,
+                                    prepares = v.prepares,
+                                    commits = v.commits,
+                                    timeouts = v.timeouts,
+                                    quorum = v.quorum,
+                                    timed_out = unlogged,
+                                    "view timed out"
+                                );
+                                logged = Some(Instant::now());
+                                unlogged = 0;
+                            }
+                            self.apply_consensus_step(&mut st, step)?;
+                        }
+                        break;
+                    }
+                    r = changed.changed() => {
+                        r.map_err(other)?;
+                        let st = self.lock();
+                        if st.consensus.view() != view {
+                            break;
+                        }
+                        if self.leader_unreachable(&st) {
+                            deadline.as_mut().reset(tokio::time::Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

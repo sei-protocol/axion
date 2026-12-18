@@ -1,0 +1,468 @@
+/// A row change one block makes: the physical key, and its row before and
+/// after.
+pub type RowChange = (Vec<u8>, Option<Row>, Option<Row>);
+
+/// One block's row changes, read through a [`View`] but not yet applied, so
+/// the next block can execute on them while their lattice delta and the
+/// block's hashes are computed.
+#[derive(Debug)]
+pub struct Pending {
+    /// The revision of the [`FlatState`] they apply on, and its revision
+    /// once they have.
+    on: Revision,
+    revision: Revision,
+    /// One per physical key, in key order.
+    changes: Vec<RowChange>,
+    code: BTreeMap<[u8; 32], Bytecode>,
+    delta: OnceLock<LtHash>,
+    /// Where each key is in `changes`, built for a block reading through them.
+    index: OnceLock<map::HashMap<Box<[u8]>, usize>>,
+}
+
+impl Pending {
+    /// The changed rows, in physical key order.
+    pub fn changes(&self) -> &[RowChange] {
+        &self.changes
+    }
+
+    /// The row at `key` once these changes apply, if they change it.
+    fn get(&self, key: &[u8]) -> Option<Option<&Row>> {
+        let at = match self.index.get() {
+            Some(index) => *index.get(key)?,
+            None => self
+                .changes
+                .binary_search_by(|(changed, _, _)| changed.as_slice().cmp(key))
+                .ok()?,
+        };
+        Some(self.changes[at].2.as_ref())
+    }
+
+    fn index(&self) {
+        self.index.get_or_init(|| {
+            self.changes
+                .par_iter()
+                .enumerate()
+                .map(|(at, (key, _, _))| (key.clone().into_boxed_slice(), at))
+                .collect()
+        });
+    }
+
+    /// What applying these changes adds to the lattice, computed once.
+    pub fn delta(&self) -> &LtHash {
+        self.delta.get_or_init(|| {
+            let add = |mut delta: LtHash, (key, old, new): &RowChange| {
+                let old = old.as_ref().map(|(_, value)| value.as_slice());
+                let new = new.as_ref().map(|(_, value)| value.as_slice());
+                if old != new {
+                    delta.update(key, old, new);
+                }
+                delta
+            };
+            if self.changes.len() < PARALLEL_WRITES {
+                self.changes.iter().fold(LtHash::new(), add)
+            } else {
+                self.changes.par_iter().fold(LtHash::new, add).reduce(
+                    LtHash::new,
+                    |mut left, right| {
+                        left.merge(&right);
+                        left
+                    },
+                )
+            }
+        })
+    }
+}
+
+/// A [`FlatState`] as execution reads it, optionally with a [`Pending`]
+/// block's changes over it.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    state: &'a FlatState,
+    pending: Option<&'a Pending>,
+}
+
+impl<'a> View<'a> {
+    /// The row at physical key `key`.
+    pub fn row(&self, key: &[u8]) -> Result<Option<Cow<'a, Row>>, StateReadError> {
+        match self.pending.and_then(|pending| pending.get(key)) {
+            Some(row) => Ok(row.map(Cow::Borrowed)),
+            None => self.state.row(key),
+        }
+    }
+
+    pub fn balance(&self, addr: &[u8; 20]) -> Result<U256, StateReadError> {
+        Ok(self
+            .account_row(addr)?
+            .map(|row| U256::from_be_slice(&row.balance))
+            .unwrap_or(U256::ZERO))
+    }
+
+    pub fn nonce(&self, addr: &[u8; 20]) -> Result<u64, StateReadError> {
+        Ok(self
+            .account_row(addr)?
+            .map(|row| u64::from_be_bytes(row.nonce))
+            .unwrap_or(0))
+    }
+
+    pub fn code(&self, addr: &[u8; 20]) -> Result<Vec<u8>, StateReadError> {
+        Ok(self
+            .row(&flat::code_row_key(addr))?
+            .and_then(|row| row.1.get(9..).map(ToOwned::to_owned))
+            .unwrap_or_default())
+    }
+
+    pub fn code_hash(&self, addr: &[u8; 20]) -> Result<Option<[u8; 32]>, StateReadError> {
+        Ok(self
+            .account_row(addr)?
+            .map(|row| row.code_hash)
+            .filter(|hash| *hash != [0; 32]))
+    }
+
+    pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> Result<[u8; 32], StateReadError> {
+        Ok(self
+            .row(&flat::storage_row_key(addr, slot))?
+            .and_then(|row| row.1.get(9..).and_then(|value| value.try_into().ok()))
+            .unwrap_or([0; 32]))
+    }
+
+    /// Reads one block's writes to each store at `height` against this view
+    /// into the rows they change, without applying them. Writes to one store
+    /// apply in order.
+    pub fn stage(
+        &self,
+        height: u64,
+        stores: &[(&str, &[flat::Write])],
+    ) -> Result<Pending, BlockError> {
+        let changes = self.changes(height, stores)?;
+        let code = code_of(&changes);
+        Ok(self.pending(changes, code))
+    }
+
+    /// [`View::stage`] of `stores` added to `staged`, which this view staged.
+    /// `stores` must not change a row `staged` changes.
+    pub fn stage_onto(
+        &self,
+        staged: Pending,
+        height: u64,
+        stores: &[(&str, &[flat::Write])],
+    ) -> Result<Pending, BlockError> {
+        if staged.on != self.revision() {
+            return Err(BlockError::Internal("rows staged on another state".into()));
+        }
+        let more = self.changes(height, stores)?;
+        let mut code = staged.code;
+        code.extend(code_of(&more));
+        let mut more = more.into_iter().peekable();
+        let mut changes = Vec::with_capacity(staged.changes.len() + more.len());
+        for change in staged.changes {
+            while let Some(next) = more.next_if(|next| next.0 < change.0) {
+                changes.push(next);
+            }
+            if more.peek().is_some_and(|next| next.0 == change.0) {
+                return Err(BlockError::Internal("a row is staged twice".into()));
+            }
+            changes.push(change);
+        }
+        changes.extend(more);
+        Ok(self.pending(changes, code))
+    }
+
+    fn changes(
+        &self,
+        height: u64,
+        stores: &[(&str, &[flat::Write])],
+    ) -> Result<Vec<RowChange>, BlockError> {
+        let writes = stores
+            .iter()
+            .flat_map(|(store, writes)| writes.iter().map(move |write| (*store, write)))
+            .collect::<Vec<_>>();
+        let parallel = writes.len() >= PARALLEL_WRITES;
+        fn part<'w>(&(store, write): &(&str, &'w flat::Write)) -> Result<flat::Part<'w>, String> {
+            flat::part(store, write)
+        }
+        let mut parts = if parallel {
+            writes.par_iter().map(part).collect::<Result<Vec<_>, _>>()
+        } else {
+            writes.iter().map(part).collect::<Result<Vec<_>, _>>()
+        }
+        .map_err(BlockError::Internal)?;
+        parts.par_sort_by(|left, right| left.key().cmp(right.key()));
+        let updates = flat::group(parts);
+        let change = |update: flat::Update| -> Result<RowChange, BlockError> {
+            let old = self.row(update.key())?.map(Cow::into_owned);
+            let (key, new) = update
+                .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
+                .map_err(BlockError::Internal)?;
+            Ok((key, old, new))
+        };
+        if parallel {
+            updates.into_par_iter().map(change).collect()
+        } else {
+            updates.into_iter().map(change).collect()
+        }
+    }
+
+    fn pending(&self, changes: Vec<RowChange>, code: BTreeMap<[u8; 32], Bytecode>) -> Pending {
+        Pending {
+            on: self.revision(),
+            revision: Revision::default(),
+            changes,
+            code,
+            delta: OnceLock::new(),
+            index: OnceLock::new(),
+        }
+    }
+
+    /// The revision this view reads.
+    fn revision(&self) -> Revision {
+        self.pending
+            .map_or(self.state.revision, |pending| pending.revision)
+    }
+
+    fn account_row(&self, addr: &[u8; 20]) -> Result<Option<flat::AccountRow>, StateReadError> {
+        Ok(self
+            .row(&flat::account_row_key(addr))?
+            .and_then(|row| flat::AccountRow::parse(&row.1)))
+    }
+
+    fn analyzed_code(&self, hash: &[u8; 32]) -> Option<&'a Bytecode> {
+        self.pending
+            .and_then(|pending| pending.code.get(hash))
+            .or_else(|| self.state.code_by_hash.get(hash))
+    }
+
+    fn storage_slots(&self, addr: &[u8; 20]) -> Result<BTreeSet<[u8; 32]>, StateReadError> {
+        let mut slots = self.state.storage_slots(addr)?;
+        let Some(pending) = self.pending else {
+            return Ok(slots);
+        };
+        let prefix = [&b"evm/\x03"[..], addr].concat();
+        let from = pending
+            .changes
+            .partition_point(|(key, _, _)| key.as_slice() < prefix.as_slice());
+        for (key, _, new) in pending.changes[from..]
+            .iter()
+            .take_while(|(key, _, _)| key.starts_with(&prefix))
+        {
+            let Some(slot) = key.get(25..).and_then(|slot| slot.try_into().ok()) else {
+                continue;
+            };
+            if new.is_some() {
+                slots.insert(slot);
+            } else {
+                slots.remove(&slot);
+            }
+        }
+        Ok(slots)
+    }
+}
+
+/// The contracts `changes` deploy, by code hash.
+fn code_of(changes: &[RowChange]) -> BTreeMap<[u8; 32], Bytecode> {
+    changes
+        .iter()
+        .filter_map(|(key, _, new)| new.as_ref().and_then(|(_, value)| code_entry(key, value)))
+        .collect()
+}
+
+/// What an account with no state reads as during execution.
+pub type Absent = dyn Fn(Address) -> Option<AccountInfo> + Sync;
+
+/// FlatState as execution sees it: an account with no row reads as `absent`
+/// says.
+struct WithAbsent<'a> {
+    state: View<'a>,
+    absent: &'a Absent,
+}
+
+impl PreState for WithAbsent<'_> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        Ok(self
+            .state
+            .account(address)?
+            .or_else(|| (self.absent)(address)))
+    }
+
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
+        Ok(self
+            .state
+            .account_without_code(address)?
+            .or_else(|| (self.absent)(address)))
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        PreState::storage(&self.state, address, slot)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<Bytecode, StateReadError> {
+        self.state.code_by_hash(code_hash)
+    }
+}
+
+impl PreState for FlatState {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        self.view().account(address)
+    }
+
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
+        self.view().account_without_code(address)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<Bytecode, StateReadError> {
+        self.view().code_by_hash(code_hash)
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        PreState::storage(&self.view(), address, slot)
+    }
+}
+
+impl View<'_> {
+    /// The account at `address`; without its analyzed code unless `with_code`.
+    fn account_info(
+        &self,
+        address: Address,
+        with_code: bool,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
+        let addr = address.into_array();
+        let row = self.account_row(&addr)?;
+        let code_hash = row.map_or(B256::ZERO, |row| B256::from(row.code_hash));
+        let hash_absent = code_hash.is_zero();
+        let cached = if hash_absent {
+            None
+        } else {
+            self.analyzed_code(&code_hash.0)
+        };
+        let code = match cached {
+            Some(code) => with_code.then(|| code.clone()),
+            None => {
+                let code = self.code(&addr)?;
+                if code.is_empty() && !hash_absent && code_hash != revm::primitives::KECCAK_EMPTY {
+                    return Err(StateReadError::new(MissingCode(code_hash)));
+                }
+                (!code.is_empty()).then(|| analyzed(Bytes::from(code)))
+            }
+        };
+        if row.is_none() && code.is_none() {
+            return Ok(None);
+        }
+        let row = row.unwrap_or_default();
+        Ok(Some(AccountInfo {
+            balance: U256::from_be_slice(&row.balance),
+            nonce: u64::from_be_bytes(row.nonce),
+            code_hash: if hash_absent {
+                revm::primitives::KECCAK_EMPTY
+            } else {
+                code_hash
+            },
+            code,
+            account_id: None,
+        }))
+    }
+}
+
+impl PreState for View<'_> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        self.account_info(address, true)
+    }
+
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
+        self.account_info(address, false)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<Bytecode, StateReadError> {
+        if let Some(code) = self.analyzed_code(&code_hash.0) {
+            Ok(code.clone())
+        } else if empty_code_hash(code_hash) {
+            Ok(Bytecode::default())
+        } else {
+            Err(StateReadError::new(MissingCode(code_hash)))
+        }
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        Ok(U256::from_be_slice(&View::storage(
+            self,
+            &address.into_array(),
+            &slot.to_be_bytes(),
+        )?))
+    }
+}
+
+fn empty_code_hash(hash: B256) -> bool {
+    hash.is_zero() || hash == revm::primitives::KECCAK_EMPTY
+}
+
+#[derive(Debug)]
+struct MissingCode(B256);
+
+impl fmt::Display for MissingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "missing bytecode for {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingCode {}
+
+impl FlatState {
+    /// This state as execution reads it.
+    pub fn view(&self) -> View<'_> {
+        View {
+            state: self,
+            pending: None,
+        }
+    }
+
+    /// This state as it reads once `pending`, staged on it, applies.
+    pub fn after<'a>(&'a self, pending: &'a Pending) -> Result<View<'a>, String> {
+        self.check_staged(pending)?;
+        pending.index();
+        Ok(View {
+            state: self,
+            pending: Some(pending),
+        })
+    }
+
+    /// Fails unless `pending` was staged on this state as it is now.
+    pub fn check_staged(&self, pending: &Pending) -> Result<(), String> {
+        if pending.on == self.revision {
+            Ok(())
+        } else {
+            Err("rows staged on another state".to_owned())
+        }
+    }
+
+    /// Applies `pending`, staged on this state. On error the state is
+    /// unchanged.
+    pub fn apply_pending(&mut self, pending: Pending) -> Result<(), String> {
+        self.check_staged(&pending)?;
+        self.lattice.merge(pending.delta());
+        let Pending {
+            revision,
+            changes,
+            code,
+            index,
+            ..
+        } = pending;
+        let based = self.base.is_some();
+        // A big block's index takes a while to free, so free it alongside.
+        rayon::join(|| drop(index), || self.rows.apply(changes, based));
+        if !code.is_empty() {
+            let index = Arc::make_mut(&mut self.code_by_hash);
+            for (hash, code) in code {
+                index.entry(hash).or_insert(code);
+            }
+        }
+        self.revision = revision;
+        Ok(())
+    }
+}

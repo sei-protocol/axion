@@ -215,6 +215,9 @@ impl Log {
     /// an interruption. Reopen the log if replacement fails.
     pub fn replace(&mut self, index: u64, record: &[u8]) -> Result<()> {
         self.usable()?;
+        let next = index
+            .checked_add(1)
+            .ok_or_else(|| invalid("replacement index has no successor".into()))?;
         let len =
             u32::try_from(record.len()).map_err(|_| invalid("record of 4 GiB or more".into()))?;
         let result = (|| {
@@ -228,7 +231,7 @@ impl Log {
             self.segments.push(index);
             self.file = Some(Arc::new(file));
             self.written = HEADER as u64 + u64::from(len);
-            self.next = Some(index + 1);
+            self.next = Some(next);
             Ok(())
         })();
         if result.is_err() {
@@ -307,8 +310,7 @@ fn stage_replacement(dir: &Path, frame: &[u8]) -> Result<()> {
     let mut file = File::create(&staged)?;
     file.write_all(frame)?;
     file.sync_all()?;
-    fs::rename(staged, dir.join(REPLACEMENT))?;
-    File::open(dir)?.sync_all()
+    fs::rename(staged, dir.join(REPLACEMENT))
 }
 
 fn replacement_index(dir: &Path) -> Result<Option<u64>> {
@@ -424,6 +426,24 @@ mod tests {
         drop(log);
         let (_, records) = Log::open(dir.path(), 64).unwrap();
         assert_eq!(records, [(100, b"anew".to_vec())]);
+    }
+
+    #[test]
+    fn a_replacement_requires_a_successor_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::open(dir.path(), 1).unwrap();
+        log.append(0, b"first").unwrap();
+        log.sync().unwrap();
+
+        let err = log.replace(u64::MAX, b"replacement").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(log.next(), Some(1));
+        log.append(1, b"second").unwrap();
+        log.sync().unwrap();
+        drop(log);
+
+        let (_, records) = Log::open(dir.path(), 1).unwrap();
+        assert_eq!(records, [(0, b"first".to_vec()), (1, b"second".to_vec())]);
     }
 
     #[test]

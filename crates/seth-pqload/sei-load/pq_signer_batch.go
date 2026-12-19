@@ -3,7 +3,9 @@ package sender
 import (
 	"context"
 	"crypto/mldsa"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"math/big"
 	"os"
@@ -166,17 +168,63 @@ func (q *TxsQueue) pqBatch(head *types.LoadTx, maxSize int) []*types.LoadTx {
 
 func (q *TxsQueue) pacePQBatch(ctx context.Context, head *types.LoadTx, maxSize int, wait func(context.Context) error) []*types.LoadTx {
 	unit := q.pqBatch(head, maxSize)
-	// A retry reuses the signed unit and its tail's original permits.
-	if head.SendAttempts != 0 {
-		return unit
-	}
 	for i := 1; i < len(unit); i++ {
 		if err := wait(ctx); err != nil {
+			if head.PQBatchCount != 0 {
+				// A signed retry cannot be split.
+				return nil
+			}
 			// Only the head was popped; the ungranted suffix stays queued.
 			return unit[:i]
 		}
 	}
 	return unit
+}
+
+func (ss *ShardedSender) reconcilePQBatch(ctx context.Context, client *ethClient, addr common.Address, unit []*types.LoadTx) error {
+	nonce, err := ss.recoverPQBatchNonce(ctx, client, addr)
+	if err != nil {
+		return err
+	}
+	last := unit[len(unit)-1].EthTx.Nonce()
+	if _, err := ss.awaitNonceBeyond(ctx, client, addr, last, nonce); err != nil {
+		return err
+	}
+	nonce, err = ss.recoverPQBatchNonce(ctx, client, addr)
+	if err != nil {
+		return err
+	}
+	for _, member := range unit {
+		if member.EthTx.Nonce() >= nonce {
+			break
+		}
+		if ss.inclusion != nil {
+			ss.inclusion.Submit(ctx, member)
+		}
+	}
+	if nonce == last+1 {
+		ss.queue.PopSent(addr)
+	} else {
+		ss.queue.Reset(addr, nonce, false)
+	}
+	return nil
+}
+
+func (ss *ShardedSender) recoverPQBatchNonce(ctx context.Context, client *ethClient, addr common.Address) (uint64, error) {
+	for delay := nonceRetryInterval; ; delay = min(2*delay, maxNonceRetryInterval) {
+		nonce, err := ss.recoverNonce(ctx, client, addr)
+		if !errors.Is(err, errNonceUnavailable) {
+			return nonce, err
+		}
+		if nonceGiveUps.report(addr) {
+			log.Printf("%v: %v; retrying PQ batch reconciliation without changing its queue", addr, err)
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
 }
 
 func (c *ethClient) sendPQBatch(ctx context.Context, txs []*types.LoadTx) error {

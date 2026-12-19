@@ -185,11 +185,25 @@ type pqTestRPC struct {
 	pendingReads  atomic.Int32
 }
 
+type pqNonceMethodUnavailable struct{}
+
+func (pqNonceMethodUnavailable) Error() string  { return "method unavailable" }
+func (pqNonceMethodUnavailable) ErrorCode() int { return -32601 }
+
 func (p *pqTestRPC) GetTransactionCount(_ common.Address, block string) (hexutil.Uint64, error) {
 	if p.ambiguous {
 		if block == "pending" {
-			if p.pendingReads.Add(1) == 1 && p.admitted == 1 {
-				return 0, errors.New("temporarily unavailable")
+			read := p.pendingReads.Add(1)
+			if p.admitted == 1 {
+				switch read {
+				case 1:
+					return 0, pqNonceMethodUnavailable{}
+				case 2:
+					return 0, errors.New("temporarily unavailable")
+				}
+			}
+			if p.delayReceipts && read == 1 {
+				return 0, nil
 			}
 			return hexutil.Uint64(p.admitted), nil
 		}
@@ -289,6 +303,9 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 				t.Setenv("SETH_PQLOAD_AUTH", "mldsa44")
 				t.Setenv("SETH_PQLOAD_BATCH_SIZE", "3")
 			}
+			if tc.admitted >= 0 {
+				shortenNonceSettle(t)
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			api := &pqTestRPC{wire: make(chan common.Hash, tc.sends), heads: make(chan *ethtypes.Header, 2),
@@ -378,11 +395,7 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			}
 			wantHashes := tc.sends
 			if api.ambiguous {
-				if tc.admitted == 1 {
-					require.EqualValues(t, 2, api.pendingReads.Load())
-				} else {
-					require.EqualValues(t, 1, api.pendingReads.Load())
-				}
+				require.GreaterOrEqual(t, api.pendingReads.Load(), int32(3))
 				require.EqualValues(t, tc.admitted, sender.Nonce(account))
 				var wantDiscarded []uint64
 				for i := tc.sends - 1; i >= tc.admitted; i-- {
@@ -467,12 +480,17 @@ func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 				queue.Requeue(account.Address)
 				head, err = queue.PopReady(ctx)
 				require.NoError(t, err)
-				require.Equal(t, unit, queue.pacePQBatch(ctx, head, 3, func(context.Context) error {
-					t.Fatal("retry waited for a new tail permit")
-					return nil
-				}))
+				require.Empty(t, queue.pacePQBatch(ctx, head, 3, limiter.Wait),
+					"a signed retry cannot send a prefix before the deadline")
+				retryCtx := t.Context()
+				require.NoError(t, limiter.Wait(retryCtx)) // the dispatcher's retry head permit
+				started = time.Now()
+				require.Equal(t, unit, queue.pacePQBatch(retryCtx, head, 3, limiter.Wait))
+				require.Equal(t, time.Duration(len(unit)-1)*time.Second, time.Since(started),
+					"a signed retry still needs permits for its tail")
 			}
 			queue.PopSent(account.Address)
+			ctx = t.Context()
 			for nonce := uint64(granted); nonce < 3; nonce++ {
 				next, err := queue.PopReady(ctx)
 				require.NoError(t, err)

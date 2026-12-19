@@ -27,6 +27,9 @@ replace("sender/sharded_sender.go", """			g.Go(func() error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if len(unit) == 0 {
+					continue
+				}
 			}
 			g.Go(func() error {
 				// Sign the transaction.""")
@@ -65,27 +68,10 @@ replace("sender/sharded_sender.go", """				tx.SendAttempts++
 replace("sender/sharded_sender.go", "ss.inclusion.Submit(ctx, tx)", """for _, member := range unit {
 						ss.inclusion.Submit(ctx, member)
 					}""")
-replace("sender/sharded_sender.go", """					if errors.Is(err, errNonceUnavailable) {""", """					// Do not discard or resend a batch whose admission is still unknown.
-					if err != nil && !refused && len(unit) > 1 {
-						return fmt.Errorf("reconcile PQ batch for %v: %w", addr, err)
+replace("sender/sharded_sender.go", """					nonce, err := ss.recoverNonce(ctx, client, addr)""", """					if len(unit) > 1 && !refused {
+						return ss.reconcilePQBatch(ctx, client, addr, unit)
 					}
-					if errors.Is(err, errNonceUnavailable) {""")
-replace("sender/sharded_sender.go", """					if !refused {
-						// The chain may have taken the head""", """					if !refused && len(unit) > 1 {
-						for _, member := range unit {
-							if member.EthTx.Nonce() >= nonce {
-								break
-							}
-							if ss.inclusion != nil {
-								ss.inclusion.Submit(ctx, member)
-							}
-						}
-						if nonce == unit[len(unit)-1].EthTx.Nonce()+1 {
-							ss.queue.PopSent(addr)
-							return nil
-						}
-					} else if !refused {
-						// The chain may have taken the head""")
+					nonce, err := ss.recoverNonce(ctx, client, addr)""")
 replace("sender/txs_queue.go", """	delete(q.txs, an)
 	state.firstNonce += 1""", """	count := max(uint64(1), tx.PQBatchCount)
 	for i := range count {

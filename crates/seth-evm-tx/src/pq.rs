@@ -168,7 +168,7 @@ fn member_checks<'a, E>(
             Authorization::Pq(tuple) => {
                 // The transaction's chain is the network's: zero, which
                 // EIP-7702 takes for any chain, is not.
-                if tuple.chain_id == 0 || tuple.chain_id != tx.fees.chain_id {
+                if !auth::tuple_chain_matches(tx.fees.chain_id, tuple.chain_id) {
                     return Ok(Err("an authorization for another chain"));
                 }
                 let binding = Binding::read(tuple.authority, &mut slot)?;
@@ -365,18 +365,29 @@ pub fn batch_member(tx: &DecodedTx) -> Option<&PqAuthTx> {
 /// `txs` starts with anything else, an incomplete batch included.
 pub fn batch_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
     let auth = |tx: &DecodedTx| match tx.pq.as_deref() {
-        Some(PqTx::Auth(auth)) => Some((auth.sender, auth.alg_id, auth.batch?, auth.fees.nonce)),
+        Some(PqTx::Auth(auth)) => Some((
+            auth.sender,
+            auth.alg_id,
+            auth.hash_id,
+            auth.batch?,
+            auth.fees.nonce,
+        )),
         _ => None,
     };
     let auth = |tx: &T| auth(tx.borrow());
-    let Some((sender, alg, batch, nonce)) = txs.first().and_then(auth) else {
+    let Some((sender, alg, hash_id, batch, nonce)) = txs.first().and_then(auth) else {
+        return 0;
+    };
+    let Some(nonces) = batch.nonces() else {
         return 0;
     };
     let count = usize::from(batch.count);
     let whole = nonce == batch.first_nonce
         && txs.len() >= count
-        && (1..count)
-            .all(|i| auth(&txs[i]) == Some((sender, alg, batch, batch.first_nonce + i as u64)));
+        && nonces
+            .enumerate()
+            .skip(1)
+            .all(|(i, nonce)| auth(&txs[i]) == Some((sender, alg, hash_id, batch, nonce)));
     if whole {
         count
     } else {
@@ -528,13 +539,9 @@ fn check_batch<'a, E, T: Borrow<DecodedTx>>(
 }
 
 pub(super) fn is_pq(raw: &[u8]) -> bool {
-    matches!(
-        raw.first(),
-        Some(
-            &(seth_sip5::PQ_AUTH_TX_TYPE
-                ..=seth_sip5::PQ_BATCH_TX_TYPE | seth_sip5::PQ_RELAY_TX_TYPE)
-        )
-    )
+    raw.first()
+        .copied()
+        .is_some_and(seth_sip5::is_transaction_type)
 }
 
 /// The EIP-1559 transaction the engines run for the SIP-5 transaction `pq`

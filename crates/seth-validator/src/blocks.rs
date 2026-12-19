@@ -275,7 +275,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(pool.insert(tx, 0, Default::default()).is_ok());
-            let b = lanes.produce(pool.seal(SystemTime::now())).unwrap();
+            let b = lanes.produce(pool.seal(SystemTime::now()), 0).unwrap();
             store.append(&key, i.into(), &b).unwrap();
             produced.push(b);
         }

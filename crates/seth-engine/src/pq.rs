@@ -8,21 +8,17 @@
 //! the transaction runs on. A transaction the registry refuses reverts: it
 //! stays in the block and pays for the checks it ran.
 //!
-//! PIN: SIP-5 leaves governance of its parameters open. The account named by
-//! `Params::admin` moves `H_Q` and announces deprecations with
-//! `0xF0 || op || uint64_be(height) [|| alg_id]`, and enables a scheme with
-//! `0xF0 || 0x03 || alg_id`.
 
 use std::convert::Infallible;
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, Log, B256, U256};
 use seth_sip5::{
     auth, create_address, gas,
-    mode::{is_transition_mode, Mode},
-    pq_address, reserved, scheme,
-    state::{implemented, Binding, Params},
+    mode::Mode,
+    reserved, scheme,
+    state::{grant_slot, grant_words, implemented, Binding, Params, GRANT},
     tx::{CreatePqAccountTx, SetPqKeyTx, Tx},
-    DUAL, NO_CUTOFF, REGISTRY, SOLO,
+    REGISTRY, SOLO,
 };
 
 use crate::natives::{HookError, NativeCall, NativeOutcome, NativeState, Natives};
@@ -40,10 +36,33 @@ pub const ACCOUNT_CREATED: B256 =
 /// of the longest signature, rounded up to a power of two.
 pub const MAX_REGISTRY_INPUT: usize = (3 * seth_sip5::MAX_SIGNATURE).next_power_of_two();
 
-const GOVERN: u8 = 0xF0;
-const SET_CUTOFF: u8 = 1;
+pub const GOVERN: u8 = 0xF0;
 const DEPRECATE: u8 = 2;
 const ENABLE_SCHEME: u8 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegistryCall {
+    Grant,
+    Governance,
+    Envelope,
+    Halt,
+}
+
+pub fn registry_call(disallowed_frame: bool, registry_tx: bool, input: &[u8]) -> RegistryCall {
+    if disallowed_frame {
+        return RegistryCall::Halt;
+    }
+    match input.first().copied() {
+        Some(GOVERN) => RegistryCall::Governance,
+        Some(GRANT) => RegistryCall::Grant,
+        Some(seth_sip5::SET_PQ_KEY_TX_TYPE | seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE)
+            if registry_tx =>
+        {
+            RegistryCall::Envelope
+        }
+        _ => RegistryCall::Halt,
+    }
+}
 
 /// `inner` with the registry beside it, on a chain SIP-5 is active on.
 pub struct Registry<'a> {
@@ -88,33 +107,29 @@ impl Natives for Registry<'_> {
         if call.address != REGISTRY || !self.active() {
             return self.inner.run(call, state);
         }
-        if call.delegate_call || call.read_only {
+        let disallowed_frame = call.delegate_call || call.call_code || call.read_only;
+        let dispatch = registry_call(disallowed_frame, call.registry_tx, call.input);
+        if disallowed_frame {
             return NativeOutcome::Halt("the registry takes plain calls only".into());
         }
-        let done = match call.input.first() {
-            Some(&GOVERN) => {
-                let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
-                govern(call, state, params)
-            }
-            // A payer signs for one transaction. Its bytes in any other call
-            // would run again, at any depth, as often as the caller likes.
-            _ if !call.registry_tx => {
+        let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
+        let done = match dispatch {
+            RegistryCall::Governance => govern(call, state, params),
+            RegistryCall::Grant => grant(call, state),
+            RegistryCall::Halt => {
                 return NativeOutcome::Halt("not a registry transaction".into());
             }
-            _ => match Tx::decode(call.input) {
+            RegistryCall::Envelope => match Tx::decode(call.input) {
                 Ok(tx) if tx.hash_id() != seth_sip5::tx::KECCAK_256 => {
                     return NativeOutcome::Halt("unsupported message hash".into());
                 }
                 Ok(Tx::SetKey(tx)) => {
                     let required = payer_gas(tx.payer_alg_id, &tx.payer_pq_signature)
                         + gas::verify(tx.alg_id)
-                        + gas::BINDING_READ
-                        + signature_gas(&tx.auth_pq_signature)
-                        + ecdsa_gas(&tx.auth_classical_signature);
+                        + gas::BINDING_READ;
                     if state.use_gas(required) == Some(false) {
                         return NativeOutcome::Halt("out of gas".into());
                     }
-                    let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
                     set_key(call, state, &params, &tx)
                 }
                 Ok(Tx::Create(tx)) => {
@@ -123,7 +138,6 @@ impl Natives for Registry<'_> {
                     if state.use_gas(required) == Some(false) {
                         return NativeOutcome::Halt("out of gas".into());
                     }
-                    let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
                     create(call, state, &params, &tx)
                 }
                 _ => return NativeOutcome::Halt("not a registry transaction".into()),
@@ -163,22 +177,6 @@ fn payer_gas(payer_alg: u8, signature: &[u8]) -> u64 {
         } else {
             gas::verify(payer_alg)
         }
-}
-
-/// `G_pq_verify` of a signature whose algorithm only state names, by the
-/// algorithm of its length. No algorithm has that length: nothing verifies.
-fn signature_gas(signature: &[u8]) -> u64 {
-    implemented()
-        .find(|alg| seth_sip5::lengths(*alg).is_some_and(|(_, len)| len == signature.len()))
-        .map_or(0, gas::verify)
-}
-
-fn ecdsa_gas(signature: &[u8]) -> u64 {
-    if signature.is_empty() {
-        0
-    } else {
-        gas::ADDITIONAL_ECDSA
-    }
 }
 
 type Done = Result<Bytes, &'static str>;
@@ -257,18 +255,12 @@ fn set_key(
     tx: &SetPqKeyTx,
 ) -> Done {
     let height = call.env.number;
-    let cutoff = height >= params.h_q;
     require(call.caller == tx.payer, "caller is not the payer")?;
     require(call.value.is_zero(), "a binding takes no value")?;
     require(tx.fees.chain_id == call.env.chain_id, "wrong chain")?;
-    require(height >= params.h_reg, "before H_reg")?;
     require(
         params.accepts_new(tx.alg_id),
         "algorithm takes no new binding",
-    )?;
-    require(
-        is_transition_mode(tx.transition_mode),
-        "unknown transition mode",
     )?;
     let payer = Payer {
         address: tx.payer,
@@ -281,79 +273,31 @@ fn set_key(
         payer.authorized(state, params, height),
         "payer is not authorized",
     )?;
-    let no_target_auth = tx.auth_classical_signature.is_empty() && tx.auth_pq_signature.is_empty();
     let own = tx.payer == tx.address;
-    require(!own || no_target_auth, "payer signs for its own binding")?;
-    let old = binding(state, tx.address);
-    match &old {
-        None => {
-            require(tx.migration_nonce == 0, "migration nonce is not zero")?;
-            if cutoff {
-                require(
-                    tx.activate_height == params.h_q && tx.transition_mode == SOLO,
-                    "a binding after the cutoff is SOLO at H_Q",
-                )?;
-            } else {
-                require(
-                    (height..=params.h_q).contains(&tx.activate_height),
-                    "activation height out of range",
-                )?;
-            }
-            if own {
-                // The payer signed every binding field. After the cutoff an
-                // unbound payer is INVALID and was refused above.
-            } else if !no_target_auth {
-                require(!cutoff, "classical authorization after the cutoff")?;
-                require(tx.auth_pq_signature.is_empty(), "no key to sign with")?;
-                let signer =
-                    seth_sip5::tx::recover(&tx.binding_message(), &tx.auth_classical_signature);
-                require(signer == Some(tx.address), "target did not authorize")?;
-            } else {
-                require(
-                    tx.address == pq_address(tx.alg_id, &tx.pk_pq),
-                    "address is not derived from the key",
-                )?;
-                require(!reserved(tx.address), "address is reserved")?;
-                require(empty(state, tx.address), "derived address is not empty")?;
-            }
-        }
-        Some(old) => {
-            require(
-                Some(tx.migration_nonce) == old.migration_nonce.checked_add(1),
-                "migration nonce is not the next",
-            )?;
-            require(
-                tx.activate_height <= old.activate_height.min(params.h_q),
-                "replacement postpones activation",
-            )?;
-            require(
-                !cutoff || tx.transition_mode == SOLO,
-                "DUAL after the cutoff",
-            )?;
-            let mode = Mode::at(params, Some(old), height);
-            require(mode != Mode::AlgorithmDisabled, "binding is disabled")?;
-            if !own {
-                let key = ok(old.stored_key(tx.address, |slot| Ok(state.storage(REGISTRY, slot))));
-                let bound = key.as_ref().map(|key| (old, key.as_slice()));
-                require(
-                    auth::authorized(
-                        mode,
-                        bound,
-                        tx.address,
-                        &tx.binding_message(),
-                        &tx.auth_classical_signature,
-                        &tx.auth_pq_signature,
-                        None,
-                    ),
-                    "target did not authorize",
-                )?;
-            }
-        }
+    let old = binding(state, tx.address).ok_or("target has no binding")?;
+    if !own && state.use_gas(gas::verify(old.alg)) == Some(false) {
+        return Err("out of gas");
     }
     require(
-        cutoff || tx.transition_mode != DUAL || tx.activate_height < params.h_q,
-        "DUAL needs an activation height before H_Q",
+        Some(tx.migration_nonce) == old.migration_nonce.checked_add(1),
+        "rotation nonce is not the next",
     )?;
+    require(!params.disabled(old.alg, height), "binding is disabled")?;
+    if own {
+        require(
+            tx.auth_pq_signature.is_empty(),
+            "payer signs for its own binding",
+        )?;
+    } else {
+        let (_, len) = seth_sip5::lengths(old.alg).ok_or("unknown target scheme")?;
+        require(tx.auth_pq_signature.len() == len, "target signature length")?;
+        let key = ok(old.stored_key(tx.address, |slot| Ok(state.storage(REGISTRY, slot))))
+            .ok_or("target public key is missing")?;
+        require(
+            auth::verify(old.alg, &key, &tx.binding_message(), &tx.auth_pq_signature),
+            "target did not authorize",
+        )?;
+    }
     require(
         auth::verify(tx.alg_id, &tx.pk_pq, &tx.pop_message(), &tx.pop),
         "no proof of possession",
@@ -365,7 +309,7 @@ fn set_key(
         activate_height: tx.activate_height,
         key_hash: keccak256(&tx.pk_pq).0,
     };
-    write(state, tx.address, &new, &tx.pk_pq, old.as_ref());
+    write(state, tx.address, &new, &tx.pk_pq, Some(&old));
     Ok(Bytes::new())
 }
 
@@ -436,28 +380,47 @@ fn create(
     Ok(Bytes::copy_from_slice(created.into_word().as_slice()))
 }
 
+fn grant(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Done {
+    let base = grant_slot(call.caller);
+    let head = state.storage(REGISTRY, base).to_be_bytes::<32>();
+    for offset in [1, 3, 2] {
+        state.storage(REGISTRY, base + U256::from(offset));
+    }
+    require(state.code(call.caller).is_empty(), "sender has code")?;
+    let version = u32::from_be_bytes(head[..4].try_into().unwrap())
+        .checked_add(1)
+        .ok_or("grant version has no successor")?;
+    let words = grant_words(version, &call.input[1..]).ok_or("malformed grant terms")?;
+    for (offset, word) in words.into_iter().enumerate() {
+        state.set_storage(REGISTRY, base + U256::from(offset), word);
+    }
+    Ok(Bytes::new())
+}
+
 fn govern(call: &NativeCall<'_>, state: &mut dyn NativeState, mut params: Params) -> Done {
-    let height = call.env.number;
     require(
         call.caller == params.admin && params.admin != Address::ZERO,
         "caller does not govern",
     )?;
     require(call.value.is_zero(), "governance takes no value")?;
-    match call.input {
-        [GOVERN, SET_CUTOFF, at @ ..] if at.len() == 8 => {
-            let at = u64::from_be_bytes(at.try_into().map_err(|_| "malformed height")?);
-            require(height < params.h_q, "the cutoff has taken effect")?;
-            require(
-                at == NO_CUTOFF || at >= height.saturating_add(params.cutoff_notice),
-                "cutoff without G_cutoff_notice",
-            )?;
-            params.h_q = at;
-        }
+    update_governance(&mut params, call.env.number, call.input)?;
+    for (slot, word) in params.words() {
+        state.set_storage(REGISTRY, slot, word);
+    }
+    Ok(Bytes::new())
+}
+
+pub fn update_governance(
+    params: &mut Params,
+    height: u64,
+    input: &[u8],
+) -> Result<(), &'static str> {
+    match input {
         [GOVERN, DEPRECATE, at @ .., alg] if at.len() == 8 => {
             let at = u64::from_be_bytes(at.try_into().map_err(|_| "malformed height")?);
             require(params.accepts_new(*alg), "algorithm is not live")?;
             require(
-                at >= height.saturating_add(params.deprecate_notice),
+                at != 0 && at >= height.saturating_add(params.deprecate_notice),
                 "deprecation without G_deprecate",
             )?;
             require(
@@ -477,8 +440,5 @@ fn govern(call: &NativeCall<'_>, state: &mut dyn NativeState, mut params: Params
         }
         _ => return Err("malformed governance call"),
     }
-    for (slot, word) in params.words() {
-        state.set_storage(REGISTRY, slot, word);
-    }
-    Ok(Bytes::new())
+    Ok(())
 }

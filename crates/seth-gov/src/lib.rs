@@ -23,6 +23,7 @@ pub struct Governance {
     pub upgrades: Upgrades,
     /// The genesis staking writes at the chain's first block, when staking runs.
     pub staking: Option<staking::Genesis>,
+    validator_creation_disabled: bool,
     addresses: Vec<Address>,
 }
 
@@ -36,6 +37,7 @@ impl Governance {
             electorate,
             upgrades,
             staking: None,
+            validator_creation_disabled: false,
             addresses: vec![gov::ADDRESS, params::ADDRESS, upgrade::ADDRESS],
         }
     }
@@ -45,6 +47,12 @@ impl Governance {
         self.staking = Some(genesis);
         self.addresses.push(staking::ADDRESS);
         self.addresses.sort_unstable();
+        self
+    }
+
+    /// Disable live validator creation independently of the staking parameter.
+    pub fn without_validator_creation(mut self) -> Self {
+        self.validator_creation_disabled = true;
         self
     }
 }
@@ -95,7 +103,9 @@ impl Natives for Governance {
             }
             params::ADDRESS => params::run(call, state),
             upgrade::ADDRESS => upgrade::run(call, state),
-            staking::ADDRESS if self.staking.is_some() => staking::run(call, state),
+            staking::ADDRESS if self.staking.is_some() => {
+                staking::run_with_creation_policy(call, state, self.validator_creation_disabled)
+            }
             _ => NativeOutcome::Halt("unknown governance contract".into()),
         }
     }

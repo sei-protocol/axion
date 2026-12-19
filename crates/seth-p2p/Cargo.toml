@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["dep:seth-pq"]
+pq = ["dep:alloy-primitives", "dep:alloy-rlp", "dep:seth-pq"]
 
 [dependencies]
+alloy-primitives = { workspace = true, optional = true }
+alloy-rlp = { version = "0.3", optional = true }
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 chacha20poly1305 = "=0.10.1"
 curve25519-dalek = "=5.1.0"

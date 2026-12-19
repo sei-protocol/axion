@@ -352,14 +352,14 @@ func (c *compareBodies) Send(_ context.Context, tx *types.LoadTx) error {
 		c.t.Fatal(err)
 	}
 	from, err := ethtypes.Sender(signer, classical)
-	if err != nil || onWire.Sender != from || len(onWire.ClassicalSignature) != 0 || len(onWire.AuthorizationList) != 0 {
+	if err != nil || onWire.Sender != from || len(onWire.AuthorizationList) != 0 {
 		c.t.Fatal("sender or authorization mismatch")
 	}
-	if onWire.Gas != classical.Gas()+135476 {
+	if onWire.Gas != classical.Gas()+135460 {
 		c.t.Fatalf("wrong ML-DSA-65 surcharge: %d", onWire.Gas-classical.Gas())
 	}
 	normalized := ethtypes.NewTx(&ethtypes.DynamicFeeTx{
-		ChainID: onWire.ChainID, Nonce: onWire.Nonce, Gas: onWire.Gas - 135476,
+		ChainID: onWire.ChainID, Nonce: onWire.Nonce, Gas: onWire.Gas - 135460,
 		GasTipCap: onWire.Tip, GasFeeCap: onWire.Fee, To: onWire.To,
 		Value: onWire.Value, Data: onWire.Data, AccessList: onWire.AccessList,
 	})
@@ -374,7 +374,6 @@ func (c *compareBodies) Send(_ context.Context, tx *types.LoadTx) error {
 		c.t.Fatalf("unsigned body differs: got %x, want %x (%v)", gotBytes, wantBytes, err)
 	}
 	signature := onWire.PQSignature
-	onWire.ClassicalSignature = nil
 	onWire.PQSignature = nil
 	msg, err := pqWire(onWire)
 	if err != nil {
@@ -394,7 +393,7 @@ func (c *compareBodies) Send(_ context.Context, tx *types.LoadTx) error {
 		if len(normalized.Data()) != 0 {
 			to := common.HexToAddress("0x000000000000000000000000000000000000c10b")
 			normalized = ethtypes.NewTx(&ethtypes.DynamicFeeTx{
-				ChainID: onWire.ChainID, Nonce: onWire.Nonce, Gas: onWire.Gas - 135476,
+				ChainID: onWire.ChainID, Nonce: onWire.Nonce, Gas: onWire.Gas - 135460,
 				GasTipCap: onWire.Tip, GasFeeCap: onWire.Fee, To: &to,
 				Value: onWire.Value, Data: onWire.Data, AccessList: onWire.AccessList,
 			})

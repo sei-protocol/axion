@@ -137,7 +137,10 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
         served_disk_gib: flags.served_disk_gib,
     });
     let autobahn = fs::read(config).map_err(|e| format!("{config}: {e}"))?;
-    let (committee, mut peers, routes) = load(&autobahn).map_err(|e| format!("{config}: {e}"))?;
+    let (chain_id, alloc) =
+        evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
+    let (committee, mut peers, routes) =
+        load(&autobahn, chain_id).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = &flags.peer {
         peers.retain(|p| &p.address == address);
         if peers.is_empty() {
@@ -164,16 +167,15 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
         None
     };
     let mut network = Network::giga_testnet_0(gas_limit);
-    let (chain_id, alloc) =
-        evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     let alloc = alloc.ok_or_else(|| format!("{config}: sets no evm_alloc"))?;
+    #[cfg(feature = "pq")]
+    check_pq_genesis(&alloc, seth_p2p::hot::enabled()).map_err(|e| format!("{config}: {e}"))?;
     #[cfg(not(feature = "pq"))]
     if alloc.accounts.iter().any(|(addr, account)| {
         *addr == seth_executor::REGISTRY
-            && account
-                .storage
-                .iter()
-                .any(|(slot, value)| slot.is_zero() && !value.is_zero())
+            && account.storage.iter().any(|(slot, value)| {
+                seth_executor::PQ_REGISTRY_MARKERS.contains(&slot.to_be_bytes()) && !value.is_zero()
+            })
     }) {
         return Err("SIP-5 genesis requires --features pq".into());
     }
@@ -196,7 +198,15 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
             flags.test_upgrades,
         )
         .map_err(|e| format!("{config}: {e}"))?
-        .map(Arc::new)
+        .map(|governance| {
+            #[cfg(feature = "pq")]
+            let governance = if seth_p2p::hot::enabled() {
+                governance.without_validator_creation()
+            } else {
+                governance
+            };
+            Arc::new(governance)
+        })
     };
     network.epochs = Some(Arc::new(epoch_params(first_road, params, &committee)));
     let genesis = Genesis {
@@ -223,6 +233,32 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
             },
         },
     })
+}
+
+#[cfg(feature = "pq")]
+pub(crate) fn check_pq_genesis(alloc: &Alloc, pq_committee: bool) -> Result<()> {
+    use seth_sip5::state::Params;
+
+    let registry = alloc
+        .accounts
+        .iter()
+        .find(|(address, _)| *address == seth_sip5::REGISTRY)
+        .map(|(_, account)| &account.storage[..])
+        .unwrap_or_default();
+    let params = Params::read(|slot| -> Result<_> {
+        Ok(registry
+            .binary_search_by_key(&slot, |&(key, _)| key)
+            .map_or_else(|_| Default::default(), |index| registry[index].1))
+    })?;
+    match (params != Params::inactive(), pq_committee) {
+        (true, false) => Err(crate::failure::invalid(
+            "Seth PQ genesis requires a PQ committee",
+        )),
+        (false, true) => Err(crate::failure::invalid(
+            "Seth PQ genesis requires registry parameters",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn open_chain(

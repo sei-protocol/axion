@@ -23,16 +23,28 @@ pub const PQ_AUTH_TX_TYPE: u8 = 0x70;
 pub const SET_PQ_KEY_TX_TYPE: u8 = 0x71;
 /// PIN: SIP-5 names `CREATE_PQ_ACCOUNT_TX_TYPE` without a value.
 pub const CREATE_PQ_ACCOUNT_TX_TYPE: u8 = 0x72;
-/// PIN: a `PQAuthTx` authorized with its sender's other transactions of one
+/// A `PQAuthTx` authorized with its sender's other transactions of one
 /// batch by the one signature the batch's first transaction carries.
-pub const PQ_BATCH_TX_TYPE: u8 = 0x73;
-/// PIN: the type of the message a batch's signature covers, and of the list
+pub const PQ_BATCH_TX_TYPE: u8 = 0x74;
+/// The domain of the message a batch's signature covers, and the prefix of the list
 /// of a batch's transactions that a sender submits whole.
-pub const PQ_BATCH_TYPE: u8 = 0x74;
+pub const PQ_BATCH_TYPE: u8 = 0x75;
 /// Relayed transactions decode but cannot yet be authorized.
-pub const PQ_RELAY_TX_TYPE: u8 = 0x75;
+pub const PQ_RELAY_TX_TYPE: u8 = 0x76;
+pub const PQ_RELAY_TYPE: u8 = 0x77;
 /// PIN: the most transactions one signature authorizes.
 pub const MAX_BATCH: u16 = 256;
+
+pub fn is_transaction_type(ty: u8) -> bool {
+    matches!(
+        ty,
+        PQ_AUTH_TX_TYPE
+            | SET_PQ_KEY_TX_TYPE
+            | CREATE_PQ_ACCOUNT_TX_TYPE
+            | PQ_BATCH_TX_TYPE
+            | PQ_RELAY_TX_TYPE
+    )
+}
 
 pub const SOLO: u8 = 0x00;
 pub const DUAL: u8 = 0x01;
@@ -62,6 +74,7 @@ pub mod gas {
     pub const CREATE_PROBE: u64 = 2 * BINDING_READ;
     /// PIN: hashing one batched transaction into its batch's root.
     pub const BATCH_LEAF: u64 = 100;
+    pub const RELAY_READ: u64 = 8_400;
 
     /// `G_pq_verify`, which the scheme registry states.
     pub const fn verify(alg: u8) -> u64 {

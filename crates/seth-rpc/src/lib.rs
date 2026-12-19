@@ -1369,7 +1369,7 @@ async fn send_transaction<C: Chain>(rpc: &Arc<Rpc<C>>, params: &Params<'_>) -> R
     }
     let raw = bytes(raw)?;
     #[cfg(not(feature = "pq"))]
-    if matches!(raw.first(), Some(0x70..=0x75)) {
+    if matches!(raw.first(), Some(0x70..=0x76)) {
         return Err(invalid("SIP-5 requires --features pq"));
     }
     #[cfg(feature = "pq")]
@@ -3058,7 +3058,7 @@ mod tests {
     #[tokio::test]
     async fn classical_rpc_rejects_sip5_before_submission() {
         let api = module(test_rpc(FlatState::new())).unwrap();
-        for ty in 0x70..=0x75 {
+        for ty in 0x70..=0x76 {
             let result: Result<Value, _> = api
                 .call("eth_sendRawTransaction", [format!("0x{ty:02x}")])
                 .await;

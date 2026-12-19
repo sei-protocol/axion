@@ -9,12 +9,13 @@ use prost::Message;
 use seth_p2p::autobahn::{
     AppProposal, AppQc, Block, CommitQc, FullCommitQc, Hash, LaneId, SignedAppVote, SignedBlock,
 };
+use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::hot;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, Committee,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
+    verify_commit_qc, verify_full_commit_qc, Committee, Epoch,
 };
 use std::io::Result;
 use std::sync::{Arc, PoisonError, Weak};
@@ -98,6 +99,80 @@ impl Drop for Connected<'_> {
         }
         self.node.changed.send_modify(|n| *n += 1);
     }
+}
+
+fn lane_proposal_epoch(epochs: &dyn Epochs, current: &Epoch, index: u64) -> Option<Epoch> {
+    if index == current.index {
+        return Some(current.clone());
+    }
+    let road = if index < current.index {
+        if index.checked_add(1)? != current.index {
+            return None;
+        }
+        current.first_road.checked_sub(1)?
+    } else {
+        let len = current.next_road.checked_sub(current.first_road)?;
+        let offset = len.checked_mul(index - current.index)?;
+        current.first_road.checked_add(offset)?
+    };
+    epochs.epoch(road).filter(|epoch| epoch.index == index)
+}
+
+fn check_lane_proposal_epoch(epochs: &dyn Epochs, st: &State, block: &SignedBlock) -> Result<()> {
+    let Some(index) = block.epoch_index else {
+        return Ok(());
+    };
+    let current = &st.epoch;
+    let epoch = lane_proposal_epoch(epochs, current, index)
+        .ok_or_else(|| other("unknown lane proposal epoch"))?;
+    if !committee_has_lane(&epoch, block) {
+        return Err(other("lane proposal is not on a committee lane"));
+    }
+    if index < current.index && (!committee_has_lane(current, block) || !on_closing_road(st, block))
+    {
+        return Err(other(
+            "lane proposal is outside the previous epoch boundary",
+        ));
+    }
+    Ok(())
+}
+
+// Only the tip is directly certified; earlier blocks need the road's
+// certified fetch path to link them back to that tip.
+fn on_closing_road(st: &State, block: &SignedBlock) -> bool {
+    let Some(road) = st.epoch.first_road.checked_sub(1) else {
+        return false;
+    };
+    let Ok(i) = st.qcs.binary_search_by_key(&Some(road), road_of) else {
+        return false;
+    };
+    let boundary = st.qcs[i].vote.as_ref().and_then(|v| v.header.as_ref());
+    let Some(header) = block.msg.as_ref().and_then(|b| b.header.as_ref()) else {
+        return false;
+    };
+    let (Some(key), Some(joined), Some(number)) = (
+        lane_of(header),
+        header.lane_id.as_ref().and_then(|id| id.joined),
+        header.block_number,
+    ) else {
+        return false;
+    };
+    lane_range(boundary, (key, joined)).is_ok_and(|(first, next, last)| {
+        number >= first
+            && next.checked_sub(1) == Some(number)
+            && block_header_hash(header).is_ok_and(|hash| hash == last)
+    })
+}
+
+fn committee_has_lane(epoch: &Epoch, block: &SignedBlock) -> bool {
+    let Some(header) = block.msg.as_ref().and_then(|b| b.header.as_ref()) else {
+        return false;
+    };
+    lane_of(header)
+        .and_then(|key| epoch.committee.member(&key))
+        .is_some_and(|member| {
+            header.lane_id.as_ref().and_then(|lane| lane.joined) == Some(member.joined)
+        })
 }
 
 impl Node {
@@ -490,7 +565,7 @@ impl Node {
             let first = self.lock().lanes.next(&peer).unwrap_or_default();
             let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
             while let Ok(m) = s.recv_msg::<LaneProposal>().await {
-                if let Some(block) = m.lane_proposal {
+                if let Some(block) = m.into_block() {
                     self.take_block(block).await?;
                 }
             }
@@ -507,6 +582,9 @@ impl Node {
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
     pub(super) async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
+        if block.epoch_index.is_some() {
+            check_lane_proposal_epoch(&*self.epochs, &self.lock(), &block)?;
+        }
         let checked = Lanes::check(block).map_err(|e| {
             if !e.is_bad_signature() {
                 return other(e);
@@ -518,6 +596,11 @@ impl Node {
             let mut changed = self.changed.subscribe();
             let written = {
                 let mut st = self.lock();
+                if checked.block().epoch_index.is_some()
+                    && check_lane_proposal_epoch(&*self.epochs, &st, checked.block()).is_err()
+                {
+                    return Ok(());
+                }
                 match st.lanes.push_checked(&checked).map_err(other)? {
                     Pushed::Added => {
                         let header = checked.block().msg.as_ref().and_then(|b| b.header.as_ref());

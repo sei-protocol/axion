@@ -32,6 +32,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "pq")]
+mod pq;
+
 fn decimal(value: &Value) -> Result<U256, String> {
     value
         .as_str()
@@ -174,21 +177,45 @@ fn check_pq_block(case: &Value) -> Result<(), String> {
 
 #[cfg(feature = "pq")]
 fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
+    pq_execution_output(case, engine).and_then(|actual| {
+        (actual == case["output"])
+            .then_some(())
+            .ok_or_else(|| format!("block output differs: {actual}"))
+    })
+}
+
+#[cfg(feature = "pq")]
+fn pq_execution_output(case: &Value, engine: &dyn Engine) -> Result<Value, String> {
+    use serde_json::json;
+
     let expected = &case["output"];
     let (mut state, block, chain) = evm_only_input(&case["input"])?;
-    let txs = seth_executor::decode_block(&block.txs, &chain).map_err(|e| e.to_string())?;
-    let (plan, removed) = seth_executor::plan_cut(
-        engine,
-        &NoNatives,
-        state.view(),
-        &|_| None,
-        &block.context,
-        txs,
-        &chain,
-    )
-    .map_err(|e| e.to_string())?;
-    let receipts = expected["receipts"].as_array().ok_or("missing receipts")?;
-    if receipts.len() != plan.receipts.len() || receipts.len() != plan.txs.len() {
+    let result = seth_executor::decode_block(&block.txs, &chain).and_then(|txs| {
+        seth_executor::plan_cut(
+            engine,
+            &NoNatives,
+            state.view(),
+            &|_| None,
+            &block.context,
+            txs,
+            &chain,
+        )
+    });
+    let (plan, removed) = match result {
+        Err(seth_executor::BlockError::InvalidTx {
+            tx_hash: Some(hash),
+            reason: seth_executor::InvalidTx::Decode(reason),
+            index,
+        }) if reason == "unsupported transaction type 0"
+            && block.txs.get(index).is_some_and(|raw| {
+                raw.first().is_some_and(|tag| *tag >= 0xc0) && keccak256(raw).0 == hash
+            }) =>
+        {
+            return Ok(json!({"valid": false}))
+        }
+        other => other.map_err(|e| e.to_string())?,
+    };
+    if plan.receipts.len() != plan.txs.len() {
         return Err(format!(
             "got {} receipts, {} rejected: {:?}",
             plan.receipts.len(),
@@ -196,20 +223,21 @@ fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
             plan.rejected
         ));
     }
-    for (index, want) in receipts.iter().enumerate() {
-        let receipt = &plan.receipts[index];
+    let mut receipts = Vec::new();
+    for (index, receipt) in plan.receipts.iter().enumerate() {
         let position = plan.txs[index];
-        if receipt.tx_index != index as u64
-            || receipt.tx_hash != fixed_hex::<32>(&want["hash"], "hash")?
-            || keccak256(&block.txs[position]).0 != receipt.tx_hash
-            || want["status"] != u8::from(receipt.status)
-            || want["gas_used"] != receipt.gas_used
+        if receipt.tx_index != index as u64 || keccak256(&block.txs[position]).0 != receipt.tx_hash
         {
             return Err(format!(
                 "receipt at {position}: status {}, gas {}",
                 receipt.status, receipt.gas_used
             ));
         }
+        receipts.push(json!({
+            "hash": format!("0x{}", hex::encode(receipt.tx_hash)),
+            "status": u8::from(receipt.status),
+            "gas_used": receipt.gas_used,
+        }));
     }
     let rejected = expected["rejected"]
         .as_array()
@@ -229,6 +257,7 @@ fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
     state
         .apply(block.context.number, &plan.writes)
         .map_err(|e| e.to_string())?;
+    let mut post_state = Vec::new();
     for account in expected["post_state"]
         .as_array()
         .ok_or("missing post-state")?
@@ -236,14 +265,17 @@ fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
         let address = fixed_hex(&account["address"], "account")?;
         let balance = state.balance(&address).map_err(|e| e.to_string())?;
         let nonce = state.nonce(&address).map_err(|e| e.to_string())?;
-        if account["balance"] != balance.to_string() || account["nonce"] != nonce {
-            return Err(format!(
-                "{}: balance {balance}, nonce {nonce}",
-                account["address"]
-            ));
-        }
+        post_state.push(json!({
+            "address": format!("0x{}", hex::encode(address)),
+            "balance": balance.to_string(),
+            "nonce": nonce,
+        }));
     }
-    Ok(())
+    // The public execution result does not expose the authorization trace.
+    let mut output = expected.clone();
+    output["receipts"] = json!(receipts);
+    output["post_state"] = json!(post_state);
+    Ok(output)
 }
 
 fn check_evm_only(case: &Value) -> Result<(), String> {
@@ -796,6 +828,13 @@ fn lane_block(v: &Value) -> Built<ab::Block> {
     })
 }
 
+fn lane_proposal(v: &Value) -> Built<ab::LaneProposal> {
+    Ok(ab::LaneProposal {
+        epoch_index: opt(v, "epoch_index", json_u64)?,
+        block: opt(v, "block", lane_block)?,
+    })
+}
+
 fn lane_vote(v: &Value) -> Built<ab::LaneVote> {
     Ok(ab::LaneVote {
         epoch_index: opt(v, "epoch_index", json_u64)?,
@@ -881,13 +920,21 @@ macro_rules! signed {
 }
 
 signed! {
-    signed_block: SignedBlock(lane_block);
+    signed_lane_proposal: SignedLaneProposal(lane_proposal);
     signed_lane_vote: SignedLaneVote(lane_vote);
     signed_proposal: SignedProposal(proposal);
     signed_prepare_vote: SignedPrepareVote(prepare_vote);
     signed_commit_vote: SignedCommitVote(commit_vote);
     signed_timeout_vote: SignedTimeoutVote(timeout_vote);
     signed_app_vote: SignedAppVote(app_proposal);
+}
+
+fn signed_block(v: &Value) -> Built<ab::SignedBlock> {
+    Ok(ab::SignedBlock {
+        msg: opt(v, "msg", lane_block)?,
+        sig: opt(v, "sig", signature)?,
+        epoch_index: None,
+    })
 }
 
 fn prepare_qc(v: &Value) -> Built<ab::PrepareQc> {
@@ -1030,6 +1077,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         .encode_to_vec(),
         "p2p.giga.LaneProposal" => giga::LaneProposal {
             lane_proposal: opt(v, "lane_proposal_v3", signed_block)?,
+            lane_proposal_v4: opt(v, "lane_proposal_v4", signed_lane_proposal)?,
         }
         .encode_to_vec(),
         "p2p.giga.AppVote" => giga::AppVote {
@@ -1065,6 +1113,13 @@ fn signing_digest(field: &str, v: &Value) -> Built<ab::Hash> {
         "prepare_vote_v2" => msg_hash(MsgKind::PrepareVote, &prepare_vote(v)?),
         "commit_vote_v2" => msg_hash(MsgKind::CommitVote, &commit_vote(v)?),
         "lane_proposal_v2" => msg_hash(MsgKind::LaneProposal, &lane_block(v)?),
+        "lane_proposal_v3" => {
+            let proposal = lane_proposal(v)?;
+            ab::lane_proposal_hash(
+                &proposal.block.ok_or("missing lane proposal block")?,
+                Some(proposal.epoch_index.ok_or("missing lane proposal epoch")?),
+            )
+        }
         "lane_vote_v3" => msg_hash(MsgKind::LaneVote, &lane_vote(v)?),
         _ => return Err(format!("no Msg field {field}")),
     })
@@ -2406,6 +2461,10 @@ fn check_state_sync(case: &Value) -> Result<(), String> {
 #[test]
 fn vectors() {
     let vectors = specs_dir().join("vectors");
+    #[cfg(feature = "pq")]
+    if let Some(output_dir) = env::var_os("PQ_VECTOR_OUTPUT_DIR") {
+        emit_pq_genesis_vectors(&vectors, Path::new(&output_dir)).expect("emit PQ genesis vectors");
+    }
     let mut cases = 0usize;
     let mut skipped = Vec::new();
     let mut failures = Vec::new();
@@ -2423,7 +2482,7 @@ fn vectors() {
         let prefix = stem.get(..2).unwrap_or_default();
         for case in doc["cases"].as_array().expect("cases array") {
             let name = case["name"].as_str().unwrap_or("unnamed");
-            if !cfg!(feature = "pq") && stem == "05-pq-blocks" {
+            if !cfg!(feature = "pq") && prefix == "05" {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
@@ -2455,6 +2514,8 @@ fn vectors() {
                 "04" if stem == "04-state-sync" => check_state_sync(case),
                 #[cfg(feature = "pq")]
                 "05" if stem == "05-pq-blocks" => check_pq_block(case),
+                #[cfg(feature = "pq")]
+                "05" => pq::check(&stem, case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {
@@ -2469,4 +2530,46 @@ fn vectors() {
         skipped.join(", ")
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(feature = "pq")]
+fn emit_pq_genesis_vectors(input_dir: &Path, output_dir: &Path) -> Result<(), String> {
+    if input_dir.canonicalize().map_err(|e| e.to_string())?
+        == output_dir.canonicalize().map_err(|e| e.to_string())?
+    {
+        return Err("PQ_VECTOR_OUTPUT_DIR must not be the source vector directory".into());
+    }
+    for section in [
+        "addresses",
+        "batches",
+        "blocks",
+        "registry",
+        "transactions",
+        "validators",
+    ] {
+        let stem = format!("05-pq-{section}");
+        let file = format!("{stem}.json");
+        let mut doc: Value = serde_json::from_slice(
+            &fs::read(input_dir.join(&file)).map_err(|e| format!("{file}: {e}"))?,
+        )
+        .map_err(|e| format!("{file}: {e}"))?;
+        for case in doc["cases"]
+            .as_array_mut()
+            .ok_or_else(|| format!("{file}: missing cases"))?
+        {
+            case["output"] = if section == "blocks" {
+                pq_execution_output(case, &Sequential)
+            } else {
+                pq::compute_output(&stem, case)
+            }
+            .map_err(|e| format!("{file}/{}: {e}", case["name"]))?;
+        }
+        let mut bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        use std::io::Write;
+        fs::File::create_new(output_dir.join(&file))
+            .and_then(|mut output| output.write_all(&bytes))
+            .map_err(|e| format!("{file}: {e}"))?;
+    }
+    Ok(())
 }

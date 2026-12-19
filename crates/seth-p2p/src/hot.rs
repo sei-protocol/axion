@@ -64,6 +64,7 @@ impl Schedule {
 type KeyId = (Scheme, [u8; 32]);
 
 struct Hot {
+    chain_id: u64,
     schedule: Schedule,
     keys: HashMap<KeyId, Public>,
 }
@@ -193,11 +194,16 @@ pub fn hot_key(scheme: Scheme, seed: &[u8; 32]) -> Key {
 /// connections. Until then, tagged signing and verification use Ed25519.
 /// Loading replacement certificates requires restarting the process.
 pub fn install(
+    chain_id: u64,
     schedule: Schedule,
     keys: impl IntoIterator<Item = ([u8; 32], Public)>,
 ) -> Result<(), &'static str> {
     let mut registered = HashMap::new();
+    let mut public_keys = HashSet::new();
     for (validator, key) in keys {
+        if !public_keys.insert(key.bytes().to_vec()) {
+            return Err("duplicate PQ public key");
+        }
         if registered.insert((key.scheme(), validator), key).is_some() {
             return Err("duplicate validator hot key");
         }
@@ -212,10 +218,24 @@ pub fn install(
         return Err("incomplete PQ committee");
     }
     HOT.set(Hot {
+        chain_id,
         schedule,
         keys: registered,
     })
     .map_err(|_| "PQ committee already installed")
+}
+
+pub(crate) fn chain_id() -> Option<u64> {
+    HOT.get().map(|hot| hot.chain_id)
+}
+
+/// Whether the validator has every required key on the configured PQ chain.
+pub fn has_keys(validator: &[u8; 32]) -> bool {
+    HOT.get().is_none_or(|hot| {
+        hot.schedule
+            .required()
+            .all(|scheme| hot.keys.contains_key(&(scheme, *validator)))
+    })
 }
 
 pub fn enabled() -> bool {
@@ -259,12 +279,12 @@ pub fn fingerprint(out: &mut Vec<u8>) {
 /// Signs an epochless validator claim with the final scheduled scheme so
 /// the signature does not depend on either peer's current epoch.
 pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
-    sign_in(u64::MAX, seed, tag, msg)
+    sign_in(u64::MAX, seed, Some(tag), msg)
 }
 
-fn sign_in(epoch: u64, seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
+fn sign_in(epoch: u64, seed: &[u8; 32], tag: Option<&[u8]>, msg: &[u8]) -> Vec<u8> {
     let Some(hot) = HOT.get() else {
-        return ed25519::sign(seed, Some(tag), msg).to_vec();
+        return ed25519::sign(seed, Some(tag.unwrap_or(TAG)), msg).to_vec();
     };
     let scheme = hot.schedule.at(epoch);
     let key = {
@@ -272,35 +292,40 @@ fn sign_in(epoch: u64, seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
         let key = || Arc::new(hot_key(scheme, seed));
         signers.entry((scheme, *seed)).or_insert_with(key).clone()
     };
-    key.sign(tag, msg)
+    match tag {
+        Some(tag) => key.sign(tag, msg),
+        None => key.sign_consensus(msg),
+    }
 }
 
 pub fn sign(epoch: u64, seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
-    sign_in(epoch, seed, TAG, msg)
+    sign_in(epoch, seed, None, msg)
 }
 
 /// Checks the validator claim with the same final scheme from startup onward.
 pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    verify_in(u64::MAX, validator, tag, msg, sig)
+    verify_in(u64::MAX, validator, Some(tag), msg, sig)
 }
 
-fn verify_in(epoch: u64, validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+fn verify_in(epoch: u64, validator: &[u8; 32], tag: Option<&[u8]>, msg: &[u8], sig: &[u8]) -> bool {
     let Some(hot) = HOT.get() else {
         let sig: Result<[u8; 64], _> = sig.try_into();
-        return sig.is_ok_and(|sig| ed25519::verify(validator, Some(tag), msg, &sig));
+        return sig
+            .is_ok_and(|sig| ed25519::verify(validator, Some(tag.unwrap_or(TAG)), msg, &sig));
     };
     let scheme = hot.schedule.at(epoch);
     let Some(key) = hot.keys.get(&(scheme, *validator)) else {
         return false;
     };
-    if sig.len() != scheme.signature_len() || tag.len() > u8::MAX as usize {
+    let domain = tag.unwrap_or_default();
+    if sig.len() != scheme.signature_len() || domain.len() > u8::MAX as usize {
         return false;
     }
     let digest: [u8; 32] = Sha256::new()
         .chain_update([scheme as u8])
         .chain_update(validator)
-        .chain_update([tag.len() as u8])
-        .chain_update(tag)
+        .chain_update([u8::from(tag.is_some()), domain.len() as u8])
+        .chain_update(domain)
         .chain_update((msg.len() as u64).to_be_bytes())
         .chain_update(msg)
         .chain_update(sig)
@@ -310,7 +335,10 @@ fn verify_in(epoch: u64, validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8
     if remembered().set.contains(&digest) {
         return true;
     }
-    if !key.verify(tag, msg, sig) {
+    if !match tag {
+        Some(tag) => key.verify(tag, msg, sig),
+        None => seth_pq::account::verify(scheme as u8, key.bytes(), msg, sig),
+    } {
         return false;
     }
     let mut r = remembered();
@@ -327,7 +355,7 @@ fn verify_in(epoch: u64, validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8
 
 /// Whether `sig` is `validator`'s consensus signature over `msg`.
 pub fn verify(epoch: u64, validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
-    verify_in(epoch, validator, TAG, msg, sig)
+    verify_in(epoch, validator, None, msg, sig)
 }
 
 #[cfg(test)]

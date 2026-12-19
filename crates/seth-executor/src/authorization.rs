@@ -1,5 +1,5 @@
-//! SIP-5 uses the parent registry to decide activation, then authorizes
-//! against the state after begin-block and before transaction execution.
+//! Seth PQ authorizes against the state after begin-block and before
+//! transaction execution, including the registry written by genesis setup.
 use super::*;
 use seth_engine::EngineError;
 use seth_sip5::state::Params;
@@ -9,11 +9,12 @@ pub(super) fn active(pre: &dyn PreState, txs: &[DecodedTx]) -> Result<bool, Bloc
     let params = Params::read(|slot| pre.storage(REGISTRY, slot));
     let active =
         params.map_err(|e| BlockError::Engine(EngineError::State(e)))? != Params::inactive();
-    // Until SIP-5 is active its transactions are of no type the chain has.
-    if let Some((index, tx)) = txs.iter().enumerate().find(|(_, tx)| tx.pq.is_some()) {
-        if !active {
-            return Err(unsupported_type(index, tx));
-        }
+    if let Some((index, tx)) = txs
+        .iter()
+        .enumerate()
+        .find(|(_, tx)| tx.pq.is_some() != active)
+    {
+        return Err(unsupported_type(index, tx));
     }
     Ok(active)
 }
@@ -121,10 +122,9 @@ fn unauthorized(
             let followers = &unit[1..];
             let paid: u64 = followers.iter().map(|&i| debited[i]).sum();
             let cost = checked.auth_bytes() - paid;
-            if cost > budget {
+            if !seth_sip5::auth::debit(&mut budget, cost) {
                 return Err("MaxPQAuthBytesPerBlock reached");
             }
-            budget -= cost;
             for &i in followers {
                 if debited[i] == 0 {
                     debited[i] = txs[i]

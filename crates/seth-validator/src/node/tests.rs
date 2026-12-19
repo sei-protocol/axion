@@ -1671,7 +1671,128 @@ async fn votes_count_in_their_epoch_and_are_recast_in_the_next() {
 fn peer_block(peer: &Node) -> SignedBlock {
     let mut st = peer.lock();
     let payload = peer.lock_mempool().seal(SystemTime::now());
-    st.lanes.produce(payload).unwrap()
+    let epoch = st.epoch.index;
+    st.lanes.produce(payload, epoch).unwrap()
+}
+
+#[cfg(feature = "pq")]
+#[tokio::test]
+async fn lane_proposals_follow_the_epoch_boundary() {
+    use seth_p2p::{autobahn, hot};
+    use seth_pq::hot::{Public, Scheme};
+
+    const CHILD: &str = "SETH_TEST_LANE_EPOCHS";
+    if std::env::var_os(CHILD).is_none() {
+        // Hot keys are process-wide; the other node tests use classical signing.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "node::tests::lane_proposals_follow_the_epoch_boundary",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let net = Net::with_epochs(2);
+    let (old, new) = (Scheme::MlDsa65, Scheme::MlDsa87);
+    let schedule = hot::Schedule::new(vec![(0, old), (1, new)]).unwrap();
+    let keys = net.seeds.iter().flat_map(|seed| {
+        [old, new, Scheme::Shake192f].map(|scheme| {
+            let key = hot::hot_key(scheme, seed);
+            (
+                ed25519::public(seed),
+                Public::new(scheme, &key.public()).unwrap(),
+            )
+        })
+    });
+    hot::install(1, schedule, keys).unwrap();
+    let (n, peer) = (net.open(0), net.open(1));
+    let earlier = peer_block(&peer);
+    let committed = peer_block(&peer);
+    let carried = peer_block(&peer);
+    let header = committed.msg.as_ref().unwrap().header.as_ref().unwrap();
+    let lane = header.lane_id.as_ref().unwrap();
+    assert_eq!(
+        committed.sig.as_ref().unwrap().sig.as_ref().unwrap().len(),
+        old.signature_len()
+    );
+    n.take_block(earlier.clone()).await.unwrap();
+    {
+        let mut st = n.lock();
+        st.epoch = net.epochs.epoch(2).unwrap();
+        st.qcs.push_back(CommitQc {
+            vote: Some(autobahn::CommitVote {
+                header: Some(autobahn::RoadBlockHeader {
+                    index: Some(1),
+                    epoch_index: Some(0),
+                    lane_ranges: vec![autobahn::LaneRange {
+                        lane_id: Some(lane.clone()),
+                        first: Some(0),
+                        next: Some(2),
+                        last_hash: Some(block_header_hash(header).unwrap().to_vec()),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let mut different = committed.clone();
+    let msg = different.msg.as_mut().unwrap();
+    let payload = msg.payload.as_mut().unwrap();
+    payload.total_gas_estimated = Some(payload.total_gas_estimated.unwrap() + 1);
+    msg.header.as_mut().unwrap().payload_hash = Some(autobahn::hash(payload).to_vec());
+    different.sig = crate::signature(
+        0,
+        &peer.seed,
+        &autobahn::lane_proposal_hash(msg, different.epoch_index),
+    );
+    assert!(Lanes::check(different.clone()).is_ok());
+    for block in [different, earlier, carried.clone()] {
+        assert_eq!(
+            n.take_block(block).await.unwrap_err().to_string(),
+            "lane proposal is outside the previous epoch boundary"
+        );
+    }
+    n.take_block(committed.clone()).await.unwrap();
+    assert_eq!(n.lock().lanes.next(&peer.key), Some(2));
+    {
+        peer.lock().epoch = net.epochs.epoch(2).unwrap();
+    }
+    let current = peer.lane_proposal(lane, 2).await.unwrap().unwrap();
+    assert_eq!(current.msg, carried.msg);
+    assert_eq!(current.epoch_index, Some(1));
+    assert_eq!(
+        current.sig.as_ref().unwrap().sig.as_ref().unwrap().len(),
+        new.signature_len()
+    );
+    assert_eq!(peer.lock().lanes.block(&peer.key, 2), Some(&current));
+    assert_eq!(
+        peer.lane_proposal(lane, 2).await.unwrap(),
+        Some(current.clone())
+    );
+    n.take_block(current).await.unwrap();
+    peer.lock().lanes.prune(
+        &peer.key,
+        3,
+        Some(block_header_hash(carried.msg.as_ref().unwrap().header.as_ref().unwrap()).unwrap()),
+    );
+    assert_eq!(peer.lane_proposal(lane, 2).await.unwrap(), None);
+
+    n.lock().epoch = net.epochs.epoch(4).unwrap();
+    assert_eq!(
+        n.take_block(committed).await.unwrap_err().to_string(),
+        "unknown lane proposal epoch"
+    );
 }
 
 #[tokio::test]
@@ -2185,7 +2306,8 @@ fn a_member_restarted_after_an_empty_commit_chains_to_its_last_block() {
         let n = net.open(0);
         let mut st = n.lock();
         let payload = n.lock_mempool().seal(SystemTime::now());
-        let block = st.lanes.produce(payload).map(|b| b.msg.unwrap());
+        let epoch = st.epoch.index;
+        let block = st.lanes.produce(payload, epoch).map(|b| b.msg.unwrap());
         block.map(|b| b.header.unwrap().parent_hash.unwrap())
     };
     let (full, empty) = (qc(1, 0, 3, [7; 32]), qc(2, 3, 3, [0; 32]));
@@ -2488,7 +2610,7 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
     let mut hashes = Vec::new();
     for n in 0..3 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(payload).unwrap();
+        let block = lane.produce(payload, 0).unwrap();
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
         hashes.push(block_header_hash(header).unwrap());
         if n == 0 {
@@ -2558,7 +2680,7 @@ async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
     let mut hashes = Vec::new();
     for n in 0..4 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(payload).unwrap();
+        let block = lane.produce(payload, 0).unwrap();
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
         hashes.push(block_header_hash(header).unwrap());
         if n >= 2 {

@@ -195,13 +195,59 @@ macro_rules! signed {
 }
 
 signed! {
-    SignedBlock(Block);
+    SignedLaneProposal(LaneProposal);
     SignedLaneVote(LaneVote);
     SignedProposal(Proposal);
     SignedPrepareVote(PrepareVote);
     SignedCommitVote(CommitVote);
     SignedTimeoutVote(TimeoutVote);
     SignedAppVote(AppProposal);
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LaneProposal {
+    #[prost(uint64, optional, tag = "1")]
+    pub epoch_index: Option<u64>,
+    #[prost(message, optional, tag = "2")]
+    pub block: Option<Block>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SignedBlock {
+    #[prost(message, optional, tag = "1")]
+    pub msg: Option<Block>,
+    #[prost(message, optional, tag = "2")]
+    pub sig: Option<Signature>,
+    #[prost(uint64, optional, tag = "3")]
+    pub epoch_index: Option<u64>,
+}
+
+/// The signing digest of a lane proposal or of a classical lane block.
+pub fn lane_proposal_hash(block: &Block, epoch_index: Option<u64>) -> Hash {
+    match epoch_index {
+        Some(epoch_index) => {
+            use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
+            let block_len = block.encoded_len() as u64;
+            let proposal_len = 2
+                + encoded_len_varint(epoch_index)
+                + encoded_len_varint(block_len)
+                + block_len as usize;
+            let mut wrapper = Vec::with_capacity(proposal_len + 12);
+            encode_key(
+                MsgKind::LaneProposalV3 as u32,
+                WireType::LengthDelimited,
+                &mut wrapper,
+            );
+            encode_varint(proposal_len as u64, &mut wrapper);
+            encode_key(1, WireType::Varint, &mut wrapper);
+            encode_varint(epoch_index, &mut wrapper);
+            encode_key(2, WireType::LengthDelimited, &mut wrapper);
+            encode_varint(block_len, &mut wrapper);
+            block.encode(&mut wrapper).expect("Vec grows");
+            digest_wrapper(&wrapper)
+        }
+        None => msg_hash(MsgKind::LaneProposal, block),
+    }
 }
 
 /// A vote that a lane block is available, cast in epoch `epoch_index`.
@@ -375,19 +421,54 @@ pub enum MsgKind {
     LaneVote = 12,
     /// Not a sei-tendermint kind: the tip vote of a post-quantum committee.
     TipVote = 13,
+    LaneProposalV3 = 14,
 }
 
 /// The hash validators sign: that of `msg` wrapped in the `Msg` oneof.
 pub fn msg_hash(kind: MsgKind, msg: &impl Message) -> Hash {
     let mut buf = Vec::with_capacity(msg.encoded_len() + 11);
-    prost::encoding::encode_key(
-        kind as u32,
-        prost::encoding::WireType::LengthDelimited,
-        &mut buf,
-    );
-    prost::encoding::encode_varint(msg.encoded_len() as u64, &mut buf);
-    msg.encode(&mut buf).expect("Vec grows");
+    encode_wrapper(kind, msg, &mut buf);
+    digest_wrapper(&buf)
+}
+
+fn digest_wrapper(buf: &[u8]) -> Hash {
+    #[cfg(feature = "pq")]
+    if let Some(chain_id) = crate::hot::chain_id() {
+        return validator_sign_message(chain_id, buf);
+    }
     Sha256::digest(buf).into()
+}
+
+fn encode_wrapper(kind: MsgKind, msg: &impl Message, buf: &mut Vec<u8>) {
+    prost::encoding::encode_key(kind as u32, prost::encoding::WireType::LengthDelimited, buf);
+    prost::encoding::encode_varint(msg.encoded_len() as u64, buf);
+    msg.encode(buf).expect("Vec grows");
+}
+
+#[cfg(feature = "pq")]
+pub fn validator_sign_message(chain_id: u64, wrapper: &[u8]) -> Hash {
+    validator_message(
+        5,
+        &[&[&chain_id.to_be_bytes()[..], wrapper].concat().as_slice()],
+    )
+}
+
+#[cfg(feature = "pq")]
+pub fn validator_message(kind: u8, fields: &[&dyn alloy_rlp::Encodable]) -> Hash {
+    use alloy_rlp::Encodable;
+    let mut bytes = vec![0x19, 0x00];
+    bytes.extend([0; 20]);
+    bytes.extend(b"SEI_SIP_5_AUTH_V1");
+    bytes.push(kind);
+    alloy_rlp::Header {
+        list: true,
+        payload_length: fields.iter().map(|field| field.length()).sum(),
+    }
+    .encode(&mut bytes);
+    for field in fields {
+        field.encode(&mut bytes);
+    }
+    alloy_primitives::keccak256(bytes).0
 }
 
 #[cfg(test)]

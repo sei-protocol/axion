@@ -22,7 +22,7 @@ use crate::Routes;
 /// The genesis committee, its addresses and EVM RPCs, from the network's
 /// autobahn.json.
 /// Every genesis validator has weight 1.
-pub(super) fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
+pub(super) fn load(autobahn: &[u8], _chain_id: u64) -> Result<(Committee, Vec<Peer>, Routes)> {
     let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     #[cfg(not(feature = "pq"))]
@@ -63,7 +63,7 @@ pub(super) fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
     }
     let committee = Committee::new(members).map_err(invalid)?;
     #[cfg(feature = "pq")]
-    install_hot_keys(&config, validators)?;
+    install_hot_keys(_chain_id, &config, validators)?;
     Ok((committee, peers, routes))
 }
 
@@ -111,7 +111,7 @@ pub(super) fn schedule(initial: &Value, changes: &Value) -> Result<Schedule> {
 }
 
 #[cfg(feature = "pq")]
-fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
+fn install_hot_keys(chain_id: u64, config: &Value, validators: &[Value]) -> Result<()> {
     let changes = &config["pq_consensus_schedule"];
     if config["pq_consensus"].is_null() && changes.is_null() {
         return Ok(());
@@ -153,7 +153,7 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
             keys.push((member, hot));
         }
     }
-    seth_p2p::hot::install(schedule, keys).map_err(invalid)
+    seth_p2p::hot::install(chain_id, schedule, keys).map_err(invalid)
 }
 
 pub(super) fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {

@@ -13,7 +13,7 @@ use alloy_rlp::{Decodable, Encodable, Header};
 use crate::{
     gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, AUTH_KIND_TUPLE,
     CREATE_PQ_ACCOUNT_TX_TYPE, MAX_BATCH, MAX_SIGNATURE, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE,
-    PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, SET_PQ_KEY_TX_TYPE,
+    PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, PQ_RELAY_TYPE, SET_PQ_KEY_TX_TYPE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +47,15 @@ pub struct Fees {
 pub struct Batch {
     pub first_nonce: u64,
     pub count: u16,
+}
+
+impl Batch {
+    pub fn nonces(self) -> Option<std::ops::Range<u64>> {
+        let end = self.first_nonce.checked_add(u64::from(self.count))?;
+        (2..=MAX_BATCH)
+            .contains(&self.count)
+            .then_some(self.first_nonce..end)
+    }
 }
 
 /// The five fields of a relayed transaction on the wire.
@@ -261,40 +270,14 @@ fn payload<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
     Header::decode_bytes(buf, true).map_err(|_| Error("malformed field"))
 }
 
-/// How many RLP items `buf` holds.
-fn items(mut buf: &[u8]) -> Result<usize> {
-    let mut count = 0;
-    while !buf.is_empty() {
-        let header = Header::decode(&mut buf).map_err(|_| Error("malformed field"))?;
-        buf = &buf[header.payload_length..];
-        count += 1;
-    }
-    Ok(count)
-}
-
 impl Authorization {
-    /// An entry by its shape: six items are the EIP-7702 tuple, seven a
-    /// [`PqTuple`].
     fn decode(buf: &mut &[u8]) -> Result<Self> {
-        let whole = *buf;
         let mut fields = payload(buf)?;
-        match items(fields)? {
-            6 => {
-                let tuple: SignedAuthorization = field(&mut &whole[..whole.len() - buf.len()])?;
-                if tuple.chain_id().bit_len() > 64 {
-                    return Err(Error("malformed field"));
-                }
-                Ok(Self::Classical(tuple))
-            }
-            7 => {
-                let tuple = PqTuple::decode(&mut fields)?;
-                if !fields.is_empty() {
-                    return Err(Error("malformed field"));
-                }
-                Ok(Self::Pq(tuple))
-            }
-            _ => Err(Error("unknown authorization form")),
+        let tuple = PqTuple::decode(&mut fields)?;
+        if !fields.is_empty() {
+            return Err(Error("malformed field"));
         }
+        Ok(Self::Pq(tuple))
     }
 }
 
@@ -324,32 +307,21 @@ fn field<T: Decodable>(buf: &mut &[u8]) -> Result<T> {
     T::decode(buf).map_err(|_| Error("malformed field"))
 }
 
-/// A byte string that is empty or exactly `len` bytes.
-fn optional(buf: &mut &[u8], len: usize, what: &'static str) -> Result<Bytes> {
-    let bytes: Bytes = field(buf)?;
-    if bytes.is_empty() || bytes.len() == len {
-        Ok(bytes)
+fn checked_bytes(
+    buf: &mut &[u8],
+    accepts: impl FnOnce(usize) -> bool,
+    what: &'static str,
+) -> Result<Bytes> {
+    let bytes = Header::decode_bytes(buf, false).map_err(|_| Error("malformed field"))?;
+    if accepts(bytes.len()) {
+        Ok(Bytes::copy_from_slice(bytes))
     } else {
         Err(Error(what))
     }
 }
 
-/// An absent classical signature, or the 65 bytes `y_parity || r || s` of
-/// one, with a parity of 0 or 1.
-fn classical(buf: &mut &[u8]) -> Result<Bytes> {
-    let signature = optional(buf, 65, "classical signature length")?;
-    if signature.first().is_some_and(|parity| *parity > 1) {
-        return Err(Error("classical signature parity"));
-    }
-    Ok(signature)
-}
-
 fn exact(buf: &mut &[u8], len: usize, what: &'static str) -> Result<Bytes> {
-    let bytes = optional(buf, len, what)?;
-    if bytes.is_empty() {
-        return Err(Error(what));
-    }
-    Ok(bytes)
+    checked_bytes(buf, |actual| actual == len, what)
 }
 
 /// The key and signature lengths of `alg`, which this client must implement.
@@ -357,12 +329,8 @@ fn profile(alg: u8) -> Result<(usize, usize)> {
     lengths(alg).ok_or(Error("unknown algorithm"))
 }
 
-/// A payer's PQ signature: empty when `payer_alg_id` is zero.
 fn payer_signature(buf: &mut &[u8], payer_alg_id: u8) -> Result<Bytes> {
-    if payer_alg_id == 0 {
-        return optional(buf, 0, "PQ signature of a payer without a binding");
-    }
-    optional(buf, profile(payer_alg_id)?.1, "payer PQ signature length")
+    exact(buf, profile(payer_alg_id)?.1, "payer PQ signature length")
 }
 
 impl PqAuthTx {
@@ -408,7 +376,7 @@ impl PqAuthTx {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut f = self.unsigned();
-        f.extend::<[&dyn Encodable; 2]>([&self.classical_signature, &self.pq_signature]);
+        f.push(&self.pq_signature);
         if self.leads() {
             f.push(&self.leaves);
         }
@@ -444,7 +412,6 @@ impl PqAuthTx {
                 &self.sender,
                 &self.alg_id,
                 &self.hash_id,
-                &self.classical_signature,
                 &self.pq_signature,
             ])
     }
@@ -455,18 +422,10 @@ impl PqAuthTx {
     /// and for the verification and binding read of each authorization a
     /// bound key signs.
     pub fn surcharge(&self) -> u64 {
-        let ecdsa = if self.classical_signature.is_empty() {
-            0
-        } else {
-            gas::ADDITIONAL_ECDSA
-        };
-        let batch_leaf = if self.batch.is_some() {
-            gas::BATCH_LEAF
-        } else {
-            0
-        };
+        let verify = gas::verify(self.alg_id) + gas::BINDING_READ;
+        let bytes = self.auth_bytes();
         let verification = if self.batch.is_none() || self.leads() {
-            gas::verify(self.alg_id) + gas::BINDING_READ
+            verify
         } else {
             0
         };
@@ -474,7 +433,30 @@ impl PqAuthTx {
             .pq_tuples()
             .map(|t| gas::verify(t.alg_id) + gas::BINDING_READ)
             .sum();
-        gas::AUTH_BYTE * self.auth_bytes() + batch_leaf + verification + tuples + ecdsa
+        if let Some(relay) = &self.relay {
+            let signature_len = lengths(self.alg_id).expect("validated algorithm").1;
+            let encoded_len = Header {
+                list: false,
+                payload_length: signature_len,
+            }
+            .length() as u64
+                + signature_len as u64;
+            let shared = verify + gas::AUTH_BYTE * (encoded_len - 1);
+            gas::AUTH_BYTE * (bytes + 1 - self.pq_signature.length() as u64)
+                + shared.div_ceil(u64::from(relay.count))
+                + gas::BATCH_LEAF
+                + gas::RELAY_READ
+                + tuples
+        } else {
+            gas::AUTH_BYTE * bytes
+                + if self.batch.is_some() {
+                    gas::BATCH_LEAF
+                } else {
+                    0
+                }
+                + verification
+                + tuples
+        }
     }
 
     fn decode(buf: &mut &[u8], ty: u8) -> Result<Self> {
@@ -494,14 +476,12 @@ impl PqAuthTx {
         let signature = profile(alg_id)?.1;
         let batch = if ty == PQ_BATCH_TX_TYPE {
             let (first_nonce, count): (u64, u16) = (field(buf)?, field(buf)?);
-            let last = first_nonce.checked_add(u64::from(count));
-            if !(2..=MAX_BATCH).contains(&count) || last.is_none() {
-                return Err(Error("batch size"));
-            }
-            if fees.nonce < first_nonce || Some(fees.nonce) >= last {
+            let batch = Batch { first_nonce, count };
+            let nonces = batch.nonces().ok_or(Error("batch size"))?;
+            if !nonces.contains(&fees.nonce) {
                 return Err(Error("nonce outside the batch"));
             }
-            Some(Batch { first_nonce, count })
+            Some(batch)
         } else {
             None
         };
@@ -523,18 +503,14 @@ impl PqAuthTx {
         let hash_id = field(buf)?;
         let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce)
             || relay.is_some_and(|r| r.index != 0);
-        let (classical_signature, pq_signature) = if follows {
-            let what = "signature on a transaction that follows in its batch";
-            (optional(buf, 0, what)?, optional(buf, 0, what)?)
+        let pq_signature = if follows {
+            exact(
+                buf,
+                0,
+                "signature on a transaction that follows in its batch",
+            )?
         } else {
-            (
-                if relay.is_some() {
-                    optional(buf, 0, "classical signature on a relay")?
-                } else {
-                    classical(buf)?
-                },
-                exact(buf, signature, "PQ signature length")?,
-            )
+            exact(buf, signature, "PQ signature length")?
         };
         let leaves = if let Some(b) = batch.filter(|_| !follows) {
             let raw = Header::decode_bytes(buf, false).map_err(|_| Error("batch leaves"))?;
@@ -557,7 +533,7 @@ impl PqAuthTx {
             batch,
             relay,
             hash_id,
-            classical_signature,
+            classical_signature: Bytes::new(),
             pq_signature,
             leaves,
         })
@@ -596,6 +572,23 @@ pub fn batch_message(lead: &PqAuthTx, leaves: &[B256]) -> Option<B256> {
             &lead.alg_id,
             &batch.first_nonce,
             &batch.count,
+            &lead.hash_id,
+            &root,
+        ],
+    )))
+}
+
+pub fn relay_message(lead: &PqAuthTx, leaves: &[B256]) -> Option<B256> {
+    let relay = lead.relay?;
+    let root = batch_root(leaves);
+    Some(keccak256(typed(
+        PQ_RELAY_TYPE,
+        &[
+            &lead.fees.chain_id,
+            &relay.relayer,
+            &lead.alg_id,
+            &relay.id,
+            &relay.count,
             &lead.hash_id,
             &root,
         ],
@@ -675,14 +668,12 @@ pub fn decode_batch(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
 impl SetPqKeyTx {
     fn unsigned(&self) -> Vec<&dyn Encodable> {
         let mut f = self.fees.fields().to_vec();
-        f.extend::<[&dyn Encodable; 9]>([
+        f.extend::<[&dyn Encodable; 7]>([
             &self.payer,
             &self.address,
             &self.alg_id,
             &self.pk_pq,
             &self.migration_nonce,
-            &self.activate_height,
-            &self.transition_mode,
             &self.payer_alg_id,
             &self.hash_id,
         ]);
@@ -698,8 +689,6 @@ impl SetPqKeyTx {
                 &self.alg_id,
                 &self.pk_pq,
                 &self.migration_nonce,
-                &self.activate_height,
-                &self.transition_mode,
                 &self.hash_id,
             ],
         )
@@ -709,11 +698,7 @@ impl SetPqKeyTx {
     /// payer's own signatures.
     pub fn message(&self) -> B256 {
         let mut f = self.unsigned();
-        f.extend::<[&dyn Encodable; 3]>([
-            &self.auth_classical_signature,
-            &self.auth_pq_signature,
-            &self.pop,
-        ]);
+        f.extend::<[&dyn Encodable; 2]>([&self.auth_pq_signature, &self.pop]);
         keccak256(typed(SET_PQ_KEY_TX_TYPE, &f))
     }
 
@@ -729,10 +714,8 @@ impl SetPqKeyTx {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut f = self.unsigned();
-        f.extend::<[&dyn Encodable; 5]>([
-            &self.payer_classical_signature,
+        f.extend::<[&dyn Encodable; 3]>([
             &self.payer_pq_signature,
-            &self.auth_classical_signature,
             &self.auth_pq_signature,
             &self.pop,
         ]);
@@ -745,17 +728,15 @@ impl SetPqKeyTx {
         let alg_id: u8 = field(buf)?;
         let (pk_len, sig_len) = profile(alg_id)?;
         let pk_pq = exact(buf, pk_len, "public key length")?;
-        let (migration_nonce, activate_height, transition_mode) =
-            (field(buf)?, field(buf)?, field(buf)?);
+        let migration_nonce = field(buf)?;
         let payer_alg_id: u8 = field(buf)?;
         let hash_id = field(buf)?;
-        let payer_classical_signature = classical(buf)?;
         let payer_pq_signature = payer_signature(buf, payer_alg_id)?;
-        let auth_classical_signature = classical(buf)?;
-        let auth_pq_signature: Bytes = field(buf)?;
-        if auth_pq_signature.len() > MAX_SIGNATURE {
-            return Err(Error("authorization PQ signature length"));
-        }
+        let auth_pq_signature = checked_bytes(
+            buf,
+            |len| len <= MAX_SIGNATURE,
+            "authorization PQ signature length",
+        )?;
         Ok(Self {
             fees,
             payer,
@@ -763,13 +744,13 @@ impl SetPqKeyTx {
             alg_id,
             pk_pq,
             migration_nonce,
-            activate_height,
-            transition_mode,
+            activate_height: 0,
+            transition_mode: crate::SOLO,
             payer_alg_id,
             hash_id,
-            payer_classical_signature,
+            payer_classical_signature: Bytes::new(),
             payer_pq_signature,
-            auth_classical_signature,
+            auth_classical_signature: Bytes::new(),
             auth_pq_signature,
             pop: exact(buf, sig_len, "proof of possession length")?,
         })
@@ -819,11 +800,7 @@ impl CreatePqAccountTx {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut f = self.unsigned();
-        f.extend::<[&dyn Encodable; 3]>([
-            &self.payer_classical_signature,
-            &self.payer_pq_signature,
-            &self.pop,
-        ]);
+        f.extend::<[&dyn Encodable; 2]>([&self.payer_pq_signature, &self.pop]);
         typed(CREATE_PQ_ACCOUNT_TX_TYPE, &f)
     }
 
@@ -844,7 +821,7 @@ impl CreatePqAccountTx {
             initial_value,
             payer_alg_id,
             hash_id: field(buf)?,
-            payer_classical_signature: classical(buf)?,
+            payer_classical_signature: Bytes::new(),
             payer_pq_signature: payer_signature(buf, payer_alg_id)?,
             pop: exact(buf, sig_len, "proof of possession length")?,
         })
@@ -901,9 +878,7 @@ impl Tx {
                 &tx.pk_pq,
                 &tx.payer_alg_id,
                 &tx.hash_id,
-                &tx.payer_classical_signature,
                 &tx.payer_pq_signature,
-                &tx.auth_classical_signature,
                 &tx.auth_pq_signature,
                 &tx.pop,
             ]),
@@ -913,7 +888,6 @@ impl Tx {
                 &tx.pk_pq,
                 &tx.payer_alg_id,
                 &tx.hash_id,
-                &tx.payer_classical_signature,
                 &tx.payer_pq_signature,
                 &tx.pop,
             ]),
@@ -1007,12 +981,12 @@ mod tests {
             alg_id: alg,
             pk_pq: bytes(pk),
             migration_nonce: 2,
-            activate_height: 900,
+            activate_height: 0,
             transition_mode: SOLO,
-            payer_alg_id: 0,
-            payer_classical_signature: parity(1),
-            payer_pq_signature: Bytes::new(),
-            auth_classical_signature: parity(1),
+            payer_alg_id: alg,
+            payer_classical_signature: Bytes::new(),
+            payer_pq_signature: bytes(sig),
+            auth_classical_signature: Bytes::new(),
             auth_pq_signature: Bytes::new(),
             pop: bytes(sig),
         }
@@ -1051,11 +1025,10 @@ mod tests {
     #[test]
     fn relay_fields_and_signatures_follow_the_index() {
         // Neither the prototype leader's leaves nor the follower's leader
-        // hash is a field in the type 0x75 list.
+        // hash is a field in the type 0x76 list.
         let check = |tx: &PqAuthTx, proof: Bytes| {
             assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
             let mut fields = tx.unsigned();
-            fields.push(&tx.classical_signature);
             fields.push(&tx.pq_signature);
             fields.push(&proof);
             assert_eq!(
@@ -1074,9 +1047,10 @@ mod tests {
         tx.relay = Some(relay);
         assert_eq!(tx.encode()[0], PQ_RELAY_TX_TYPE);
         check(&tx, bytes(64));
-        tx.classical_signature = parity(0);
-        assert!(Tx::decode(&tx.encode()).is_err());
-        tx.classical_signature = Bytes::new();
+        let mut fields = tx.unsigned();
+        let extra = parity(0);
+        fields.extend::<[&dyn Encodable; 2]>([&extra, &tx.pq_signature]);
+        assert!(Tx::decode(&typed(tx.ty(), &fields)).is_err());
         tx.relay = Some(Relay { index: 1, ..relay });
         assert!(Tx::decode(&tx.encode()).is_err());
         tx.pq_signature = Bytes::new();
@@ -1214,6 +1188,28 @@ mod tests {
     }
 
     #[test]
+    fn batch_envelope_and_nonce_boundaries() {
+        let mut tx = batched(8, 2);
+        tx.fees.nonce = u64::MAX - 1;
+        tx.batch.as_mut().unwrap().first_nonce = u64::MAX - 2;
+        let raw = tx.encode();
+        assert_eq!(raw[0], 0x74);
+        assert_eq!(Tx::decode(&raw), Ok(Tx::Auth(tx.clone())));
+        for ty in [0x19, 0x73, 0x75, 0x77] {
+            let mut reserved = raw.clone();
+            reserved[0] = ty;
+            assert!(Tx::decode(&reserved).is_err());
+        }
+        tx.fees.nonce = u64::MAX;
+        assert_eq!(
+            Tx::decode(&tx.encode()),
+            Err(Error("nonce outside the batch"))
+        );
+        tx.batch.as_mut().unwrap().first_nonce += 1;
+        assert_eq!(Tx::decode(&tx.encode()), Err(Error("batch size")));
+    }
+
+    #[test]
     fn a_submitted_batch_round_trips() {
         let txs: Vec<Vec<u8>> = (7..10).map(|nonce| batched(nonce, 3).encode()).collect();
         let raw = encode_batch(&txs);
@@ -1261,7 +1257,7 @@ mod tests {
     /// `tx` decoded with its field `at` encoded as `bytes` instead.
     fn with(tx: &PqAuthTx, at: usize, bytes: &[u8]) -> Result<Tx> {
         let mut fields = tx.unsigned();
-        fields.extend::<[&dyn Encodable; 2]>([&tx.classical_signature, &tx.pq_signature]);
+        fields.push(&tx.pq_signature);
         let mut payload = Vec::new();
         for (i, field) in fields.iter().enumerate() {
             match i == at {
@@ -1300,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn an_authorization_list_holds_both_forms_of_tuple() {
+    fn an_authorization_list_holds_only_pq_tuples() {
         let bare = auth(ML_DSA_87);
         for alg in [ML_DSA_87, SLH_DSA_SHAKE_192F] {
             let tuple = pq_tuple(alg);
@@ -1309,8 +1305,9 @@ mod tests {
                 Authorization::Classical(classical_tuple()),
                 Authorization::Pq(tuple.clone()),
             ];
-            let raw = tx.encode();
-            assert_eq!(Tx::decode(&raw), Ok(Tx::Auth(tx.clone())));
+            assert!(Tx::decode(&tx.encode()).is_err());
+            tx.authorization_list.remove(0);
+            assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
             // Only the tuple a bound key signs adds to what the transaction
             // counts and pays for authentication, header included.
             let counted = alloy_rlp::encode(&tuple).len() as u64;
@@ -1395,8 +1392,7 @@ mod tests {
         let mut want = tx.clone();
         want.authorization_list = vec![Authorization::Pq(tuple.clone())];
         assert_eq!(with(&tx, 9, &entry(&pq)), Ok(Tx::Auth(want.clone())));
-        want.authorization_list = vec![Authorization::Classical(classical)];
-        assert_eq!(with(&tx, 9, &entry(&old)), Ok(Tx::Auth(want)));
+        assert!(with(&tx, 9, &entry(&old)).is_err());
 
         let wide = item(&(U256::from(u64::MAX) + U256::from(1)));
         let short = item(&bytes(19));
@@ -1482,19 +1478,24 @@ mod tests {
                 tx.pk_pq = bytes(len);
                 assert!(refused(Tx::Create(tx)));
             }
-            let mut tx = auth(alg);
-            tx.classical_signature = bytes(64);
-            assert!(refused(Tx::Auth(tx)));
-            for (signature, valid) in [(0, true), (1, true), (2, false), (27, false)] {
-                let mut tx = auth(alg);
-                tx.classical_signature = parity(signature);
-                assert_eq!(!refused(Tx::Auth(tx)), valid, "a parity of {signature}");
-                let mut tx = set_key(alg);
-                tx.auth_classical_signature = parity(signature);
-                assert_eq!(!refused(Tx::SetKey(tx)), valid, "a parity of {signature}");
+            for signature in [bytes(64), parity(0), parity(1), parity(2), parity(27)] {
+                let tx = auth(alg);
+                let mut fields = tx.unsigned();
+                fields.extend::<[&dyn Encodable; 2]>([&signature, &tx.pq_signature]);
+                assert!(Tx::decode(&typed(tx.ty(), &fields)).is_err());
+                let tx = set_key(alg);
+                let mut fields = tx.unsigned();
+                fields.extend::<[&dyn Encodable; 4]>([
+                    &tx.payer_pq_signature,
+                    &signature,
+                    &tx.auth_pq_signature,
+                    &tx.pop,
+                ]);
+                assert!(Tx::decode(&typed(SET_PQ_KEY_TX_TYPE, &fields)).is_err());
             }
             // A payer without a binding carries no PQ signature.
             let mut tx = set_key(alg);
+            tx.payer_alg_id = 0;
             tx.payer_pq_signature = bytes(lengths(ML_DSA_87).unwrap().1);
             assert!(refused(Tx::SetKey(tx)));
         }

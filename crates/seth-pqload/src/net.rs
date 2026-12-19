@@ -18,7 +18,7 @@ use seth_p2p::hot::Cert;
 use seth_pq::hot::Scheme;
 use seth_pq::root;
 use seth_sip5::state::{Binding, Params};
-use seth_sip5::{ML_DSA_65, NO_CUTOFF, REGISTRY, SOLO};
+use seth_sip5::{ML_DSA_65, REGISTRY, SOLO};
 
 use crate::{auth, flag, Account, Auth, Call, CHAIN_ID};
 use seth_pq::account::Key;
@@ -67,12 +67,19 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         .map_or(Ok(26000), |p| p.parse())
         .map_err(|_| "--base-port is not a port")?;
     let io = |e: std::io::Error| e.to_string();
-    let scheme = match flags.get("consensus").copied() {
-        None | Some("classical") => None,
-        Some(name) => {
+    let consensus = flags.get("consensus").copied().unwrap_or(match auth {
+        Auth::Classical => "classical",
+        Auth::Pq(_) => "mldsa65",
+    });
+    let scheme = match consensus {
+        "classical" => None,
+        name => {
             Some(Scheme::parse(name).ok_or_else(|| format!("--consensus {name} is not valid"))?)
         }
     };
+    if scheme.is_some() != matches!(auth, Auth::Pq(_)) {
+        return Err("Seth PQ requires both PQ accounts and a PQ committee".into());
+    }
     let fallback = flags
         .get("fallback-epoch")
         .map(|_| flag::<u64>(flags, "fallback-epoch"))
@@ -128,8 +135,8 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         // The load batches from the first block.
         autobahn["h_batch"] = 0.into();
     }
-    if let Some(name) = flags.get("consensus").filter(|_| scheme.is_some()) {
-        autobahn["pq_consensus"] = (*name).into();
+    if scheme.is_some() {
+        autobahn["pq_consensus"] = consensus.into();
         if let Some(epoch) = fallback {
             autobahn["pq_consensus_schedule"] = json!([[epoch, "shake192f"]]);
         }
@@ -206,7 +213,7 @@ fn write_autobahn_contents(
         Ok::<_, io::Error>(())
     };
     if let Auth::Pq(alg) = auth {
-        for (slot, value) in Params::genesis(0, NO_CUTOFF).allowing(alg).words() {
+        for (slot, value) in Params::genesis(0, 0).allowing(alg).words() {
             word(slot, value)?;
         }
     }

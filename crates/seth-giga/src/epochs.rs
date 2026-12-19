@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use alloy_primitives::{hex, keccak256, U256};
+use alloy_primitives::{hex, keccak256, Address, U256};
 
 use seth_executor::{Row, View};
 use seth_state_layout::flat;
@@ -306,7 +306,18 @@ const STAKING_SNAPSHOT_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
 /// or none when it is empty. It fails on more than [`MAX_VALIDATORS`]
 /// members or a repeated key.
 pub fn staking_weights(
+    storage: impl FnMut(U256) -> Result<U256, EpochError>,
+) -> Result<Vec<([u8; 32], u64)>, EpochError> {
+    #[cfg(feature = "pq")]
+    if seth_p2p::hot::enabled() {
+        return read_staking_weights(storage, Some(seth_p2p::hot::has_keys));
+    }
+    read_staking_weights(storage, None)
+}
+
+fn read_staking_weights(
     mut storage: impl FnMut(U256) -> Result<U256, EpochError>,
+    registered: Option<fn(&[u8; 32]) -> bool>,
 ) -> Result<Vec<([u8; 32], u64)>, EpochError> {
     let n = storage(STAKING_SNAPSHOT_SLOT)?.as_limbs()[0];
     if n > MAX_VALIDATORS as u64 {
@@ -314,14 +325,21 @@ pub fn staking_weights(
     }
     let data = U256::from_be_bytes(keccak256(STAKING_SNAPSHOT_SLOT.to_be_bytes::<32>()).0);
     let mut weights: Vec<([u8; 32], u64)> = Vec::with_capacity(n as usize);
+    let mut operators = std::collections::BTreeSet::new();
     for j in 0..n {
         let first = data.wrapping_add(U256::from(2 * j));
         let key = storage(first.wrapping_add(U256::from(1)))?.to_be_bytes::<32>();
-        let power = u64::from_be_bytes(
-            storage(first)?.to_be_bytes::<32>()[4..12]
-                .try_into()
-                .expect("8 bytes"),
-        );
+        let row = storage(first)?.to_be_bytes::<32>();
+        let power = u64::from_be_bytes(row[4..12].try_into().expect("8 bytes"));
+        if let Some(registered) = registered {
+            let operator = Address::from_slice(&row[12..]);
+            if operator.is_zero() || !operators.insert(operator) {
+                return Err(error("zero or duplicate operator in PQ staking snapshot"));
+            }
+            if !registered(&key) {
+                return Err(error("staking snapshot member has no registered PQ keys"));
+            }
+        }
         if weights.iter().any(|(k, _)| *k == key) {
             return Err(error(format!(
                 "duplicate consensus key {} in staking's epoch snapshot",
@@ -698,6 +716,54 @@ mod tests {
             .collect();
         StakingStore::new(slots).set_epoch_validators(&set);
         staking_weights(|slot| Ok(slots.0.get(&slot).copied().unwrap_or_default()))
+    }
+
+    #[test]
+    fn pq_snapshot_requires_unique_operators_and_registered_members() {
+        let mut slots = Slots::default();
+        let known = |key: &[u8; 32]| [1, 2].contains(&key[0]);
+        let mut set = [
+            BondedValidator {
+                operator: Address::repeat_byte(1),
+                consensus_pubkey: B256::repeat_byte(1),
+                power: 1,
+            },
+            BondedValidator {
+                operator: Address::repeat_byte(2),
+                consensus_pubkey: B256::repeat_byte(2),
+                power: 1,
+            },
+        ];
+        let read = |slots: &Slots| {
+            read_staking_weights(
+                |slot| Ok(slots.0.get(&slot).copied().unwrap_or_default()),
+                Some(known),
+            )
+        };
+        StakingStore::new(&mut slots).set_epoch_validators(&set);
+        assert_eq!(read(&slots).unwrap(), vec![([1; 32], 1), ([2; 32], 1)]);
+
+        set[1].operator = set[0].operator;
+        StakingStore::new(&mut slots).set_epoch_validators(&set);
+        assert!(read(&slots)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate operator"));
+
+        set[1].operator = Address::repeat_byte(2);
+        set[1].consensus_pubkey = set[0].consensus_pubkey;
+        StakingStore::new(&mut slots).set_epoch_validators(&set);
+        assert!(read(&slots)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate consensus key"));
+
+        set[1].consensus_pubkey = B256::repeat_byte(3);
+        StakingStore::new(&mut slots).set_epoch_validators(&set);
+        assert!(read(&slots)
+            .unwrap_err()
+            .to_string()
+            .contains("no registered PQ keys"));
     }
 
     #[test]

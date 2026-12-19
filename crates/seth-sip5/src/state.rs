@@ -18,9 +18,6 @@ pub fn implemented() -> impl Iterator<Item = u8> {
     SCHEMES.iter().map(|scheme| scheme.id)
 }
 
-const H_REG: u64 = 0;
-const H_Q: u64 = 1;
-const CUTOFF_NOTICE: u64 = 2;
 const DEPRECATE_NOTICE: u64 = 3;
 const MAX_AUTH_BYTES: u64 = 4;
 
@@ -32,6 +29,31 @@ const MAX_PROBES: u64 = 5;
 const ADMIN: u64 = 6;
 const ALLOWED: u64 = 7;
 const DEPRECATIONS: u64 = 0x100;
+
+pub const GRANT: u8 = 0xe0;
+
+pub fn grant_slot(address: Address) -> U256 {
+    keccak256([address.as_slice(), b"SEI_PQ_RELAY"].concat()).into()
+}
+
+pub fn grant_words(version: u32, terms: &[u8]) -> Option<[U256; 4]> {
+    let terms: &[u8; 101] = terms.try_into().ok()?;
+    if terms[48] > 1 {
+        return None;
+    }
+    let mut head = [0; 32];
+    head[..4].copy_from_slice(&version.to_be_bytes());
+    head[4..].copy_from_slice(&terms[..28]);
+    let mut call = [0; 32];
+    call[7..12].copy_from_slice(&terms[48..53]);
+    call[12..].copy_from_slice(&terms[28..48]);
+    Some([
+        U256::from_be_bytes(head),
+        U256::from_be_bytes(call),
+        U256::from_be_slice(&terms[53..85]),
+        U256::from_be_slice(&terms[85..]),
+    ])
+}
 
 /// The storage slots a binding of `alg` fills.
 pub const fn slots(alg: u8) -> u64 {
@@ -71,7 +93,7 @@ impl Params {
         Self {
             h_reg,
             h_q,
-            cutoff_notice: 100,
+            cutoff_notice: 0,
             deprecate_notice: 100,
             max_auth_bytes_per_block: GENESIS_AUTH_BYTES,
             max_create_probes: 8,
@@ -107,13 +129,10 @@ impl Params {
     /// Reads the parameters; a registry never written is [`Self::inactive`].
     pub fn read<E>(mut slot: impl FnMut(U256) -> Result<U256, E>) -> Result<Self, E> {
         let mut word = |n: u64| slot(U256::from(n));
-        let Some(h_reg) = word(H_REG)?.checked_sub(U256::from(1)) else {
-            return Ok(Self::inactive());
-        };
         let mut params = Self {
-            h_reg: h_reg.saturating_to(),
-            h_q: word(H_Q)?.saturating_to(),
-            cutoff_notice: word(CUTOFF_NOTICE)?.saturating_to(),
+            h_reg: 0,
+            h_q: 0,
+            cutoff_notice: 0,
             deprecate_notice: word(DEPRECATE_NOTICE)?.saturating_to(),
             max_auth_bytes_per_block: word(MAX_AUTH_BYTES)?.saturating_to(),
             max_create_probes: word(MAX_PROBES)?.saturating_to(),
@@ -127,16 +146,25 @@ impl Params {
                 params.deprecations.insert(alg, dep);
             }
         }
+        if params.allowed == 0
+            && params.deprecate_notice == 0
+            && params.max_auth_bytes_per_block == 0
+            && params.max_create_probes == 0
+            && params.admin == Address::ZERO
+            && params.deprecations.is_empty()
+        {
+            return Ok(Self::inactive());
+        }
         Ok(params)
     }
 
     /// The slots and words that store these parameters, for genesis and for
     /// a governance update.
     pub fn words(&self) -> Vec<(U256, U256)> {
+        if self == &Self::inactive() {
+            return Vec::new();
+        }
         let mut words = vec![
-            (H_REG, U256::from(self.h_reg) + U256::from(1)),
-            (H_Q, U256::from(self.h_q)),
-            (CUTOFF_NOTICE, U256::from(self.cutoff_notice)),
             (DEPRECATE_NOTICE, U256::from(self.deprecate_notice)),
             (MAX_AUTH_BYTES, U256::from(self.max_auth_bytes_per_block)),
             (MAX_PROBES, U256::from(self.max_create_probes)),
@@ -293,10 +321,13 @@ mod tests {
         let mut unwritten = Store::new();
         unwritten.extend(Params::inactive().words());
         assert_eq!(Params::read(read(&unwritten)), Ok(Params::inactive()));
-        let mut params = Params::genesis(0, NO_CUTOFF);
+        let mut params = Params::genesis(0, 0);
         params.admin = Address::repeat_byte(7);
         params.deprecations.insert(SLH_DSA_SHAKE_192F, 900);
         store.extend(params.words());
+        for slot in 0..3 {
+            store.insert(U256::from(slot), U256::MAX);
+        }
         assert_eq!(Params::read(read(&store)), Ok(params.clone()));
         assert_eq!(
             params.allowed,

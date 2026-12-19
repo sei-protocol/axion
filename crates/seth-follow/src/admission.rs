@@ -925,7 +925,7 @@ fn insufficient_funds(sender: Address, have: U256, want: U256) -> String {
 fn check_tx(tx: &DecodedTx, env: &Env) -> Result<(), String> {
     // Another package can enable SIP-5 decoding in the same Cargo build.
     #[cfg(not(feature = "pq"))]
-    if matches!(tx.tx_type(), 0x70..=0x75) {
+    if matches!(tx.tx_type(), 0x70..=0x76) {
         return Err(format!("{:?}", unsupported_type(0, tx)));
     }
     match seth_engine::check_tx(env, tx) {
@@ -1314,10 +1314,11 @@ mod tests {
     #[cfg(not(feature = "pq"))]
     #[test]
     fn classical_admission_refuses_a_sip5_batch_member() {
-        // Second member of a two-transaction ML-DSA-65 batch.
+        // Chapter 05's "batch transaction 1" vector.
         let raw = alloy_primitives::hex!(
-            "73f83c01010101830f4240940000000000000000000000000000000000000000"
-            "8080c0c0940707070707070707070707070707070707070707088002018080"
+            "74f84a830ae3f306843b9aca008477359400830186a094111111111111111111"
+            "11111111111111111111110184deadbeefc0c09449b66a8630f42d1dd135e1af"
+            "6186aa432137c7ea0905030180"
         );
         match seth_evm_tx::decode(&raw) {
             Err(e) => assert!(e.to_string().contains("--features pq"), "{e}"),

@@ -20,6 +20,7 @@ pub use endblock::end_block;
 pub use genesis::{
     add_genesis_validator, default_params, write_genesis, Genesis, GenesisValidator,
 };
+pub(crate) use methods::run_with_creation_policy;
 pub use methods::{required_gas, run};
 pub use storage::BondedValidator;
 

@@ -4770,6 +4770,7 @@ dependencies = [
  "seth-executor",
  "seth-gov",
  "seth-ordering",
+ "seth-p2p",
  "seth-state-layout",
  "seth-types",
  "sha2 0.10.9",
@@ -4804,6 +4805,8 @@ dependencies = [
 name = "seth-p2p"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
  "aws-lc-rs",
  "chacha20poly1305",
  "curve25519-dalek",

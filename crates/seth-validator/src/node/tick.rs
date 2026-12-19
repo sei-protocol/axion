@@ -161,7 +161,7 @@ impl Node {
             return Ok(None);
         };
         *available_since = Some(Instant::now());
-        let block = st.lanes.produce(payload).map_err(other)?;
+        let block = st.lanes.produce(payload, st.epoch.index).map_err(other)?;
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
         let n = header.and_then(|h| h.block_number).unwrap_or_default();
         st.unsynced = Some(n);

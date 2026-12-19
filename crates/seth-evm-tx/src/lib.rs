@@ -134,7 +134,7 @@ pub fn decode_with(
         });
     }
     #[cfg(not(feature = "pq"))]
-    if matches!(raw.first(), Some(0x70..=0x75)) {
+    if matches!(raw.first(), Some(0x70..=0x76)) {
         return Err(TxError::Rlp("SIP-5 requires --features pq".into()));
     }
     let envelope = envelope(raw)?;
@@ -467,7 +467,7 @@ mod tests {
     #[cfg(not(feature = "pq"))]
     #[test]
     fn sip5_types_are_disabled() {
-        for ty in 0x70..=0x75 {
+        for ty in 0x70..=0x76 {
             assert!(decode(&[ty])
                 .unwrap_err()
                 .to_string()

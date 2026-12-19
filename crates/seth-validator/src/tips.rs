@@ -240,7 +240,7 @@ mod tests {
             total_gas_estimated: Some(21_000),
         };
         let blocks: Vec<_> = (0..14)
-            .map(|_| held[0].produce(payload()).unwrap())
+            .map(|_| held[0].produce(payload(), 0).unwrap())
             .collect();
         let mut tips = SEEDS.map(|_| Tips::default());
         for (i, holds) in [14, 12, 5, 0].into_iter().enumerate() {

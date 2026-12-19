@@ -10,6 +10,7 @@ pq = [
     "dep:seth-sip5",
     "seth-evm-tx/pq",
     "seth-executor/pq",
+    "seth-giga/pq",
     "seth-rpc/pq",
     "seth-validator/pq",
     "seth-p2p/pq",

@@ -98,7 +98,7 @@ func DeriveAccount(seed string, shard, i int, tracked bool) (Account, error) {
 }""")
 replace("main.go", "func main() {", """func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--seth-pqload-adapter-version" {
-		fmt.Println("seth-pqload-mldsa65-v1")
+		fmt.Println("seth-pqload-mldsa65-v2")
 		return
 	}""")
 replace("main.go", "if err := logRunPlan(cfg); err != nil {", """if os.Getenv("SETH_PQLOAD_MLDSA65") == "1" {

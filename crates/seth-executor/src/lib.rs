@@ -370,16 +370,21 @@ impl Input<'_> {
 pub const REGISTRY: Address =
     alloy_primitives::address!("0000000000000000000000000000000000005105");
 
-/// Slot zero stores the registration height plus one, even for height zero.
-/// Check resumed state as well as genesis before starting a node.
+/// Check both the legacy activation marker and the Seth PQ allowed-scheme word.
+pub const PQ_REGISTRY_MARKERS: [[u8; 32]; 2] =
+    [[0; 32], U256::from_limbs([7, 0, 0, 0]).to_be_bytes()];
+
+/// Check resumed state as well as genesis before starting a classical node.
 pub fn require_classical_state(state: View<'_>) -> Result<(), BlockError> {
-    let height = state
-        .storage(&REGISTRY.into_array(), &[0; 32])
-        .map_err(|e| BlockError::Engine(seth_engine::EngineError::State(e)))?;
-    if height != [0; 32] {
-        return Err(BlockError::Internal(
-            "SIP-5 registry requires a build with --features pq".into(),
-        ));
+    for slot in PQ_REGISTRY_MARKERS {
+        let value = state
+            .storage(&REGISTRY.into_array(), &slot)
+            .map_err(|e| BlockError::Engine(seth_engine::EngineError::State(e)))?;
+        if value != [0; 32] {
+            return Err(BlockError::Internal(
+                "SIP-5 registry requires a build with --features pq".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -397,15 +402,15 @@ fn plan_input(
     let pre = WithAbsent { state, absent };
     #[cfg(not(feature = "pq"))]
     require_classical_state(state)?;
-    #[cfg(feature = "pq")]
-    let active = authorization::active(&pre, input.txs())?;
-    #[cfg(feature = "pq")]
-    let natives: &dyn Natives = &Registry::new(natives, active);
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
     let start = Overlay {
         base: &pre,
         changes: &begun,
     };
+    #[cfg(feature = "pq")]
+    let active = authorization::active(&start, input.txs())?;
+    #[cfg(feature = "pq")]
+    let natives: &dyn Natives = &Registry::new(natives, active);
     #[cfg(feature = "pq")]
     let mut auth = authorization::authorize(&mut input, &env, &start, chain.h_batch, active)?;
     #[cfg(not(feature = "pq"))]
@@ -553,7 +558,7 @@ fn validate_decoded(
     }
     if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
         #[cfg(feature = "pq")]
-        if matches!(tx.tx_type(), 0x70..=0x73 | seth_sip5::PQ_RELAY_TX_TYPE) {
+        if seth_sip5::is_transaction_type(tx.tx_type()) {
             return Ok(tx);
         }
         return Err(unsupported_type(index, &tx));

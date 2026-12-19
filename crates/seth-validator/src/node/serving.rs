@@ -239,6 +239,12 @@ impl Validator for Node {
                 let st = self.lock();
                 if st.unsynced != Some(number) {
                     if let Some(b) = st.lanes.block(&self.key, number) {
+                        #[cfg(feature = "pq")]
+                        if b.epoch_index.is_some_and(|signed| signed < st.epoch.index) {
+                            let mut st = st;
+                            let epoch = st.epoch.index;
+                            return Ok(st.lanes.resign_own_block(lane, number, epoch));
+                        }
                         return Ok(Some(b.clone()));
                     }
                     if st.lanes.next(&self.key).is_some_and(|n| number < n) {

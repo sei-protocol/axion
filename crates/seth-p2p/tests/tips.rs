@@ -16,6 +16,7 @@ const SEEDS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
 fn epoch() -> Epoch {
     let scheme = Scheme::MlDsa65;
     hot::install(
+        1,
         hot::Schedule::new(vec![(0, scheme)]).unwrap(),
         SEEDS.into_iter().flat_map(|seed| {
             [scheme, Scheme::Shake192f].map(|scheme| {

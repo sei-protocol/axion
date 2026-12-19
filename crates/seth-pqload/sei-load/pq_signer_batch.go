@@ -15,11 +15,21 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/sei-protocol/sei-load/types"
+	"go.opentelemetry.io/otel/metric"
 )
 
 const (
 	pqBatchType = 0x74
 	pqBatchTag  = 0x75
+)
+
+var (
+	pqBatchesFormed = must(meter.Int64Counter("pq_batches_formed",
+		metric.WithDescription("Newly signed chapter 05 batches"),
+		metric.WithUnit("{batches}")))
+	pqBatchMembers = must(meter.Int64Counter("pq_batch_members",
+		metric.WithDescription("Transactions in newly signed chapter 05 batches"),
+		metric.WithUnit("{transactions}")))
 )
 
 func pqBatchSize() (int, error) {
@@ -154,14 +164,14 @@ func (q *TxsQueue) pqBatch(head *types.LoadTx, maxSize int) []*types.LoadTx {
 	return txs
 }
 
-func (q *TxsQueue) pacePQBatch(head *types.LoadTx, maxSize int, allow func() bool) []*types.LoadTx {
+func (q *TxsQueue) pacePQBatch(ctx context.Context, head *types.LoadTx, maxSize int, wait func(context.Context) error) []*types.LoadTx {
 	unit := q.pqBatch(head, maxSize)
 	// A retry reuses the signed unit and its tail's original permits.
 	if head.SendAttempts != 0 {
 		return unit
 	}
 	for i := 1; i < len(unit); i++ {
-		if !allow() {
+		if err := wait(ctx); err != nil {
 			// Only the head was popped; the ungranted suffix stays queued.
 			return unit[:i]
 		}

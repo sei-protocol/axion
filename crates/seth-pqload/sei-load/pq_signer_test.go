@@ -240,7 +240,13 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 		size       int
 		sends      int
 		sameSender bool
-	}{{"single", 1, 1, false}, {"rpc-batched", 2, 24, false}, {"chapter-05-batched", 1, 6, true}} {
+		tps        rate.Limit
+	}{
+		{"single", 1, 1, false, rate.Inf},
+		{"rpc-batched", 2, 24, false, rate.Inf},
+		{"chapter-05-batched", 1, 6, true, rate.Inf},
+		{"chapter-05-batched-at-finite-rate", 1, 6, true, 10},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.sameSender {
 				t.Setenv("SETH_PQLOAD_AUTH", "mldsa44")
@@ -297,7 +303,7 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			cfg := &config.LoadConfig{ChainID: 713799, SeiChainID: "test-chain", Endpoints: []string{endpoint.URL}, Settings: &settings}
 			collector := stats.NewCollector()
 			tracker := stats.NewOutcomeTracker(cfg.SeiChainID, time.Minute, tc.sends, 1, collector)
-			sender := NewShardedSender(cfg, rate.NewLimiter(rate.Inf, 1), collector, tracker)
+			sender := NewShardedSender(cfg, rate.NewLimiter(tc.tps, 1), collector, tracker)
 			if tc.sameSender {
 				account := types.NewAccount(true)
 				for i := range tc.sends {
@@ -307,6 +313,7 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 				}
 			}
 			run := make(chan error, 2)
+			started := time.Now()
 			go func() { run <- tracker.Run(ctx, endpoint.URL) }()
 			go func() { run <- sender.Run(ctx) }()
 			defer func() {
@@ -325,6 +332,11 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			require.NoError(t, sender.Flush(ctx))
 			if tc.sameSender {
 				require.EqualValues(t, 2, chapterBatches.Load())
+			}
+			if tc.tps != rate.Inf {
+				minimum := time.Duration(float64(tc.sends-1) / float64(tc.tps) * float64(time.Second))
+				require.GreaterOrEqual(t, time.Since(started), minimum,
+					"each batch member must consume its own permit")
 			}
 			if tc.size > 1 {
 				require.Positive(t, fullBatches.Load(), "no two PQ envelopes shared a batch")
@@ -354,9 +366,9 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 	for _, granted := range []int{1, 2} {
 		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Duration(granted)*time.Second-time.Millisecond)
 			defer cancel()
-			limiter := rate.NewLimiter(1, granted)
+			limiter := rate.NewLimiter(1, 1)
 			queue := NewTxsQueue(3)
 			account := types.NewAccount(true)
 			for nonce := range uint64(3) {
@@ -366,8 +378,8 @@ func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 			head, err := queue.PopReady(ctx)
 			require.NoError(t, err)
 			started := time.Now()
-			unit := queue.pacePQBatch(head, 3, limiter.Allow)
-			require.Zero(t, time.Since(started), "the head must not wait for the next token")
+			unit := queue.pacePQBatch(ctx, head, 3, limiter.Wait)
+			require.Equal(t, time.Duration(granted-1)*time.Second, time.Since(started))
 			require.NoError(t, ctx.Err(), "the permitted prefix must proceed before the deadline")
 			require.Len(t, unit, granted)
 			require.Same(t, head, unit[0])
@@ -377,9 +389,9 @@ func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 				queue.Requeue(account.Address)
 				head, err = queue.PopReady(ctx)
 				require.NoError(t, err)
-				require.Equal(t, unit, queue.pacePQBatch(head, 3, func() bool {
-					t.Fatal("retry checked for a new tail permit")
-					return false
+				require.Equal(t, unit, queue.pacePQBatch(ctx, head, 3, func(context.Context) error {
+					t.Fatal("retry waited for a new tail permit")
+					return nil
 				}))
 			}
 			queue.PopSent(account.Address)
@@ -394,6 +406,31 @@ func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 			require.NoError(t, queue.WaitUntilEmpty(ctx))
 		})
 	}
+}
+
+func TestPQBatchCancelsPendingTailPermit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		limiter := rate.NewLimiter(1, 1)
+		queue := NewTxsQueue(2)
+		account := types.NewAccount(true)
+		for nonce := range uint64(2) {
+			require.NoError(t, queue.Push(ctx, unsignedLoadTx(account, nonce)))
+		}
+		require.NoError(t, limiter.Wait(ctx))
+		head, err := queue.PopReady(ctx)
+		require.NoError(t, err)
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+		started := time.Now()
+		require.Equal(t, []*types.LoadTx{head}, queue.pacePQBatch(ctx, head, 2, limiter.Wait))
+		require.Equal(t, 100*time.Millisecond, time.Since(started))
+		require.NoError(t, limiter.Wait(t.Context()))
+		require.Equal(t, time.Second, time.Since(started), "cancel must release the reserved permit")
+	})
 }
 
 var doneComparing = errors.New("finished comparing bodies")

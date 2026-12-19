@@ -20,11 +20,15 @@ replace("sender/sharded_sender.go", "signer := ethtypes.LatestSignerForChainID(s
 		return err
 	}""".strip())
 replace("sender/sharded_sender.go", """			g.Go(func() error {
-				// Sign the transaction.""", """			g.Go(func() error {
-				unit := []*types.LoadTx{tx}
-				if pqBatch > 1 && tx.Scenario.Sender.Tracked {
-					unit = ss.queue.pacePQBatch(tx, pqBatch, ss.limiter.Allow)
+				// Sign the transaction.""", """			unit := []*types.LoadTx{tx}
+			if pqBatch > 1 && tx.Scenario.Sender.Tracked {
+				// Pace the tail before the dispatch loop reserves the next head.
+				unit = ss.queue.pacePQBatch(ctx, tx, pqBatch, ss.limiter.Wait)
+				if err := ctx.Err(); err != nil {
+					return err
 				}
+			}
+			g.Go(func() error {
 				// Sign the transaction.""")
 replace("sender/sharded_sender.go", """					signedTx, err := ethtypes.SignTx(tx.EthTx, signer, tx.Scenario.Sender.PrivKey)
 					signing.Release(1)
@@ -42,6 +46,10 @@ replace("sender/sharded_sender.go", """					signedTx, err := ethtypes.SignTx(tx.
 					signing.Release(1)
 					if err != nil {
 						return fmt.Errorf("sign tx: %w", err)
+					}
+					if len(unit) > 1 {
+						pqBatchesFormed.Add(ctx, 1)
+						pqBatchMembers.Add(ctx, int64(len(unit)))
 					}""")
 replace("sender/sharded_sender.go", """				tx.SendAttempts++
 				if err := client.Send(ctx, tx); err != nil {""", """				for _, member := range unit {

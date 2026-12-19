@@ -65,8 +65,36 @@ replace("sender/sharded_sender.go", """				tx.SendAttempts++
 replace("sender/sharded_sender.go", "ss.inclusion.Submit(ctx, tx)", """for _, member := range unit {
 						ss.inclusion.Submit(ctx, member)
 					}""")
-replace("sender/sharded_sender.go", "ss.awaitNonceBeyond(ctx, client, addr, tx.EthTx.Nonce(), nonce)",
-        "ss.awaitNonceBeyond(ctx, client, addr, unit[len(unit)-1].EthTx.Nonce(), nonce)")
+replace("sender/sharded_sender.go", "nonce, err := ss.recoverNonce(ctx, client, addr)", """readNonce := client.Nonce
+					if len(unit) > 1 && !refused {
+						readNonce = client.executedNonce
+					}
+					nonce, err := ss.recoverNonce(ctx, readNonce, addr)""")
+replace("sender/sharded_sender.go", """if nonce, err = ss.awaitNonceBeyond(ctx, client, addr, tx.EthTx.Nonce(), nonce); err != nil {
+							return err
+						}""", """if nonce, err = ss.awaitNonceBeyond(ctx, readNonce, addr, unit[len(unit)-1].EthTx.Nonce(), nonce); err != nil {
+							return err
+						}
+						if len(unit) > 1 {
+							ss.reconcilePQBatch(ctx, addr, unit, nonce)
+						}""")
+replace("sender/sharded_sender.go", """func (ss *ShardedSender) getNonce(ctx context.Context, client *ethClient, addr common.Address) (uint64, error) {
+	delay""", """func (ss *ShardedSender) getNonce(ctx context.Context, client *ethClient, addr common.Address) (uint64, error) {
+	return ss.getNonceWith(ctx, client.Nonce, addr)
+}
+
+type nonceReader func(context.Context, common.Address) (uint64, error)
+
+func (ss *ShardedSender) getNonceWith(ctx context.Context, readNonce nonceReader, addr common.Address) (uint64, error) {
+	delay""")
+replace("sender/sharded_sender.go", "nonce, err := client.Nonce(ctx, addr)", "nonce, err := readNonce(ctx, addr)")
+replace("sender/sharded_sender.go", "recoverNonce(ctx context.Context, client *ethClient, addr common.Address)",
+        "recoverNonce(ctx context.Context, readNonce nonceReader, addr common.Address)")
+replace("sender/sharded_sender.go", "return ss.getNonce(ctx, client, addr)", "return ss.getNonceWith(ctx, readNonce, addr)")
+replace("sender/sharded_sender.go", "ctx context.Context, client *ethClient, addr common.Address, head, nonce uint64,",
+        "ctx context.Context, readNonce nonceReader, addr common.Address, head, nonce uint64,")
+replace("sender/sharded_sender.go", "if read, err := client.Nonce(ctx, addr); err == nil {",
+        "if read, err := readNonce(ctx, addr); err == nil {")
 replace("sender/txs_queue.go", """	delete(q.txs, an)
 	state.firstNonce += 1""", """	count := max(uint64(1), tx.PQBatchCount)
 	for i := range count {

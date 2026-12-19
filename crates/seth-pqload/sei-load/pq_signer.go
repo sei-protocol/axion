@@ -42,9 +42,10 @@ func pqSignerFromEnv() *pqSigner {
 		return &pqSigner{use44: true}
 	case "mldsa65":
 		return new(pqSigner)
-	}
-	if os.Getenv("SETH_PQLOAD_MLDSA65") == "1" {
-		return new(pqSigner)
+	case "":
+		if os.Getenv("SETH_PQLOAD_MLDSA65") == "1" {
+			return new(pqSigner)
+		}
 	}
 	return nil
 }

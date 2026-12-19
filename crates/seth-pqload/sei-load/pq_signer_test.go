@@ -176,9 +176,17 @@ func TestPQConfigChecksCLOBRuntime(t *testing.T) {
 }
 
 type pqTestRPC struct {
-	wire   chan common.Hash
-	heads  chan *ethtypes.Header
-	hashes atomic.Pointer[[]common.Hash]
+	wire         chan common.Hash
+	heads        chan *ethtypes.Header
+	hashes       atomic.Pointer[[]common.Hash]
+	partialBatch bool
+}
+
+func (p *pqTestRPC) GetTransactionCount(_ common.Address, block string) hexutil.Uint64 {
+	if block == "latest" {
+		return 1
+	}
+	return 3
 }
 
 func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
@@ -192,6 +200,9 @@ func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 				return common.Hash{}, fmt.Errorf("expected chapter 05 batch member")
 			}
 			p.wire <- crypto.Keccak256Hash(member)
+		}
+		if p.partialBatch {
+			return common.Hash{}, errors.New("lost batch response")
 		}
 		return crypto.Keccak256Hash(members[0]), nil
 	}
@@ -241,11 +252,13 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 		sends      int
 		sameSender bool
 		tps        rate.Limit
+		partial    bool
 	}{
-		{"single", 1, 1, false, rate.Inf},
-		{"rpc-batched", 2, 24, false, rate.Inf},
-		{"chapter-05-batched", 1, 6, true, rate.Inf},
-		{"chapter-05-batched-at-finite-rate", 1, 6, true, 10},
+		{"single", 1, 1, false, rate.Inf, false},
+		{"rpc-batched", 2, 24, false, rate.Inf, false},
+		{"chapter-05-batched", 1, 6, true, rate.Inf, false},
+		{"chapter-05-batched-at-finite-rate", 1, 6, true, 10, false},
+		{"chapter-05-partially-executed", 1, 3, true, rate.Inf, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.sameSender {
@@ -254,7 +267,11 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			api := &pqTestRPC{wire: make(chan common.Hash, tc.sends), heads: make(chan *ethtypes.Header, 2)}
+			if tc.partial {
+				shortenNonceSettle(t)
+			}
+			api := &pqTestRPC{wire: make(chan common.Hash, tc.sends), heads: make(chan *ethtypes.Header, 2),
+				partialBatch: tc.partial}
 			var requests, fullBatches, chapterBatches atomic.Int64
 			server := rpc.NewServer()
 			defer server.Stop()
@@ -304,11 +321,16 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			collector := stats.NewCollector()
 			tracker := stats.NewOutcomeTracker(cfg.SeiChainID, time.Minute, tc.sends, 1, collector)
 			sender := NewShardedSender(cfg, rate.NewLimiter(tc.tps, 1), collector, tracker)
+			var account types.Account
+			var discarded []uint64
 			if tc.sameSender {
-				account := types.NewAccount(true)
+				account = types.NewAccount(true)
 				for i := range tc.sends {
 					tx := unsignedLoadTx(account, uint64(i))
 					tx.Scenario.Operation = "transfer"
+					if tc.partial {
+						tx.Scenario.OnDiscard = func() { discarded = append(discarded, uint64(i)) }
+					}
 					require.NoError(t, sender.Send(ctx, tx))
 				}
 			}
@@ -331,7 +353,11 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			}
 			require.NoError(t, sender.Flush(ctx))
 			if tc.sameSender {
-				require.EqualValues(t, 2, chapterBatches.Load())
+				require.EqualValues(t, tc.sends/3, chapterBatches.Load())
+			}
+			if tc.partial {
+				require.Equal(t, []uint64{2, 1}, discarded)
+				require.EqualValues(t, 1, sender.Nonce(account))
 			}
 			if tc.tps != rate.Inf {
 				minimum := time.Duration(float64(tc.sends-1) / float64(tc.tps) * float64(time.Second))
@@ -353,14 +379,26 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 					t.Fatal("missing PQ envelope on RPC")
 				}
 			}
+			if tc.partial {
+				hashes = hashes[:1]
+			}
 			api.hashes.Store(&hashes)
-			require.Eventually(t, func() bool { return tracker.Summary().InflightAtShutdown == uint64(tc.sends) }, time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return tracker.Summary().InflightAtShutdown == uint64(len(hashes)) }, time.Second, time.Millisecond)
 			for _, n := range []int64{1, 2} {
 				api.heads <- &ethtypes.Header{Number: big.NewInt(n), Difficulty: big.NewInt(0)}
 			}
-			require.Eventually(t, func() bool { return tracker.Summary().Included == uint64(tc.sends) }, time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return tracker.Summary().Included == uint64(len(hashes)) }, time.Second, time.Millisecond)
 		})
 	}
+}
+
+func TestPQAuthDoesNotFallBackForUnsupportedValue(t *testing.T) {
+	t.Setenv("SETH_PQLOAD_MLDSA65", "1")
+	t.Setenv("SETH_PQLOAD_AUTH", "")
+	require.NotNil(t, pqSignerFromEnv())
+	t.Setenv("SETH_PQLOAD_AUTH", "unsupported")
+	require.Nil(t, pqSignerFromEnv())
+	require.EqualError(t, CheckPQConfig(t.Context(), nil), `unsupported PQ authorization "unsupported"`)
 }
 
 func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {

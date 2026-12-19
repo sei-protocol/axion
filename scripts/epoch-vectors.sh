@@ -2,7 +2,7 @@
 set -eu
 src=$1/vectors
 dst=$2/vectors
-cp "$src"/{02-epoch-registry,02-genesis-autobahn,02-road-parent,03-*,04-state-sync,05-pq-*}.json "$dst/"
+cp "$src"/{02-epoch-registry,02-genesis-autobahn,02-road-parent,03-*,04-state-sync,05-*}.json "$dst/"
 
 # Keep the pinned challenge format until its wire port.
 jq -es '

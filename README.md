@@ -214,16 +214,13 @@ RUSTFLAGS="-C force-frame-pointers=yes" CFLAGS="-fno-omit-frame-pointer" cargo b
 
 ## Testing
 
-The tests use the [Sei specification](https://github.com/sei-protocol/specs) revisions pinned in [CI](.github/workflows/ci.yml). Epochs, state sync, state transitions and SIP-5 blocks use a newer revision than the wire messages. From a Seth checkout with a sibling specs clone, assemble the vectors without changing either checkout:
+The tests use the [Sei specification](https://github.com/sei-protocol/specs) revision pinned in [CI](.github/workflows/ci.yml). From a Seth checkout with a sibling specs clone, load the vectors without changing either checkout:
 
 ```sh
 export SPECS_DIR=$(mktemp -d)
-git -C ../specs archive 528c598537216ed21434cee64752f85c52635e5e vectors | tar -x -C "$SPECS_DIR"
-transition=$(mktemp -d)
-git -C ../specs archive ce9e2b45432342eb23e91ca2f3a861d2c23433c4 vectors | tar -x -C "$transition"
-bash scripts/epoch-vectors.sh "$transition" "$SPECS_DIR"
+git -C ../specs archive 89683db3482747e3515b0c8f0b8d4b93eb500026 vectors | tar -x -C "$SPECS_DIR"
 cargo test --workspace
-scripts/conformance.sh
+scripts/conformance.sh --features pq
 ```
 
 CI also runs the tests with `cargo nextest`, runs the crash tests, checks dependencies with `cargo deny`, and builds for aarch64.

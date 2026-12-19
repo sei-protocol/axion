@@ -18,7 +18,7 @@ use seth_p2p::hot::Cert;
 use seth_pq::hot::Scheme;
 use seth_pq::root;
 use seth_sip5::state::{Binding, Params};
-use seth_sip5::{ML_DSA_65, REGISTRY, SOLO};
+use seth_sip5::{ML_DSA_44, ML_DSA_65, REGISTRY, SOLO};
 
 use crate::{auth, flag, Account, Auth, Call, CHAIN_ID};
 use seth_pq::account::Key;
@@ -46,8 +46,9 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let accounts: u64 = flag(flags, "accounts")?;
     let (auth, auth_name) = auth(flags, None)?;
     let account_seed = flags.get("account-seed").copied();
-    if account_seed.is_some() && !matches!(auth, Auth::Classical | Auth::Pq(ML_DSA_65)) {
-        return Err("--account-seed supports only --auth classical or mldsa65".into());
+    if account_seed.is_some() && !matches!(auth, Auth::Classical | Auth::Pq(ML_DSA_44 | ML_DSA_65))
+    {
+        return Err("--account-seed supports only --auth classical, mldsa44, or mldsa65".into());
     }
     let account_shards = flags
         .get("account-shards")
@@ -156,8 +157,8 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     fs::write(dir.join("genesis.json"), genesis.to_string()).map_err(io)?;
     let mut costs = calibration(auth);
     costs["auth"] = auth_name.into();
-    if let Some(seed) = account_seed {
-        costs["account_seed"] = seed.into();
+    if account_seed.is_some() {
+        costs["seeded_accounts"] = true.into();
     }
     fs::write(dir.join("calibration.json"), costs.to_string()).map_err(io)
 }
@@ -347,7 +348,7 @@ mod tests {
             flags.insert("auth", auth);
             assert_eq!(
                 write(&flags).unwrap_err(),
-                "--account-seed supports only --auth classical or mldsa65"
+                "--account-seed supports only --auth classical, mldsa44, or mldsa65"
             );
             assert!(!dir.path().join("autobahn.json").exists());
         }
@@ -376,6 +377,12 @@ mod tests {
 
     #[test]
     fn seeded_genesis_funds_each_shard_and_binds_only_senders() {
+        for scheme in ["mldsa44", "mldsa65"] {
+            check_seeded_genesis(scheme);
+        }
+    }
+
+    fn check_seeded_genesis(scheme: &str) {
         let dir = tempfile::tempdir().unwrap();
         let flags = HashMap::from([
             ("dir", dir.path().to_str().unwrap()),
@@ -383,13 +390,15 @@ mod tests {
             ("accounts", "2"),
             ("account-seed", "parity-test"),
             ("account-shards", "2"),
-            ("auth", "mldsa65"),
+            ("auth", scheme),
         ]);
         write(&flags).unwrap();
         let calibration: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("calibration.json")).unwrap())
                 .unwrap();
-        assert_eq!(calibration["account_seed"], "parity-test");
+        assert_eq!(calibration["seeded_accounts"], true);
+        assert!(calibration.get("account_seed").is_none());
+        assert!(!calibration.to_string().contains("parity-test"));
         let run_flags = HashMap::from([
             ("dir", dir.path().to_str().unwrap()),
             ("workload", "noop"),

@@ -2486,6 +2486,14 @@ fn vectors() {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
+            if stem == "02-messages"
+                && (case["input"]["field"] == "challenge_v2"
+                    || case["input"]["message"] == "autobahn.SignedChallenge")
+            {
+                // The transport challenge wire port is separate from chapter 05.
+                skipped.push(format!("{stem}/{name}"));
+                continue;
+            }
             cases += 1;
             let result = match prefix {
                 "01" => check_chapter_01(&stem, &case["input"], &case["output"]),

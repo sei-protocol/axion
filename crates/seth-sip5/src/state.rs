@@ -306,7 +306,7 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
-    use crate::{ML_DSA_65, ML_DSA_87, RETIRED, SLH_DSA_SHAKE_192F};
+    use crate::{ML_DSA_44, ML_DSA_65, ML_DSA_87, RETIRED, SLH_DSA_SHAKE_192F};
 
     type Store = HashMap<U256, U256>;
 
@@ -334,6 +334,7 @@ mod tests {
             (1u64 << ML_DSA_65) | (1u64 << SLH_DSA_SHAKE_192F)
         );
         assert!(params.allowed(ML_DSA_65) && params.allowed(SLH_DSA_SHAKE_192F));
+        assert!(!params.allowed(ML_DSA_44));
         assert!(!params.allowed(ML_DSA_87));
         assert!(params.accepts_new(ML_DSA_65) && !params.accepts_new(SLH_DSA_SHAKE_192F));
         assert!(!params.disabled(SLH_DSA_SHAKE_192F, 899));
@@ -344,8 +345,9 @@ mod tests {
             params.allowed |= 1u64 << alg;
             assert!(!params.allowed(alg) && params.disabled(alg, 0));
         }
-        let params = params.allowing(ML_DSA_87);
+        let params = params.allowing(ML_DSA_87).allowing(ML_DSA_44);
         assert!(params.accepts_new(ML_DSA_87) && params.allowed(ML_DSA_65));
+        assert!(params.accepts_new(ML_DSA_44));
         store.extend(params.words());
         assert_eq!(Params::read(read(&store)), Ok(params));
     }

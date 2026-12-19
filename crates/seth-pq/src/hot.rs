@@ -3,17 +3,20 @@
 //! head of the signed message instead: `len(tag) || tag || msg`.
 
 use crate::account::{
-    self, ML_DSA_65 as ML_DSA_65_ID, ML_DSA_87 as ML_DSA_87_ID, SLH_DSA_SHAKE_192F,
+    self, ML_DSA_44 as ML_DSA_44_ID, ML_DSA_65 as ML_DSA_65_ID, ML_DSA_87 as ML_DSA_87_ID,
+    SLH_DSA_SHAKE_192F,
 };
 use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey};
 use aws_lc_rs::signature::{
-    PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
+    PqdsaKeyPair, ML_DSA_44, ML_DSA_44_SIGNING, ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87,
+    ML_DSA_87_SIGNING,
 };
 
 /// The byte is the same scheme ID as for accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Scheme {
+    MlDsa44 = ML_DSA_44_ID,
     MlDsa65 = ML_DSA_65_ID,
     MlDsa87 = ML_DSA_87_ID,
     Shake192f = SLH_DSA_SHAKE_192F,
@@ -22,6 +25,7 @@ pub enum Scheme {
 impl Scheme {
     pub fn from_id(id: u8) -> Option<Self> {
         match id {
+            ML_DSA_44_ID => Some(Self::MlDsa44),
             ML_DSA_65_ID => Some(Self::MlDsa65),
             ML_DSA_87_ID => Some(Self::MlDsa87),
             SLH_DSA_SHAKE_192F => Some(Self::Shake192f),
@@ -31,6 +35,7 @@ impl Scheme {
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "mldsa44" => Some(Self::MlDsa44),
             "mldsa65" => Some(Self::MlDsa65),
             "mldsa87" => Some(Self::MlDsa87),
             "shake192f" => Some(Self::Shake192f),
@@ -63,6 +68,7 @@ enum Signing {
 impl Key {
     pub fn from_seed(scheme: Scheme, seed: &[u8; 32]) -> Self {
         let algorithm = match scheme {
+            Scheme::MlDsa44 => &ML_DSA_44_SIGNING,
             Scheme::MlDsa65 => &ML_DSA_65_SIGNING,
             Scheme::MlDsa87 => &ML_DSA_87_SIGNING,
             Scheme::Shake192f => {
@@ -132,6 +138,7 @@ impl Public {
             return None;
         }
         let parsed = match scheme {
+            Scheme::MlDsa44 => Verification::Ml(ParsedPublicKey::new(&ML_DSA_44, bytes).ok()?),
             Scheme::MlDsa65 => Verification::Ml(ParsedPublicKey::new(&ML_DSA_65, bytes).ok()?),
             Scheme::MlDsa87 => Verification::Ml(ParsedPublicKey::new(&ML_DSA_87, bytes).ok()?),
             Scheme::Shake192f => Verification::Slh(bytes.try_into().ok()?),
@@ -177,7 +184,12 @@ mod tests {
 
     #[test]
     fn signs_under_a_tag_at_the_exact_lengths() {
-        for scheme in [Scheme::MlDsa65, Scheme::MlDsa87, Scheme::Shake192f] {
+        for scheme in [
+            Scheme::MlDsa44,
+            Scheme::MlDsa65,
+            Scheme::MlDsa87,
+            Scheme::Shake192f,
+        ] {
             let key = Key::from_seed(scheme, &[1; 32]);
             let public = Public::new(scheme, &key.public()).unwrap();
             let sig = key.sign(b"tag", b"msg");
@@ -197,9 +209,7 @@ mod tests {
             assert!(Public::new(scheme, &key.public()[1..]).is_none());
             assert_eq!(Scheme::from_id(scheme as u8), Some(scheme));
         }
-        for id in [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0c, 0x44, 0x65, 0x87,
-        ] {
+        for id in account::RETIRED.into_iter().chain([0x44, 0x65, 0x87]) {
             assert_eq!(Scheme::from_id(id), None);
         }
     }

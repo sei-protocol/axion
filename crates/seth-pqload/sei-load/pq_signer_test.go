@@ -183,7 +183,7 @@ type pqTestRPC struct {
 }
 
 func (p *pqTestRPC) GetTransactionCount(_ common.Address, block string) hexutil.Uint64 {
-	if block == "latest" || p.partialBatch {
+	if block == "latest" {
 		return 1
 	}
 	return 3
@@ -406,6 +406,13 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 				api.heads <- &ethtypes.Header{Number: big.NewInt(3), Difficulty: big.NewInt(0)}
 			}
 			require.Eventually(t, func() bool { return tracker.Summary().Included == uint64(len(hashes)) }, time.Second, time.Millisecond)
+			if tc.partial {
+				require.Eventually(t, func() bool {
+					sender.queue.mu.Lock()
+					defer sender.queue.mu.Unlock()
+					return sender.queue.byAddr[account.Address].ambiguousBatch == nil
+				}, time.Second, time.Millisecond)
+			}
 		})
 	}
 }
@@ -417,6 +424,38 @@ func TestPQAuthDoesNotFallBackForUnsupportedValue(t *testing.T) {
 	t.Setenv("SETH_PQLOAD_AUTH", "unsupported")
 	require.Nil(t, pqSignerFromEnv())
 	require.EqualError(t, CheckPQConfig(t.Context(), nil), `unsupported PQ authorization "unsupported"`)
+}
+
+func TestPQBatchRecoveryUsesPendingNonce(t *testing.T) {
+	for _, pending := range []uint64{0, 1} {
+		t.Run(fmt.Sprint(pending), func(t *testing.T) {
+			queue := NewTxsQueue(4)
+			account := types.NewAccount(true)
+			addr := account.Address
+			ctx := t.Context()
+			for i := range uint64(4) {
+				require.NoError(t, queue.Push(ctx, unsignedLoadTx(account, i)))
+			}
+			head, err := queue.PopReady(ctx)
+			require.NoError(t, err)
+			unit := queue.pqBatch(head, 3)
+			head.PQBatchCount = uint64(len(unit))
+			queue.trackAmbiguousPQBatch(addr, unit)
+			queue.PopSent(addr)
+			next, err := queue.PopReady(ctx)
+			require.NoError(t, err)
+			require.EqualValues(t, 3, next.EthTx.Nonce())
+			queue.reset(addr, pending, true, true)
+			require.Equal(t, pending, queue.Nonce(account))
+			replacement := unsignedLoadTx(account, pending)
+			require.NoError(t, queue.Push(ctx, replacement))
+			resumed, err := queue.PopReady(ctx)
+			require.NoError(t, err)
+			require.Same(t, replacement, resumed)
+			queue.Reset(addr, pending, true)
+			require.Equal(t, pending, queue.Nonce(account))
+		})
+	}
 }
 
 func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
@@ -617,6 +656,16 @@ func TestPQSignsPinnedGeneratorBodies(t *testing.T) {
 }
 
 func TestPQBatchParityVector(t *testing.T) {
+	t.Run("mldsa44", func(t *testing.T) {
+		writePQBatchParityVector(t, pqSigner{use44: true}, os.Getenv("PQLOAD_TEST_BATCH_VECTOR"))
+	})
+	t.Run("mldsa65", func(t *testing.T) {
+		writePQBatchParityVector(t, pqSigner{}, os.Getenv("PQLOAD_TEST_BATCH_VECTOR_65"))
+	})
+}
+
+func writePQBatchParityVector(t *testing.T, signer pqSigner, path string) {
+	t.Helper()
 	chainID := big.NewInt(713799)
 	account, err := types.DeriveAccount("parity-test", 0, 1, true)
 	require.NoError(t, err)
@@ -636,10 +685,9 @@ func TestPQBatchParityVector(t *testing.T) {
 		require.NoError(t, err)
 		classical = append(classical, raw)
 	}
-	signer := pqSigner{use44: true}
 	require.NoError(t, signer.signBatch(members, chainID))
 	require.EqualValues(t, len(members), members[0].PQBatchCount)
-	if path := os.Getenv("PQLOAD_TEST_BATCH_VECTOR"); path != "" {
+	if path != "" {
 		file, err := os.Create(path)
 		require.NoError(t, err)
 		for _, raw := range classical {

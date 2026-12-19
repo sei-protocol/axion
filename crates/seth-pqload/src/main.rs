@@ -393,7 +393,16 @@ mod tests {
 
     #[test]
     fn pinned_sei_load_batch_matches_the_engine_bodies_and_signature() {
-        let mut lines = include_str!("../sei-load/parity-batch-44.txt").lines();
+        for (alg, fixture) in [
+            (ML_DSA_44, include_str!("../sei-load/parity-batch-44.txt")),
+            (ML_DSA_65, include_str!("../sei-load/parity-batch-65.txt")),
+        ] {
+            check_pinned_sei_load_batch(alg, fixture);
+        }
+    }
+
+    fn check_pinned_sei_load_batch(alg: u8, fixture: &str) {
+        let mut lines = fixture.lines();
         let classical: Vec<_> = lines
             .by_ref()
             .take(3)
@@ -403,11 +412,11 @@ mod tests {
         assert!(lines.next().is_none());
         let members = seth_sip5::tx::decode_batch(&batch).unwrap();
         assert_eq!(members.len(), classical.len());
-        let account = Account::sei_load("parity-test", 0, 1, Auth::Pq(ML_DSA_44));
+        let account = Account::sei_load("parity-test", 0, 1, Auth::Pq(alg));
         let (_, public) = account.public().unwrap();
-        let params = seth_sip5::state::Params::genesis(0, 0).allowing(ML_DSA_44);
+        let params = seth_sip5::state::Params::genesis(0, 0).allowing(alg);
         let binding = seth_sip5::state::Binding {
-            alg: ML_DSA_44,
+            alg,
             transition_mode: seth_sip5::SOLO,
             migration_nonce: 0,
             activate_height: 0,

@@ -20,8 +20,10 @@ python3 "$adapter/patch.py"
 gofmt -w sender/{eth_client,sharded_sender,txs_queue,pq_signer*}.go types/scenario.go stats/outcome_tracker.go
 PQLOAD_TEST_VECTORS="$PWD/generated-parity-vectors.txt" \
     PQLOAD_TEST_VECTORS_44="$PWD/generated-parity-vectors-44.txt" \
-    PQLOAD_TEST_BATCH_VECTOR="$PWD/generated-parity-batch-44.txt" go test -count=1 ./sender ./stats
+    PQLOAD_TEST_BATCH_VECTOR="$PWD/generated-parity-batch-44.txt" \
+    PQLOAD_TEST_BATCH_VECTOR_65="$PWD/generated-parity-batch-65.txt" go test -count=1 ./sender ./stats
 cmp generated-parity-vectors.txt "$adapter/parity-vectors.txt"
 cmp generated-parity-vectors-44.txt "$adapter/parity-vectors-44.txt"
 cmp generated-parity-batch-44.txt "$adapter/parity-batch-44.txt"
+cmp generated-parity-batch-65.txt "$adapter/parity-batch-65.txt"
 go build -o seiload-pq .

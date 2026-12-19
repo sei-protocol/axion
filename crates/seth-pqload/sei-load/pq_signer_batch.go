@@ -179,13 +179,50 @@ func (q *TxsQueue) pacePQBatch(ctx context.Context, head *types.LoadTx, maxSize 
 	return unit
 }
 
-func (q *TxsQueue) popAmbiguousPQBatch(addr common.Address, end uint64) {
+type ambiguousPQBatch struct {
+	first, end uint64
+	missing    int
+}
+
+func (q *TxsQueue) trackAmbiguousPQBatch(addr common.Address, members []*types.LoadTx) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	state := q.byAddr[addr]
-	// Expiry is not proof that pending transactions cannot still execute.
-	state.ambiguousBatchEnd = max(state.ambiguousBatchEnd, end)
-	q.popHead(addr)
+	batch := &ambiguousPQBatch{
+		first: members[0].EthTx.Nonce(), end: members[len(members)-1].EthTx.Nonce() + 1,
+		missing: len(members),
+	}
+	// Receipts for every member of the newest batch also prove the sequence
+	// through any earlier ambiguous batches was consumed.
+	state.ambiguousBatch = batch
+	for _, tx := range members {
+		tx.OnPQIncluded = func() {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			if state.ambiguousBatch == batch {
+				batch.missing--
+				if batch.missing == 0 {
+					state.ambiguousBatch = nil
+				}
+			}
+		}
+	}
+}
+
+func (s *accState) recoverPQNonce(nonce uint64, pendingKnown bool) uint64 {
+	batch := s.ambiguousBatch
+	if batch == nil {
+		return nonce
+	}
+	if !pendingKnown {
+		return max(nonce, batch.end)
+	}
+	if nonce <= batch.first {
+		s.ambiguousBatch = nil
+	} else {
+		batch.end = min(batch.end, nonce)
+	}
+	return nonce
 }
 
 func (c *ethClient) sendPQBatch(ctx context.Context, txs []*types.LoadTx) error {

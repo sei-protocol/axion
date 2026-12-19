@@ -160,7 +160,9 @@ impl Net {
         let calibration = std::fs::read_to_string(format!("{dir}/calibration.json"))
             .map_err(|e| e.to_string())?;
         let calibration: Value = serde_json::from_str(&calibration).map_err(|e| e.to_string())?;
-        if calibration.get("account_seed").is_some() {
+        if calibration["seeded_accounts"].as_bool() == Some(true)
+            || calibration.get("account_seed").is_some()
+        {
             return Err(
                 "seth-pqload run does not support seeded genesis directories; use seth-pqload sei-load"
                     .into(),

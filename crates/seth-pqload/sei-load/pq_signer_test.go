@@ -354,9 +354,9 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 	for _, granted := range []int{1, 2} {
 		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Duration(granted)*time.Second-time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			limiter := rate.NewLimiter(1, 1)
+			limiter := rate.NewLimiter(1, granted)
 			queue := NewTxsQueue(3)
 			account := types.NewAccount(true)
 			for nonce := range uint64(3) {
@@ -365,7 +365,9 @@ func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 			require.NoError(t, limiter.Wait(ctx))
 			head, err := queue.PopReady(ctx)
 			require.NoError(t, err)
-			unit := queue.pacePQBatch(ctx, head, 3, limiter.Wait)
+			started := time.Now()
+			unit := queue.pacePQBatch(head, 3, limiter.Allow)
+			require.Zero(t, time.Since(started), "the head must not wait for the next token")
 			require.NoError(t, ctx.Err(), "the permitted prefix must proceed before the deadline")
 			require.Len(t, unit, granted)
 			require.Same(t, head, unit[0])
@@ -375,9 +377,9 @@ func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
 				queue.Requeue(account.Address)
 				head, err = queue.PopReady(ctx)
 				require.NoError(t, err)
-				require.Equal(t, unit, queue.pacePQBatch(ctx, head, 3, func(context.Context) error {
-					t.Fatal("retry waited on a signed tail member")
-					return nil
+				require.Equal(t, unit, queue.pacePQBatch(head, 3, func() bool {
+					t.Fatal("retry checked for a new tail permit")
+					return false
 				}))
 			}
 			queue.PopSent(account.Address)

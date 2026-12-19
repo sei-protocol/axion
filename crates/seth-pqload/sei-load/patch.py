@@ -23,7 +23,7 @@ replace("sender/sharded_sender.go", """			g.Go(func() error {
 				// Sign the transaction.""", """			g.Go(func() error {
 				unit := []*types.LoadTx{tx}
 				if pqBatch > 1 && tx.Scenario.Sender.Tracked {
-					unit = ss.queue.pacePQBatch(ctx, tx, pqBatch, ss.limiter.Wait)
+					unit = ss.queue.pacePQBatch(tx, pqBatch, ss.limiter.Allow)
 				}
 				// Sign the transaction.""")
 replace("sender/sharded_sender.go", """					signedTx, err := ethtypes.SignTx(tx.EthTx, signer, tx.Scenario.Sender.PrivKey)

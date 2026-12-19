@@ -157,8 +157,8 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     fs::write(dir.join("genesis.json"), genesis.to_string()).map_err(io)?;
     let mut costs = calibration(auth);
     costs["auth"] = auth_name.into();
-    if let Some(seed) = account_seed {
-        costs["account_seed"] = seed.into();
+    if account_seed.is_some() {
+        costs["seeded_accounts"] = true.into();
     }
     fs::write(dir.join("calibration.json"), costs.to_string()).map_err(io)
 }
@@ -396,7 +396,9 @@ mod tests {
         let calibration: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("calibration.json")).unwrap())
                 .unwrap();
-        assert_eq!(calibration["account_seed"], "parity-test");
+        assert_eq!(calibration["seeded_accounts"], true);
+        assert!(calibration.get("account_seed").is_none());
+        assert!(!calibration.to_string().contains("parity-test"));
         let run_flags = HashMap::from([
             ("dir", dir.path().to_str().unwrap()),
             ("workload", "noop"),

@@ -9,8 +9,8 @@ use crate::served::{self, Found, Served};
 use crate::stats::Signed;
 use prost::Message;
 use seth_p2p::autobahn::{
-    AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc,
-    LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
+    lane_proposal_hash, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
+    FullCommitQc, LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
 };
 use seth_p2p::giga::LaneVote;
 use seth_p2p::mux::Mux;
@@ -234,17 +234,41 @@ impl Validator for Node {
         }
         let mut own = self.own_lane.subscribe();
         loop {
-            {
+            let ready = {
                 own.borrow_and_update();
                 let st = self.lock();
                 if st.unsynced != Some(number) {
                     if let Some(b) = st.lanes.block(&self.key, number) {
-                        return Ok(Some(b.clone()));
-                    }
-                    if st.lanes.next(&self.key).is_some_and(|n| number < n) {
+                        if !cfg!(feature = "pq")
+                            || b.epoch_index.is_none_or(|signed| signed >= st.epoch.index)
+                        {
+                            return Ok(Some(b.clone()));
+                        }
+                        Some((b.clone(), st.epoch.index))
+                    } else if st.lanes.next(&self.key).is_some_and(|n| number < n) {
                         return Ok(None);
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
+            };
+            if let Some((mut block, epoch)) = ready {
+                // A continuing lane can carry its uncommitted blocks into
+                // the new epoch without changing their headers or payloads.
+                let Some(msg) = block.msg.as_ref().filter(|msg| {
+                    msg.header.as_ref().and_then(|h| h.lane_id.as_ref()) == Some(lane)
+                }) else {
+                    return Ok(None);
+                };
+                block.epoch_index = Some(epoch);
+                block.sig = crate::signature(
+                    epoch,
+                    &self.seed,
+                    &lane_proposal_hash(msg, block.epoch_index),
+                );
+                return Ok(Some(block));
             }
             own.changed().await.map_err(other)?;
         }

@@ -14,7 +14,7 @@ use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::hot;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, lane_vote_signer, verify_app_qc, verify_block,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
     verify_commit_qc, verify_full_commit_qc, Committee, Epoch,
 };
 use std::io::Result;
@@ -105,14 +105,60 @@ fn lane_proposal_epoch(epochs: &dyn Epochs, current: &Epoch, index: u64) -> Opti
     if index == current.index {
         return Some(current.clone());
     }
-    let len = current.next_road.checked_sub(current.first_road)?;
-    let offset = len.checked_mul(index.abs_diff(current.index))?;
     let road = if index < current.index {
-        current.first_road.checked_sub(offset)?
+        if index.checked_add(1)? != current.index {
+            return None;
+        }
+        current.first_road.checked_sub(1)?
     } else {
+        let len = current.next_road.checked_sub(current.first_road)?;
+        let offset = len.checked_mul(index - current.index)?;
         current.first_road.checked_add(offset)?
     };
     epochs.epoch(road).filter(|epoch| epoch.index == index)
+}
+
+fn check_lane_proposal_epoch(epochs: &dyn Epochs, st: &State, block: &SignedBlock) -> Result<()> {
+    let Some(index) = block.epoch_index else {
+        return Ok(());
+    };
+    let current = &st.epoch;
+    let epoch = lane_proposal_epoch(epochs, current, index)
+        .ok_or_else(|| other("unknown lane proposal epoch"))?;
+    if !committee_has_lane(&epoch, block) {
+        return Err(other("lane proposal is not on a committee lane"));
+    }
+    if index < current.index && (!committee_has_lane(current, block) || !on_closing_road(st, block))
+    {
+        return Err(other(
+            "lane proposal is outside the previous epoch boundary",
+        ));
+    }
+    Ok(())
+}
+
+// Earlier committed roads have their own fetch path; only the closing
+// CommitQC can attest a lane position for the live handover.
+fn on_closing_road(st: &State, block: &SignedBlock) -> bool {
+    let Some(road) = st.epoch.first_road.checked_sub(1) else {
+        return false;
+    };
+    let Ok(i) = st.qcs.binary_search_by_key(&Some(road), road_of) else {
+        return false;
+    };
+    let boundary = st.qcs[i].vote.as_ref().and_then(|v| v.header.as_ref());
+    let Some(header) = block.msg.as_ref().and_then(|b| b.header.as_ref()) else {
+        return false;
+    };
+    let (Some(key), Some(joined), Some(number)) = (
+        lane_of(header),
+        header.lane_id.as_ref().and_then(|id| id.joined),
+        header.block_number,
+    ) else {
+        return false;
+    };
+    lane_range(boundary, (key, joined))
+        .is_ok_and(|(first, next, _)| (first..next).contains(&number))
 }
 
 fn committee_has_lane(epoch: &Epoch, block: &SignedBlock) -> bool {
@@ -533,20 +579,8 @@ impl Node {
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
     pub(super) async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
-        if let Some(index) = block.epoch_index {
-            let frontier = self.lock_mempool().next_execution().max(self.start);
-            let current = self
-                .epochs
-                .epoch(frontier)
-                .ok_or_else(|| other("unknown execution epoch"))?;
-            let Some(epoch) = lane_proposal_epoch(&*self.epochs, &current, index) else {
-                return Err(other("unknown lane proposal epoch"));
-            };
-            if !committee_has_lane(&epoch, &block)
-                || (index < current.index && !committee_has_lane(&current, &block))
-            {
-                return Err(other("lane proposal is not on a committee lane"));
-            }
+        if block.epoch_index.is_some() {
+            check_lane_proposal_epoch(&*self.epochs, &self.lock(), &block)?;
         }
         let checked = Lanes::check(block).map_err(|e| {
             if !e.is_bad_signature() {
@@ -559,15 +593,10 @@ impl Node {
             let mut changed = self.changed.subscribe();
             let written = {
                 let mut st = self.lock();
-                if let Some(index) = checked.block().epoch_index {
-                    let frontier = self.lock_mempool().next_execution().max(self.start);
-                    let current = self
-                        .epochs
-                        .epoch(frontier)
-                        .ok_or_else(|| other("unknown execution epoch"))?;
-                    if index < current.index && !committee_has_lane(&current, checked.block()) {
-                        return Ok(());
-                    }
+                if checked.block().epoch_index.is_some()
+                    && check_lane_proposal_epoch(&*self.epochs, &st, checked.block()).is_err()
+                {
+                    return Ok(());
                 }
                 match st.lanes.push_checked(&checked).map_err(other)? {
                     Pushed::Added => {

@@ -5074,6 +5074,7 @@ dependencies = [
  "prost",
  "serde_json",
  "seth-p2p",
+ "seth-pq",
  "seth-wal",
  "tempfile",
  "tokio",

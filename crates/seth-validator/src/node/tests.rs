@@ -1675,6 +1675,100 @@ fn peer_block(peer: &Node) -> SignedBlock {
     st.lanes.produce(payload, epoch).unwrap()
 }
 
+#[cfg(feature = "pq")]
+#[tokio::test]
+async fn lane_proposals_follow_the_epoch_boundary() {
+    use seth_p2p::{autobahn, hot};
+    use seth_pq::hot::{Public, Scheme};
+
+    const CHILD: &str = "SETH_TEST_LANE_EPOCHS";
+    if std::env::var_os(CHILD).is_none() {
+        // Hot keys are process-wide; the other node tests use classical signing.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "node::tests::lane_proposals_follow_the_epoch_boundary",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let net = Net::with_epochs(2);
+    let (old, new) = (Scheme::MlDsa65, Scheme::MlDsa87);
+    let schedule = hot::Schedule::new(vec![(0, old), (1, new)]).unwrap();
+    let keys = net.seeds.iter().flat_map(|seed| {
+        [old, new, Scheme::Shake192f].map(|scheme| {
+            let key = hot::hot_key(scheme, seed);
+            (
+                ed25519::public(seed),
+                Public::new(scheme, &key.public()).unwrap(),
+            )
+        })
+    });
+    hot::install(1, schedule, keys).unwrap();
+    let (n, peer) = (net.open(0), net.open(1));
+    let committed = peer_block(&peer);
+    let carried = peer_block(&peer);
+    let header = committed.msg.as_ref().unwrap().header.as_ref().unwrap();
+    let lane = header.lane_id.as_ref().unwrap();
+    assert_eq!(
+        committed.sig.as_ref().unwrap().sig.as_ref().unwrap().len(),
+        old.signature_len()
+    );
+    n.take_block(committed.clone()).await.unwrap();
+    {
+        let mut st = n.lock();
+        st.epoch = net.epochs.epoch(2).unwrap();
+        st.qcs.push_back(CommitQc {
+            vote: Some(autobahn::CommitVote {
+                header: Some(autobahn::RoadBlockHeader {
+                    index: Some(1),
+                    epoch_index: Some(0),
+                    lane_ranges: vec![autobahn::LaneRange {
+                        lane_id: Some(lane.clone()),
+                        first: Some(0),
+                        next: Some(1),
+                        last_hash: Some(block_header_hash(header).unwrap().to_vec()),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    n.take_block(committed.clone()).await.unwrap();
+    assert_eq!(
+        n.take_block(carried.clone()).await.unwrap_err().to_string(),
+        "lane proposal is outside the previous epoch boundary"
+    );
+    {
+        peer.lock().epoch = net.epochs.epoch(2).unwrap();
+    }
+    let current = peer.lane_proposal(lane, 1).await.unwrap().unwrap();
+    assert_eq!(current.msg, carried.msg);
+    assert_eq!(current.epoch_index, Some(1));
+    assert_eq!(
+        current.sig.as_ref().unwrap().sig.as_ref().unwrap().len(),
+        new.signature_len()
+    );
+    n.take_block(current).await.unwrap();
+
+    n.lock().epoch = net.epochs.epoch(4).unwrap();
+    assert_eq!(
+        n.take_block(committed).await.unwrap_err().to_string(),
+        "unknown lane proposal epoch"
+    );
+}
+
 #[tokio::test]
 async fn a_peer_block_is_voted_for_after_its_stream_is_dropped() {
     let net = Net::new();

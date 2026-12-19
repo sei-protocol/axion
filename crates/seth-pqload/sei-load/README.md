@@ -36,7 +36,8 @@ non-disjoint pool need bindings. The seed and shard count must match the
 profile and shard flags. Before starting, each live adapter checks the first
 and last senders' ML-DSA-65 bindings and key hashes at their owner validators.
 Deploy sei-load's CLOBv1 through the classical setup path and pass its
-address in the CLOB profile.
+address in the CLOB profile. Preflight compares the deployed bytecode to
+the pinned CLOBv1 runtime on those same validators.
 
 The 40 × 40,000-account ML-DSA-65 genesis still needs about 7.08 GB of disk
 space. Regenerating it in place needs room for both the current file and its

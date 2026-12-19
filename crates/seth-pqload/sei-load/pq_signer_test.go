@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/sei-protocol/sei-load/config"
 	"github.com/sei-protocol/sei-load/generator"
+	"github.com/sei-protocol/sei-load/generator/offline"
 	"github.com/sei-protocol/sei-load/stats"
 	"github.com/sei-protocol/sei-load/types"
 	"github.com/stretchr/testify/require"
@@ -58,6 +59,18 @@ func TestPQSignerChainIDMatchesGeth(t *testing.T) {
 
 type pqBindingRPC struct {
 	bindings map[common.Address]map[string]any
+}
+
+type pqCodeRPC struct {
+	contract common.Address
+	code hexutil.Bytes
+}
+
+func (p *pqCodeRPC) GetCode(address common.Address, block string) (hexutil.Bytes, error) {
+	if address != p.contract || block != "latest" {
+		return nil, fmt.Errorf("unexpected code query: %s at %s", address, block)
+	}
+	return p.code, nil
 }
 
 func (p *pqBindingRPC) GetPQBinding(address common.Address, block string) (map[string]any, error) {
@@ -113,6 +126,50 @@ func TestPQConfigChecksGenesisBinding(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPQConfigChecksCLOBRuntime(t *testing.T) {
+	accounts, err := types.DeriveAccounts("parity-test", 1, 2, true)
+	require.NoError(t, err)
+	key, err := new(pqSigner).key(accounts[1])
+	require.NoError(t, err)
+	code, err := offline.CLOBRuntimeCode()
+	require.NoError(t, err)
+	contract := common.HexToAddress("0xc10b")
+	for _, tc := range []struct {
+		name string
+		code hexutil.Bytes
+	}{
+		{"matching", code},
+		{"missing", nil},
+		{"different", []byte{0x60, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := rpc.NewServer()
+			defer server.Stop()
+			require.NoError(t, server.RegisterName("sei", &pqBindingRPC{map[common.Address]map[string]any{
+				accounts[1].Address: {"algId": "0x8", "pkHash": crypto.Keccak256Hash(key.PublicKey().Bytes())},
+			}}))
+			require.NoError(t, server.RegisterName("eth", &pqCodeRPC{contract: contract, code: tc.code}))
+			endpoint := httptest.NewServer(server)
+			defer endpoint.Close()
+			cfg := &config.LoadConfig{
+				Accounts: &config.AccountConfig{Seed: "parity-test", Accounts: 2},
+				Settings: &config.Settings{AccountShard: 1},
+				Endpoints: []string{"http://127.0.0.1:1"},
+				Scenarios: []config.Scenario{{Name: "CLOB", ContractAddress: contract.Hex()}},
+				ShardRouting: &config.ShardRouting{Validators: []config.ShardValidator{{
+					ConsensusPubKey: strings.Repeat("01", 32), Power: 1, Endpoint: endpoint.URL,
+				}}},
+			}
+			err := CheckPQConfig(t.Context(), cfg)
+			if tc.name == "matching" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "does not match pinned sei-load")
 			}
 		})
 	}

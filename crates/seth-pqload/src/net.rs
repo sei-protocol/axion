@@ -18,7 +18,7 @@ use seth_p2p::hot::Cert;
 use seth_pq::hot::Scheme;
 use seth_pq::root;
 use seth_sip5::state::{Binding, Params};
-use seth_sip5::{NO_CUTOFF, REGISTRY, SOLO};
+use seth_sip5::{ML_DSA_65, NO_CUTOFF, REGISTRY, SOLO};
 
 use crate::{auth, flag, Account, Auth, Call, CHAIN_ID};
 use seth_pq::account::Key;
@@ -46,6 +46,9 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let accounts: u64 = flag(flags, "accounts")?;
     let (auth, auth_name) = auth(flags, None)?;
     let account_seed = flags.get("account-seed").copied();
+    if account_seed.is_some() && !matches!(auth, Auth::Classical | Auth::Pq(ML_DSA_65)) {
+        return Err("--account-seed supports only --auth classical or mldsa65".into());
+    }
     let account_shards = flags
         .get("account-shards")
         .map(|_| flag::<u64>(flags, "account-shards"))
@@ -322,6 +325,29 @@ fn rfc3339(secs: u64) -> String {
 mod tests {
     use super::*;
     use std::convert::Infallible;
+
+    #[test]
+    fn seeded_genesis_rejects_unsupported_pq_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut flags = HashMap::from([
+            ("dir", dir.path().to_str().unwrap()),
+            ("validators", "1"),
+            ("accounts", "2"),
+            ("account-seed", "parity-test"),
+            ("account-shards", "1"),
+        ]);
+        for auth in ["mldsa87", "shake192f"] {
+            flags.insert("auth", auth);
+            assert_eq!(
+                write(&flags).unwrap_err(),
+                "--account-seed supports only --auth classical or mldsa65"
+            );
+            assert!(!dir.path().join("autobahn.json").exists());
+        }
+        flags.insert("auth", "classical");
+        write(&flags).unwrap();
+        assert!(dir.path().join("autobahn.json").is_file());
+    }
 
     #[test]
     fn failed_genesis_rename_removes_temporary_file() {

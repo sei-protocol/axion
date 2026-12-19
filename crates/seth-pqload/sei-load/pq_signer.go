@@ -1,6 +1,7 @@
 package sender
 
 import (
+	"bytes"
 	"context"
 	"crypto/mldsa"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/sei-protocol/sei-load/config"
+	"github.com/sei-protocol/sei-load/generator/offline"
 	"github.com/sei-protocol/sei-load/types"
 )
 
@@ -45,17 +47,27 @@ func CheckPQConfig(ctx context.Context, cfg *config.LoadConfig) error {
 		return fmt.Errorf("PQ load requires one scenario using the shared account pool")
 	}
 	scenario := cfg.Scenarios[0]
+	var contract common.Address
+	var runtimeCode []byte
 	switch strings.ToLower(scenario.Name) {
 	case "evmtransfer":
 	case "clob":
-		if scenario.ContractAddress == "" {
+		if !common.IsHexAddress(scenario.ContractAddress) {
 			return fmt.Errorf("PQ CLOB load requires the deployed sei-load CLOBv1 contract address")
 		}
+		contract = common.HexToAddress(scenario.ContractAddress)
 	default:
 		return fmt.Errorf("unsupported PQ load scenario %q", scenario.Name)
 	}
 	if cfg.Settings.DryRun {
 		return nil
+	}
+	if strings.EqualFold(scenario.Name, "clob") {
+		var err error
+		runtimeCode, err = offline.CLOBRuntimeCode()
+		if err != nil {
+			return err
+		}
 	}
 	committee, err := config.NewCommittee(cfg.ShardRouting)
 	if err != nil {
@@ -63,16 +75,16 @@ func CheckPQConfig(ctx context.Context, cfg *config.LoadConfig) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := checkPQBinding(ctx, cfg, committee, 1); err != nil {
+	if err := checkPQSender(ctx, cfg, committee, 1, contract, runtimeCode); err != nil {
 		return err
 	}
 	if last := pool.Accounts - 1; last > 1 {
-		return checkPQBinding(ctx, cfg, committee, last)
+		return checkPQSender(ctx, cfg, committee, last, contract, runtimeCode)
 	}
 	return nil
 }
 
-func checkPQBinding(ctx context.Context, cfg *config.LoadConfig, committee *config.Committee, index int) error {
+func checkPQSender(ctx context.Context, cfg *config.LoadConfig, committee *config.Committee, index int, contract common.Address, runtimeCode []byte) error {
 	shard := cfg.Settings.AccountShard
 	sender, err := types.DeriveAccount(cfg.Accounts.Seed, shard, index, true)
 	if err != nil {
@@ -99,6 +111,15 @@ func checkPQBinding(ctx context.Context, cfg *config.LoadConfig, committee *conf
 	}
 	if binding.KeyHash != crypto.Keccak256Hash(key.PublicKey().Bytes()) {
 		return fmt.Errorf("shard %d sender %d (%s) PQ key hash does not match", shard, index, sender.Address)
+	}
+	if runtimeCode != nil {
+		var code hexutil.Bytes
+		if err := client.CallContext(ctx, &code, "eth_getCode", contract, "latest"); err != nil {
+			return fmt.Errorf("read CLOBv1 code at %s for shard %d sender %d: %w", contract, shard, index, err)
+		}
+		if !bytes.Equal(code, runtimeCode) {
+			return fmt.Errorf("CLOBv1 bytecode at %s does not match pinned sei-load for shard %d sender %d", contract, shard, index)
+		}
 	}
 	return nil
 }

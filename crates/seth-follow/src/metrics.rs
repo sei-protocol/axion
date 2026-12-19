@@ -1,6 +1,7 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR` at
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1290,20 +1291,15 @@ pub async fn serve(
                 Ok(n) if n > 0 => n,
                 _ => return,
             };
-            let local = peer.ip().to_canonical().is_loopback()
-                && conn
-                    .local_addr()
-                    .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
-            let (status, body) = match (local && profiling)
+            let local = conn.local_addr().ok();
+            let (status, body) = match (profiling && is_loopback(peer, local))
                 .then(|| profile_seconds(&request[..n]))
                 .flatten()
             {
                 Some(seconds) => profile(seconds).await,
                 None => {
                     let ready = || unix_now().is_some_and(|now| METRICS.ready(now, keep));
-                    respond(&request[..n], ready, |road| {
-                        local.then(|| app_hash(road)).flatten()
-                    })
+                    respond(&request[..n], ready, peer, local, |road| app_hash(road))
                 }
             };
             let response = format!(
@@ -1374,11 +1370,18 @@ async fn read_request(conn: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> us
     n
 }
 
+fn is_loopback(peer: SocketAddr, local: Option<SocketAddr>) -> bool {
+    peer.ip().to_canonical().is_loopback()
+        && local.is_some_and(|addr| addr.ip().to_canonical().is_loopback())
+}
+
 /// The status line and body answering `request`, which is in sync if
 /// `ready` says so.
 fn respond(
     request: &[u8],
     ready: impl FnOnce() -> bool,
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
     app_hash: impl FnOnce(u64) -> Option<[u8; 32]>,
 ) -> (&'static str, String) {
     let line = request.split(|&b| b == b'\n').next().unwrap_or_default();
@@ -1393,7 +1396,7 @@ fn respond(
         b"/healthz" => ("200 OK", "ok\n".into()),
         b"/readyz" if ready() => ("200 OK", "ready\n".into()),
         b"/readyz" => ("503 Service Unavailable", "syncing\n".into()),
-        path if path.starts_with(b"/apphash/") => {
+        path if path.starts_with(b"/apphash/") && is_loopback(peer, local) => {
             let road = std::str::from_utf8(&path[b"/apphash/".len()..])
                 .ok()
                 .and_then(|road| road.parse::<u64>().ok());
@@ -1514,7 +1517,10 @@ mod tests {
 
     #[test]
     fn routes_requests_by_path() {
-        let status = |request: &str, ready| respond(request.as_bytes(), || ready, |_| None).0;
+        let addr = "127.0.0.1:9464".parse().unwrap();
+        let status = |request: &str, ready| {
+            respond(request.as_bytes(), || ready, addr, Some(addr), |_| None).0
+        };
         assert_eq!(status("GET /metrics HTTP/1.1\r\n\r\n", false), "200 OK");
         assert_eq!(status("GET / HTTP/1.1\r\n", false), "200 OK");
         assert_eq!(status("GET /healthz HTTP/1.1\r\n", false), "200 OK");
@@ -1531,10 +1537,13 @@ mod tests {
 
     #[test]
     fn serves_the_local_app_hash_for_a_retained_road_only() {
+        let addr = "127.0.0.1:9464".parse().unwrap();
         let answer = |request: &str| {
             respond(
                 request.as_bytes(),
                 || false,
+                addr,
+                Some(addr),
                 |road| (road == 7).then_some([42; 32]),
             )
         };
@@ -1552,6 +1561,26 @@ mod tests {
             answer("POST /apphash/7 HTTP/1.1").0,
             "405 Method Not Allowed"
         );
+    }
+
+    #[test]
+    fn refuses_app_hash_without_a_loopback_connection() {
+        let loopback = "127.0.0.1:9464".parse().unwrap();
+        let remote = "192.0.2.1:9464".parse().unwrap();
+        for (peer, local) in [
+            (remote, Some(loopback)),
+            (loopback, Some(remote)),
+            (loopback, None),
+        ] {
+            let answer = respond(
+                b"GET /apphash/7 HTTP/1.1",
+                || false,
+                peer,
+                local,
+                |_| panic!("AppHash lookup outside loopback"),
+            );
+            assert_eq!(answer, ("404 Not Found", String::new()));
+        }
     }
 
     #[tokio::test]
@@ -1625,7 +1654,11 @@ mod tests {
         });
         let mut request = [0; 1024];
         let n = read_request(&mut server, &mut request).await;
-        assert_eq!(respond(&request[..n], || false, |_| None).0, "200 OK");
+        let addr = "127.0.0.1:9464".parse().unwrap();
+        assert_eq!(
+            respond(&request[..n], || false, addr, Some(addr), |_| None).0,
+            "200 OK"
+        );
         drop(sending.await.unwrap());
         assert_eq!(read_request(&mut server, &mut request).await, 0);
     }

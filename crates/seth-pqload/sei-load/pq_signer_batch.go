@@ -154,6 +154,21 @@ func (q *TxsQueue) pqBatch(head *types.LoadTx, maxSize int) []*types.LoadTx {
 	return txs
 }
 
+func (q *TxsQueue) pacePQBatch(ctx context.Context, head *types.LoadTx, maxSize int, wait func(context.Context) error) []*types.LoadTx {
+	unit := q.pqBatch(head, maxSize)
+	// A retry reuses the signed unit and its tail's original permits.
+	if head.SendAttempts != 0 {
+		return unit
+	}
+	for i := 1; i < len(unit); i++ {
+		if err := wait(ctx); err != nil {
+			// Only the head was popped; the ungranted suffix stays queued.
+			return unit[:i]
+		}
+	}
+	return unit
+}
+
 func (c *ethClient) sendPQBatch(ctx context.Context, txs []*types.LoadTx) error {
 	head := txs[0]
 	id := c.clientID(head.Scenario.Sender.Address)

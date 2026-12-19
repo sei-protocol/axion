@@ -23,16 +23,7 @@ replace("sender/sharded_sender.go", """			g.Go(func() error {
 				// Sign the transaction.""", """			g.Go(func() error {
 				unit := []*types.LoadTx{tx}
 				if pqBatch > 1 && tx.Scenario.Sender.Tracked {
-					unit = ss.queue.pqBatch(tx, pqBatch)
-				}
-				for range unit[1:] {
-					if err := ss.limiter.Wait(ctx); err != nil {
-						if _, ends := ctx.Deadline(); ends && ctx.Err() == nil {
-							<-ctx.Done()
-							return ctx.Err()
-						}
-						return err
-					}
+					unit = ss.queue.pacePQBatch(ctx, tx, pqBatch, ss.limiter.Wait)
 				}
 				// Sign the transaction.""")
 replace("sender/sharded_sender.go", """					signedTx, err := ethtypes.SignTx(tx.EthTx, signer, tx.Scenario.Sender.PrivKey)

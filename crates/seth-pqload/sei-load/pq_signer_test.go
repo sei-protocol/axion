@@ -351,6 +351,49 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 	}
 }
 
+func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {
+	for _, granted := range []int{1, 2} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Duration(granted)*time.Second-time.Millisecond)
+			defer cancel()
+			limiter := rate.NewLimiter(1, 1)
+			queue := NewTxsQueue(3)
+			account := types.NewAccount(true)
+			for nonce := range uint64(3) {
+				require.NoError(t, queue.Push(ctx, unsignedLoadTx(account, nonce)))
+			}
+			require.NoError(t, limiter.Wait(ctx))
+			head, err := queue.PopReady(ctx)
+			require.NoError(t, err)
+			unit := queue.pacePQBatch(ctx, head, 3, limiter.Wait)
+			require.NoError(t, ctx.Err(), "the permitted prefix must proceed before the deadline")
+			require.Len(t, unit, granted)
+			require.Same(t, head, unit[0])
+			if granted > 1 {
+				require.NoError(t, (&pqSigner{use44: true}).signBatch(unit, big.NewInt(713799)))
+				head.SendAttempts++
+				queue.Requeue(account.Address)
+				head, err = queue.PopReady(ctx)
+				require.NoError(t, err)
+				require.Equal(t, unit, queue.pacePQBatch(ctx, head, 3, func(context.Context) error {
+					t.Fatal("retry waited on a signed tail member")
+					return nil
+				}))
+			}
+			queue.PopSent(account.Address)
+			for nonce := uint64(granted); nonce < 3; nonce++ {
+				next, err := queue.PopReady(ctx)
+				require.NoError(t, err)
+				require.Equal(t, nonce, next.EthTx.Nonce())
+				require.Zero(t, next.SendAttempts)
+				require.Empty(t, next.SignedRaw)
+				queue.PopSent(account.Address)
+			}
+			require.NoError(t, queue.WaitUntilEmpty(ctx))
+		})
+	}
+}
+
 var doneComparing = errors.New("finished comparing bodies")
 
 type compareBodies struct {

@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/mldsa"
 	"fmt"
+	"log"
 	"math"
 	"math/big"
+	"os"
 	"strings"
 	"time"
 
@@ -22,19 +24,54 @@ import (
 )
 
 const (
-	pqAuthType     = 0x70
-	mldsa65ID      = 8
-	keccakID       = 1
-	signatureBytes = 3309
-	verifyGas      = 80_000
-	bindingGas     = 2_100
-	authByteGas    = 16
+	pqAuthType  = 0x70
+	mldsa44ID   = 1
+	mldsa65ID   = 8
+	keccakID    = 1
+	bindingGas  = 2_100
+	authByteGas = 16
 )
 
-type pqSigner struct{}
+type pqSigner struct {
+	use44 bool
+}
+
+func pqSignerFromEnv() *pqSigner {
+	switch os.Getenv("SETH_PQLOAD_AUTH") {
+	case "mldsa44":
+		return &pqSigner{use44: true}
+	case "mldsa65":
+		return new(pqSigner)
+	}
+	if os.Getenv("SETH_PQLOAD_MLDSA65") == "1" {
+		return new(pqSigner)
+	}
+	return nil
+}
+
+func (s *pqSigner) parameters() (id uint8, signatureBytes, verifyGas uint64) {
+	if s.use44 {
+		return mldsa44ID, 2420, 40_000
+	}
+	return mldsa65ID, 3309, 80_000
+}
 
 // CheckPQConfig restricts runs to the sender layout the PQ genesis provisions.
 func CheckPQConfig(ctx context.Context, cfg *config.LoadConfig) error {
+	signer := pqSignerFromEnv()
+	if signer == nil {
+		if value := os.Getenv("SETH_PQLOAD_AUTH"); value != "" {
+			return fmt.Errorf("unsupported PQ authorization %q", value)
+		}
+		signer = new(pqSigner)
+	}
+	batch, err := pqBatchSize()
+	if err != nil {
+		return err
+	}
+	if batch > 1 {
+		log.Printf("chapter 05 batching (0x74): up to %d consecutive transactions per sender", batch)
+	}
 	pool := cfg.Accounts
 	if cfg.Funding != nil || cfg.Settings.Prewarm || pool == nil || pool.Seed == "" ||
 		pool.Accounts <= 0 || pool.Accounts%2 != 0 || pool.Disjoint || pool.NewAccountRate != 0 {
@@ -75,22 +112,22 @@ func CheckPQConfig(ctx context.Context, cfg *config.LoadConfig) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := checkPQSender(ctx, cfg, committee, 1, contract, runtimeCode); err != nil {
+	if err := signer.checkPQSender(ctx, cfg, committee, 1, contract, runtimeCode); err != nil {
 		return err
 	}
 	if last := pool.Accounts - 1; last > 1 {
-		return checkPQSender(ctx, cfg, committee, last, contract, runtimeCode)
+		return signer.checkPQSender(ctx, cfg, committee, last, contract, runtimeCode)
 	}
 	return nil
 }
 
-func checkPQSender(ctx context.Context, cfg *config.LoadConfig, committee *config.Committee, index int, contract common.Address, runtimeCode []byte) error {
+func (s *pqSigner) checkPQSender(ctx context.Context, cfg *config.LoadConfig, committee *config.Committee, index int, contract common.Address, runtimeCode []byte) error {
 	shard := cfg.Settings.AccountShard
 	sender, err := types.DeriveAccount(cfg.Accounts.Seed, shard, index, true)
 	if err != nil {
 		return err
 	}
-	key, err := new(pqSigner).key(sender)
+	key, err := s.key(sender)
 	if err != nil {
 		return err
 	}
@@ -106,8 +143,13 @@ func checkPQSender(ctx context.Context, cfg *config.LoadConfig, committee *confi
 	if err := client.CallContext(ctx, &binding, "sei_getPQBinding", sender.Address, "latest"); err != nil {
 		return fmt.Errorf("read PQ binding for shard %d sender %s: %w", shard, sender.Address, err)
 	}
-	if binding == nil || binding.Algorithm != mldsa65ID {
-		return fmt.Errorf("shard %d sender %d (%s) has no ML-DSA-65 binding", shard, index, sender.Address)
+	id, _, _ := s.parameters()
+	if binding == nil || binding.Algorithm != hexutil.Uint64(id) {
+		name := "ML-DSA-65"
+		if s.use44 {
+			name = "ML-DSA-44"
+		}
+		return fmt.Errorf("shard %d sender %d (%s) has no %s binding", shard, index, sender.Address, name)
 	}
 	if binding.KeyHash != crypto.Keccak256Hash(key.PublicKey().Bytes()) {
 		return fmt.Errorf("shard %d sender %d (%s) PQ key hash does not match", shard, index, sender.Address)
@@ -130,6 +172,9 @@ func (s *pqSigner) key(account types.Account) (*mldsa.PrivateKey, error) {
 	}
 	var seed [32]byte
 	account.PrivKey.D.FillBytes(seed[:])
+	if s.use44 {
+		return mldsa.NewPrivateKey(mldsa.MLDSA44(), seed[:])
+	}
 	return mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
 }
 
@@ -159,26 +204,17 @@ func pqWire(v pqBody) ([]byte, error) {
 }
 
 func (s *pqSigner) sign(tx *ethtypes.Transaction, chainID *big.Int, account types.Account) ([]byte, error) {
-	if tx.Type() != ethtypes.DynamicFeeTxType {
-		return nil, fmt.Errorf("PQ adapter expects an EIP-1559 transaction, got type %d", tx.Type())
-	}
-	if id := tx.ChainId(); id.Sign() != 0 && id.Cmp(chainID) != 0 {
-		return nil, fmt.Errorf("%w: have %d want %d", ethtypes.ErrInvalidChainId, id, chainID)
+	id, signatureBytes, verifyGas := s.parameters()
+	// The charge sums the RLP lengths of the authorization fields.
+	authLen := uint64(rlp.BytesSize(account.Address[:])) + 2 + signatureBytes + 3
+	surcharge := verifyGas + bindingGas + authByteGas*authLen
+	body, err := pqTransactionBody(tx, chainID, account.Address, id, surcharge)
+	if err != nil {
+		return nil, err
 	}
 	key, err := s.key(account)
 	if err != nil {
 		return nil, err
-	}
-	// The charge sums the RLP lengths of the authorization fields.
-	authLen := uint64(rlp.BytesSize(account.Address[:])) + 2 + signatureBytes + 3
-	surcharge := verifyGas + bindingGas + authByteGas*authLen
-	if tx.Gas() > math.MaxUint64-surcharge {
-		return nil, fmt.Errorf("PQ surcharge overflows the gas limit")
-	}
-	body := pqBody{
-		ChainID: chainID, Nonce: tx.Nonce(), Tip: tx.GasTipCap(), Fee: tx.GasFeeCap(),
-		Gas: tx.Gas() + surcharge, To: tx.To(), Value: tx.Value(), Data: tx.Data(),
-		AccessList: tx.AccessList(), Sender: account.Address, Algorithm: mldsa65ID, Hash: keccakID,
 	}
 	message, err := pqWire(body)
 	if err != nil {
@@ -190,4 +226,21 @@ func (s *pqSigner) sign(tx *ethtypes.Transaction, chainID *big.Int, account type
 	}
 	body.PQSignature = signature
 	return pqWire(body)
+}
+
+func pqTransactionBody(tx *ethtypes.Transaction, chainID *big.Int, sender common.Address, id uint8, surcharge uint64) (pqBody, error) {
+	if tx.Type() != ethtypes.DynamicFeeTxType {
+		return pqBody{}, fmt.Errorf("PQ adapter expects an EIP-1559 transaction, got type %d", tx.Type())
+	}
+	if id := tx.ChainId(); id.Sign() != 0 && id.Cmp(chainID) != 0 {
+		return pqBody{}, fmt.Errorf("%w: have %d want %d", ethtypes.ErrInvalidChainId, id, chainID)
+	}
+	if tx.Gas() > math.MaxUint64-surcharge {
+		return pqBody{}, fmt.Errorf("PQ surcharge overflows the gas limit")
+	}
+	return pqBody{
+		ChainID: chainID, Nonce: tx.Nonce(), Tip: tx.GasTipCap(), Fee: tx.GasFeeCap(),
+		Gas: tx.Gas() + surcharge, To: tx.To(), Value: tx.Value(), Data: tx.Data(),
+		AccessList: tx.AccessList(), Sender: sender, Algorithm: id, Hash: keccakID,
+	}, nil
 }

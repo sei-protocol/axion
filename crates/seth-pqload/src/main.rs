@@ -20,16 +20,16 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use k256::ecdsa::SigningKey;
 use seth_pq::account::Key;
 use seth_sip5::tx::{Fees, PqAuthTx};
-use seth_sip5::{ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
+use seth_sip5::{ML_DSA_44, ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 
-const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa65|mldsa87|shake192f] [--fallback-epoch N]\n\
+const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa44|mldsa65|mldsa87|shake192f] [--fallback-epoch N]\n\
                      \x20                      [--account-seed SEED --account-shards N]\n\
-                     \x20      seth-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
+                     \x20      seth-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
-                     \x20      seth-pqload sei-load ADAPTER --config FILE [sei-load flags...]\n\
+                     \x20      seth-pqload sei-load ADAPTER [--auth mldsa44|mldsa65] [--pq-batch-size 2..16] --config FILE [sei-load flags...]\n\
                      net defaults to mldsa65. run uses the scheme saved by net; older directories require --auth.";
 
 pub const CHAIN_ID: u64 = 713_799;
@@ -46,6 +46,7 @@ impl Auth {
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "classical" => Self::Classical,
+            "mldsa44" => Self::Pq(ML_DSA_44),
             "mldsa65" => Self::Pq(ML_DSA_65),
             "mldsa87" => Self::Pq(ML_DSA_87),
             "shake192f" => Self::Pq(SLH_DSA_SHAKE_192F),
@@ -241,6 +242,27 @@ fn main() -> ExitCode {
 }
 
 fn launch_sei_load(binary: &str, flags: &[String]) -> String {
+    let (auth, flags) = match flags {
+        [flag, auth, rest @ ..] if flag == "--auth" => match auth.as_str() {
+            "mldsa44" | "mldsa65" => (auth.as_str(), rest),
+            _ => return format!("unsupported sei-load PQ scheme {auth}"),
+        },
+        [flag] if flag == "--auth" => return "--auth requires mldsa44 or mldsa65".into(),
+        _ => ("mldsa65", flags),
+    };
+    let (batch_size, flags) = match flags {
+        [flag, size, rest @ ..] if flag == "--pq-batch-size" => {
+            if !size
+                .parse::<u8>()
+                .is_ok_and(|size| (2..=16).contains(&size))
+            {
+                return "--pq-batch-size requires an integer between 2 and 16".into();
+            }
+            (size.as_str(), rest)
+        }
+        [flag] if flag == "--pq-batch-size" => return "--pq-batch-size requires a size".into(),
+        _ => ("", flags),
+    };
     let adapter = match Command::new(binary)
         .arg("--seth-pqload-adapter-version")
         .output()
@@ -248,11 +270,12 @@ fn launch_sei_load(binary: &str, flags: &[String]) -> String {
         Ok(adapter) => adapter,
         Err(e) => return format!("run {binary}: {e}"),
     };
-    if !adapter.status.success() || adapter.stdout != b"seth-pqload-mldsa65-v2\n" {
+    if !adapter.status.success() || adapter.stdout != b"seth-pqload-pq-v2\n" {
         return format!("{binary} is not the pinned sei-load PQ adapter");
     }
     let error = Command::new(binary)
-        .env("SETH_PQLOAD_MLDSA65", "1")
+        .env("SETH_PQLOAD_AUTH", auth)
+        .env("SETH_PQLOAD_BATCH_SIZE", batch_size)
         .args(flags)
         .exec();
     format!("run {binary}: {error}")
@@ -297,15 +320,28 @@ mod tests {
 
     #[test]
     fn pinned_sei_load_adapter_matches_the_engine_body() {
-        let generated = std::env::var_os("PQLOAD_TEST_VECTORS")
+        check_parity(
+            ML_DSA_65,
+            135_460,
+            "PQLOAD_TEST_VECTORS",
+            include_str!("../sei-load/parity-vectors.txt"),
+        );
+        check_parity(
+            ML_DSA_44,
+            81_236,
+            "PQLOAD_TEST_VECTORS_44",
+            include_str!("../sei-load/parity-vectors-44.txt"),
+        );
+    }
+
+    fn check_parity(alg: u8, expected_surcharge: u64, env: &str, golden: &str) {
+        let generated = std::env::var_os(env)
             .map(|path| std::fs::read_to_string(path).expect("adapter test vectors"));
-        let vectors = generated
-            .as_deref()
-            .unwrap_or(include_str!("../sei-load/parity-vectors.txt"));
+        let vectors = generated.as_deref().unwrap_or(golden);
         let keys: HashMap<_, _> = (1..8)
             .step_by(2)
             .map(|index| {
-                let account = Account::sei_load("parity-test", 0, index, Auth::Pq(ML_DSA_65));
+                let account = Account::sei_load("parity-test", 0, index, Auth::Pq(alg));
                 (account.address.0, account.public().unwrap().1)
             })
             .collect();
@@ -327,7 +363,7 @@ mod tests {
                 panic!("classical transaction was not EIP-1559");
             };
             let surcharge = pq.surcharge();
-            assert_eq!(surcharge, 135_460);
+            assert_eq!(surcharge, expected_surcharge);
             let TxEnvelope::Eip1559(stand_in) = pq.tx else {
                 panic!("SIP-5 did not produce an EIP-1559 stand-in");
             };
@@ -345,7 +381,7 @@ mod tests {
                 panic!("expected SIP-5 auth");
             };
             assert!(seth_pq::account::verify(
-                ML_DSA_65,
+                alg,
                 public,
                 auth.message().as_slice(),
                 &auth.pq_signature,
@@ -353,6 +389,56 @@ mod tests {
         }
         assert!(transfers >= 32 && recipients.len() >= 4);
         assert!(clob >= 32 && markets.len() >= 4);
+    }
+
+    #[test]
+    fn pinned_sei_load_batch_matches_the_engine_bodies_and_signature() {
+        let mut lines = include_str!("../sei-load/parity-batch-44.txt").lines();
+        let classical: Vec<_> = lines
+            .by_ref()
+            .take(3)
+            .map(|line| seth_evm_tx::decode(&hex::decode(line).unwrap()).unwrap())
+            .collect();
+        let batch = hex::decode(lines.next().unwrap()).unwrap();
+        assert!(lines.next().is_none());
+        let members = seth_sip5::tx::decode_batch(&batch).unwrap();
+        assert_eq!(members.len(), classical.len());
+        let account = Account::sei_load("parity-test", 0, 1, Auth::Pq(ML_DSA_44));
+        let (_, public) = account.public().unwrap();
+        let params = seth_sip5::state::Params::genesis(0, 0).allowing(ML_DSA_44);
+        let binding = seth_sip5::state::Binding {
+            alg: ML_DSA_44,
+            transition_mode: seth_sip5::SOLO,
+            migration_nonce: 0,
+            activate_height: 0,
+            key_hash: keccak256(&public).0,
+        };
+        let words: HashMap<_, _> = binding
+            .words(account.address, &public, None)
+            .into_iter()
+            .collect();
+        let mut decoded = Vec::new();
+        for (raw, classical) in members.iter().zip(classical) {
+            let pq = seth_evm_tx::decode(raw).unwrap();
+            assert_eq!(pq.hash, keccak256(raw).0);
+            assert_eq!(pq.sender, classical.sender);
+            assert_eq!(pq.tx_type(), seth_sip5::PQ_BATCH_TX_TYPE);
+            let TxEnvelope::Eip1559(stand_in) = &pq.tx else {
+                panic!("expected an EIP-1559 stand-in");
+            };
+            let TxEnvelope::Eip1559(classical) = classical.tx else {
+                panic!("expected an EIP-1559 transaction");
+            };
+            let mut normalized = stand_in.tx().clone();
+            normalized.gas_limit -= pq.surcharge();
+            assert_eq!(&normalized, classical.tx());
+            decoded.push(pq);
+        }
+        assert!(seth_evm_tx::authorize_batch(&decoded, &params, 1, |slot| {
+            Ok::<_, std::convert::Infallible>(words.get(&slot).copied().unwrap_or_default())
+        })
+        .unwrap()
+        .is_ok());
     }
 
     #[test]

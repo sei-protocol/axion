@@ -9,32 +9,32 @@ bash crates/seth-pqload/sei-load/build.sh ../sei-load "$PWD/seiload-pq-build"
 cargo test --locked -p seth-pqload --features pq
 ```
 
-The build copies the pinned source into a new directory and adds only the
-authorization hook, the bytes sent to the same RPC method, and the resulting
-hash for the receipt tracker. It does not rebuild either workload or the
-sender. The Go test passes a fixed-seed stream from the native transfer and
+The build copies the pinned source into a new directory. Neither workload
+changes. The adapter signs with PQ authorization, sends the resulting bytes
+to the same RPC method, and tracks receipts by wire hash. The Go test passes
+a fixed-seed stream from the native transfer and
 CLOB-uniform generators through both the native EIP-1559 signer and the PQ
 adapter. Mocked chain quotes and a test clock make the vectors reproducible,
 including sei-load's wall-clock transfer value. The fixtures contain the first
 64 pairs per workload plus the first example of any later CLOB operation. The
 Rust test checks every pair against Seth's engine stand-in, the raw transaction
 hash used for receipt tracking, and the Rust genesis key. The adapter build
-always regenerates the Go vectors and fails if they differ from
-`parity-vectors.txt`. For an intentional update, review the diff against
-`generated-parity-vectors.txt` in the build directory before replacing the
-fixture and rerunning the checks.
+always regenerates and compares the ML-DSA-65, ML-DSA-44 and chapter 05 batch
+fixtures. For an intentional update, review the corresponding
+`generated-parity-*.txt` file in the build directory before replacing a
+fixture.
 The RPC test submits through the real sharded sender in single and batch mode
 and matches receipts keyed by the hash of the received wire payload. The
 unsigned body remains the source of the nonce for queueing and reconciliation;
 reoffers reuse the signed envelope.
 
-Generate genesis accounts with `seth-pqload net --auth mldsa65 --account-seed
+Generate genesis accounts with `seth-pqload net --auth mldsa44 --account-seed
 SEED --account-shards 40` and the usual network options. With a seed,
 `--accounts` means accounts per shard: 40,000 for transfers or 10,000 for CLOB.
 Both halves are prefunded; only the odd-index senders of the shared,
 non-disjoint pool need bindings. The seed and shard count must match the
 profile and shard flags. Before starting, each live adapter checks the first
-and last senders' ML-DSA-65 bindings and key hashes at their owner validators.
+and last senders' selected PQ bindings and key hashes at their owner validators.
 Deploy sei-load's CLOBv1 through the classical setup path and pass its
 address in the CLOB profile. Preflight compares the deployed bytecode to
 the pinned CLOBv1 runtime on those same validators.
@@ -57,7 +57,7 @@ For each shard, pass the original sei-load config and arguments:
 
 ```sh
 target/release/seth-pqload sei-load "$PWD/seiload-pq-build/seiload-pq" \
-  --config /path/to/profile.json --account-shard 0
+  --auth mldsa44 --config /path/to/profile.json --account-shard 0
 ```
 
 Use the same profile and overrides as the classical run, including the shard
@@ -65,9 +65,16 @@ committee, start time, rate schedule, receipt proxy, queue limits and receipt
 fetch workers. Use one profile on both builds rather than translating these
 settings into the standalone legacy `seth-pqload run` presets.
 
-The PQ wire type is SIP-5 `0x70`; at execution it is the same EIP-1559 body
-with only the exact SIP-5 surcharge added to the gas limit. Measure inclusion
+Without protocol batching the wire type is `0x70`. To run **chapter 05
+batching (0x74)**, add `--pq-batch-size N` after `--auth`, for a maximum of
+2–16 already queued consecutive nonces from a tracked sender. A sender with
+only one queued transaction still uses `0x70`. This option is distinct from
+sei-load's JSON-RPC batching; each protocol batch is one submission and its
+members are tracked individually.
+
+At execution, the EIP-1559 body has only the exact PQ surcharge added to the
+gas limit. Measure inclusion
 and total gas from executed blocks; for execution-only gas, subtract the
 charged SIP-5 intrinsic surcharge for each included PQ transaction, not from
-attempted or accepted transactions. The non-batched ML-DSA-65 adapter charges
-135,476 gas per transaction.
+attempted or accepted transactions. Non-batched ML-DSA-44 charges 81,236 gas
+per transaction and ML-DSA-65 charges 135,460.

@@ -221,14 +221,26 @@ pub(super) fn halt(reason: impl Into<String>) -> Stop {
 
 /// Runs a call to the staking contract.
 pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-    match dispatch(call, state) {
+    run_with_creation_policy(call, state, false)
+}
+
+pub(crate) fn run_with_creation_policy(
+    call: &NativeCall<'_>,
+    state: &mut dyn NativeState,
+    validator_creation_disabled: bool,
+) -> NativeOutcome {
+    match dispatch(call, state, validator_creation_disabled) {
         Ok(output) => NativeOutcome::Return(Bytes::from(output)),
         Err(Stop::Halt(reason)) => NativeOutcome::Halt(reason),
         Err(Stop::Revert(reason)) => NativeOutcome::Revert(abi::revert(&reason).into()),
     }
 }
 
-fn dispatch(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Result<Vec<u8>, Stop> {
+fn dispatch(
+    call: &NativeCall<'_>,
+    state: &mut dyn NativeState,
+    validator_creation_disabled: bool,
+) -> Result<Vec<u8>, Stop> {
     if call.delegate_call || call.call_code {
         return Err(halt(ERR_DELEGATE_CALL));
     }
@@ -280,7 +292,7 @@ fn dispatch(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Result<Vec<u8
         Method::CreateValidator => {
             // Read as it stands, not from the copy staking adopts at an
             // epoch's end, so that turning creation off takes effect at once.
-            if !params::create_validator_enabled(st.s.state) {
+            if validator_creation_disabled || !params::create_validator_enabled(st.s.state) {
                 return Err(halt(ERR_CREATE_VALIDATOR_DISABLED));
             }
             let pubkey = B256::from(args[0].word());

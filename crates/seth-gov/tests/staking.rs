@@ -1570,3 +1570,63 @@ fn governance_writes_staking_genesis_when_the_first_block_begins() {
         .unwrap();
     assert_eq!(state.balance(VAL1), sei(30));
 }
+
+#[test]
+fn validator_creation_policy_overrides_the_staking_parameter() {
+    use seth_engine::Natives;
+    use seth_gov::{Governance, Upgrades};
+
+    let mut harness = Harness::new(test_params());
+    set_create_validator_enabled(&mut harness.state, true);
+    let mut input = abi::selector(
+        "createValidator(bytes32,(string,string,string,string,string),uint256,uint256,uint256,uint256)",
+    )
+    .to_vec();
+    input.extend(abi::encode(&[
+        Token::Uint(U256::from(42)),
+        Token::Tuple(vec![
+            Token::String("validator"),
+            Token::String(""),
+            Token::String(""),
+            Token::String(""),
+            Token::String(""),
+        ]),
+        Token::Uint(U256::ZERO),
+        Token::Uint(U256::ZERO),
+        Token::Uint(U256::ZERO),
+        Token::Uint(sei(1)),
+    ]));
+    let env = harness.env();
+    let call = NativeCall {
+        caller: ALICE,
+        address: ADDRESS,
+        value: sei(2),
+        read_only: false,
+        delegate_call: false,
+        call_code: false,
+        input: &input,
+        registry_tx: false,
+        env: &env,
+    };
+    harness.state.add_balance(ADDRESS, call.value);
+    let governance = || {
+        Governance::new(Default::default(), Default::default(), Upgrades::default()).with_staking(
+            staking::Genesis {
+                params: test_params(),
+                validators: vec![genesis_validator(VAL1, 30)],
+            },
+        )
+    };
+    assert_eq!(
+        governance()
+            .without_validator_creation()
+            .run(&call, &mut harness.state),
+        NativeOutcome::Halt("validator creation is disabled".into())
+    );
+    assert!(harness.store().validator(ALICE).is_none());
+    assert!(matches!(
+        governance().run(&call, &mut harness.state),
+        NativeOutcome::Return(_)
+    ));
+    assert!(harness.store().validator(ALICE).is_some());
+}

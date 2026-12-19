@@ -198,7 +198,15 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
             flags.test_upgrades,
         )
         .map_err(|e| format!("{config}: {e}"))?
-        .map(Arc::new)
+        .map(|governance| {
+            #[cfg(feature = "pq")]
+            let governance = if seth_p2p::hot::enabled() {
+                governance.without_validator_creation()
+            } else {
+                governance
+            };
+            Arc::new(governance)
+        })
     };
     network.epochs = Some(Arc::new(epoch_params(first_road, params, &committee)));
     let genesis = Genesis {

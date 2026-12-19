@@ -151,12 +151,21 @@ struct Net {
     /// The index in `validators` of each lane owner, in committee order.
     owners: Vec<usize>,
     pids: HashMap<String, String>,
-    /// What `net` measured a signature check to cost.
+    /// Account layout, authorization mode and measured signature check costs.
     calibration: Value,
 }
 
 impl Net {
     fn read(dir: &str, pids: Option<&&str>) -> Result<Self, String> {
+        let calibration = std::fs::read_to_string(format!("{dir}/calibration.json"))
+            .map_err(|e| e.to_string())?;
+        let calibration: Value = serde_json::from_str(&calibration).map_err(|e| e.to_string())?;
+        if calibration.get("account_seed").is_some() {
+            return Err(
+                "seth-pqload run does not support seeded genesis directories; use seth-pqload sei-load"
+                    .into(),
+            );
+        }
         let nodes =
             std::fs::read_to_string(format!("{dir}/nodes.tsv")).map_err(|e| e.to_string())?;
         let mut all = Vec::new();
@@ -189,10 +198,8 @@ impl Net {
                 .collect(),
             None => HashMap::new(),
         };
-        let calibration = std::fs::read_to_string(format!("{dir}/calibration.json"));
-        let calibration = serde_json::from_str(&calibration.map_err(|e| e.to_string())?);
         Ok(Self {
-            calibration: calibration.map_err(|e| e.to_string())?,
+            calibration,
             dir: dir.to_owned(),
             validators: all,
             follower,

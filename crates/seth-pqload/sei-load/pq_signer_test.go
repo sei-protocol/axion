@@ -183,7 +183,7 @@ type pqTestRPC struct {
 }
 
 func (p *pqTestRPC) GetTransactionCount(_ common.Address, block string) hexutil.Uint64 {
-	if block == "latest" {
+	if block == "latest" || p.partialBatch {
 		return 1
 	}
 	return 3
@@ -209,17 +209,28 @@ func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 	if len(raw) == 0 || raw[0] != pqAuthType {
 		return common.Hash{}, fmt.Errorf("expected PQ wire bytes")
 	}
+	if p.partialBatch {
+		return common.Hash{}, errors.New("bad nonce")
+	}
 	hash := crypto.Keccak256Hash(raw)
 	p.wire <- hash
 	return hash, nil
 }
 
 func (p *pqTestRPC) GetBlockReceipts(block string) []map[string]any {
-	if block != "0x2" {
+	if block != "0x2" && !(p.partialBatch && block == "0x3") {
 		return []map[string]any{}
 	}
+	hashes := *p.hashes.Load()
+	if p.partialBatch {
+		if block == "0x2" {
+			hashes = hashes[:1]
+		} else {
+			hashes = hashes[1:]
+		}
+	}
 	var receipts []map[string]any
-	for _, hash := range *p.hashes.Load() {
+	for _, hash := range hashes {
 		receipts = append(receipts, map[string]any{"transactionHash": hash, "status": "0x1"})
 	}
 	return receipts
@@ -356,8 +367,14 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 				require.EqualValues(t, tc.sends/3, chapterBatches.Load())
 			}
 			if tc.partial {
-				require.Equal(t, []uint64{2, 1}, discarded)
-				require.EqualValues(t, 1, sender.Nonce(account))
+				require.Empty(t, discarded)
+				require.EqualValues(t, tc.sends, sender.Nonce(account))
+				next := unsignedLoadTx(account, sender.Nonce(account))
+				next.Scenario.OnDiscard = func() { discarded = append(discarded, next.EthTx.Nonce()) }
+				require.NoError(t, sender.Send(ctx, next))
+				require.NoError(t, sender.Flush(ctx))
+				require.Equal(t, []uint64{uint64(tc.sends)}, discarded)
+				require.EqualValues(t, tc.sends, sender.Nonce(account), "a later reset must not rewind into the tracked batch")
 			}
 			if tc.tps != rate.Inf {
 				minimum := time.Duration(float64(tc.sends-1) / float64(tc.tps) * float64(time.Second))
@@ -379,13 +396,14 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 					t.Fatal("missing PQ envelope on RPC")
 				}
 			}
-			if tc.partial {
-				hashes = hashes[:1]
-			}
 			api.hashes.Store(&hashes)
 			require.Eventually(t, func() bool { return tracker.Summary().InflightAtShutdown == uint64(len(hashes)) }, time.Second, time.Millisecond)
 			for _, n := range []int64{1, 2} {
 				api.heads <- &ethtypes.Header{Number: big.NewInt(n), Difficulty: big.NewInt(0)}
+			}
+			if tc.partial {
+				require.Eventually(t, func() bool { return tracker.Summary().Included == 1 }, time.Second, time.Millisecond)
+				api.heads <- &ethtypes.Header{Number: big.NewInt(3), Difficulty: big.NewInt(0)}
 			}
 			require.Eventually(t, func() bool { return tracker.Summary().Included == uint64(len(hashes)) }, time.Second, time.Millisecond)
 		})

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/mldsa"
 	"fmt"
-	"log"
 	"math"
 	"math/big"
 	"os"
@@ -180,22 +179,13 @@ func (q *TxsQueue) pacePQBatch(ctx context.Context, head *types.LoadTx, maxSize 
 	return unit
 }
 
-func (c *ethClient) executedNonce(ctx context.Context, addr common.Address) (uint64, error) {
-	return c.clients[c.clientID(addr)].NonceAt(ctx, addr, nil)
-}
-
-func (ss *ShardedSender) reconcilePQBatch(ctx context.Context, addr common.Address, unit []*types.LoadTx, nonce uint64) {
-	for _, member := range unit {
-		memberNonce := member.EthTx.Nonce()
-		if memberNonce < nonce {
-			if ss.inclusion != nil {
-				ss.inclusion.Submit(ctx, member)
-			}
-		} else {
-			log.Printf("chapter 05 batch member %s nonce %d discarded: executed nonce stopped at %d",
-				addr, memberNonce, nonce)
-		}
-	}
+func (q *TxsQueue) popAmbiguousPQBatch(addr common.Address, end uint64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	state := q.byAddr[addr]
+	// Expiry is not proof that pending transactions cannot still execute.
+	state.ambiguousBatchEnd = max(state.ambiguousBatchEnd, end)
+	q.popHead(addr)
 }
 
 func (c *ethClient) sendPQBatch(ctx context.Context, txs []*types.LoadTx) error {

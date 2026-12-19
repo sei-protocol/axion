@@ -1,6 +1,7 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR` at
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1254,14 +1255,21 @@ const EXCHANGE: Duration = Duration::from_secs(5);
 
 /// Answers HTTP requests on `listener`: `/metrics` with the metrics,
 /// `/healthz` while the process runs and `/readyz` while it is in sync,
-/// with AppQCs checking roads within `keep` of the next. If `profiling`,
+/// with AppQCs checking roads within `keep` of the next. `/apphash/ROAD`
+/// answers a retained local AppHash to callers on loopback. If `profiling`,
 /// `/debug/pprof/profile?seconds=N` also answers a CPU profile to a caller
 /// on a loopback address that connected to one. A local proxy that forwards
 /// to the pod address does not pass, but one that forwards to 127.0.0.1 does.
 /// It answers at most [`CONNECTIONS`] at once, [`CONNECTIONS_PER_HOST`] of
 /// them from one host, and closes any more on accept.
-pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
+pub async fn serve(
+    listener: TcpListener,
+    keep: u64,
+    profiling: bool,
+    app_hash: impl Fn(u64) -> Option<[u8; 32]> + Send + Sync + 'static,
+) {
     let open = Arc::new(Semaphore::new(CONNECTIONS));
+    let app_hash = Arc::new(app_hash);
     let hosts = Hosts::new(CONNECTIONS_PER_HOST);
     loop {
         let Ok((mut conn, peer)) = listener.accept().await else {
@@ -1274,6 +1282,7 @@ pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
         let Ok(permit) = open.clone().try_acquire_owned() else {
             continue;
         };
+        let app_hash = app_hash.clone();
         tokio::spawn(async move {
             let _held = (place, permit);
             let mut request = [0; 1024];
@@ -1282,16 +1291,15 @@ pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
                 Ok(n) if n > 0 => n,
                 _ => return,
             };
-            let local = profiling
-                && peer.ip().to_canonical().is_loopback()
-                && conn
-                    .local_addr()
-                    .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
-            let (status, body) = match local.then(|| profile_seconds(&request[..n])).flatten() {
+            let local = conn.local_addr().ok();
+            let (status, body) = match (profiling && is_loopback(peer, local))
+                .then(|| profile_seconds(&request[..n]))
+                .flatten()
+            {
                 Some(seconds) => profile(seconds).await,
                 None => {
                     let ready = || unix_now().is_some_and(|now| METRICS.ready(now, keep));
-                    respond(&request[..n], ready)
+                    respond(&request[..n], ready, peer, local, |road| app_hash(road))
                 }
             };
             let response = format!(
@@ -1362,9 +1370,20 @@ async fn read_request(conn: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> us
     n
 }
 
+fn is_loopback(peer: SocketAddr, local: Option<SocketAddr>) -> bool {
+    peer.ip().to_canonical().is_loopback()
+        && local.is_some_and(|addr| addr.ip().to_canonical().is_loopback())
+}
+
 /// The status line and body answering `request`, which is in sync if
 /// `ready` says so.
-fn respond(request: &[u8], ready: impl FnOnce() -> bool) -> (&'static str, String) {
+fn respond(
+    request: &[u8],
+    ready: impl FnOnce() -> bool,
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
+    app_hash: impl FnOnce(u64) -> Option<[u8; 32]>,
+) -> (&'static str, String) {
     let line = request.split(|&b| b == b'\n').next().unwrap_or_default();
     let mut words = line.split(|&b| b == b' ');
     let (method, path) = (words.next(), words.next().unwrap_or_default());
@@ -1377,6 +1396,15 @@ fn respond(request: &[u8], ready: impl FnOnce() -> bool) -> (&'static str, Strin
         b"/healthz" => ("200 OK", "ok\n".into()),
         b"/readyz" if ready() => ("200 OK", "ready\n".into()),
         b"/readyz" => ("503 Service Unavailable", "syncing\n".into()),
+        path if path.starts_with(b"/apphash/") && is_loopback(peer, local) => {
+            let road = std::str::from_utf8(&path[b"/apphash/".len()..])
+                .ok()
+                .and_then(|road| road.parse::<u64>().ok());
+            match road.and_then(app_hash) {
+                Some(hash) => ("200 OK", format!("{}\n", hex::encode(hash))),
+                None => ("404 Not Found", String::new()),
+            }
+        }
         _ => ("404 Not Found", String::new()),
     }
 }
@@ -1489,7 +1517,10 @@ mod tests {
 
     #[test]
     fn routes_requests_by_path() {
-        let status = |request: &str, ready| respond(request.as_bytes(), || ready).0;
+        let addr = "127.0.0.1:9464".parse().unwrap();
+        let status = |request: &str, ready| {
+            respond(request.as_bytes(), || ready, addr, Some(addr), |_| None).0
+        };
         assert_eq!(status("GET /metrics HTTP/1.1\r\n\r\n", false), "200 OK");
         assert_eq!(status("GET / HTTP/1.1\r\n", false), "200 OK");
         assert_eq!(status("GET /healthz HTTP/1.1\r\n", false), "200 OK");
@@ -1504,11 +1535,79 @@ mod tests {
         assert_eq!(status("garbage", true), "405 Method Not Allowed");
     }
 
+    #[test]
+    fn serves_the_local_app_hash_for_a_retained_road_only() {
+        let addr = "127.0.0.1:9464".parse().unwrap();
+        let answer = |request: &str| {
+            respond(
+                request.as_bytes(),
+                || false,
+                addr,
+                Some(addr),
+                |road| (road == 7).then_some([42; 32]),
+            )
+        };
+        assert_eq!(
+            answer("GET /apphash/7 HTTP/1.1"),
+            ("200 OK", "2a".repeat(32) + "\n")
+        );
+        for road in ["6", "latest", "18446744073709551616"] {
+            assert_eq!(
+                answer(&format!("GET /apphash/{road} HTTP/1.1")).0,
+                "404 Not Found"
+            );
+        }
+        assert_eq!(
+            answer("POST /apphash/7 HTTP/1.1").0,
+            "405 Method Not Allowed"
+        );
+    }
+
+    #[test]
+    fn refuses_app_hash_without_a_loopback_connection() {
+        let loopback = "127.0.0.1:9464".parse().unwrap();
+        let remote = "192.0.2.1:9464".parse().unwrap();
+        for (peer, local) in [
+            (remote, Some(loopback)),
+            (loopback, Some(remote)),
+            (loopback, None),
+        ] {
+            let answer = respond(
+                b"GET /apphash/7 HTTP/1.1",
+                || false,
+                peer,
+                local,
+                |_| panic!("AppHash lookup outside loopback"),
+            );
+            assert_eq!(answer, ("404 Not Found", String::new()));
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_app_hash_on_loopback_without_profiling() {
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let addr = (
+            std::net::Ipv4Addr::LOCALHOST,
+            listener.local_addr().unwrap().port(),
+        );
+        tokio::spawn(serve(listener, 10, false, |road| {
+            (road == 7).then_some([42; 32])
+        }));
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET /apphash/7 HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        conn.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(answer.ends_with(&format!("\r\n\r\n{}\n", "2a".repeat(32))));
+    }
+
     #[tokio::test]
     async fn answers_at_most_its_connections_at_once() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, 10, false));
+        tokio::spawn(serve(listener, 10, false, |_| None));
         let connect = |host: u8| async move {
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
             socket.bind(([127, 0, 0, host], 0).into()).unwrap();
@@ -1555,7 +1654,11 @@ mod tests {
         });
         let mut request = [0; 1024];
         let n = read_request(&mut server, &mut request).await;
-        assert_eq!(respond(&request[..n], || false).0, "200 OK");
+        let addr = "127.0.0.1:9464".parse().unwrap();
+        assert_eq!(
+            respond(&request[..n], || false, addr, Some(addr), |_| None).0,
+            "200 OK"
+        );
         drop(sending.await.unwrap());
         assert_eq!(read_request(&mut server, &mut request).await, 0);
     }

@@ -437,16 +437,28 @@ async fn start_services(
     METRICS.checked_road.store(chain.hashes.checked, Relaxed);
     // Tasks that run until the process stops; any of them ending stops it.
     let mut actors = JoinSet::new();
-    if let Some(addr) = &flags.metrics {
-        let listener = TcpListener::bind(addr).await;
-        let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        let serving = tokio::spawn(metrics::serve(listener, KEEP / 2, flags.cpu_profile));
-        actors.spawn(ended("the metrics server", serving));
-    }
     let rpc = match &flags.forward {
         Some(url) => Rpc::forwarding(chain, url)?,
         None => Rpc::new(chain),
     };
+    if let Some(addr) = &flags.metrics {
+        let listener = TcpListener::bind(addr).await;
+        let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
+        let rpc = rpc.clone();
+        let serving = tokio::spawn(metrics::serve(
+            listener,
+            KEEP / 2,
+            flags.cpu_profile,
+            move |road| {
+                rpc.chain()
+                    .hashes
+                    .computed
+                    .get(&road)
+                    .map(|computed| computed.app)
+            },
+        ));
+        actors.spawn(ended("the metrics server", serving));
+    }
     rpc.hold_receipts(flags.receipts_mib.saturating_mul(1 << 20));
     if let Some(addr) = flags.rpc_addr {
         let (addr, server) = seth_rpc::serve(rpc.clone(), addr)

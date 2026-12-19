@@ -209,9 +209,7 @@ mod tests {
             assert!(Public::new(scheme, &key.public()[1..]).is_none());
             assert_eq!(Scheme::from_id(scheme as u8), Some(scheme));
         }
-        for id in [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0c, 0x44, 0x65, 0x87,
-        ] {
+        for id in account::RETIRED.into_iter().chain([0x44, 0x65, 0x87]) {
             assert_eq!(Scheme::from_id(id), None);
         }
     }

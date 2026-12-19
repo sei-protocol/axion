@@ -1715,6 +1715,7 @@ async fn lane_proposals_follow_the_epoch_boundary() {
     });
     hot::install(1, schedule, keys).unwrap();
     let (n, peer) = (net.open(0), net.open(1));
+    let earlier = peer_block(&peer);
     let committed = peer_block(&peer);
     let carried = peer_block(&peer);
     let header = committed.msg.as_ref().unwrap().header.as_ref().unwrap();
@@ -1723,7 +1724,7 @@ async fn lane_proposals_follow_the_epoch_boundary() {
         committed.sig.as_ref().unwrap().sig.as_ref().unwrap().len(),
         old.signature_len()
     );
-    n.take_block(committed.clone()).await.unwrap();
+    n.take_block(earlier.clone()).await.unwrap();
     {
         let mut st = n.lock();
         st.epoch = net.epochs.epoch(2).unwrap();
@@ -1735,7 +1736,7 @@ async fn lane_proposals_follow_the_epoch_boundary() {
                     lane_ranges: vec![autobahn::LaneRange {
                         lane_id: Some(lane.clone()),
                         first: Some(0),
-                        next: Some(1),
+                        next: Some(2),
                         last_hash: Some(block_header_hash(header).unwrap().to_vec()),
                     }],
                     ..Default::default()
@@ -1745,22 +1746,47 @@ async fn lane_proposals_follow_the_epoch_boundary() {
             ..Default::default()
         });
     }
-    n.take_block(committed.clone()).await.unwrap();
-    assert_eq!(
-        n.take_block(carried.clone()).await.unwrap_err().to_string(),
-        "lane proposal is outside the previous epoch boundary"
+    let mut different = committed.clone();
+    let msg = different.msg.as_mut().unwrap();
+    let payload = msg.payload.as_mut().unwrap();
+    payload.total_gas_estimated = Some(payload.total_gas_estimated.unwrap() + 1);
+    msg.header.as_mut().unwrap().payload_hash = Some(autobahn::hash(payload).to_vec());
+    different.sig = crate::signature(
+        0,
+        &peer.seed,
+        &autobahn::lane_proposal_hash(msg, different.epoch_index),
     );
+    assert!(Lanes::check(different.clone()).is_ok());
+    for block in [different, earlier, carried.clone()] {
+        assert_eq!(
+            n.take_block(block).await.unwrap_err().to_string(),
+            "lane proposal is outside the previous epoch boundary"
+        );
+    }
+    n.take_block(committed.clone()).await.unwrap();
+    assert_eq!(n.lock().lanes.next(&peer.key), Some(2));
     {
         peer.lock().epoch = net.epochs.epoch(2).unwrap();
     }
-    let current = peer.lane_proposal(lane, 1).await.unwrap().unwrap();
+    let current = peer.lane_proposal(lane, 2).await.unwrap().unwrap();
     assert_eq!(current.msg, carried.msg);
     assert_eq!(current.epoch_index, Some(1));
     assert_eq!(
         current.sig.as_ref().unwrap().sig.as_ref().unwrap().len(),
         new.signature_len()
     );
+    assert_eq!(peer.lock().lanes.block(&peer.key, 2), Some(&current));
+    assert_eq!(
+        peer.lane_proposal(lane, 2).await.unwrap(),
+        Some(current.clone())
+    );
     n.take_block(current).await.unwrap();
+    peer.lock().lanes.prune(
+        &peer.key,
+        3,
+        Some(block_header_hash(carried.msg.as_ref().unwrap().header.as_ref().unwrap()).unwrap()),
+    );
+    assert_eq!(peer.lane_proposal(lane, 2).await.unwrap(), None);
 
     n.lock().epoch = net.epochs.epoch(4).unwrap();
     assert_eq!(

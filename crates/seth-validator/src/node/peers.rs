@@ -137,8 +137,8 @@ fn check_lane_proposal_epoch(epochs: &dyn Epochs, st: &State, block: &SignedBloc
     Ok(())
 }
 
-// Earlier committed roads have their own fetch path; only the closing
-// CommitQC can attest a lane position for the live handover.
+// Only the tip is directly certified; earlier blocks need the road's
+// certified fetch path to link them back to that tip.
 fn on_closing_road(st: &State, block: &SignedBlock) -> bool {
     let Some(road) = st.epoch.first_road.checked_sub(1) else {
         return false;
@@ -157,8 +157,11 @@ fn on_closing_road(st: &State, block: &SignedBlock) -> bool {
     ) else {
         return false;
     };
-    lane_range(boundary, (key, joined))
-        .is_ok_and(|(first, next, _)| (first..next).contains(&number))
+    lane_range(boundary, (key, joined)).is_ok_and(|(first, next, last)| {
+        number >= first
+            && next.checked_sub(1) == Some(number)
+            && block_header_hash(header).is_ok_and(|hash| hash == last)
+    })
 }
 
 fn committee_has_lane(epoch: &Epoch, block: &SignedBlock) -> bool {

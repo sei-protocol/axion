@@ -179,6 +179,30 @@ impl Lanes {
         lane.blocks.get(usize::try_from(i).ok()?).map(|(_, b)| b)
     }
 
+    /// Updates the serving signature in place so it shares the held block's lifetime.
+    #[cfg(feature = "pq")]
+    pub(crate) fn resign_own_block(
+        &mut self,
+        id: &LaneId,
+        number: u64,
+        epoch: u64,
+    ) -> Option<SignedBlock> {
+        let lane = self
+            .lanes
+            .get_mut(&self.key)
+            .filter(|lane| lane.id == *id)?;
+        let i = usize::try_from(number.checked_sub(lane.first)?).ok()?;
+        let (_, block) = lane.blocks.get_mut(i)?;
+        let msg = block.msg.as_ref()?;
+        block.epoch_index = Some(epoch);
+        block.sig = signature(
+            epoch,
+            &self.seed,
+            &lane_proposal_hash(msg, block.epoch_index),
+        );
+        Some(block.clone())
+    }
+
     /// Whether this member's lane can take another block: it has room, and
     /// the block's parent is known.
     pub fn has_capacity(&self) -> bool {

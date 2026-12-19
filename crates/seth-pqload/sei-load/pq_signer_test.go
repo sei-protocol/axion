@@ -529,6 +529,52 @@ func TestPQBatchCancelsPendingTailPermit(t *testing.T) {
 	})
 }
 
+func TestPQSenderRequeuesRetryWithoutTailPermit(t *testing.T) {
+	t.Setenv("SETH_PQLOAD_AUTH", "mldsa44")
+	t.Setenv("SETH_PQLOAD_BATCH_SIZE", "2")
+	synctest.Test(t, func(t *testing.T) {
+		settings := config.DefaultSettings()
+		settings.DryRun = true
+		settings.MaxInFlight = 3
+		cfg := &config.LoadConfig{ChainID: 713799, SeiChainID: "test-chain", Settings: &settings}
+		limiter := rate.NewLimiter(rate.Inf, 1)
+		sender := NewShardedSender(cfg, limiter, stats.NewCollector(), nil)
+
+		account := types.NewAccount(true)
+		unit := []*types.LoadTx{unsignedLoadTx(account, 0), unsignedLoadTx(account, 1)}
+		require.NoError(t, (&pqSigner{use44: true}).signBatch(unit, cfg.GetChainID()))
+		for _, tx := range unit {
+			tx.SendAttempts = 1
+			require.NoError(t, sender.Send(t.Context(), tx))
+		}
+		other := unsignedLoadTx(types.NewAccount(true), 0)
+		require.NoError(t, sender.Send(t.Context(), other))
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		done := make(chan error, 1)
+		tailWaits := 0
+		go func() {
+			done <- sender.run(ctx, func(ctx context.Context) error {
+				tailWaits++
+				if tailWaits == 1 {
+					return rate.NewLimiter(0, 0).Wait(ctx)
+				}
+				return limiter.Wait(ctx)
+			})
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		require.NoError(t, sender.Flush(ctx))
+		require.Equal(t, 2, tailWaits)
+		for _, tx := range unit {
+			require.EqualValues(t, 2, tx.SendAttempts)
+		}
+		require.EqualValues(t, 1, other.SendAttempts)
+	})
+}
+
 var doneComparing = errors.New("finished comparing bodies")
 
 type compareBodies struct {

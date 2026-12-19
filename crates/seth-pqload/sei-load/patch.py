@@ -11,23 +11,29 @@ def replace(path, old, new):
     path.write_text(source.replace(old, new))
 
 
-replace("sender/sharded_sender.go", "signer := ethtypes.LatestSignerForChainID(ss.cfg.GetChainID())", """
+replace("sender/sharded_sender.go", """func (ss *ShardedSender) Run(ctx context.Context) error {
+	signer := ethtypes.LatestSignerForChainID(ss.cfg.GetChainID())""", """func (ss *ShardedSender) Run(ctx context.Context) error {
+	return ss.run(ctx, ss.limiter.Wait)
+}
+
+func (ss *ShardedSender) run(ctx context.Context, waitTail func(context.Context) error) error {
 	chainID := ss.cfg.GetChainID()
 	signer := ethtypes.LatestSignerForChainID(chainID)
 	pq := pqSignerFromEnv()
 	pqBatch, err := pqBatchSize()
 	if err != nil {
 		return err
-	}""".strip())
+	}""")
 replace("sender/sharded_sender.go", """			g.Go(func() error {
 				// Sign the transaction.""", """			unit := []*types.LoadTx{tx}
 			if pqBatch > 1 && tx.Scenario.Sender.Tracked {
 				// Pace the tail before the dispatch loop reserves the next head.
-				unit = ss.queue.pacePQBatch(ctx, tx, pqBatch, ss.limiter.Wait)
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if len(unit) == 0 {
+				unit = ss.queue.pacePQBatch(ctx, tx, pqBatch, waitTail)
+				if err := ctx.Err(); err != nil || len(unit) == 0 {
+					ss.queue.Requeue(addr)
+					if err != nil {
+						return err
+					}
 					continue
 				}
 			}

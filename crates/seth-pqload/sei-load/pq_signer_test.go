@@ -176,17 +176,29 @@ func TestPQConfigChecksCLOBRuntime(t *testing.T) {
 }
 
 type pqTestRPC struct {
-	wire         chan common.Hash
-	heads        chan *ethtypes.Header
-	hashes       atomic.Pointer[[]common.Hash]
-	partialBatch bool
+	wire          chan common.Hash
+	heads         chan *ethtypes.Header
+	hashes        atomic.Pointer[[]common.Hash]
+	ambiguous     bool
+	admitted      int
+	delayReceipts bool
+	pendingReads  atomic.Int32
 }
 
-func (p *pqTestRPC) GetTransactionCount(_ common.Address, block string) hexutil.Uint64 {
-	if block == "latest" {
-		return 1
+func (p *pqTestRPC) GetTransactionCount(_ common.Address, block string) (hexutil.Uint64, error) {
+	if p.ambiguous {
+		if block == "pending" {
+			if p.pendingReads.Add(1) == 1 && p.admitted == 1 {
+				return 0, errors.New("temporarily unavailable")
+			}
+			return hexutil.Uint64(p.admitted), nil
+		}
+		return 0, nil
 	}
-	return 3
+	if block == "latest" {
+		return 1, nil
+	}
+	return 3, nil
 }
 
 func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
@@ -195,13 +207,15 @@ func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 		if err := rlp.DecodeBytes(raw[1:], &members); err != nil {
 			return common.Hash{}, err
 		}
-		for _, member := range members {
+		for i, member := range members {
 			if len(member) == 0 || member[0] != pqBatchType {
 				return common.Hash{}, fmt.Errorf("expected chapter 05 batch member")
 			}
-			p.wire <- crypto.Keccak256Hash(member)
+			if !p.ambiguous || i < p.admitted {
+				p.wire <- crypto.Keccak256Hash(member)
+			}
 		}
-		if p.partialBatch {
+		if p.ambiguous {
 			return common.Hash{}, errors.New("lost batch response")
 		}
 		return crypto.Keccak256Hash(members[0]), nil
@@ -209,20 +223,17 @@ func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 	if len(raw) == 0 || raw[0] != pqAuthType {
 		return common.Hash{}, fmt.Errorf("expected PQ wire bytes")
 	}
-	if p.partialBatch {
-		return common.Hash{}, errors.New("bad nonce")
-	}
 	hash := crypto.Keccak256Hash(raw)
 	p.wire <- hash
 	return hash, nil
 }
 
 func (p *pqTestRPC) GetBlockReceipts(block string) []map[string]any {
-	if block != "0x2" && !(p.partialBatch && block == "0x3") {
+	if block != "0x2" && !(p.delayReceipts && block == "0x3") {
 		return []map[string]any{}
 	}
 	hashes := *p.hashes.Load()
-	if p.partialBatch {
+	if p.delayReceipts {
 		if block == "0x2" {
 			hashes = hashes[:1]
 		} else {
@@ -263,13 +274,15 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 		sends      int
 		sameSender bool
 		tps        rate.Limit
-		partial    bool
+		admitted   int // -1 is an unambiguous send
 	}{
-		{"single", 1, 1, false, rate.Inf, false},
-		{"rpc-batched", 2, 24, false, rate.Inf, false},
-		{"chapter-05-batched", 1, 6, true, rate.Inf, false},
-		{"chapter-05-batched-at-finite-rate", 1, 6, true, 10, false},
-		{"chapter-05-partially-executed", 1, 3, true, rate.Inf, true},
+		{"single", 1, 1, false, rate.Inf, -1},
+		{"rpc-batched", 2, 24, false, rate.Inf, -1},
+		{"chapter-05-batched", 1, 6, true, rate.Inf, -1},
+		{"chapter-05-batched-at-finite-rate", 1, 6, true, 10, -1},
+		{"chapter-05-never-admitted", 1, 3, true, rate.Inf, 0},
+		{"chapter-05-admitted-prefix", 1, 3, true, rate.Inf, 1},
+		{"chapter-05-admitted-with-delayed-receipts", 1, 3, true, rate.Inf, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.sameSender {
@@ -278,11 +291,8 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			if tc.partial {
-				shortenNonceSettle(t)
-			}
 			api := &pqTestRPC{wire: make(chan common.Hash, tc.sends), heads: make(chan *ethtypes.Header, 2),
-				partialBatch: tc.partial}
+				ambiguous: tc.admitted >= 0, admitted: tc.admitted, delayReceipts: tc.admitted == tc.sends}
 			var requests, fullBatches, chapterBatches atomic.Int64
 			server := rpc.NewServer()
 			defer server.Stop()
@@ -339,7 +349,7 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 				for i := range tc.sends {
 					tx := unsignedLoadTx(account, uint64(i))
 					tx.Scenario.Operation = "transfer"
-					if tc.partial {
+					if api.ambiguous {
 						tx.Scenario.OnDiscard = func() { discarded = append(discarded, uint64(i)) }
 					}
 					require.NoError(t, sender.Send(ctx, tx))
@@ -366,15 +376,27 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			if tc.sameSender {
 				require.EqualValues(t, tc.sends/3, chapterBatches.Load())
 			}
-			if tc.partial {
-				require.Empty(t, discarded)
-				require.EqualValues(t, tc.sends, sender.Nonce(account))
-				next := unsignedLoadTx(account, sender.Nonce(account))
-				next.Scenario.OnDiscard = func() { discarded = append(discarded, next.EthTx.Nonce()) }
-				require.NoError(t, sender.Send(ctx, next))
-				require.NoError(t, sender.Flush(ctx))
-				require.Equal(t, []uint64{uint64(tc.sends)}, discarded)
-				require.EqualValues(t, tc.sends, sender.Nonce(account), "a later reset must not rewind into the tracked batch")
+			wantHashes := tc.sends
+			if api.ambiguous {
+				if tc.admitted == 1 {
+					require.EqualValues(t, 2, api.pendingReads.Load())
+				} else {
+					require.EqualValues(t, 1, api.pendingReads.Load())
+				}
+				require.EqualValues(t, tc.admitted, sender.Nonce(account))
+				var wantDiscarded []uint64
+				for i := tc.sends - 1; i >= tc.admitted; i-- {
+					wantDiscarded = append(wantDiscarded, uint64(i))
+				}
+				require.Equal(t, wantDiscarded, discarded)
+				if tc.admitted < tc.sends {
+					next := unsignedLoadTx(account, uint64(tc.admitted))
+					next.Scenario.Operation = "transfer"
+					require.NoError(t, sender.Send(ctx, next))
+					require.NoError(t, sender.Flush(ctx))
+					require.EqualValues(t, tc.admitted+1, sender.Nonce(account))
+					wantHashes = tc.admitted + 1
+				}
 			}
 			if tc.tps != rate.Inf {
 				minimum := time.Duration(float64(tc.sends-1) / float64(tc.tps) * float64(time.Second))
@@ -384,9 +406,9 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			if tc.size > 1 {
 				require.Positive(t, fullBatches.Load(), "no two PQ envelopes shared a batch")
 			}
-			hashes := make([]common.Hash, 0, tc.sends)
+			hashes := make([]common.Hash, 0, wantHashes)
 			seen := make(map[common.Hash]bool)
-			for range tc.sends {
+			for range wantHashes {
 				select {
 				case hash := <-api.wire:
 					require.False(t, seen[hash], "duplicate PQ envelope")
@@ -401,18 +423,11 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			for _, n := range []int64{1, 2} {
 				api.heads <- &ethtypes.Header{Number: big.NewInt(n), Difficulty: big.NewInt(0)}
 			}
-			if tc.partial {
+			if api.delayReceipts {
 				require.Eventually(t, func() bool { return tracker.Summary().Included == 1 }, time.Second, time.Millisecond)
 				api.heads <- &ethtypes.Header{Number: big.NewInt(3), Difficulty: big.NewInt(0)}
 			}
 			require.Eventually(t, func() bool { return tracker.Summary().Included == uint64(len(hashes)) }, time.Second, time.Millisecond)
-			if tc.partial {
-				require.Eventually(t, func() bool {
-					sender.queue.mu.Lock()
-					defer sender.queue.mu.Unlock()
-					return sender.queue.byAddr[account.Address].ambiguousBatch == nil
-				}, time.Second, time.Millisecond)
-			}
 		})
 	}
 }
@@ -424,38 +439,6 @@ func TestPQAuthDoesNotFallBackForUnsupportedValue(t *testing.T) {
 	t.Setenv("SETH_PQLOAD_AUTH", "unsupported")
 	require.Nil(t, pqSignerFromEnv())
 	require.EqualError(t, CheckPQConfig(t.Context(), nil), `unsupported PQ authorization "unsupported"`)
-}
-
-func TestPQBatchRecoveryUsesPendingNonce(t *testing.T) {
-	for _, pending := range []uint64{0, 1} {
-		t.Run(fmt.Sprint(pending), func(t *testing.T) {
-			queue := NewTxsQueue(4)
-			account := types.NewAccount(true)
-			addr := account.Address
-			ctx := t.Context()
-			for i := range uint64(4) {
-				require.NoError(t, queue.Push(ctx, unsignedLoadTx(account, i)))
-			}
-			head, err := queue.PopReady(ctx)
-			require.NoError(t, err)
-			unit := queue.pqBatch(head, 3)
-			head.PQBatchCount = uint64(len(unit))
-			queue.trackAmbiguousPQBatch(addr, unit)
-			queue.PopSent(addr)
-			next, err := queue.PopReady(ctx)
-			require.NoError(t, err)
-			require.EqualValues(t, 3, next.EthTx.Nonce())
-			queue.reset(addr, pending, true, true)
-			require.Equal(t, pending, queue.Nonce(account))
-			replacement := unsignedLoadTx(account, pending)
-			require.NoError(t, queue.Push(ctx, replacement))
-			resumed, err := queue.PopReady(ctx)
-			require.NoError(t, err)
-			require.Same(t, replacement, resumed)
-			queue.Reset(addr, pending, true)
-			require.Equal(t, pending, queue.Nonce(account))
-		})
-	}
 }
 
 func TestPQBatchKeepsUngrantedNoncesQueued(t *testing.T) {

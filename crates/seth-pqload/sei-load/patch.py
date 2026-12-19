@@ -65,33 +65,27 @@ replace("sender/sharded_sender.go", """				tx.SendAttempts++
 replace("sender/sharded_sender.go", "ss.inclusion.Submit(ctx, tx)", """for _, member := range unit {
 						ss.inclusion.Submit(ctx, member)
 					}""")
-replace("sender/sharded_sender.go", """					nonce, err := ss.recoverNonce(ctx, client, addr)""", """					// An ambiguous batch may still be queued for execution. Let its receipts
-					// settle the outcome while pending-nonce reads govern recovery.
-					if len(unit) > 1 && !refused {
-						ss.queue.trackAmbiguousPQBatch(addr, unit)
+replace("sender/sharded_sender.go", """					if errors.Is(err, errNonceUnavailable) {""", """					// Do not discard or resend a batch whose admission is still unknown.
+					if err != nil && !refused && len(unit) > 1 {
+						return fmt.Errorf("reconcile PQ batch for %v: %w", addr, err)
+					}
+					if errors.Is(err, errNonceUnavailable) {""")
+replace("sender/sharded_sender.go", """					if !refused {
+						// The chain may have taken the head""", """					if !refused && len(unit) > 1 {
 						for _, member := range unit {
+							if member.EthTx.Nonce() >= nonce {
+								break
+							}
 							if ss.inclusion != nil {
 								ss.inclusion.Submit(ctx, member)
 							}
 						}
-						ss.queue.PopSent(addr)
-						return nil
-					}
-					nonce, err := ss.recoverNonce(ctx, client, addr)""")
-replace("sender/sharded_sender.go", """					log.Printf("resetting %v nonce from %v to %v", addr, tx.EthTx.Nonce(), nonce)
-					ss.queue.Reset(addr, nonce, refused)""", """					log.Printf("resetting %v nonce from %v to %v", addr, tx.EthTx.Nonce(), nonce)
-					ss.queue.reset(addr, nonce, refused, true)""")
-replace("sender/txs_queue.go", "firstNonce uint64", """firstNonce uint64
-	ambiguousBatch *ambiguousPQBatch""")
-replace("sender/txs_queue.go", """func (q *TxsQueue) Reset(addr common.Address, nonce uint64, headRefused bool) {""", """func (q *TxsQueue) Reset(addr common.Address, nonce uint64, headRefused bool) {
-	q.reset(addr, nonce, headRefused, false)
-}
-
-func (q *TxsQueue) reset(addr common.Address, nonce uint64, headRefused, pendingKnown bool) {""")
-replace("sender/txs_queue.go", """		state.firstNonce = nonce
-		state.nextNonce = nonce""", """		nonce = state.recoverPQNonce(nonce, pendingKnown)
-		state.firstNonce = nonce
-		state.nextNonce = nonce""")
+						if nonce == unit[len(unit)-1].EthTx.Nonce()+1 {
+							ss.queue.PopSent(addr)
+							return nil
+						}
+					} else if !refused {
+						// The chain may have taken the head""")
 replace("sender/txs_queue.go", """	delete(q.txs, an)
 	state.firstNonce += 1""", """	count := max(uint64(1), tx.PQBatchCount)
 	for i := range count {
@@ -131,8 +125,7 @@ replace("types/scenario.go", 'ethtypes "github.com/ethereum/go-ethereum/core/typ
 replace("types/scenario.go", "EthTx    *ethtypes.Transaction", """EthTx    *ethtypes.Transaction
 	SignedRaw []byte
 	PQBatchRaw []byte
-	PQBatchCount uint64
-	OnPQIncluded func()""")
+	PQBatchCount uint64""")
 replace("types/scenario.go", "// JSONRPCRequest represents", """// Raw returns the signed envelope used for submission.
 func (tx *LoadTx) Raw() ([]byte, error) {
 	if tx.SignedRaw != nil {
@@ -151,16 +144,6 @@ func (tx *LoadTx) Hash() common.Hash {
 
 // JSONRPCRequest represents""")
 replace("stats/outcome_tracker.go", "hash := tx.EthTx.Hash()", "hash := tx.Hash()")
-replace("stats/outcome_tracker.go", "result := resolvedOutcome{", "result := resolvedOutcome{\n\t\t\tonPQIncluded: e.tx.OnPQIncluded,")
-replace("stats/outcome_tracker.go", "type resolvedOutcome struct {", "type resolvedOutcome struct {\n\tonPQIncluded func()")
-replace("stats/outcome_tracker.go", """	for _, r := range resolved {
-		t.report(ctx, r.outcome, r.scenario)
-		if r.outcome == OutcomeCommitted""", """	for _, r := range resolved {
-		if r.onPQIncluded != nil {
-			r.onPQIncluded()
-		}
-		t.report(ctx, r.outcome, r.scenario)
-		if r.outcome == OutcomeCommitted""")
 replace("types/account.go", """	var index [16]byte
 	binary.BigEndian.PutUint64(index[:8], uint64(shard))
 	result := make([]Account, n)

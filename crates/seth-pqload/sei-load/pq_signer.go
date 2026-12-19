@@ -134,21 +134,20 @@ func (s *pqSigner) key(account types.Account) (*mldsa.PrivateKey, error) {
 }
 
 type pqBody struct {
-	ChainID            *big.Int
-	Nonce              uint64
-	Tip                *big.Int
-	Fee                *big.Int
-	Gas                uint64
-	To                 *common.Address `rlp:"nil"`
-	Value              *big.Int
-	Data               []byte
-	AccessList         ethtypes.AccessList
-	AuthorizationList  []struct{}
-	Sender             common.Address
-	Algorithm          uint8
-	Hash               uint8
-	ClassicalSignature []byte `rlp:"optional"`
-	PQSignature        []byte `rlp:"optional"`
+	ChainID           *big.Int
+	Nonce             uint64
+	Tip               *big.Int
+	Fee               *big.Int
+	Gas               uint64
+	To                *common.Address `rlp:"nil"`
+	Value             *big.Int
+	Data              []byte
+	AccessList        ethtypes.AccessList
+	AuthorizationList []struct{}
+	Sender            common.Address
+	Algorithm         uint8
+	Hash              uint8
+	PQSignature       []byte `rlp:"optional"`
 }
 
 func pqWire(v pqBody) ([]byte, error) {
@@ -170,8 +169,8 @@ func (s *pqSigner) sign(tx *ethtypes.Transaction, chainID *big.Int, account type
 	if err != nil {
 		return nil, err
 	}
-	// SIP-5 charges the sum of these fields' RLP lengths, not the enclosing list.
-	authLen := uint64(rlp.BytesSize(account.Address[:])) + 3 + signatureBytes + 3
+	// The charge sums the RLP lengths of the authorization fields.
+	authLen := uint64(rlp.BytesSize(account.Address[:])) + 2 + signatureBytes + 3
 	surcharge := verifyGas + bindingGas + authByteGas*authLen
 	if tx.Gas() > math.MaxUint64-surcharge {
 		return nil, fmt.Errorf("PQ surcharge overflows the gas limit")

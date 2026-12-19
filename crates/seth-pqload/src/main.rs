@@ -248,7 +248,7 @@ fn launch_sei_load(binary: &str, flags: &[String]) -> String {
         Ok(adapter) => adapter,
         Err(e) => return format!("run {binary}: {e}"),
     };
-    if !adapter.status.success() || adapter.stdout != b"seth-pqload-mldsa65-v1\n" {
+    if !adapter.status.success() || adapter.stdout != b"seth-pqload-mldsa65-v2\n" {
         return format!("{binary} is not the pinned sei-load PQ adapter");
     }
     let error = Command::new(binary)
@@ -327,7 +327,7 @@ mod tests {
                 panic!("classical transaction was not EIP-1559");
             };
             let surcharge = pq.surcharge();
-            assert_eq!(surcharge, 135_476);
+            assert_eq!(surcharge, 135_460);
             let TxEnvelope::Eip1559(stand_in) = pq.tx else {
                 panic!("SIP-5 did not produce an EIP-1559 stand-in");
             };

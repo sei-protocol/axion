@@ -591,6 +591,21 @@ fn classical_state_rejects_registry_parameters_without_allowed_schemes() {
     )
     .unwrap();
     assert!(require_classical_state(state.view()).is_err());
+    #[cfg(not(feature = "pq"))]
+    {
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+            h_batch: None,
+        };
+        let mut state = state;
+        let result = execute_block(&mut state, &block(vec![signed_transfer().0]), &chain);
+        assert!(matches!(
+            result,
+            Err(BlockError::Internal(message))
+                if message == "SIP-5 registry requires a build with --features pq"
+        ));
+    }
 }
 
 #[test]

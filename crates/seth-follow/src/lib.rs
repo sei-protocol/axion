@@ -24,8 +24,6 @@ use tracing_subscriber::Layer as _;
 mod startup;
 mod validator;
 
-pub use seth_storage::{Backend, Computed, Retention, Store};
-
 /// Logs to stdout at the levels `RUST_LOG` names, by default Seth's own at
 /// info and other crates' at warn.
 fn init_logs() -> std::result::Result<(), String> {

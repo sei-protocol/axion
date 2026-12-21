@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use seth_follow::snapshot;
-use seth_follow::{Backend, Retention};
+use seth_pipeline::snapshot;
+use seth_pipeline::{Backend, Retention};
 use seth_p2p::follow::Epochs;
 use seth_p2p::verify::{Committee, Epoch, Member};
 

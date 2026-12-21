@@ -655,7 +655,7 @@ mod tests {
         ]);
         assert_eq!(
             crate::run::run(&run_flags).unwrap_err(),
-            "seth-pqload run does not support seeded genesis directories; use seth-pqload sei-load"
+            "seth-pqload run does not support seeded genesis directories; run seiload directly with settings.auth"
         );
         let doc: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("autobahn.json")).unwrap()).unwrap();

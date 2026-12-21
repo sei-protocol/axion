@@ -164,7 +164,7 @@ impl Net {
             || calibration.get("account_seed").is_some()
         {
             return Err(
-                "seth-pqload run does not support seeded genesis directories; use seth-pqload sei-load"
+                "seth-pqload run does not support seeded genesis directories; run seiload directly with settings.auth"
                     .into(),
             );
         }

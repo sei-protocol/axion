@@ -16,25 +16,15 @@ on:
 
 jobs:
   build:
-    name: Build ${{ matrix.arch }} (${{ matrix.variant }})
+    name: Build ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        arch: [amd64, arm64]
-        variant: [classical, pq]
         include:
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
             runner: ubuntu-24.04-arm
-          - variant: classical
-            features: ''
-            tag_prefix: ''
-            cache_prefix: seth-
-          - variant: pq
-            features: pq
-            tag_prefix: pq-
-            cache_prefix: seth-pq-
     permissions:
       id-token: write
       contents: read
@@ -77,23 +67,22 @@ jobs:
         # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
       - name: Build and push seth-follow
-        # Tagged <arch>-<tag_prefix><tag> so the untagged-image expiry never
-        # removes it from under the multi-platform <tag_prefix><tag>.
+        # Tagged <arch>-<tag> so the untagged-image expiry never removes it from
+        # under the multi-platform <tag>.
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: '.'
           platforms: linux/${{ matrix.arch }}
           build-args: |
             GIT_SHA=${{ steps.tag.outputs.commit }}
-            FEATURES=${{ matrix.features }}
           push: true
-          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ matrix.tag_prefix }}${{ steps.tag.outputs.tag }}
-          # IAM can't limit ECR access by tag, so this writes only the
-          # seth-<arch> and seth-pq-<arch> tags in the shared sei/build-cache
-          # and never another repository's. Only pushes to main write it, so a
-          # dispatched branch build can't replace main's dependency layer.
-          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:${{ matrix.cache_prefix }}${{ matrix.arch }}
-          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:{1}{2},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.cache_prefix, matrix.arch) || '' }}
+          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
+          # IAM can't limit ECR access by tag, so this writes only the seth-<arch>
+          # tag in the shared sei/build-cache and never another repository's. Only
+          # pushes to main write it, so a dispatched branch build can't replace
+          # main's dependency layer.
+          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:seth-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
 
   publisher:
     name: Publish Container
@@ -139,8 +128,112 @@ jobs:
           REPO: ${{ steps.login-ecr.outputs.registry }}/sei/seth
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          docker buildx imagetools create -t "$REPO:$TAG" "$REPO:amd64-$TAG" "$REPO:arm64-$TAG"
+          docker buildx imagetools inspect "$REPO:$TAG"
+
+  build-pq:
+    name: Build ${{ matrix.arch }} (pq)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout
+        # See: https://github.com/actions/checkout/releases/tag/v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - name: Check the ref is on a branch of this repository
+        if: github.event_name == 'workflow_dispatch'
+        run: test -n "$(git for-each-ref --contains HEAD refs/remotes/origin/)"
+      - name: AWS Login
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-region: us-east-2
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
+          role-duration-seconds: 900
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
+      - name: Compute the tag
+        id: tag
+        run: |
           set -euo pipefail
-          for prefix in "" "pq-"; do
-            docker buildx imagetools create -t "$REPO:${prefix}${TAG}" "$REPO:amd64-${prefix}${TAG}" "$REPO:arm64-${prefix}${TAG}"
-            docker buildx imagetools inspect "$REPO:${prefix}${TAG}"
-          done
+          sha=$(git rev-parse --short=7 HEAD)
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            ts=$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)
+            echo "tag=main-${ts}-${sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=sha-${sha}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Docker Buildx
+        # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
+      - name: Build and push seth-follow (pq)
+        # Tagged <arch>-pq-<tag> so the untagged-image expiry never removes it
+        # from under the multi-platform pq-<tag>.
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: '.'
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            GIT_SHA=${{ steps.tag.outputs.commit }}
+            FEATURES=pq
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-pq-${{ steps.tag.outputs.tag }}
+          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth-pq-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:seth-pq-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
+
+  publisher-pq:
+    name: Publish Container (pq)
+    needs: build-pq
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout
+        # See: https://github.com/actions/checkout/releases/tag/v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - name: AWS Login
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-region: us-east-2
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
+          role-duration-seconds: 900
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
+      - name: Compute the tag
+        id: tag
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --short=7 HEAD)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            ts=$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)
+            echo "tag=main-${ts}-${sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=sha-${sha}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Docker Buildx
+        # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
+      - name: Tag the amd64 and arm64 pq images
+        env:
+          REPO: ${{ steps.login-ecr.outputs.registry }}/sei/seth
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          docker buildx imagetools create -t "$REPO:pq-$TAG" "$REPO:amd64-pq-$TAG" "$REPO:arm64-pq-$TAG"
+          docker buildx imagetools inspect "$REPO:pq-$TAG"

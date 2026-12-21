@@ -7,8 +7,10 @@
 //! if the head moves, they take a `FlatState` snapshot under the read lock
 //! when it has a base and at most `SNAPSHOT_ROWS` held rows, falling back to
 //! holding the chain read lock for the run otherwise. The chain lock is never
-//! taken while holding the `owners` or `receipts` mutexes, and history reads
-//! release the chain lock before awaiting the history pool.
+//! taken while holding the `owners` or `receipts` mutexes. Deferred `Lookup`
+//! history reads release the chain lock before awaiting the history pool;
+//! `transaction_by_hash` and `raw_transaction_by_hash` call
+//! `Chain::transaction` while holding the read lock.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -31,11 +33,11 @@ use seth_engine::{tx_gas_cap, EngineError, Env, Natives, PreState, StateReadErro
 use seth_evm_tx::{decode, Signed};
 use seth_executor::FlatState;
 #[cfg(feature = "pq")]
-use seth_sip5::mode::Mode;
+use seth_pq_auth::mode::Mode;
 #[cfg(feature = "pq")]
-use seth_sip5::state::{Binding, Params as PqParams};
+use seth_pq_auth::state::{Binding, Params as PqParams};
 #[cfg(feature = "pq")]
-use seth_sip5::REGISTRY;
+use seth_pq_auth::REGISTRY;
 use tokio::sync::oneshot;
 
 #[cfg(feature = "pq")]
@@ -167,8 +169,8 @@ fn head_env(chain: &dyn Chain) -> Env {
             (B256::from(block.parent_hash), B256::from(block.mix_hash))
         });
     Env {
-        chain_id: chain.chain().chain_id,
-        spec: chain.chain().spec,
+        chain_id: chain.chain_id(),
+        spec: chain.spec(),
         number: head.number,
         timestamp: head.timestamp,
         time_nanos: head.time_nanos,
@@ -302,9 +304,9 @@ pub(crate) fn register<C: Chain>(
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
         ("net_version", |node, _| {
-            Ok(json!(node.chain().chain_id.to_string()))
+            Ok(json!(node.chain_id().to_string()))
         }),
-        ("eth_chainId", |node, _| Ok(quantity(node.chain().chain_id))),
+        ("eth_chainId", |node, _| Ok(quantity(node.chain_id()))),
         ("eth_blockNumber", |node, _| {
             Ok(quantity(node.head().number))
         }),
@@ -723,7 +725,7 @@ async fn send_transaction<C: Chain>(rpc: &Arc<Rpc<C>>, params: &Params<'_>) -> R
         return Err(invalid("SIP-5 requires --features pq"));
     }
     #[cfg(feature = "pq")]
-    if raw.first() == Some(&seth_sip5::PQ_BATCH_TYPE) {
+    if raw.first() == Some(&seth_pq_auth::PQ_BATCH_TYPE) {
         // The hash of the batch's first transaction, as the node that
         // sequences it answers.
         return Ok(data(&send_batch(rpc, raw).await?.hashes[0]));
@@ -1022,7 +1024,7 @@ pub(crate) fn estimate_gas<C: Chain>(
         head_state(&*chain, args.get(1))?;
         let mut base = call_tx(&*chain, arg(args, 0)?)?;
         // Like go-ethereum under Osaka, estimate only gas a transaction may declare.
-        base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.chain().spec));
+        base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.spec()));
         let balance = match balances.get(&base.caller) {
             Some(&balance) => balance,
             None => balance(&*chain, base.caller).map_err(state_failed)?,

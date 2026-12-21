@@ -5,14 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["dep:seth-sip5", "dep:once_cell"]
+pq = ["dep:seth-pq-auth", "dep:once_cell"]
 
 [dependencies]
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 once_cell = { version = "1.21", optional = true }
-seth-sip5 = { optional = true, features = ["pq"], path = "../seth-sip5" }
+seth-pq-auth = { optional = true, features = ["pq"], path = "../seth-pq-auth" }
 
 [dev-dependencies]
 k256.workspace = true

@@ -21,7 +21,7 @@ pq = [
     "dep:seth-evm-tx",
     "dep:seth-p2p",
     "dep:seth-pq",
-    "dep:seth-sip5",
+    "dep:seth-pq-auth",
     "dep:sha2",
     "dep:tokio",
 ]
@@ -38,10 +38,10 @@ rayon = { optional = true, workspace = true }
 # jsonrpsee-types needs serde's std support even in a standalone build.
 serde = { optional = true, workspace = true }
 serde_json = { optional = true, workspace = true }
-seth-evm-tx = { optional = true, path = "../seth-evm-tx" }
-seth-p2p = { optional = true, path = "../seth-p2p" }
-seth-pq = { optional = true, path = "../seth-pq", features = ["pq"] }
-seth-sip5 = { optional = true, path = "../seth-sip5", features = ["pq"] }
+seth-evm-tx = { optional = true, path = "../../crates/seth-evm-tx" }
+seth-p2p = { optional = true, path = "../../crates/seth-p2p" }
+seth-pq = { optional = true, path = "../../crates/seth-pq", features = ["pq"] }
+seth-pq-auth = { optional = true, path = "../../crates/seth-pq-auth", features = ["pq"] }
 sha2 = { optional = true, workspace = true }
 tokio = { optional = true, workspace = true }
 

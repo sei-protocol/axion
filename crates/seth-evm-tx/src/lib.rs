@@ -13,7 +13,7 @@ mod pq;
 #[cfg(feature = "pq")]
 pub use pq::*;
 #[cfg(feature = "pq")]
-use seth_sip5::tx::{Authorization, Tx as PqTx};
+use seth_pq_auth::tx::{Authorization, Tx as PqTx};
 
 #[cfg(not(feature = "pq"))]
 pub fn batch_of(_: &DecodedTx) -> Option<u64> {
@@ -166,7 +166,7 @@ pub fn recipient(raw: &[u8]) -> Option<[u8; 20]> {
     if is_pq(raw) {
         return match PqTx::decode(raw).ok()? {
             PqTx::Auth(tx) => tx.to.to().map(|address| address.into_array()),
-            _ => Some(seth_sip5::REGISTRY.into_array()),
+            _ => Some(seth_pq_auth::REGISTRY.into_array()),
         };
     }
     // The fields ahead of the destination, by transaction type.
@@ -324,8 +324,8 @@ impl DecodedTx {
         #[cfg(feature = "pq")]
         match self.pq.as_deref() {
             Some(PqTx::Auth(auth)) => auth.ty(),
-            Some(PqTx::SetKey(_)) => seth_sip5::SET_PQ_KEY_TX_TYPE,
-            Some(PqTx::Create(_)) => seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE,
+            Some(PqTx::SetKey(_)) => seth_pq_auth::SET_PQ_KEY_TX_TYPE,
+            Some(PqTx::Create(_)) => seth_pq_auth::CREATE_PQ_ACCOUNT_TX_TYPE,
             None => self.evm_type(),
         }
     }
@@ -857,11 +857,11 @@ mod tests {
     #[cfg(feature = "pq")]
     fn a_decoded_sip5_transaction_keeps_its_surcharge() {
         // The first transaction of a batch carries an SLH-DSA signature.
-        let tx = seth_sip5::tx::PqAuthTx {
-            hash_id: seth_sip5::tx::KECCAK_256,
+        let tx = seth_pq_auth::tx::PqAuthTx {
+            hash_id: seth_pq_auth::tx::KECCAK_256,
             leaves: Bytes::from(vec![0; 64]),
             relay: None,
-            fees: seth_sip5::tx::Fees {
+            fees: seth_pq_auth::tx::Fees {
                 chain_id: CHAIN_ID,
                 nonce: 1,
                 max_priority_fee_per_gas: 1,
@@ -874,15 +874,15 @@ mod tests {
             access_list: AccessList::default(),
             authorization_list: Vec::new(),
             sender: Address::repeat_byte(7),
-            alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
-            batch: Some(seth_sip5::tx::Batch {
+            alg_id: seth_pq_auth::SLH_DSA_SHAKE_192F,
+            batch: Some(seth_pq_auth::tx::Batch {
                 first_nonce: 1,
                 count: 2,
             }),
             classical_signature: Bytes::new(),
             pq_signature: Bytes::from(vec![
                 0;
-                seth_sip5::lengths(seth_sip5::SLH_DSA_SHAKE_192F)
+                seth_pq_auth::lengths(seth_pq_auth::SLH_DSA_SHAKE_192F)
                     .unwrap()
                     .1
             ]),

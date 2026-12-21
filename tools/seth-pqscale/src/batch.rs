@@ -6,8 +6,8 @@ use std::time::Instant;
 use alloy_primitives::{Address, Bytes, TxKind, U256};
 use serde_json::{json, Value};
 use seth_pq::account::Key;
-use seth_sip5::tx::{batch_message, decode_batch, encode_batch, sign_batch, Fees, PqAuthTx, Tx};
-use seth_sip5::{SCHEMES, SLH_DSA_SHAKE_192F};
+use seth_pq_auth::tx::{batch_message, decode_batch, encode_batch, sign_batch, Fees, PqAuthTx, Tx};
+use seth_pq_auth::{SCHEMES, SLH_DSA_SHAKE_192F};
 
 /// An ERC-20 transfer's calldata length.
 const CALLDATA: usize = 68;
@@ -30,7 +30,7 @@ fn txs(key: &Key, count: u64) -> Vec<PqAuthTx> {
             sender: Address::repeat_byte(0x22),
             alg_id: key.alg(),
             batch: None,
-            hash_id: seth_sip5::tx::KECCAK_256,
+            hash_id: seth_pq_auth::tx::KECCAK_256,
             leaves: Bytes::new(),
             relay: None,
             classical_signature: Bytes::new(),

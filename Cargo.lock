@@ -4680,8 +4680,8 @@ dependencies = [
  "seth-evm-tx",
  "seth-executor",
  "seth-giga",
+ "seth-pq-auth",
  "seth-rpc",
- "seth-sip5",
  "seth-state-layout",
  "seth-validator",
  "tracing",
@@ -4725,7 +4725,7 @@ dependencies = [
  "seth-ordering",
  "seth-p2p",
  "seth-pq",
- "seth-sip5",
+ "seth-pq-auth",
  "seth-state-layout",
  "seth-state-sync",
  "seth-types",
@@ -4762,7 +4762,7 @@ dependencies = [
  "k256 0.13.4",
  "once_cell",
  "seth-crypto",
- "seth-sip5",
+ "seth-pq-auth",
 ]
 
 [[package]]
@@ -4781,7 +4781,7 @@ dependencies = [
  "seth-lthash",
  "seth-ordering",
  "seth-pq",
- "seth-sip5",
+ "seth-pq-auth",
  "seth-state-layout",
  "seth-types",
 ]
@@ -4806,8 +4806,8 @@ dependencies = [
  "seth-p2p",
  "seth-pipeline",
  "seth-pq",
+ "seth-pq-auth",
  "seth-rpc",
- "seth-sip5",
  "seth-state-layout",
  "seth-state-sync",
  "seth-storage",
@@ -4894,8 +4894,8 @@ dependencies = [
  "seth-executor",
  "seth-ordering",
  "seth-pq",
+ "seth-pq-auth",
  "seth-rpc",
- "seth-sip5",
  "seth-state-layout",
  "seth-types",
  "tokio",
@@ -4978,8 +4978,8 @@ dependencies = [
  "seth-ordering",
  "seth-p2p",
  "seth-pq",
+ "seth-pq-auth",
  "seth-rpc",
- "seth-sip5",
  "seth-state-layout",
  "seth-state-sync",
  "seth-storage",
@@ -5007,6 +5007,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-pq-auth"
+version = "0.1.0"
+dependencies = [
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "seth-pq",
+ "seth-state-layout",
+]
+
+[[package]]
 name = "seth-pqload"
 version = "0.1.0"
 dependencies = [
@@ -5023,7 +5034,7 @@ dependencies = [
  "seth-evm-tx",
  "seth-p2p",
  "seth-pq",
- "seth-sip5",
+ "seth-pq-auth",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -5040,7 +5051,7 @@ dependencies = [
  "libcrux-ml-dsa",
  "serde_json",
  "seth-pq",
- "seth-sip5",
+ "seth-pq-auth",
  "slh-dsa",
 ]
 
@@ -5060,21 +5071,10 @@ dependencies = [
  "seth-engine",
  "seth-evm-tx",
  "seth-executor",
- "seth-sip5",
+ "seth-pq-auth",
  "seth-state-layout",
  "tokio",
  "tower",
-]
-
-[[package]]
-name = "seth-sip5"
-version = "0.1.0"
-dependencies = [
- "alloy-eips",
- "alloy-primitives",
- "alloy-rlp",
- "seth-pq",
- "seth-state-layout",
 ]
 
 [[package]]

@@ -57,7 +57,7 @@ fn main() -> ExitCode {
     };
     println!(
         "chain {} at block {}, state {}",
-        node.chain().chain_id,
+        node.chain_id(),
         node.head().number,
         hex::encode(node.state().checksum())
     );

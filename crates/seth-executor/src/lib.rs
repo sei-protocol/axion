@@ -26,7 +26,7 @@ mod state;
 use state::{diff_writes, WithAbsent};
 
 pub use revm::state::AccountInfo;
-pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
+pub use seth_engine::{Log, NoNatives, Receipt, Refusal, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 pub use state::{Absent, FlatState, Layer, Pending, Row, RowChange, Rows, View, Visit, VisitError};
 
@@ -42,28 +42,6 @@ pub struct ChainSpec {
     pub spec: SpecId,
     /// The height from which a batch is authorized: never, when `None`.
     pub h_batch: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Log {
-    pub address: [u8; 20],
-    pub topics: Vec<[u8; 32]>,
-    pub data: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Receipt {
-    pub tx_type: u8,
-    pub status: bool,
-    pub gas_used: u64,
-    pub cumulative_gas_used: u64,
-    pub effective_gas_price: U256,
-    pub logs: Vec<Log>,
-    pub bloom: [u8; 256],
-    pub tx_hash: [u8; 32],
-    pub tx_index: u64,
-    pub sender: [u8; 20],
-    pub contract_address: Option<[u8; 20]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,7 +530,7 @@ fn validate_decoded(
     }
     if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
         #[cfg(feature = "pq")]
-        if seth_sip5::is_transaction_type(tx.tx_type()) {
+        if seth_pq_auth::is_transaction_type(tx.tx_type()) {
             return Ok(tx);
         }
         return Err(unsupported_type(index, &tx));

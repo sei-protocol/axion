@@ -267,7 +267,7 @@ pub(crate) fn check_classical_genesis(alloc: &Alloc) -> std::result::Result<(), 
 
 #[cfg(feature = "pq")]
 pub(crate) fn check_pq_genesis(alloc: &Alloc, pq_committee: bool) -> Result<()> {
-    use seth_sip5::state::Params;
+    use seth_pq_auth::state::Params;
 
     let slot = registry_slot(alloc);
     let params = Params::read(|key| -> Result<_> { Ok(slot(key)) })?;
@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn pq_genesis_requires_accounts_and_committee_to_agree() {
         use seth_giga::autobahn::Account;
-        use seth_sip5::state::Params;
+        use seth_pq_auth::state::Params;
 
         let mut alloc = Alloc::from_balances(1, []);
         assert!(check_pq_genesis(&alloc, false).is_ok());
@@ -628,7 +628,7 @@ mod tests {
         let mut storage = Params::genesis(0, 0).words();
         storage.sort_by_key(|&(slot, _)| slot);
         alloc.accounts.push((
-            seth_sip5::REGISTRY,
+            seth_pq_auth::REGISTRY,
             Account {
                 storage,
                 ..Default::default()

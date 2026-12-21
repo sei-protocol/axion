@@ -3,9 +3,9 @@ resolver = "2"
 members = [
     "crates/seth-crypto",
     "crates/seth-pq",
-    "crates/seth-pqload",
-    "crates/seth-pqscale",
-    "crates/seth-sip5",
+    "tools/seth-pqload",
+    "tools/seth-pqscale",
+    "crates/seth-pq-auth",
     "crates/seth-evm-tx",
     "crates/seth-lthash",
     "crates/seth-ordering",

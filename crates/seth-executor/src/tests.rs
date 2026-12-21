@@ -27,11 +27,11 @@ fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
         closing_epoch: None,
     };
     let tx = |gas_limit| {
-        let tx = seth_sip5::tx::PqAuthTx {
-            hash_id: seth_sip5::tx::KECCAK_256,
+        let tx = seth_pq_auth::tx::PqAuthTx {
+            hash_id: seth_pq_auth::tx::KECCAK_256,
             leaves: Bytes::from(vec![0; 64]),
             relay: None,
-            fees: seth_sip5::tx::Fees {
+            fees: seth_pq_auth::tx::Fees {
                 chain_id: 1,
                 nonce: 1,
                 max_priority_fee_per_gas: 1,
@@ -44,15 +44,15 @@ fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
             access_list: Default::default(),
             authorization_list: Vec::new(),
             sender: Address::repeat_byte(7),
-            alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
-            batch: Some(seth_sip5::tx::Batch {
+            alg_id: seth_pq_auth::SLH_DSA_SHAKE_192F,
+            batch: Some(seth_pq_auth::tx::Batch {
                 first_nonce: 1,
                 count: 2,
             }),
             classical_signature: Bytes::new(),
             pq_signature: Bytes::from(vec![
                 0;
-                seth_sip5::lengths(seth_sip5::SLH_DSA_SHAKE_192F)
+                seth_pq_auth::lengths(seth_pq_auth::SLH_DSA_SHAKE_192F)
                     .unwrap()
                     .1
             ]),
@@ -624,9 +624,9 @@ fn classical_state_ignores_reserved_registration_height() {
 fn genesis_setup_enables_pq_before_authorizing_the_first_block() {
     use seth_engine::{HookError, NativeCall, NativeOutcome, NativeState};
     use seth_pq::account::Key;
-    use seth_sip5::state::{Binding, Params};
-    use seth_sip5::tx::{Fees, PqAuthTx, KECCAK_256};
-    use seth_sip5::{ML_DSA_65, SOLO};
+    use seth_pq_auth::state::{Binding, Params};
+    use seth_pq_auth::tx::{Fees, PqAuthTx, KECCAK_256};
+    use seth_pq_auth::{ML_DSA_65, SOLO};
 
     struct Genesis(Vec<(U256, U256)>, Address);
     impl Natives for Genesis {
@@ -651,7 +651,7 @@ fn genesis_setup_enables_pq_before_authorizing_the_first_block() {
 
     let key = Key::from_seed(ML_DSA_65, &[1; 32]).unwrap();
     let pk = key.public();
-    let sender = seth_sip5::pq_address(ML_DSA_65, &pk);
+    let sender = seth_pq_auth::pq_address(ML_DSA_65, &pk);
     let mut registry = Params::genesis(0, 0).words();
     registry.extend(
         Binding {

@@ -2,7 +2,7 @@
 //! transaction execution, including the registry written by genesis setup.
 use super::*;
 use seth_engine::EngineError;
-use seth_sip5::state::Params;
+use seth_pq_auth::state::Params;
 
 pub(super) fn active(pre: &dyn PreState, txs: &[DecodedTx]) -> Result<bool, BlockError> {
     // A chain that never wrote the registry's parameters has no registry.
@@ -122,7 +122,7 @@ fn unauthorized(
             let followers = &unit[1..];
             let paid: u64 = followers.iter().map(|&i| debited[i]).sum();
             let cost = checked.auth_bytes() - paid;
-            if !seth_sip5::auth::debit(&mut budget, cost) {
+            if !seth_pq_auth::auth::debit(&mut budget, cost) {
                 return Err("MaxPQAuthBytesPerBlock reached");
             }
             for &i in followers {

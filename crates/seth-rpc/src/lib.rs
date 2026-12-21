@@ -31,9 +31,9 @@ use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
 use revm::state::AccountInfo;
 use serde_json::Value;
-use seth_engine::{Natives, NoNatives, StateReadError};
+use seth_engine::{Natives, NoNatives, Receipt, SpecId, StateReadError};
 use seth_evm_tx::{decode_with, DecodedTx, Path, Signed, TxError};
-use seth_executor::{ChainSpec, FlatState, Receipt};
+use seth_executor::FlatState;
 
 #[cfg(feature = "pq")]
 use batches::Batches;
@@ -263,7 +263,8 @@ impl From<Block> for BlockRef<'_> {
 
 /// The chain an RPC server reads, and where it sends transactions.
 pub trait Chain: Send + Sync + 'static {
-    fn chain(&self) -> &ChainSpec;
+    fn chain_id(&self) -> u64;
+    fn spec(&self) -> SpecId;
     fn gas_limit(&self) -> u64;
     /// The most gas a lane block lets a transaction declare, and so the most
     /// an `eth_call` runs with. `eth_estimateGas` also stays within the
@@ -614,9 +615,8 @@ mod tests {
     use alloy_primitives::{keccak256, Bytes};
     use jsonrpsee::types::Params;
     use serde_json::json;
-    use seth_engine::{NativeCall, NativeOutcome, NativeState};
+    use seth_engine::{Log, NativeCall, NativeOutcome, NativeState, Receipt, SpecId};
     use seth_evm_tx::decode;
-    use seth_executor::SpecId;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     const TEST_NATIVE: Address = Address::new([0x42; 20]);
@@ -626,7 +626,8 @@ mod tests {
     type Probe = Box<dyn Fn() + Sync + Send>;
 
     struct TestChain {
-        spec: ChainSpec,
+        chain_id: u64,
+        spec: SpecId,
         state: FlatState,
         number: u64,
         native: Arc<TestNative>,
@@ -658,8 +659,11 @@ mod tests {
     }
 
     impl Chain for TestChain {
-        fn chain(&self) -> &ChainSpec {
-            &self.spec
+        fn chain_id(&self) -> u64 {
+            self.chain_id
+        }
+        fn spec(&self) -> SpecId {
+            self.spec
         }
 
         fn gas_limit(&self) -> u64 {
@@ -765,11 +769,8 @@ mod tests {
 
     fn test_rpc(state: FlatState) -> Arc<Rpc<TestChain>> {
         Rpc::new(TestChain {
-            spec: ChainSpec {
-                chain_id: 1,
-                spec: SpecId::AMSTERDAM,
-                h_batch: None,
-            },
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
             state,
             number: 0,
             native: Arc::default(),
@@ -1042,12 +1043,12 @@ mod tests {
         let mut raw = vec![0xdf, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94];
         raw.extend([0x11; 20]);
         raw.extend([0x80, 0x80, 0x25, 0x01, 0x01]);
-        let log = |n: u8, topics: usize| seth_executor::Log {
+        let log = |n: u8, topics: usize| Log {
             address: [n; 20],
             topics: vec![[n; 32]; topics],
             data: vec![n; 100 * usize::from(n)],
         };
-        let receipt = |logs, contract_address, tx_hash| seth_executor::Receipt {
+        let receipt = |logs, contract_address, tx_hash| Receipt {
             tx_type: 2,
             status: true,
             gas_used: 50_000,
@@ -1101,7 +1102,7 @@ mod tests {
         let mut raw = vec![0xdf, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94];
         raw.extend([0x11; 20]);
         raw.extend([0x80, 0x80, 0x25, 0x01, 0x01]);
-        let receipt = seth_executor::Receipt {
+        let receipt = Receipt {
             tx_type: 0,
             status: true,
             gas_used: 21_000,

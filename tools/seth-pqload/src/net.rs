@@ -17,8 +17,8 @@ use serde_json::json;
 use seth_p2p::hot::Cert;
 use seth_pq::hot::Scheme;
 use seth_pq::root;
-use seth_sip5::state::{Binding, Params};
-use seth_sip5::{ML_DSA_44, ML_DSA_65, REGISTRY, SOLO};
+use seth_pq_auth::state::{Binding, Params};
+use seth_pq_auth::{ML_DSA_44, ML_DSA_65, REGISTRY, SOLO};
 
 use crate::{auth, flag, Account, Auth, Call, CHAIN_ID};
 use seth_pq::account::Key;

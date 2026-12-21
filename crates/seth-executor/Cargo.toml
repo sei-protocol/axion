@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["dep:seth-sip5", "seth-evm-tx/pq"]
+pq = ["dep:seth-pq-auth", "seth-evm-tx/pq"]
 
 [dependencies]
 alloy-consensus.workspace = true
@@ -17,7 +17,7 @@ seth-engine = { path = "../seth-engine" }
 seth-evm-tx = { path = "../seth-evm-tx" }
 seth-lthash = { path = "../seth-lthash" }
 seth-ordering = { path = "../seth-ordering" }
-seth-sip5 = { optional = true, features = ["pq"], path = "../seth-sip5" }
+seth-pq-auth = { optional = true, features = ["pq"], path = "../seth-pq-auth" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-types = { path = "../seth-types" }
 

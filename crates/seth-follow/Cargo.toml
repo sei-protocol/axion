@@ -17,6 +17,7 @@ pq = [
 ]
 
 [dependencies]
+alloy-primitives.workspace = true
 hex.workspace = true
 mimalloc = "=0.1.52"
 rayon.workspace = true
@@ -41,7 +42,6 @@ tracing-subscriber = "=0.3.23"
 [dev-dependencies]
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
-alloy-primitives.workspace = true
 k256.workspace = true
 seth-state-layout = { path = "../seth-state-layout" }
 tempfile = "=3.27.0"

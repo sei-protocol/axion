@@ -2,6 +2,7 @@
 //! and the physical flat-store mapping of chapter 02 §2.5, whose entries
 //! are the domain of the lattice commitment of chapter 02 §2.5.1.
 
+pub mod registry;
 pub mod snapshot;
 
 /// Key prefix for account balances in the FlatKV `evm` store (chapter 02

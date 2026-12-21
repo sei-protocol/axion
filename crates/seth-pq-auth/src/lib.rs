@@ -12,7 +12,8 @@ pub mod mode;
 pub mod state;
 pub mod tx;
 
-use alloy_primitives::{address, keccak256, Address};
+use alloy_primitives::{keccak256, Address};
+pub use seth_state_layout::registry::REGISTRY;
 
 pub use seth_pq::account::{
     lengths, scheme, Scheme, MAX_SIGNATURE, ML_DSA_44, ML_DSA_65, ML_DSA_87, RETIRED, SCHEMES,
@@ -57,11 +58,6 @@ pub const AUTH_KIND_BIND: u8 = 0x01;
 pub const AUTH_KIND_POP: u8 = 0x02;
 pub const AUTH_KIND_TUPLE: u8 = 0x03;
 pub const AUTH_KIND_CREATE_POP: u8 = 0x04;
-
-/// PIN: the native system address that holds the registry and the SIP-5
-/// parameters as EVM storage, so the AppHash, snapshots and state sync cover
-/// them without a new store.
-pub const REGISTRY: Address = address!("0x0000000000000000000000000000000000005105");
 
 /// The gas schedule. SIP-5 gives draft values for the first four; the rest
 /// are PIN. `G_binding_create` and `G_binding_replace` are not constants:

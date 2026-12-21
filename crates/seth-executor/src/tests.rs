@@ -580,7 +580,36 @@ fn block(txs: Vec<Vec<u8>>) -> OrderedBlock {
 }
 
 #[test]
-fn classical_state_has_no_registration_height() {
+fn classical_state_rejects_registry_parameters_without_allowed_schemes() {
+    let state = FlatState::with_account(
+        0,
+        REGISTRY.into_array(),
+        U256::ZERO,
+        0,
+        Vec::new(),
+        [(U256::from(3).to_be_bytes(), U256::ONE.to_be_bytes())],
+    )
+    .unwrap();
+    assert!(require_classical_state(state.view()).is_err());
+    #[cfg(not(feature = "pq"))]
+    {
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+            h_batch: None,
+        };
+        let mut state = state;
+        let result = execute_block(&mut state, &block(vec![signed_transfer().0]), &chain);
+        assert!(matches!(
+            result,
+            Err(BlockError::Internal(message))
+                if message == "SIP-5 registry requires a build with --features pq"
+        ));
+    }
+}
+
+#[test]
+fn classical_state_ignores_reserved_registration_height() {
     require_classical_state(FlatState::new().view()).unwrap();
     let state = FlatState::with_account(
         4,
@@ -591,10 +620,7 @@ fn classical_state_has_no_registration_height() {
         [([0; 32], U256::ONE.to_be_bytes())],
     )
     .unwrap();
-    assert!(require_classical_state(state.view())
-        .unwrap_err()
-        .to_string()
-        .contains("--features pq"));
+    require_classical_state(state.view()).unwrap();
     #[cfg(not(feature = "pq"))]
     {
         let chain = ChainSpec {
@@ -604,7 +630,7 @@ fn classical_state_has_no_registration_height() {
         };
         let mut state = state;
         let result = execute_block(&mut state, &block(vec![signed_transfer().0]), &chain);
-        assert!(matches!(result, Err(BlockError::Internal(msg)) if msg.contains("SIP-5 registry")));
+        assert!(result.is_ok());
     }
 }
 

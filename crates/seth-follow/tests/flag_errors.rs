@@ -50,7 +50,7 @@ fn refuses_an_incompatible_evm_alloc() {
     #[cfg(not(feature = "pq"))]
     let registry = format!(
         r#","evm_alloc":{{"0x{:040x}":{{"balance":"0x1","storage":{{"0x{:064x}":"0x{:064x}"}}}}}}"#,
-        0x5105, 0, 1
+        0x5105, 3, 1
     );
     for (alloc, want) in [
         ("", "sets no evm_alloc"),

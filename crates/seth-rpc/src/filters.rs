@@ -6,9 +6,10 @@
 //! ([`Matcher`]), and global log-scan counters ([`LOGS`]).
 //!
 //! Lock-order invariant: each block in a log or block-filter scan acquires the
-//! chain lock only long enough to look up that block, releasing it before
-//! scanning the next; [`Filters::installed`] is never held while taking the
-//! chain lock.
+//! chain lock per block rather than across the whole range. Stored blocks
+//! release the chain read guard before reading history and formatting logs;
+//! in-memory blocks run `scan` while holding the read guard for that block.
+//! [`Filters::installed`] is never held while taking the chain lock.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;

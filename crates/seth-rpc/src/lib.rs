@@ -524,7 +524,7 @@ impl<C: Chain> Rpc<C> {
 
     /// Announces the head block to `newHeads` subscribers. Its JSON is built
     /// on a thread of its own, so this waits for neither that nor them.
-    /// A head that finds [`ANNOUNCED`] heads still unpublished is skipped,
+    /// A head that finds `ANNOUNCED` heads still unpublished is skipped,
     /// as is one a lagging subscriber has no room for.
     pub fn announce(&self) {
         if self.heads.receiver_count() == 0 {

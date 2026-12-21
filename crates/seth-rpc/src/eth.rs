@@ -921,7 +921,7 @@ fn transaction_count(node: &dyn Chain, args: &[Value]) -> RpcResult {
     ))
 }
 
-/// [`transaction_count`], read through the chain's [`Admission`] where it
+/// [`transaction_count`], read through the chain's [`crate::Admission`] where it
 /// can be.
 async fn transaction_count_of<C: Chain>(rpc: Arc<Rpc<C>>, args: Vec<Value>) -> RpcResult {
     match &rpc.admission {
@@ -938,7 +938,7 @@ async fn transaction_count_of<C: Chain>(rpc: Arc<Rpc<C>>, args: Vec<Value>) -> R
     }
 }
 
-/// Whether block `tag` reads the head state, as an [`Admission`] does.
+/// Whether block `tag` reads the head state, as an [`crate::Admission`] does.
 fn at_head(tag: Option<&Value>) -> bool {
     tag.is_none_or(|tag| tag.is_null() || matches!(tag.as_str(), Some("latest" | "pending")))
 }
@@ -974,8 +974,8 @@ fn registry(node: &dyn Chain) -> impl FnMut(U256) -> Result<U256, ErrorObjectOwn
     }
 }
 
-/// The address a successful `CreatePQAccountTx` created, which its last log
-/// names.
+/// Runs `method` on a blocking thread once fewer than [`crate::max_simulations`]
+/// others are running. A dropped request still holds its place until the
 /// run ends.
 async fn simulate<C: Chain>(
     rpc: Arc<Rpc<C>>,

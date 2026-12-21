@@ -68,6 +68,8 @@ pub(crate) fn history_failed(_: HistoryReadError) -> ErrorObjectOwned {
         None::<()>,
     )
 }
+/// The address a successful `CreatePQAccountTx` created, which its last log
+/// names.
 #[cfg(feature = "pq")]
 pub(crate) fn created_pq_address(receipt: &Receipt) -> Option<&[u8]> {
     let created = receipt.tx_type == CREATE_PQ_ACCOUNT_TX_TYPE && receipt.status;
@@ -313,8 +315,6 @@ fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
     Ok(AccessList(items.collect::<Result<_, _>>()?))
 }
 
-/// Runs `method` on a blocking thread once fewer than [`max_simulations`]
-/// others are running. A dropped request still holds its place until the
 pub(crate) fn log_json(
     block: &Block,
     tx_index: usize,
@@ -629,7 +629,7 @@ fn hex_chunks<const N: usize>(out: &mut String, bytes: &[u8]) {
     }
 }
 
-/// Writes `bytes` as [`hex`] does, or JSON's `null` for none.
+/// Writes `bytes` as [`hex()`] does, or JSON's `null` for none.
 fn hex_or_null(out: &mut String, bytes: Option<&[u8]>) {
     match bytes {
         Some(bytes) => hex(out, bytes),

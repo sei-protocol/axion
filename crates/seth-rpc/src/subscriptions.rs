@@ -19,7 +19,7 @@ use crate::encoding::{block_json, data, invalid};
 use crate::{Block, Calls, Chain, Rpc, CALLS};
 
 /// The most head blocks waiting for the announcer thread.
-const ANNOUNCED: usize = 4;
+pub(crate) const ANNOUNCED: usize = 4;
 
 /// Starts the thread that publishes announced heads to `heads`, in order,
 /// until the [`Rpc`] holding the returned sender is dropped.

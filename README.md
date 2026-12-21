@@ -140,8 +140,10 @@ The execution engine and the state store are behind interfaces, so you can repla
 | `seth-lthash` | The lattice state hash. |
 | `seth-rpc` | Ethereum JSON-RPC over HTTP and WebSocket. |
 | `seth-crypto`, `seth-types` | Shared cryptography and types. |
+| `seth-pq`, `seth-pq-auth` | Post-quantum signatures/hybrid key agreement and chapter-05 PQ account authorization (feature `pq`). |
 | `seth-node` | The single-node devnet. |
 | `seth-conformance` | Runs the specification's test vectors. |
+| [PQ benchmark tools](tools/) | `seth-pqload` and `seth-pqscale` (results in [docs/pq-scale.md](docs/pq-scale.md)). |
 | [Parity harness](parity/README.md) | Compares Seth with sei-chain. |
 | [Fuzz targets](fuzz/Cargo.toml) | Fuzz targets, in a separate workspace. |
 

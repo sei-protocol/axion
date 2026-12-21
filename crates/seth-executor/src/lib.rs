@@ -13,7 +13,7 @@ use seth_engine::{
 };
 use seth_evm_tx::{check_chain_id, decode_with, TxError};
 #[cfg(feature = "pq")]
-pub use seth_sip5::REGISTRY;
+pub use seth_pq_auth::REGISTRY;
 use seth_state_layout::flat;
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -538,7 +538,7 @@ fn validate_decoded(
     }
     if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
         #[cfg(feature = "pq")]
-        if seth_sip5::is_transaction_type(tx.tx_type()) {
+        if seth_pq_auth::is_transaction_type(tx.tx_type()) {
             return Ok(tx);
         }
         return Err(unsupported_type(index, &tx));

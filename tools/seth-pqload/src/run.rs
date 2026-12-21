@@ -850,7 +850,7 @@ async fn step(
             false => at,
         };
         let joins = |unit: &&mut Unit| {
-            unit.due == due && due != at && unit.txs.len() < usize::from(seth_sip5::MAX_BATCH)
+            unit.due == due && due != at && unit.txs.len() < usize::from(seth_pq_auth::MAX_BATCH)
         };
         match open.get(&sender).map(|i| &mut units[*i]).filter(joins) {
             Some(unit) => unit.txs.push(k),
@@ -895,7 +895,7 @@ async fn step(
             return Err("signed batch exceeds the RPC request size limit".into());
         }
         unit.bytes = raw.len();
-        let raws = seth_sip5::tx::decode_batch(raw).unwrap_or_else(|| vec![raw.clone()]);
+        let raws = seth_pq_auth::tx::decode_batch(raw).unwrap_or_else(|| vec![raw.clone()]);
         if raws.len() != unit.txs.len() {
             return Err("the kept transactions are another step's".into());
         }

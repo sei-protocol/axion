@@ -16,7 +16,7 @@ use seth_executor::{
     Planned, Refusal, Rejection, SpecId,
 };
 use seth_pq::account::Key;
-use seth_sip5::{
+use seth_pq_auth::{
     create_address,
     mode::Mode,
     pq_address,
@@ -72,8 +72,8 @@ fn ecdsa(key: &SigningKey, message: B256) -> Bytes {
 
 /// What one signature of `alg` adds to a transaction's gas.
 fn surcharge(alg: u8) -> u64 {
-    let scheme = seth_sip5::scheme(alg).unwrap();
-    scheme.verify_gas + seth_sip5::gas::AUTH_BYTE * scheme.signature_len as u64
+    let scheme = seth_pq_auth::scheme(alg).unwrap();
+    scheme.verify_gas + seth_pq_auth::gas::AUTH_BYTE * scheme.signature_len as u64
 }
 
 fn fees(nonce: u64, gas_limit: u64) -> Fees {
@@ -359,13 +359,13 @@ fn pq_batch(sender: Address, key: &Key, nonce: u64, count: u64, to: Address) -> 
     let mut txs: Vec<PqAuthTx> = (nonce..nonce + count)
         .map(|nonce| {
             let raw = pq_transfer(sender, key, None, nonce, to);
-            match seth_sip5::tx::Tx::decode(&raw).unwrap() {
-                seth_sip5::tx::Tx::Auth(tx) => tx,
+            match seth_pq_auth::tx::Tx::decode(&raw).unwrap() {
+                seth_pq_auth::tx::Tx::Auth(tx) => tx,
                 _ => unreachable!(),
             }
         })
         .collect();
-    assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+    assert!(seth_pq_auth::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
     txs
 }
 
@@ -901,7 +901,7 @@ fn a_deprecated_algorithm_locks_its_accounts() {
     assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
     // The last live algorithm cannot be deprecated.
     assert_eq!(
-        chain.run(govern(1, deprecate(seth_sip5::ML_DSA_65, at + 500))),
+        chain.run(govern(1, deprecate(seth_pq_auth::ML_DSA_65, at + 500))),
         Ran::Reverted
     );
 
@@ -964,7 +964,7 @@ fn the_slh_dsa_profile_rotates_both_ways_from_genesis() {
         (SLH_DSA_SHAKE_192F, 2)
     );
     assert_eq!(binding.key_hash, keccak256(slh2.public()).0);
-    let word = |i| chain.slot()(seth_sip5::state::slot(me, i)).unwrap();
+    let word = |i| chain.slot()(seth_pq_auth::state::slot(me, i)).unwrap();
     let stored = [word(2), word(3)].map(|w| w.to_be_bytes::<32>()).concat();
     let len = slh2.public().len();
     assert_eq!(stored[..len], slh2.public()[..]);
@@ -1091,14 +1091,14 @@ fn a_batch_first_member_pays_for_verification_and_each_pays_for_its_leaf() {
         txs.iter().zip(&decoded).zip(&output.receipts).enumerate()
     {
         let verification = if index == 0 {
-            seth_sip5::gas::verify(ML_DSA_65) + seth_sip5::gas::BINDING_READ
+            seth_pq_auth::gas::verify(ML_DSA_65) + seth_pq_auth::gas::BINDING_READ
         } else {
             0
         };
         assert_eq!(
             auth.surcharge(),
-            seth_sip5::gas::AUTH_BYTE * auth.auth_bytes()
-                + seth_sip5::gas::BATCH_LEAF
+            seth_pq_auth::gas::AUTH_BYTE * auth.auth_bytes()
+                + seth_pq_auth::gas::BATCH_LEAF
                 + verification
         );
         assert_eq!(
@@ -1136,7 +1136,7 @@ fn a_batch_rejected_at_its_first_nonce_executes_no_member() {
         let other_balance = chain.balance(other);
         let mut txs = pq_batch(me, &key, 1, 3, other);
         txs[0].value = balance;
-        assert!(seth_sip5::tx::sign_batch(&mut txs, |message| {
+        assert!(seth_pq_auth::tx::sign_batch(&mut txs, |message| {
             key.sign(message.as_slice())
         }));
 
@@ -1421,7 +1421,7 @@ fn a_member_that_names_another_batch_does_not_spoil_this_one() {
     // with the same sender and first nonce.
     let mut intruder = batch[1].clone();
     intruder.fees.nonce = 4;
-    intruder.batch = Some(seth_sip5::tx::Batch {
+    intruder.batch = Some(seth_pq_auth::tx::Batch {
         first_nonce: 1,
         count: 4,
     });

@@ -5,7 +5,7 @@ Build the adapter with Go 1.27.5 (for `crypto/mldsa`) and a local sei-load clone
 
 ```sh
 cargo build --release --locked -p seth-pqload --features pq
-bash crates/seth-pqload/sei-load/build.sh ../sei-load "$PWD/seiload-pq-build"
+bash tools/seth-pqload/sei-load/build.sh ../sei-load "$PWD/seiload-pq-build"
 cargo test --locked -p seth-pqload --features pq
 ```
 

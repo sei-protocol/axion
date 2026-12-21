@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 pq = [
-    "dep:seth-sip5",
+    "dep:seth-pq-auth",
     "seth-evm-tx/pq",
     "seth-executor/pq",
     "seth-giga/pq",
@@ -21,7 +21,7 @@ seth-evm-tx = { path = "../seth-evm-tx" }
 seth-executor = { path = "../seth-executor" }
 seth-giga = { path = "../seth-giga" }
 seth-rpc = { path = "../seth-rpc" }
-seth-sip5 = { optional = true, features = ["pq"], path = "../seth-sip5" }
+seth-pq-auth = { optional = true, features = ["pq"], path = "../seth-pq-auth" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-validator = { path = "../seth-validator" }
 tracing = "=0.1.44"

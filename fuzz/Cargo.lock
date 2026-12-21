@@ -4639,8 +4639,8 @@ dependencies = [
  "seth-evm-tx",
  "seth-executor",
  "seth-giga",
+ "seth-pq-auth",
  "seth-rpc",
- "seth-sip5",
  "seth-state-layout",
  "seth-validator",
  "tracing",
@@ -4665,7 +4665,7 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "once_cell",
- "seth-sip5",
+ "seth-pq-auth",
 ]
 
 [[package]]
@@ -4681,7 +4681,7 @@ dependencies = [
  "seth-evm-tx",
  "seth-lthash",
  "seth-ordering",
- "seth-sip5",
+ "seth-pq-auth",
  "seth-state-layout",
  "seth-types",
 ]
@@ -4796,8 +4796,8 @@ dependencies = [
  "seth-ordering",
  "seth-p2p",
  "seth-pq",
+ "seth-pq-auth",
  "seth-rpc",
- "seth-sip5",
  "seth-state-layout",
  "seth-state-sync",
  "seth-storage",
@@ -4824,6 +4824,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-pq-auth"
+version = "0.1.0"
+dependencies = [
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "seth-pq",
+]
+
+[[package]]
 name = "seth-rpc"
 version = "0.1.0"
 dependencies = [
@@ -4839,19 +4849,9 @@ dependencies = [
  "seth-engine",
  "seth-evm-tx",
  "seth-executor",
- "seth-sip5",
+ "seth-pq-auth",
  "tokio",
  "tower",
-]
-
-[[package]]
-name = "seth-sip5"
-version = "0.1.0"
-dependencies = [
- "alloy-eips",
- "alloy-primitives",
- "alloy-rlp",
- "seth-pq",
 ]
 
 [[package]]

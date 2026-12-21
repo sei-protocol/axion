@@ -1176,7 +1176,7 @@ async fn announces_each_head_in_order() {
 /// envelope and each transaction's hash.
 #[cfg(feature = "pq")]
 fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
-    use seth_sip5::tx::{encode_batch, sign_batch, Fees, PqAuthTx};
+    use seth_pq_auth::tx::{encode_batch, sign_batch, Fees, PqAuthTx};
     let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_87, &[7; 32]).expect("key");
     let mut txs: Vec<PqAuthTx> = (first_nonce..first_nonce + count)
         .map(|nonce| PqAuthTx {
@@ -1196,7 +1196,7 @@ fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
             alg_id: key.alg(),
             batch: None,
             relay: None,
-            hash_id: seth_sip5::tx::KECCAK_256,
+            hash_id: seth_pq_auth::tx::KECCAK_256,
             leaves: Default::default(),
             classical_signature: Default::default(),
             pq_signature: Default::default(),
@@ -1231,7 +1231,7 @@ async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
         .register_method("eth_sendRawTransaction", |params, (lying, _), _| {
             let raw: String = params.one().expect("raw");
             let raw = hex::decode(&raw[2..]).expect("hex");
-            let txs = seth_sip5::tx::decode_batch(&raw).expect("the envelope, as it was sent");
+            let txs = seth_pq_auth::tx::decode_batch(&raw).expect("the envelope, as it was sent");
             let at = usize::from(lying.load(Relaxed));
             keccak256(&txs[at]).to_string()
         })

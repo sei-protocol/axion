@@ -9,7 +9,7 @@ use seth_executor::{
     FlatState,
 };
 use seth_p2p::autobahn::{validator_message, validator_sign_message};
-use seth_sip5::{
+use seth_pq_auth::{
     auth::{debit, tuple_chain_matches},
     mode::Mode,
     state::{grant_slot, grant_words, Binding, Params, GRANT},
@@ -53,8 +53,8 @@ pub(super) fn compute_output(stem: &str, case: &Value) -> Result<Value, String> 
         "05-pq-registry" => registry(compute, input),
         "05-pq-addresses" => Ok(json!(hex::encode(match compute {
             "pq_address" =>
-                seth_sip5::pq_address(byte(&input["alg_id"])?, &hex_value(&input["public_key"])?,),
-            "create_address" => seth_sip5::create_address(
+                seth_pq_auth::pq_address(byte(&input["alg_id"])?, &hex_value(&input["public_key"])?,),
+            "create_address" => seth_pq_auth::create_address(
                 &fixed_hex(&input["create_pop_message"], "create pop message")?,
                 u64_of(&input["i"])?,
             ),
@@ -192,7 +192,7 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
             } else if valid {
                 data.push(2);
                 data.extend_from_slice(&101u64.to_be_bytes());
-                data.push(seth_sip5::SLH_DSA_SHAKE_192F);
+                data.push(seth_pq_auth::SLH_DSA_SHAKE_192F);
             }
         }
         _ => return Err("unknown registry call kind".into()),
@@ -476,7 +476,7 @@ fn registry(compute: &str, input: &Value) -> Result<Value, String> {
             let ty = fixed_hex::<1>(&input["tx_type"], "transaction type")?[0];
             let registry_tx = matches!(
                 ty,
-                seth_sip5::SET_PQ_KEY_TX_TYPE | seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE
+                seth_pq_auth::SET_PQ_KEY_TX_TYPE | seth_pq_auth::CREATE_PQ_ACCOUNT_TX_TYPE
             ) && ["outermost", "from_payer", "own_envelope"]
                 .iter()
                 .all(|field| input[field].as_bool() == Some(true));

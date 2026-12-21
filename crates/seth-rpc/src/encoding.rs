@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use seth_engine::{EngineError, Log, Receipt, StateReadError};
 use seth_evm_tx::{decode_with, DecodedTx, Path, TxError};
 #[cfg(feature = "pq")]
-use seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE;
+use seth_pq_auth::CREATE_PQ_ACCOUNT_TX_TYPE;
 
 use crate::{Block, Chain, HistoryReadError, Rpc, RpcResult, GAS_PRICE};
 

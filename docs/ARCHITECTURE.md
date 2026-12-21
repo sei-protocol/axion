@@ -24,9 +24,11 @@ This document describes Seth at commit `dd80706b` and compares it with seid at s
 | `seth-gov` | Staking, governance and upgrade precompile state. |
 | `seth-wal` | Append-only segment log and slot file used by the validator. |
 | `seth-crypto`, `seth-types` | Hashes, addresses, shared types. |
+| `seth-pq`, `seth-pq-auth` | Post-quantum signatures/hybrid key agreement and chapter-05 PQ account authorization (feature `pq`). |
 | `seth-slh` | SLH-DSA-SHAKE signing on a bounded number of threads, off unless `SETH_SLH_SIGN_THREADS` is set. No other crate uses it yet. |
 | `seth-node` | Single-node devnet. |
 | `seth-conformance` | Runs the `specs` vectors. |
+| `tools/seth-pqload`, `tools/seth-pqscale` | PQ benchmark tools (results in `docs/pq-scale.md`). |
 
 ## Threads
 

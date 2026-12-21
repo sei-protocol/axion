@@ -21,8 +21,7 @@ use seth_sip5::{
     REGISTRY, SOLO,
 };
 
-use crate::natives::{HookError, NativeCall, NativeOutcome, NativeState, Natives};
-use crate::Env;
+use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
 
 /// `keccak256("PQBindingSet(address,uint64)")`: topic 1 is the address,
 /// the data its migration nonce.

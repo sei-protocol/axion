@@ -5,9 +5,9 @@
 use std::fmt;
 
 use alloy_primitives::{Address, Bloom, B256, U256};
-use rayon::prelude::*;
 #[cfg(feature = "pq")]
-use seth_engine::pq::Registry;
+use pq::Registry;
+use rayon::prelude::*;
 use seth_engine::{
     effective_gas_price, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState, Sequential,
 };
@@ -20,6 +20,8 @@ use seth_types::{BlockContext, OrderedBlock};
 #[cfg(feature = "pq")]
 mod authorization;
 mod cut;
+#[cfg(feature = "pq")]
+pub mod pq;
 mod state;
 
 use state::{diff_writes, WithAbsent};

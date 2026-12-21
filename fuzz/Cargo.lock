@@ -4655,7 +4655,6 @@ dependencies = [
  "evm2",
  "revm",
  "seth-evm-tx",
- "seth-sip5",
 ]
 
 [[package]]

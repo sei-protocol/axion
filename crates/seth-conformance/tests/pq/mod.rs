@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use alloy_primitives::{keccak256, Address, TxKind, B256, U256};
-use revm::context::TxEnv;
+use revm::context::{result::ExecutionResult, TxEnv};
 use serde_json::{json, Value};
 use seth_engine::{Env, NoNatives, SpecId};
 use seth_executor::{
@@ -18,6 +18,7 @@ use seth_pq_auth::{
     },
     REGISTRY, SOLO,
 };
+use seth_state_layout::{balance_key, flat::Write};
 
 use super::{fixed_hex, hex_value, u64_of};
 
@@ -152,15 +153,29 @@ fn array<'a>(input: &'a Value, field: &str) -> Result<&'a [Value], String> {
 fn registry_gas(case: &Value) -> Result<Value, String> {
     let input = &case["input"];
     let name = case["name"].as_str().ok_or("missing name")?;
-    let valid = input["valid"].as_bool().ok_or("missing validity")?;
+    let explicit_value = input.get("value");
+    let valid = if explicit_value.is_some() {
+        matches(input["kind"].as_str() == Some("grant"), "grant call kind")?;
+        false
+    } else {
+        input["valid"].as_bool().ok_or("missing validity")?
+    };
     let admin = Address::with_last_byte(1);
     let mut params = Params::genesis(0, 0);
     params.admin = admin;
     let mut words = Vec::new();
     let mut data = Vec::new();
+    let mut value = U256::ZERO;
     match input["kind"].as_str() {
         Some("grant") => {
-            data.push(GRANT);
+            if let Some(encoded) = explicit_value {
+                value = U256::from_be_bytes(fixed_hex::<32>(encoded, "call value")?);
+                data = hex_value(&input["call_data"])?;
+                matches(data.first() == Some(&GRANT), "grant call prefix")?;
+                grant_words(1, &data[1..]).ok_or("invalid grant terms")?;
+            } else {
+                data.push(GRANT);
+            }
             if valid {
                 let mut terms = [0; 101];
                 terms[19] = 1;
@@ -198,6 +213,34 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
         _ => return Err("unknown registry call kind".into()),
     }
     words.extend(params.words());
+    let intrinsic = 21_000
+        + data
+            .iter()
+            .map(|&b| if b == 0 { 4 } else { 16 })
+            .sum::<u64>();
+    let result = execute_registry_call(admin, words, data, value)?;
+    let gas_over_intrinsic = result
+        .tx_gas_used()
+        .checked_sub(intrinsic)
+        .ok_or("gas below intrinsic")?;
+    if explicit_value.is_some() {
+        let status = match result {
+            ExecutionResult::Success { .. } => "success",
+            ExecutionResult::Revert { .. } => "revert",
+            ExecutionResult::Halt { .. } => return Err("grant call halted".into()),
+        };
+        return Ok(json!({"result": status, "gas_over_intrinsic": gas_over_intrinsic}));
+    }
+    matches(result.is_success() == valid, "registry call validity")?;
+    Ok(json!(gas_over_intrinsic))
+}
+
+fn execute_registry_call(
+    caller: Address,
+    words: Vec<(U256, U256)>,
+    data: Vec<u8>,
+    value: U256,
+) -> Result<ExecutionResult, String> {
     let env = Env {
         chain_id: 1,
         spec: SpecId::AMSTERDAM,
@@ -212,7 +255,7 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
         epoch: None,
         closing_epoch: None,
     };
-    let state = FlatState::with_account(
+    let mut state = FlatState::with_account(
         0,
         REGISTRY.into_array(),
         U256::ZERO,
@@ -223,29 +266,50 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
             .map(|(slot, word)| (slot.to_be_bytes(), word.to_be_bytes())),
     )
     .map_err(|err| err.to_string())?;
-    let intrinsic = 21_000
-        + data
-            .iter()
-            .map(|&b| if b == 0 { 4 } else { 16 })
-            .sum::<u64>();
-    let result = seth_engine::call(
+    state
+        .apply(
+            0,
+            &[Write {
+                key: balance_key(caller.as_ref()).to_vec(),
+                value: Some(U256::MAX.to_be_bytes::<32>().to_vec()),
+            }],
+        )
+        .map_err(|err| err.to_string())?;
+    seth_engine::call(
         &env,
         &state,
         &Registry::new(&NoNatives, true),
         TxEnv {
-            caller: admin,
+            caller,
             kind: TxKind::Call(REGISTRY),
             data: data.into(),
+            value,
             gas_limit: 1_000_000,
             ..TxEnv::default()
         },
     )
-    .map_err(|err| err.to_string())?;
-    let have = result.tx_gas_used();
-    matches(result.is_success() == valid, "registry call validity")?;
-    Ok(json!(have
-        .checked_sub(intrinsic)
-        .ok_or("gas below intrinsic")?))
+    .map_err(|err| err.to_string())
+}
+
+fn grant_value(data: Vec<u8>, value: U256) -> Result<ExecutionResult, String> {
+    execute_registry_call(
+        Address::with_last_byte(1),
+        Params::genesis(0, 0).words(),
+        data,
+        value,
+    )
+}
+
+#[test]
+fn grant_call_requires_zero_value() {
+    let mut data = vec![0; 102];
+    data[0] = GRANT;
+    data[20] = 1;
+    assert!(grant_value(data.clone(), U256::ZERO).unwrap().is_success());
+    assert!(matches!(
+        grant_value(data, U256::ONE).unwrap(),
+        ExecutionResult::Revert { .. }
+    ));
 }
 
 fn binding_status(input: &Value, output: &Value) -> Result<(), String> {

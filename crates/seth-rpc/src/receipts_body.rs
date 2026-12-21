@@ -20,7 +20,9 @@ use jsonrpsee::server::{ConnectionPermit, HttpBody, HttpRequest, HttpResponse};
 use jsonrpsee::types::{Params, Request};
 
 use crate::calls::{Calls, Connections};
-use crate::{args, block_receipts, Chain, Rpc, Written};
+use crate::encoding::{args, Written};
+use crate::eth::block_receipts;
+use crate::{Chain, Rpc};
 
 /// The method answered here.
 pub(crate) const METHOD: &str = "eth_getBlockReceipts";

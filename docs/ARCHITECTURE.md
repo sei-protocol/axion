@@ -64,7 +64,7 @@ Bulk work runs at nice 19 so consensus and networking get the CPU first (`priori
 | State rows, tip, LtHash | `state.redb` (`seth-storage/src/store.rs`), or with `--store changelog` 8 sharded append-only logs with all rows in memory (`seth-storage/src/changelog.rs`) | Saved every 1,000 roads; snapshot every 10,000 with `--snapshots` |
 | Block history and tx index | `history.redb` | 4,320,000 roads by default (12 h at 100 roads/s, sei-chain's `LookbackWindow`); 1,024 on `--role validator` |
 | Served roads | Memory tier, then one file per road on disk (`seth-validator/src/served.rs`) | `--served-mib` 4096, `--served-roads` 65,536, `--served-disk-gib` 32 (`seth-follow/src/validator.rs`) |
-| Receipts JSON | Memory, by block hash (`seth-rpc/src/lib.rs`) | `--receipts-mib` 256 |
+| Receipts JSON | Memory, by block hash (`seth-rpc/src/encoding.rs`) | `--receipts-mib` 256 |
 | Consensus record, lane blocks | `validator/` via `seth-wal` | 60 unpruned blocks per lane |
 
 The state database uses redb's default 1 GiB page cache; the history database uses 256 MiB (`seth-storage/src/store.rs`). The state hash is the LtHash of all FlatKV rows; each road merges its delta into a copy of the accumulator (`seth-lthash`).

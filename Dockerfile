@@ -9,12 +9,21 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Dependencies build in their own layer, so a cached image build reuses them
 # until Cargo.lock or a manifest changes.
 FROM chef AS build
+ARG FEATURES=""
 COPY --from=plan /src/recipe.json recipe.json
-RUN cargo chef cook --locked --release -p seth-follow --recipe-path recipe.json
+RUN if [ -n "$FEATURES" ]; then \
+        cargo chef cook --locked --release -p seth-follow --features "$FEATURES" --recipe-path recipe.json; \
+    else \
+        cargo chef cook --locked --release -p seth-follow --recipe-path recipe.json; \
+    fi
 COPY . .
 ARG GIT_SHA
 # Removing target leaves only the binary in the layer each commit caches.
-RUN cargo build --locked --release -p seth-follow \
+RUN if [ -n "$FEATURES" ]; then \
+        cargo build --locked --release -p seth-follow --features "$FEATURES"; \
+    else \
+        cargo build --locked --release -p seth-follow; \
+    fi \
     && cp target/release/seth-follow /usr/bin/ && rm -rf target && mkdir /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f

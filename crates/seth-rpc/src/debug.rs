@@ -1,6 +1,25 @@
+//! `debug_*` JSON-RPC namespace handlers.
+//!
+//! Owns argument validation and seid-compatible unsupported responses for the
+//! `debug` namespace (`debug_getRawTransaction`). Holds no locks or shared state.
+
+use jsonrpsee::core::RegisterMethodError;
+use jsonrpsee::types::{ErrorObjectOwned, Params};
+use jsonrpsee::RpcModule;
+use serde_json::value::RawValue;
+
+use crate::encoding::{failed, invalid};
+use crate::{Chain, Rpc, RpcResult};
+
+pub(crate) fn register<C: Chain>(
+    module: &mut RpcModule<Rpc<C>>,
+) -> Result<(), RegisterMethodError> {
     module.register_method("debug_getRawTransaction", |params, _, _| {
         unsupported_raw_transaction(&params)
     })?;
+    Ok(())
+}
+
 fn unsupported_raw_transaction(params: &Params) -> RpcResult {
     let raw = params.as_str().unwrap_or("null");
     let missing = || invalid("missing value for required argument 0");

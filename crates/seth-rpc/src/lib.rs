@@ -5,19 +5,20 @@
 #[cfg(feature = "pq")]
 mod batches;
 mod calls;
+mod debug;
+mod encoding;
+mod eth;
 mod filters;
 mod receipts_body;
+mod subscriptions;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
+use alloy_primitives::{Address, U256};
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::core::RegisterMethodError;
@@ -26,30 +27,27 @@ use jsonrpsee::server::middleware::rpc::RpcServiceBuilder;
 use jsonrpsee::server::{
     BatchRequestConfig, RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle,
 };
-use jsonrpsee::types::{error::INTERNAL_ERROR_CODE, ErrorObjectOwned, Params};
+use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
-use revm::context::result::ExecutionResult;
-use revm::context::transaction::{AccessList, AccessListItem};
-use revm::context::TxEnv;
-use revm::state::{AccountInfo, Bytecode};
-use serde_json::{json, value::RawValue, Value};
-use seth_engine::{tx_gas_cap, EngineError, Env, Natives, NoNatives, PreState, StateReadError};
-use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
+use revm::state::AccountInfo;
+use serde_json::Value;
+use seth_engine::{Natives, NoNatives, StateReadError};
+use seth_evm_tx::{decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
-#[cfg(feature = "pq")]
-use seth_sip5::mode::Mode;
-#[cfg(feature = "pq")]
-use seth_sip5::state::{Binding, Params as PqParams};
-#[cfg(feature = "pq")]
-use seth_sip5::{CREATE_PQ_ACCOUNT_TX_TYPE, REGISTRY};
 
 #[cfg(feature = "pq")]
-use batches::{Batches, Sent};
+use batches::Batches;
 use calls::Counted;
 pub use calls::{Calls, Count, CALLS};
-use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
-pub use filters::{FILTER_TIMEOUT, MAX_FILTERS};
-use tokio::sync::{broadcast, oneshot, Semaphore};
+#[cfg(feature = "fuzzing")]
+pub use encoding::fuzz_params;
+use encoding::Receipts;
+pub use encoding::RECEIPTS_MIB;
+use eth::{dial, request};
+use filters::Filters;
+pub use filters::{Logs, FILTER_TIMEOUT, LOGS, MAX_FILTERS};
+use subscriptions::announcer;
+use tokio::sync::{broadcast, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
@@ -75,10 +73,10 @@ fn simulations(set: Option<&str>, cpus: Option<&str>) -> usize {
         .min(Semaphore::MAX_PERMITS)
 }
 /// How many times a simulation runs off the chain lock before it holds it.
-const UNLOCKED_RUNS: usize = 1;
+pub(crate) const UNLOCKED_RUNS: usize = 1;
 /// The most rows a state may hold over its base for a simulation to run
 /// from a copy of it, off the chain lock, once a run off the lock failed.
-const SNAPSHOT_ROWS: usize = 16_384;
+pub(crate) const SNAPSHOT_ROWS: usize = 16_384;
 /// The most blocks one `eth_getLogs` call scans.
 pub const MAX_LOG_BLOCKS: u64 = 10_000;
 /// The most logs one `eth_getLogs` call returns.
@@ -102,8 +100,8 @@ pub const MAX_RAW_TX: usize = 128 * 1024;
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
-type RpcResult = Result<Value, ErrorObjectOwned>;
-type Method = fn(&dyn Chain, &[Value]) -> RpcResult;
+pub(crate) type RpcResult = Result<Value, ErrorObjectOwned>;
+pub(crate) type Method = fn(&dyn Chain, &[Value]) -> RpcResult;
 
 /// The head of the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,16 +374,16 @@ pub struct Rpc<C> {
 
 /// How long a node whose EVM RPC could not be reached is left before it is
 /// dialled again.
-const REDIAL: Duration = Duration::from_secs(1);
+pub(crate) const REDIAL: Duration = Duration::from_secs(1);
 
 /// A client for another node's EVM RPC, or the dial for one.
-enum Slot {
+pub(crate) enum Slot {
     Dialling,
     Ready(Arc<Owner>),
 }
 
 /// A client for another node's EVM RPC.
-enum Owner {
+pub(crate) enum Owner {
     Http(HttpClient),
     Ws(WsClient),
 }
@@ -466,7 +464,7 @@ impl<C: Chain> Rpc<C> {
         receipts.trim();
     }
 
-    fn receipts(&self) -> MutexGuard<'_, Receipts> {
+    pub(crate) fn receipts(&self) -> MutexGuard<'_, Receipts> {
         self.receipts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -484,7 +482,7 @@ impl<C: Chain> Rpc<C> {
     /// and is connected. As in sei-tendermint, a transaction for an owner not
     /// yet connected stays with this node, and the owner is dialled for the
     /// next.
-    fn owner(&self, sender: &[u8; 20]) -> Option<(String, Arc<Owner>)> {
+    pub(crate) fn owner(&self, sender: &[u8; 20]) -> Option<(String, Arc<Owner>)> {
         let url = match &self.admission {
             Some(admission) => admission.owner(sender),
             None => self.chain().owner(sender),
@@ -545,9 +543,8 @@ impl<C: Chain> Rpc<C> {
     }
 }
 
-
 /// Decodes a stored transaction to serve it.
-fn served(raw: &[u8]) -> Result<DecodedTx, TxError> {
+pub(crate) fn served(raw: &[u8]) -> Result<DecodedTx, TxError> {
     decode_with(raw, Path::Rpc, |_| None)
 }
 
@@ -587,28 +584,40 @@ pub async fn serve<C: Chain>(
     Ok((addr, server.start(module)))
 }
 
-}
-
 /// What an account with no head state reads as.
 pub type Absent = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
 
-
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
+    eth::register(&mut module)?;
+    debug::register(&mut module)?;
+    filters::register(&mut module)?;
+    subscriptions::register(&mut module)?;
     Ok(module)
 }
-
-
-
-
-
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pq")]
+    use crate::batches::Sent;
+    #[cfg(feature = "pq")]
+    use crate::encoding::created_pq_address;
+    use crate::encoding::{
+        data, gas_price_quote, log_json, quantity, receipt_json, receipts_json, receipts_len,
+        stored, transaction_json, Written, RECEIPTS_ENTRY_BYTES,
+    };
+    use crate::eth::eth_call;
+    #[cfg(feature = "pq")]
+    use crate::eth::pending_member;
+    use crate::filters::pending_filter_args;
+    use alloy_primitives::{keccak256, Bytes};
+    use jsonrpsee::types::Params;
+    use serde_json::json;
     use seth_engine::{NativeCall, NativeOutcome, NativeState};
+    use seth_evm_tx::decode;
     use seth_executor::SpecId;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     const TEST_NATIVE: Address = Address::new([0x42; 20]);
     const MISSING: Address = Address::new([0x43; 20]);

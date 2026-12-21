@@ -1,9 +1,29 @@
+//! WebSocket `eth_subscribe` / `eth_unsubscribe` handlers and head announcer.
+//!
+//! Owns the bounded head-announcement thread ([`announcer`]) and subscription
+//! streams for `newHeads` and `newPendingTransactions`.
+//!
+//! Lock-order invariant: the announcer thread reads only immutable `Arc<Block>`
+//! values from its bounded channel and never takes the chain lock; lagged
+//! subscribers drop missed notifications without blocking block announcement.
+
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::Arc;
+
+use jsonrpsee::core::RegisterMethodError;
+use jsonrpsee::RpcModule;
+use serde_json::Value;
+use tokio::sync::broadcast;
+
+use crate::encoding::{block_json, data, invalid};
+use crate::{Block, Calls, Chain, Rpc, CALLS};
+
 /// The most head blocks waiting for the announcer thread.
 const ANNOUNCED: usize = 4;
 
 /// Starts the thread that publishes announced heads to `heads`, in order,
 /// until the [`Rpc`] holding the returned sender is dropped.
-fn announcer(heads: broadcast::Sender<Value>) -> SyncSender<Arc<Block>> {
+pub(crate) fn announcer(heads: broadcast::Sender<Value>) -> SyncSender<Arc<Block>> {
     let (announced, blocks) = sync_channel::<Arc<Block>>(ANNOUNCED);
     std::thread::Builder::new()
         .name("seth-announcer".into())
@@ -17,6 +37,10 @@ fn announcer(heads: broadcast::Sender<Value>) -> SyncSender<Arc<Block>> {
         .expect("spawn the announcer thread");
     announced
 }
+
+pub(crate) fn register<C: Chain>(
+    module: &mut RpcModule<Rpc<C>>,
+) -> Result<(), RegisterMethodError> {
     module.register_subscription(
         "eth_subscribe",
         "eth_subscription",
@@ -66,3 +90,5 @@ fn announcer(heads: broadcast::Sender<Value>) -> SyncSender<Arc<Block>> {
             }
         },
     )?;
+    Ok(())
+}

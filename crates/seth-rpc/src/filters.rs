@@ -1,14 +1,32 @@
-//! Filters installed by `eth_newFilter` and `eth_newBlockFilter`, polled by
-//! `eth_getFilterChanges`.
+//! Log queries and installed block/log filters (`eth_getLogs`, `eth_newFilter`,
+//! `eth_newBlockFilter`, `eth_newPendingTransactionFilter`,
+//! `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`).
+//!
+//! Owns the bounded filter table ([`Filters`]), log filter matching
+//! ([`Matcher`]), and global log-scan counters ([`LOGS`]).
+//!
+//! Lock-order invariant: each block in a log or block-filter scan acquires the
+//! chain lock only long enough to look up that block, releasing it before
+//! scanning the next; [`Filters::installed`] is never held while taking the
+//! chain lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use jsonrpsee::core::traits::IdProvider;
+use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::server::RandomStringIdProvider;
-use jsonrpsee::types::SubscriptionId;
-use serde_json::Value;
+use jsonrpsee::types::{ErrorObjectOwned, Params, SubscriptionId};
+use jsonrpsee::RpcModule;
+use serde_json::{json, Value};
+
+use crate::encoding::{
+    address, arg, args, block_number, data, failed, hash, invalid, log_json, u64_quantity,
+};
+use crate::{Block, BlockRef, Chain, Lookup, Rpc, RpcResult, MAX_LOGS, MAX_LOG_BLOCKS};
 
 /// How long a filter stays installed without a poll, as in sei-chain.
 pub const FILTER_TIMEOUT: Duration = Duration::from_secs(120);
@@ -128,6 +146,9 @@ impl Filters {
     }
 }
 
+pub(crate) fn register<C: Chain>(
+    module: &mut RpcModule<Rpc<C>>,
+) -> Result<(), RegisterMethodError> {
     module.register_blocking_method("eth_getLogs", |params, rpc, _| {
         get_logs(&rpc, arg(&args(&params), 0)?)
     })?;
@@ -166,8 +187,11 @@ impl Filters {
     module.register_method("eth_uninstallFilter", |params, rpc, _| {
         Ok::<_, ErrorObjectOwned>(json!(rpc.filters.remove(&filter_id(&args(&params))?)))
     })?;
+    Ok(())
+}
+
 /// Checks seid's optional boolean against the request's validated JSON.
-fn pending_filter_args(params: &Params) -> Result<(), ErrorObjectOwned> {
+pub(crate) fn pending_filter_args(params: &Params) -> Result<(), ErrorObjectOwned> {
     let raw = params.as_str().unwrap_or("null");
     if raw == "null" {
         return Ok(());
@@ -256,13 +280,13 @@ impl Drop for Scanned {
 }
 
 /// The logs a filter's `address` and `topics` select.
-struct Matcher {
+pub(crate) struct Matcher {
     addresses: Option<HashSet<[u8; 20]>>,
     topics: Vec<Option<HashSet<[u8; 32]>>>,
 }
 
 impl Matcher {
-    fn new(filter: &Value) -> Result<Self, ErrorObjectOwned> {
+    pub(crate) fn new(filter: &Value) -> Result<Self, ErrorObjectOwned> {
         let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
         let addresses = match field("address") {
             None => None,
@@ -370,7 +394,10 @@ fn filter_id(args: &[Value]) -> Result<String, ErrorObjectOwned> {
 
 /// The block at `number`, with block 0 naming the earliest one held, refusing
 /// one pruned from this node's history and `None` for one above the head.
-fn held(node: &dyn Chain, number: u64) -> Result<Option<BlockRef<'_>>, ErrorObjectOwned> {
+pub(crate) fn held(
+    node: &dyn Chain,
+    number: u64,
+) -> Result<Option<BlockRef<'_>>, ErrorObjectOwned> {
     let earliest = node.earliest();
     match number {
         0 => Ok(node.block(earliest)),
@@ -380,7 +407,7 @@ fn held(node: &dyn Chain, number: u64) -> Result<Option<BlockRef<'_>>, ErrorObje
 }
 
 /// Why the chain lacks block `number`, given the oldest block it holds.
-fn not_held(number: u64, earliest: u64) -> ErrorObjectOwned {
+pub(crate) fn not_held(number: u64, earliest: u64) -> ErrorObjectOwned {
     if number < earliest {
         failed(format!(
             "block {number} is not in this node's history, which starts at block {earliest}"

@@ -1,23 +1,51 @@
+//! Shared JSON-RPC parameter parsing, error constructors, and block/receipt/log/tx
+//! JSON encoding.
+//!
+//! Owns the bounded serialized-receipts cache ([`Receipts`]) and hex/JSON wire
+//! formatting shared across namespaces.
+//!
+//! Lock-order invariant: [`Receipts`] uses only its own internal mutex and never
+//! calls into the chain lock while holding it.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
+
+use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
+use jsonrpsee::types::error::INTERNAL_ERROR_CODE;
+use jsonrpsee::types::{ErrorObjectOwned, Params};
+use revm::context::result::ExecutionResult;
+use revm::context::transaction::{AccessList, AccessListItem};
+use revm::context::TxEnv;
+use serde_json::{json, Value};
+use seth_engine::{EngineError, StateReadError};
+use seth_evm_tx::{decode_with, DecodedTx, Path, TxError};
+#[cfg(feature = "pq")]
+use seth_executor::Receipt;
+#[cfg(feature = "pq")]
+use seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE;
+
+use crate::{Block, Chain, HistoryReadError, Rpc, RpcResult, GAS_PRICE};
+
 const EMPTY_ROOT: B256 = b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
 const EMPTY_UNCLES: B256 =
     b256!("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347");
 
-fn args(params: &Params) -> Vec<Value> {
+pub(crate) fn args(params: &Params) -> Vec<Value> {
     params.parse().unwrap_or_default()
 }
 
-fn arg(args: &[Value], index: usize) -> Result<&Value, ErrorObjectOwned> {
+pub(crate) fn arg(args: &[Value], index: usize) -> Result<&Value, ErrorObjectOwned> {
     args.get(index)
         .filter(|value| !value.is_null())
         .ok_or_else(|| invalid(format!("missing parameter {index}")))
 }
 
-fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
+pub(crate) fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32602, message, None::<()>)
 }
 
 /// Rejects a parameterless method with the same argument and endpoint errors as seid.
-fn unsupported_without_args(params: &Params, message: &str) -> RpcResult {
+pub(crate) fn unsupported_without_args(params: &Params, message: &str) -> RpcResult {
     let raw = params.as_str().unwrap_or("null");
     if raw != "null" {
         let rest = raw
@@ -29,11 +57,11 @@ fn unsupported_without_args(params: &Params, message: &str) -> RpcResult {
     }
     Err(failed(message))
 }
-fn failed(message: impl Into<String>) -> ErrorObjectOwned {
+pub(crate) fn failed(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32000, message, None::<()>)
 }
 
-fn history_failed(_: HistoryReadError) -> ErrorObjectOwned {
+pub(crate) fn history_failed(_: HistoryReadError) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(
         INTERNAL_ERROR_CODE,
         "reading the transaction history",
@@ -41,17 +69,17 @@ fn history_failed(_: HistoryReadError) -> ErrorObjectOwned {
     )
 }
 #[cfg(feature = "pq")]
-fn created_pq_address(receipt: &Receipt) -> Option<&[u8]> {
+pub(crate) fn created_pq_address(receipt: &Receipt) -> Option<&[u8]> {
     let created = receipt.tx_type == CREATE_PQ_ACCOUNT_TX_TYPE && receipt.status;
     let log = receipt.logs.last().filter(|_| created)?;
     Some(&log.topics.get(1)?[12..])
 }
 
-fn state_failed(_error: StateReadError) -> ErrorObjectOwned {
+pub(crate) fn state_failed(_error: StateReadError) -> ErrorObjectOwned {
     failed("reading the state database")
 }
 
-fn execution_failed(error: EngineError) -> ErrorObjectOwned {
+pub(crate) fn execution_failed(error: EngineError) -> ErrorObjectOwned {
     match error {
         EngineError::State(error) => state_failed(error),
         // Retain the existing RPC message for revm failures.
@@ -60,7 +88,7 @@ fn execution_failed(error: EngineError) -> ErrorObjectOwned {
     }
 }
 
-fn reverted(result: &ExecutionResult) -> ErrorObjectOwned {
+pub(crate) fn reverted(result: &ExecutionResult) -> ErrorObjectOwned {
     match result {
         ExecutionResult::Halt { reason, .. } => failed(format!("execution halted: {reason:?}")),
         _ => ErrorObjectOwned::owned(
@@ -72,7 +100,7 @@ fn reverted(result: &ExecutionResult) -> ErrorObjectOwned {
 }
 
 /// A transaction count as `eth_getTransactionCount` answers it.
-fn count(value: &Value) -> Result<u64, ErrorObjectOwned> {
+pub(crate) fn count(value: &Value) -> Result<u64, ErrorObjectOwned> {
     let hex = value.as_str().and_then(|s| s.strip_prefix("0x"));
     hex.and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .ok_or_else(|| failed(format!("bad transaction count {value}")))
@@ -80,7 +108,7 @@ fn count(value: &Value) -> Result<u64, ErrorObjectOwned> {
 
 /// 110% of the least gas price a transaction admitted now pays: the highest
 /// base fee the head schedules, and at least [`GAS_PRICE`].
-fn gas_price(chain: &dyn Chain) -> U256 {
+pub(crate) fn gas_price(chain: &dyn Chain) -> U256 {
     let scheduled = chain
         .block(chain.head().number)
         .and_then(|head| head.base_fees.get(1..)?.iter().copied().max())
@@ -88,7 +116,7 @@ fn gas_price(chain: &dyn Chain) -> U256 {
     gas_price_quote(scheduled)
 }
 
-fn gas_price_quote(scheduled: U256) -> U256 {
+pub(crate) fn gas_price_quote(scheduled: U256) -> U256 {
     let fee = scheduled.max(U256::from(GAS_PRICE));
     let quote = fee.saturating_add(fee / U256::from(10));
     let max_cap = U256::from(u128::MAX);
@@ -99,46 +127,46 @@ fn gas_price_quote(scheduled: U256) -> U256 {
     }
 }
 
-fn quantity(value: impl std::fmt::LowerHex) -> Value {
+pub(crate) fn quantity(value: impl std::fmt::LowerHex) -> Value {
     json!(format!("{value:#x}"))
 }
 
-fn data(bytes: &[u8]) -> Value {
+pub(crate) fn data(bytes: &[u8]) -> Value {
     json!(format!("0x{}", hex::encode(bytes)))
 }
 
-fn text(value: &Value) -> Result<&str, ErrorObjectOwned> {
+pub(crate) fn text(value: &Value) -> Result<&str, ErrorObjectOwned> {
     let text = value
         .as_str()
         .ok_or_else(|| invalid("expected a hex string"))?;
     Ok(text.strip_prefix("0x").unwrap_or(text))
 }
 
-fn bytes(value: &Value) -> Result<Vec<u8>, ErrorObjectOwned> {
+pub(crate) fn bytes(value: &Value) -> Result<Vec<u8>, ErrorObjectOwned> {
     hex::decode(text(value)?).map_err(|e| invalid(e.to_string()))
 }
 
-fn address(value: &Value) -> Result<[u8; 20], ErrorObjectOwned> {
+pub(crate) fn address(value: &Value) -> Result<[u8; 20], ErrorObjectOwned> {
     bytes(value)?
         .try_into()
         .map_err(|_| invalid("an address is 20 bytes"))
 }
 
-fn hash(value: &Value) -> Result<[u8; 32], ErrorObjectOwned> {
+pub(crate) fn hash(value: &Value) -> Result<[u8; 32], ErrorObjectOwned> {
     bytes(value)?
         .try_into()
         .map_err(|_| invalid("a hash is 32 bytes"))
 }
 
-fn u256(value: &Value) -> Result<U256, ErrorObjectOwned> {
+pub(crate) fn u256(value: &Value) -> Result<U256, ErrorObjectOwned> {
     U256::from_str_radix(text(value)?, 16).map_err(|e| invalid(e.to_string()))
 }
 
-fn u64_quantity(value: &Value) -> Result<u64, ErrorObjectOwned> {
+pub(crate) fn u64_quantity(value: &Value) -> Result<u64, ErrorObjectOwned> {
     u64::try_from(u256(value)?).map_err(|_| invalid("quantity exceeds 64 bits"))
 }
 
-fn block_number(node: &dyn Chain, tag: &Value) -> Result<u64, ErrorObjectOwned> {
+pub(crate) fn block_number(node: &dyn Chain, tag: &Value) -> Result<u64, ErrorObjectOwned> {
     match tag.as_str() {
         Some("latest" | "pending" | "safe" | "finalized") => Ok(node.head().number),
         Some("earliest") => Ok(node.earliest()),
@@ -152,7 +180,7 @@ fn block_number(node: &dyn Chain, tag: &Value) -> Result<u64, ErrorObjectOwned> 
     }
 }
 
-fn head_state(node: &dyn Chain, tag: Option<&Value>) -> Result<(), ErrorObjectOwned> {
+pub(crate) fn head_state(node: &dyn Chain, tag: Option<&Value>) -> Result<(), ErrorObjectOwned> {
     match tag.filter(|tag| !tag.is_null()) {
         Some(tag) if block_number(node, tag)? != node.head().number => {
             Err(failed("only the head state is available"))
@@ -161,7 +189,7 @@ fn head_state(node: &dyn Chain, tag: Option<&Value>) -> Result<(), ErrorObjectOw
     }
 }
 
-fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>, ErrorObjectOwned> {
+pub(crate) fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>, ErrorObjectOwned> {
     let Some(accounts) = value.and_then(Value::as_object) else {
         return Ok(HashMap::new());
     };
@@ -180,7 +208,7 @@ fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>, ErrorObjec
         .collect()
 }
 
-fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
+pub(crate) fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     let field = |name: &str| call.get(name).filter(|value| !value.is_null());
     let caller = field("from").map(address).transpose()?.unwrap_or_default();
     let cap = node.max_tx_gas();
@@ -287,7 +315,12 @@ fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
 
 /// Runs `method` on a blocking thread once fewer than [`max_simulations`]
 /// others are running. A dropped request still holds its place until the
-fn log_json(block: &Block, tx_index: usize, log_index: usize, log: &seth_executor::Log) -> Value {
+pub(crate) fn log_json(
+    block: &Block,
+    tx_index: usize,
+    log_index: usize,
+    log: &seth_executor::Log,
+) -> Value {
     json!({
         "address": data(&log.address),
         "topics": log.topics.iter().map(|topic| data(topic)).collect::<Vec<_>>(),
@@ -309,7 +342,7 @@ fn root(block: &Block, item: impl Fn(&seth_executor::Receipt) -> Vec<u8>) -> B25
     }
 }
 
-fn block_json(block: &Block, full: bool) -> Value {
+pub(crate) fn block_json(block: &Block, full: bool) -> Value {
     let mut bloom = [0u8; 256];
     for receipt in &block.receipts {
         for (out, bits) in bloom.iter_mut().zip(receipt.bloom) {
@@ -354,7 +387,7 @@ fn block_json(block: &Block, full: bool) -> Value {
 /// The receipts of `block`, as `eth_getBlockReceipts` answers, written
 /// straight to JSON: building a `Value` tree per receipt took most of the call
 /// on roads of thousands of receipts.
-fn receipts_json(block: &Block) -> Written {
+pub(crate) fn receipts_json(block: &Block) -> Written {
     let mut out = String::with_capacity(receipts_len(block));
     out.push('[');
     let mut first_log = 0;
@@ -372,7 +405,7 @@ fn receipts_json(block: &Block) -> Written {
 /// The receipts JSON of `block`, written once for every request for it while
 /// [`Receipts`] holds it: each of many readers polling every block would
 /// otherwise write it again.
-fn shared_receipts<C: Chain>(rpc: &Rpc<C>, block: &Block) -> Written {
+pub(crate) fn shared_receipts<C: Chain>(rpc: &Rpc<C>, block: &Block) -> Written {
     let cell = rpc.receipts().cell(block.hash);
     let mut wrote = false;
     let json = cell
@@ -392,21 +425,30 @@ pub const RECEIPTS_MIB: usize = 256;
 
 /// The bytes counted for each block held besides its JSON, so that blocks
 /// with few receipts cannot fill memory with entries.
-const RECEIPTS_ENTRY_BYTES: usize = 256;
+pub(crate) const RECEIPTS_ENTRY_BYTES: usize = 256;
 
 /// The receipts JSON of the blocks last asked for, by block hash, held
 /// while it takes at most `max_bytes`. The oldest is dropped first, though
 /// the latest is held whatever its size.
-struct Receipts {
-    max_bytes: usize,
+pub(crate) struct Receipts {
+    pub(crate) max_bytes: usize,
+    #[cfg(test)]
+    pub(crate) bytes: usize,
+    #[cfg(not(test))]
     bytes: usize,
+    #[cfg(test)]
+    pub(crate) order: VecDeque<[u8; 32]>,
+    #[cfg(not(test))]
     order: VecDeque<[u8; 32]>,
     /// Each block's JSON once written, with the bytes counted for it.
+    #[cfg(test)]
+    pub(crate) held: HashMap<[u8; 32], (Arc<OnceLock<Written>>, usize)>,
+    #[cfg(not(test))]
     held: HashMap<[u8; 32], (Arc<OnceLock<Written>>, usize)>,
 }
 
 impl Receipts {
-    fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             bytes: 0,
@@ -417,7 +459,7 @@ impl Receipts {
 
     /// The cell holding the JSON of the block with `hash`, for whoever
     /// writes it to count once written.
-    fn cell(&mut self, hash: [u8; 32]) -> Arc<OnceLock<Written>> {
+    pub(crate) fn cell(&mut self, hash: [u8; 32]) -> Arc<OnceLock<Written>> {
         if let Some((cell, _)) = self.held.get(&hash) {
             return cell.clone();
         }
@@ -431,7 +473,7 @@ impl Receipts {
 
     /// Counts the JSON written in `cell` if it is still held, dropping the
     /// oldest blocks held past the limit.
-    fn written(&mut self, hash: [u8; 32], cell: &Arc<OnceLock<Written>>) {
+    pub(crate) fn written(&mut self, hash: [u8; 32], cell: &Arc<OnceLock<Written>>) {
         let Some((held, bytes)) = self.held.get_mut(&hash) else {
             return;
         };
@@ -444,7 +486,7 @@ impl Receipts {
         self.trim();
     }
 
-    fn trim(&mut self) {
+    pub(crate) fn trim(&mut self) {
         while self.bytes > self.max_bytes && self.order.len() > 1 {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -458,7 +500,7 @@ impl Receipts {
 
 /// At least the length of what [`receipts_json`] writes for `block`, so that
 /// the text is not moved as it grows.
-fn receipts_len(block: &Block) -> usize {
+pub(crate) fn receipts_len(block: &Block) -> usize {
     // What a receipt and a log take at most, apart from the log's topics
     // and data.
     const RECEIPT: usize = 1_216;
@@ -475,7 +517,7 @@ fn receipts_len(block: &Block) -> usize {
 /// from a string would parse it all again to check it, which on a road's
 /// receipts took a quarter of the call.
 #[derive(Clone)]
-struct Written(Arc<str>);
+pub(crate) struct Written(pub(crate) Arc<str>);
 
 impl serde::Serialize for Written {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -488,7 +530,7 @@ impl serde::Serialize for Written {
     }
 }
 
-fn receipt_json(block: &Block, index: usize) -> Value {
+pub(crate) fn receipt_json(block: &Block, index: usize) -> Value {
     let first_log = block.receipts[..index]
         .iter()
         .map(|r| r.logs.len())
@@ -602,7 +644,7 @@ fn quantity_to(out: &mut String, value: impl std::fmt::LowerHex) {
 }
 
 /// The transaction at `index` in `block`, null past its end.
-fn transaction_at(block: &Block, index: u64) -> Value {
+pub(crate) fn transaction_at(block: &Block, index: u64) -> Value {
     usize::try_from(index)
         .ok()
         .filter(|&index| index < block.txs.len())
@@ -610,7 +652,7 @@ fn transaction_at(block: &Block, index: u64) -> Value {
 }
 
 /// The transaction at `index` in `block`, with the sender its receipt records.
-fn stored(block: &Block, index: usize) -> Result<DecodedTx, TxError> {
+pub(crate) fn stored(block: &Block, index: usize) -> Result<DecodedTx, TxError> {
     let receipt = &block.receipts[index];
     decode_with(&block.txs[index], Path::Rpc, |hash| {
         (*hash == receipt.tx_hash).then_some(receipt.sender)
@@ -618,7 +660,7 @@ fn stored(block: &Block, index: usize) -> Result<DecodedTx, TxError> {
 }
 
 /// The transaction without its signature fields.
-fn transaction_json(block: &Block, index: usize) -> Value {
+pub(crate) fn transaction_json(block: &Block, index: usize) -> Value {
     stored(block, index).map_or(Value::Null, |tx| {
         let price = quantity(block.receipts[index].effective_gas_price);
         tx_json(&tx, price, Some((block, index)))
@@ -626,7 +668,11 @@ fn transaction_json(block: &Block, index: usize) -> Value {
 }
 
 /// A transaction with its inclusion fields, null while it is pending.
-fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) -> Value {
+pub(crate) fn tx_json(
+    tx: &DecodedTx,
+    gas_price: Value,
+    included: Option<(&Block, usize)>,
+) -> Value {
     json!({
         "hash": data(&tx.hash),
         "from": data(&tx.sender),
@@ -645,4 +691,3 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
         "transactionIndex": included.map_or(Value::Null, |(_, index)| quantity(index)),
     })
 }
-

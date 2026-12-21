@@ -1,3 +1,54 @@
+//! `eth_*`, `web3_*`, `net_*`, and `sei_*` JSON-RPC namespace handlers,
+//! EVM simulation (`eth_call`, `eth_estimateGas`), transaction submission and
+//! forwarding, and block/receipt/transaction history lookups.
+//!
+//! Lock-order invariant: simulations snapshot the head state under the chain
+//! read lock (or hold the chain lock only when the state exceeds the snapshot
+//! threshold), never while holding the `owners` or `receipts` mutexes;
+//! history reads release the chain lock before awaiting the history pool.
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use alloy_primitives::{Address, B256, U256};
+use jsonrpsee::core::client::{ClientT, Error as ClientError};
+use jsonrpsee::core::params::ArrayParams;
+use jsonrpsee::core::RegisterMethodError;
+use jsonrpsee::http_client::HttpClient;
+use jsonrpsee::types::{ErrorObjectOwned, Params};
+use jsonrpsee::RpcModule;
+use revm::context::result::ExecutionResult;
+use revm::context::TxEnv;
+use revm::state::{AccountInfo, Bytecode};
+use serde_json::{json, Value};
+use seth_engine::{tx_gas_cap, EngineError, Env, Natives, PreState, StateReadError};
+use seth_evm_tx::{decode, Signed};
+use seth_executor::FlatState;
+#[cfg(feature = "pq")]
+use seth_sip5::mode::Mode;
+#[cfg(feature = "pq")]
+use seth_sip5::state::{Binding, Params as PqParams};
+#[cfg(feature = "pq")]
+use seth_sip5::REGISTRY;
+use tokio::sync::oneshot;
+
+#[cfg(feature = "pq")]
+use crate::batches::Sent;
+use crate::encoding::{
+    address, arg, args, block_json, block_number, bytes, call_tx, count, data, execution_failed,
+    failed, gas_price, hash, head_state, history_failed, invalid, overrides, quantity,
+    receipt_json, reverted, shared_receipts, state_failed, text, transaction_at, transaction_json,
+    tx_json, u256, u64_quantity, unsupported_without_args, Written,
+};
+use crate::filters::{held, not_held};
+use crate::{
+    receipts_body, served, Absent, Block, Chain, Head, Lookup, Method, Owner, Rpc, RpcResult, Slot,
+    GAS_PRICE, MAX_PERCENTILES, MAX_RAW_TX, REDIAL, SNAPSHOT_ROWS, UNLOCKED_RUNS,
+};
+
 /// Sends `raw` on if it decodes, passing back the server's answer and errors.
 async fn forward(client: &HttpClient, raw: &[u8]) -> RpcResult {
     decode(raw).map_err(|e| invalid(e.to_string()))?;
@@ -6,7 +57,7 @@ async fn forward(client: &HttpClient, raw: &[u8]) -> RpcResult {
 
 /// Connects to the owner at `url` in `owners`, or leaves it to be dialled
 /// again after [`REDIAL`].
-async fn dial(owners: Arc<Mutex<HashMap<String, Slot>>>, url: String) {
+pub(crate) async fn dial(owners: Arc<Mutex<HashMap<String, Slot>>>, url: String) {
     let owner = Owner::connect(&url).await;
     if let Err(e) = &owner {
         eprintln!("owner {e}");
@@ -28,7 +79,7 @@ async fn relay(client: &impl ClientT, method: &str, args: Vec<Value>) -> RpcResu
     })
 }
 
-async fn request(
+pub(crate) async fn request(
     client: &impl ClientT,
     method: &str,
     args: Vec<Value>,
@@ -147,6 +198,8 @@ impl PreState for AsExecuted<'_> {
     fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.0.state().code_by_hash(hash)
     }
+}
+
 /// A copy of the head state, read without the chain lock.
 struct Snapshot {
     state: FlatState,
@@ -237,6 +290,10 @@ fn account(chain: &dyn Chain, address: Address) -> Result<Option<AccountInfo>, S
 fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> {
     Ok(account(chain, address)?.map_or(U256::ZERO, |info| info.balance))
 }
+
+pub(crate) fn register<C: Chain>(
+    module: &mut RpcModule<Rpc<C>>,
+) -> Result<(), RegisterMethodError> {
     let methods: &[(&'static str, Method)] = &[
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
@@ -534,6 +591,9 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
         .await?;
         Ok::<_, ErrorObjectOwned>(batch_json(&sent, &blocks, spent))
     })?;
+    Ok(())
+}
+
 /// Sends the batch envelope `raw` where a transaction goes: to the node
 /// transactions are forwarded to, to the owner of its sender's shard, or to
 /// this node's own pool. Once that node takes it, every transaction of the
@@ -594,7 +654,7 @@ fn nonce_used(node: &dyn Chain, sent: &Sent) -> Result<bool, ErrorObjectOwned> {
 
 /// Serve a pending member only while the entire batch can still be included.
 #[cfg(feature = "pq")]
-async fn pending_member<C: Chain>(
+pub(crate) async fn pending_member<C: Chain>(
     rpc: &Arc<Rpc<C>>,
     args: &[Value],
 ) -> Result<Option<Vec<u8>>, ErrorObjectOwned> {
@@ -768,7 +828,7 @@ async fn read<C: Chain, T: Send + 'static>(
 }
 
 /// The receipts `eth_getBlockReceipts` answers with, if the block is held.
-async fn block_receipts<C: Chain>(
+pub(crate) async fn block_receipts<C: Chain>(
     rpc: Arc<Rpc<C>>,
     args: Vec<Value>,
 ) -> Result<Option<Written>, ErrorObjectOwned> {
@@ -933,7 +993,7 @@ async fn simulate<C: Chain>(
     .map_err(|e| failed(e.to_string()))?
 }
 
-fn eth_call<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
+pub(crate) fn eth_call<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
     let balances = overrides(args.get(2))?;
     let tx = {
         let chain = rpc.chain();
@@ -949,7 +1009,10 @@ fn eth_call<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
 
 /// The least gas limit with which the call succeeds, found by bisection.
 /// Each run sees one head state, but the head may move between runs.
-fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObjectOwned> {
+pub(crate) fn estimate_gas<C: Chain>(
+    rpc: &Rpc<C>,
+    args: &[Value],
+) -> Result<u64, ErrorObjectOwned> {
     let balances = overrides(args.get(2))?;
     let (mut base, balance) = {
         let chain = rpc.chain();

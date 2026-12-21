@@ -8,7 +8,7 @@ edition = "2021"
 cargo-fuzz = true
 
 [features]
-pq = ["seth-follow/pq"]
+pq = ["seth-pipeline/pq"]
 
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
@@ -16,7 +16,7 @@ libfuzzer-sys = "=0.4.10"
 hex = "=0.4.3"
 prost = "=0.13.5"
 seth-evm-tx = { path = "../crates/seth-evm-tx" }
-seth-follow = { path = "../crates/seth-follow", features = ["fuzzing"] }
+seth-pipeline = { path = "../crates/seth-pipeline", features = ["fuzzing"] }
 seth-p2p = { path = "../crates/seth-p2p" }
 seth-rpc = { path = "../crates/seth-rpc", features = ["fuzzing"] }
 seth-state-layout = { path = "../crates/seth-state-layout" }

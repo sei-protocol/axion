@@ -4667,6 +4667,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-admission"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "k256 0.13.4",
+ "rayon",
+ "rustix",
+ "seth-engine",
+ "seth-evm-tx",
+ "seth-executor",
+ "seth-giga",
+ "seth-rpc",
+ "seth-sip5",
+ "seth-state-layout",
+ "seth-validator",
+ "tracing",
+]
+
+[[package]]
 name = "seth-blockstm"
 version = "0.1.0"
 dependencies = [
@@ -4729,7 +4750,6 @@ dependencies = [
  "evm2",
  "revm",
  "seth-evm-tx",
- "seth-sip5",
 ]
 
 [[package]]
@@ -4773,40 +4793,29 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
- "blake3",
  "hex",
- "jsonrpsee",
  "k256 0.13.4",
  "mimalloc",
- "pprof",
- "prost",
  "rayon",
- "redb",
- "rustix",
- "serde",
  "serde_json",
+ "seth-admission",
  "seth-blockstm",
  "seth-engine",
- "seth-evm-tx",
  "seth-executor",
  "seth-giga",
- "seth-gov",
- "seth-lthash",
- "seth-ordering",
  "seth-p2p",
+ "seth-pipeline",
  "seth-pq",
  "seth-rpc",
  "seth-sip5",
  "seth-state-layout",
  "seth-state-sync",
+ "seth-storage",
  "seth-validator",
- "seth-wal",
- "tar",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "zstd",
 ]
 
 [[package]]
@@ -4941,6 +4950,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-pipeline"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "blake3",
+ "hex",
+ "jsonrpsee",
+ "k256 0.13.4",
+ "pprof",
+ "prost",
+ "rayon",
+ "redb",
+ "rustix",
+ "serde",
+ "serde_json",
+ "seth-admission",
+ "seth-blockstm",
+ "seth-engine",
+ "seth-evm-tx",
+ "seth-executor",
+ "seth-giga",
+ "seth-gov",
+ "seth-lthash",
+ "seth-ordering",
+ "seth-p2p",
+ "seth-pq",
+ "seth-rpc",
+ "seth-sip5",
+ "seth-state-layout",
+ "seth-state-sync",
+ "seth-storage",
+ "seth-validator",
+ "seth-wal",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "seth-pq"
 version = "0.1.0"
 dependencies = [
@@ -5056,6 +5108,27 @@ dependencies = [
  "seth-p2p",
  "seth-state-layout",
  "zstd",
+]
+
+[[package]]
+name = "seth-storage"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "blake3",
+ "hex",
+ "redb",
+ "rustix",
+ "serde",
+ "serde_json",
+ "seth-executor",
+ "seth-giga",
+ "seth-lthash",
+ "seth-rpc",
+ "seth-state-layout",
+ "seth-state-sync",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]

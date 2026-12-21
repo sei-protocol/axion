@@ -6,14 +6,17 @@
 //! | Saved | Application store | Resume at saved `next`, one past the durable state. |
 //! | Checked | AppHash tracker | Inclusive; a save can lower it if served AppQCs are not synced. |
 //! | Committed | Validator CommitQC log | Resume after the last persisted CommitQC; restore votes separately. |
-use std::io::{Error, Read, Result};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+#[cfg(feature = "pq")]
+use std::io::Result;
+use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 use alloy_primitives::U256;
+use seth_admission::{Published, Routes, SenderRecovery};
 use seth_blockstm::BlockStm;
 use seth_engine::Sequential;
 use seth_executor::FlatState;
@@ -22,29 +25,35 @@ use seth_giga::block::{Network, Tip};
 use seth_giga::governance;
 use seth_p2p::follow::Genesis;
 use seth_p2p::tls;
+use seth_pipeline::app_hash::{AppHashTracker, KEEP};
+use seth_pipeline::chain::Chain;
+use seth_pipeline::decoding::SavedRows;
+use seth_pipeline::epochs::{Ahead, Registry};
+#[cfg(feature = "pq")]
+use seth_pipeline::failure::invalid;
+use seth_pipeline::following::{follow_peers, Peer};
+use seth_pipeline::genesis::{
+    self, check_alloc_resume, check_alloc_start, epoch_params, fingerprint, Genesis as GenesisFile,
+};
+use seth_pipeline::keys::{h_batch, load, seed};
+use seth_pipeline::metrics::{self, METRICS};
+use seth_pipeline::pools::{recoverer, sealer};
+#[cfg(target_os = "linux")]
+use seth_pipeline::profile;
+use seth_pipeline::recorder::Recorder;
+use seth_pipeline::saves::{
+    after_saving, save_for_stop, stop_outcome, SaveState, STOP_SAVE_WITHIN,
+};
+use seth_pipeline::snapshot::{self, OpenOnRead};
+use seth_pipeline::{state_sync, HISTORY, VALIDATOR_HISTORY};
 use seth_rpc::Rpc;
+use seth_storage::{self as storage, disk, import, Store};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::info;
 #[cfg(all(target_os = "linux", not(frame_pointers)))]
 use tracing::warn;
 
-use crate::admission::{Published, SenderRecovery};
-use crate::app_hash::{AppHashTracker, KEEP};
-use crate::chain::Chain;
-use crate::decoding::SavedRows;
-use crate::epochs::{Ahead, Registry};
-use crate::following::{follow_peers, Peer};
-use crate::genesis::{
-    self, check_alloc_resume, check_alloc_start, epoch_params, fingerprint, Genesis as GenesisFile,
-};
-use crate::keys::{h_batch, load, seed};
-use crate::metrics::{self, METRICS};
-use crate::pools::{recoverer, sealer};
-#[cfg(target_os = "linux")]
-use crate::profile;
-use crate::recorder::Recorder;
-use crate::saves::{after_saving, save_for_stop, stop_outcome, SaveState, STOP_SAVE_WITHIN};
-use crate::{disk, import, snapshot, state_sync, storage, validator, Routes, Store};
+use crate::validator;
 use cli::{Flags, Role};
 use seth_giga::autobahn::evm_genesis;
 use tokio::net::TcpListener;
@@ -263,12 +272,8 @@ pub(crate) fn check_pq_genesis(alloc: &Alloc, pq_committee: bool) -> Result<()> 
     let slot = registry_slot(alloc);
     let params = Params::read(|key| -> Result<_> { Ok(slot(key)) })?;
     match (params != Params::inactive(), pq_committee) {
-        (true, false) => Err(crate::failure::invalid(
-            "Seth PQ genesis requires a PQ committee",
-        )),
-        (false, true) => Err(crate::failure::invalid(
-            "Seth PQ genesis requires registry parameters",
-        )),
+        (true, false) => Err(invalid("Seth PQ genesis requires a PQ committee")),
+        (false, true) => Err(invalid("Seth PQ genesis requires registry parameters")),
         _ => Ok(()),
     }
 }
@@ -292,6 +297,11 @@ fn open_chain(
     } = expected;
     let followed = fingerprint(&genesis.committee, first_road, &network);
     let recoverer = recoverer(member)?;
+    let mut hashes = AppHashTracker::default();
+    hashes.checked = first_road - 1;
+    let mut saves = SaveState::default();
+    saves.saved = first_road - 1;
+    saves.checked = first_road - 1;
     let mut chain = Chain {
         engine: if flags.sequential {
             Box::new(Sequential)
@@ -305,18 +315,11 @@ fn open_chain(
         head: None,
         next: first_road,
         started: first_road,
-        hashes: AppHashTracker {
-            checked: first_road - 1,
-            ..Default::default()
-        },
+        hashes,
         store: None,
         recorder: None,
         recent_roads: Arc::default(),
-        saves: SaveState {
-            saved: first_road - 1,
-            checked: first_road - 1,
-            ..Default::default()
-        },
+        saves,
         save_before_halt: false,
         history: flags.retention.roads,
         validator: None,
@@ -567,33 +570,6 @@ async fn run_until_stopped(
     stop_outcome(stopped, done)
 }
 
-/// Roads of history kept without `--history`: sei-chain's default
-/// `LookbackWindow` in `sei-db/config/gc_config.go`, 12 hours at 100 blocks/s.
-pub(super) const HISTORY: u64 = 12 * 60 * 60 * 100;
-/// The roads of history a validator keeps without `--history`.
-pub(super) const VALIDATOR_HISTORY: u64 = 1_024;
-
-/// A file opened on its first read, so that a restart that does not read it
-/// does not need it.
-pub(super) struct OpenOnRead {
-    pub(super) path: PathBuf,
-    pub(super) file: Option<std::io::BufReader<fs::File>>,
-}
-
-impl Read for OpenOnRead {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let file = match &mut self.file {
-            Some(file) => file,
-            None => {
-                let file = fs::File::open(&self.path)
-                    .map_err(|e| Error::new(e.kind(), format!("{}: {e}", self.path.display())))?;
-                self.file.insert(std::io::BufReader::new(file))
-            }
-        };
-        file.read(buf)
-    }
-}
-
 /// Why `task`, named `name`, ended, when it should run until the process
 /// stops.
 pub(super) async fn ended(name: &str, task: JoinHandle<()>) -> String {
@@ -601,5 +577,64 @@ pub(super) async fn ended(name: &str, task: JoinHandle<()>) -> String {
         Ok(()) => format!("{name} stopped"),
         Err(e) if e.is_panic() => format!("{name} panicked"),
         Err(e) => format!("{name}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(feature = "pq"))]
+    #[test]
+    fn classical_genesis_requires_inactive_registry_parameters() {
+        use seth_giga::autobahn::Account;
+
+        let mut alloc = Alloc::from_balances(1, []);
+        assert!(check_classical_genesis(&alloc).is_ok());
+        for slot in [0, 1, 2, 3, 4, 5, 6, 7, 0x101, 0x108, 0x109, 0x10b, 0x10c] {
+            alloc.accounts = vec![(
+                seth_executor::REGISTRY,
+                Account {
+                    storage: vec![(U256::from(slot), U256::ONE)],
+                    ..Default::default()
+                },
+            )];
+            let active = matches!(slot, 3..=7 | 0x101 | 0x108 | 0x109 | 0x10b);
+            assert_eq!(
+                check_classical_genesis(&alloc).is_err(),
+                active,
+                "slot {slot}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_task_says_why() {
+        assert_eq!(ended("x", tokio::spawn(async {})).await, "x stopped");
+        let panicked = tokio::spawn(async { panic!("p") });
+        assert_eq!(ended("x", panicked).await, "x panicked");
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn pq_genesis_requires_accounts_and_committee_to_agree() {
+        use seth_giga::autobahn::Account;
+        use seth_sip5::state::Params;
+
+        let mut alloc = Alloc::from_balances(1, []);
+        assert!(check_pq_genesis(&alloc, false).is_ok());
+        assert!(check_pq_genesis(&alloc, true).is_err());
+
+        let mut storage = Params::genesis(0, 0).words();
+        storage.sort_by_key(|&(slot, _)| slot);
+        alloc.accounts.push((
+            seth_sip5::REGISTRY,
+            Account {
+                storage,
+                ..Default::default()
+            },
+        ));
+        assert!(check_pq_genesis(&alloc, false).is_err());
+        assert!(check_pq_genesis(&alloc, true).is_ok());
     }
 }

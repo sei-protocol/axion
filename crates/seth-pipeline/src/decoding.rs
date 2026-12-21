@@ -1,0 +1,224 @@
+//! Turns verified roads into ordered, decoded blocks using bounded queues.
+//! Read-ahead clones saved rows under their lock, then reads without it;
+//! snapshot proofs are handed off under the chain write lock.
+
+use std::collections::VecDeque;
+use std::io::{Error, ErrorKind, Result};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use rayon::ThreadPool;
+use seth_executor::Rows;
+use seth_giga::block::{prevrandao, unix_nanos, Block, Decoded, Network};
+use seth_p2p::follow::{Epochs, Follower, RoadBlock};
+use seth_rpc::Rpc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::chain::Chain;
+use crate::failure::invalid;
+use crate::metrics::{Metrics, METRICS};
+use crate::pools::decode_apart;
+use seth_admission::Senders;
+
+/// How long a peer may go without finalising a road before trying another.
+pub(super) const STALL: Duration = Duration::from_secs(60);
+
+/// Roads decoded ahead of the one executing.
+pub(super) const DECODED_AHEAD: usize = 4;
+
+/// Roads fetched and verified ahead of transaction decoding, so lane-block
+/// fetches overlap sender recovery on high-latency links.
+const FETCHED_AHEAD: usize = 4;
+
+/// The block a road orders, its lanes' transactions in order.
+pub(super) fn road_block(road: RoadBlock) -> Result<Block> {
+    let index = road.road.index();
+    let t = road.road.header.timestamp.as_ref();
+    let (seconds, nanos) = t
+        .and_then(|t| t.seconds.zip(t.nanos))
+        .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
+    let (timestamp, nanos) = u64::try_from(seconds)
+        .ok()
+        .zip(u32::try_from(nanos).ok().filter(|&n| n < 1_000_000_000))
+        .ok_or_else(|| {
+            invalid(format!(
+                "road {index} timestamp {seconds}s {nanos}ns out of range"
+            ))
+        })?;
+    let txs = road
+        .blocks
+        .into_iter()
+        .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
+        .collect();
+    Ok(Block {
+        height: index,
+        timestamp,
+        time_nanos: unix_nanos(timestamp, nanos),
+        prevrandao: prevrandao(timestamp, nanos),
+        hash: road.road.hash,
+        txs,
+    })
+}
+
+/// When each of a road's lane blocks was created, since the Unix epoch.
+pub(super) fn lane_created(road: &RoadBlock) -> Vec<Duration> {
+    let created = |b: &seth_p2p::autobahn::Block| {
+        let t = b.payload.as_ref()?.created_at.as_ref()?;
+        Some(Duration::new(
+            t.seconds?.try_into().ok()?,
+            t.nanos?.try_into().ok()?,
+        ))
+    };
+    road.blocks.iter().filter_map(created).collect()
+}
+
+/// The FullCommitQC and lane blocks of a road, to prove a snapshot with.
+pub(super) type Proving = (
+    seth_p2p::autobahn::FullCommitQc,
+    Vec<seth_p2p::autobahn::Block>,
+);
+
+/// A decoded road, what proves it, and when its lane blocks were created.
+pub(super) type Fetched = (Decoded, Option<Proving>, Vec<Duration>);
+
+/// Hands the producer of snapshots what proves `road`, if it came with it,
+/// and queues when its lane blocks were created for its execution.
+pub(super) fn keep_proving(
+    rpc: &Rpc<Chain>,
+    (road, proving, created): Fetched,
+    executing: &mut VecDeque<Vec<Duration>>,
+) -> Decoded {
+    executing.push_back(created);
+    if let Some((qc, blocks)) = proving {
+        let mut guard = rpc.chain_mut();
+        let chain = &mut *guard;
+        let height = road.block().height;
+        match (&mut chain.snapshots, &mut chain.state_sync) {
+            (Some(s), Some(ss)) => {
+                s.verified(height, qc.clone(), blocks.clone());
+                ss.verified(height, qc, blocks);
+            }
+            (Some(s), None) => s.verified(height, qc, blocks),
+            (None, Some(ss)) => ss.verified(height, qc, blocks),
+            (None, None) => {}
+        }
+    }
+    road
+}
+
+/// Fetches roads from `follower` and decodes their transactions ahead of
+/// execution, until `roads` closes or a road fails to arrive. Those of every
+/// `snapshot_every`th road come with what proves them.
+pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
+    mut follower: Follower<E>,
+    network: Network,
+    snapshot_every: Option<u64>,
+    senders: Arc<Senders>,
+    recoverer: Arc<ThreadPool>,
+    saved_rows: SavedRows,
+    roads: mpsc::Sender<Result<Fetched>>,
+) {
+    let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
+    let _fetching = Aborting(tokio::spawn(async move {
+        loop {
+            let started = Instant::now();
+            let fetched = tokio::time::timeout(STALL, follower.next()).await;
+            let arrived = follower.arrived().unwrap_or(started);
+            Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
+            Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
+            let block = match fetched {
+                Ok(road) => road.and_then(|road| {
+                    let index = road.road.index();
+                    let span = tracing::debug_span!(
+                        target: "seth_follow",
+                        "road",
+                        stage = "decode",
+                        road = index,
+                        epoch = road.road.header.epoch_index
+                    );
+                    let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
+                    let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
+                    let created = lane_created(&road);
+                    Ok((road_block(road)?, proving, created, span))
+                }),
+                Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
+            };
+            let failed = block.is_err();
+            if fetched_tx.send(block).await.is_err() || failed {
+                return;
+            }
+        }
+    }));
+    while let Some(block) = fetched_rx.recv().await {
+        let decoded = match block {
+            Ok((block, proving, created, span)) => {
+                let (network, senders) = (network.clone(), senders.clone());
+                let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
+                let queue = roads.clone();
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let _span = span.entered();
+                    let started = Instant::now();
+                    let take = |hash: &[u8; 32]| senders.take(hash);
+                    let decoded = decode_apart(&recoverer, &network, block, &take);
+                    // With no decoded road queued, execution waits on decoding,
+                    // so reading ahead would only take recovering threads from
+                    // the next road.
+                    let ahead = queue.capacity() < queue.max_capacity();
+                    let saved = saved_rows
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                        .filter(|_| ahead);
+                    if let Some(rows) = saved {
+                        read_ahead(&recoverer, &*rows, &decoded);
+                    }
+                    Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
+                    decoded
+                });
+                decoded
+                    .await
+                    .map(|d| (d, proving, created))
+                    .map_err(invalid)
+            }
+            Err(e) => Err(e),
+        };
+        let failed = decoded.is_err();
+        let started = Instant::now();
+        let sent = roads.send(decoded).await;
+        Metrics::add_nanos(&METRICS.decode_room_wait_nanos, started.elapsed());
+        if sent.is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// Aborts a task when dropped.
+pub(super) struct Aborting<T>(pub(super) JoinHandle<T>);
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The saved rows a state reads through, once a save or a restart has put
+/// them under it.
+pub type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
+
+/// Reads the account and code rows of `road`'s senders and recipients from
+/// `rows` on `recoverer`, so the saved rows keep them in memory before the
+/// road executes and its execution does not wait on the disk for them.
+pub(super) fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded) {
+    use rayon::prelude::*;
+    use seth_state_layout::flat::{account_row_key, code_row_key};
+    recoverer.install(|| {
+        road.txs().par_iter().for_each(|tx| {
+            for address in std::iter::once(tx.sender).chain(tx.to()) {
+                // A row that fails to read here fails again when execution reads it.
+                let _ = rows.get(&account_row_key(&address));
+                let _ = rows.get(&code_row_key(&address));
+            }
+        })
+    });
+}

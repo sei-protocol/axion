@@ -1,54 +1,28 @@
-//! Follows giga-testnet-0 from genesis: syncs every road from a committee
-//! validator, executes it in the compatibility mode and checks the app hashes
-//! the committee signs in AppQCs.
+//! Thin node binary crate for Seth: `main`, CLI, startup, and validator wiring.
+//!
+//! Owns runtime initialization ([`entrypoint`]), CLI parsing and node startup
+//! ([`startup`]), and committee validator networking/lifecycle wiring
+//! ([`validator`]). All road execution lives in [`seth_pipeline`], admission in
+//! [`seth_admission`], and durable state/history in [`seth_storage`].
+//!
+//! Invariants: startup verifies genesis, committee fingerprint, and storage
+//! cursors before accepting traffic or joining consensus; shutdown drains
+//! active saves without holding the chain lock.
 
-use std::collections::HashMap;
+use std::env;
 use std::io::IsTerminal;
-use std::{env, process::ExitCode};
+use std::process::ExitCode;
 
+use seth_pipeline::{cpus, metrics, pools, priority};
 use tracing::Level;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt::format::FmtSpan;
-use tracing_subscriber::prelude::*;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::Layer as _;
 
-mod admission;
-mod app_hash;
-#[cfg(test)]
-mod bench;
-mod chain;
-mod changelog;
-mod cpus;
-mod decoding;
-mod disk;
-mod epochs;
-mod failure;
-mod following;
-mod genesis;
-mod history;
-mod hosts;
-mod import;
-mod keys;
-mod metrics;
-mod pools;
-mod priority;
-#[cfg(target_os = "linux")]
-mod profile;
-mod recorder;
-mod rpc_chain;
-mod saves;
-pub mod snapshot;
 mod startup;
-mod state_sync;
-mod storage;
-mod store;
-mod threads;
 mod validator;
-
-pub use chain::Computed;
-pub use storage::{Backend, Retention, Store};
-
-/// The EVM RPC of each member, by validator key.
-type Routes = HashMap<[u8; 32], String>;
 
 /// Logs to stdout at the levels `RUST_LOG` names, by default Seth's own at
 /// info and other crates' at warn.
@@ -106,6 +80,3 @@ pub fn entrypoint() -> ExitCode {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

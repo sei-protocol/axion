@@ -43,8 +43,6 @@ use seth_evm_tx::DecodedTx;
 pub mod evm2;
 mod hooks;
 mod natives;
-#[cfg(feature = "pq")]
-pub mod pq;
 mod provider;
 
 pub use evm2::Evm2Sequential;
@@ -812,67 +810,6 @@ mod tests {
         assert_eq!(
             (stale.reason(), stale.to_string()),
             (Rejection::NonceTooLow, "nonce 3 too low, expected 5".into())
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "pq")]
-    fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
-        let env = Env {
-            chain_id: 1,
-            spec: SpecId::AMSTERDAM,
-            number: 1,
-            timestamp: 0,
-            time_nanos: 0,
-            gas_limit: 30_000_000,
-            coinbase: Address::ZERO,
-            base_fee: U256::from(1),
-            prevrandao: B256::ZERO,
-            parent_hash: B256::ZERO,
-            epoch: None,
-            closing_epoch: None,
-        };
-        let tx = |gas_limit| {
-            let tx = seth_sip5::tx::PqAuthTx {
-                hash_id: seth_sip5::tx::KECCAK_256,
-                leaves: Bytes::from(vec![0; 64]),
-                relay: None,
-                fees: seth_sip5::tx::Fees {
-                    chain_id: 1,
-                    nonce: 1,
-                    max_priority_fee_per_gas: 1,
-                    max_fee_per_gas: 1,
-                    gas_limit,
-                },
-                to: TxKind::Call(Address::ZERO),
-                value: U256::ZERO,
-                data: Bytes::from_static(&[1, 0, 2]),
-                access_list: Default::default(),
-                authorization_list: Vec::new(),
-                sender: Address::repeat_byte(7),
-                alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
-                batch: Some(seth_sip5::tx::Batch {
-                    first_nonce: 1,
-                    count: 2,
-                }),
-                classical_signature: Bytes::new(),
-                pq_signature: Bytes::from(vec![
-                    0;
-                    seth_sip5::lengths(seth_sip5::SLH_DSA_SHAKE_192F)
-                        .unwrap()
-                        .1
-                ]),
-            };
-            seth_evm_tx::decode(&tx.encode()).unwrap()
-        };
-        let gas = initial_gas(&tx(10_000_000), env.spec).unwrap();
-        let charged = gas.initial_total_gas().max(gas.floor_gas());
-        assert!(charged > 2_000_000);
-        assert_eq!(check_tx(&env, &tx(charged)), Ok(()));
-        let short = tx(charged - 1);
-        assert_eq!(
-            check_tx(&env, &short).unwrap_err(),
-            initial_gas(&short, env.spec).unwrap_err()
         );
     }
 

@@ -3064,15 +3064,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
-name = "libmimalloc-sys"
-version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3135,15 +3126,6 @@ dependencies = [
  "keccak 0.1.6",
  "rand_core 0.6.4",
  "zeroize",
-]
-
-[[package]]
-name = "mimalloc"
-version = "0.1.52"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
-dependencies = [
- "libmimalloc-sys",
 ]
 
 [[package]]
@@ -4647,15 +4629,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "seth-blockstm"
+name = "seth-admission"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
- "evm2",
  "rayon",
- "revm",
+ "rustix",
  "seth-engine",
  "seth-evm-tx",
+ "seth-executor",
+ "seth-giga",
+ "seth-rpc",
+ "seth-sip5",
+ "seth-state-layout",
+ "seth-validator",
+ "tracing",
 ]
 
 [[package]]
@@ -4667,7 +4655,6 @@ dependencies = [
  "evm2",
  "revm",
  "seth-evm-tx",
- "seth-sip5",
 ]
 
 [[package]]
@@ -4700,45 +4687,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "seth-follow"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "blake3",
- "hex",
- "mimalloc",
- "pprof",
- "prost",
- "rayon",
- "redb",
- "rustix",
- "serde",
- "serde_json",
- "seth-blockstm",
- "seth-engine",
- "seth-evm-tx",
- "seth-executor",
- "seth-giga",
- "seth-gov",
- "seth-lthash",
- "seth-ordering",
- "seth-p2p",
- "seth-pq",
- "seth-rpc",
- "seth-sip5",
- "seth-state-layout",
- "seth-state-sync",
- "seth-validator",
- "seth-wal",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zstd",
-]
-
-[[package]]
 name = "seth-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -4748,8 +4696,8 @@ dependencies = [
  "prost",
  "serde_json",
  "seth-evm-tx",
- "seth-follow",
  "seth-p2p",
+ "seth-pipeline",
  "seth-rpc",
  "seth-state-layout",
  "seth-validator",
@@ -4826,6 +4774,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-pipeline"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "blake3",
+ "hex",
+ "pprof",
+ "prost",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "seth-admission",
+ "seth-engine",
+ "seth-evm-tx",
+ "seth-executor",
+ "seth-giga",
+ "seth-gov",
+ "seth-lthash",
+ "seth-ordering",
+ "seth-p2p",
+ "seth-pq",
+ "seth-rpc",
+ "seth-sip5",
+ "seth-state-layout",
+ "seth-state-sync",
+ "seth-storage",
+ "seth-validator",
+ "seth-wal",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "seth-pq"
 version = "0.1.0"
 dependencies = [
@@ -4898,6 +4883,26 @@ dependencies = [
  "seth-p2p",
  "seth-state-layout",
  "zstd",
+]
+
+[[package]]
+name = "seth-storage"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "blake3",
+ "hex",
+ "redb",
+ "rustix",
+ "serde",
+ "serde_json",
+ "seth-executor",
+ "seth-giga",
+ "seth-lthash",
+ "seth-rpc",
+ "seth-state-layout",
+ "seth-state-sync",
+ "tracing",
 ]
 
 [[package]]
@@ -5028,16 +5033,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "signal-hook-registry"
-version = "1.4.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
-dependencies = [
- "errno",
- "libc",
-]
 
 [[package]]
 name = "signature"
@@ -5424,7 +5419,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

@@ -1,6 +1,14 @@
+//! Transaction admission, sender-recovery caching, and mempool submission.
+//!
 //! Admits transactions and reads the head state's nonces and balances from
 //! a view published after each road, so none of them waits for the chain
 //! while it extends or saves.
+//!
+//! Lock-order invariant: [`Published`] locks only its own `RwLock` around the
+//! published head snapshot and never nests under or above the chain lock;
+//! [`Senders`] and [`SenderRecovery`] hold only their own mutexes.
+
+pub mod metrics;
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
@@ -16,7 +24,8 @@ use alloy_primitives::{Address, B256, U256};
 use rayon::ThreadPool;
 use seth_engine::{Cfg, Env, InvalidTransaction};
 use seth_executor::{
-    unsupported_type, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+    unsupported_type, AccountInfo, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed,
+    StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
@@ -33,11 +42,18 @@ use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
-use crate::chain::Chain;
-use crate::genesis::absent;
-use crate::metrics::METRICS;
-use crate::priority;
-use crate::Routes;
+pub use crate::metrics::METRICS;
+
+/// The EVM RPC of each member, by validator key.
+pub type Routes = HashMap<[u8; 32], String>;
+
+/// What `address` reads as with no state when road `next` executes: its
+/// `alloc` balance until the alloc's road has run, and empty after.
+pub fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountInfo> {
+    let alloc = alloc?;
+    let balance = (next <= alloc.height).then(|| alloc.balance(address));
+    balance.flatten().map(AccountInfo::from_balance)
+}
 
 /// Layers past which a view's layers are merged into one.
 const LAYERS: usize = 16;
@@ -515,7 +531,14 @@ impl SenderRecovery {
             wake: Condvar::new(),
         });
         let handing = shared.clone();
-        priority::spawn("seth-admission-recover", move || handing.hand());
+        thread::Builder::new()
+            .name("seth-admission-recover".into())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                let _ = rustix::process::setpriority_process(None, 19);
+                handing.hand();
+            })
+            .expect("a thread starts");
         Arc::new(Self { shared })
     }
 
@@ -964,40 +987,6 @@ fn cost(tx: &DecodedTx) -> Result<U256, String> {
 /// Why the follower refuses transactions sent to it without `--forward`.
 const REFUSAL: &str =
     "this node takes no transactions; start it with --forward or --validator-key to take them";
-
-impl Chain {
-    /// Whether `sender`'s balance after the executed roads covers `cost`,
-    /// read as execution and admission read it.
-    pub(super) fn pays(
-        &self,
-        sender: &[u8; 20],
-        cost: &[u8; 32],
-    ) -> std::result::Result<bool, StateReadError> {
-        use seth_engine::PreState as _;
-
-        let address = Address::from(*sender);
-        let account = self
-            .state
-            .account(address)?
-            .or_else(|| absent(self.network.alloc.as_deref(), self.next, address));
-        let balance = account.map_or(U256::ZERO, |account| account.balance);
-        Ok(balance >= U256::from_be_bytes(*cost))
-    }
-
-    /// Admission, reading the state [`Chain::published`] last.
-    pub(super) fn gate(&self) -> Gate {
-        Gate {
-            evm: self.network.evm,
-            gas_limit: self.network.gas_limit,
-            alloc: self.network.alloc.clone(),
-            validator: self.validator.clone(),
-            routes: self.routes.clone(),
-            published: self.published.clone(),
-            senders: self.senders.clone(),
-            recovering: self.recovering.clone(),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

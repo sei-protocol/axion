@@ -14,17 +14,19 @@ use seth_lthash::LtHash;
 use seth_rpc::Rpc;
 use tracing::{error, warn};
 
-use crate::chain::{Chain, Computed};
+use seth_storage::{self as storage, Computed};
+
+use crate::chain::Chain;
 use crate::failure::Halt;
 use crate::metrics::{Metrics, METRICS};
-use crate::{priority, storage};
+use crate::priority;
 
 #[derive(Default)]
-pub(super) struct SaveState {
+pub struct SaveState {
     /// Last executed road on disk.
-    pub(super) saved: u64,
+    pub saved: u64,
     /// The checked road of the last finished save.
-    pub(super) checked: u64,
+    pub checked: u64,
     pub(super) running: Option<Saving>,
     /// A save frozen at a snapshot's road while another ran, which starts
     /// as that one finishes.
@@ -234,9 +236,9 @@ const SAVE_EVERY: u64 = 1000;
 pub(super) const SAVE_POLL: Duration = Duration::from_millis(10);
 /// How long after a graceful stop begins the save of the head may run,
 /// under the 30 s Kubernetes gives a pod to stop by default.
-pub(super) const STOP_SAVE_WITHIN: Duration = Duration::from_secs(25);
+pub const STOP_SAVE_WITHIN: Duration = Duration::from_secs(25);
 /// Roads between two snapshots without `--snapshot-every`.
-pub(super) const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
+pub const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
 
 /// Writes the upgrade-info.json of a halt at road `block` for `plan` into
 /// `data`, if set, and returns the line sei-chain prints for the halt.
@@ -255,7 +257,7 @@ pub(super) fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block:
 /// Saves the head if `head`, else waits for a running save, then records
 /// the roads queued and syncs this member's AppQCs, giving up on what is
 /// not done by `deadline`.
-pub(super) async fn save_for_stop(
+pub async fn save_for_stop(
     rpc: &Rpc<Chain>,
     head: bool,
     deadline: Instant,
@@ -351,7 +353,7 @@ pub(super) async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
 }
 
 /// Returns `halted` once a running save is done.
-pub(super) async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
+pub async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
     if let Err(saving) = finish_saving(rpc, None).await {
         error!(target: "seth_follow", error = ?saving, "saving");
     }
@@ -389,7 +391,7 @@ async fn save_done(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> bool {
 
 /// Why the follower stopped, given why it began to and how its stop went,
 /// keeping both reasons when both failed.
-pub(super) fn stop_outcome(
+pub fn stop_outcome(
     stopped: std::result::Result<(), String>,
     done: std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {

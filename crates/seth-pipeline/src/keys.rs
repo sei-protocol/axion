@@ -22,7 +22,7 @@ use crate::Routes;
 /// The genesis committee, its addresses and EVM RPCs, from the network's
 /// autobahn.json.
 /// Every genesis validator has weight 1.
-pub(super) fn load(autobahn: &[u8], _chain_id: u64) -> Result<(Committee, Vec<Peer>, Routes)> {
+pub fn load(autobahn: &[u8], _chain_id: u64) -> Result<(Committee, Vec<Peer>, Routes)> {
     let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     #[cfg(not(feature = "pq"))]
@@ -69,7 +69,7 @@ pub(super) fn load(autobahn: &[u8], _chain_id: u64) -> Result<(Committee, Vec<Pe
 
 /// The height from which the network authorizes a batch, which its
 /// `h_batch` sets: `None`, and so never, without one.
-pub(super) fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
+pub fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
     let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     match &config["h_batch"] {
@@ -168,7 +168,7 @@ pub(super) fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
 
 /// The node key seed, kept in `dir/node_key` so the follower keeps its
 /// identity across restarts; without a data directory each run gets a new one.
-pub(super) fn seed(dir: Option<&Path>) -> Result<[u8; 32]> {
+pub fn seed(dir: Option<&Path>) -> Result<[u8; 32]> {
     let Some(dir) = dir else {
         return random();
     };

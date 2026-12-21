@@ -27,30 +27,6 @@ fn refuses_pq_consensus_before_loading_validators() {
 
 #[cfg(feature = "pq")]
 #[test]
-fn pq_genesis_requires_accounts_and_committee_to_agree() {
-    use crate::startup::check_pq_genesis;
-    use seth_giga::autobahn::Account;
-    use seth_sip5::state::Params;
-
-    let mut alloc = Alloc::from_balances(1, []);
-    assert!(check_pq_genesis(&alloc, false).is_ok());
-    assert!(check_pq_genesis(&alloc, true).is_err());
-
-    let mut storage = Params::genesis(0, 0).words();
-    storage.sort_by_key(|&(slot, _)| slot);
-    alloc.accounts.push((
-        seth_sip5::REGISTRY,
-        Account {
-            storage,
-            ..Default::default()
-        },
-    ));
-    assert!(check_pq_genesis(&alloc, false).is_err());
-    assert!(check_pq_genesis(&alloc, true).is_ok());
-}
-
-#[cfg(feature = "pq")]
-#[test]
 fn pq_consensus_only_moves_forward() {
     use serde_json::json;
     use Scheme::{MlDsa65, MlDsa87, Shake192f};

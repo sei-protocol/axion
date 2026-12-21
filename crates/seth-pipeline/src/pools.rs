@@ -31,7 +31,7 @@ pub(super) fn seal_threads(budget: usize) -> usize {
     bulk_share(budget, CPUS_PER_SEAL_THREAD)
 }
 
-pub(super) fn sealer() -> std::result::Result<ThreadPool, String> {
+pub fn sealer() -> std::result::Result<ThreadPool, String> {
     let threads = match env::var("SETH_SEAL_THREADS") {
         Ok(threads) => threads
             .parse::<NonZero<usize>>()
@@ -65,7 +65,7 @@ pub(super) fn recover_threads(budget: usize, validator: bool) -> usize {
     bulk_share(budget, per)
 }
 
-pub(super) fn recoverer(validator: bool) -> std::result::Result<Arc<ThreadPool>, String> {
+pub fn recoverer(validator: bool) -> std::result::Result<Arc<ThreadPool>, String> {
     let threads = match env::var("SETH_RECOVER_THREADS") {
         Ok(threads) => threads
             .parse::<NonZero<usize>>()
@@ -114,4 +114,4 @@ pub(super) fn decode_apart(
 /// says otherwise. The pool runs all rayon work, including transaction decoding
 /// and state commits, not just road execution. Roads still execute faster up
 /// to 16 threads, the CPUs a validator's pod requests.
-pub(super) const EXEC_THREADS: usize = 16;
+pub const EXEC_THREADS: usize = 16;

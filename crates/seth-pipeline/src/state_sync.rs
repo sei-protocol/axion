@@ -32,8 +32,8 @@ use seth_state_sync::{
 };
 use seth_wal::log::create_dir;
 
-use crate::import::{database_of, open_with, Checker};
-use crate::storage::{crash, Backend, Result, Retention, State, Store};
+use seth_storage::import::{database_of, open_with, Checker};
+use seth_storage::{crash, Backend, Result, Retention, State, Store};
 
 const MANIFEST_ID_FILE: &str = "manifest.id";
 const MAX_MANIFEST_ID_BYTES: u64 = 256;
@@ -275,7 +275,7 @@ pub fn open_dir(
     anchor: &TrustAnchor,
     now_secs: u64,
     chain_id: u64,
-    expected: crate::import::ChainParams,
+    expected: seth_storage::import::ChainParams,
     committee: &[u8],
     params: &Params,
 ) -> Result<(Box<dyn Store>, bool)> {
@@ -360,7 +360,7 @@ fn stage_snapshot(
     store: &dyn State,
     snapshot: CertifiedManifest,
     anchor: &TrustAnchor,
-    expected: crate::import::ChainParams,
+    expected: seth_storage::import::ChainParams,
     params: &Params,
 ) -> Result<u64> {
     let CertifiedManifest {
@@ -1003,7 +1003,7 @@ mod tests {
             &epoch_anchor,
             1_700_000_000 + MAX_ANCHOR_AGE,
             chain_id,
-            crate::import::tests::chain(gas_limit),
+            seth_storage::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )
@@ -1026,7 +1026,7 @@ mod tests {
             &app_anchor,
             u64::MAX,
             chain_id,
-            crate::import::ChainParams {
+            seth_storage::import::ChainParams {
                 first_road: 1,
                 params: changed,
                 gas_limit,
@@ -1046,7 +1046,7 @@ mod tests {
             &app_anchor,
             u64::MAX,
             chain_id,
-            crate::import::tests::chain(gas_limit),
+            seth_storage::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )
@@ -1067,7 +1067,7 @@ mod tests {
                 &epoch_anchor,
                 1_700_000_000 + MAX_ANCHOR_AGE + 1,
                 chain_id,
-                crate::import::tests::chain(gas_limit),
+                seth_storage::import::tests::chain(gas_limit),
                 b"committee",
                 &Params::PROTOCOL,
             )
@@ -1142,7 +1142,7 @@ mod tests {
             &TrustAnchor::AppHash(app_data.hash()),
             0,
             chain_id,
-            crate::import::tests::chain(gas_limit),
+            seth_storage::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )
@@ -1173,7 +1173,7 @@ mod tests {
             },
             0,
             chain_id,
-            crate::import::tests::chain(gas_limit),
+            seth_storage::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )

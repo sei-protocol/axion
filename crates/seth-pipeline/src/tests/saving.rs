@@ -2,9 +2,9 @@
 //! waiting. A stop or halt must not hold the chain lock while awaiting disk I/O.
 
 use super::{upgrades::upgrade_due, *};
-use crate::history::tests::road;
 use seth_giga::block::decode;
 use seth_state_layout::balance_key;
+use seth_storage::history::tests::road;
 
 #[test]
 fn a_restart_keeps_the_head_time_in_nanoseconds() {

@@ -40,7 +40,6 @@ impl Hosts {
         })
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.open
             .lock()

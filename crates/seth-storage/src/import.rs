@@ -119,7 +119,7 @@ fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, chain: ChainParams
 }
 
 /// Checks the rows of the state of a road as they are read, and sums them.
-pub(crate) struct Checker {
+pub struct Checker {
     pub road: u64,
     pub lattice: LtHash,
     pub rows: u64,
@@ -302,7 +302,7 @@ fn line(reader: &mut BufReader<File>) -> Result<Option<String>> {
 
 /// The database a physical key belongs to, or `None` for a balance or code
 /// hash key: those fields live in the account row under the nonce key.
-pub(crate) fn database_of(key: &[u8]) -> Option<Database> {
+pub fn database_of(key: &[u8]) -> Option<Database> {
     match key.strip_prefix(b"evm/").map(flat::kind) {
         Some(Kind::Nonce) => Some(Database::Account),
         Some(Kind::CodeHash | Kind::Balance) => None,
@@ -312,22 +312,28 @@ pub(crate) fn database_of(key: &[u8]) -> Option<Database> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
+    #[cfg(test)]
     use std::{env, fs};
 
     use seth_executor::FlatState;
+    #[cfg(test)]
     use seth_giga::cursor::cursor_value;
     use seth_state_layout::flat::Write;
+    #[cfg(test)]
     use seth_state_layout::{balance_key, code_key, nonce_key, storage_key};
 
     use super::*;
+    #[cfg(test)]
     use crate::store::RedbStore;
 
+    #[cfg(test)]
     const GAS: u64 = 35_000_000;
+    #[cfg(test)]
     const COMMITTEE: &[u8] = b"committee";
 
-    pub(crate) fn chain(gas_limit: u64) -> ChainParams {
+    pub fn chain(gas_limit: u64) -> ChainParams {
         ChainParams {
             gas_limit,
             first_road: 1,
@@ -335,7 +341,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn add_registry(state: &mut FlatState) {
+    pub fn add_registry(state: &mut FlatState) {
         use seth_giga::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
         let epochs = EpochParams {
             first_road: 1,
@@ -350,6 +356,7 @@ pub(crate) mod tests {
     }
 
     /// A state at road 2 and its dump, as `seidb dump-flatkv` writes it.
+    #[cfg(test)]
     fn dumped(dir: &Path) -> FlatState {
         let write = |key: &[u8], value: &[u8]| Write {
             key: key.to_vec(),
@@ -400,6 +407,7 @@ pub(crate) mod tests {
     /// checked state of its road, whose AppQC signed `app_hash`. Returns the
     /// road. The store records `committee` with it. A failed import leaves
     /// `data` as it was.
+    #[cfg(test)]
     fn import(
         backend: Backend,
         dump: &Path,
@@ -417,6 +425,7 @@ pub(crate) mod tests {
         Ok(road)
     }
 
+    #[cfg(test)]
     fn dir(name: &str) -> std::path::PathBuf {
         let dir = env::temp_dir().join(format!("seth-import-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -425,6 +434,7 @@ pub(crate) mod tests {
 
     /// A failed import leaves no file behind, so `dir` holds what it held:
     /// nothing.
+    #[cfg(test)]
     fn assert_untouched(dir: &Path, name: &str) {
         for file in ["state.redb", "importing.redb"] {
             assert!(!dir.join(file).exists(), "{name}: {file}");

@@ -6,10 +6,9 @@
 use std::io::Result;
 use std::path::Path;
 
-use alloy_primitives::Address;
 use serde_json::Value;
 
-use seth_executor::{AccountInfo, FlatState};
+use seth_executor::FlatState;
 use seth_giga::autobahn::Alloc;
 use seth_giga::autobahn_params::AutobahnParams;
 use seth_giga::block::Network;
@@ -76,17 +75,9 @@ fn int(v: &Value, name: &str) -> Result<i64> {
     }
 }
 
-/// What `address` reads as with no state when road `next` executes: its
-/// `alloc` balance until the alloc's road has run, and empty after.
-pub(super) fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountInfo> {
-    let alloc = alloc?;
-    let balance = (next <= alloc.height).then(|| alloc.balance(address));
-    balance.flatten().map(AccountInfo::from_balance)
-}
-
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
 /// an earlier road, which would then never be credited.
-pub(super) fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
+pub fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
     if next <= alloc.height {
         return Ok(());
     }
@@ -100,7 +91,7 @@ pub(super) fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result
 /// Refuses to resume a state that did not start with `alloc` at road `next`:
 /// the genesis alloc row must hold `alloc`'s digest once the alloc's road has
 /// executed, and must be missing before it.
-pub(super) fn check_alloc_resume(
+pub fn check_alloc_resume(
     state: &FlatState,
     alloc: &Alloc,
     next: u64,
@@ -123,7 +114,7 @@ pub(super) fn check_alloc_resume(
 }
 
 /// The epoch registry row the network writes from its genesis road on.
-pub(super) fn epoch_params(
+pub fn epoch_params(
     first_road: u64,
     params: ConsensusParams,
     committee: &Committee,
@@ -142,7 +133,7 @@ pub(super) fn epoch_params(
 
 /// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
 /// the epoch parameters a state follows, as its store keeps them.
-pub(super) fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
+pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
     out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
     out.extend_from_slice(&network.gas_limit.to_be_bytes());

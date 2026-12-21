@@ -34,16 +34,19 @@ use seth_state_layout::flat;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::admission::{Published, SenderRecovery, Senders};
+use seth_admission::{absent, Published, SenderRecovery, Senders};
+use seth_storage::history::tests::road;
+use seth_storage::history::Road;
+use seth_storage::store::RedbStore;
+use seth_storage::{self as storage, import, Backend, Computed, History, Retention, State, Store};
+
 use crate::app_hash::AppHashTracker;
 use crate::chain::{Chain, HashedRoad};
 use crate::decoding::{decode_roads, lane_created, read_ahead, road_block, SavedRows};
 use crate::epochs::Registry;
 use crate::failure::{invalid, Halt};
 use crate::following::Skips;
-use crate::genesis::{absent, check_alloc_resume, check_alloc_start, epoch_params, fingerprint};
-use crate::history::tests::road;
-use crate::history::Road;
+use crate::genesis::{check_alloc_resume, check_alloc_start, epoch_params, fingerprint};
 #[cfg(feature = "pq")]
 use crate::keys::schedule;
 use crate::keys::{h_batch, key, load};
@@ -55,16 +58,13 @@ use crate::saves::{
     done_by, halt_for_upgrade, save_and_halt, save_for_stop, save_head, stop_outcome, SaveState,
     STOP_SAVE_WITHIN,
 };
-use crate::startup::{OpenOnRead, HISTORY};
-use crate::storage::{History, State};
-use crate::store::RedbStore;
-use crate::{cpus, import, snapshot, storage, Backend, Computed, Retention, Store};
+use crate::snapshot::OpenOnRead;
+use crate::{cpus, snapshot, HISTORY};
 use seth_giga::epochs::DEFAULT_EPOCH_LENGTH;
 use seth_state_layout::flat::Write;
 use seth_state_layout::storage_key;
 
 mod admission;
-mod ended_tests;
 mod persistence;
 mod road_pipeline;
 mod rpc;
@@ -334,9 +334,13 @@ fn reopens_without_a_repair_after_a_kill_mid_save() {
         child.wait().unwrap();
         lines.map_while(Result::ok).for_each(|line| read(&line));
 
-        let repairs = METRICS.repairs.load(Relaxed);
+        let repairs = seth_storage::METRICS.repairs.load(Relaxed);
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-        assert_eq!(METRICS.repairs.load(Relaxed), repairs, "round {round}");
+        assert_eq!(
+            seth_storage::METRICS.repairs.load(Relaxed),
+            repairs,
+            "round {round}"
+        );
         let (next, _, _, _, state) = store.load().unwrap().unwrap();
         assert!(next >= saved, "round {round} lost saved road {saved}");
         let checksum = hex::encode(state.checksum());

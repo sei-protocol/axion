@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use seth_validator::stats::Actor;
 
-use crate::history::Road;
+use seth_storage::history::Road;
+use seth_storage::{History, Result};
+
 use crate::metrics::{Metrics, METRICS};
-use crate::storage::{History, Result};
 
 /// Roads waiting beyond which recording another waits for the writer.
 const MAX_WAITING: usize = 1024;
@@ -607,7 +608,7 @@ mod tests {
                     // That builds roads only below 256.
                     let road = Road {
                         number,
-                        ..crate::history::tests::road(1 + number % 255)
+                        ..seth_storage::history::tests::road(1 + number % 255)
                     };
                     recorder.push(Arc::new(road), 0).unwrap();
                 }
@@ -621,7 +622,7 @@ mod tests {
         drop(queue);
         thread::sleep(std::time::Duration::from_millis(50));
         assert!(!pushing.is_finished());
-        let first = crate::history::tests::road(1).receipts[0].tx_hash;
+        let first = seth_storage::history::tests::road(1).receipts[0].tx_hash;
         assert!(recorder.tx(&first).is_some_and(|(_, at)| at == 0));
         drop(let_go);
         pushing.join().unwrap();
@@ -636,7 +637,7 @@ mod tests {
         let history = Arc::new(HeldIndex::default());
         let recorder = Recorder::spawn(history.clone(), true);
         let _let_go = LetGo(history);
-        let road = Arc::new(crate::history::tests::road(1));
+        let road = Arc::new(seth_storage::history::tests::road(1));
         recorder.push(road.clone(), 0).unwrap();
         let by_number = recorder.road(1).unwrap();
         let by_hash = recorder.road_by_hash(&road.hash).unwrap();
@@ -654,7 +655,7 @@ mod tests {
         let recorder = Recorder::spawn(history.clone(), true);
         let let_go = LetGo(history.clone());
         recorder
-            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .push(Arc::new(seth_storage::history::tests::road(1)), 0)
             .unwrap();
         let mut recorded = history.recorded.lock().unwrap();
         while *recorded == 0 {
@@ -685,12 +686,12 @@ mod tests {
         };
         let recorder = Recorder::spawn(Arc::new(panicking), true);
         recorder
-            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .push(Arc::new(seth_storage::history::tests::road(1)), 0)
             .unwrap();
         let flushed = recorder.wait_recorded().unwrap_err();
         assert_eq!(flushed.to_string(), "the recorder stopped");
         assert!(recorder
-            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .push(Arc::new(seth_storage::history::tests::road(1)), 0)
             .is_err());
     }
 
@@ -698,7 +699,7 @@ mod tests {
     /// byte bound, so recording holds a writer's backlog to it.
     #[test]
     fn queued_bytes_hold_back_recording() {
-        use crate::history::tests::road;
+        use seth_storage::history::tests::road;
         let history = Arc::new(Stub::default());
         let max_bytes = bytes(&road(1)) + 1;
         let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, max_bytes));
@@ -723,7 +724,7 @@ mod tests {
     /// lagging indexer holds recording to it too.
     #[test]
     fn unindexed_bytes_hold_back_recording() {
-        use crate::history::tests::road;
+        use seth_storage::history::tests::road;
         let history = Arc::new(HeldIndex::default());
         let max_bytes = bytes(&road(1)) + 1;
         let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, max_bytes));
@@ -754,7 +755,7 @@ mod tests {
     /// roads the history holds durably, rather than only once it catches up.
     #[test]
     fn a_lagging_index_syncs_at_the_durable_roads() {
-        use crate::history::tests::road;
+        use seth_storage::history::tests::road;
         let history = Arc::new(HeldIndex::default());
         let recorder = Recorder::spawn(history.clone(), true);
         let let_go = LetGo(history.clone());
@@ -779,7 +780,7 @@ mod tests {
         let recorder = Recorder::spawn(history.clone(), true);
         let let_go = LetGo(history.clone());
         recorder
-            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .push(Arc::new(seth_storage::history::tests::road(1)), 0)
             .unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         assert!(recorder.wait_recorded_until(deadline).unwrap());

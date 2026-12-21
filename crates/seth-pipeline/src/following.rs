@@ -32,7 +32,10 @@ use crate::metrics::{self, Lap, Metrics, Step, METRICS};
 use crate::saves::{halt_for_upgrade, save_and_halt, SAVE_POLL};
 
 #[cfg(test)]
-use crate::{recorder::Recorder, store, Retention, Store};
+use seth_storage::store;
+
+#[cfg(test)]
+use crate::{recorder::Recorder, Retention, Store};
 #[cfg(test)]
 use seth_giga::block::Block;
 
@@ -367,8 +370,8 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     assert_eq!(chain.hashes.checked, 6);
 }
 
-pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const RECONNECT: Duration = Duration::from_secs(1);
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub const RECONNECT: Duration = Duration::from_secs(1);
 
 /// The most AppQCs queued ahead of execution. More than one lets a new
 /// validator's AppQCs in ahead of a distant one an earlier validator sent.
@@ -376,11 +379,11 @@ pub(super) const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
-pub(super) struct Peer {
-    pub(super) node_key: [u8; 32],
-    pub(super) address: String,
+pub struct Peer {
+    pub node_key: [u8; 32],
+    pub address: String,
     /// Optional hex-decoded RFC 7250 SPKI DER to pin during TLS handshakes.
-    pub(super) tls_rpk: Option<Vec<u8>>,
+    pub tls_rpk: Option<Vec<u8>>,
 }
 
 /// How following each validator last ended, to tell when none of them
@@ -499,7 +502,7 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
     Ok((mux, run))
 }
 
-pub(super) async fn follow_peers(
+pub async fn follow_peers(
     rpc: &Rpc<Chain>,
     peers: &[Peer],
     seed: &[u8; 32],

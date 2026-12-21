@@ -11,13 +11,14 @@ use seth_executor::{ChainSpec, FlatState, StateReadError};
 use seth_rpc::{Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup};
 use tracing::error;
 
+use seth_admission::absent;
+use seth_storage::history::Road;
+use seth_storage::{self as storage, Store};
+
 use crate::app_hash::KEEP;
 use crate::chain::Chain;
-use crate::genesis::absent;
-use crate::history::Road;
 use crate::metrics::{self, METRICS};
 use crate::recorder::Recorder;
-use crate::{storage, Store};
 
 /// The follower serves what it executed. As a committee member it puts the
 /// transactions sent to it on its own lane; otherwise it takes none.
@@ -333,7 +334,7 @@ impl Stored {
 /// each once. Only RPC reads take its locks, and only to clone an `Arc`: the
 /// validator and execution never read the history through the chain.
 #[derive(Default)]
-pub(super) struct RecentRoads {
+pub struct RecentRoads {
     pub(super) kept: Mutex<VecDeque<Arc<Road>>>,
     /// The roads being read from the store, each for all who wait for it.
     pub(super) reading: Mutex<HashMap<Named, Reading>>,

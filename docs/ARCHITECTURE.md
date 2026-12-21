@@ -6,7 +6,10 @@ This document describes Seth at commit `dd80706b` and compares it with seid at s
 
 | Crate | Role |
 | --- | --- |
-| `seth-follow` | The node binary. Syncs roads, executes them, checks AppQCs, saves state, serves RPC. With `--validator-key` it is also a committee member. |
+| `seth-follow` | The thin node binary: `main`, CLI, startup, and committee validator wiring. With `--validator-key` it also starts the committee member. |
+| `seth-pipeline` | The road pipeline: syncs roads, decodes ahead, executes and seals, checks AppQCs, schedules saves and snapshots, serves RPC, and exports metrics. |
+| `seth-admission` | Transaction admission, sender-recovery caching, and mempool submission against published head state. |
+| `seth-storage` | Durable state and block history storage behind `State`, `History`, and `Store` (redb, sharded changelog, FlatKV import, disk accounting). |
 | `seth-validator` | Autobahn committee member: consensus, lanes, mempool, app votes, persisted consensus record, served roads. |
 | `seth-p2p` | Tendermint SecretConnection or, with `SETH_TRANSPORT=tls`, mutually authenticated TLS 1.3 on three sockets (control, bulk, sync); giga handshake, stream multiplexer, typed Giga RPCs, signature and QC verification. |
 | `seth-giga` | Network rules on top of the executor: block context, SIP-6 ordering, base fee, cursor and epoch rows, AppHash. |
@@ -27,7 +30,7 @@ This document describes Seth at commit `dd80706b` and compares it with seid at s
 
 ## Threads
 
-`seth-follow` is one process (`crates/seth-follow/src/main.rs`). `SETH_CPUS` sets its CPU budget; without it the budget is the CPUs the process may run on (`cpus.rs`).
+`seth-follow` is one process (`crates/seth-follow/src/main.rs`). `SETH_CPUS` sets its CPU budget; without it the budget is the CPUs the process may run on (`seth-pipeline/src/cpus.rs`).
 
 | Pool | Threads | Priority | Work |
 | --- | --- | --- | --- |
@@ -44,7 +47,7 @@ Bulk work runs at nice 19 so consensus and networking get the CPU first (`priori
 
 ## Transaction flow
 
-1. RPC. `eth_sendRawTransaction` reaches `seth-rpc`. Without `--forward`, a committee member checks the transaction against the head state published after each road, so admission never waits for execution (`seth-follow/src/admission.rs`).
+1. RPC. `eth_sendRawTransaction` reaches `seth-rpc`. Without `--forward`, a committee member checks the transaction against the head state published after each road, so admission never waits for execution (`seth-admission/src/lib.rs`).
 2. Lane. Admitted transactions wait in the member's mempool (`seth-validator/src/mempool.rs`, at most 1,000 per sender). Every `--tick-ms` (50 ms) the member tries to cut a lane block within the genesis gas limits. Other members vote that the block is available (`lanes.rs`).
 3. Road. Autobahn consensus (`consensus.rs`) finalises a road: a CommitQC over a range of lane blocks. The road holds the transactions of those lane blocks.
 4. Decode. The follower decodes and recovers senders of up to 4 roads ahead on the `recover-*` pool.
@@ -58,13 +61,13 @@ Bulk work runs at nice 19 so consensus and networking get the CPU first (`priori
 
 | Data | Where | Limits |
 | --- | --- | --- |
-| State rows, tip, LtHash | `state.redb` (`store.rs`), or with `--store changelog` 8 sharded append-only logs with all rows in memory (`changelog.rs`) | Saved every 1,000 roads; snapshot every 10,000 with `--snapshots` |
+| State rows, tip, LtHash | `state.redb` (`seth-storage/src/store.rs`), or with `--store changelog` 8 sharded append-only logs with all rows in memory (`seth-storage/src/changelog.rs`) | Saved every 1,000 roads; snapshot every 10,000 with `--snapshots` |
 | Block history and tx index | `history.redb` | 4,320,000 roads by default (12 h at 100 roads/s, sei-chain's `LookbackWindow`); 1,024 on `--role validator` |
 | Served roads | Memory tier, then one file per road on disk (`seth-validator/src/served.rs`) | `--served-mib` 4096, `--served-roads` 65,536, `--served-disk-gib` 32 (`seth-follow/src/validator.rs`) |
 | Receipts JSON | Memory, by block hash (`seth-rpc/src/lib.rs`) | `--receipts-mib` 256 |
 | Consensus record, lane blocks | `validator/` via `seth-wal` | 60 unpruned blocks per lane |
 
-The state database uses redb's default 1 GiB page cache; the history database uses 256 MiB (`store.rs`). The state hash is the LtHash of all FlatKV rows; each road merges its delta into a copy of the accumulator (`seth-lthash`).
+The state database uses redb's default 1 GiB page cache; the history database uses 256 MiB (`seth-storage/src/store.rs`). The state hash is the LtHash of all FlatKV rows; each road merges its delta into a copy of the accumulator (`seth-lthash`).
 
 ## Seth and seid
 
@@ -77,7 +80,7 @@ The state database uses redb's default 1 GiB page cache; the history database us
 | Ordering | SIP-6 (`seth-ordering`), nonces read in parallel | SIP-6 (`sei-tendermint/autobahn/evm/order.go`) |
 | State store | FlatKV rows in redb, or sharded logs; LtHash in the same commit | FlatKV over pebble (`sei-db/state_db/sc/flatkv`) |
 | Receipts | redb history database | LittDB bodies with a pebble tag index (`sei-db/receipt_db/littidx`) |
-| Sender recovery | `recover-*` pool, max(budget / 4, min(budget, 8)) threads, roads ahead of execution; senders this node admitted are reused, at most 1,048,576 (`seth-follow/src/admission.rs`) | `parse_workers` goroutines, default GOMAXPROCS, with a cache of 4,194,304 verified senders (`sei-tendermint/autobahn/evm/parser.go`, `sei-tendermint/node/node.go`) |
+| Sender recovery | `recover-*` pool, max(budget / 4, min(budget, 8)) threads, roads ahead of execution; senders this node admitted are reused, at most 1,048,576 (`seth-admission/src/lib.rs`) | `parse_workers` goroutines, default GOMAXPROCS, with a cache of 4,194,304 verified senders (`sei-tendermint/autobahn/evm/parser.go`, `sei-tendermint/node/node.go`) |
 | RPC | jsonrpsee 0.25 on Tokio, head state only | go-ethereum `rpc` server (`giga/evmonly/rpc`), in process |
 | Memory | Rust ownership, mimalloc, no GC; bounded queues and caches listed above | Go GC with `gc_percent` 400 by default, heap capped from the container limit (`giga/config/config.go`) |
 | Process | One Rust binary; bulk threads at nice 19 | One Go binary; goroutines share GOMAXPROCS |

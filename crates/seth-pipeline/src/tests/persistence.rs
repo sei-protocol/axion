@@ -2,9 +2,9 @@
 //! retention, including reads while a batch is queued for disk.
 
 use super::*;
-use crate::history::tests::{road, shared};
 use seth_state_layout::flat::Write;
 use seth_state_layout::{balance_key, nonce_key};
+use seth_storage::history::tests::{road, shared};
 
 #[test]
 fn reads_saved_rows_from_disk_and_saves_only_changed_ones() {
@@ -166,7 +166,10 @@ fn records_queued_roads_in_one_write_and_serves_them_meanwhile() {
     let recorder = Recorder::spawn(store.clone(), true);
     let recorded = || {
         let m = &METRICS;
-        (m.record_roads.load(Relaxed), m.record_bytes.load(Relaxed))
+        (
+            m.record_roads.load(Relaxed),
+            seth_storage::METRICS.record_bytes.load(Relaxed),
+        )
     };
     let before = recorded();
     let roads: Vec<_> = (2..=5).map(road).collect();

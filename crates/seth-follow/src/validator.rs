@@ -25,9 +25,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::failure::invalid;
-use crate::following::{Peer, DIAL_TIMEOUT, RECONNECT};
-use crate::hosts::{Hosts, Place};
+use seth_pipeline::failure::invalid;
+use seth_pipeline::following::{Peer, DIAL_TIMEOUT, RECONNECT};
+use seth_pipeline::hosts::{Hosts, Place};
+
 use crate::startup::ended;
 
 /// The most transactions this member's mempool holds.

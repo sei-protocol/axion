@@ -12,19 +12,28 @@ use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
+use crate::changelog;
 use crate::history::Road;
 use crate::store::{self, RedbStore};
-use crate::{changelog, Computed};
+
+/// The hashes Seth computed for one road, to explain a divergence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Computed {
+    pub app: Hash,
+    pub state: Hash,
+    pub bud: Hash,
+    pub receipts: Hash,
+}
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Why a store refuses state from a different network or an older commitment.
-pub(crate) const OTHER_NETWORK: &str = "the network's committee, first road, chain ID, gas limit, \
+pub const OTHER_NETWORK: &str = "the network's committee, first road, chain ID, gas limit, \
     genesis alloc, epoch parameters or PQ schedule differ from those this state followed, or the state \
     predates the current app hash format; reset the network and follow it from an empty data directory";
 
 /// Whether a FlatKV value has a valid length for its database, including its header.
-pub(crate) fn valid_row_length(database: Database, len: usize) -> bool {
+pub fn valid_row_length(database: Database, len: usize) -> bool {
     match database {
         Database::Account => matches!(len, 49 | 81),
         Database::Code => len > 9,
@@ -307,8 +316,8 @@ impl Backend {
 }
 
 /// Where a test stops an import, as a crash would.
-#[cfg(test)]
-pub(crate) mod crash {
+#[cfg(any(test, feature = "test-support"))]
+pub mod crash {
     use std::cell::Cell;
 
     thread_local! {
@@ -319,13 +328,21 @@ pub(crate) mod crash {
         if AT.get() == Some(step) {
             panic!("crashed at {step}");
         }
+        if cfg!(debug_assertions)
+            && std::env::var_os("SETH_FOLLOW_STOP_AT").is_some_and(|at| at == step)
+        {
+            println!("stopped at {step}");
+            loop {
+                std::thread::park();
+            }
+        }
     }
 }
 
 /// In a debug build, `SETH_FOLLOW_STOP_AT=<step>` holds the process at that
 /// step of an import until it is killed.
-#[cfg(not(test))]
-pub(crate) mod crash {
+#[cfg(not(any(test, feature = "test-support")))]
+pub mod crash {
     pub fn point(step: &'static str) {
         if cfg!(debug_assertions)
             && std::env::var_os("SETH_FOLLOW_STOP_AT").is_some_and(|at| at == step)

@@ -122,7 +122,10 @@ The execution engine and the state store are behind interfaces, so you can repla
 
 | Crate | What it does |
 | --- | --- |
-| `seth-follow` | The node binary: follows roads, executes them, checks AppQCs, stores state, serves RPC, and runs a validator when given a validator key. |
+| `seth-follow` | The thin node binary: `main`, CLI, startup, and committee validator wiring. |
+| `seth-pipeline` | The road pipeline: peer road sync, bounded decoding, execution/sealing, AppQC checking, checkpointing, snapshots, state sync, RPC chain serving, and Prometheus metrics. |
+| `seth-admission` | Transaction admission, sender-recovery caching, and mempool submission against published head state. |
+| `seth-storage` | Durable state and block history storage behind `State`, `History`, and `Store` (redb, sharded changelog, FlatKV import, disk accounting). |
 | `seth-validator` | Committee member: consensus, lanes, mempool and app votes. |
 | `seth-p2p` | Peer connections, handshake and typed messages, with signature and QC checks. |
 | `seth-wal` | The append-only log a validator keeps of what it signed. |

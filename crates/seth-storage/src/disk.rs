@@ -47,10 +47,17 @@ pub fn watch(data: PathBuf, snapshots: Option<PathBuf>, min_free: u64) {
             "the data volume is low on space"
         );
     }
-    crate::priority::spawn("disk", move || loop {
-        sample(&data, snapshots.as_deref());
-        std::thread::sleep(EVERY);
-    });
+    std::thread::Builder::new()
+        .name("disk".into())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            let _ = rustix::process::setpriority_process(None, 19);
+            loop {
+                sample(&data, snapshots.as_deref());
+                std::thread::sleep(EVERY);
+            }
+        })
+        .expect("a thread starts");
 }
 
 fn sample(data: &Path, snapshots: Option<&Path>) {

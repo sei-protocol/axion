@@ -10,7 +10,7 @@ use seth_p2p::follow::{Epochs, Genesis};
 use seth_p2p::verify::{Committee, Epoch, Member};
 use seth_wal::Slot;
 
-use crate::storage::Result;
+use seth_storage::Result;
 
 const SLOT: &str = "epochs";
 const MEMBER: usize = 32 + 8 + 8;

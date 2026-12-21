@@ -231,18 +231,20 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
+    #[cfg(test)]
     use crate::storage::History;
+    #[cfg(test)]
     use crate::store::RedbStore;
 
     /// `roads` as the recorder hands them to a history.
-    pub(crate) fn shared(roads: &[Road]) -> Vec<std::sync::Arc<Road>> {
+    pub fn shared(roads: &[Road]) -> Vec<std::sync::Arc<Road>> {
         roads.iter().cloned().map(std::sync::Arc::new).collect()
     }
 
-    pub(crate) fn road(number: u64) -> Road {
+    pub fn road(number: u64) -> Road {
         let receipt = |index: u8, logs: Vec<Log>| Receipt {
             tx_type: 2,
             status: index == 0,

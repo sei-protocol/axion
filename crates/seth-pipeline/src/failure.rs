@@ -5,13 +5,13 @@ use std::io::{Error, ErrorKind};
 
 use seth_gov::upgrade;
 
-pub(super) fn invalid(e: impl ToString) -> Error {
+pub fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
 }
 
 /// Why following stopped for good, as opposed to a peer failing.
 #[derive(Debug)]
-pub(super) enum Halt {
+pub enum Halt {
     Fatal(String),
     Peer(Error),
     /// The peer could not be connected to.

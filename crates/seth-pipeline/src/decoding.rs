@@ -15,11 +15,11 @@ use seth_rpc::Rpc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::admission::Senders;
 use crate::chain::Chain;
 use crate::failure::invalid;
 use crate::metrics::{Metrics, METRICS};
 use crate::pools::decode_apart;
+use seth_admission::Senders;
 
 /// How long a peer may go without finalising a road before trying another.
 pub(super) const STALL: Duration = Duration::from_secs(60);
@@ -204,7 +204,7 @@ impl<T> Drop for Aborting<T> {
 
 /// The saved rows a state reads through, once a save or a restart has put
 /// them under it.
-pub(super) type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
+pub type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
 
 /// Reads the account and code rows of `road`'s senders and recipients from
 /// `rows` on `recoverer`, so the saved rows keep them in memory before the

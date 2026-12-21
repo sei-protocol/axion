@@ -27,12 +27,34 @@ use seth_state_layout::snapshot::{
 use seth_state_layout::snapshot::field;
 
 #[cfg(test)]
-use crate::import::tests::chain;
-pub use crate::import::ChainParams;
-use crate::import::{database_of, open_with, Checker};
-use crate::storage::{crash, Backend, Result, Retention, State, Store};
+use seth_storage::import::tests::chain;
+pub use seth_storage::import::ChainParams;
+use seth_storage::import::{database_of, open_with, Checker};
+use seth_storage::{crash, Backend, Result, Retention, State, Store};
 
 const MANIFEST: &str = "manifest.json";
+
+/// A file opened on its first read, so that a restart that does not read it
+/// does not need it.
+pub struct OpenOnRead {
+    pub path: PathBuf,
+    pub file: Option<std::io::BufReader<File>>,
+}
+
+impl Read for OpenOnRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let file = File::open(&self.path).map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("{}: {e}", self.path.display()))
+                })?;
+                self.file.insert(std::io::BufReader::new(file))
+            }
+        };
+        file.read(buf)
+    }
+}
 const PROOF_MAGIC: &[u8] = b"SEISSP";
 const PROOF_VERSION: u8 = 1;
 const MAX_MANIFEST: u64 = 16 << 20;
@@ -697,7 +719,7 @@ pub(crate) mod tests {
             value: Some(value.to_vec()),
         };
         let mut state = FlatState::new();
-        crate::import::tests::add_registry(&mut state);
+        seth_storage::import::tests::add_registry(&mut state);
         let (a, b) = ([1; 20], [2; 20]);
         let writes = [
             write(&balance_key(&a), &[1; 32]),
@@ -948,8 +970,14 @@ pub(crate) mod tests {
                 crash::AT.set(None);
                 assert!(crashed.is_err(), "{backend:?} {step}: no crash");
                 let finished = matches!(step, "moved" | "imported");
-                let resumed =
-                    crate::import::open(backend, &dir, Retention::ALL, None, chain(GAS), COMMITTEE);
+                let resumed = seth_storage::import::open(
+                    backend,
+                    &dir,
+                    Retention::ALL,
+                    None,
+                    chain(GAS),
+                    COMMITTEE,
+                );
                 assert_eq!(resumed.is_ok(), finished, "{backend:?} {step}");
                 drop(resumed);
                 for _ in 0..2 {

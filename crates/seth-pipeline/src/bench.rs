@@ -1,7 +1,7 @@
 //! Replays pre-signed roads through the follow loop's stages, with no
 //! network, and reports each stage's time per road.
 //!
-//! `SETH_FOLLOW_BENCH=<dirs> ROAD=<txs> cargo test --release -p seth-follow
+//! `SETH_FOLLOW_BENCH=<dirs> ROAD=<txs> cargo test --release -p seth-pipeline
 //! follow_bench -- --ignored --nocapture`, each dir holding `genesis.txt` and
 //! `txs.bin` from sei-load's offline generator. `KNOWN=1` hands decoding the
 //! senders up front, as a member that admitted them; `STORE=1` records into
@@ -26,7 +26,10 @@ use seth_giga::block::{Block, Network, Tip};
 use seth_p2p::follow::Genesis;
 use seth_p2p::verify::{Committee, Member};
 
-use crate::admission::{Published, SenderRecovery};
+use seth_admission::{Published, SenderRecovery};
+use seth_storage::store::RedbStore;
+use seth_storage::{self as storage, Retention, Store};
+
 use crate::app_hash::AppHashTracker;
 use crate::chain::Chain;
 use crate::decoding::{SavedRows, DECODED_AHEAD};
@@ -35,9 +38,7 @@ use crate::metrics::METRICS;
 use crate::pools::{decode_apart, recoverer, sealer};
 use crate::recorder::Recorder;
 use crate::saves::SaveState;
-use crate::startup::VALIDATOR_HISTORY;
-use crate::store::RedbStore;
-use crate::{storage, Retention, Store};
+use crate::VALIDATOR_HISTORY;
 
 fn arr<const N: usize>(s: &str) -> [u8; N] {
     let mut out = [0; N];

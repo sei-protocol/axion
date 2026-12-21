@@ -1569,120 +1569,6 @@ mod tests {
 
     use super::*;
     use crate::history::tests::{road, shared};
-    use crate::recorder::Recorder;
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn reports_transaction_history_read_errors_over_rpc() {
-        use jsonrpsee::core::client::{ClientT, Error};
-        use jsonrpsee::http_client::HttpClientBuilder;
-        use jsonrpsee::rpc_params;
-        use serde_json::Value;
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(RedbStore::open(dir.path(), Retention::ALL).unwrap());
-        let road = road(8);
-        let tx_hash = road.receipts[0].tx_hash;
-        let hash = format!("0x{}", hex::encode(tx_hash));
-        let roads = shared(&[road]);
-        store.record(&roads, 0).unwrap();
-        store.index(&roads).unwrap();
-        let txn = begin_write(&store.1.db).unwrap();
-        txn.open_table(ROADS).unwrap().insert(8, &b""[..]).unwrap();
-        txn.commit().unwrap();
-
-        let mut chain = crate::tests::chain();
-        chain.store = Some(store.clone());
-        let (addr, _server) =
-            seth_rpc::serve(seth_rpc::Rpc::new(chain), ([127, 0, 0, 1], 0).into())
-                .await
-                .unwrap();
-        let client = HttpClientBuilder::default()
-            .build(format!("http://{addr}"))
-            .unwrap();
-        let absent = format!("0x{}", hex::encode([0xee; 32]));
-        let methods = [
-            "eth_getTransactionReceipt",
-            "eth_getTransactionByHash",
-            "eth_getRawTransactionByHash",
-        ];
-        for method in methods {
-            assert_eq!(
-                client
-                    .request::<Value, _>(method, rpc_params![&absent])
-                    .await
-                    .unwrap(),
-                Value::Null,
-            );
-        }
-        assert_eq!(store.tx(&tx_hash, 9).unwrap(), Some((8, 0)));
-        for failure in ["road", "index"] {
-            if failure == "index" {
-                let txn = begin_write(&store.1.index).unwrap();
-                let index = spans(&txn).unwrap()[0].name();
-                assert!(txn.delete_table(index_table(&index)).unwrap());
-                txn.open_table(TableDefinition::<u64, ()>::new(&index))
-                    .unwrap();
-                txn.commit().unwrap();
-                assert!(store.tx(&tx_hash, 9).is_err());
-            }
-            for method in methods {
-                let result = client.request::<Value, _>(method, rpc_params![&hash]).await;
-                assert!(
-                    matches!(result, Err(Error::Call(e)) if e.code() == -32603),
-                    "{method}: {failure}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn reports_block_history_read_errors_over_rpc() {
-        use jsonrpsee::core::client::{ClientT, Error};
-        use jsonrpsee::http_client::HttpClientBuilder;
-        use jsonrpsee::rpc_params;
-        use serde_json::Value;
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(RedbStore::open(dir.path(), Retention::ALL).unwrap());
-        let road = road(8);
-        let hash = format!("0x{}", hex::encode(road.hash));
-        store.record(&shared(&[road]), 0).unwrap();
-        let txn = begin_write(&store.1.db).unwrap();
-        txn.open_table(ROADS).unwrap().insert(8, &b""[..]).unwrap();
-        txn.commit().unwrap();
-
-        let mut chain = crate::tests::chain();
-        chain.store = Some(store);
-        let (addr, _server) =
-            seth_rpc::serve(seth_rpc::Rpc::new(chain), ([127, 0, 0, 1], 0).into())
-                .await
-                .unwrap();
-        let client = HttpClientBuilder::default()
-            .build(format!("http://{addr}"))
-            .unwrap();
-        let absent_hash = format!("0x{}", hex::encode([0xee; 32]));
-        for (method, missing, corrupt) in [
-            ("eth_getBlockByNumber", "0x9", "0x8"),
-            ("eth_getBlockByHash", absent_hash.as_str(), hash.as_str()),
-            ("eth_getBlockReceipts", "0x9", "0x8"),
-        ] {
-            assert_eq!(
-                client
-                    .request::<Value, _>(method, rpc_params![missing])
-                    .await
-                    .unwrap(),
-                Value::Null,
-                "{method}"
-            );
-            let result = client
-                .request::<Value, _>(method, rpc_params![corrupt])
-                .await;
-            assert!(
-                matches!(&result, Err(Error::Call(e)) if e.code() == -32603),
-                "{method}: {result:?}"
-            );
-        }
-    }
 
     /// A cached snapshot reads what its rows hold, also once its shards have
     /// started over or a later snapshot has superseded it. More keys than
@@ -2620,21 +2506,8 @@ mod tests {
         assert_eq!(merging(&history), Some((job, copied)));
         assert!(history.merge(0).unwrap());
         assert_eq!(merging(&history), Some((job, copied + 1)));
-        // Left alone, the recorder finishes every merge while idle.
-        let history = Arc::new(history);
-        let recorder = Recorder::spawn(history.clone(), true);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let idle = |history: &RedbHistory| {
-            let txn = history.index.begin_read().unwrap();
-            open(&txn, TX_MERGES)
-                .unwrap()
-                .is_none_or(|jobs| jobs.is_empty().unwrap())
-        };
-        while !idle(&history) {
-            assert!(std::time::Instant::now() < deadline, "merges left");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        drop(recorder);
+        // Further merge steps finish every merge without recording more roads.
+        while history.merge(0).unwrap() {}
         finds_latest(&history, 2..=number);
         assert!(read_spans(&history.index.begin_read().unwrap())
             .unwrap()

@@ -5,15 +5,17 @@ use std::sync::atomic::Ordering::Relaxed;
 use seth_giga::apphash::Hash;
 use seth_p2p::autobahn::AppQc;
 
-use crate::chain::{Chain, Computed};
+use seth_storage::Computed;
+
+use crate::chain::Chain;
 use crate::failure::Halt;
 use crate::metrics::METRICS;
 
 #[derive(Default)]
-pub(super) struct AppHashTracker {
-    pub(super) computed: BTreeMap<u64, Computed>,
+pub struct AppHashTracker {
+    pub computed: BTreeMap<u64, Computed>,
     /// Last road whose computed AppHash matches the committee.
-    pub(super) checked: u64,
+    pub checked: u64,
     /// AppQCs for roads not executed yet. They outlive the peer that sent
     /// them, and a stream is read only while fewer than
     /// [`QUEUED_APP_QCS`](crate::following::QUEUED_APP_QCS)
@@ -141,7 +143,7 @@ impl Chain {
     }
 }
 /// Roads whose hashes are kept to check AppQCs that arrive after them.
-pub(super) const KEEP: u64 = 4096;
+pub const KEEP: u64 = 4096;
 
 #[cfg(test)]
 mod tests {

@@ -2,7 +2,7 @@
 //! Stored reads must release the chain lock and share in-flight work.
 
 use super::*;
-use crate::history::tests::{road, shared};
+use seth_storage::history::tests::{road, shared};
 
 #[test]
 fn counts_reads_of_kept_and_stored_roads() {
@@ -363,4 +363,176 @@ fn serves_the_head_road_without_a_store() {
     assert_eq!(chain.block(8).as_deref(), Some(&head));
     assert_eq!(chain.block_by_hash(&head.hash).as_deref(), Some(&head));
     assert!(chain.block(7).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_transaction_history_read_errors_over_rpc() {
+    use jsonrpsee::core::client::{ClientT, Error};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use redb::{ReadableDatabase as _, TableDefinition, TableHandle as _};
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let road_data = road(8);
+    let tx_hash = road_data.receipts[0].tx_hash;
+    let hash = format!("0x{}", hex::encode(tx_hash));
+    {
+        let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
+        let roads = shared(&[road_data]);
+        store.record(&roads, 0).unwrap();
+        store.index(&roads).unwrap();
+        store.sync().unwrap();
+        store.sync_index().unwrap();
+    }
+    {
+        let db = redb::Database::open(dir.path().join("history.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(TableDefinition::<u64, &[u8]>::new("roads"))
+            .unwrap()
+            .insert(8, &b""[..])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    let store = Arc::new(RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let mut chain = chain();
+    chain.store = Some(store.clone());
+    let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let absent = format!("0x{}", hex::encode([0xee; 32]));
+    let methods = [
+        "eth_getTransactionReceipt",
+        "eth_getTransactionByHash",
+        "eth_getRawTransactionByHash",
+    ];
+    for method in methods {
+        assert_eq!(
+            client
+                .request::<Value, _>(method, rpc_params![&absent])
+                .await
+                .unwrap(),
+            Value::Null,
+        );
+    }
+    assert_eq!(store.tx(&tx_hash, 9).unwrap(), Some((8, 0)));
+    for method in methods {
+        let result = client.request::<Value, _>(method, rpc_params![&hash]).await;
+        assert!(
+            matches!(result, Err(Error::Call(e)) if e.code() == -32603),
+            "{method}: road"
+        );
+    }
+
+    let index_dir = tempfile::tempdir().unwrap();
+    {
+        let store = RedbStore::open(index_dir.path(), Retention::ALL).unwrap();
+        let roads = shared(&[road(8)]);
+        store.record(&roads, 0).unwrap();
+        store.index(&roads).unwrap();
+        store.sync().unwrap();
+        store.sync_index().unwrap();
+    }
+    {
+        let index_db = redb::Database::open(index_dir.path().join("history-index.redb")).unwrap();
+        let table_name = {
+            let read = index_db.begin_read().unwrap();
+            let mut names = Vec::new();
+            for h in read.list_tables().unwrap() {
+                let name = h.name().to_owned();
+                if name.starts_with("tx_index_") {
+                    names.push(name);
+                }
+            }
+            names.remove(0)
+        };
+        let txn = index_db.begin_write().unwrap();
+        assert!(txn
+            .delete_table(TableDefinition::<&[u8], &[u8]>::new(&table_name))
+            .unwrap());
+        txn.open_table(TableDefinition::<u64, ()>::new(&table_name))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    let store = Arc::new(RedbStore::open(index_dir.path(), Retention::ALL).unwrap());
+    assert!(store.tx(&tx_hash, 9).is_err());
+    let mut chain = super::chain();
+    chain.store = Some(store);
+    let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    for method in methods {
+        let result = client.request::<Value, _>(method, rpc_params![&hash]).await;
+        assert!(
+            matches!(result, Err(Error::Call(e)) if e.code() == -32603),
+            "{method}: index"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_block_history_read_errors_over_rpc() {
+    use jsonrpsee::core::client::{ClientT, Error};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use redb::TableDefinition;
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let road = road(8);
+    let hash = format!("0x{}", hex::encode(road.hash));
+    {
+        let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
+        store.record(&shared(&[road]), 0).unwrap();
+        store.sync().unwrap();
+    }
+    {
+        let db = redb::Database::open(dir.path().join("history.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(TableDefinition::<u64, &[u8]>::new("roads"))
+            .unwrap()
+            .insert(8, &b""[..])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    let store = Arc::new(RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let mut chain = chain();
+    chain.store = Some(store);
+    let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let absent_hash = format!("0x{}", hex::encode([0xee; 32]));
+    for (method, missing, corrupt) in [
+        ("eth_getBlockByNumber", "0x9", "0x8"),
+        ("eth_getBlockByHash", absent_hash.as_str(), hash.as_str()),
+        ("eth_getBlockReceipts", "0x9", "0x8"),
+    ] {
+        assert_eq!(
+            client
+                .request::<Value, _>(method, rpc_params![missing])
+                .await
+                .unwrap(),
+            Value::Null,
+            "{method}"
+        );
+        let result = client
+            .request::<Value, _>(method, rpc_params![corrupt])
+            .await;
+        assert!(
+            matches!(&result, Err(Error::Call(e)) if e.code() == -32603),
+            "{method}: {result:?}"
+        );
+    }
 }

@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_executor::{Path, Rejected, Rejection, RECOVERED};
@@ -51,10 +51,8 @@ pub struct Metrics {
     pub execute_nanos: AtomicU64,
     pub saves: AtomicU64,
     pub save_nanos: AtomicU64,
-    pub repairs: AtomicU64,
     pub record_nanos: AtomicU64,
     pub record_roads: AtomicU64,
-    pub record_bytes: AtomicU64,
     pub record_syncs: AtomicU64,
     pub record_sync_nanos: AtomicU64,
     /// Time merging the history's index tables, beside recording.
@@ -64,11 +62,6 @@ pub struct Metrics {
     /// Time indexing recorded roads' transactions, apart from recording.
     pub record_index_nanos: AtomicU64,
     pub history_unindexed_roads: AtomicU64,
-    pub history_index_tables: AtomicU64,
-    pub history_merge_keys: AtomicU64,
-    pub history_merge_late_roads: AtomicU64,
-    pub history_merges_late: AtomicU64,
-    pub history_prune_roads: AtomicU64,
     /// RPC reads of recorded roads served from the recent ones kept decoded,
     /// and those read from the history instead.
     pub history_reads_kept: AtomicU64,
@@ -103,30 +96,18 @@ pub struct Metrics {
     pub seal_threads: AtomicU64,
     /// The threads in the pool that recovers the senders of roads ahead.
     pub recover_threads: AtomicU64,
-    /// Submitted transactions refused, and the time spent checking them.
-    pub refused: AtomicU64,
-    pub refuse_nanos: AtomicU64,
     /// Transactions executed and the gas they used.
     pub txs: AtomicU64,
     pub gas: AtomicU64,
     /// State rows written, and base rows deleted, since the last save started.
     pub held_rows: AtomicU64,
     pub held_deleted: AtomicU64,
-    /// Senders of admitted transactions a road's decode took, and those
-    /// dropped before any did.
-    pub senders_taken: AtomicU64,
-    pub senders_dropped: AtomicU64,
     /// Transactions roads rejected without running them, by reason, in the
     /// order of [`Rejection::ALL`].
     pub rejected: [AtomicU64; Rejection::ALL.len()],
     /// Transactions the canonical order left out of roads, by reason, in the
     /// order of [`Removal::ALL`].
     pub removed: [AtomicU64; Removal::ALL.len()],
-    /// Bytes on disk by store, and free and in all on the `--data` volume,
-    /// as last sampled.
-    pub disk: Mutex<Vec<(&'static str, u64)>>,
-    pub disk_free: AtomicU64,
-    pub disk_size: AtomicU64,
     /// CPU time of the process's threads by pool, as last sampled.
     pub thread_cpu: ThreadCpu,
     /// Seconds from creating each lane block to executing its road.
@@ -275,21 +256,14 @@ impl Metrics {
             execute_nanos: AtomicU64::new(0),
             saves: AtomicU64::new(0),
             save_nanos: AtomicU64::new(0),
-            repairs: AtomicU64::new(0),
             record_nanos: AtomicU64::new(0),
             record_roads: AtomicU64::new(0),
-            record_bytes: AtomicU64::new(0),
             record_syncs: AtomicU64::new(0),
             record_sync_nanos: AtomicU64::new(0),
             record_merge_nanos: AtomicU64::new(0),
             record_wait_nanos: AtomicU64::new(0),
             record_index_nanos: AtomicU64::new(0),
             history_unindexed_roads: AtomicU64::new(0),
-            history_index_tables: AtomicU64::new(0),
-            history_merge_keys: AtomicU64::new(0),
-            history_merge_late_roads: AtomicU64::new(0),
-            history_merges_late: AtomicU64::new(0),
-            history_prune_roads: AtomicU64::new(0),
             history_reads_kept: AtomicU64::new(0),
             history_reads_stored: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
@@ -307,21 +281,14 @@ impl Metrics {
             step_nanos: [const { AtomicU64::new(0) }; STEPS.len()],
             peer_switches: AtomicU64::new(0),
             app_qcs_queued: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
-            refuse_nanos: AtomicU64::new(0),
             txs: AtomicU64::new(0),
             gas: AtomicU64::new(0),
             held_rows: AtomicU64::new(0),
             held_deleted: AtomicU64::new(0),
-            senders_taken: AtomicU64::new(0),
-            senders_dropped: AtomicU64::new(0),
             rejected: [const { AtomicU64::new(0) }; Rejection::ALL.len()],
             removed: [const { AtomicU64::new(0) }; Removal::ALL.len()],
             seal_threads: AtomicU64::new(0),
             recover_threads: AtomicU64::new(0),
-            disk: Mutex::new(Vec::new()),
-            disk_free: AtomicU64::new(0),
-            disk_size: AtomicU64::new(0),
             thread_cpu: ThreadCpu::new(),
             execute_latency: Latency::new(),
             validator: OnceLock::new(),
@@ -350,11 +317,6 @@ impl Metrics {
         head != 0 && (fresh || at_tip) && served && next.saturating_sub(checked + 1) < keep
     }
 
-    /// Counts an admitted sender a road's decode took.
-    pub fn sender_taken(&self) {
-        self.senders_taken.fetch_add(1, Relaxed);
-    }
-
     /// Counts the transactions a road rejected without running them.
     pub fn rejected(&self, rejected: &[Rejected]) {
         for tx in rejected {
@@ -369,17 +331,6 @@ impl Metrics {
                 counter.fetch_add(count, Relaxed);
             }
         }
-    }
-
-    /// Counts an admitted sender dropped before a road's decode took it.
-    pub fn sender_dropped(&self) {
-        self.senders_dropped.fetch_add(1, Relaxed);
-    }
-
-    /// Counts a transaction submitted at `started` and refused.
-    pub fn refused(&self, started: Instant) {
-        self.refused.fetch_add(1, Relaxed);
-        Self::add_nanos(&self.refuse_nanos, started.elapsed());
     }
 
     fn render(&self) -> String {
@@ -455,7 +406,7 @@ impl Metrics {
                 "repairs_total",
                 "counter",
                 "Full repairs of a database on opening, after a crash without its saved allocator state.",
-                self.repairs.load(Relaxed) as f64,
+                seth_storage::METRICS.repairs.load(Relaxed) as f64,
             ),
             (
                 "record_seconds_total",
@@ -473,7 +424,7 @@ impl Metrics {
                 "record_bytes_total",
                 "counter",
                 "Encoded bytes of the roads recorded into the history.",
-                self.record_bytes.load(Relaxed) as f64,
+                seth_storage::METRICS.record_bytes.load(Relaxed) as f64,
             ),
             (
                 "record_syncs_total",
@@ -515,31 +466,31 @@ impl Metrics {
                 "history_index_tables",
                 "gauge",
                 "Index tables a lookup of a transaction reads.",
-                self.history_index_tables.load(Relaxed) as f64,
+                seth_storage::METRICS.history_index_tables.load(Relaxed) as f64,
             ),
             (
                 "history_merge_keys",
                 "gauge",
                 "Index keys the merges of index tables in progress have left to copy.",
-                self.history_merge_keys.load(Relaxed) as f64,
+                seth_storage::METRICS.history_merge_keys.load(Relaxed) as f64,
             ),
             (
                 "history_merge_late_roads",
                 "gauge",
                 "Roads the latest merge in progress is past the next of its tier being due.",
-                self.history_merge_late_roads.load(Relaxed) as f64,
+                seth_storage::METRICS.history_merge_late_roads.load(Relaxed) as f64,
             ),
             (
                 "history_merges_late_total",
                 "counter",
                 "Merges of index tables that finished after the next of their tier was due.",
-                self.history_merges_late.load(Relaxed) as f64,
+                seth_storage::METRICS.history_merges_late.load(Relaxed) as f64,
             ),
             (
                 "history_prune_roads",
                 "gauge",
                 "Roads before the kept ones the history still holds, dropped a few per road recorded.",
-                self.history_prune_roads.load(Relaxed) as f64,
+                seth_storage::METRICS.history_prune_roads.load(Relaxed) as f64,
             ),
             (
                 "history_reads_kept_total",
@@ -605,13 +556,13 @@ impl Metrics {
                 "refused_total",
                 "counter",
                 "Submitted transactions refused.",
-                self.refused.load(Relaxed) as f64,
+                seth_admission::METRICS.refused.load(Relaxed) as f64,
             ),
             (
                 "refuse_seconds_total",
                 "counter",
                 "Time from taking a submitted transaction, decoding included, to refusing it.",
-                seconds(&self.refuse_nanos),
+                seconds(&seth_admission::METRICS.refuse_nanos),
             ),
         ];
         let mut out = String::new();
@@ -650,8 +601,8 @@ impl Metrics {
              # TYPE seth_follow_admitted_senders_total counter\n\
              seth_follow_admitted_senders_total{{outcome=\"taken\"}} {}\n\
              seth_follow_admitted_senders_total{{outcome=\"dropped\"}} {}\n",
-            self.senders_taken.load(Relaxed),
-            self.senders_dropped.load(Relaxed),
+            seth_admission::METRICS.senders_taken.load(Relaxed),
+            seth_admission::METRICS.senders_dropped.load(Relaxed),
         )
     }
 
@@ -718,7 +669,10 @@ impl Metrics {
 
     /// The stores' bytes on disk and the `--data` volume's space, once sampled.
     fn disk_rows(&self) -> String {
-        let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        let disk = seth_storage::METRICS
+            .disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if disk.is_empty() {
             return String::new();
         }
@@ -729,7 +683,7 @@ impl Metrics {
         for (store, bytes) in disk.iter() {
             out += &format!("seth_follow_disk_bytes{{store=\"{store}\"}} {bytes}\n");
         }
-        let size = self.disk_size.load(Relaxed);
+        let size = seth_storage::METRICS.disk_size.load(Relaxed);
         if size > 0 {
             out += &format!(
                 "# HELP seth_follow_disk_free_bytes Bytes free to the follower on the --data volume.\n\
@@ -738,7 +692,7 @@ impl Metrics {
                  # HELP seth_follow_disk_size_bytes Bytes in all on the --data volume.\n\
                  # TYPE seth_follow_disk_size_bytes gauge\n\
                  seth_follow_disk_size_bytes {size}\n",
-                self.disk_free.load(Relaxed),
+                seth_storage::METRICS.disk_free.load(Relaxed),
             );
         }
         out
@@ -1411,7 +1365,7 @@ fn respond(
 
 /// Writes, every second, the messages and bytes this node has sent on each
 /// stream kind to `path`: one `kind messages bytes` line per kind in use.
-pub(super) fn write_wire_stats(path: &std::path::Path) {
+pub fn write_wire_stats(path: &std::path::Path) {
     loop {
         let rows: String = seth_p2p::mux::sent()
             .iter()

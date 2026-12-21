@@ -23,7 +23,8 @@ use redb::{
     Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, TableDefinition, TableError, TableHandle, UntypedTableHandle,
 };
-use seth_executor::{FlatState, Row, Rows, StateReadError, Visit, VisitError};
+use seth_engine::StateReadError;
+use seth_flat_state::{FlatState, Row, Rows, Visit, VisitError};
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;

@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-use seth_executor::Row;
+use seth_flat_state::Row;
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_giga::cursor::{cursor_base_fees, CURSOR_KEY, CURSOR_STORE};
@@ -317,7 +317,7 @@ pub mod tests {
     #[cfg(test)]
     use std::{env, fs};
 
-    use seth_executor::FlatState;
+    use seth_flat_state::FlatState;
     #[cfg(test)]
     use seth_giga::cursor::cursor_value;
     use seth_state_layout::flat::Write;

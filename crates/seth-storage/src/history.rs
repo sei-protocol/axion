@@ -3,7 +3,7 @@
 //! by transaction hash.
 
 use alloy_primitives::U256;
-use seth_executor::{Log, Receipt};
+use seth_engine::{Log, Receipt};
 use seth_giga::block::unix_nanos;
 
 use crate::storage::Result;

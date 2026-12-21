@@ -31,7 +31,7 @@ use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, Value};
 use seth_engine::{tx_gas_cap, EngineError, Env, Natives, PreState, StateReadError};
 use seth_evm_tx::{decode, Signed};
-use seth_executor::FlatState;
+use seth_flat_state::FlatState;
 #[cfg(feature = "pq")]
 use seth_pq_auth::mode::Mode;
 #[cfg(feature = "pq")]

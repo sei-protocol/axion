@@ -5,17 +5,16 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use rayon::prelude::*;
-use seth_engine::AccountChange;
+use seth_engine::{AccountChange, StateReadError};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 
-use super::{Absent, View};
-use crate::{BlockError, StateReadError, PARALLEL_WRITES};
+use crate::{Absent, FlatStateError, View, PARALLEL_WRITES};
 
-pub(crate) fn diff_writes(
+pub fn diff_writes(
     original: View<'_>,
     absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,
-) -> Result<Vec<flat::Write>, BlockError> {
+) -> Result<Vec<flat::Write>, FlatStateError> {
     let per_account = |(address, change): (&Address, &AccountChange)| {
         let mut writes = Vec::new();
         account_writes(original, absent, address, change, &mut writes).map(|()| writes)
@@ -48,7 +47,7 @@ fn account_writes(
     address: &Address,
     change: &AccountChange,
     writes: &mut Vec<flat::Write>,
-) -> Result<(), BlockError> {
+) -> Result<(), FlatStateError> {
     let addr = address.into_array();
     // Like FlatKV, only changed fields are merged into the stored row, so an
     // absent account's balance is stored only once it changes.
@@ -69,7 +68,7 @@ fn account_writes(
         } else if keccak256(&old_code) == info.code_hash {
             old_code.clone()
         } else {
-            return Err(BlockError::Internal(format!(
+            return Err(FlatStateError::Internal(format!(
                 "code for hash {} not found",
                 info.code_hash
             )));

@@ -4679,11 +4679,23 @@ dependencies = [
  "revm",
  "seth-engine",
  "seth-evm-tx",
- "seth-lthash",
+ "seth-flat-state",
  "seth-ordering",
  "seth-pq-auth",
  "seth-state-layout",
  "seth-types",
+]
+
+[[package]]
+name = "seth-flat-state"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "rayon",
+ "revm",
+ "seth-engine",
+ "seth-lthash",
+ "seth-state-layout",
 ]
 
 [[package]]
@@ -4848,7 +4860,7 @@ dependencies = [
  "serde_json",
  "seth-engine",
  "seth-evm-tx",
- "seth-executor",
+ "seth-flat-state",
  "seth-pq-auth",
  "tokio",
  "tower",
@@ -4896,7 +4908,8 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "seth-executor",
+ "seth-engine",
+ "seth-flat-state",
  "seth-giga",
  "seth-lthash",
  "seth-rpc",

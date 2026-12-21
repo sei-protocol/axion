@@ -131,6 +131,7 @@ The execution engine and the state store are behind interfaces, so you can repla
 | `seth-wal` | The append-only log a validator keeps of what it signed. |
 | `seth-giga` | Giga network rules: ordering, base fee, epochs and the app hash. |
 | `seth-executor` | Executes an ordered road against the state and builds receipts. |
+| `seth-flat-state` | In-memory FlatKV state, layered views, and LtHash commitments. |
 | `seth-engine` | The execution engine interface and the sequential engines. |
 | `seth-blockstm` | The Block-STM parallel engine. |
 | `seth-ordering` | SIP-6 canonical transaction order. |

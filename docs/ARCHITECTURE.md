@@ -14,6 +14,7 @@ This document describes Seth at commit `dd80706b` and compares it with seid at s
 | `seth-p2p` | Tendermint SecretConnection or, with `SETH_TRANSPORT=tls`, mutually authenticated TLS 1.3 on three sockets (control, bulk, sync); giga handshake, stream multiplexer, typed Giga RPCs, signature and QC verification. |
 | `seth-giga` | Network rules on top of the executor: block context, SIP-6 ordering, base fee, cursor and epoch rows, AppHash. |
 | `seth-executor` | Executes one ordered road against `FlatState`, builds receipts and the state hash. |
+| `seth-flat-state` | In-memory FlatKV state, layered views, and LtHash commitments. |
 | `seth-engine` | Engine interface and the `Sequential` reference engine (revm). |
 | `seth-blockstm` | Block-STM engine. Its result must equal `Sequential`. |
 | `seth-ordering` | SIP-6 canonical order of one cut. |

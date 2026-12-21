@@ -5,11 +5,12 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufWriter, Write as _};
+use std::io::{self, BufWriter, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use alloy_primitives::{keccak256, Address, TxKind, U256};
+use alloy_primitives::{keccak256, Address, TxKind, B256, U256};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rayon::prelude::*;
@@ -40,6 +41,16 @@ fn key_file(seed: &[u8; 32]) -> String {
 }
 
 pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
+    match flags.get("format").copied().unwrap_or("local") {
+        "local" => write_local(flags),
+        "chart" => write_chart(flags),
+        other => Err(format!(
+            "--format {other} is not valid (use local or chart)"
+        )),
+    }
+}
+
+fn write_local(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let dir: String = flag(flags, "dir")?;
     let dir = Path::new(&dir);
     let validators: u64 = flag(flags, "validators")?;
@@ -161,6 +172,240 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         costs["seeded_accounts"] = true.into();
     }
     fs::write(dir.join("calibration.json"), costs.to_string()).map_err(io)
+}
+
+const RESERVED_EVM_CHAIN_IDS: [u64; 4] = [1328, 1329, 713_715, 713_794];
+const DEFAULT_FUNDER_BALANCE: &str = "0x1000000000000000000000000";
+
+fn chart_seed(master: &[u8; 32], kind: &[u8], index: u64) -> [u8; 32] {
+    keccak256([&master[..], kind, &index.to_be_bytes()].concat()).0
+}
+
+fn random_master_seed() -> Result<[u8; 32], String> {
+    let mut seed = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map_err(|e| format!("reading /dev/urandom: {e}"))?;
+    Ok(seed)
+}
+
+fn parse_master_seed(hex_seed: &str) -> Result<[u8; 32], String> {
+    let raw = hex_seed.strip_prefix("0x").unwrap_or(hex_seed);
+    let bytes = hex::decode(raw).map_err(|_| "--seed must be 64 hex characters".to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| "--seed must be 64 hex characters".to_string())
+}
+
+fn parse_funder_balance(raw: &str) -> Result<String, String> {
+    let hex_part = raw
+        .strip_prefix("0x")
+        .ok_or_else(|| "--funder-balance must be a 0x-prefixed hex integer".to_string())?;
+    let val = U256::from_str_radix(hex_part, 16)
+        .map_err(|_| "--funder-balance must be a 0x-prefixed hex integer".to_string())?;
+    if val.is_zero() {
+        return Err("--funder-balance must be positive".into());
+    }
+    Ok(format!("{val:#x}"))
+}
+
+fn write_secret(path: &Path, content: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(content)
+}
+
+fn write_chart(flags: &HashMap<&str, &str>) -> Result<(), String> {
+    for forbidden in ["accounts", "account-seed", "account-shards", "base-port"] {
+        if flags.contains_key(forbidden) {
+            return Err(format!(
+                "--{forbidden} is not used with --format chart (chart deployments create senders at setup)"
+            ));
+        }
+    }
+    let dir_str: String = flag(flags, "dir")?;
+    let dir = Path::new(&dir_str);
+    let validators: u64 = flag(flags, "validators")?;
+    let limit = seth_p2p::giga::SHAKE_MEMBERS as u64;
+    if validators == 0 || validators > limit {
+        return Err(format!(
+            "--validators must be between 1 and {limit} for chart deployments"
+        ));
+    }
+    let chain_id: String = flag(flags, "chain-id")?;
+    if chain_id.is_empty()
+        || chain_id.len() > 64
+        || !chain_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("--chain-id must be 1..=64 ASCII [A-Za-z0-9._-] characters".into());
+    }
+    let evm_chain_id: u64 = flag(flags, "evm-chain-id")?;
+    if evm_chain_id == 0 || RESERVED_EVM_CHAIN_IDS.contains(&evm_chain_id) {
+        return Err(format!(
+            "--evm-chain-id {evm_chain_id} is zero or reserved (1328, 1329, 713715, 713794)"
+        ));
+    }
+    let (auth, auth_name) = auth(flags, None)?;
+    let consensus = flags.get("consensus").copied().unwrap_or(match auth {
+        Auth::Classical => "classical",
+        Auth::Pq(_) => "mldsa65",
+    });
+    let scheme = match consensus {
+        "classical" => None,
+        name => {
+            Some(Scheme::parse(name).ok_or_else(|| format!("--consensus {name} is not valid"))?)
+        }
+    };
+    if scheme.is_some() != matches!(auth, Auth::Pq(_)) {
+        return Err("Seth PQ requires both PQ accounts and a PQ committee".into());
+    }
+    let fallback = flags
+        .get("fallback-epoch")
+        .map(|_| flag::<u64>(flags, "fallback-epoch"))
+        .transpose()?;
+    if fallback.is_some()
+        && (fallback == Some(0) || matches!(scheme, None | Some(Scheme::Shake192f)))
+    {
+        return Err("--fallback-epoch requires ML-DSA consensus and a positive epoch".into());
+    }
+    let funder_balance = match flags.get("funder-balance").copied() {
+        Some(raw) => parse_funder_balance(raw)?,
+        None => DEFAULT_FUNDER_BALANCE.to_string(),
+    };
+    let master = match flags.get("seed").copied() {
+        Some(hex_seed) => parse_master_seed(hex_seed)?,
+        None => random_master_seed()?,
+    };
+
+    let io = |e: io::Error| e.to_string();
+    fs::create_dir_all(dir).map_err(io)?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let genesis_time = rfc3339(now);
+    let genesis = json!({
+        "chain_id": chain_id,
+        "initial_height": "1",
+        "genesis_time": genesis_time,
+        "consensus_params": {"block": {"max_gas": "1000000000000", "max_gas_wanted": "-1"}},
+    });
+    fs::write(
+        dir.join("genesis.json"),
+        serde_json::to_string_pretty(&genesis).expect("serializes") + "\n",
+    )
+    .map_err(io)?;
+
+    let funder_seed = chart_seed(&master, b"funder", 0);
+    let funder = Account::from_seed(B256::from(funder_seed), auth);
+    let funder_dir = dir.join("funder");
+    fs::create_dir_all(&funder_dir).map_err(io)?;
+    write_secret(&funder_dir.join("key"), hex::encode(funder_seed).as_bytes()).map_err(io)?;
+    fs::write(
+        funder_dir.join("address"),
+        format!("{:#x}\n", funder.address),
+    )
+    .map_err(io)?;
+
+    let mut yaml = String::new();
+    writeln!(yaml, "chain:").unwrap();
+    writeln!(yaml, "  id: \"{chain_id}\"").unwrap();
+    writeln!(yaml, "  evmChainId: {evm_chain_id}").unwrap();
+    writeln!(yaml, "  genesisTime: \"{genesis_time}\"").unwrap();
+    writeln!(yaml, "  evmAlloc:").unwrap();
+    writeln!(yaml, "    \"{:#x}\": \"{funder_balance}\"", funder.address).unwrap();
+    writeln!(yaml, "validators:").unwrap();
+
+    for i in 0..validators {
+        let val_seed = chart_seed(&master, b"validator", i);
+        let node_seed = chart_seed(&master, b"node", i);
+        let key_dir = dir.join("keys").join(format!("validator-{i}"));
+        fs::create_dir_all(&key_dir).map_err(io)?;
+        write_secret(
+            &key_dir.join("priv_validator_key.json"),
+            key_file(&val_seed).as_bytes(),
+        )
+        .map_err(io)?;
+        write_secret(
+            &key_dir.join("node_key.json"),
+            key_file(&node_seed).as_bytes(),
+        )
+        .map_err(io)?;
+
+        let node_pub = hex::encode(seth_p2p::ed25519::public(&node_seed));
+        let val_pub = hex::encode(seth_p2p::ed25519::public(&val_seed));
+        writeln!(yaml, "  - nodePubKey: \"node:ed25519:public:{node_pub}\"").unwrap();
+        writeln!(
+            yaml,
+            "    validatorPubKey: \"validator:ed25519:public:{val_pub}\""
+        )
+        .unwrap();
+
+        if let Some(scheme) = scheme {
+            let root_seed = chart_seed(&master, b"root", i);
+            let offline_dir = dir.join("offline").join(format!("validator-{i}"));
+            fs::create_dir_all(&offline_dir).map_err(io)?;
+            write_secret(
+                &offline_dir.join("pq_root_seed.hex"),
+                format!("{}\n", hex::encode(root_seed)).as_bytes(),
+            )
+            .map_err(io)?;
+
+            let root = root::Key::from_seed(&root_seed);
+            let cert = |s| hex::encode(Cert::issue(&root, &val_seed, s, 0).encode());
+            let mut certs = vec![cert(scheme)];
+            if scheme != Scheme::Shake192f {
+                certs.push(cert(Scheme::Shake192f));
+            }
+            writeln!(yaml, "    pqRootKey: \"{}\"", hex::encode(root.public())).unwrap();
+            writeln!(yaml, "    pqHotCert:").unwrap();
+            for c in certs {
+                writeln!(yaml, "      - \"{c}\"").unwrap();
+            }
+        }
+    }
+
+    if let Some((alg, pk)) = funder.public() {
+        let mut allowed = vec!["mldsa65", "shake192f"];
+        if !allowed.contains(&auth_name) {
+            allowed.push(auth_name);
+        }
+        writeln!(yaml, "pq:").unwrap();
+        writeln!(yaml, "  enabled: true").unwrap();
+        writeln!(yaml, "  consensus: \"{consensus}\"").unwrap();
+        writeln!(yaml, "  hBatch: 0").unwrap();
+        writeln!(yaml, "  allowedAlgorithms:").unwrap();
+        for name in allowed {
+            writeln!(yaml, "    - \"{name}\"").unwrap();
+        }
+        if let Some(epoch) = fallback {
+            writeln!(yaml, "  consensusSchedule:").unwrap();
+            writeln!(yaml, "    - [{epoch}, \"shake192f\"]").unwrap();
+        }
+        let binding = Binding {
+            alg,
+            transition_mode: SOLO,
+            migration_nonce: 0,
+            activate_height: 0,
+            key_hash: keccak256(&pk).0,
+        };
+        writeln!(yaml, "  registryStorage:").unwrap();
+        for (slot, value) in binding.words(funder.address, &pk, None) {
+            writeln!(yaml, "    \"{slot:#066x}\": \"{value:#066x}\"").unwrap();
+        }
+    }
+
+    fs::write(dir.join("values.yaml"), yaml).map_err(io)
 }
 
 fn write_autobahn(
@@ -447,6 +692,174 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             public
+        );
+    }
+
+    #[test]
+    fn chart_mode_validates_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = HashMap::from([
+            ("format", "chart"),
+            ("dir", dir.path().to_str().unwrap()),
+            ("validators", "4"),
+            ("chain-id", "seth-bench-0"),
+            ("evm-chain-id", "713799"),
+            ("auth", "classical"),
+        ]);
+
+        let mut bad = base.clone();
+        bad.insert("accounts", "10");
+        assert!(write(&bad).unwrap_err().contains("--accounts"));
+
+        let mut bad = base.clone();
+        bad.insert("validators", "41");
+        assert!(write(&bad).unwrap_err().contains("--validators"));
+
+        let mut bad = base.clone();
+        bad.insert("evm-chain-id", "713715");
+        assert!(write(&bad).unwrap_err().contains("reserved"));
+
+        let mut bad = base.clone();
+        bad.insert("chain-id", "bad chain!");
+        assert!(write(&bad).unwrap_err().contains("--chain-id"));
+
+        let mut bad = base.clone();
+        bad.insert("format", "other");
+        assert!(write(&bad).unwrap_err().contains("--format"));
+    }
+
+    #[test]
+    fn chart_mode_generates_classical_deployment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let flags = HashMap::from([
+            ("format", "chart"),
+            ("dir", dir.path().to_str().unwrap()),
+            ("validators", "2"),
+            ("chain-id", "seth-classical-0"),
+            ("evm-chain-id", "713799"),
+            ("auth", "classical"),
+            (
+                "seed",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        ]);
+        write(&flags).unwrap();
+
+        let genesis: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("genesis.json")).unwrap()).unwrap();
+        assert_eq!(genesis["chain_id"], "seth-classical-0");
+        assert_eq!(genesis["initial_height"], "1");
+
+        let values = fs::read_to_string(dir.path().join("values.yaml")).unwrap();
+        assert!(values.contains("evmChainId: 713799"));
+        assert!(!values.contains("\npq:\n"));
+        assert!(!values.contains("pqRootKey"));
+        assert!(!dir.path().join("offline").exists());
+
+        for i in 0..2 {
+            for name in ["node_key.json", "priv_validator_key.json"] {
+                let p = dir
+                    .path()
+                    .join("keys")
+                    .join(format!("validator-{i}"))
+                    .join(name);
+                assert!(p.is_file());
+                assert_eq!(
+                    fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        let funder_key = dir.path().join("funder").join("key");
+        assert_eq!(
+            fs::metadata(&funder_key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&funder_key).unwrap().len(), 64);
+        let funder_addr = fs::read_to_string(dir.path().join("funder").join("address"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(values.contains(&format!("\"{funder_addr}\": \"{DEFAULT_FUNDER_BALANCE}\"")));
+    }
+
+    #[test]
+    fn chart_mode_generates_pq_deployment_with_offline_roots_and_bound_funder() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let flags = HashMap::from([
+            ("format", "chart"),
+            ("dir", dir.path().to_str().unwrap()),
+            ("validators", "2"),
+            ("chain-id", "seth-pq-0"),
+            ("evm-chain-id", "713800"),
+            ("auth", "mldsa44"),
+            ("consensus", "mldsa65"),
+            ("fallback-epoch", "10"),
+            (
+                "seed",
+                "2222222222222222222222222222222222222222222222222222222222222222",
+            ),
+        ]);
+        write(&flags).unwrap();
+
+        let values = fs::read_to_string(dir.path().join("values.yaml")).unwrap();
+        assert!(values.contains("pq:\n  enabled: true\n  consensus: \"mldsa65\""));
+        assert!(values.contains("    - \"mldsa44\"\n"));
+        assert!(values.contains("  consensusSchedule:\n    - [10, \"shake192f\"]"));
+        assert!(values.contains("pqRootKey:"));
+        assert!(values.contains("pqHotCert:"));
+        assert!(fs::metadata(dir.path().join("genesis.json")).unwrap().len() < 1024);
+
+        for i in 0..2 {
+            let root_path = dir
+                .path()
+                .join("offline")
+                .join(format!("validator-{i}"))
+                .join("pq_root_seed.hex");
+            assert_eq!(
+                fs::metadata(&root_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let root_seed = fs::read_to_string(&root_path).unwrap();
+            assert!(!values.contains(root_seed.trim()));
+        }
+
+        // Verify registryStorage decodes back to the funder's exact ML-DSA-44 binding.
+        let mut storage = HashMap::<U256, U256>::new();
+        let mut in_storage = false;
+        for line in values.lines() {
+            if line == "  registryStorage:" {
+                in_storage = true;
+                continue;
+            }
+            if in_storage {
+                let Some((k, v)) = line.trim().split_once(": ") else {
+                    break;
+                };
+                let k = U256::from_str_radix(k.trim_matches('"').strip_prefix("0x").unwrap(), 16)
+                    .unwrap();
+                let v = U256::from_str_radix(v.trim_matches('"').strip_prefix("0x").unwrap(), 16)
+                    .unwrap();
+                storage.insert(k, v);
+            }
+        }
+        let funder_seed_hex = fs::read_to_string(dir.path().join("funder").join("key")).unwrap();
+        let funder_seed: [u8; 32] = hex::decode(funder_seed_hex.trim())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let funder = Account::from_seed(B256::from(funder_seed), Auth::Pq(ML_DSA_44));
+        let (alg, pk) = funder.public().unwrap();
+        let slot = |s: U256| Ok::<_, Infallible>(storage.get(&s).copied().unwrap_or(U256::ZERO));
+        let binding = Binding::read(funder.address, slot).unwrap().unwrap();
+        assert_eq!(binding.alg, alg);
+        assert_eq!(
+            binding.stored_key(funder.address, slot).unwrap().unwrap(),
+            pk
         );
     }
 }

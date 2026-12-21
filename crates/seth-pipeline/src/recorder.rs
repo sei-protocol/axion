@@ -786,4 +786,55 @@ mod tests {
         assert!(recorder.wait_recorded_until(deadline).unwrap());
         drop(let_go);
     }
+
+    /// Left alone with no new roads, the recorder keeps stepping `merge` until
+    /// `history.merge` reports no merges left.
+    #[test]
+    fn finishes_merges_while_idle() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct PendingMerges {
+            remaining: AtomicUsize,
+            calls: AtomicUsize,
+        }
+        impl History for PendingMerges {
+            fn record(&self, _: &[Arc<Road>], _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn merge(&self, _: u64) -> Result<bool> {
+                self.calls.fetch_add(1, SeqCst);
+                Ok(self
+                    .remaining
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok())
+            }
+            fn road(&self, _: u64) -> Result<Option<Road>> {
+                Ok(None)
+            }
+            fn road_by_hash(&self, _: &[u8; 32]) -> Result<Option<Road>> {
+                Ok(None)
+            }
+            fn first(&self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+            fn tx(&self, _: &[u8; 32], _: u64) -> Result<Option<(u64, usize)>> {
+                Ok(None)
+            }
+            fn sync(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let history = Arc::new(PendingMerges {
+            remaining: AtomicUsize::new(3),
+            calls: AtomicUsize::new(0),
+        });
+        let recorder = Recorder::spawn(history.clone(), true);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while history.calls.load(SeqCst) < 4 {
+            assert!(Instant::now() < deadline, "merges left");
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(recorder);
+        assert_eq!(history.remaining.load(SeqCst), 0);
+        assert_eq!(history.calls.load(SeqCst), 4);
+    }
 }

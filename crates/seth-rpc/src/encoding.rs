@@ -17,10 +17,8 @@ use revm::context::result::ExecutionResult;
 use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
 use serde_json::{json, Value};
-use seth_engine::{EngineError, StateReadError};
+use seth_engine::{EngineError, Log, Receipt, StateReadError};
 use seth_evm_tx::{decode_with, DecodedTx, Path, TxError};
-#[cfg(feature = "pq")]
-use seth_executor::Receipt;
 #[cfg(feature = "pq")]
 use seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE;
 
@@ -315,12 +313,7 @@ fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
     Ok(AccessList(items.collect::<Result<_, _>>()?))
 }
 
-pub(crate) fn log_json(
-    block: &Block,
-    tx_index: usize,
-    log_index: usize,
-    log: &seth_executor::Log,
-) -> Value {
+pub(crate) fn log_json(block: &Block, tx_index: usize, log_index: usize, log: &Log) -> Value {
     json!({
         "address": data(&log.address),
         "topics": log.topics.iter().map(|topic| data(topic)).collect::<Vec<_>>(),
@@ -334,7 +327,7 @@ pub(crate) fn log_json(
     })
 }
 
-fn root(block: &Block, item: impl Fn(&seth_executor::Receipt) -> Vec<u8>) -> B256 {
+fn root(block: &Block, item: impl Fn(&Receipt) -> Vec<u8>) -> B256 {
     if block.receipts.is_empty() {
         EMPTY_ROOT
     } else {

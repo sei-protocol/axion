@@ -300,8 +300,12 @@ impl Chain for Node {
         &self.state
     }
 
-    fn chain(&self) -> &ChainSpec {
-        &self.chain
+    fn chain_id(&self) -> u64 {
+        self.chain.chain_id
+    }
+
+    fn spec(&self) -> SpecId {
+        self.chain.spec
     }
 
     /// Admits a raw transaction to the mempool and returns its hash.

@@ -625,8 +625,11 @@ struct Routed {
 }
 
 impl seth_rpc::Chain for Routed {
-    fn chain(&self) -> &seth_executor::ChainSpec {
-        self.node.chain()
+    fn chain_id(&self) -> u64 {
+        self.node.chain_id()
+    }
+    fn spec(&self) -> seth_executor::SpecId {
+        self.node.spec()
     }
     fn gas_limit(&self) -> u64 {
         self.node.gas_limit()

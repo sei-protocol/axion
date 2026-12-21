@@ -317,7 +317,7 @@ impl Matcher {
         Ok(Self { addresses, topics })
     }
 
-    fn matches(&self, log: &seth_executor::Log) -> bool {
+    fn matches(&self, log: &seth_engine::Log) -> bool {
         let address_matches = self
             .addresses
             .as_ref()

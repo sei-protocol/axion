@@ -12,9 +12,8 @@ use seth_engine::{
     effective_gas_price, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState, Sequential,
 };
 use seth_evm_tx::{check_chain_id, decode_with, TxError};
-pub use seth_sip5::registry::ParameterWords as RegistryParameterWords;
-pub use seth_sip5::REGISTRY;
 use seth_state_layout::flat;
+pub use seth_state_layout::registry::{ParameterWords as RegistryParameterWords, REGISTRY};
 use seth_types::{BlockContext, OrderedBlock};
 
 #[cfg(feature = "pq")]

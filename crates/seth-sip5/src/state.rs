@@ -11,10 +11,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
 
-use crate::registry::{
-    ParameterWords, ADMIN, ALLOWED, DEPRECATE_NOTICE, DEPRECATIONS, MAX_AUTH_BYTES, MAX_PROBES,
+use seth_state_layout::registry::{
+    ParameterWords, ADMIN, ALLOWED, DEPRECATE_NOTICE, DEPRECATIONS, DEPRECATION_SLOTS,
+    MAX_AUTH_BYTES, MAX_PROBES,
 };
+
 use crate::{lengths, scheme, ML_DSA_65, NO_CUTOFF, SCHEMES, SLH_DSA_SHAKE_192F};
+
+const _: () = {
+    assert!(DEPRECATION_SLOTS.len() == SCHEMES.len());
+    let mut i = 0;
+    while i < SCHEMES.len() {
+        assert!(DEPRECATION_SLOTS[i] == DEPRECATIONS + SCHEMES[i].id as u64);
+        i += 1;
+    }
+};
 
 /// The algorithms this client implements, the only ones governance can allow.
 pub fn implemented() -> impl Iterator<Item = u8> {

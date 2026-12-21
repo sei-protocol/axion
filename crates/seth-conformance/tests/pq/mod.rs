@@ -159,9 +159,18 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
     params.admin = admin;
     let mut words = Vec::new();
     let mut data = Vec::new();
+    let mut value = U256::ZERO;
     match input["kind"].as_str() {
         Some("grant") => {
-            data.push(GRANT);
+            if !input["value"].is_null() {
+                value = U256::from_be_bytes(fixed_hex::<32>(&input["value"], "call value")?);
+                data = hex_value(&input["call_data"])?;
+                matches(!value.is_zero() && !valid, "grant with value validity")?;
+                matches(data.first() == Some(&GRANT), "grant call prefix")?;
+                grant_words(1, &data[1..]).ok_or("invalid grant terms")?;
+            } else {
+                data.push(GRANT);
+            }
             if valid {
                 let mut terms = [0; 101];
                 terms[19] = 1;
@@ -204,12 +213,20 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
             .iter()
             .map(|&b| if b == 0 { 4 } else { 16 })
             .sum::<u64>();
-    let result = execute_registry_call(admin, words, data, U256::ZERO)?;
-    let have = result.tx_gas_used();
-    matches(result.is_success() == valid, "registry call validity")?;
-    Ok(json!(have
+    let result = execute_registry_call(admin, words, data, value)?;
+    let gas_over_intrinsic = result
+        .tx_gas_used()
         .checked_sub(intrinsic)
-        .ok_or("gas below intrinsic")?))
+        .ok_or("gas below intrinsic")?;
+    if !value.is_zero() {
+        matches(
+            matches!(result, ExecutionResult::Revert { .. }),
+            "grant revert",
+        )?;
+        return Ok(json!({"result": "revert", "gas_over_intrinsic": gas_over_intrinsic}));
+    }
+    matches(result.is_success() == valid, "registry call validity")?;
+    Ok(json!(gas_over_intrinsic))
 }
 
 fn execute_registry_call(
@@ -513,15 +530,6 @@ fn registry(compute: &str, input: &Value) -> Result<Value, String> {
             let terms = hex_value(&input["terms"])?;
             grant_words(1, &terms).ok_or("invalid grant call")?;
             return Ok(json!(hex::encode([&[GRANT], terms.as_slice()].concat())));
-        }
-        "grant_value" => {
-            let data = hex_value(&input["call_data"])?;
-            let value = U256::from_be_bytes(fixed_hex::<32>(&input["value"], "call value")?);
-            return match grant_value(data, value)? {
-                ExecutionResult::Success { .. } => Ok(json!("grant")),
-                ExecutionResult::Revert { .. } => Ok(json!("revert")),
-                ExecutionResult::Halt { .. } => Err("grant call halted".into()),
-            };
         }
         "registry_call" => {
             let raw = hex_value(&input["call_data"])?;

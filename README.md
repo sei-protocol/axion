@@ -224,7 +224,7 @@ The tests use the [Sei specification](https://github.com/sei-protocol/specs) rev
 
 ```sh
 export SPECS_DIR=$(mktemp -d)
-git -C ../specs archive 89683db3482747e3515b0c8f0b8d4b93eb500026 vectors | tar -x -C "$SPECS_DIR"
+git -C ../specs archive ff9aa16d00e0db759ef73b7618a409d1f986f11a vectors | tar -x -C "$SPECS_DIR"
 cargo test --workspace
 scripts/conformance.sh --features pq
 ```

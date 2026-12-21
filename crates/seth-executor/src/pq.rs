@@ -385,6 +385,7 @@ fn grant(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Done {
     for offset in [1, 3, 2] {
         state.storage(REGISTRY, base + U256::from(offset));
     }
+    require(call.value.is_zero(), "grant takes no value")?;
     require(state.code(call.caller).is_empty(), "sender has code")?;
     let version = u32::from_be_bytes(head[..4].try_into().unwrap())
         .checked_add(1)

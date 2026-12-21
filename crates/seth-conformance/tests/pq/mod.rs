@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use alloy_primitives::{keccak256, Address, TxKind, B256, U256};
-use revm::context::TxEnv;
+use revm::context::{result::ExecutionResult, TxEnv};
 use serde_json::{json, Value};
 use seth_engine::{Env, NoNatives, SpecId};
 use seth_executor::{
@@ -18,6 +18,7 @@ use seth_pq_auth::{
     },
     REGISTRY, SOLO,
 };
+use seth_state_layout::{balance_key, flat::Write};
 
 use super::{fixed_hex, hex_value, u64_of};
 
@@ -198,6 +199,25 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
         _ => return Err("unknown registry call kind".into()),
     }
     words.extend(params.words());
+    let intrinsic = 21_000
+        + data
+            .iter()
+            .map(|&b| if b == 0 { 4 } else { 16 })
+            .sum::<u64>();
+    let result = execute_registry_call(admin, words, data, U256::ZERO)?;
+    let have = result.tx_gas_used();
+    matches(result.is_success() == valid, "registry call validity")?;
+    Ok(json!(have
+        .checked_sub(intrinsic)
+        .ok_or("gas below intrinsic")?))
+}
+
+fn execute_registry_call(
+    caller: Address,
+    words: Vec<(U256, U256)>,
+    data: Vec<u8>,
+    value: U256,
+) -> Result<ExecutionResult, String> {
     let env = Env {
         chain_id: 1,
         spec: SpecId::AMSTERDAM,
@@ -212,7 +232,7 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
         epoch: None,
         closing_epoch: None,
     };
-    let state = FlatState::with_account(
+    let mut state = FlatState::with_account(
         0,
         REGISTRY.into_array(),
         U256::ZERO,
@@ -223,29 +243,52 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
             .map(|(slot, word)| (slot.to_be_bytes(), word.to_be_bytes())),
     )
     .map_err(|err| err.to_string())?;
-    let intrinsic = 21_000
-        + data
-            .iter()
-            .map(|&b| if b == 0 { 4 } else { 16 })
-            .sum::<u64>();
-    let result = seth_engine::call(
+    if !value.is_zero() {
+        state
+            .apply(
+                0,
+                &[Write {
+                    key: balance_key(caller.as_ref()).to_vec(),
+                    value: Some(value.to_be_bytes::<32>().to_vec()),
+                }],
+            )
+            .map_err(|err| err.to_string())?;
+    }
+    seth_engine::call(
         &env,
         &state,
         &Registry::new(&NoNatives, true),
         TxEnv {
-            caller: admin,
+            caller,
             kind: TxKind::Call(REGISTRY),
             data: data.into(),
+            value,
             gas_limit: 1_000_000,
             ..TxEnv::default()
         },
     )
-    .map_err(|err| err.to_string())?;
-    let have = result.tx_gas_used();
-    matches(result.is_success() == valid, "registry call validity")?;
-    Ok(json!(have
-        .checked_sub(intrinsic)
-        .ok_or("gas below intrinsic")?))
+    .map_err(|err| err.to_string())
+}
+
+fn grant_value(data: Vec<u8>, value: U256) -> Result<ExecutionResult, String> {
+    execute_registry_call(
+        Address::with_last_byte(1),
+        Params::genesis(0, 0).words(),
+        data,
+        value,
+    )
+}
+
+#[test]
+fn grant_call_requires_zero_value() {
+    let mut data = vec![0; 102];
+    data[0] = GRANT;
+    data[20] = 1;
+    assert!(grant_value(data.clone(), U256::ZERO).unwrap().is_success());
+    assert!(matches!(
+        grant_value(data, U256::ONE).unwrap(),
+        ExecutionResult::Revert { .. }
+    ));
 }
 
 fn binding_status(input: &Value, output: &Value) -> Result<(), String> {
@@ -470,6 +513,15 @@ fn registry(compute: &str, input: &Value) -> Result<Value, String> {
             let terms = hex_value(&input["terms"])?;
             grant_words(1, &terms).ok_or("invalid grant call")?;
             return Ok(json!(hex::encode([&[GRANT], terms.as_slice()].concat())));
+        }
+        "grant_value" => {
+            let data = hex_value(&input["call_data"])?;
+            let value = U256::from_be_bytes(fixed_hex::<32>(&input["value"], "call value")?);
+            return match grant_value(data, value)? {
+                ExecutionResult::Success { .. } => Ok(json!("grant")),
+                ExecutionResult::Revert { .. } => Ok(json!("revert")),
+                ExecutionResult::Halt { .. } => Err("grant call halted".into()),
+            };
         }
         "registry_call" => {
             let raw = hex_value(&input["call_data"])?;

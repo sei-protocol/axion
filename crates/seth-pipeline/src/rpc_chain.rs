@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use seth_engine::{Natives, NoNatives};
-use seth_executor::{ChainSpec, FlatState, StateReadError};
+use seth_engine::{Natives, NoNatives, SpecId, StateReadError};
+use seth_executor::FlatState;
 use seth_rpc::{Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup};
 use tracing::error;
 
@@ -23,8 +23,12 @@ use crate::recorder::Recorder;
 /// The follower serves what it executed. As a committee member it puts the
 /// transactions sent to it on its own lane; otherwise it takes none.
 impl seth_rpc::Chain for Chain {
-    fn chain(&self) -> &ChainSpec {
-        &self.network.evm
+    fn chain_id(&self) -> u64 {
+        self.network.evm.chain_id
+    }
+
+    fn spec(&self) -> SpecId {
+        self.network.evm.spec
     }
 
     fn gas_limit(&self) -> u64 {

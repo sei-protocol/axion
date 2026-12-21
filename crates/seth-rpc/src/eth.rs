@@ -7,8 +7,10 @@
 //! if the head moves, they take a `FlatState` snapshot under the read lock
 //! when it has a base and at most `SNAPSHOT_ROWS` held rows, falling back to
 //! holding the chain read lock for the run otherwise. The chain lock is never
-//! taken while holding the `owners` or `receipts` mutexes, and history reads
-//! release the chain lock before awaiting the history pool.
+//! taken while holding the `owners` or `receipts` mutexes. Deferred `Lookup`
+//! history reads release the chain lock before awaiting the history pool;
+//! `transaction_by_hash` and `raw_transaction_by_hash` call
+//! `Chain::transaction` while holding the read lock.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -167,8 +169,8 @@ fn head_env(chain: &dyn Chain) -> Env {
             (B256::from(block.parent_hash), B256::from(block.mix_hash))
         });
     Env {
-        chain_id: chain.chain().chain_id,
-        spec: chain.chain().spec,
+        chain_id: chain.chain_id(),
+        spec: chain.spec(),
         number: head.number,
         timestamp: head.timestamp,
         time_nanos: head.time_nanos,
@@ -302,9 +304,9 @@ pub(crate) fn register<C: Chain>(
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
         ("net_version", |node, _| {
-            Ok(json!(node.chain().chain_id.to_string()))
+            Ok(json!(node.chain_id().to_string()))
         }),
-        ("eth_chainId", |node, _| Ok(quantity(node.chain().chain_id))),
+        ("eth_chainId", |node, _| Ok(quantity(node.chain_id()))),
         ("eth_blockNumber", |node, _| {
             Ok(quantity(node.head().number))
         }),
@@ -1022,7 +1024,7 @@ pub(crate) fn estimate_gas<C: Chain>(
         head_state(&*chain, args.get(1))?;
         let mut base = call_tx(&*chain, arg(args, 0)?)?;
         // Like go-ethereum under Osaka, estimate only gas a transaction may declare.
-        base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.chain().spec));
+        base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.spec()));
         let balance = match balances.get(&base.caller) {
             Some(&balance) => balance,
             None => balance(&*chain, base.caller).map_err(state_failed)?,

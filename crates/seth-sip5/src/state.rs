@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
 
+use crate::registry::{
+    ParameterWords, ADMIN, ALLOWED, DEPRECATE_NOTICE, DEPRECATIONS, MAX_AUTH_BYTES, MAX_PROBES,
+};
 use crate::{lengths, scheme, ML_DSA_65, NO_CUTOFF, SCHEMES, SLH_DSA_SHAKE_192F};
 
 /// The algorithms this client implements, the only ones governance can allow.
@@ -18,17 +21,10 @@ pub fn implemented() -> impl Iterator<Item = u8> {
     SCHEMES.iter().map(|scheme| scheme.id)
 }
 
-const DEPRECATE_NOTICE: u64 = 3;
-const MAX_AUTH_BYTES: u64 = 4;
-
 /// `MaxPQAuthBytesPerBlock` at genesis: 64 MiB, which must hold a binding's
 /// three signatures of the longest scheme or no block could take one.
 const GENESIS_AUTH_BYTES: u64 = 64 << 20;
 const _: () = assert!(GENESIS_AUTH_BYTES >= 3 * crate::MAX_SIGNATURE as u64);
-const MAX_PROBES: u64 = 5;
-const ADMIN: u64 = 6;
-const ALLOWED: u64 = 7;
-const DEPRECATIONS: u64 = 0x100;
 
 pub const GRANT: u8 = 0xe0;
 
@@ -127,33 +123,27 @@ impl Params {
     }
 
     /// Reads the parameters; a registry never written is [`Self::inactive`].
-    pub fn read<E>(mut slot: impl FnMut(U256) -> Result<U256, E>) -> Result<Self, E> {
-        let mut word = |n: u64| slot(U256::from(n));
+    pub fn read<E>(slot: impl FnMut(U256) -> Result<U256, E>) -> Result<Self, E> {
+        let words = ParameterWords::read(slot)?;
+        if !words.active() {
+            return Ok(Self::inactive());
+        }
         let mut params = Self {
             h_reg: 0,
             h_q: 0,
             cutoff_notice: 0,
-            deprecate_notice: word(DEPRECATE_NOTICE)?.saturating_to(),
-            max_auth_bytes_per_block: word(MAX_AUTH_BYTES)?.saturating_to(),
-            max_create_probes: word(MAX_PROBES)?.saturating_to(),
-            admin: Address::from_word(word(ADMIN)?.into()),
-            allowed: word(ALLOWED)?.saturating_to(),
+            deprecate_notice: words.deprecate_notice.saturating_to(),
+            max_auth_bytes_per_block: words.max_auth_bytes.saturating_to(),
+            max_create_probes: words.max_probes.saturating_to(),
+            admin: words.admin,
+            allowed: words.allowed.saturating_to(),
             deprecations: BTreeMap::new(),
         };
-        for alg in implemented() {
-            let dep = word(DEPRECATIONS + u64::from(alg))?.saturating_to::<u64>();
+        for (alg, word) in implemented().zip(words.deprecations) {
+            let dep = word.saturating_to::<u64>();
             if dep != 0 {
                 params.deprecations.insert(alg, dep);
             }
-        }
-        if params.allowed == 0
-            && params.deprecate_notice == 0
-            && params.max_auth_bytes_per_block == 0
-            && params.max_create_probes == 0
-            && params.admin == Address::ZERO
-            && params.deprecations.is_empty()
-        {
-            return Ok(Self::inactive());
         }
         Ok(params)
     }

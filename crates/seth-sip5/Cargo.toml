@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["dep:alloy-eips", "dep:alloy-primitives", "dep:alloy-rlp", "dep:seth-pq"]
+pq = ["dep:alloy-eips", "dep:alloy-rlp", "dep:seth-pq"]
 
 [dependencies]
 alloy-eips = { optional = true, workspace = true }
-alloy-primitives = { optional = true, workspace = true }
+alloy-primitives.workspace = true
 alloy-rlp = { optional = true, version = "0.3" }
 seth-pq = { optional = true, path = "../seth-pq", features = ["pq"] }
 

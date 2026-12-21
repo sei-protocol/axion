@@ -12,7 +12,7 @@ use seth_engine::{
     effective_gas_price, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState, Sequential,
 };
 use seth_evm_tx::{check_chain_id, decode_with, TxError};
-#[cfg(feature = "pq")]
+pub use seth_sip5::registry::ParameterWords as RegistryParameterWords;
 pub use seth_sip5::REGISTRY;
 use seth_state_layout::flat;
 use seth_types::{BlockContext, OrderedBlock};
@@ -366,25 +366,18 @@ impl Input<'_> {
     }
 }
 
-#[cfg(not(feature = "pq"))]
-pub const REGISTRY: Address =
-    alloy_primitives::address!("0000000000000000000000000000000000005105");
-
-/// Check both the legacy activation marker and the Seth PQ allowed-scheme word.
-pub const PQ_REGISTRY_MARKERS: [[u8; 32]; 2] =
-    [[0; 32], U256::from_limbs([7, 0, 0, 0]).to_be_bytes()];
-
 /// Check resumed state as well as genesis before starting a classical node.
 pub fn require_classical_state(state: View<'_>) -> Result<(), BlockError> {
-    for slot in PQ_REGISTRY_MARKERS {
-        let value = state
-            .storage(&REGISTRY.into_array(), &slot)
-            .map_err(|e| BlockError::Engine(seth_engine::EngineError::State(e)))?;
-        if value != [0; 32] {
-            return Err(BlockError::Internal(
-                "SIP-5 registry requires a build with --features pq".into(),
-            ));
-        }
+    let params = RegistryParameterWords::read(|slot| {
+        state
+            .storage(&REGISTRY.into_array(), &slot.to_be_bytes())
+            .map(U256::from_be_bytes)
+    })
+    .map_err(|e| BlockError::Engine(seth_engine::EngineError::State(e)))?;
+    if params.active() {
+        return Err(BlockError::Internal(
+            "SIP-5 registry requires a build with --features pq".into(),
+        ));
     }
     Ok(())
 }

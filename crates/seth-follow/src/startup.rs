@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
+use alloy_primitives::U256;
 use seth_blockstm::BlockStm;
 use seth_engine::Sequential;
 use seth_executor::FlatState;
@@ -171,14 +172,7 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
     #[cfg(feature = "pq")]
     check_pq_genesis(&alloc, seth_p2p::hot::enabled()).map_err(|e| format!("{config}: {e}"))?;
     #[cfg(not(feature = "pq"))]
-    if alloc.accounts.iter().any(|(addr, account)| {
-        *addr == seth_executor::REGISTRY
-            && account.storage.iter().any(|(slot, value)| {
-                seth_executor::PQ_REGISTRY_MARKERS.contains(&slot.to_be_bytes()) && !value.is_zero()
-            })
-    }) {
-        return Err("SIP-5 genesis requires --features pq".into());
-    }
+    check_classical_genesis(&alloc)?;
     network.evm.chain_id = chain_id;
     network.evm.h_batch = h_batch(&autobahn).map_err(|e| format!("{config}: {e}"))?;
     network.initial_height = Some(initial_height);
@@ -235,21 +229,39 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
     })
 }
 
+fn registry_slot(alloc: &Alloc) -> impl Fn(U256) -> U256 + '_ {
+    let registry = alloc
+        .accounts
+        .iter()
+        .find(|(address, _)| *address == seth_executor::REGISTRY)
+        .map(|(_, account)| &account.storage[..])
+        .unwrap_or_default();
+    move |slot| {
+        registry
+            .binary_search_by_key(&slot, |&(key, _)| key)
+            .map_or(U256::ZERO, |index| registry[index].1)
+    }
+}
+
+#[cfg(not(feature = "pq"))]
+pub(crate) fn check_classical_genesis(alloc: &Alloc) -> std::result::Result<(), String> {
+    let slot = registry_slot(alloc);
+    let params = seth_executor::RegistryParameterWords::read(|key| {
+        Ok::<_, std::convert::Infallible>(slot(key))
+    })
+    .unwrap();
+    if params.active() {
+        return Err("SIP-5 genesis requires --features pq".into());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "pq")]
 pub(crate) fn check_pq_genesis(alloc: &Alloc, pq_committee: bool) -> Result<()> {
     use seth_sip5::state::Params;
 
-    let registry = alloc
-        .accounts
-        .iter()
-        .find(|(address, _)| *address == seth_sip5::REGISTRY)
-        .map(|(_, account)| &account.storage[..])
-        .unwrap_or_default();
-    let params = Params::read(|slot| -> Result<_> {
-        Ok(registry
-            .binary_search_by_key(&slot, |&(key, _)| key)
-            .map_or_else(|_| Default::default(), |index| registry[index].1))
-    })?;
+    let slot = registry_slot(alloc);
+    let params = Params::read(|key| -> Result<_> { Ok(slot(key)) })?;
     match (params != Params::inactive(), pq_committee) {
         (true, false) => Err(crate::failure::invalid(
             "Seth PQ genesis requires a PQ committee",

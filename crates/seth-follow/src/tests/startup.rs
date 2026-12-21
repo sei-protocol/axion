@@ -25,6 +25,31 @@ fn refuses_pq_consensus_before_loading_validators() {
     }
 }
 
+#[cfg(not(feature = "pq"))]
+#[test]
+fn classical_genesis_requires_inactive_registry_parameters() {
+    use crate::startup::check_classical_genesis;
+    use seth_giga::autobahn::Account;
+
+    let mut alloc = Alloc::from_balances(1, []);
+    assert!(check_classical_genesis(&alloc).is_ok());
+    for slot in [0, 1, 2, 3, 4, 5, 6, 7, 0x101, 0x108, 0x109, 0x10b, 0x10c] {
+        alloc.accounts = vec![(
+            seth_executor::REGISTRY,
+            Account {
+                storage: vec![(U256::from(slot), U256::ONE)],
+                ..Default::default()
+            },
+        )];
+        let active = matches!(slot, 3..=7 | 0x101 | 0x108 | 0x109 | 0x10b);
+        assert_eq!(
+            check_classical_genesis(&alloc).is_err(),
+            active,
+            "slot {slot}"
+        );
+    }
+}
+
 #[cfg(feature = "pq")]
 #[test]
 fn pq_genesis_requires_accounts_and_committee_to_agree() {

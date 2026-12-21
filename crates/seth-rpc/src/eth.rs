@@ -2,10 +2,13 @@
 //! EVM simulation (`eth_call`, `eth_estimateGas`), transaction submission and
 //! forwarding, and block/receipt/transaction history lookups.
 //!
-//! Lock-order invariant: simulations snapshot the head state under the chain
-//! read lock (or hold the chain lock only when the state exceeds the snapshot
-//! threshold), never while holding the `owners` or `receipts` mutexes;
-//! history reads release the chain lock before awaiting the history pool.
+//! Lock-order invariant: simulations first run up to `UNLOCKED_RUNS` times
+//! taking the chain read lock per state access (`Live`) without a snapshot;
+//! if the head moves, they take a `FlatState` snapshot under the read lock
+//! when it has a base and at most `SNAPSHOT_ROWS` held rows, falling back to
+//! holding the chain read lock for the run otherwise. The chain lock is never
+//! taken while holding the `owners` or `receipts` mutexes, and history reads
+//! release the chain lock before awaiting the history pool.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;

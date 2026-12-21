@@ -21,19 +21,19 @@ mod authorization;
 mod cut;
 #[cfg(feature = "pq")]
 pub mod pq;
-mod state;
 
-use state::{diff_writes, WithAbsent};
+use seth_flat_state::{diff_writes, FlatStateError, WithAbsent};
 
 pub use revm::state::AccountInfo;
 pub use seth_engine::{Log, NoNatives, Receipt, Refusal, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
-pub use state::{Absent, FlatState, Layer, Pending, Row, RowChange, Rows, View, Visit, VisitError};
+pub use seth_flat_state::{
+    Absent, FlatState, Layer, Pending, Row, RowChange, Rows, View, Visit, VisitError,
+};
 
-// Below these sizes, sender recovery and lattice hashing stay on the
-// calling thread, where they cost less than waking the thread pool.
+// Below this size, sender recovery stays on the calling thread, where it costs
+// less than waking the thread pool.
 const PARALLEL_TXS: usize = 2;
-const PARALLEL_WRITES: usize = 32;
 
 /// Executor configuration for the Giga EVM-only state transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,15 @@ pub enum BlockError {
 impl From<StateReadError> for BlockError {
     fn from(error: StateReadError) -> Self {
         Self::State(error)
+    }
+}
+
+impl From<FlatStateError> for BlockError {
+    fn from(error: FlatStateError) -> Self {
+        match error {
+            FlatStateError::Internal(message) => Self::Internal(message),
+            FlatStateError::State(error) => Self::State(error),
+        }
     }
 }
 

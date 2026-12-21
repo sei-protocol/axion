@@ -1,0 +1,280 @@
+use std::sync::Arc;
+
+use alloy_primitives::{keccak256, Address, U256};
+use revm::state::AccountInfo;
+use seth_engine::PreState;
+use seth_state_layout::{balance_key, code_hash_key, code_key, flat, storage_key};
+
+use crate::{FlatState, Layer, MissingCode, Rows, PARALLEL_WRITES};
+
+#[test]
+fn a_frozen_state_reads_through_its_layer_until_saved() {
+    let key = |addr: u8| flat::physical_key("evm", &balance_key(&[addr; 20])).1;
+    let write = |addr: u8, value: Option<u8>| flat::Write {
+        key: balance_key(&[addr; 20]).to_vec(),
+        value: value.map(|v| vec![v; 32]),
+    };
+    let mut state = FlatState::new();
+    state
+        .apply(1, &[write(1, Some(1)), write(2, Some(2))])
+        .unwrap();
+    let mut disk = state.entries();
+    let mut state = FlatState::over(Arc::new(disk.clone()), state.lattice().clone()).unwrap();
+    state
+        .apply(2, &[write(1, None), write(3, Some(3))])
+        .unwrap();
+    assert_eq!(state.held(), (1, 1));
+    let mut want = state.clone();
+
+    let layer = state.freeze();
+    assert!(state.entries().is_empty());
+    assert_eq!(state.held(), (0, 0));
+    state
+        .apply(3, &[write(2, Some(4)), write(3, None)])
+        .unwrap();
+    assert_eq!(state.held(), (1, 1));
+    want.apply(3, &[write(2, Some(4)), write(3, None)]).unwrap();
+    let check = |state: &FlatState| {
+        assert_eq!(state.checksum(), want.checksum());
+        for addr in 1..=3 {
+            assert_eq!(
+                state.row(&key(addr)).unwrap(),
+                want.row(&key(addr)).unwrap(),
+                "row {addr}"
+            );
+        }
+    };
+    check(&state);
+    assert_eq!(layer.prefixed(b"evm/").unwrap().len(), 2);
+
+    for (key, row) in layer.changes() {
+        match row {
+            Some(row) => disk.insert(key.to_vec(), row.clone()),
+            None => disk.remove(key),
+        };
+    }
+    let stale = Arc::new(Layer {
+        rows: Default::default(),
+        base: None,
+    });
+    state.unfreeze(&stale, Arc::new(flat::Entries::new()));
+    check(&state);
+    state.unfreeze(&layer, Arc::new(disk));
+    check(&state);
+}
+
+#[test]
+fn a_missing_contract_code_row_is_a_state_error() {
+    use std::error::Error;
+
+    let addr = [0x23; 20];
+    let hash = keccak256([0x60, 0, 0]);
+    let mut state = FlatState::new();
+    state
+        .apply(
+            0,
+            &[flat::Write {
+                key: code_hash_key(&addr).to_vec(),
+                value: Some(hash.to_vec()),
+            }],
+        )
+        .unwrap();
+
+    for error in [
+        state.account(addr.into()).unwrap_err(),
+        state.account_without_code(addr.into()).unwrap_err(),
+        state.code_by_hash(hash).unwrap_err(),
+    ] {
+        assert!(error.source().unwrap().is::<MissingCode>());
+    }
+}
+
+#[test]
+fn reads_of_a_contract_share_its_analyzed_code() {
+    let addr = [0x22; 20];
+    let code = vec![0x60, 0x03, 0x56, 0x5b, 0x00];
+    let mut state = FlatState::new();
+    state
+        .apply(
+            0,
+            &[
+                flat::Write {
+                    key: code_key(&addr).to_vec(),
+                    value: Some(code.clone()),
+                },
+                flat::Write {
+                    key: code_hash_key(&addr).to_vec(),
+                    value: Some(keccak256(&code).to_vec()),
+                },
+            ],
+        )
+        .expect("contract state");
+    let read = || {
+        PreState::account(&state, Address::from(addr))
+            .unwrap()
+            .and_then(|info| info.code)
+            .expect("contract code")
+    };
+    let (first, second) = (read(), read());
+    assert_eq!(first.original_byte_slice(), code.as_slice());
+    assert_eq!(first.bytecode_ptr(), second.bytecode_ptr());
+}
+
+#[test]
+fn an_account_read_without_code_points_at_its_code() {
+    let (contract, eoa) = ([0x24; 20], [0x25; 20]);
+    let code = vec![0x60, 0x00, 0x00];
+    let mut state = FlatState::new();
+    state
+        .apply(
+            0,
+            &[
+                flat::Write {
+                    key: code_key(&contract).to_vec(),
+                    value: Some(code.clone()),
+                },
+                flat::Write {
+                    key: code_hash_key(&contract).to_vec(),
+                    value: Some(keccak256(&code).to_vec()),
+                },
+                flat::Write {
+                    key: balance_key(&eoa).to_vec(),
+                    value: Some(vec![1; 32]),
+                },
+            ],
+        )
+        .expect("state");
+    let full = PreState::account(&state, Address::from(contract))
+        .unwrap()
+        .expect("contract");
+    let bare = state
+        .account_without_code(Address::from(contract))
+        .unwrap()
+        .expect("contract");
+    assert_eq!(bare.code, None);
+    assert_eq!(full.code, Some(state.code_by_hash(bare.code_hash).unwrap()));
+    assert_eq!(AccountInfo { code: None, ..full }, bare);
+    assert_eq!(
+        state.account_without_code(Address::from(eoa)).unwrap(),
+        PreState::account(&state, Address::from(eoa)).unwrap()
+    );
+}
+
+#[test]
+fn parallel_lattice_update_matches_recomputed_checksum() {
+    let mut state = FlatState::new();
+    let balance = |seed: u8| flat::Write {
+        key: balance_key(&[seed; 20]).to_vec(),
+        value: Some(vec![seed; 32]),
+    };
+    let writes = (1..=PARALLEL_WRITES as u8 * 2)
+        .map(balance)
+        .collect::<Vec<_>>();
+    state.apply(1, &writes).expect("insert");
+    let updates = writes
+        .iter()
+        .enumerate()
+        .map(|(index, write)| flat::Write {
+            key: write.key.clone(),
+            value: (index % 2 == 0).then(|| vec![0xee; 32]),
+        })
+        .collect::<Vec<_>>();
+    state.apply(2, &updates).expect("update and delete");
+    let recomputed = FlatState::from_entries(state.entries());
+    assert_eq!(state.checksum(), recomputed.checksum());
+}
+
+#[test]
+fn pending_rows_read_and_apply_as_applied_ones() {
+    let (addr, slot) = ([7; 20], [1; 32]);
+    let mut state =
+        FlatState::with_account(1, addr, U256::from(5), 1, vec![0x60], [(slot, [2; 32])])
+            .expect("genesis");
+    let balance = |seed: u8, value: Option<Vec<u8>>| flat::Write {
+        key: balance_key(&[seed; 20]).to_vec(),
+        value,
+    };
+    let storage = |slot: [u8; 32], value: Option<[u8; 32]>| flat::Write {
+        key: storage_key(&addr, &slot).to_vec(),
+        value: value.map(|v| v.to_vec()),
+    };
+    let first = (1..=PARALLEL_WRITES as u8 * 2)
+        .map(|seed| balance(seed, Some(vec![seed; 32])))
+        .chain([storage(slot, None), storage([3; 32], Some([4; 32]))])
+        .collect::<Vec<_>>();
+    let second = (1..=PARALLEL_WRITES as u8)
+        .map(|seed| balance(seed, (seed % 2 == 0).then(|| vec![0xee; 32])))
+        .chain([storage([3; 32], Some([5; 32]))])
+        .collect::<Vec<_>>();
+    let mut applied = state.clone();
+    applied.apply(2, &first).expect("first");
+
+    let pending = state.view().stage(2, &[("evm", &first)]).expect("stage");
+    let view = state.after(&pending).expect("staged on state");
+    for seed in [1, 2, PARALLEL_WRITES as u8 * 2] {
+        assert_eq!(
+            view.balance(&[seed; 20]).unwrap(),
+            applied.balance(&[seed; 20]).unwrap()
+        );
+    }
+    assert_eq!(view.storage(&addr, &slot).unwrap(), [0; 32]);
+    assert_eq!(view.storage(&addr, &[3; 32]).unwrap(), [4; 32]);
+    assert_eq!(
+        view.storage_slots(&addr).unwrap(),
+        applied.storage_slots(&addr).unwrap()
+    );
+    assert_eq!(
+        PreState::account(&view, Address::from(addr)).unwrap(),
+        PreState::account(&applied, Address::from(addr)).unwrap()
+    );
+    let next = view
+        .stage(3, &[("evm", &second)])
+        .expect("stage on pending");
+    applied.apply(3, &second).expect("second");
+
+    let mut other = state.clone();
+    let sibling = state.view().stage(2, &[("evm", &first)]).expect("sibling");
+    other.apply_pending(sibling).expect("sibling");
+    assert!(other.after(&pending).is_err());
+    assert!(other.apply_pending(next).is_err());
+    let next = state
+        .after(&pending)
+        .expect("staged on state")
+        .stage(3, &[("evm", &second)])
+        .expect("stage on pending");
+    state.apply_pending(pending).expect("first");
+    state.apply_pending(next).expect("second");
+    assert_eq!(state.entries(), applied.entries());
+    assert_eq!(state.checksum(), applied.checksum());
+}
+
+#[test]
+fn stages_onto_as_in_one_go() {
+    let addr = [7; 20];
+    let state = FlatState::with_account(1, addr, U256::from(5), 1, vec![0x60], []).expect("state");
+    let evm = (1..=PARALLEL_WRITES as u8 * 2)
+        .map(|seed| flat::Write {
+            key: balance_key(&[seed; 20]).to_vec(),
+            value: Some(vec![seed; 32]),
+        })
+        .collect::<Vec<_>>();
+    let misc = vec![flat::Write {
+        key: b"cursor".to_vec(),
+        value: Some(vec![1; 8]),
+    }];
+    let view = state.view();
+    let whole = view
+        .stage(2, &[("evm", &evm), ("misc", &misc)])
+        .expect("whole");
+    let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
+    let onto = view
+        .stage_onto(staged, 2, &[("misc", &misc)])
+        .expect("onto");
+    assert_eq!(onto.changes(), whole.changes());
+    assert_eq!(onto.delta(), whole.delta());
+    let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
+    assert!(view.stage_onto(staged, 2, &[("evm", &evm[..1])]).is_err());
+    let other = FlatState::default();
+    let staged = other.view().stage(2, &[("evm", &evm)]).expect("other");
+    assert!(view.stage_onto(staged, 2, &[("misc", &misc)]).is_err());
+}

@@ -301,7 +301,7 @@ fn plan_on(
                 &[(CURSOR_STORE, &misc), (EPOCH_STORE, &epochs)],
             )
         })
-        .map_err(ExecuteError::Apply)?;
+        .map_err(|error| ExecuteError::Apply(error.into()))?;
     Ok(Plan {
         height: block.height,
         hash: block.hash,

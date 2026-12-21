@@ -1,0 +1,16 @@
+[package]
+name = "seth-flat-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+rayon.workspace = true
+revm.workspace = true
+seth-engine = { path = "../seth-engine" }
+seth-lthash = { path = "../seth-lthash" }
+seth-state-layout = { path = "../seth-state-layout" }
+
+[lints]
+workspace = true

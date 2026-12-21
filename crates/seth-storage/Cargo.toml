@@ -15,7 +15,8 @@ hex.workspace = true
 redb = "=3.1.3"
 serde.workspace = true
 serde_json.workspace = true
-seth-executor = { path = "../seth-executor" }
+seth-engine = { path = "../seth-engine" }
+seth-flat-state = { path = "../seth-flat-state" }
 seth-giga = { path = "../seth-giga" }
 seth-lthash = { path = "../seth-lthash" }
 seth-rpc = { path = "../seth-rpc" }

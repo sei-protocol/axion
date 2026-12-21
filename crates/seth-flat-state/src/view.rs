@@ -9,13 +9,12 @@ use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{map, Address, Bytes, B256, U256};
 use rayon::prelude::*;
-use revm::state::Bytecode;
-use seth_engine::PreState;
+use revm::state::{AccountInfo, Bytecode};
+use seth_engine::{PreState, StateReadError};
 use seth_lthash::LtHash;
 use seth_state_layout::flat;
 
-use super::{analyzed, code_entry, FlatState, Revision, Row};
-use crate::{AccountInfo, BlockError, StateReadError, PARALLEL_WRITES};
+use crate::{analyzed, code_entry, FlatState, FlatStateError, Revision, Row, PARALLEL_WRITES};
 
 /// A row change one block makes: the physical key, and its row before and
 /// after.
@@ -151,7 +150,7 @@ impl<'a> View<'a> {
         &self,
         height: u64,
         stores: &[(&str, &[flat::Write])],
-    ) -> Result<Pending, BlockError> {
+    ) -> Result<Pending, FlatStateError> {
         let changes = self.changes(height, stores)?;
         let code = code_of(&changes);
         Ok(self.pending(changes, code))
@@ -164,9 +163,11 @@ impl<'a> View<'a> {
         staged: Pending,
         height: u64,
         stores: &[(&str, &[flat::Write])],
-    ) -> Result<Pending, BlockError> {
+    ) -> Result<Pending, FlatStateError> {
         if staged.on != self.revision() {
-            return Err(BlockError::Internal("rows staged on another state".into()));
+            return Err(FlatStateError::Internal(
+                "rows staged on another state".into(),
+            ));
         }
         let more = self.changes(height, stores)?;
         let mut code = staged.code;
@@ -178,7 +179,7 @@ impl<'a> View<'a> {
                 changes.push(next);
             }
             if more.peek().is_some_and(|next| next.0 == change.0) {
-                return Err(BlockError::Internal("a row is staged twice".into()));
+                return Err(FlatStateError::Internal("a row is staged twice".into()));
             }
             changes.push(change);
         }
@@ -190,7 +191,7 @@ impl<'a> View<'a> {
         &self,
         height: u64,
         stores: &[(&str, &[flat::Write])],
-    ) -> Result<Vec<RowChange>, BlockError> {
+    ) -> Result<Vec<RowChange>, FlatStateError> {
         let writes = stores
             .iter()
             .flat_map(|(store, writes)| writes.iter().map(move |write| (*store, write)))
@@ -204,14 +205,14 @@ impl<'a> View<'a> {
         } else {
             writes.iter().map(part).collect::<Result<Vec<_>, _>>()
         }
-        .map_err(BlockError::Internal)?;
+        .map_err(FlatStateError::Internal)?;
         parts.par_sort_by(|left, right| left.key().cmp(right.key()));
         let updates = flat::group(parts);
-        let change = |update: flat::Update| -> Result<RowChange, BlockError> {
+        let change = |update: flat::Update| -> Result<RowChange, FlatStateError> {
             let old = self.row(update.key())?.map(Cow::into_owned);
             let (key, new) = update
                 .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
-                .map_err(BlockError::Internal)?;
+                .map_err(FlatStateError::Internal)?;
             Ok((key, old, new))
         };
         if parallel {
@@ -295,9 +296,9 @@ pub type Absent = dyn Fn(Address) -> Option<AccountInfo> + Sync;
 
 /// FlatState as execution sees it: an account with no row reads as `absent`
 /// says.
-pub(crate) struct WithAbsent<'a> {
-    pub(crate) state: View<'a>,
-    pub(crate) absent: &'a Absent,
+pub struct WithAbsent<'a> {
+    pub state: View<'a>,
+    pub absent: &'a Absent,
 }
 
 impl PreState for WithAbsent<'_> {

@@ -1,5 +1,10 @@
-//! Holds FlatKV rows, the lattice commitment, and analyzed code by hash.
-//! Frozen layers keep reads consistent until the caller saves and replaces the base.
+//! In-memory FlatKV state, layered views, and LtHash commitments.
+//!
+//! Owns [`FlatState`], [`Rows`], [`Layer`], [`View`], [`Pending`], analyzed
+//! bytecode caching by hash, and FlatKV write diffing. Guards revision
+//! consistency (`Pending` changes apply only on their original state revision)
+//! and incremental lattice commitment equivalence. Carries no locks or disk
+//! I/O; frozen layers keep reads consistent until the caller saves and rebases.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,22 +17,57 @@ use std::sync::Arc;
 use alloy_primitives::{keccak256, Bytes, U256};
 use rayon::prelude::*;
 use revm::state::Bytecode;
+use seth_engine::StateReadError;
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 
-use super::{BlockError, StateReadError};
-
+#[cfg(test)]
+mod tests;
 mod view;
 mod writes;
 
-pub(super) use view::WithAbsent;
-pub use view::{Absent, Pending, RowChange, View};
-pub(super) use writes::diff_writes;
+pub use view::{Absent, Pending, RowChange, View, WithAbsent};
+pub use writes::diff_writes;
 
 #[cfg(test)]
-pub(super) use view::MissingCode;
+use view::MissingCode;
+
+// Below this size, lattice hashing and write diffing stay on the calling
+// thread, where they cost less than waking the thread pool.
+const PARALLEL_WRITES: usize = 32;
 
 const CODE_PREFIX: &[u8] = b"evm/\x07";
+
+/// Why staging or applying FlatKV writes failed.
+#[derive(Debug)]
+pub enum FlatStateError {
+    Internal(String),
+    State(StateReadError),
+}
+
+impl From<StateReadError> for FlatStateError {
+    fn from(error: StateReadError) -> Self {
+        Self::State(error)
+    }
+}
+
+impl fmt::Display for FlatStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State(error) => error.fmt(f),
+            Self::Internal(message) => f.write_str(message),
+        }
+    }
+}
+
+impl Error for FlatStateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::State(error) => Some(error),
+            Self::Internal(_) => None,
+        }
+    }
+}
 
 /// A stored row: its database and value.
 pub type Row = (flat::Database, Vec<u8>);
@@ -96,8 +136,8 @@ impl Rows for flat::Entries {
 /// The rows a [`FlatState`] changed over its base, frozen by
 /// [`FlatState::freeze`] so they can be saved while the state goes on.
 pub struct Layer {
-    pub(super) rows: Shards,
-    pub(super) base: Option<Arc<dyn Rows>>,
+    pub(crate) rows: Shards,
+    pub(crate) base: Option<Arc<dyn Rows>>,
 }
 
 impl Layer {
@@ -140,7 +180,7 @@ const SHARDS: usize = 64;
 /// Rows held in memory, split by key hash so that a block's changes apply
 /// to every shard at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Shards(Vec<Shard>);
+pub(crate) struct Shards(Vec<Shard>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Shard {
@@ -416,7 +456,7 @@ impl FlatState {
     }
 
     /// Applies one block of writes. On error the state is unchanged.
-    pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), BlockError> {
+    pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), FlatStateError> {
         self.apply_store("evm", height, writes)
     }
 
@@ -426,9 +466,10 @@ impl FlatState {
         store: &str,
         height: u64,
         writes: &[flat::Write],
-    ) -> Result<(), BlockError> {
+    ) -> Result<(), FlatStateError> {
         let pending = self.view().stage(height, &[(store, writes)])?;
-        self.apply_pending(pending).map_err(BlockError::Internal)
+        self.apply_pending(pending)
+            .map_err(FlatStateError::Internal)
     }
 
     pub fn with_account(
@@ -438,7 +479,7 @@ impl FlatState {
         nonce: u64,
         code: Vec<u8>,
         storage: impl IntoIterator<Item = ([u8; 32], [u8; 32])>,
-    ) -> Result<Self, BlockError> {
+    ) -> Result<Self, FlatStateError> {
         let mut state = Self::new();
         let mut balance_bytes = [0u8; 32];
         balance.to_be_bytes::<32>().clone_into(&mut balance_bytes);
@@ -490,7 +531,7 @@ impl FlatState {
 }
 
 impl FlatState {
-    pub(super) fn storage_slots(
+    pub(crate) fn storage_slots(
         &self,
         addr: &[u8; 20],
     ) -> Result<BTreeSet<[u8; 32]>, StateReadError> {

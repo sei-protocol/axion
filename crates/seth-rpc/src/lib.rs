@@ -33,7 +33,7 @@ use revm::state::AccountInfo;
 use serde_json::Value;
 use seth_engine::{Natives, NoNatives, Receipt, SpecId, StateReadError};
 use seth_evm_tx::{decode_with, DecodedTx, Path, Signed, TxError};
-use seth_executor::FlatState;
+use seth_flat_state::FlatState;
 
 #[cfg(feature = "pq")]
 use batches::Batches;

@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 
-use seth_executor::{FlatState, Row, Rows, StateReadError};
+use seth_engine::StateReadError;
+use seth_flat_state::{FlatState, Row, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;

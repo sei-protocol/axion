@@ -14,8 +14,8 @@ use alloy_primitives::{keccak256, Address, Signature, TxKind, B256, U256};
 use serde_json::{Map, Value};
 use seth_blockstm::{BlockStm, Interpreter};
 use seth_conformance::{fixed_hex, hex_value};
-use seth_engine::{Engine, Sequential};
-use seth_executor::{FlatState, Receipt};
+use seth_engine::{Engine, Receipt, Sequential};
+use seth_flat_state::FlatState;
 use seth_giga::block::{execute, Block, Network, Tip};
 use seth_state_layout::flat::Write;
 

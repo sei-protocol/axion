@@ -4,16 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-pq = ["dep:seth-sip5", "seth-evm-tx/pq"]
-
 [dependencies]
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 evm2.workspace = true
 revm.workspace = true
 seth-evm-tx = { path = "../seth-evm-tx" }
-seth-sip5 = { optional = true, features = ["pq"], path = "../seth-sip5" }
 
 [lints]
 workspace = true

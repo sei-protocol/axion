@@ -1750,6 +1750,60 @@ pub(crate) mod tests {
         }
     }
 
+    /// Harpoon's shardRouting (sei-load's `Committee.Owner`) picks the same
+    /// owners as `Committee::evm_shard` for both classical and PQ committees.
+    #[test]
+    fn evm_shard_matches_harpoon_shard_routing() {
+        let validators = [
+            (
+                "9fe44bf229883f2648de8a6b9b6f49b08fa02f7b8a441045512aa9e97b305faf",
+                7u64,
+            ),
+            (
+                "0a5c8f804ffc78eb1a643fb49c81159ecdf39c7c52f988e24faa40ad7e0042d2",
+                1u64,
+            ),
+            (
+                "a7164adb758da78d811dcedd3ac9dd6fde967b8992d5f26c56440f2223517395",
+                1u64,
+            ),
+            (
+                "1252603b3afbefaa2d67e0a7694e6860fa450c9c9b4feb912617cea32100aa1c",
+                1u64,
+            ),
+        ];
+        let keys: Vec<[u8; 32]> = validators
+            .iter()
+            .map(|(k, _)| hex::decode(k).unwrap().try_into().unwrap())
+            .collect();
+        let members = keys
+            .iter()
+            .zip(validators.iter().map(|(_, w)| *w))
+            .map(|(&key, weight)| Member {
+                key,
+                joined: 0,
+                weight,
+            })
+            .collect();
+        let c = Committee::new(members).unwrap();
+        // Vectors from sei-load/sender/testdata/evmshard_7111.json.
+        let vectors = [
+            ("005ab63fa4af4aee330698cfbe068cb44c330c5e", 2usize),
+            ("032dbdfd62a06a26448d711d3952baf86a93f7e4", 0),
+            ("07b481a6c080caec721fb2cc229afe215da258df", 3),
+            ("0d29cd5d3f7a381bea7b09a191c035949471c6fc", 1),
+            ("13f169d2e92fb618e7727520a5eca6cd1fa34398", 3),
+        ];
+        for (sender_hex, input_idx) in vectors {
+            let sender: [u8; 20] = hex::decode(sender_hex).unwrap().try_into().unwrap();
+            assert_eq!(
+                c.evm_shard(&sender),
+                keys[input_idx],
+                "sender 0x{sender_hex}"
+            );
+        }
+    }
+
     /// A proposal, its PrepareQC, a TimeoutQC over it and the reproposal that
     /// follows, all built and accepted by sei-tendermint.
     #[test]

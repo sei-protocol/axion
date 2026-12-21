@@ -153,7 +153,13 @@ fn array<'a>(input: &'a Value, field: &str) -> Result<&'a [Value], String> {
 fn registry_gas(case: &Value) -> Result<Value, String> {
     let input = &case["input"];
     let name = case["name"].as_str().ok_or("missing name")?;
-    let valid = input["valid"].as_bool().ok_or("missing validity")?;
+    let explicit_value = input.get("value");
+    let valid = if explicit_value.is_some() {
+        matches(input["kind"].as_str() == Some("grant"), "grant call kind")?;
+        false
+    } else {
+        input["valid"].as_bool().ok_or("missing validity")?
+    };
     let admin = Address::with_last_byte(1);
     let mut params = Params::genesis(0, 0);
     params.admin = admin;
@@ -162,10 +168,9 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
     let mut value = U256::ZERO;
     match input["kind"].as_str() {
         Some("grant") => {
-            if !input["value"].is_null() {
-                value = U256::from_be_bytes(fixed_hex::<32>(&input["value"], "call value")?);
+            if let Some(encoded) = explicit_value {
+                value = U256::from_be_bytes(fixed_hex::<32>(encoded, "call value")?);
                 data = hex_value(&input["call_data"])?;
-                matches(!value.is_zero() && !valid, "grant with value validity")?;
                 matches(data.first() == Some(&GRANT), "grant call prefix")?;
                 grant_words(1, &data[1..]).ok_or("invalid grant terms")?;
             } else {
@@ -218,12 +223,13 @@ fn registry_gas(case: &Value) -> Result<Value, String> {
         .tx_gas_used()
         .checked_sub(intrinsic)
         .ok_or("gas below intrinsic")?;
-    if !value.is_zero() {
-        matches(
-            matches!(result, ExecutionResult::Revert { .. }),
-            "grant revert",
-        )?;
-        return Ok(json!({"result": "revert", "gas_over_intrinsic": gas_over_intrinsic}));
+    if explicit_value.is_some() {
+        let status = match result {
+            ExecutionResult::Success { .. } => "success",
+            ExecutionResult::Revert { .. } => "revert",
+            ExecutionResult::Halt { .. } => return Err("grant call halted".into()),
+        };
+        return Ok(json!({"result": status, "gas_over_intrinsic": gas_over_intrinsic}));
     }
     matches(result.is_success() == valid, "registry call validity")?;
     Ok(json!(gas_over_intrinsic))
@@ -260,17 +266,15 @@ fn execute_registry_call(
             .map(|(slot, word)| (slot.to_be_bytes(), word.to_be_bytes())),
     )
     .map_err(|err| err.to_string())?;
-    if !value.is_zero() {
-        state
-            .apply(
-                0,
-                &[Write {
-                    key: balance_key(caller.as_ref()).to_vec(),
-                    value: Some(value.to_be_bytes::<32>().to_vec()),
-                }],
-            )
-            .map_err(|err| err.to_string())?;
-    }
+    state
+        .apply(
+            0,
+            &[Write {
+                key: balance_key(caller.as_ref()).to_vec(),
+                value: Some(U256::MAX.to_be_bytes::<32>().to_vec()),
+            }],
+        )
+        .map_err(|err| err.to_string())?;
     seth_engine::call(
         &env,
         &state,

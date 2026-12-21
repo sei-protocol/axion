@@ -186,6 +186,28 @@ impl Error for StateReadError {
 
 impl revm::database_interface::DBErrorMarker for StateReadError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Log {
+    pub address: [u8; 20],
+    pub topics: Vec<[u8; 32]>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub tx_type: u8,
+    pub status: bool,
+    pub gas_used: u64,
+    pub cumulative_gas_used: u64,
+    pub effective_gas_price: U256,
+    pub logs: Vec<Log>,
+    pub bloom: [u8; 256],
+    pub tx_hash: [u8; 32],
+    pub tx_index: u64,
+    pub sender: [u8; 20],
+    pub contract_address: Option<[u8; 20]>,
+}
+
 /// Reads the state before the block. An absent account is `Ok(None)`.
 pub trait PreState: Sync {
     fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError>;

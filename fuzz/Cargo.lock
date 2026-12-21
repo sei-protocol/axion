@@ -4852,6 +4852,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "seth-pq",
+ "seth-state-layout",
 ]
 
 [[package]]
@@ -4867,6 +4868,7 @@ dependencies = [
 name = "seth-state-layout"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "serde",
  "serde_json",
 ]

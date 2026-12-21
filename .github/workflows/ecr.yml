@@ -16,15 +16,25 @@ on:
 
 jobs:
   build:
-    name: Build ${{ matrix.arch }}
+    name: Build ${{ matrix.arch }} (${{ matrix.variant }})
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
+        arch: [amd64, arm64]
+        variant: [classical, pq]
         include:
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
             runner: ubuntu-24.04-arm
+          - variant: classical
+            features: ''
+            tag_prefix: ''
+            cache_prefix: seth-
+          - variant: pq
+            features: pq
+            tag_prefix: pq-
+            cache_prefix: seth-pq-
     permissions:
       id-token: write
       contents: read
@@ -67,21 +77,23 @@ jobs:
         # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
       - name: Build and push seth-follow
-        # Tagged <arch>-<tag> so the untagged-image expiry never removes it from
-        # under the multi-platform <tag>.
+        # Tagged <arch>-<tag_prefix><tag> so the untagged-image expiry never
+        # removes it from under the multi-platform <tag_prefix><tag>.
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: '.'
           platforms: linux/${{ matrix.arch }}
-          build-args: GIT_SHA=${{ steps.tag.outputs.commit }}
+          build-args: |
+            GIT_SHA=${{ steps.tag.outputs.commit }}
+            FEATURES=${{ matrix.features }}
           push: true
-          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
-          # IAM can't limit ECR access by tag, so this writes only the seth-<arch>
-          # tags in the shared sei/build-cache and never another repository's.
-          # Only pushes to main write it, so a dispatched branch build can't
-          # replace main's dependency layer.
-          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth-${{ matrix.arch }}
-          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:seth-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
+          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ matrix.tag_prefix }}${{ steps.tag.outputs.tag }}
+          # IAM can't limit ECR access by tag, so this writes only the
+          # seth-<arch> and seth-pq-<arch> tags in the shared sei/build-cache
+          # and never another repository's. Only pushes to main write it, so a
+          # dispatched branch build can't replace main's dependency layer.
+          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:${{ matrix.cache_prefix }}${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:{1}{2},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.cache_prefix, matrix.arch) || '' }}
 
   publisher:
     name: Publish Container
@@ -122,11 +134,13 @@ jobs:
       - name: Set up Docker Buildx
         # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
-      - name: Tag the amd64 and arm64 image
+      - name: Tag the amd64 and arm64 images
         env:
           REPO: ${{ steps.login-ecr.outputs.registry }}/sei/seth
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create -t "$REPO:$TAG" "$REPO:amd64-$TAG" "$REPO:arm64-$TAG"
-          docker buildx imagetools inspect "$REPO:$TAG"
+          for prefix in "" "pq-"; do
+            docker buildx imagetools create -t "$REPO:${prefix}${TAG}" "$REPO:amd64-${prefix}${TAG}" "$REPO:arm64-${prefix}${TAG}"
+            docker buildx imagetools inspect "$REPO:${prefix}${TAG}"
+          done

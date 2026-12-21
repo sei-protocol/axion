@@ -152,7 +152,7 @@ jobs:
           cache-dependency-path: sei-load/go.sum
 
       - name: Test the PQ adapter and compare regenerated parity fixtures
-        run: bash crates/seth-pqload/sei-load/build.sh sei-load "$RUNNER_TEMP/sei-load-pq"
+        run: bash tools/seth-pqload/sei-load/build.sh sei-load "$RUNNER_TEMP/sei-load-pq"
 
   # Runs the ignored crash tests, each in its own process as nextest runs every
   # test, so a child forked by one never holds another's file locks.

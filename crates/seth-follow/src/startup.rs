@@ -246,12 +246,12 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
 
 #[cfg(feature = "pq")]
 pub(crate) fn check_pq_genesis(alloc: &Alloc, pq_committee: bool) -> Result<()> {
-    use seth_sip5::state::Params;
+    use seth_pq_auth::state::Params;
 
     let registry = alloc
         .accounts
         .iter()
-        .find(|(address, _)| *address == seth_sip5::REGISTRY)
+        .find(|(address, _)| *address == seth_pq_auth::REGISTRY)
         .map(|(_, account)| &account.storage[..])
         .unwrap_or_default();
     let params = Params::read(|slot| -> Result<_> {
@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn pq_genesis_requires_accounts_and_committee_to_agree() {
         use seth_giga::autobahn::Account;
-        use seth_sip5::state::Params;
+        use seth_pq_auth::state::Params;
 
         let mut alloc = Alloc::from_balances(1, []);
         assert!(check_pq_genesis(&alloc, false).is_ok());
@@ -592,7 +592,7 @@ mod tests {
         let mut storage = Params::genesis(0, 0).words();
         storage.sort_by_key(|&(slot, _)| slot);
         alloc.accounts.push((
-            seth_sip5::REGISTRY,
+            seth_pq_auth::REGISTRY,
             Account {
                 storage,
                 ..Default::default()

@@ -34,7 +34,7 @@ impl Sent {
     /// The transactions of the envelope `raw`, if it is one whole batch of
     /// one sender, each of which decodes.
     pub fn decode(raw: &[u8]) -> Result<Self, String> {
-        let raws = seth_sip5::tx::decode_batch(raw).ok_or("not a batch of transactions")?;
+        let raws = seth_pq_auth::tx::decode_batch(raw).ok_or("not a batch of transactions")?;
         let txs = raws.iter().map(|raw| super::served(raw));
         let txs: Vec<DecodedTx> = (txs.collect::<Result<_, _>>()).map_err(|e| e.to_string())?;
         if seth_evm_tx::batch_len(&txs) != txs.len() {

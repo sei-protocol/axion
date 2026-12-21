@@ -29,9 +29,9 @@ use seth_executor::{
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
-use seth_rpc::Decoded;
 #[cfg(feature = "pq")]
-use seth_sip5::{state::Params, REGISTRY};
+use seth_pq_auth::{state::Params, REGISTRY};
+use seth_rpc::Decoded;
 use seth_state_layout::flat::{self, AccountRow};
 #[cfg(feature = "pq")]
 use seth_state_layout::STORAGE_PREFIX;
@@ -653,7 +653,7 @@ impl seth_rpc::Admission for Gate {
                 seth_executor::admit(raw, &self.evm, base_fee).map_err(|e| format!("{e:?}"))
             };
             #[cfg(feature = "pq")]
-            if let Some(raws) = seth_sip5::tx::decode_batch(&raw) {
+            if let Some(raws) = seth_pq_auth::tx::decode_batch(&raw) {
                 let txs = raws.iter().map(|raw| admit(raw));
                 let txs = txs.collect::<Result<Vec<_>, _>>()?;
                 return self.pool_batch(node, raws, txs);

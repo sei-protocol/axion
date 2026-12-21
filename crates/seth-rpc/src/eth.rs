@@ -33,11 +33,11 @@ use seth_engine::{tx_gas_cap, EngineError, Env, Natives, PreState, StateReadErro
 use seth_evm_tx::{decode, Signed};
 use seth_executor::FlatState;
 #[cfg(feature = "pq")]
-use seth_sip5::mode::Mode;
+use seth_pq_auth::mode::Mode;
 #[cfg(feature = "pq")]
-use seth_sip5::state::{Binding, Params as PqParams};
+use seth_pq_auth::state::{Binding, Params as PqParams};
 #[cfg(feature = "pq")]
-use seth_sip5::REGISTRY;
+use seth_pq_auth::REGISTRY;
 use tokio::sync::oneshot;
 
 #[cfg(feature = "pq")]
@@ -725,7 +725,7 @@ async fn send_transaction<C: Chain>(rpc: &Arc<Rpc<C>>, params: &Params<'_>) -> R
         return Err(invalid("SIP-5 requires --features pq"));
     }
     #[cfg(feature = "pq")]
-    if raw.first() == Some(&seth_sip5::PQ_BATCH_TYPE) {
+    if raw.first() == Some(&seth_pq_auth::PQ_BATCH_TYPE) {
         // The hash of the batch's first transaction, as the node that
         // sequences it answers.
         return Ok(data(&send_batch(rpc, raw).await?.hashes[0]));

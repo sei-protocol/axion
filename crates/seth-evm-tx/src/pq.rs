@@ -6,7 +6,7 @@ use alloy_eips::{
 };
 use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256};
 use once_cell::sync::OnceCell;
-use seth_sip5::{
+use seth_pq_auth::{
     auth,
     mode::Mode,
     state::{Binding, Params},
@@ -77,7 +77,7 @@ pub fn check<'a, E>(
     if height < params.h_reg {
         return Ok(Err("SIP-5 transaction before H_reg"));
     }
-    if pq.hash_id() != seth_sip5::tx::KECCAK_256 {
+    if pq.hash_id() != seth_pq_auth::tx::KECCAK_256 {
         return Ok(Err("unsupported message hash"));
     }
     let (alg, message, classical, signature) = match pq {
@@ -432,7 +432,7 @@ impl<'a> Followers<'a> {
         let mut by_message = std::collections::HashMap::new();
         for (i, tx) in txs.iter().enumerate() {
             if let Some(auth) =
-                batch_member(tx).filter(|a| !a.leads() && a.hash_id == seth_sip5::tx::KECCAK_256)
+                batch_member(tx).filter(|a| !a.leads() && a.hash_id == seth_pq_auth::tx::KECCAK_256)
             {
                 let checks = member_checks(auth, params, height, &mut slot)?;
                 by_message.entry(auth.message()).or_insert((i, checks));
@@ -484,7 +484,7 @@ fn check_batch<'a, E, T: Borrow<DecodedTx>>(
     let (lead, origin) = (auths[0], auths[0].sender);
     if auths
         .iter()
-        .any(|auth| auth.hash_id != seth_sip5::tx::KECCAK_256)
+        .any(|auth| auth.hash_id != seth_pq_auth::tx::KECCAK_256)
     {
         return Ok(Err("unsupported message hash"));
     }
@@ -520,7 +520,7 @@ fn check_batch<'a, E, T: Borrow<DecodedTx>>(
         tuples.extend(member.tuples);
     }
     let leaves: Vec<_> = words.iter().copied().map(B256::from).collect();
-    let Some(message) = seth_sip5::tx::batch_message(lead, &leaves) else {
+    let Some(message) = seth_pq_auth::tx::batch_message(lead, &leaves) else {
         return Ok(Err("not a batch"));
     };
     let signed = Signed5 {
@@ -541,7 +541,7 @@ fn check_batch<'a, E, T: Borrow<DecodedTx>>(
 pub(super) fn is_pq(raw: &[u8]) -> bool {
     raw.first()
         .copied()
-        .is_some_and(seth_sip5::is_transaction_type)
+        .is_some_and(seth_pq_auth::is_transaction_type)
 }
 
 /// The EIP-1559 transaction the engines run for the SIP-5 transaction `pq`

@@ -19,8 +19,8 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_pq::account::Key;
-use seth_sip5::tx::{Fees, PqAuthTx};
-use seth_sip5::{ML_DSA_44, ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
+use seth_pq_auth::tx::{Fees, PqAuthTx};
+use seth_pq_auth::{ML_DSA_44, ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa44|mldsa65|mldsa87|shake192f] [--fallback-epoch N]\n\
                      \x20                      [--account-seed SEED --account-shards N]\n\
@@ -155,7 +155,7 @@ impl Account {
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
             batch: None,
-            hash_id: seth_sip5::tx::KECCAK_256,
+            hash_id: seth_pq_auth::tx::KECCAK_256,
             leaves: Bytes::new(),
             relay: None,
         };
@@ -177,20 +177,20 @@ impl Account {
             return (raws.concat(), hashes);
         };
         assert!(
-            seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())),
+            seth_pq_auth::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())),
             "a batch within the limit"
         );
         let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
         let hashes = raws.iter().map(|raw| tx_hash(raw)).collect();
-        (seth_sip5::tx::encode_batch(&raws), hashes)
+        (seth_pq_auth::tx::encode_batch(&raws), hashes)
     }
 }
 
 /// The gas a `PQAuthTx` needs beyond what its call does: verification, the
 /// binding read and its authentication bytes.
 fn pq_gas(alg: u8) -> u64 {
-    let (pk, sig) = seth_sip5::lengths(alg).expect("an implemented algorithm");
-    seth_sip5::gas::verify(alg) + 16 * sig as u64 + 2_100 * (pk as u64).div_ceil(32) + 50_000
+    let (pk, sig) = seth_pq_auth::lengths(alg).expect("an implemented algorithm");
+    seth_pq_auth::gas::verify(alg) + 16 * sig as u64 + 2_100 * (pk as u64).div_ceil(32) + 50_000
 }
 
 /// What a transaction does.
@@ -358,7 +358,7 @@ mod tests {
             assert_eq!(classical.sender, pq.sender);
             let public = &keys[&pq.sender];
             assert_eq!(classical.tx_type(), 2);
-            assert_eq!(pq.tx_type(), seth_sip5::PQ_AUTH_TX_TYPE);
+            assert_eq!(pq.tx_type(), seth_pq_auth::PQ_AUTH_TX_TYPE);
             let TxEnvelope::Eip1559(classical) = classical.tx else {
                 panic!("classical transaction was not EIP-1559");
             };
@@ -377,7 +377,7 @@ mod tests {
                 clob += 1;
                 markets.insert(U256::from_be_slice(&normalized.input[4..36]));
             }
-            let Some(seth_sip5::tx::Tx::Auth(auth)) = pq.pq.as_deref() else {
+            let Some(seth_pq_auth::tx::Tx::Auth(auth)) = pq.pq.as_deref() else {
                 panic!("expected SIP-5 auth");
             };
             assert!(seth_pq::account::verify(
@@ -410,14 +410,14 @@ mod tests {
             .collect();
         let batch = hex::decode(lines.next().unwrap()).unwrap();
         assert!(lines.next().is_none());
-        let members = seth_sip5::tx::decode_batch(&batch).unwrap();
+        let members = seth_pq_auth::tx::decode_batch(&batch).unwrap();
         assert_eq!(members.len(), classical.len());
         let account = Account::sei_load("parity-test", 0, 1, Auth::Pq(alg));
         let (_, public) = account.public().unwrap();
-        let params = seth_sip5::state::Params::genesis(0, 0).allowing(alg);
-        let binding = seth_sip5::state::Binding {
+        let params = seth_pq_auth::state::Params::genesis(0, 0).allowing(alg);
+        let binding = seth_pq_auth::state::Binding {
             alg,
-            transition_mode: seth_sip5::SOLO,
+            transition_mode: seth_pq_auth::SOLO,
             migration_nonce: 0,
             activate_height: 0,
             key_hash: keccak256(&public).0,
@@ -431,7 +431,7 @@ mod tests {
             let pq = seth_evm_tx::decode(raw).unwrap();
             assert_eq!(pq.hash, keccak256(raw).0);
             assert_eq!(pq.sender, classical.sender);
-            assert_eq!(pq.tx_type(), seth_sip5::PQ_BATCH_TX_TYPE);
+            assert_eq!(pq.tx_type(), seth_pq_auth::PQ_BATCH_TX_TYPE);
             let TxEnvelope::Eip1559(stand_in) = &pq.tx else {
                 panic!("expected an EIP-1559 stand-in");
             };

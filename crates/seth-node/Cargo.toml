@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["seth-sip5/pq", "seth-pq/pq", "seth-rpc/pq", "seth-executor/pq"]
+pq = ["seth-pq-auth/pq", "seth-pq/pq", "seth-rpc/pq", "seth-executor/pq"]
 
 [dependencies]
 alloy-primitives.workspace = true
@@ -29,5 +29,5 @@ alloy-eips.workspace = true
 jsonrpsee = { workspace = true, features = ["http-client", "server", "ws-client"] }
 k256.workspace = true
 seth-pq = { path = "../seth-pq" }
-seth-sip5 = { path = "../seth-sip5" }
+seth-pq-auth = { path = "../seth-pq-auth" }
 tokio.workspace = true

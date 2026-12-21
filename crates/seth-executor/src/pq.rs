@@ -12,7 +12,7 @@
 use std::convert::Infallible;
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, Log, B256, U256};
-use seth_sip5::{
+use seth_pq_auth::{
     auth, create_address, gas,
     mode::Mode,
     reserved, scheme,
@@ -33,7 +33,7 @@ pub const ACCOUNT_CREATED: B256 =
 
 /// The largest input the registry accepts: a binding that carries three
 /// of the longest signature, rounded up to a power of two.
-pub const MAX_REGISTRY_INPUT: usize = (3 * seth_sip5::MAX_SIGNATURE).next_power_of_two();
+pub const MAX_REGISTRY_INPUT: usize = (3 * seth_pq_auth::MAX_SIGNATURE).next_power_of_two();
 
 pub const GOVERN: u8 = 0xF0;
 const DEPRECATE: u8 = 2;
@@ -54,7 +54,7 @@ pub fn registry_call(disallowed_frame: bool, registry_tx: bool, input: &[u8]) ->
     match input.first().copied() {
         Some(GOVERN) => RegistryCall::Governance,
         Some(GRANT) => RegistryCall::Grant,
-        Some(seth_sip5::SET_PQ_KEY_TX_TYPE | seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE)
+        Some(seth_pq_auth::SET_PQ_KEY_TX_TYPE | seth_pq_auth::CREATE_PQ_ACCOUNT_TX_TYPE)
             if registry_tx =>
         {
             RegistryCall::Envelope
@@ -119,7 +119,7 @@ impl Natives for Registry<'_> {
                 return NativeOutcome::Halt("not a registry transaction".into());
             }
             RegistryCall::Envelope => match Tx::decode(call.input) {
-                Ok(tx) if tx.hash_id() != seth_sip5::tx::KECCAK_256 => {
+                Ok(tx) if tx.hash_id() != seth_pq_auth::tx::KECCAK_256 => {
                     return NativeOutcome::Halt("unsupported message hash".into());
                 }
                 Ok(Tx::SetKey(tx)) => {
@@ -288,7 +288,7 @@ fn set_key(
             "payer signs for its own binding",
         )?;
     } else {
-        let (_, len) = seth_sip5::lengths(old.alg).ok_or("unknown target scheme")?;
+        let (_, len) = seth_pq_auth::lengths(old.alg).ok_or("unknown target scheme")?;
         require(tx.auth_pq_signature.len() == len, "target signature length")?;
         let key = ok(old.stored_key(tx.address, |slot| Ok(state.storage(REGISTRY, slot))))
             .ok_or("target public key is missing")?;

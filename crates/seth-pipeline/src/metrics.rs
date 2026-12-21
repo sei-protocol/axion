@@ -795,7 +795,7 @@ fn recovery_rows() -> String {
     }
     #[cfg(feature = "pq")]
     {
-        let (verifies, nanos) = seth_sip5::auth::verified_so_far();
+        let (verifies, nanos) = seth_pq_auth::auth::verified_so_far();
         out += &format!(
             "# HELP seth_follow_pq_verifies_total SIP-5 account signatures verified.\n\
          # TYPE seth_follow_pq_verifies_total counter\n\

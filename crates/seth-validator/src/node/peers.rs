@@ -17,13 +17,17 @@ use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
     verify_commit_qc, verify_full_commit_qc, Committee, Epoch,
 };
+use std::collections::HashMap;
 use std::io::Result;
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch};
+use tokio::task::JoinSet;
 
 /// How long a member waits for a peer to give it a road it could not serve.
 const ASK_PEER: Duration = Duration::from_secs(2);
+/// Most unserved roads a peer task scans under the state lock per claim pass.
+const FILL_SCAN_ROADS: usize = 32;
 /// How long a member waits before asking a peer for that road again.
 const ASK_RETRY: Duration = Duration::from_secs(1);
 
@@ -98,6 +102,43 @@ impl Drop for Connected<'_> {
             h.connections -= 1;
         }
         self.node.changed.send_modify(|n| *n += 1);
+    }
+}
+
+/// Releases a peer's in-flight FullCommitQC claim on drop and wakes waiting peers.
+struct QcClaim {
+    node: Arc<Node>,
+    index: Option<u64>,
+}
+
+impl Drop for QcClaim {
+    fn drop(&mut self) {
+        if let Some(index) = self.index.take() {
+            self.node.lock().fill_qcs.remove(&index);
+            self.node.fill_changed.send_modify(|n| *n += 1);
+        }
+    }
+}
+
+/// Releases a peer's in-flight lane block claim on drop and wakes waiting peers
+/// if the block was not filled.
+struct BlockClaim {
+    node: Arc<Node>,
+    key: Option<(u64, usize)>,
+}
+
+impl BlockClaim {
+    fn disarm(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for BlockClaim {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.node.lock().fill_blocks.remove(&key);
+            self.node.fill_changed.send_modify(|n| *n += 1);
+        }
     }
 }
 
@@ -214,124 +255,304 @@ impl Node {
         r
     }
 
-    /// Fills in, from the member on `mux`, the first incomplete finalised
-    /// road: its FullCommitQC, and the lane blocks of it missing here that
-    /// the member holds. A peer that cannot is asked again later.
-    pub(super) async fn fill_from(&self, mux: &Mux) -> Result<()> {
+    /// Fills in, from the member on `mux`, unclaimed FullCommitQCs and missing
+    /// lane blocks of finalised roads in `unserved`. Claims are coordinated
+    /// across peer tasks so each item is asked of one peer at a time, and up
+    /// to `GET_BLOCK.concurrent` blocks are fetched in parallel per peer.
+    pub(super) async fn fill_from(self: &Arc<Self>, mux: &Mux) -> Result<()> {
+        let mut fill_changed = self.fill_changed.subscribe();
+        let mut front_changed = self.unserved_front.subscribe();
+        let mut missed_qcs: HashMap<u64, Instant> = HashMap::new();
+        let mut missed_blocks: HashMap<(u64, usize), Instant> = HashMap::new();
         loop {
-            let (index, full, held) = self.incomplete_road().await?;
-            let asked = self.ask(mux, index, full, &held).await;
-            if asked.is_err()
-                || self
-                    .lock()
+            fill_changed.borrow_and_update();
+            front_changed.borrow_and_update();
+            let now = Instant::now();
+            missed_qcs.retain(|_, until| *until > now);
+            missed_blocks.retain(|_, until| *until > now);
+
+            enum Work {
+                Qc(QcClaim, u64),
+                Blocks(Vec<(BlockClaim, usize, Hash)>),
+                None,
+            }
+
+            let work = {
+                let mut st = self.lock();
+                if let Some(front) = st.unserved.front().map(|u| u.index) {
+                    missed_qcs.retain(|&r, _| r >= front);
+                    missed_blocks.retain(|&(r, _), _| r >= front);
+                } else {
+                    missed_qcs.clear();
+                    missed_blocks.clear();
+                }
+                let claim_blocks = |st: &mut State, start_index: usize| {
+                    let cap = giga::GET_BLOCK.concurrent as usize;
+                    let mut batch = Vec::with_capacity(cap);
+                    for u in st.unserved.iter().take(FILL_SCAN_ROADS).skip(start_index) {
+                        let Some(full) = &u.full else {
+                            continue;
+                        };
+                        let len = full.headers.len();
+                        for (offset, h) in full.headers.iter().enumerate() {
+                            if u.blocks.get(offset).is_some_and(Option::is_some) {
+                                continue;
+                            }
+                            if st.fill_blocks.contains(&(u.index, offset))
+                                || missed_blocks.contains_key(&(u.index, offset))
+                            {
+                                continue;
+                            }
+                            let Ok(want) = block_header_hash(h) else {
+                                continue;
+                            };
+                            batch.push((u.index, len, offset, want));
+                            if batch.len() == cap {
+                                break;
+                            }
+                        }
+                        if batch.len() == cap {
+                            break;
+                        }
+                    }
+                    batch
+                        .into_iter()
+                        .map(|(index, len, offset, want)| {
+                            st.fill_blocks.insert((index, offset));
+                            let claim = BlockClaim {
+                                node: Arc::clone(self),
+                                key: Some((index, offset)),
+                            };
+                            (claim, len, want)
+                        })
+                        .collect::<Vec<_>>()
+                };
+
+                // Give the front road priority over QC lookahead so a peer
+                // holding the front road's blocks is not stalled retrying
+                // later QCs it cannot serve.
+                let front_qc = st
                     .unserved
                     .front()
-                    .is_some_and(|u| u.index == index)
-            {
-                tokio::time::sleep(ASK_RETRY).await;
-            }
-        }
-    }
-
-    /// Waits for an incomplete finalised road to reach the front of
-    /// `unserved`, returning it and which of its blocks are held.
-    async fn incomplete_road(&self) -> Result<(u64, Option<FullCommitQc>, Vec<bool>)> {
-        let mut front = self.unserved_front.subscribe();
-        loop {
-            front.borrow_and_update();
-            let found = {
-                let st = self.lock();
-                let u = st.unserved.front().filter(|u| !u.complete());
-                u.map(|u| {
-                    let held = u.blocks.iter().map(Option::is_some).collect();
-                    (u.index, u.full.clone(), held)
-                })
+                    .filter(|u| {
+                        u.full.is_none()
+                            && !st.fill_qcs.contains(&u.index)
+                            && !missed_qcs.contains_key(&u.index)
+                    })
+                    .map(|u| u.index);
+                let front_has_qc = st.unserved.front().is_some_and(|u| u.full.is_some());
+                if let Some(index) = front_qc {
+                    st.fill_qcs.insert(index);
+                    let claim = QcClaim {
+                        node: Arc::clone(self),
+                        index: Some(index),
+                    };
+                    Work::Qc(claim, index)
+                } else if front_has_qc {
+                    let claimed = claim_blocks(&mut st, 0);
+                    if !claimed.is_empty() {
+                        Work::Blocks(claimed)
+                    } else if let Some(index) = st
+                        .unserved
+                        .iter()
+                        .skip(1)
+                        .take(FILL_SCAN_ROADS - 1)
+                        .find(|u| {
+                            u.full.is_none()
+                                && !st.fill_qcs.contains(&u.index)
+                                && !missed_qcs.contains_key(&u.index)
+                        })
+                        .map(|u| u.index)
+                    {
+                        st.fill_qcs.insert(index);
+                        let claim = QcClaim {
+                            node: Arc::clone(self),
+                            index: Some(index),
+                        };
+                        Work::Qc(claim, index)
+                    } else {
+                        Work::None
+                    }
+                } else if let Some(index) = st
+                    .unserved
+                    .iter()
+                    .skip(1)
+                    .take(FILL_SCAN_ROADS - 1)
+                    .find(|u| {
+                        u.full.is_none()
+                            && !st.fill_qcs.contains(&u.index)
+                            && !missed_qcs.contains_key(&u.index)
+                    })
+                    .map(|u| u.index)
+                {
+                    st.fill_qcs.insert(index);
+                    let claim = QcClaim {
+                        node: Arc::clone(self),
+                        index: Some(index),
+                    };
+                    Work::Qc(claim, index)
+                } else {
+                    let claimed = claim_blocks(&mut st, 1);
+                    if claimed.is_empty() {
+                        Work::None
+                    } else {
+                        Work::Blocks(claimed)
+                    }
+                }
             };
-            if let Some(found) = found {
-                return Ok(found);
+
+            match work {
+                Work::Qc(claim, index) => {
+                    self.fill_qcs_from(mux, claim, index, &mut missed_qcs).await;
+                }
+                Work::Blocks(batch) => {
+                    self.fill_blocks_from(mux, batch, &mut missed_blocks).await;
+                }
+                Work::None => {
+                    let next_retry = missed_qcs
+                        .values()
+                        .chain(missed_blocks.values())
+                        .copied()
+                        .min();
+                    match next_retry {
+                        Some(at) => {
+                            tokio::select! {
+                                r = fill_changed.changed() => r.map_err(other)?,
+                                r = front_changed.changed() => r.map_err(other)?,
+                                () = tokio::time::sleep_until(at.into()) => {}
+                            }
+                        }
+                        None => {
+                            tokio::select! {
+                                r = fill_changed.changed() => r.map_err(other)?,
+                                r = front_changed.changed() => r.map_err(other)?,
+                            }
+                        }
+                    }
+                }
             }
-            front.changed().await.map_err(other)?;
         }
     }
 
-    /// Asks the member on `mux` for the lane blocks of road `index` not
-    /// `held`, and for its FullCommitQC unless `full` is known here, keeping
-    /// each block as it arrives. Each request has [`ASK_PEER`] to be answered.
-    async fn ask(
-        &self,
+    /// Streams consecutive unclaimed FullCommitQCs starting at `first` from
+    /// `mux` on a single `STREAM_FULL_COMMIT_QCS` stream.
+    async fn fill_qcs_from(
+        self: &Arc<Self>,
         mux: &Mux,
-        index: u64,
-        full: Option<FullCommitQc>,
-        held: &[bool],
-    ) -> Result<()> {
-        let full = match full {
-            Some(full) => full,
-            None => self.ask_full_commit_qc(mux, index).await?,
+        mut claim: QcClaim,
+        first: u64,
+        missed_qcs: &mut HashMap<u64, Instant>,
+    ) {
+        let stream = tokio::time::timeout(ASK_PEER, giga::stream_full_commit_qcs(mux, first))
+            .await
+            .map_err(other)
+            .and_then(|r| r);
+        let Ok(stream) = stream else {
+            missed_qcs.insert(first, Instant::now() + ASK_RETRY);
+            return;
         };
-        for (offset, h) in full.headers.iter().enumerate() {
-            let Ok(want) = block_header_hash(h) else {
-                continue;
+        let mut want = first;
+        loop {
+            let received = tokio::time::timeout(ASK_PEER, stream.recv_msg::<FullCommitQc>())
+                .await
+                .map_err(other)
+                .and_then(|r| r);
+            let Ok(full) = received else {
+                missed_qcs.insert(want, Instant::now() + ASK_RETRY);
+                return;
             };
-            if held.get(offset).copied().unwrap_or(false) {
-                continue;
+            let Some(epoch) = self.epochs.epoch(want) else {
+                missed_qcs.insert(want, Instant::now() + ASK_RETRY);
+                return;
+            };
+            let Ok(road) = verify_full_commit_qc(&full, &epoch) else {
+                missed_qcs.insert(want, Instant::now() + ASK_RETRY);
+                return;
+            };
+            if road.index() != want {
+                missed_qcs.insert(want, Instant::now() + ASK_RETRY);
+                return;
             }
-            let started = Instant::now();
-            let got = tokio::time::timeout(ASK_PEER, giga::get_block(mux, index, offset as u64));
-            let got = got.await.map_err(other).and_then(|got| got);
-            Stats::bump(&self.stats.fetches);
-            Stats::add(&self.stats.fetch_nanos, started.elapsed());
-            match got {
-                Ok(Some(b)) if verify_block(&b, &want).is_ok() => {
-                    self.keep_block(index, full.headers.len(), offset, b);
+            let next = want + 1;
+            let claimed_next = {
+                let mut st = self.lock();
+                self.keep_full_commit_qc(&mut st, want, full);
+                st.fill_qcs.remove(&want);
+                let has_next = st
+                    .unserved
+                    .iter()
+                    .any(|u| u.index == next && u.full.is_none())
+                    && !st.fill_qcs.contains(&next)
+                    && !missed_qcs.contains_key(&next);
+                if has_next {
+                    st.fill_qcs.insert(next);
                 }
-                Ok(_) => Stats::bump(&self.stats.fetch_misses),
-                Err(e) => {
-                    Stats::bump(&self.stats.fetch_failures);
-                    return Err(e);
-                }
+                has_next
+            };
+            if !claimed_next {
+                claim.index = None;
+                return;
             }
+            claim.index = Some(next);
+            want = next;
         }
-        let mut st = self.lock();
-        if let Some(u) = st.unserved.front_mut().filter(|u| u.index == index) {
-            u.blocks.resize(full.headers.len(), None);
-            u.full.get_or_insert(full);
-        }
-        self.serve_known(&mut st);
-        Ok(())
     }
 
-    /// Asks the member on `mux` for road `index`'s FullCommitQC, from the
-    /// roads it serves.
-    async fn ask_full_commit_qc(&self, mux: &Mux, index: u64) -> Result<FullCommitQc> {
-        let full = tokio::time::timeout(ASK_PEER, async {
-            giga::stream_full_commit_qcs(mux, index)
-                .await?
-                .recv_msg::<FullCommitQc>()
-                .await
-        });
-        let full = full.await.map_err(other)??;
-        let epoch = self
-            .epochs
-            .epoch(index)
-            .ok_or_else(|| other(format!("no committee for road {index}")))?;
-        let road = verify_full_commit_qc(&full, &epoch).map_err(other)?;
-        if road.index() != index {
-            return Err(other(format!(
-                "asked for road {index}, got {}",
-                road.index()
-            )));
+    /// Fetches `batch` of claimed blocks in parallel from `mux`, releasing
+    /// each claim as it finishes.
+    async fn fill_blocks_from(
+        self: &Arc<Self>,
+        mux: &Mux,
+        batch: Vec<(BlockClaim, usize, Hash)>,
+        missed_blocks: &mut HashMap<(u64, usize), Instant>,
+    ) {
+        let mut tasks = JoinSet::new();
+        for (claim, len, want) in batch {
+            let node = Arc::clone(self);
+            let mux = mux.clone();
+            tasks.spawn(async move {
+                let (index, offset) = claim.key.expect("claim holds key");
+                let started = Instant::now();
+                let got =
+                    tokio::time::timeout(ASK_PEER, giga::get_block(&mux, index, offset as u64))
+                        .await
+                        .map_err(other)
+                        .and_then(|got| got);
+                Stats::bump(&node.stats.fetches);
+                Stats::add(&node.stats.fetch_nanos, started.elapsed());
+                match got {
+                    Ok(Some(b)) if verify_block(&b, &want).is_ok() => {
+                        node.keep_block(index, len, offset, b);
+                        claim.disarm();
+                        None
+                    }
+                    Ok(_) => {
+                        Stats::bump(&node.stats.fetch_misses);
+                        Some((index, offset))
+                    }
+                    Err(_) => {
+                        Stats::bump(&node.stats.fetch_failures);
+                        Some((index, offset))
+                    }
+                }
+            });
         }
-        Ok(full)
+        while let Some(res) = tasks.join_next().await {
+            if let Ok(Some(key)) = res {
+                missed_blocks.insert(key, Instant::now() + ASK_RETRY);
+            }
+        }
     }
 
     /// Keeps lane block `b`, at `offset` among the `len` headers of road
     /// `index`, if that road still waits for a header or lane block.
-    fn keep_block(&self, index: u64, len: usize, offset: usize, b: Block) {
+    pub(super) fn keep_block(&self, index: u64, len: usize, offset: usize, b: Block) {
         let st = &mut *self.lock();
+        st.fill_blocks.remove(&(index, offset));
         let Some(u) = st
             .unserved
-            .front_mut()
-            .filter(|u| u.index == index && !u.complete())
+            .iter_mut()
+            .find(|u| u.index == index && !u.complete())
         else {
             return;
         };
@@ -341,6 +562,8 @@ impl Node {
             st.unserved_bytes -= old.encoded_len();
         }
         st.unserved_bytes += size;
+        st.trim_pruned();
+        self.serve_known(st);
     }
 
     async fn take_lane_votes(&self, mux: &Mux, peer: [u8; 32]) -> Result<()> {

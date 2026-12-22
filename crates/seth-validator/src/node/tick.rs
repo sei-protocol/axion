@@ -81,16 +81,17 @@ pub(super) fn room(st: &State, index: u64) -> bool {
     lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
 }
 
-/// Trims or drops lane certificates from `qcs` so the locally known gas and
-/// transaction bytes of the proposed road stay within `max_gas` and `max_bytes`
-/// (`0` disables either cap). Iterates lanes in rotating order by road index so
-/// deferred lanes advance on subsequent roads without starving, keeps the
-/// longest certified prefix of each lane whose blocks are held locally, and
-/// exempts only a single oversized block when nothing else fits so progress
-/// never deadlocks.
+/// Trims or drops lane certificates from `qcs` (and corresponding tip-vote
+/// `cuts` in hot mode) so the locally known gas and transaction bytes of the
+/// proposed road stay within `max_gas` and `max_bytes` (`0` disables either
+/// cap). Iterates lanes in rotating order by road index so deferred lanes
+/// advance on subsequent roads without starving, keeps the longest certified
+/// prefix of each lane whose blocks are held locally, and falls back to a
+/// single certified oversized block only when no other lane fits.
 pub(super) fn cap_proposal(
     st: &State,
     qcs: &mut HashMap<[u8; 32], LaneQc>,
+    mut cuts: Option<&mut HashMap<[u8; 32], crate::tips::Cut>>,
     max_gas: u64,
     max_bytes: u64,
 ) {
@@ -106,6 +107,7 @@ pub(super) fn cap_proposal(
     let start = (st.consensus.index() as usize) % members.len();
     let (mut used_gas, mut used_bytes) = (0u64, 0u64);
     let mut kept = 0usize;
+    let mut fallback: Option<([u8; 32], LaneQc, Option<Vec<autobahn::BlockHeader>>)> = None;
     for offset in 0..members.len() {
         let m = &members[(start + offset) % members.len()];
         let Some(qc) = qcs.get(&m.key) else {
@@ -121,6 +123,44 @@ pub(super) fn cap_proposal(
             continue;
         }
         let lane_qcs = st.tally.qcs.get(&m.key);
+        let cut_len = cuts
+            .as_deref()
+            .and_then(|c| c.get(&m.key))
+            .map(|c| c.headers.len() as u64);
+        let header_at = |n: u64| -> Option<&autobahn::BlockHeader> {
+            st.lanes
+                .block(&m.key, n)
+                .and_then(|b| b.msg.as_ref())
+                .and_then(|b| b.header.as_ref())
+        };
+        let is_certified = |n: u64| -> bool {
+            if n == tip {
+                return true;
+            }
+            if let Some(extra) = cut_len {
+                tip.saturating_add(extra).saturating_sub(n) < seth_p2p::verify::MAX_TIP_CHAIN as u64
+                    && (n..=tip).all(|k| header_at(k).is_some())
+            } else {
+                lane_qcs.is_some_and(|m| m.contains_key(&n))
+            }
+        };
+        let trim_entry =
+            |n: u64, orig_qc: &LaneQc| -> Option<(LaneQc, Option<Vec<autobahn::BlockHeader>>)> {
+                if n == tip {
+                    return Some((orig_qc.clone(), None));
+                }
+                if let Some(cut) = cuts.as_deref().and_then(|c| c.get(&m.key)) {
+                    let mut trimmed = cut.qc.clone();
+                    trimmed.vote.as_mut()?.header = Some(header_at(n)?.clone());
+                    let mut headers: Vec<autobahn::BlockHeader> = (n + 1..=tip)
+                        .map(|k| header_at(k).cloned())
+                        .collect::<Option<_>>()?;
+                    headers.extend(cut.headers.iter().cloned());
+                    Some((trimmed, Some(headers)))
+                } else {
+                    Some((lane_qcs?.get(&n)?.clone(), None))
+                }
+            };
         let block_cost = |n: u64| -> Option<(u64, u64)> {
             let p = st
                 .lanes
@@ -140,6 +180,7 @@ pub(super) fn cap_proposal(
         };
         let (mut prefix_gas, mut prefix_bytes) = (0u64, 0u64);
         let mut best: Option<(u64, u64, u64)> = None;
+        let mut first_oversized = false;
         for n in first..=tip {
             let Some((g, b)) = block_cost(n) else {
                 // Defer blocks not held locally instead of under-counting them.
@@ -149,31 +190,16 @@ pub(super) fn cap_proposal(
             let next_bytes = prefix_bytes.saturating_add(b);
             let gas_ok = max_gas == 0 || used_gas.saturating_add(next_gas) <= max_gas;
             let bytes_ok = max_bytes == 0 || used_bytes.saturating_add(next_bytes) <= max_bytes;
-            let certified = n == tip || lane_qcs.is_some_and(|m| m.contains_key(&n));
             if gas_ok && bytes_ok {
                 prefix_gas = next_gas;
                 prefix_bytes = next_bytes;
-                if certified {
+                if is_certified(n) {
                     best = Some((n, prefix_gas, prefix_bytes));
                 }
             } else {
-                if kept == 0 && best.is_none() {
-                    let (mut fg, mut fb) = (next_gas, next_bytes);
-                    if certified {
-                        best = Some((n, fg, fb));
-                    } else {
-                        for k in (n + 1)..=tip {
-                            let Some((kg, kb)) = block_cost(k) else {
-                                break;
-                            };
-                            fg = fg.saturating_add(kg);
-                            fb = fb.saturating_add(kb);
-                            if k == tip || lane_qcs.is_some_and(|m| m.contains_key(&k)) {
-                                best = Some((k, fg, fb));
-                                break;
-                            }
-                        }
-                    }
+                if n == first && ((max_gas > 0 && g > max_gas) || (max_bytes > 0 && b > max_bytes))
+                {
+                    first_oversized = true;
                 }
                 break;
             }
@@ -181,8 +207,14 @@ pub(super) fn cap_proposal(
         match best {
             Some((best_n, bg, bb)) => {
                 if best_n < tip {
-                    if let Some(trimmed) = lane_qcs.and_then(|m| m.get(&best_n)).cloned() {
-                        qcs.insert(m.key, trimmed);
+                    if let Some((trimmed, headers)) = trim_entry(best_n, qc) {
+                        qcs.insert(m.key, trimmed.clone());
+                        if let (Some(cuts), Some(headers)) = (cuts.as_deref_mut(), headers) {
+                            if let Some(cut) = cuts.get_mut(&m.key) {
+                                cut.qc = trimmed;
+                                cut.headers = headers;
+                            }
+                        }
                     }
                 }
                 used_gas = used_gas.saturating_add(bg);
@@ -192,7 +224,23 @@ pub(super) fn cap_proposal(
                 }
             }
             None => {
+                if first_oversized && fallback.is_none() && is_certified(first) {
+                    if let Some((trimmed, headers)) = trim_entry(first, qc) {
+                        fallback = Some((m.key, trimmed, headers));
+                    }
+                }
                 qcs.remove(&m.key);
+            }
+        }
+    }
+    if kept == 0 {
+        if let Some((key, trimmed, headers)) = fallback {
+            qcs.insert(key, trimmed.clone());
+            if let (Some(cuts), Some(headers)) = (cuts, headers) {
+                if let Some(cut) = cuts.get_mut(&key) {
+                    cut.qc = trimmed;
+                    cut.headers = headers;
+                }
             }
         }
     }
@@ -325,6 +373,7 @@ impl Node {
         cap_proposal(
             st,
             &mut qcs,
+            hot::enabled().then_some(&mut cuts),
             self.max_road_gas,
             self.max_road_bytes.load(Relaxed),
         );

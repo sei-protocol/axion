@@ -3658,7 +3658,7 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
     st.tally.take(lane1, 0, &missing_qc);
     qcs.insert(lane1, missing_qc);
 
-    super::tick::cap_proposal(&st, &mut qcs, 100_000, 1_000);
+    super::tick::cap_proposal(&st, &mut qcs, None, 100_000, 1_000);
     // Lane 0 is trimmed back from block 1 to block 0 (60k gas, 600 bytes).
     assert_eq!(
         qcs.get(&lane0)
@@ -3671,5 +3671,87 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
     assert!(
         !qcs.contains_key(&lane1),
         "lane with missing local block should be deferred"
+    );
+
+    // Hot (tip-vote) path with no tally QCs: trims the cut to block 0 and
+    // prepends block 1's header so the tip votes still certify block 0.
+    st.tally.qcs.clear();
+    let tip_header = st
+        .lanes
+        .block(&lane0, 1)
+        .unwrap()
+        .msg
+        .as_ref()
+        .unwrap()
+        .header
+        .clone()
+        .unwrap();
+    let tip_qc = LaneQc {
+        vote: Some(LaneVote {
+            header: Some(tip_header.clone()),
+            epoch_index: None,
+        }),
+        sigs: Vec::new(),
+    };
+    let mut hot_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    let mut cuts = HashMap::from([(
+        lane0,
+        crate::tips::Cut {
+            qc: tip_qc.clone(),
+            headers: Vec::new(),
+        },
+    )]);
+    super::tick::cap_proposal(&st, &mut hot_qcs, Some(&mut cuts), 100_000, 1_000);
+    assert_eq!(
+        hot_qcs
+            .get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "hot-mode cut should trim to block 0 without tally QCs"
+    );
+    assert_eq!(
+        cuts.get(&lane0).map(|c| c
+            .headers
+            .iter()
+            .filter_map(|h| h.block_number)
+            .collect::<Vec<_>>()),
+        Some(vec![1]),
+        "trimmed hot-mode cut should prepend block 1 to tip_headers"
+    );
+
+    // Classical path where only the tip (block 1) is certified and two blocks
+    // overflow: fallback must NOT keep the 2-block backlog.
+    let mut uncertified_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    super::tick::cap_proposal(&st, &mut uncertified_qcs, None, 100_000, 1_000);
+    assert!(
+        !uncertified_qcs.contains_key(&lane0),
+        "fallback must not keep a multi-block uncertified backlog"
+    );
+
+    // Single oversized block (60k gas > 50k cap) falls back to block 0 alone
+    // when nothing else fits.
+    let mut oversized_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    let mut oversized_cuts = HashMap::from([(
+        lane0,
+        crate::tips::Cut {
+            qc: tip_qc,
+            headers: Vec::new(),
+        },
+    )]);
+    super::tick::cap_proposal(
+        &st,
+        &mut oversized_qcs,
+        Some(&mut oversized_cuts),
+        50_000,
+        500,
+    );
+    assert_eq!(
+        oversized_qcs
+            .get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "single oversized block fallback should keep only block 0"
     );
 }

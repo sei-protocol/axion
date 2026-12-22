@@ -5,9 +5,11 @@ use super::state::State;
 use super::{lane_of, other, Node};
 use crate::blocks::hex;
 use crate::stats::Stats;
-use seth_p2p::autobahn::{self, BlockHeader, Consensus as Msg, ConsensusMsg};
+use seth_p2p::autobahn::{self, BlockHeader, Consensus as Msg, ConsensusMsg, LaneQc};
 use seth_p2p::hot;
+use seth_p2p::verify::lane_range;
 use seth_wal::Syncer;
+use std::collections::HashMap;
 use std::io::Result;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -79,6 +81,64 @@ pub(super) fn room(st: &State, index: u64) -> bool {
     lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
 }
 
+/// Drops excess lane certificates from `qcs` so the locally known gas and
+/// transaction bytes of the proposed road stay within `max_gas` and `max_bytes`
+/// (`0` disables either cap). Iterates lanes in rotating order by road index so
+/// deferred lanes advance on subsequent roads without starving, and always keeps
+/// at least one non-empty lane so progress never deadlocks.
+fn cap_proposal(st: &State, qcs: &mut HashMap<[u8; 32], LaneQc>, max_gas: u64, max_bytes: u64) {
+    if (max_gas == 0 && max_bytes == 0) || qcs.is_empty() {
+        return;
+    }
+    let members = st.epoch.committee.members();
+    if members.is_empty() {
+        return;
+    }
+    let committed = st.consensus.committed_header();
+    let cap = st.epoch.committee.lane_limits().range();
+    let start = (st.consensus.index() as usize) % members.len();
+    let (mut used_gas, mut used_bytes) = (0u64, 0u64);
+    let mut kept = 0usize;
+    for offset in 0..members.len() {
+        let m = &members[(start + offset) % members.len()];
+        let Some(qc) = qcs.get(&m.key) else {
+            continue;
+        };
+        let Ok((_, first, _)) = lane_range(committed, (m.key, m.joined)) else {
+            continue;
+        };
+        let Some(tip) = qc.header().and_then(|h| h.block_number) else {
+            continue;
+        };
+        if tip < first || tip - first >= cap {
+            continue;
+        }
+        let (lane_gas, lane_bytes) = (first..=tip)
+            .filter_map(|n| st.lanes.block(&m.key, n)?.msg.as_ref()?.payload.as_ref())
+            .fold((0u64, 0u64), |(gas, bytes), p| {
+                let g = p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0);
+                let b: u64 = p
+                    .txs
+                    .iter()
+                    .map(|t| t.len() as u64)
+                    .fold(0u64, u64::saturating_add);
+                (gas.saturating_add(g), bytes.saturating_add(b))
+            });
+        if lane_gas == 0 && lane_bytes == 0 {
+            continue;
+        }
+        let gas_ok = max_gas == 0 || used_gas.saturating_add(lane_gas) <= max_gas;
+        let bytes_ok = max_bytes == 0 || used_bytes.saturating_add(lane_bytes) <= max_bytes;
+        if kept == 0 || (gas_ok && bytes_ok) {
+            used_gas = used_gas.saturating_add(lane_gas);
+            used_bytes = used_bytes.saturating_add(lane_bytes);
+            kept += 1;
+        } else {
+            qcs.remove(&m.key);
+        }
+    }
+}
+
 impl Node {
     /// Proposes, produces lane blocks and times views out until an error.
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -123,7 +183,7 @@ impl Node {
             if st.held.is_some() || !has_room(st) {
                 continue;
             }
-            if let Some(proposal) = Self::proposal(st)? {
+            if let Some(proposal) = self.proposal(st)? {
                 Stats::bump(&self.stats.proposals);
                 let step = st.consensus.on_proposal(proposal.clone()).map_err(other)?;
                 self.apply_consensus_step(st, step)?;
@@ -191,18 +251,24 @@ impl Node {
 
     /// Build a proposal from the lane certificates available under the state lock.
     /// The caller handles the local vote before queuing the proposal for broadcast.
-    fn proposal(st: &mut State) -> Result<Option<autobahn::FullProposal>> {
+    fn proposal(&self, st: &mut State) -> Result<Option<autobahn::FullProposal>> {
         let (mut cuts, tip_votes) = if hot::enabled() {
             let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
             st.tips.cuts(&st.epoch, &st.lanes, first)
         } else {
             Default::default()
         };
-        let qcs = if hot::enabled() {
+        let mut qcs = if hot::enabled() {
             cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect()
         } else {
             st.tally.usable()
         };
+        cap_proposal(
+            st,
+            &mut qcs,
+            self.max_road_gas,
+            self.max_road_bytes.load(Relaxed),
+        );
         let Some(mut p) = st
             .consensus
             .propose(SystemTime::now(), &qcs)

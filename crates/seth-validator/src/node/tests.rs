@@ -3414,3 +3414,146 @@ async fn a_member_killed_mid_write_never_equivocates() {
         }
     }
 }
+
+/// Road proposals defer excess lanes when the combined locally known gas of
+/// certified lane blocks would exceed the road gas limit, and deferred lanes
+/// finalise on subsequent roads without starving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn road_proposal_caps_lane_gas_to_road_limit() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let max_road_gas = 100_000;
+    let nodes: Vec<_> = (0..4)
+        .map(|i| {
+            let mut cfg = net.config(i);
+            cfg.limits.gas_estimated = max_road_gas;
+            Node::open(cfg).unwrap()
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        tasks.extend(join(n, &nodes[..i]).await);
+    }
+
+    // Submit one 60k-gas tx to every validator (4 * 60k = 240k > 100k road limit).
+    for (i, n) in nodes.iter().enumerate() {
+        let mut sender = [0u8; 20];
+        sender[0] = (i + 1) as u8;
+        let tx = Tx {
+            raw: vec![(i + 1) as u8; 8],
+            sender,
+            nonce: 0,
+            gas_wanted: 60_000,
+            gas_estimated: 60_000,
+            cost: [0; 32],
+            ..Default::default()
+        };
+        n.submit(tx, 0, U256::ZERO, n.index(), false).unwrap();
+    }
+
+    // Wait until every lane has finalised its block across consecutive roads.
+    let keys: Vec<[u8; 32]> = nodes.iter().map(|n| n.key).collect();
+    let mut finalized_lanes = 0usize;
+    let mut checked_road = 0u64;
+    let mut lane_seen = [false; 4];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while finalized_lanes < 4 {
+            let qc = reach(&nodes[0], checked_road).await;
+            let mut road_gas = 0u64;
+            for (i, key) in keys.iter().enumerate() {
+                if extends(&qc, *key) {
+                    assert!(
+                        !lane_seen[i],
+                        "lane {i} unexpectedly extended twice with one tx"
+                    );
+                    lane_seen[i] = true;
+                    finalized_lanes += 1;
+                    road_gas += 60_000;
+                }
+            }
+            assert!(
+                road_gas <= max_road_gas,
+                "road {checked_road} packed {road_gas} gas, exceeding limit {max_road_gas}"
+            );
+            checked_road += 1;
+        }
+    })
+    .await
+    .expect("all 4 lanes finalise across consecutive roads");
+
+    assert_eq!(finalized_lanes, 4);
+    for t in tasks {
+        t.abort();
+    }
+}
+
+/// Road proposals also defer excess lanes when combined transaction bytes would
+/// exceed `max_road_bytes` (such as the SIP-5 `MaxPQAuthBytesPerBlock` budget),
+/// even when total gas is well below the road gas limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn road_proposal_caps_lane_bytes_to_road_limit() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let max_road_bytes = 1_000u64;
+    let nodes: Vec<_> = (0..4)
+        .map(|i| {
+            let node = Node::open(net.config(i)).unwrap();
+            node.set_max_road_bytes(max_road_bytes);
+            node
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        tasks.extend(join(n, &nodes[..i]).await);
+    }
+
+    // Submit one 600-byte tx to every validator (4 * 600 = 2400 > 1000 byte limit).
+    for (i, n) in nodes.iter().enumerate() {
+        let mut sender = [0u8; 20];
+        sender[0] = (i + 1) as u8;
+        let tx = Tx {
+            raw: vec![(i + 1) as u8; 600],
+            sender,
+            nonce: 0,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+            cost: [0; 32],
+            ..Default::default()
+        };
+        n.submit(tx, 0, U256::ZERO, n.index(), false).unwrap();
+    }
+
+    let keys: Vec<[u8; 32]> = nodes.iter().map(|n| n.key).collect();
+    let mut finalized_lanes = 0usize;
+    let mut checked_road = 0u64;
+    let mut lane_seen = [false; 4];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while finalized_lanes < 4 {
+            let qc = reach(&nodes[0], checked_road).await;
+            let mut road_bytes = 0u64;
+            for (i, key) in keys.iter().enumerate() {
+                if extends(&qc, *key) {
+                    assert!(
+                        !lane_seen[i],
+                        "lane {i} unexpectedly extended twice with one tx"
+                    );
+                    lane_seen[i] = true;
+                    finalized_lanes += 1;
+                    road_bytes += 600;
+                }
+            }
+            assert!(
+                road_bytes <= max_road_bytes,
+                "road {checked_road} packed {road_bytes} bytes, exceeding limit {max_road_bytes}"
+            );
+            checked_road += 1;
+        }
+    })
+    .await
+    .expect("all 4 lanes finalise across consecutive roads");
+
+    assert_eq!(finalized_lanes, 4);
+    for t in tasks {
+        t.abort();
+    }
+}

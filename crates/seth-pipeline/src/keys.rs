@@ -53,6 +53,7 @@ pub fn load(autobahn: &[u8], _chain_id: u64) -> Result<(Committee, Vec<Peer>, Ro
             _ => return Err(invalid("tls_rpk must be a non-empty hex string")),
         };
         peers.push(Peer {
+            validator_key: member,
             node_key: key(&v["node_key"], "node:ed25519:public:")?,
             address: v["address"]
                 .as_str()

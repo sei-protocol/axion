@@ -114,6 +114,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         state,
         tip: Tip::default(),
         head: None,
+        head_gas_limited: std::collections::HashSet::new(),
         next: 1,
         started: 1,
         hashes: AppHashTracker::default(),

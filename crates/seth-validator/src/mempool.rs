@@ -21,8 +21,9 @@ pub const MAX_HELD_AHEAD: u64 = 64;
 /// The roads a held transaction waits for the nonces below it.
 pub const HELD_ROADS: u64 = 1_000;
 /// The most times a sender's finalised transactions are requeued at the same
-/// executed nonce before being evicted so permanently unexecutable runs cannot
-/// livelock the pool.
+/// executed nonce without hitting the road gas limit before being evicted, so
+/// permanently unexecutable runs cannot livelock the pool while honest gas
+/// congestion keeps retrying.
 pub const MAX_REQUEUES: u8 = 3;
 
 #[derive(Clone, Default)]
@@ -757,18 +758,22 @@ impl Mempool {
             road,
             |sender| Ok::<_, std::convert::Infallible>(nonce(sender)),
             |_, _| Ok(true),
+            |_| false,
         );
     }
 
     /// Reconciles a road with fallible reads of executed state, where `pays`
-    /// tells whether a sender's balance covers a cost. A failed nonce read
-    /// leaves that sender queued for reconciliation on retry; a failed balance
-    /// read keeps every restarted sender's transactions queued.
+    /// tells whether a sender's balance covers a cost and `gas_limited` tells
+    /// whether the sender had a transaction refused for hitting the road gas
+    /// limit. A failed nonce read leaves that sender queued for reconciliation
+    /// on retry; a failed balance read keeps every restarted sender's
+    /// transactions queued.
     pub fn try_executed<E>(
         &mut self,
         road: u64,
         nonce: impl Fn(&[u8; 20]) -> Result<u64, E>,
         pays: impl Fn(&[u8; 20], &[u8; 32]) -> Result<bool, E>,
+        gas_limited: impl Fn(&[u8; 20]) -> bool,
     ) -> Result<(), E> {
         let mut restarted: BTreeMap<_, Restart> = BTreeMap::new();
         let mut result = Ok(());
@@ -812,7 +817,7 @@ impl Mempool {
             }
         }
         if !restarted.is_empty() {
-            if let Err(error) = self.requeue(restarted, pays) {
+            if let Err(error) = self.requeue(restarted, pays, gas_limited) {
                 result = result.and(Err(error));
             }
         }
@@ -844,6 +849,7 @@ impl Mempool {
         &mut self,
         mut restarted: BTreeMap<[u8; 20], Restart>,
         pays: impl Fn(&[u8; 20], &[u8; 32]) -> Result<bool, E>,
+        gas_limited: impl Fn(&[u8; 20]) -> bool,
     ) -> Result<(), E> {
         let blocks = self.sealed.iter_mut().flatten();
         let finalised = self.finalised.iter_mut().map(|f| (&mut f.tx, f.id));
@@ -863,19 +869,21 @@ impl Mempool {
         let mut result = Ok(());
         let mut front = Vec::new();
         for (sender, restart) in restarted {
-            let count = match self.requeues.get_mut(&sender) {
-                Some((nonce, count)) if *nonce == restart.executed => {
-                    *count = count.saturating_add(1);
-                    *count
+            if !gas_limited(&sender) {
+                let count = match self.requeues.get_mut(&sender) {
+                    Some((nonce, count)) if *nonce == restart.executed => {
+                        *count = count.saturating_add(1);
+                        *count
+                    }
+                    _ => {
+                        self.requeues.insert(sender, (restart.executed, 1));
+                        1
+                    }
+                };
+                if count > MAX_REQUEUES {
+                    self.requeues.remove(&sender);
+                    continue;
                 }
-                _ => {
-                    self.requeues.insert(sender, (restart.executed, 1));
-                    1
-                }
-            };
-            if count > MAX_REQUEUES {
-                self.requeues.remove(&sender);
-                continue;
             }
             let Restart {
                 executed, mut txs, ..
@@ -1649,7 +1657,7 @@ mod tests {
         let pays = |_: &[u8; 20], owed: &[u8; 32]| {
             Ok::<_, Infallible>(U256::from_be_bytes(*owed) <= U256::from(40))
         };
-        pool.try_executed(6, |_| Ok(1), pays).unwrap();
+        pool.try_executed(6, |_| Ok(1), pays, |_| false).unwrap();
         assert_eq!(pool.next_nonce(&[1; 20], 1), 2);
         assert_eq!(pool.insert(costing(2, 1), 1, U256::from(40)), funds(41));
 
@@ -1705,7 +1713,7 @@ mod tests {
             1 => Ok(0),
             _ => Err("nonce unavailable"),
         };
-        let result = pool.try_executed(8, nonce, |_, _| Ok(true));
+        let result = pool.try_executed(8, nonce, |_, _| Ok(true), |_| false);
         assert_eq!(result, Err("nonce unavailable"));
         assert_eq!(pool.len(), 3);
         assert_eq!(pool.next_nonce(&[1; 20], 0), 2);
@@ -1716,7 +1724,8 @@ mod tests {
             assert_eq!(*sender, [2; 20]);
             Ok::<_, Infallible>(0)
         };
-        pool.try_executed(8, nonce, |_, _| Ok(true)).unwrap();
+        pool.try_executed(8, nonce, |_, _| Ok(true), |_| false)
+            .unwrap();
         assert_eq!(pool.len(), 4);
         assert_eq!(pool.next_nonce(&[2; 20], 0), 2);
         assert!(pool.stale(8));
@@ -1780,7 +1789,8 @@ mod tests {
         pool.finalise(5);
 
         let nonce = |_: &[u8; 20]| Ok::<_, Infallible>(0);
-        pool.try_executed(5, nonce, |_, _| Ok(false)).unwrap();
+        pool.try_executed(5, nonce, |_, _| Ok(false), |_| false)
+            .unwrap();
         assert_eq!(pool.next_nonce(&sender, 0), 0);
         assert!(pool.is_empty());
         assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
@@ -1804,7 +1814,9 @@ mod tests {
         pool.finalise(5);
 
         let nonce = |_: &[u8; 20]| Ok(0);
-        assert!(pool.try_executed(5, nonce, |_, _| Err(())).is_err());
+        assert!(pool
+            .try_executed(5, nonce, |_, _| Err(()), |_| false)
+            .is_err());
         assert_eq!(pool.next_nonce(&[1; 20], 0), 2);
         assert_eq!(pool.next_nonce(&[2; 20], 0), 2);
         let block = pool.seal(SystemTime::UNIX_EPOCH);
@@ -1827,7 +1839,8 @@ mod tests {
         pool.finalise(5);
         // Nonce 0 does not execute, and the sender cannot pay for it again.
         let nonce = |_: &[u8; 20]| Ok::<_, Infallible>(0);
-        pool.try_executed(5, nonce, |_, _| Ok(false)).unwrap();
+        pool.try_executed(5, nonce, |_, _| Ok(false), |_| false)
+            .unwrap();
 
         // Another lane executed nonce 0, and the sender sends nonces 1 and 2
         // again here.
@@ -1932,5 +1945,32 @@ mod tests {
         assert_eq!(pool.depths().0, 0);
         assert_eq!(pool.next_nonce(&[1; 20], 0), 0);
         assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
+    }
+
+    #[test]
+    fn a_gas_limited_sender_is_not_evicted_during_congestion() {
+        let limits = Limits {
+            txs: 4,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 8);
+        assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
+        assert!(pool.insert(from(1, 1), 0, U256::ZERO).is_ok());
+
+        for road in 1..=u64::from(MAX_REQUEUES) + 5 {
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 2);
+            pool.finalise(road);
+            pool.try_executed(road, |_| Ok::<_, ()>(0), |_, _| Ok(true), |s| *s == [1; 20])
+                .unwrap();
+            assert_eq!(pool.len(), 2);
+        }
+
+        // Once congestion clears, the sender's run executes normally.
+        let road = u64::from(MAX_REQUEUES) + 6;
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 2);
+        pool.finalise(road);
+        pool.executed(road, |_| 2);
+        assert_eq!(pool.len(), 0);
     }
 }

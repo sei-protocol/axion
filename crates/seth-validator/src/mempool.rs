@@ -20,6 +20,10 @@ pub const MAX_SENDER_TXS: u64 = 1_000;
 pub const MAX_HELD_AHEAD: u64 = 64;
 /// The roads a held transaction waits for the nonces below it.
 pub const HELD_ROADS: u64 = 1_000;
+/// The most times a sender's finalised transactions are requeued at the same
+/// executed nonce before being evicted so permanently unexecutable runs cannot
+/// livelock the pool.
+pub const MAX_REQUEUES: u8 = 3;
 
 #[derive(Clone, Default)]
 pub struct Tx {
@@ -260,6 +264,8 @@ pub struct Mempool {
     ids: u64,
     /// The pending records created since the pool opened.
     runs: u64,
+    /// Consecutive requeues per sender at the same executed nonce: `(nonce, count)`.
+    requeues: HashMap<[u8; 20], (u64, u8)>,
     /// The roads below this one have executed.
     executed_below: u64,
     /// The queued transactions replacements have taken out.
@@ -291,6 +297,7 @@ impl Mempool {
             expired_below: 0,
             ids: 0,
             runs: 0,
+            requeues: HashMap::new(),
             executed_below: 0,
             #[cfg(feature = "pq")]
             replaced: 0,
@@ -794,7 +801,9 @@ impl Mempool {
                 restarted.insert(sender, Restart { id, executed, txs });
             } else if executed >= p.next {
                 self.pending.remove(&sender);
+                self.requeues.remove(&sender);
             } else {
+                self.requeues.remove(&sender);
                 #[cfg(feature = "pq")]
                 if p.queued.front().is_some_and(|q| q.nonce == f.tx.nonce) {
                     p.queued.pop_front();
@@ -854,6 +863,20 @@ impl Mempool {
         let mut result = Ok(());
         let mut front = Vec::new();
         for (sender, restart) in restarted {
+            let count = match self.requeues.get_mut(&sender) {
+                Some((nonce, count)) if *nonce == restart.executed => {
+                    *count = count.saturating_add(1);
+                    *count
+                }
+                _ => {
+                    self.requeues.insert(sender, (restart.executed, 1));
+                    1
+                }
+            };
+            if count > MAX_REQUEUES {
+                self.requeues.remove(&sender);
+                continue;
+            }
             let Restart {
                 executed, mut txs, ..
             } = restart;
@@ -908,6 +931,8 @@ impl Mempool {
                     queued,
                 };
                 self.pending.insert(sender, p);
+            } else {
+                self.requeues.remove(&sender);
             }
         }
         for tx in front.into_iter().rev() {
@@ -1876,5 +1901,36 @@ mod tests {
         assert_eq!(queued(&pool), [(2, 0), (2, 1), (2, 2), (2, 3)]);
         assert_eq!(pool.next_nonce(&[1; 20], 2), 2);
         assert_eq!(pool.next_nonce(&[2; 20], 0), 4);
+    }
+
+    #[test]
+    fn a_repeatedly_rejected_sender_is_evicted_after_max_requeues() {
+        let limits = Limits {
+            txs: 4,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 8);
+        assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
+        assert!(pool.insert(from(1, 1), 0, U256::ZERO).is_ok());
+
+        // The first MAX_REQUEUES roads that fail to advance nonce 0 requeue the run.
+        for road in 1..=u64::from(MAX_REQUEUES) {
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 2);
+            pool.finalise(road);
+            pool.executed(road, |_| 0);
+            assert_eq!(pool.len(), 2);
+        }
+
+        // One more failure at the same executed nonce evicts the stuck run so
+        // the pool drains and accepts a fresh transaction at nonce 0.
+        let road = u64::from(MAX_REQUEUES) + 1;
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 2);
+        pool.finalise(road);
+        pool.executed(road, |_| 0);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.depths().0, 0);
+        assert_eq!(pool.next_nonce(&[1; 20], 0), 0);
+        assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
     }
 }

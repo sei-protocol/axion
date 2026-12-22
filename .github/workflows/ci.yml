@@ -140,7 +140,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/sei-load
-          ref: bb241618213467ec5e11651a9510977d60755850
+          ref: 5c249ce0e2dc01e7ca06656df3a39c6b8a93fcd6
           path: sei-load
           token: ${{ steps.sei-load-token.outputs.token }}
           persist-credentials: false
@@ -151,8 +151,12 @@ jobs:
           go-version-file: sei-load/go.mod
           cache-dependency-path: sei-load/go.sum
 
-      - name: Test the PQ adapter and compare regenerated parity fixtures
-        run: bash tools/seth-pqload/sei-load/build.sh sei-load "$RUNNER_TEMP/sei-load-pq"
+      - name: Verify pinned sei-load PQ fixtures match sei-load
+        run: |
+          for f in parity-vectors.txt parity-vectors-44.txt parity-batch-44.txt parity-batch-65.txt; do
+            cmp "tools/seth-pqload/fixtures/$f" "sei-load/sender/testdata/$f"
+          done
+          cd sei-load && go test -count=1 ./sender
 
   # Runs the ignored crash tests, each in its own process as nextest runs every
   # test, so a child forked by one never holds another's file locks.

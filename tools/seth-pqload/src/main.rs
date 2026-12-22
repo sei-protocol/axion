@@ -11,8 +11,7 @@ mod run;
 mod submit;
 
 use std::collections::HashMap;
-use std::os::unix::process::CommandExt as _;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
@@ -30,7 +29,6 @@ const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts 
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
-                     \x20      seth-pqload sei-load ADAPTER [--auth mldsa44|mldsa65] [--pq-batch-size 2..16] --config FILE [sei-load flags...]\n\
                      net defaults to mldsa65. run uses the scheme saved by net; older directories require --auth.";
 
 pub const CHAIN_ID: u64 = 713_799;
@@ -219,12 +217,6 @@ fn flags(args: &[String]) -> Option<HashMap<&str, &str>> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [mode, binary, rest @ ..] = args.as_slice() {
-        if mode == "sei-load" {
-            eprintln!("seth-pqload: {}", launch_sei_load(binary, rest));
-            return ExitCode::FAILURE;
-        }
-    }
     let ran = match (
         args.first().map(String::as_str),
         flags(args.get(1..).unwrap_or_default()),
@@ -240,46 +232,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn launch_sei_load(binary: &str, flags: &[String]) -> String {
-    let (auth, flags) = match flags {
-        [flag, auth, rest @ ..] if flag == "--auth" => match auth.as_str() {
-            "mldsa44" | "mldsa65" => (auth.as_str(), rest),
-            _ => return format!("unsupported sei-load PQ scheme {auth}"),
-        },
-        [flag] if flag == "--auth" => return "--auth requires mldsa44 or mldsa65".into(),
-        _ => ("mldsa65", flags),
-    };
-    let (batch_size, flags) = match flags {
-        [flag, size, rest @ ..] if flag == "--pq-batch-size" => {
-            if !size
-                .parse::<u8>()
-                .is_ok_and(|size| (2..=16).contains(&size))
-            {
-                return "--pq-batch-size requires an integer between 2 and 16".into();
-            }
-            (size.as_str(), rest)
-        }
-        [flag] if flag == "--pq-batch-size" => return "--pq-batch-size requires a size".into(),
-        _ => ("", flags),
-    };
-    let adapter = match Command::new(binary)
-        .arg("--seth-pqload-adapter-version")
-        .output()
-    {
-        Ok(adapter) => adapter,
-        Err(e) => return format!("run {binary}: {e}"),
-    };
-    if !adapter.status.success() || adapter.stdout != b"seth-pqload-pq-v2\n" {
-        return format!("{binary} is not the pinned sei-load PQ adapter");
-    }
-    let error = Command::new(binary)
-        .env("SETH_PQLOAD_AUTH", auth)
-        .env("SETH_PQLOAD_BATCH_SIZE", batch_size)
-        .args(flags)
-        .exec();
-    format!("run {binary}: {error}")
 }
 
 /// The value of `flag`, parsed.
@@ -319,19 +271,21 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    // Fixtures are copied from sei-protocol/sei-load sender/testdata at commit
+    // 5c249ce0e2dc01e7ca06656df3a39c6b8a93fcd6 and checked in CI against that commit.
     #[test]
-    fn pinned_sei_load_adapter_matches_the_engine_body() {
+    fn sei_load_pq_fixtures_match_the_engine_body() {
         check_parity(
             ML_DSA_65,
             135_460,
             "PQLOAD_TEST_VECTORS",
-            include_str!("../sei-load/parity-vectors.txt"),
+            include_str!("../fixtures/parity-vectors.txt"),
         );
         check_parity(
             ML_DSA_44,
             81_236,
             "PQLOAD_TEST_VECTORS_44",
-            include_str!("../sei-load/parity-vectors-44.txt"),
+            include_str!("../fixtures/parity-vectors-44.txt"),
         );
     }
 
@@ -393,10 +347,10 @@ mod tests {
     }
 
     #[test]
-    fn pinned_sei_load_batch_matches_the_engine_bodies_and_signature() {
+    fn sei_load_pq_batch_fixtures_match_the_engine_bodies_and_signature() {
         for (alg, fixture) in [
-            (ML_DSA_44, include_str!("../sei-load/parity-batch-44.txt")),
-            (ML_DSA_65, include_str!("../sei-load/parity-batch-65.txt")),
+            (ML_DSA_44, include_str!("../fixtures/parity-batch-44.txt")),
+            (ML_DSA_65, include_str!("../fixtures/parity-batch-65.txt")),
         ] {
             check_pinned_sei_load_batch(alg, fixture);
         }

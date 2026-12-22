@@ -12,6 +12,7 @@ use revm::primitives::KECCAK_EMPTY;
 use revm::state::{AccountInfo, Bytecode};
 use seth_engine::{AccountChange, EngineError, PreState, StateReadError};
 
+use crate::metrics::ConflictKind;
 use crate::MemoryError;
 
 const SHARDS: usize = 64;
@@ -298,10 +299,19 @@ impl<'a> Memory<'a> {
             .or_insert(code);
     }
 
-    /// Whether every read of `tx` still sees the same value.
-    pub(crate) fn validate(&self, tx: usize, reads: &[Read]) -> Result<bool, StateReadError> {
+    /// Returns `None` if every read of `tx` still sees the same value, or the
+    /// [`ConflictKind`] of the first read that changed.
+    pub(crate) fn validate(
+        &self,
+        tx: usize,
+        reads: &[Read],
+    ) -> Result<Option<ConflictKind>, StateReadError> {
         let has_resets = self.resets.load(Ordering::SeqCst);
         for read in reads {
+            let kind = match read {
+                Read::Account { .. } => ConflictKind::Account,
+                Read::Slot { .. } => ConflictKind::Slot,
+            };
             let same = match read {
                 Read::Account {
                     address,
@@ -349,7 +359,7 @@ impl<'a> Memory<'a> {
                                     Err(error) => {
                                         return match error {
                                             MemoryError::Blocked(_)
-                                            | MemoryError::BalanceOverflow => Ok(false),
+                                            | MemoryError::BalanceOverflow => Ok(Some(kind)),
                                             MemoryError::State(error) => Err(error),
                                         }
                                     }
@@ -378,12 +388,12 @@ impl<'a> Memory<'a> {
             match same {
                 Ok(true) => {}
                 Ok(false) | Err(MemoryError::Blocked(_) | MemoryError::BalanceOverflow) => {
-                    return Ok(false)
+                    return Ok(Some(kind))
                 }
                 Err(MemoryError::State(error)) => return Err(error),
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// Replaces the writes of `tx`. Returns whether it wrote a location its
@@ -608,7 +618,7 @@ mod tests {
                 from_pre: slot_from_pre,
             },
         ];
-        assert!(memory.validate(1, &reads).unwrap());
+        assert_eq!(memory.validate(1, &reads).unwrap(), None);
         assert_eq!(pre.reads.load(Ordering::SeqCst), reads_after_exec);
 
         // If tx 0 wrote slot = 9, tx 1 read it (from_pre = false), then tx 0
@@ -627,6 +637,9 @@ mod tests {
             value: written_val,
             from_pre,
         }];
-        assert!(!memory.validate(1, &stale).unwrap());
+        assert_eq!(
+            memory.validate(1, &stale).unwrap(),
+            Some(ConflictKind::Slot)
+        );
     }
 }

@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Error, Result};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
 mod commits;
@@ -244,6 +244,7 @@ impl Node {
         }
         let opened = consensus.index().saturating_sub(1);
         let committee = RwLock::new(Arc::new(epoch.committee.clone()));
+        let view_recorded = consensus.view();
         let state = State {
             epoch,
             consensus,
@@ -275,6 +276,11 @@ impl Node {
             early_qcs: HashMap::new(),
             tips: Tips::default(),
             produced: VecDeque::new(),
+            last_commit: None,
+            view_started: Instant::now(),
+            view_recorded,
+            leader_commits: HashMap::new(),
+            leader_timeouts: HashMap::new(),
             unsynced: None,
             syncing: HashMap::new(),
             anchor,
@@ -361,6 +367,50 @@ impl Node {
     pub fn heard(&self) -> Vec<([u8; 32], Heard)> {
         let st = self.lock();
         st.heard.iter().map(|(k, h)| (*k, h.clone())).collect()
+    }
+
+    /// Own lane blocks in flight, counted by stage:
+    /// `[lane_qc, proposal, prepare_qc, commit_qc]`.
+    pub fn lane_blocks_in_flight(&self) -> [usize; 4] {
+        let st = self.lock();
+        let proposal = st.consensus.proposal_lane_range(&self.key);
+        let mut counts = [0usize; 4];
+        for &(n, _, qced) in &st.produced {
+            if let Some((first, next, prepared)) = proposal {
+                if n >= first && n < next {
+                    counts[if prepared { 3 } else { 2 }] += 1;
+                    continue;
+                }
+            }
+            if qced || st.tally.qc_from(&self.key, n).is_some() {
+                counts[1] += 1;
+            } else {
+                counts[0] += 1;
+            }
+        }
+        counts
+    }
+
+    /// Commits and local view timeouts counted by leader key.
+    pub fn leader_stats(&self) -> Vec<([u8; 32], u64, u64)> {
+        let st = self.lock();
+        let mut keys: Vec<[u8; 32]> = st
+            .leader_commits
+            .keys()
+            .chain(st.leader_timeouts.keys())
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_iter()
+            .map(|k| {
+                (
+                    k,
+                    st.leader_commits.get(&k).copied().unwrap_or(0),
+                    st.leader_timeouts.get(&k).copied().unwrap_or(0),
+                )
+            })
+            .collect()
     }
 
     /// The finalised roads waiting for their lane blocks before this member

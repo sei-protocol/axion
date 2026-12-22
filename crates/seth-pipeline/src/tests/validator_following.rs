@@ -40,7 +40,7 @@ async fn decodes_roads_while_fetching_ahead() {
         roads_tx,
     ));
     for want in 1..=4 {
-        let (decoded, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
+        let (decoded, _, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
             .await
             .unwrap()
             .unwrap()

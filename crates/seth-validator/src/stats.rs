@@ -55,14 +55,89 @@ impl Drop for Up {
     }
 }
 
+/// Exponential latency bucket upper bounds in seconds: 1 ms * 1.5^i up to ~128 s.
+pub const LATENCY_BOUNDS: [f64; 30] = {
+    let (mut bounds, mut bound, mut i) = ([0.0; 30], 0.001, 0);
+    while i < bounds.len() {
+        bounds[i] = bound;
+        bound *= 1.5;
+        i += 1;
+    }
+    bounds
+};
+
+/// Fixed-bucket latency histogram backed by relaxed atomics.
+pub struct DurationHistogram {
+    pub buckets: [AtomicU64; LATENCY_BOUNDS.len() + 1],
+    pub sum_nanos: AtomicU64,
+}
+
+impl Default for DurationHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DurationHistogram {
+    pub const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; LATENCY_BOUNDS.len() + 1],
+            sum_nanos: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe(&self, d: Duration) {
+        let secs = d.as_secs_f64();
+        let bucket = LATENCY_BOUNDS.partition_point(|&bound| bound < secs);
+        self.buckets[bucket].fetch_add(1, Relaxed);
+        Stats::add(&self.sum_nanos, d);
+    }
+}
+
+/// Consensus proposal progress stages tracked by [`Stats::proposal_latency`].
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum ProposalStage {
+    PrepareVote = 0,
+    PrepareQc = 1,
+    CommitQc = 2,
+}
+
+impl ProposalStage {
+    pub const NAMES: [&str; 3] = ["prepare_vote", "prepare_qc", "commit_qc"];
+}
+
+/// In-flight stages for own lane blocks awaiting finalisation.
+pub const IN_FLIGHT_STAGES: [&str; 4] = ["lane_qc", "proposal", "prepare_qc", "commit_qc"];
+
 #[derive(Default)]
 pub struct Stats {
     /// Blocks produced on this member's own lane.
     pub lane_blocks: AtomicU64,
+    /// Transactions sealed into this member's own lane blocks.
+    pub produced_txs: AtomicU64,
+    /// Verified lane votes (or PQ tip votes) ingested.
+    pub lane_votes: AtomicU64,
+    /// Lane QCs formed or accepted.
+    pub lane_qcs: AtomicU64,
     /// Own lane blocks that a CommitQC has finalised.
     pub lane_blocks_final: AtomicU64,
     /// Time from producing each finalised own lane block to its CommitQC.
     pub lane_final_nanos: AtomicU64,
+    /// Histogram of time from producing each finalised own lane block to its CommitQC.
+    pub lane_final: DurationHistogram,
+    /// Histogram of time from producing an own lane block to forming its LaneQC.
+    pub lane_qc_wait: DurationHistogram,
+    /// Histogram of time lane production waited for lane capacity or room.
+    pub lane_capacity_wait: DurationHistogram,
+    /// Whether lane production is currently waiting for capacity or room (0 or 1).
+    pub lane_capacity_waiting: AtomicU64,
+    /// Histogram of receive latency (wall-clock now - created_at) for peer lane blocks.
+    pub lane_block_receive: DurationHistogram,
+    /// Consensus latency per stage from view start.
+    pub proposal_latency: [DurationHistogram; ProposalStage::NAMES.len()],
+    /// Commit-to-commit interval: index 0 = view 0 (no timeout), index 1 = view > 0 (timed out).
+    pub commit_interval: [DurationHistogram; 2],
     pub proposals: AtomicU64,
     pub prepare_votes: AtomicU64,
     pub commit_votes: AtomicU64,
@@ -222,5 +297,19 @@ mod tests {
             let bound = LockTimes::bound(bucket);
             assert!(nanos as f64 / 1e9 <= bound, "{nanos} ns over {bound} s");
         }
+    }
+
+    #[test]
+    fn duration_histogram_buckets_observations() {
+        let h = DurationHistogram::new();
+        h.observe(Duration::from_micros(500));
+        h.observe(Duration::from_millis(1));
+        h.observe(Duration::from_secs(1000));
+        assert_eq!(h.buckets[0].load(Relaxed), 2);
+        assert_eq!(h.buckets[LATENCY_BOUNDS.len()].load(Relaxed), 1);
+        assert_eq!(
+            h.sum_nanos.load(Relaxed),
+            500_000 + 1_000_000 + 1_000_000_000_000
+        );
     }
 }

@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::ThreadPool;
 use seth_executor::Rows;
@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::chain::Chain;
 use crate::failure::invalid;
-use crate::metrics::{Metrics, METRICS};
+use crate::metrics::{Metrics, Stage, METRICS};
 use crate::pools::decode_apart;
 use seth_admission::Senders;
 
@@ -79,17 +79,17 @@ pub(super) type Proving = (
     Vec<seth_p2p::autobahn::Block>,
 );
 
-/// A decoded road, what proves it, and when its lane blocks were created.
-pub(super) type Fetched = (Decoded, Option<Proving>, Vec<Duration>);
+/// A decoded road, what proves it, when its lane blocks were created, and when it arrived.
+pub(super) type Fetched = (Decoded, Option<Proving>, Vec<Duration>, Instant);
 
 /// Hands the producer of snapshots what proves `road`, if it came with it,
-/// and queues when its lane blocks were created for its execution.
+/// and queues when its lane blocks were created and when the road arrived.
 pub(super) fn keep_proving(
     rpc: &Rpc<Chain>,
-    (road, proving, created): Fetched,
-    executing: &mut VecDeque<Vec<Duration>>,
+    (road, proving, created, received): Fetched,
+    executing: &mut VecDeque<(u64, Vec<Duration>, Instant)>,
 ) -> Decoded {
-    executing.push_back(created);
+    executing.push_back((road.block().height, created, received));
     if let Some((qc, blocks)) = proving {
         let mut guard = rpc.chain_mut();
         let chain = &mut *guard;
@@ -140,7 +140,11 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                     let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
                     let created = lane_created(&road);
-                    Ok((road_block(road)?, proving, created, span))
+                    let received = Instant::now();
+                    if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                        METRICS.receive_latency.observe(&created, now);
+                    }
+                    Ok((road_block(road)?, proving, created, received, span))
                 }),
                 Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
             };
@@ -152,7 +156,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     }));
     while let Some(block) = fetched_rx.recv().await {
         let decoded = match block {
-            Ok((block, proving, created, span)) => {
+            Ok((block, proving, created, received, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
                 let queue = roads.clone();
@@ -173,12 +177,14 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     if let Some(rows) = saved {
                         read_ahead(&recoverer, &*rows, &decoded);
                     }
-                    Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
+                    let elapsed = started.elapsed();
+                    Metrics::add_nanos(&METRICS.decode_nanos, elapsed);
+                    METRICS.observe_stage(Stage::Decode, elapsed);
                     decoded
                 });
                 decoded
                     .await
-                    .map(|d| (d, proving, created))
+                    .map(|d| (d, proving, created, received))
                     .map_err(invalid)
             }
             Err(e) => Err(e),

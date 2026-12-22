@@ -333,6 +333,26 @@ impl Consensus {
         self.epoch.committee.leader(v.index, v.number)
     }
 
+    /// If the current view has a verified proposal that covers `lane`, returns
+    /// `(first, next, prepared)` where `prepared` is whether a PrepareQC has
+    /// formed for the current view.
+    pub fn proposal_lane_range(&self, lane: &[u8; 32]) -> Option<(u64, u64, bool)> {
+        let v = self.view();
+        let header = self
+            .proposals
+            .get(&v)?
+            .proposal
+            .as_ref()?
+            .msg
+            .as_ref()?
+            .header
+            .as_ref()?;
+        let member = self.epoch.committee.member(lane)?;
+        let (first, next, _) = lane_range(Some(header), (member.key, member.joined)).ok()?;
+        let prepared = self.prepares.formed == Some(v);
+        Some((first, next, prepared))
+    }
+
     /// What to do first after a restart: send this validator's persisted
     /// votes and TimeoutQC again, but not stale ones, and count the votes, as
     /// the tallies start empty. A stale timeout vote is signed again without

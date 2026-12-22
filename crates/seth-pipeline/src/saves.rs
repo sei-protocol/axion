@@ -18,7 +18,7 @@ use seth_storage::{self as storage, Computed};
 
 use crate::chain::Chain;
 use crate::failure::Halt;
-use crate::metrics::{Metrics, METRICS};
+use crate::metrics::{Metrics, Stage, METRICS};
 use crate::priority;
 
 #[derive(Default)]
@@ -84,8 +84,17 @@ impl Chain {
     pub(super) fn start_snapshot_save(&mut self) {
         match self.saves.running {
             None => self.start_save(),
-            Some(_) => self.saves.queued = self.freeze_save(),
+            Some(_) => {
+                self.saves.queued = self.freeze_save();
+                self.update_save_queue_metric();
+            }
         }
+    }
+
+    fn update_save_queue_metric(&self) {
+        let depth =
+            u64::from(self.saves.running.is_some()) + u64::from(self.saves.queued.is_some());
+        METRICS.save_queue.store(depth, Relaxed);
     }
 
     /// Freezes the state for a save, if the chain has a store.
@@ -167,6 +176,7 @@ impl Chain {
             started: Instant::now(),
             done,
         });
+        self.update_save_queue_metric();
     }
 
     /// Moves the state onto the rows a finished save wrote, first waiting
@@ -194,10 +204,14 @@ impl Chain {
             .unwrap_or_else(PoisonError::into_inner) = Some(base.clone());
         self.published.unfreeze(&saving.layer, base.clone());
         self.state.unfreeze(&saving.layer, base);
-        Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
+        let elapsed = saving.started.elapsed();
+        Metrics::add_nanos(&METRICS.save_nanos, elapsed);
+        METRICS.observe_stage(Stage::Save, elapsed);
         METRICS.saves.fetch_add(1, Relaxed);
         if let Some(frozen) = self.saves.completed(saving.road, checked, saving.layer) {
             self.spawn_save(frozen);
+        } else {
+            self.update_save_queue_metric();
         }
         Ok(())
     }

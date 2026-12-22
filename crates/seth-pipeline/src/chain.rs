@@ -25,7 +25,7 @@ use crate::app_hash::AppHashTracker;
 use crate::decoding::SavedRows;
 use crate::epochs::Registry;
 use crate::failure::Halt;
-use crate::metrics::{Metrics, METRICS};
+use crate::metrics::{Metrics, Stage, METRICS};
 use crate::pools::drop_apart;
 use crate::recorder::Recorder;
 use crate::rpc_chain::RecentRoads;
@@ -101,7 +101,9 @@ impl Chain {
         ExecutedRoad::of(road, |road| {
             let started = Instant::now();
             let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
-            Metrics::add_nanos(&METRICS.plan_nanos, started.elapsed());
+            let elapsed = started.elapsed();
+            Metrics::add_nanos(&METRICS.plan_nanos, elapsed);
+            METRICS.observe_stage(Stage::Plan, elapsed);
             plan
         })
     }
@@ -144,7 +146,9 @@ impl Chain {
                                 next,
                             );
                         Metrics::add_nanos(&METRICS.seal_nanos, sealing);
+                        METRICS.observe_stage(Stage::Seal, sealing);
                         Metrics::add_nanos(&METRICS.plan_nanos, planning);
+                        METRICS.observe_stage(Stage::Plan, planning);
                         let waited = sealed_at.abs_diff(planned_at);
                         let waiting = if sealed_at > planned_at {
                             &METRICS.plan_seal_wait_nanos
@@ -165,8 +169,10 @@ impl Chain {
                     || seal(&self.state, &self.network, &self.tip, &plan),
                     || Accounts::of(plan.pending()),
                 );
-                Metrics::add_nanos(&METRICS.commit_nanos, sealing.elapsed());
-                Metrics::add_nanos(&METRICS.seal_nanos, sealing.elapsed());
+                let elapsed = sealing.elapsed();
+                Metrics::add_nanos(&METRICS.commit_nanos, elapsed);
+                Metrics::add_nanos(&METRICS.seal_nanos, elapsed);
+                METRICS.observe_stage(Stage::Seal, elapsed);
                 (seal.map(|seal| (plan, seal, accounts)), None)
             }
             (Err(e), _) => (Err(e), None),
@@ -219,8 +225,12 @@ impl Chain {
             accounts = of_plan;
             let applying = Instant::now();
             let executed = apply(&mut self.state, plan, seal);
-            Metrics::add_nanos(&METRICS.apply_nanos, applying.elapsed());
-            Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
+            let applied = applying.elapsed();
+            let committed = started.elapsed();
+            Metrics::add_nanos(&METRICS.apply_nanos, applied);
+            METRICS.observe_stage(Stage::Apply, applied);
+            Metrics::add_nanos(&METRICS.commit_nanos, committed);
+            METRICS.observe_stage(Stage::Commit, committed);
             executed
         }) {
             Ok(executed) => executed,
@@ -242,7 +252,9 @@ impl Chain {
                 return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
             }
         };
-        Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
+        let execute_elapsed = started.elapsed();
+        Metrics::add_nanos(&METRICS.execute_nanos, execute_elapsed);
+        METRICS.observe_stage(Stage::Execute, execute_elapsed);
         METRICS.roads.fetch_add(1, Relaxed);
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
         METRICS.rejected(&executed.output.rejected);
@@ -253,8 +265,13 @@ impl Chain {
         METRICS.held_deleted.store(deleted as u64, Relaxed);
         let mut output = executed.output;
         // Only the executed transactions are in the block.
-        METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
+        let n_receipts = output.receipts.len() as u64;
+        METRICS.txs.fetch_add(n_receipts, Relaxed);
+        let succeeded = output.receipts.iter().filter(|r| r.status).count() as u64;
+        METRICS.record_tx_status(succeeded, n_receipts - succeeded);
         let txs = output.take_executed(&mut txs);
+        let tx_bytes: u64 = txs.iter().map(|tx| tx.len() as u64).sum();
+        METRICS.tx_bytes.fetch_add(tx_bytes, Relaxed);
         let receipts = std::mem::take(&mut output.receipts);
         let road = Road {
             number: index,

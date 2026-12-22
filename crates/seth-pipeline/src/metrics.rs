@@ -6,10 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use seth_blockstm::metrics::{ConflictKind, RoadOutcome, METRICS as BLOCKSTM, RERUN_DEPTH_BOUNDS};
 use seth_executor::{Path, Rejected, Rejection, RECOVERED};
 use seth_ordering::{Removal, Removed};
 use seth_validator::node::{Heard, Node};
-use seth_validator::stats::{Actor, LockTimes, Signed, Stats};
+use seth_validator::stats::{
+    Actor, DurationHistogram, LockTimes, ProposalStage, Signed, Stats, IN_FLIGHT_STAGES,
+    LATENCY_BOUNDS,
+};
 
 use crate::hosts::Hosts;
 use crate::recorder::Recorder;
@@ -98,6 +102,14 @@ pub struct Metrics {
     pub recover_threads: AtomicU64,
     /// Transactions executed and the gas they used.
     pub txs: AtomicU64,
+    /// Executed transactions by EVM status: `[success, reverted]`.
+    pub txs_by_status: [AtomicU64; 2],
+    /// Raw encoded bytes of executed transactions.
+    pub tx_bytes: AtomicU64,
+    /// Receipts recorded into the history store by EVM status: `[success, reverted]`.
+    pub receipts_written: [AtomicU64; 2],
+    /// State saves in flight or queued (0, 1, or 2).
+    pub save_queue: AtomicU64,
     pub gas: AtomicU64,
     /// State rows written, and base rows deleted, since the last save started.
     pub held_rows: AtomicU64,
@@ -110,8 +122,16 @@ pub struct Metrics {
     pub removed: [AtomicU64; Removal::ALL.len()],
     /// CPU time of the process's threads by pool, as last sampled.
     pub thread_cpu: ThreadCpu,
+    /// Seconds from creating each lane block to receiving its road.
+    pub receive_latency: Latency,
     /// Seconds from creating each lane block to executing its road.
     pub execute_latency: Latency,
+    /// Seconds from creating each lane block to confirming its road with an AppQC.
+    pub certify_latency: Latency,
+    /// Seconds from receiving a road's lane blocks to executing it.
+    pub receive_to_execute_latency: DurationHistogram,
+    /// Per-road duration of each pipeline stage.
+    pub stage_latency: [DurationHistogram; STAGES.len()],
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
@@ -173,21 +193,34 @@ impl Lap {
     }
 }
 
-/// Upper bounds, in seconds, of the [`Latency`] buckets: sei-chain's
-/// `exp(0.001, 1.5, 30)`, computed as Prometheus's `ExponentialBuckets` does.
-const LATENCY_BOUNDS: [f64; 30] = {
-    let (mut bounds, mut bound, mut i) = ([0.0; 30], 0.001, 0);
-    while i < bounds.len() {
-        bounds[i] = bound;
-        bound *= 1.5;
-        i += 1;
-    }
-    bounds
-};
+/// Pipeline stages observed into `seth_follow_stage_latency_seconds`.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum Stage {
+    Decode = 0,
+    Plan = 1,
+    Seal = 2,
+    Apply = 3,
+    Commit = 4,
+    Execute = 5,
+    Save = 6,
+    Record = 7,
+}
 
-/// Seconds from the creation of each lane block to the execution of the road
-/// that orders it, as seid's `tendermint_internal_autobahn_data_latency`
-/// with `resource="blocks"` and `stage="execute"`.
+const STAGES: [(Stage, &str); 8] = [
+    (Stage::Decode, "decode"),
+    (Stage::Plan, "plan"),
+    (Stage::Seal, "seal"),
+    (Stage::Apply, "apply"),
+    (Stage::Commit, "commit"),
+    (Stage::Execute, "execute"),
+    (Stage::Save, "save"),
+    (Stage::Record, "record"),
+];
+
+/// Seconds from the creation of each lane block to a pipeline stage of the road
+/// that orders it, matching seid's `tendermint_internal_autobahn_data_latency`
+/// with `resource="blocks"` and `stage="receive|execute|certify"`.
 pub struct Latency {
     /// Observations by the first bound at or above them, then those above all.
     buckets: [AtomicU64; LATENCY_BOUNDS.len() + 1],
@@ -203,8 +236,8 @@ impl Latency {
         }
     }
 
-    /// Observes lane blocks created at `created` and executed at `now`, both
-    /// since the Unix epoch.
+    /// Observes lane blocks created at `created` and reaching a stage at `now`,
+    /// both since the Unix epoch.
     pub fn observe(&self, created: &[Duration], now: Duration) {
         for &created in created {
             let seconds = go_seconds(now.as_nanos() as i128 - created.as_nanos() as i128);
@@ -215,23 +248,28 @@ impl Latency {
         }
     }
 
-    fn rows(&self) -> String {
-        let name = "seth_follow_latency_seconds";
-        let labels = r#"resource="blocks",stage="execute""#;
-        let mut out = format!(
-            "# HELP {name} Seconds from creating each lane block to executing the road that orders it.\n\
-             # TYPE {name} histogram\n"
-        );
+    fn append_series(&self, out: &mut String, name: &str, stage: &str) {
+        let labels = format!(r#"resource="blocks",stage="{stage}""#);
         let mut count = 0;
         for (bucket, n) in self.buckets.iter().enumerate() {
             count += n.load(Relaxed);
             let le = LATENCY_BOUNDS
                 .get(bucket)
                 .map_or("+Inf".into(), f64::to_string);
-            out += &format!("{name}_bucket{{{labels},le=\"{le}\"}} {count}\n");
+            *out += &format!("{name}_bucket{{{labels},le=\"{le}\"}} {count}\n");
         }
         let sum = f64::from_bits(self.sum.load(Relaxed));
-        out += &format!("{name}_sum{{{labels}}} {sum}\n{name}_count{{{labels}}} {count}\n");
+        *out += &format!("{name}_sum{{{labels}}} {sum}\n{name}_count{{{labels}}} {count}\n");
+    }
+
+    #[cfg(test)]
+    fn rows(&self) -> String {
+        let name = "seth_follow_latency_seconds";
+        let mut out = format!(
+            "# HELP {name} Seconds from creating each lane block to reaching each pipeline stage of its road.\n\
+             # TYPE {name} histogram\n"
+        );
+        self.append_series(&mut out, name, "execute");
         out
     }
 }
@@ -282,6 +320,10 @@ impl Metrics {
             peer_switches: AtomicU64::new(0),
             app_qcs_queued: AtomicU64::new(0),
             txs: AtomicU64::new(0),
+            txs_by_status: [const { AtomicU64::new(0) }; 2],
+            tx_bytes: AtomicU64::new(0),
+            receipts_written: [const { AtomicU64::new(0) }; 2],
+            save_queue: AtomicU64::new(0),
             gas: AtomicU64::new(0),
             held_rows: AtomicU64::new(0),
             held_deleted: AtomicU64::new(0),
@@ -290,7 +332,11 @@ impl Metrics {
             seal_threads: AtomicU64::new(0),
             recover_threads: AtomicU64::new(0),
             thread_cpu: ThreadCpu::new(),
+            receive_latency: Latency::new(),
             execute_latency: Latency::new(),
+            certify_latency: Latency::new(),
+            receive_to_execute_latency: DurationHistogram::new(),
+            stage_latency: [const { DurationHistogram::new() }; STAGES.len()],
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
             duty: OnceLock::new(),
@@ -299,6 +345,28 @@ impl Metrics {
 
     pub fn add_nanos(counter: &AtomicU64, d: Duration) {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
+    }
+
+    pub fn observe_stage(&self, stage: Stage, d: Duration) {
+        self.stage_latency[stage as usize].observe(d);
+    }
+
+    pub fn record_tx_status(&self, succeeded: u64, reverted: u64) {
+        if succeeded > 0 {
+            self.txs_by_status[0].fetch_add(succeeded, Relaxed);
+        }
+        if reverted > 0 {
+            self.txs_by_status[1].fetch_add(reverted, Relaxed);
+        }
+    }
+
+    pub fn record_receipts_written(&self, succeeded: u64, reverted: u64) {
+        if succeeded > 0 {
+            self.receipts_written[0].fetch_add(succeeded, Relaxed);
+        }
+        if reverted > 0 {
+            self.receipts_written[1].fetch_add(reverted, Relaxed);
+        }
     }
 
     /// Whether the follower is in sync at `now`, in Unix seconds: it
@@ -335,7 +403,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 38] = [
+        let rows: [(&str, &str, &str, f64); 40] = [
             (
                 "next_road",
                 "gauge",
@@ -371,6 +439,18 @@ impl Metrics {
                 "counter",
                 "Transactions executed.",
                 self.txs.load(Relaxed) as f64,
+            ),
+            (
+                "tx_bytes_total",
+                "counter",
+                "Raw encoded bytes of executed transactions.",
+                self.tx_bytes.load(Relaxed) as f64,
+            ),
+            (
+                "save_queue",
+                "gauge",
+                "State saves currently running or queued behind a running save.",
+                self.save_queue.load(Relaxed) as f64,
             ),
             (
                 "gas_total",
@@ -571,7 +651,10 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
-        out += &self.execute_latency.rows();
+        out += &self.latency_rows();
+        out += &self.stage_latency_rows();
+        out += &self.tx_status_rows();
+        out += &blockstm_rows();
         out += &build_rows(self.duty.get());
         out += &self.thread_rows();
         out += &actor_rows();
@@ -591,6 +674,66 @@ impl Metrics {
             out += &validator_rows(node);
         }
         out
+    }
+
+    /// Block latency by stage (`receive`, `execute`, `certify`) and monotonic
+    /// receive-to-execute latency.
+    fn latency_rows(&self) -> String {
+        let name = "seth_follow_latency_seconds";
+        let mut out = format!(
+            "# HELP {name} Seconds from creating each lane block to reaching each pipeline stage of its road.\n\
+             # TYPE {name} histogram\n"
+        );
+        self.receive_latency
+            .append_series(&mut out, name, "receive");
+        self.execute_latency
+            .append_series(&mut out, name, "execute");
+        self.certify_latency
+            .append_series(&mut out, name, "certify");
+        let r2e = "seth_follow_receive_to_execute_seconds";
+        out += &format!(
+            "# HELP {r2e} Seconds from receiving a road's lane blocks to executing it.\n\
+             # TYPE {r2e} histogram\n"
+        );
+        render_duration_histogram(&mut out, r2e, None, &self.receive_to_execute_latency);
+        out
+    }
+
+    /// Per-road duration histograms for each pipeline stage.
+    fn stage_latency_rows(&self) -> String {
+        let name = "seth_follow_stage_latency_seconds";
+        let mut out = format!(
+            "# HELP {name} Duration of each pipeline stage per road.\n\
+             # TYPE {name} histogram\n"
+        );
+        for (stage, label) in STAGES {
+            let labels = format!(r#"stage="{label}""#);
+            render_duration_histogram(
+                &mut out,
+                name,
+                Some(&labels),
+                &self.stage_latency[stage as usize],
+            );
+        }
+        out
+    }
+
+    /// Executed transactions and recorded receipts broken down by EVM status.
+    fn tx_status_rows(&self) -> String {
+        format!(
+            "# HELP seth_follow_txs_by_status_total Executed transactions by EVM receipt status.\n\
+             # TYPE seth_follow_txs_by_status_total counter\n\
+             seth_follow_txs_by_status_total{{status=\"success\"}} {}\n\
+             seth_follow_txs_by_status_total{{status=\"reverted\"}} {}\n\
+             # HELP seth_follow_receipts_written_total Receipts written to the history store by EVM status.\n\
+             # TYPE seth_follow_receipts_written_total counter\n\
+             seth_follow_receipts_written_total{{status=\"success\"}} {}\n\
+             seth_follow_receipts_written_total{{status=\"reverted\"}} {}\n",
+            self.txs_by_status[0].load(Relaxed),
+            self.txs_by_status[1].load(Relaxed),
+            self.receipts_written[0].load(Relaxed),
+            self.receipts_written[1].load(Relaxed),
+        )
     }
 
     /// The admitted senders a road's decode took, and those dropped first.
@@ -930,7 +1073,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
     let (app_road, room) = node.app_progress();
-    let rows: [(&str, &str, &str, f64); 28] = [
+    let rows: [(&str, &str, &str, f64); 32] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -1031,6 +1174,30 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             n(&s.lane_blocks),
         ),
         (
+            "produced_txs_total",
+            "counter",
+            "Transactions sealed into this member's own lane blocks.",
+            n(&s.produced_txs),
+        ),
+        (
+            "lane_votes_total",
+            "counter",
+            "Verified lane votes or PQ tip votes ingested.",
+            n(&s.lane_votes),
+        ),
+        (
+            "lane_qcs_total",
+            "counter",
+            "Lane QCs formed or accepted.",
+            n(&s.lane_qcs),
+        ),
+        (
+            "lane_capacity_waiting",
+            "gauge",
+            "1 while lane block production is waiting for lane capacity or room, 0 otherwise.",
+            n(&s.lane_capacity_waiting),
+        ),
+        (
             "lane_blocks_final_total",
             "counter",
             "Blocks of this member's lane that a CommitQC finalised.",
@@ -1091,9 +1258,159 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "# HELP seth_validator_{name} {help}\n# TYPE seth_validator_{name} {kind}\nseth_validator_{name} {value}\n"
         );
     }
+    out += &in_flight_rows(node.lane_blocks_in_flight());
+    out += &validator_latency_rows(s);
+    out += &leader_rows(node.leader_stats());
     out += &lock_rows("state_lock", "the consensus state lock", &s.state_lock);
     out += &bad_signature_rows(s);
     out + &peer_rows(node.heard())
+}
+
+/// Appends Prometheus bucket, sum, and count lines for a [`DurationHistogram`].
+fn render_duration_histogram(
+    out: &mut String,
+    name: &str,
+    labels: Option<&str>,
+    h: &DurationHistogram,
+) {
+    let mut count = 0;
+    for (bucket, n) in h.buckets.iter().enumerate() {
+        count += n.load(Relaxed);
+        let le = LATENCY_BOUNDS
+            .get(bucket)
+            .map_or("+Inf".into(), f64::to_string);
+        match labels {
+            Some(l) => *out += &format!("{name}_bucket{{{l},le=\"{le}\"}} {count}\n"),
+            None => *out += &format!("{name}_bucket{{le=\"{le}\"}} {count}\n"),
+        }
+    }
+    let sum = h.sum_nanos.load(Relaxed) as f64 / 1e9;
+    match labels {
+        Some(l) => *out += &format!("{name}_sum{{{l}}} {sum}\n{name}_count{{{l}}} {count}\n"),
+        None => *out += &format!("{name}_sum {sum}\n{name}_count {count}\n"),
+    }
+}
+
+/// Block-STM parallel execution counters and per-road rerun depth histogram.
+fn blockstm_rows() -> String {
+    let mut out = String::from(
+        "# HELP seth_follow_blockstm_roads_total Roads executed by Block-STM outcome.\n\
+         # TYPE seth_follow_blockstm_roads_total counter\n",
+    );
+    for (outcome, label) in RoadOutcome::ALL {
+        let count = BLOCKSTM.roads[outcome as usize].load(Relaxed);
+        out += &format!("seth_follow_blockstm_roads_total{{outcome=\"{label}\"}} {count}\n");
+    }
+    out += &format!(
+        "# HELP seth_follow_blockstm_reruns_total Speculative transaction validation aborts in Block-STM.\n\
+         # TYPE seth_follow_blockstm_reruns_total counter\n\
+         seth_follow_blockstm_reruns_total {}\n",
+        BLOCKSTM.reruns.load(Relaxed),
+    );
+    out += "# HELP seth_follow_blockstm_conflicts_total Block-STM validation conflicts by state kind.\n\
+            # TYPE seth_follow_blockstm_conflicts_total counter\n";
+    for (kind, label) in ConflictKind::ALL {
+        let count = BLOCKSTM.conflicts[kind as usize].load(Relaxed);
+        out += &format!("seth_follow_blockstm_conflicts_total{{kind=\"{label}\"}} {count}\n");
+    }
+    let name = "seth_follow_blockstm_rerun_depth";
+    out += &format!(
+        "# HELP {name} Validation aborts (reruns) per Block-STM attempted road.\n\
+         # TYPE {name} histogram\n"
+    );
+    let mut count = 0;
+    for (bucket, n) in BLOCKSTM.rerun_depth_buckets.iter().enumerate() {
+        count += n.load(Relaxed);
+        let le = RERUN_DEPTH_BOUNDS
+            .get(bucket)
+            .map_or("+Inf".into(), u64::to_string);
+        out += &format!("{name}_bucket{{le=\"{le}\"}} {count}\n");
+    }
+    let sum = BLOCKSTM.rerun_depth_sum.load(Relaxed);
+    out += &format!("{name}_sum {sum}\n{name}_count {count}\n");
+    out
+}
+
+/// Own lane blocks currently in flight, broken down by consensus stage.
+fn in_flight_rows(counts: [usize; 4]) -> String {
+    let mut out = String::from(
+        "# HELP seth_validator_lane_blocks_in_flight Own lane blocks awaiting finalisation, by stage.\n\
+         # TYPE seth_validator_lane_blocks_in_flight gauge\n",
+    );
+    for (stage, count) in IN_FLIGHT_STAGES.iter().zip(counts) {
+        out += &format!("seth_validator_lane_blocks_in_flight{{stage=\"{stage}\"}} {count}\n");
+    }
+    out
+}
+
+/// Lane pipeline and consensus latency histograms for the validator.
+fn validator_latency_rows(s: &Stats) -> String {
+    let mut out = String::new();
+    for (name, help, h) in [
+        (
+            "seth_validator_lane_qc_wait_seconds",
+            "Seconds from producing an own lane block to forming its LaneQC.",
+            &s.lane_qc_wait,
+        ),
+        (
+            "seth_validator_lane_capacity_wait_seconds",
+            "Seconds lane block production waited for lane capacity or room.",
+            &s.lane_capacity_wait,
+        ),
+        (
+            "seth_validator_lane_final_latency_seconds",
+            "Seconds from producing an own lane block to its CommitQC.",
+            &s.lane_final,
+        ),
+        (
+            "seth_validator_lane_block_receive_seconds",
+            "Seconds from peer lane block creation to receiving it.",
+            &s.lane_block_receive,
+        ),
+    ] {
+        out += &format!("# HELP {name} {help}\n# TYPE {name} histogram\n");
+        render_duration_histogram(&mut out, name, None, h);
+    }
+    let prop = "seth_validator_proposal_latency_seconds";
+    out += &format!(
+        "# HELP {prop} Seconds from view start to each consensus step.\n\
+         # TYPE {prop} histogram\n"
+    );
+    for (i, stage) in ProposalStage::NAMES.iter().enumerate() {
+        let labels = format!(r#"stage="{stage}""#);
+        render_duration_histogram(&mut out, prop, Some(&labels), &s.proposal_latency[i]);
+    }
+    let ci = "seth_validator_commit_interval_seconds";
+    out += &format!(
+        "# HELP {ci} Seconds between consecutive road commits, by whether the view timed out.\n\
+         # TYPE {ci} histogram\n"
+    );
+    for (i, timed_out) in ["false", "true"].iter().enumerate() {
+        let labels = format!(r#"timed_out="{timed_out}""#);
+        render_duration_histogram(&mut out, ci, Some(&labels), &s.commit_interval[i]);
+    }
+    out
+}
+
+/// Roads committed and local view timeouts counted by leader key.
+fn leader_rows(stats: Vec<([u8; 32], u64, u64)>) -> String {
+    if stats.is_empty() {
+        return String::new();
+    }
+    let mut commits = String::from(
+        "# HELP seth_validator_leader_commits_total Roads committed, by the view's leader.\n\
+         # TYPE seth_validator_leader_commits_total counter\n",
+    );
+    let mut timeouts = String::from(
+        "# HELP seth_validator_leader_timeouts_total Views timed out locally, by the view's leader.\n\
+         # TYPE seth_validator_leader_timeouts_total counter\n",
+    );
+    for (leader, c, t) in stats {
+        let key = hex::encode(leader);
+        commits += &format!("seth_validator_leader_commits_total{{leader=\"{key}\"}} {c}\n");
+        timeouts += &format!("seth_validator_leader_timeouts_total{{leader=\"{key}\"}} {t}\n");
+    }
+    commits + &timeouts
 }
 
 /// Histograms of a lock's sampled wait and hold times.
@@ -1805,5 +2122,106 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         assert_eq!(process().len(), 4);
+    }
+
+    #[test]
+    fn exports_e2e_observability_metrics() {
+        let m = Metrics::new();
+        m.receive_latency
+            .observe(&[Duration::from_secs(10)], Duration::from_millis(10_005));
+        m.execute_latency
+            .observe(&[Duration::from_secs(10)], Duration::from_millis(10_020));
+        m.certify_latency
+            .observe(&[Duration::from_secs(10)], Duration::from_millis(10_050));
+        m.receive_to_execute_latency
+            .observe(Duration::from_millis(15));
+        m.observe_stage(Stage::Decode, Duration::from_millis(2));
+        m.observe_stage(Stage::Plan, Duration::from_millis(4));
+        m.observe_stage(Stage::Seal, Duration::from_millis(3));
+        m.observe_stage(Stage::Apply, Duration::from_millis(1));
+        m.observe_stage(Stage::Commit, Duration::from_millis(5));
+        m.observe_stage(Stage::Execute, Duration::from_millis(10));
+        m.observe_stage(Stage::Save, Duration::from_millis(50));
+        m.observe_stage(Stage::Record, Duration::from_millis(6));
+        m.record_tx_status(7, 2);
+        m.record_receipts_written(7, 2);
+        m.tx_bytes.store(1024, Relaxed);
+        m.save_queue.store(1, Relaxed);
+
+        let rendered = m.render();
+        for expected in [
+            "seth_follow_latency_seconds_count{resource=\"blocks\",stage=\"receive\"} 1\n",
+            "seth_follow_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} 1\n",
+            "seth_follow_latency_seconds_count{resource=\"blocks\",stage=\"certify\"} 1\n",
+            "seth_follow_receive_to_execute_seconds_count 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"decode\"} 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"plan\"} 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"seal\"} 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"apply\"} 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"commit\"} 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"execute\"} 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"save\"} 1\n",
+            "seth_follow_stage_latency_seconds_count{stage=\"record\"} 1\n",
+            "seth_follow_txs_by_status_total{status=\"success\"} 7\n",
+            "seth_follow_txs_by_status_total{status=\"reverted\"} 2\n",
+            "seth_follow_receipts_written_total{status=\"success\"} 7\n",
+            "seth_follow_receipts_written_total{status=\"reverted\"} 2\n",
+            "seth_follow_tx_bytes_total 1024\n",
+            "seth_follow_save_queue 1\n",
+            "seth_follow_blockstm_roads_total{outcome=\"parallel\"} ",
+            "seth_follow_blockstm_roads_total{outcome=\"fallback\"} ",
+            "seth_follow_blockstm_roads_total{outcome=\"sequential\"} ",
+            "seth_follow_blockstm_reruns_total ",
+            "seth_follow_blockstm_conflicts_total{kind=\"account\"} ",
+            "seth_follow_blockstm_conflicts_total{kind=\"slot\"} ",
+            "seth_follow_blockstm_rerun_depth_bucket{le=\"0\"} ",
+            "seth_follow_blockstm_rerun_depth_count ",
+        ] {
+            assert!(rendered.contains(expected), "missing {expected}");
+        }
+
+        let in_flight = in_flight_rows([1, 2, 3, 4]);
+        for expected in [
+            "seth_validator_lane_blocks_in_flight{stage=\"lane_qc\"} 1\n",
+            "seth_validator_lane_blocks_in_flight{stage=\"proposal\"} 2\n",
+            "seth_validator_lane_blocks_in_flight{stage=\"prepare_qc\"} 3\n",
+            "seth_validator_lane_blocks_in_flight{stage=\"commit_qc\"} 4\n",
+        ] {
+            assert!(in_flight.contains(expected), "missing {expected}");
+        }
+
+        let s = Stats::default();
+        s.lane_qc_wait.observe(Duration::from_millis(5));
+        s.lane_capacity_wait.observe(Duration::from_millis(10));
+        s.lane_final.observe(Duration::from_millis(20));
+        s.lane_block_receive.observe(Duration::from_millis(3));
+        s.proposal_latency[ProposalStage::PrepareVote as usize].observe(Duration::from_millis(4));
+        s.proposal_latency[ProposalStage::PrepareQc as usize].observe(Duration::from_millis(8));
+        s.proposal_latency[ProposalStage::CommitQc as usize].observe(Duration::from_millis(12));
+        s.commit_interval[0].observe(Duration::from_millis(100));
+        s.commit_interval[1].observe(Duration::from_millis(500));
+        let vlat = validator_latency_rows(&s);
+        for expected in [
+            "seth_validator_lane_qc_wait_seconds_count 1\n",
+            "seth_validator_lane_capacity_wait_seconds_count 1\n",
+            "seth_validator_lane_final_latency_seconds_count 1\n",
+            "seth_validator_lane_block_receive_seconds_count 1\n",
+            "seth_validator_proposal_latency_seconds_count{stage=\"prepare_vote\"} 1\n",
+            "seth_validator_proposal_latency_seconds_count{stage=\"prepare_qc\"} 1\n",
+            "seth_validator_proposal_latency_seconds_count{stage=\"commit_qc\"} 1\n",
+            "seth_validator_commit_interval_seconds_count{timed_out=\"false\"} 1\n",
+            "seth_validator_commit_interval_seconds_count{timed_out=\"true\"} 1\n",
+        ] {
+            assert!(vlat.contains(expected), "missing {expected}");
+        }
+
+        let leaders = leader_rows(vec![([0xab; 32], 5, 1)]);
+        let hex_key = hex::encode([0xab; 32]);
+        assert!(leaders.contains(&format!(
+            "seth_validator_leader_commits_total{{leader=\"{hex_key}\"}} 5\n"
+        )));
+        assert!(leaders.contains(&format!(
+            "seth_validator_leader_timeouts_total{{leader=\"{hex_key}\"}} 1\n"
+        )));
     }
 }

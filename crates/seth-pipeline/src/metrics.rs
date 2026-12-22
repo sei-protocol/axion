@@ -703,7 +703,7 @@ impl Metrics {
     fn stage_latency_rows(&self) -> String {
         let name = "seth_follow_stage_latency_seconds";
         let mut out = format!(
-            "# HELP {name} Duration of each pipeline stage per road.\n\
+            "# HELP {name} Duration of each pipeline stage (per road; per batch for record; per save for save).\n\
              # TYPE {name} histogram\n"
         );
         for (stage, label) in STAGES {

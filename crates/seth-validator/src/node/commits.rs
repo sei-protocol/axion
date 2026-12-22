@@ -65,7 +65,11 @@ impl Node {
         let epoch = st.epoch.index;
         let elapsed = st.view_started.elapsed();
         if let Some(qc) = step.committed {
-            self.stats.proposal_latency[ProposalStage::CommitQc as usize].observe(elapsed);
+            let matches_view = road_of(&qc) == Some(st.view_recorded.index)
+                && qc.vote.as_ref().and_then(|v| v.view_number) == Some(st.view_recorded.number);
+            if matches_view {
+                self.stats.proposal_latency[ProposalStage::CommitQc as usize].observe(elapsed);
+            }
             self.committed(st, qc)?;
         }
         // Entering an epoch stores its own record; the old epoch's is stale.
@@ -262,6 +266,8 @@ impl Node {
     /// Lets consensus take up its road and hands it what came meanwhile.
     pub(super) fn release(&self, st: &mut State) -> Result<()> {
         st.held = None;
+        st.view_recorded = st.consensus.view();
+        st.view_started = Instant::now();
         for (from, m) in std::mem::take(&mut st.waiting) {
             self.dispatch_or_hold(st, from, m)?;
         }

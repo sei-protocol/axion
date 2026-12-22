@@ -238,16 +238,17 @@ impl Node {
         Stats::bump(&self.stats.lane_votes);
         let weight = c.member(&signer).map_or(0, |m| m.weight);
         let vote = Vote { header, sig, vote };
+        let send_qc = lane == self.key && self.lane_votes_to_owner;
         let formed = st
             .tally
-            .push(lane, signer, weight, c.faulty() + 1, vote, hash)
-            .cloned();
+            .push(lane, signer, weight, c.faulty() + 1, vote, hash);
         if let Some(qc) = formed {
             Stats::bump(&self.stats.lane_qcs);
+            let to_send = send_qc.then(|| qc.clone());
             let n = header.block_number.unwrap_or_default();
             if lane == self.key {
                 self.record_lane_qc_wait(st, n);
-                if self.lane_votes_to_owner {
+                if let Some(qc) = to_send {
                     self.send_lane_qc(st, lane, n, qc);
                 }
             }
@@ -294,7 +295,7 @@ impl Node {
         }
         match verified {
             Ok(_) => {
-                if st.tally.qc_from(&lane, n).is_none() {
+                if st.tally.in_window(&lane, n) && !st.tally.has_qc(&lane, n) {
                     Stats::bump(&self.stats.lane_qcs);
                 }
                 st.tally.take(lane, n, qc);

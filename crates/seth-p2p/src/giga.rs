@@ -343,6 +343,14 @@ pub(crate) mod tests {
     use crate::autobahn::{AppProposal, AppQc, Payload};
     use crate::secret::SecretConnection;
 
+    #[test]
+    fn names_each_rpc_apart() {
+        let names: std::collections::BTreeSet<_> = ALL.iter().map(|r| kind_name(r.kind)).collect();
+        assert_eq!(names.len(), ALL.len());
+        assert!(!names.contains("other"));
+        assert_eq!(kind_name(99), "other");
+    }
+
     pub(crate) async fn pair() -> (Mux, Mux) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (a, b) = tokio::join!(SecretConnection::new(a), SecretConnection::new(b));

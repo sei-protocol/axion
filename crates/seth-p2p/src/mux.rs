@@ -1000,6 +1000,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn counts_messages_sent_and_read_by_kind() {
+        let (server, client) = pair().await;
+        let before = (sent()[7], received()[7]);
+        let (s, c) = tokio::join!(server.connect(7, 100, 1), client.accept(7, 100, 1));
+        let (s, c) = (s.unwrap(), c.unwrap());
+        s.send(b"hello").await.unwrap();
+        assert_eq!(c.recv().await.unwrap(), b"hello");
+        // Other tests share the counters, so they only grow by at least this.
+        for (was, now) in [(before.0, sent()[7]), (before.1, received()[7])] {
+            assert!(now.0 > was.0 && now.1 >= was.1 + 5);
+        }
+    }
+
+    #[tokio::test]
     async fn limits_streams_to_negotiated_capacity() {
         let (server, client) = pair().await;
         let (a, c1) = tokio::join!(server.connect(7, 10, 1), client.accept(7, 10, 1));

@@ -81,12 +81,13 @@ pub(super) fn room(st: &State, index: u64) -> bool {
     lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
 }
 
-/// Drops excess lane certificates from `qcs` so the locally known gas of the
-/// proposed road stays within `max_gas`. Iterates lanes in rotating order by
-/// road index so deferred lanes advance on subsequent roads without starving,
-/// and always keeps at least one non-empty lane so progress never deadlocks.
-fn cap_proposal_gas(st: &State, qcs: &mut HashMap<[u8; 32], LaneQc>, max_gas: u64) {
-    if max_gas == 0 || qcs.is_empty() {
+/// Drops excess lane certificates from `qcs` so the locally known gas and
+/// transaction bytes of the proposed road stay within `max_gas` and `max_bytes`
+/// (`0` disables either cap). Iterates lanes in rotating order by road index so
+/// deferred lanes advance on subsequent roads without starving, and always keeps
+/// at least one non-empty lane so progress never deadlocks.
+fn cap_proposal(st: &State, qcs: &mut HashMap<[u8; 32], LaneQc>, max_gas: u64, max_bytes: u64) {
+    if (max_gas == 0 && max_bytes == 0) || qcs.is_empty() {
         return;
     }
     let members = st.epoch.committee.members();
@@ -96,7 +97,7 @@ fn cap_proposal_gas(st: &State, qcs: &mut HashMap<[u8; 32], LaneQc>, max_gas: u6
     let committed = st.consensus.committed_header();
     let cap = st.epoch.committee.lane_limits().range();
     let start = (st.consensus.index() as usize) % members.len();
-    let mut used = 0u64;
+    let (mut used_gas, mut used_bytes) = (0u64, 0u64);
     let mut kept = 0usize;
     for offset in 0..members.len() {
         let m = &members[(start + offset) % members.len()];
@@ -112,15 +113,25 @@ fn cap_proposal_gas(st: &State, qcs: &mut HashMap<[u8; 32], LaneQc>, max_gas: u6
         if tip < first || tip - first >= cap {
             continue;
         }
-        let lane_gas = (first..=tip)
+        let (lane_gas, lane_bytes) = (first..=tip)
             .filter_map(|n| st.lanes.block(&m.key, n)?.msg.as_ref()?.payload.as_ref())
-            .map(|p| p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0))
-            .fold(0u64, u64::saturating_add);
-        if lane_gas == 0 {
+            .fold((0u64, 0u64), |(gas, bytes), p| {
+                let g = p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0);
+                let b: u64 = p
+                    .txs
+                    .iter()
+                    .map(|t| t.len() as u64)
+                    .fold(0u64, u64::saturating_add);
+                (gas.saturating_add(g), bytes.saturating_add(b))
+            });
+        if lane_gas == 0 && lane_bytes == 0 {
             continue;
         }
-        if kept == 0 || used.saturating_add(lane_gas) <= max_gas {
-            used = used.saturating_add(lane_gas);
+        let gas_ok = max_gas == 0 || used_gas.saturating_add(lane_gas) <= max_gas;
+        let bytes_ok = max_bytes == 0 || used_bytes.saturating_add(lane_bytes) <= max_bytes;
+        if kept == 0 || (gas_ok && bytes_ok) {
+            used_gas = used_gas.saturating_add(lane_gas);
+            used_bytes = used_bytes.saturating_add(lane_bytes);
             kept += 1;
         } else {
             qcs.remove(&m.key);
@@ -252,7 +263,12 @@ impl Node {
         } else {
             st.tally.usable()
         };
-        cap_proposal_gas(st, &mut qcs, self.max_road_gas);
+        cap_proposal(
+            st,
+            &mut qcs,
+            self.max_road_gas,
+            self.max_road_bytes.load(Relaxed),
+        );
         let Some(mut p) = st
             .consensus
             .propose(SystemTime::now(), &qcs)

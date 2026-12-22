@@ -2260,9 +2260,21 @@ async fn fill_qcs_from_releases_claim_on_older_qc() {
     let up = start(&net, 0..3).await;
     let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
     let peer = up[0].0.clone();
-    let (_, older_full, _) = served_road_of(&peer, 1).await;
-    let (index, full, want) = served_road_of(&peer, 3).await;
-    assert!(index > 1);
+    let (older_idx, older_full, _) = served_road_of(&peer, 1).await;
+    let index = older_idx + 2;
+    let full = loop {
+        if let Ok(qc) = serve::Data::full_commit_qc(&*peer, index).await {
+            break qc;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let want: Vec<_> = {
+        let s = peer.lock_served();
+        (0..full.headers.len() as u64)
+            .map(|o| s.block_now(index, o))
+            .collect()
+    };
+    assert!(index > older_idx);
 
     let member = net.open(3);
     {
@@ -2277,6 +2289,7 @@ async fn fill_qcs_from_releases_claim_on_older_qc() {
     }
 
     let mut _tasks = Vec::new();
+    let claimed = Arc::new(tokio::sync::Notify::new());
     // Stalling peer: streams a genuine older FullCommitQC repeatedly.
     {
         let (x, y) = tokio::io::duplex(1 << 20);
@@ -2290,13 +2303,16 @@ async fn fill_qcs_from_releases_claim_on_older_qc() {
         _tasks.push(tokio::spawn(async move {
             drop(s.run(y.reader, y.writer).await)
         }));
+        let claimed = claimed.clone();
         _tasks.push(tokio::spawn(async move {
             while let Ok(stream) = STREAM_FULL_COMMIT_QCS.serve(&server).await {
                 let older = older_full.clone();
+                let claimed = claimed.clone();
                 tokio::spawn(async move {
                     let Ok(_) = stream.recv_msg::<StreamQcsReq>().await else {
                         return;
                     };
+                    claimed.notify_one();
                     for _ in 0..100 {
                         if stream.send_msg(&older).await.is_err() {
                             return;
@@ -2312,8 +2328,8 @@ async fn fill_qcs_from_releases_claim_on_older_qc() {
         ));
     }
 
-    // Give the stalling peer time to claim `index` first.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait until the stalling peer has received the StreamQcsReq and holds the claim.
+    claimed.notified().await;
 
     // Healthy peer: serves the wanted FullCommitQC and its lane blocks.
     {

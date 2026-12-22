@@ -286,27 +286,10 @@ impl Node {
                     missed_qcs.clear();
                     missed_blocks.clear();
                 }
-                if let Some(index) = st
-                    .unserved
-                    .iter()
-                    .take(FILL_SCAN_ROADS)
-                    .find(|u| {
-                        u.full.is_none()
-                            && !st.fill_qcs.contains(&u.index)
-                            && !missed_qcs.contains_key(&u.index)
-                    })
-                    .map(|u| u.index)
-                {
-                    st.fill_qcs.insert(index);
-                    let claim = QcClaim {
-                        node: Arc::clone(self),
-                        index: Some(index),
-                    };
-                    Work::Qc(claim, index)
-                } else {
+                let claim_blocks = |st: &mut State, start_index: usize| {
                     let cap = giga::GET_BLOCK.concurrent as usize;
                     let mut batch = Vec::with_capacity(cap);
-                    for u in st.unserved.iter().take(FILL_SCAN_ROADS) {
+                    for u in st.unserved.iter().take(FILL_SCAN_ROADS).skip(start_index) {
                         let Some(full) = &u.full else {
                             continue;
                         };
@@ -332,7 +315,7 @@ impl Node {
                             break;
                         }
                     }
-                    let claimed: Vec<_> = batch
+                    batch
                         .into_iter()
                         .map(|(index, len, offset, want)| {
                             st.fill_blocks.insert((index, offset));
@@ -342,7 +325,74 @@ impl Node {
                             };
                             (claim, len, want)
                         })
-                        .collect();
+                        .collect::<Vec<_>>()
+                };
+
+                // Give the front road priority over QC lookahead so a peer
+                // holding the front road's blocks is not stalled retrying
+                // later QCs it cannot serve.
+                let front_qc = st
+                    .unserved
+                    .front()
+                    .filter(|u| {
+                        u.full.is_none()
+                            && !st.fill_qcs.contains(&u.index)
+                            && !missed_qcs.contains_key(&u.index)
+                    })
+                    .map(|u| u.index);
+                let front_has_qc = st.unserved.front().is_some_and(|u| u.full.is_some());
+                if let Some(index) = front_qc {
+                    st.fill_qcs.insert(index);
+                    let claim = QcClaim {
+                        node: Arc::clone(self),
+                        index: Some(index),
+                    };
+                    Work::Qc(claim, index)
+                } else if front_has_qc {
+                    let claimed = claim_blocks(&mut st, 0);
+                    if !claimed.is_empty() {
+                        Work::Blocks(claimed)
+                    } else if let Some(index) = st
+                        .unserved
+                        .iter()
+                        .skip(1)
+                        .take(FILL_SCAN_ROADS - 1)
+                        .find(|u| {
+                            u.full.is_none()
+                                && !st.fill_qcs.contains(&u.index)
+                                && !missed_qcs.contains_key(&u.index)
+                        })
+                        .map(|u| u.index)
+                    {
+                        st.fill_qcs.insert(index);
+                        let claim = QcClaim {
+                            node: Arc::clone(self),
+                            index: Some(index),
+                        };
+                        Work::Qc(claim, index)
+                    } else {
+                        Work::None
+                    }
+                } else if let Some(index) = st
+                    .unserved
+                    .iter()
+                    .skip(1)
+                    .take(FILL_SCAN_ROADS - 1)
+                    .find(|u| {
+                        u.full.is_none()
+                            && !st.fill_qcs.contains(&u.index)
+                            && !missed_qcs.contains_key(&u.index)
+                    })
+                    .map(|u| u.index)
+                {
+                    st.fill_qcs.insert(index);
+                    let claim = QcClaim {
+                        node: Arc::clone(self),
+                        index: Some(index),
+                    };
+                    Work::Qc(claim, index)
+                } else {
+                    let claimed = claim_blocks(&mut st, 1);
                     if claimed.is_empty() {
                         Work::None
                     } else {

@@ -282,7 +282,7 @@ impl<E: Epochs> Follower<E> {
                     .filter(|&i| others[i].go_first());
                 let rest = (0..n)
                     .map(|k| (k + offset) % n)
-                    .filter(|&i| Some(i) != first);
+                    .filter(|&i| Some(i) != first && others[i].ready());
                 let order: Vec<_> = match first {
                     Some(i) => std::iter::once(Some(i))
                         .chain(rest.map(Some))

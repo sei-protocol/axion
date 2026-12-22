@@ -81,12 +81,19 @@ pub(super) fn room(st: &State, index: u64) -> bool {
     lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
 }
 
-/// Drops excess lane certificates from `qcs` so the locally known gas and
+/// Trims or drops lane certificates from `qcs` so the locally known gas and
 /// transaction bytes of the proposed road stay within `max_gas` and `max_bytes`
 /// (`0` disables either cap). Iterates lanes in rotating order by road index so
-/// deferred lanes advance on subsequent roads without starving, and always keeps
-/// at least one non-empty lane so progress never deadlocks.
-fn cap_proposal(st: &State, qcs: &mut HashMap<[u8; 32], LaneQc>, max_gas: u64, max_bytes: u64) {
+/// deferred lanes advance on subsequent roads without starving, keeps the
+/// longest certified prefix of each lane whose blocks are held locally, and
+/// exempts only a single oversized block when nothing else fits so progress
+/// never deadlocks.
+pub(super) fn cap_proposal(
+    st: &State,
+    qcs: &mut HashMap<[u8; 32], LaneQc>,
+    max_gas: u64,
+    max_bytes: u64,
+) {
     if (max_gas == 0 && max_bytes == 0) || qcs.is_empty() {
         return;
     }
@@ -113,28 +120,80 @@ fn cap_proposal(st: &State, qcs: &mut HashMap<[u8; 32], LaneQc>, max_gas: u64, m
         if tip < first || tip - first >= cap {
             continue;
         }
-        let (lane_gas, lane_bytes) = (first..=tip)
-            .filter_map(|n| st.lanes.block(&m.key, n)?.msg.as_ref()?.payload.as_ref())
-            .fold((0u64, 0u64), |(gas, bytes), p| {
-                let g = p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0);
-                let b: u64 = p
-                    .txs
+        let lane_qcs = st.tally.qcs.get(&m.key);
+        let block_cost = |n: u64| -> Option<(u64, u64)> {
+            let p = st
+                .lanes
+                .block(&m.key, n)
+                .and_then(|b| b.msg.as_ref())
+                .and_then(|b| b.payload.as_ref())?;
+            let g = p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0);
+            let b = if max_bytes == 0 {
+                0
+            } else {
+                p.txs
                     .iter()
                     .map(|t| t.len() as u64)
-                    .fold(0u64, u64::saturating_add);
-                (gas.saturating_add(g), bytes.saturating_add(b))
-            });
-        if lane_gas == 0 && lane_bytes == 0 {
-            continue;
+                    .fold(0u64, u64::saturating_add)
+            };
+            Some((g, b))
+        };
+        let (mut prefix_gas, mut prefix_bytes) = (0u64, 0u64);
+        let mut best: Option<(u64, u64, u64)> = None;
+        for n in first..=tip {
+            let Some((g, b)) = block_cost(n) else {
+                // Defer blocks not held locally instead of under-counting them.
+                break;
+            };
+            let next_gas = prefix_gas.saturating_add(g);
+            let next_bytes = prefix_bytes.saturating_add(b);
+            let gas_ok = max_gas == 0 || used_gas.saturating_add(next_gas) <= max_gas;
+            let bytes_ok = max_bytes == 0 || used_bytes.saturating_add(next_bytes) <= max_bytes;
+            let certified = n == tip || lane_qcs.is_some_and(|m| m.contains_key(&n));
+            if gas_ok && bytes_ok {
+                prefix_gas = next_gas;
+                prefix_bytes = next_bytes;
+                if certified {
+                    best = Some((n, prefix_gas, prefix_bytes));
+                }
+            } else {
+                if kept == 0 && best.is_none() {
+                    let (mut fg, mut fb) = (next_gas, next_bytes);
+                    if certified {
+                        best = Some((n, fg, fb));
+                    } else {
+                        for k in (n + 1)..=tip {
+                            let Some((kg, kb)) = block_cost(k) else {
+                                break;
+                            };
+                            fg = fg.saturating_add(kg);
+                            fb = fb.saturating_add(kb);
+                            if k == tip || lane_qcs.is_some_and(|m| m.contains_key(&k)) {
+                                best = Some((k, fg, fb));
+                                break;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
         }
-        let gas_ok = max_gas == 0 || used_gas.saturating_add(lane_gas) <= max_gas;
-        let bytes_ok = max_bytes == 0 || used_bytes.saturating_add(lane_bytes) <= max_bytes;
-        if kept == 0 || (gas_ok && bytes_ok) {
-            used_gas = used_gas.saturating_add(lane_gas);
-            used_bytes = used_bytes.saturating_add(lane_bytes);
-            kept += 1;
-        } else {
-            qcs.remove(&m.key);
+        match best {
+            Some((best_n, bg, bb)) => {
+                if best_n < tip {
+                    if let Some(trimmed) = lane_qcs.and_then(|m| m.get(&best_n)).cloned() {
+                        qcs.insert(m.key, trimmed);
+                    }
+                }
+                used_gas = used_gas.saturating_add(bg);
+                used_bytes = used_bytes.saturating_add(bb);
+                if bg > 0 || bb > 0 {
+                    kept += 1;
+                }
+            }
+            None => {
+                qcs.remove(&m.key);
+            }
         }
     }
 }

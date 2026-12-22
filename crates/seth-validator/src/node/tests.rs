@@ -3573,3 +3573,103 @@ async fn road_proposal_caps_lane_bytes_to_road_limit() {
         t.abort();
     }
 }
+
+/// A single lane with multiple certified pending blocks is trimmed to the
+/// longest prefix that fits the road budget instead of keeping its whole
+/// backlog, and a lane whose blocks are not held locally is deferred.
+#[test]
+fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
+    use seth_p2p::autobahn::{LaneId, LaneQc, LaneVote, Payload, PublicKey};
+
+    let net = Net::new();
+    let node = Node::open(net.config(0)).unwrap();
+    let mut st = node.lock();
+    let lane0 = ed25519::public(&net.seeds[0]);
+    let lane1 = ed25519::public(&net.seeds[1]);
+    let seed0 = &net.seeds[0];
+
+    let mut qcs = HashMap::new();
+    // Lane 0 has two certified blocks of 60k gas each (120k > 100k limit).
+    let mut prev_hash = vec![0u8; 32];
+    for n in 0..2u64 {
+        let payload = Payload {
+            txs: vec![vec![1u8; 600]],
+            created_at: Some(Timestamp {
+                seconds: Some(1),
+                nanos: Some(0),
+            }),
+            total_gas_estimated: Some(60_000),
+            total_gas_wanted: Some(60_000),
+        };
+        let header = BlockHeader {
+            lane_id: Some(LaneId {
+                validator: Some(PublicKey {
+                    ed25519: Some(lane0.to_vec()),
+                }),
+                joined: Some(0),
+            }),
+            block_number: Some(n),
+            parent_hash: Some(prev_hash.clone()),
+            payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
+        };
+        let block = Block {
+            header: Some(header.clone()),
+            payload: Some(payload),
+        };
+        prev_hash = block_header_hash(&header).unwrap().to_vec();
+        let signed = SignedBlock {
+            msg: Some(block.clone()),
+            sig: crate::signature(
+                0,
+                seed0,
+                &seth_p2p::autobahn::lane_proposal_hash(&block, None),
+            ),
+            epoch_index: None,
+        };
+        assert_eq!(st.lanes.push(signed).unwrap(), crate::lanes::Pushed::Added);
+        let qc = LaneQc {
+            vote: Some(LaneVote {
+                header: Some(header),
+                epoch_index: None,
+            }),
+            sigs: Vec::new(),
+        };
+        st.tally.take(lane0, n, &qc);
+        qcs.insert(lane0, qc);
+    }
+
+    // Lane 1 has a QC at block 0, but its block is not held locally.
+    let missing_qc = LaneQc {
+        vote: Some(LaneVote {
+            header: Some(BlockHeader {
+                lane_id: Some(LaneId {
+                    validator: Some(PublicKey {
+                        ed25519: Some(lane1.to_vec()),
+                    }),
+                    joined: Some(0),
+                }),
+                block_number: Some(0),
+                ..Default::default()
+            }),
+            epoch_index: None,
+        }),
+        sigs: Vec::new(),
+    };
+    st.tally.take(lane1, 0, &missing_qc);
+    qcs.insert(lane1, missing_qc);
+
+    super::tick::cap_proposal(&st, &mut qcs, 100_000, 1_000);
+    // Lane 0 is trimmed back from block 1 to block 0 (60k gas, 600 bytes).
+    assert_eq!(
+        qcs.get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "multi-block lane should be trimmed to the longest prefix that fits"
+    );
+    // Lane 1 is deferred because its block is missing locally.
+    assert!(
+        !qcs.contains_key(&lane1),
+        "lane with missing local block should be deferred"
+    );
+}

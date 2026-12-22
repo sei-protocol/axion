@@ -131,6 +131,9 @@ pub struct Node {
     /// so that tasks fetching its missing blocks take the lock only once it
     /// moves.
     unserved_front: watch::Sender<Option<(u64, bool)>>,
+    /// Bumped whenever unclaimed catch-up work becomes available in
+    /// `State::unserved`.
+    fill_changed: watch::Sender<u64>,
     /// Consensus's current view, so that a peer's proposal for it has its
     /// signatures checked before the lock is taken.
     view: watch::Sender<Option<View>>,
@@ -261,6 +264,11 @@ impl Node {
             unserved: VecDeque::new(),
             unserved_bytes: 0,
             max_unserved_bytes: cfg.served_bytes,
+            pruned_blocks: HashMap::new(),
+            pruned_order: VecDeque::new(),
+            pruned_bytes: 0,
+            fill_qcs: HashSet::new(),
+            fill_blocks: HashSet::new(),
             lane_votes: Vec::new(),
             unsettled: VecDeque::new(),
             overdue: HashSet::new(),
@@ -306,6 +314,7 @@ impl Node {
             kept_qcs: watch::channel(kept_qcs).0,
             own_lane: watch::channel((None, None)).0,
             unserved_front: watch::channel(None).0,
+            fill_changed: watch::channel(0).0,
             view: watch::channel(None).0,
             out,
             persister,

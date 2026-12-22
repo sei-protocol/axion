@@ -197,11 +197,18 @@ impl Node {
     /// Forget votes now, but leave the disk prunes queued until the CommitQC is durable.
     fn prune_finalised_lanes(&self, st: &mut State, index: u64, qc: &CommitQc) -> Result<()> {
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
+        let keep_pruned = st.unserved.iter().any(|u| u.full.is_none());
+        let mut dropped = Vec::new();
         let mut prunes = Vec::with_capacity(st.epoch.committee.members().len());
         for m in st.epoch.committee.members() {
             let (_, next, last) = lane_range(header, (m.key, m.joined)).map_err(other)?;
             let parent = (last != Hash::default()).then_some(last);
-            st.lanes.prune(&m.key, next, parent);
+            if keep_pruned {
+                st.lanes
+                    .prune_keeping(&m.key, next, parent, |h, b| dropped.push((h, b)));
+            } else {
+                st.lanes.prune(&m.key, next, parent);
+            }
             if m.key == self.key {
                 while let Some(&(_, made, _)) = st.produced.front().filter(|(n, _, _)| *n < next) {
                     st.produced.pop_front();
@@ -221,6 +228,9 @@ impl Node {
             });
             st.overdue.retain(|(lane, n)| *lane != m.key || *n >= next);
             st.sent_qcs.retain(|(lane, n)| *lane != m.key || *n >= next);
+        }
+        for (h, b) in dropped {
+            st.keep_pruned(h, b);
         }
         st.unpruned.push_back((index, prunes));
         Ok(())

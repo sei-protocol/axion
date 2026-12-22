@@ -283,12 +283,13 @@ impl<E: Epochs> Follower<E> {
                 let rest = (0..n)
                     .map(|k| (k + offset) % n)
                     .filter(|&i| Some(i) != first);
-                let order: Vec<_> = first
-                    .map(Some)
-                    .into_iter()
-                    .chain([None])
-                    .chain(rest.map(Some))
-                    .collect();
+                let order: Vec<_> = match first {
+                    Some(i) => std::iter::once(Some(i))
+                        .chain(rest.map(Some))
+                        .chain(std::iter::once(None))
+                        .collect(),
+                    None => std::iter::once(None).chain(rest.map(Some)).collect(),
+                };
                 let (mux, slots) = (mux.clone(), slots.clone());
                 let (others, held) = (others.clone(), held.clone());
                 tasks.spawn(
@@ -704,6 +705,32 @@ mod tests {
         }
         assert_eq!(answered, GET_BLOCK.concurrent as usize);
         assert!(other.ready());
+    }
+
+    #[tokio::test]
+    async fn overflow_blocks_spread_across_other_peers_before_blocking_on_primary() {
+        let (primary_srv, client) = pair().await;
+        serve_qc(primary_srv.clone());
+        let primary_asks = serve_counted(primary_srv, Duration::from_millis(200));
+
+        // First other peer lacks every block (returns None).
+        let (empty_srv, empty_other) = pair().await;
+        serve_blocks(empty_srv, vec![]);
+
+        // Second other peer holds every block and answers immediately.
+        let (fast_srv, fast_other) = pair().await;
+        let fast_asks = serve_counted(fast_srv, Duration::ZERO);
+
+        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = follower.with_others(vec![empty_other, fast_other]);
+        let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+        // Offsets with `o % 3 == 0` pick primary; offsets with `o % 3 == 1`
+        // pick empty_other and must fall through to fast_other before primary.
+        let n = golden().blocks.len();
+        let expected_primary = (0..n).filter(|o| o % 3 == 0).count();
+        assert_eq!(primary_asks.load(Relaxed), expected_primary);
+        assert_eq!(fast_asks.load(Relaxed), n - expected_primary);
     }
 
     #[test]

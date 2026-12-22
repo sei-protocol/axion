@@ -2105,6 +2105,148 @@ async fn a_member_fills_a_road_from_peers_holding_parts_of_it() {
     until_served(&member, index, &want).await;
 }
 
+/// Skipping over a road via CommitQC keeps the pushed lane blocks already
+/// pruned from memory so filling its FullCommitQC requires zero GET_BLOCK RPCs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skipped_road_keeps_its_pushed_lane_blocks_without_fetching() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (index, _full, want) = served_road_of(&peer, 2).await;
+    let next_full = serve::Data::full_commit_qc(&*peer, index + 1)
+        .await
+        .unwrap();
+    let next_blocks: Vec<_> = {
+        let s = peer.lock_served();
+        (0..next_full.headers.len() as u64)
+            .map(|o| s.block_now(index + 1, o))
+            .collect()
+    };
+    let next_qc = next_full.qc.clone().unwrap();
+
+    // Open member 3, populate its lanes with the pushed blocks of `index` and
+    // `index + 1`, then commit `index + 1` directly so `index` is queued as a
+    // skipped road (`full: None`) and `prune_finalised_lanes` prunes `index`'s blocks.
+    let member = net.open(3);
+    // Advance commits next to `index` so `append_commit(index + 1)` marks `index` missed.
+    if index > 0 {
+        let prev = serve::Data::full_commit_qc(&*peer, index - 1)
+            .await
+            .unwrap();
+        let mut st = member.lock();
+        member.committed(&mut st, prev.qc.unwrap()).unwrap();
+        st.unserved.clear();
+        st.unserved_bytes = 0;
+    }
+    {
+        let mut st = member.lock();
+        for b in want.iter().chain(next_blocks.iter()).flatten() {
+            let h = b.header.as_ref().unwrap();
+            let lane = lane_of(h).unwrap();
+            let seed = net
+                .seeds
+                .iter()
+                .find(|s| ed25519::public(s) == lane)
+                .unwrap();
+            let signed = SignedBlock {
+                msg: Some(b.clone()),
+                sig: crate::signature(0, seed, &seth_p2p::autobahn::lane_proposal_hash(b, None)),
+                epoch_index: None,
+            };
+            assert_eq!(st.lanes.push(signed).unwrap(), crate::lanes::Pushed::Added);
+        }
+        member.committed(&mut st, next_qc).unwrap();
+        assert!(st
+            .unserved
+            .iter()
+            .any(|u| u.index == index && u.full.is_none()));
+    }
+
+    let (mux, _tasks) = dial(member.key, peer).await;
+    let m = member.clone();
+    let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
+    until_served(&member, index, &want).await;
+    assert_eq!(
+        member.stats.fetches.load(Relaxed),
+        0,
+        "skipped road re-fetched blocks already received by push"
+    );
+    assert!(member.lock().pruned_blocks.is_empty());
+}
+
+/// Multi-peer fill_from with injected cross-region RTT (80 ms) deduplicates
+/// block fetches across peers and fetches blocks in parallel rather than
+/// repeating every block sequentially on every peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() {
+    use seth_p2p::autobahn::{GetBlockReq, GetBlockResp};
+    use seth_p2p::giga::GET_BLOCK;
+
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (index, full, want) = served_road_of(&peer, 3).await;
+
+    let member = net.open(3);
+    wait_with(&member, index, &full, &want, |_| false);
+
+    let rtt = Duration::from_millis(80);
+    let mut _tasks = Vec::new();
+    for _ in 0..3 {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let (c, s) = (client.clone(), server.clone());
+        _tasks.push(tokio::spawn(async move {
+            drop(c.run(x.reader, x.writer).await)
+        }));
+        _tasks.push(tokio::spawn(async move {
+            drop(s.run(y.reader, y.writer).await)
+        }));
+        let blocks = want.clone();
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = GET_BLOCK.serve(&server).await {
+                let blocks = blocks.clone();
+                tokio::spawn(async move {
+                    let Ok(req) = stream.recv_msg::<GetBlockReq>().await else {
+                        return;
+                    };
+                    tokio::time::sleep(rtt).await;
+                    let offset = req.pos.and_then(|p| p.offset).unwrap_or(0) as usize;
+                    let block = blocks.get(offset).and_then(Clone::clone);
+                    let _ = stream.send_msg(&GetBlockResp { block }).await;
+                });
+            }
+        }));
+        let m = member.clone();
+        _tasks.push(tokio::spawn(
+            async move { drop(m.fill_from(&client).await) },
+        ));
+    }
+
+    let started = Instant::now();
+    until_served(&member, index, &want).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        member.stats.fetches.load(Relaxed),
+        want.len() as u64,
+        "each missing block should be fetched once across all peers"
+    );
+    // Sequential fetching would take at least `want.len() * rtt` (>= 240 ms);
+    // parallel sharded fetching completes in ~1 RTT (~80 ms).
+    assert!(
+        elapsed < rtt * (want.len() as u32),
+        "expected parallel catch-up faster than sequential ({elapsed:?} vs {:?})",
+        rtt * (want.len() as u32)
+    );
+}
+
 /// A member that stops mid-run and reopens from its records rejoins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_member_rejoins() {

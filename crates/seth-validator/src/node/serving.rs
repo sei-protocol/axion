@@ -176,7 +176,6 @@ impl Node {
             st.clear_pruned();
         }
         self.publish_unserved_front(st);
-        self.fill_changed.send_modify(|n| *n += 1);
     }
 
     /// Attaches `full` to road `index` in `unserved` and fills any blocks
@@ -227,10 +226,21 @@ impl Node {
             st.unserved_bytes += size;
         }
         u.full = Some(full);
+        let needs_blocks = !u.complete();
+        st.trim_pruned();
         self.serve_known(st);
+        if needs_blocks {
+            self.fill_changed.send_modify(|n| *n += 1);
+        }
     }
 
-    pub(super) fn queue_committed_road(st: &mut State, index: u64, qc: &CommitQc, missed: u64) {
+    pub(super) fn queue_committed_road(
+        &self,
+        st: &mut State,
+        index: u64,
+        qc: &CommitQc,
+        missed: u64,
+    ) {
         let missed = missed.max(index.saturating_sub(MAX_UNSERVED as u64));
         st.unserved.extend((missed..index).map(|index| Unserved {
             index,
@@ -238,11 +248,16 @@ impl Node {
             blocks: Vec::new(),
         }));
         let road = served_road(st, &st.epoch, index, qc);
+        let incomplete = missed < index || !road.complete();
         if !road.complete() {
             tracing::debug!(target: "seth_validator::node", road = index, "waits for a lane block from another member");
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
+        st.trim_pruned();
+        if incomplete {
+            self.fill_changed.send_modify(|n| *n += 1);
+        }
     }
 
     /// Queues the roads of the commits log after the last one `served` holds,
@@ -255,6 +270,7 @@ impl Node {
         let next = self.lock_served().next().unwrap_or(first);
         let from = next.max((last + 1).saturating_sub(MAX_UNSERVED as u64));
         let mut epoch: Option<Epoch> = None;
+        let mut incomplete = false;
         for index in from..=last {
             let road = match st.qcs.iter().find(|q| road_of(q) == Some(index)) {
                 Some(qc) => {
@@ -269,10 +285,15 @@ impl Node {
                     blocks: Vec::new(),
                 },
             };
+            incomplete |= !road.complete();
             st.unserved_bytes += road.bytes();
             st.unserved.push_back(road);
         }
+        st.trim_pruned();
         self.serve_known(st);
+        if incomplete {
+            self.fill_changed.send_modify(|n| *n += 1);
+        }
     }
 }
 

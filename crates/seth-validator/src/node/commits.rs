@@ -131,7 +131,7 @@ impl Node {
             st.held = Some(st.pace.reserve(now)).filter(|&at| at > now);
         }
         let (missed, synced) = self.append_commit(st, index, &qc)?;
-        Self::queue_committed_road(st, index, &qc, missed);
+        self.queue_committed_road(st, index, &qc, missed);
         self.prune_finalised_lanes(st, index, &qc)?;
         self.synced(st, synced)?;
         let now = Instant::now();

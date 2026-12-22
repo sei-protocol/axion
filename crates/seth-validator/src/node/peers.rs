@@ -26,6 +26,8 @@ use tokio::task::JoinSet;
 
 /// How long a member waits for a peer to give it a road it could not serve.
 const ASK_PEER: Duration = Duration::from_secs(2);
+/// Most unserved roads a peer task scans under the state lock per claim pass.
+const FILL_SCAN_ROADS: usize = 32;
 /// How long a member waits before asking a peer for that road again.
 const ASK_RETRY: Duration = Duration::from_secs(1);
 
@@ -118,16 +120,25 @@ impl Drop for QcClaim {
     }
 }
 
-/// Releases a peer's in-flight lane block claim on drop and wakes waiting peers.
+/// Releases a peer's in-flight lane block claim on drop and wakes waiting peers
+/// if the block was not filled.
 struct BlockClaim {
     node: Arc<Node>,
-    key: (u64, usize),
+    key: Option<(u64, usize)>,
+}
+
+impl BlockClaim {
+    fn disarm(mut self) {
+        self.key = None;
+    }
 }
 
 impl Drop for BlockClaim {
     fn drop(&mut self) {
-        self.node.lock().fill_blocks.remove(&self.key);
-        self.node.fill_changed.send_modify(|n| *n += 1);
+        if let Some(key) = self.key.take() {
+            self.node.lock().fill_blocks.remove(&key);
+            self.node.fill_changed.send_modify(|n| *n += 1);
+        }
     }
 }
 
@@ -278,6 +289,7 @@ impl Node {
                 if let Some(index) = st
                     .unserved
                     .iter()
+                    .take(FILL_SCAN_ROADS)
                     .find(|u| {
                         u.full.is_none()
                             && !st.fill_qcs.contains(&u.index)
@@ -294,7 +306,7 @@ impl Node {
                 } else {
                     let cap = giga::GET_BLOCK.concurrent as usize;
                     let mut batch = Vec::with_capacity(cap);
-                    for u in &st.unserved {
+                    for u in st.unserved.iter().take(FILL_SCAN_ROADS) {
                         let Some(full) = &u.full else {
                             continue;
                         };
@@ -326,7 +338,7 @@ impl Node {
                             st.fill_blocks.insert((index, offset));
                             let claim = BlockClaim {
                                 node: Arc::clone(self),
-                                key: (index, offset),
+                                key: Some((index, offset)),
                             };
                             (claim, len, want)
                         })
@@ -407,9 +419,6 @@ impl Node {
                 missed_qcs.insert(want, Instant::now() + ASK_RETRY);
                 return;
             };
-            if road.index() < want {
-                continue;
-            }
             if road.index() != want {
                 missed_qcs.insert(want, Instant::now() + ASK_RETRY);
                 return;
@@ -452,8 +461,7 @@ impl Node {
             let node = Arc::clone(self);
             let mux = mux.clone();
             tasks.spawn(async move {
-                let (index, offset) = claim.key;
-                let _claim = claim;
+                let (index, offset) = claim.key.expect("claim holds key");
                 let started = Instant::now();
                 let got =
                     tokio::time::timeout(ASK_PEER, giga::get_block(&mux, index, offset as u64))
@@ -465,6 +473,7 @@ impl Node {
                 match got {
                     Ok(Some(b)) if verify_block(&b, &want).is_ok() => {
                         node.keep_block(index, len, offset, b);
+                        claim.disarm();
                         None
                     }
                     Ok(_) => {
@@ -487,8 +496,9 @@ impl Node {
 
     /// Keeps lane block `b`, at `offset` among the `len` headers of road
     /// `index`, if that road still waits for a header or lane block.
-    fn keep_block(&self, index: u64, len: usize, offset: usize, b: Block) {
+    pub(super) fn keep_block(&self, index: u64, len: usize, offset: usize, b: Block) {
         let st = &mut *self.lock();
+        st.fill_blocks.remove(&(index, offset));
         let Some(u) = st
             .unserved
             .iter_mut()
@@ -502,6 +512,7 @@ impl Node {
             st.unserved_bytes -= old.encoded_len();
         }
         st.unserved_bytes += size;
+        st.trim_pruned();
         self.serve_known(st);
     }
 

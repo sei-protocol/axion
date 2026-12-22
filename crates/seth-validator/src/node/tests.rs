@@ -2247,6 +2247,185 @@ async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() 
     );
 }
 
+/// A peer that keeps streaming genuine older FullCommitQCs must not hold the
+/// exclusive `fill_qcs` claim indefinitely; the claim is released as a miss so
+/// another peer can serve the wanted road.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_qcs_from_releases_claim_on_older_qc() {
+    use seth_p2p::autobahn::{GetBlockReq, GetBlockResp, StreamQcsReq};
+    use seth_p2p::giga::{GET_BLOCK, STREAM_FULL_COMMIT_QCS};
+
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (_, older_full, _) = served_road_of(&peer, 1).await;
+    let (index, full, want) = served_road_of(&peer, 3).await;
+    assert!(index > 1);
+
+    let member = net.open(3);
+    {
+        let mut st = member.lock();
+        st.unserved.push_back(Unserved {
+            index,
+            full: None,
+            blocks: Vec::new(),
+        });
+        st.synced = index + 1;
+        member.publish_unserved_front(&st);
+    }
+
+    let mut _tasks = Vec::new();
+    // Stalling peer: streams a genuine older FullCommitQC repeatedly.
+    {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let (c, s) = (client.clone(), server.clone());
+        _tasks.push(tokio::spawn(async move {
+            drop(c.run(x.reader, x.writer).await)
+        }));
+        _tasks.push(tokio::spawn(async move {
+            drop(s.run(y.reader, y.writer).await)
+        }));
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = STREAM_FULL_COMMIT_QCS.serve(&server).await {
+                let older = older_full.clone();
+                tokio::spawn(async move {
+                    let Ok(_) = stream.recv_msg::<StreamQcsReq>().await else {
+                        return;
+                    };
+                    for _ in 0..100 {
+                        if stream.send_msg(&older).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        }));
+        let m = member.clone();
+        _tasks.push(tokio::spawn(
+            async move { drop(m.fill_from(&client).await) },
+        ));
+    }
+
+    // Give the stalling peer time to claim `index` first.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Healthy peer: serves the wanted FullCommitQC and its lane blocks.
+    {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let (c, s) = (client.clone(), server.clone());
+        _tasks.push(tokio::spawn(async move {
+            drop(c.run(x.reader, x.writer).await)
+        }));
+        _tasks.push(tokio::spawn(async move {
+            drop(s.run(y.reader, y.writer).await)
+        }));
+        let full_qc = full.clone();
+        let s_qc = server.clone();
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = STREAM_FULL_COMMIT_QCS.serve(&s_qc).await {
+                let full_qc = full_qc.clone();
+                tokio::spawn(async move {
+                    let Ok(_) = stream.recv_msg::<StreamQcsReq>().await else {
+                        return;
+                    };
+                    let _ = stream.send_msg(&full_qc).await;
+                });
+            }
+        }));
+        let blocks = want.clone();
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = GET_BLOCK.serve(&server).await {
+                let blocks = blocks.clone();
+                tokio::spawn(async move {
+                    let Ok(req) = stream.recv_msg::<GetBlockReq>().await else {
+                        return;
+                    };
+                    let offset = req.pos.and_then(|p| p.offset).unwrap_or(0) as usize;
+                    let block = blocks.get(offset).and_then(Clone::clone);
+                    let _ = stream.send_msg(&GetBlockResp { block }).await;
+                });
+            }
+        }));
+        let m = member.clone();
+        _tasks.push(tokio::spawn(
+            async move { drop(m.fill_from(&client).await) },
+        ));
+    }
+
+    until_served(&member, index, &want).await;
+}
+
+/// Filling a single missing block does not wake every peer task via
+/// `fill_changed`, avoiding a lock-contending scan per block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_block_does_not_wake_fill_changed() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (index, full, want) = served_road_of(&peer, 3).await;
+
+    let member = net.open(3);
+    wait_with(&member, index, &full, &want, |_| false);
+    let before = *member.fill_changed.borrow();
+    let first = want[0].clone().expect("road holds at least one block");
+    member.keep_block(index, full.headers.len(), 0, first);
+    assert_eq!(
+        *member.fill_changed.borrow(),
+        before,
+        "keep_block should not wake waiting fill_from tasks"
+    );
+}
+
+/// `pruned_blocks` and `unserved` share the single `max_unserved_bytes` budget.
+#[test]
+fn pruned_blocks_share_max_unserved_bytes_budget() {
+    use prost::Message;
+    use seth_p2p::autobahn::{Block, BlockHeader, Payload};
+
+    let net = Net::new();
+    let member = net.open(0);
+    let make = |n: u64| Block {
+        header: Some(BlockHeader {
+            block_number: Some(n),
+            ..Default::default()
+        }),
+        payload: Some(Payload {
+            txs: vec![vec![n as u8; 64]],
+            ..Default::default()
+        }),
+    };
+    let b0 = make(0);
+    let size = b0.encoded_len();
+    let mut st = member.lock();
+    st.max_unserved_bytes = size * 2;
+    st.keep_pruned([1; 32], b0);
+    st.keep_pruned([2; 32], make(1));
+    assert_eq!(st.pruned_bytes, size * 2);
+
+    st.unserved_bytes = size;
+    st.trim_pruned();
+    assert!(
+        st.unserved_bytes + st.pruned_bytes <= st.max_unserved_bytes,
+        "trim_pruned must keep combined bytes within max_unserved_bytes"
+    );
+    st.keep_pruned([3; 32], make(2));
+    assert!(
+        st.unserved_bytes + st.pruned_bytes <= st.max_unserved_bytes,
+        "keep_pruned must respect remaining budget after unserved_bytes"
+    );
+}
+
 /// A member that stops mid-run and reopens from its records rejoins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_member_rejoins() {

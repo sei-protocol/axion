@@ -76,7 +76,8 @@ pub(super) struct State {
     /// The lane blocks waiting in `unserved` encode to at most this many bytes.
     pub(super) max_unserved_bytes: usize,
     /// Recently pruned lane blocks kept by header hash while an earlier road
-    /// in `unserved` still lacks its FullCommitQC, bounded by `max_unserved_bytes`.
+    /// in `unserved` still lacks its FullCommitQC. Shares `max_unserved_bytes`
+    /// with `unserved_bytes`.
     pub(super) pruned_blocks: HashMap<Hash, Block>,
     pub(super) pruned_order: VecDeque<Hash>,
     pub(super) pruned_bytes: usize,
@@ -145,12 +146,19 @@ pub(super) struct State {
 impl State {
     pub(super) fn keep_pruned(&mut self, hash: Hash, block: Block) {
         let size = block.encoded_len();
-        if size > self.max_unserved_bytes || self.pruned_blocks.contains_key(&hash) {
+        if self.unserved_bytes.saturating_add(size) > self.max_unserved_bytes
+            || self.pruned_blocks.contains_key(&hash)
+        {
             return;
         }
-        while self.pruned_bytes.saturating_add(size) > self.max_unserved_bytes {
+        while self
+            .unserved_bytes
+            .saturating_add(self.pruned_bytes)
+            .saturating_add(size)
+            > self.max_unserved_bytes
+        {
             let Some(oldest) = self.pruned_order.pop_front() else {
-                break;
+                return;
             };
             if let Some(old) = self.pruned_blocks.remove(&oldest) {
                 self.pruned_bytes -= old.encoded_len();
@@ -162,6 +170,20 @@ impl State {
         if self.pruned_order.len() > self.pruned_blocks.len().saturating_mul(2) + 64 {
             self.pruned_order
                 .retain(|h| self.pruned_blocks.contains_key(h));
+        }
+    }
+
+    pub(super) fn trim_pruned(&mut self) {
+        while self.unserved_bytes.saturating_add(self.pruned_bytes) > self.max_unserved_bytes {
+            let Some(oldest) = self.pruned_order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.pruned_blocks.remove(&oldest) {
+                self.pruned_bytes -= old.encoded_len();
+            }
+        }
+        if self.pruned_blocks.is_empty() {
+            self.pruned_order.clear();
         }
     }
 

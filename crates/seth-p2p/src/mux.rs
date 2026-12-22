@@ -19,24 +19,38 @@ const HANDSHAKE_MAX: u32 = 10 * 1024;
 /// A stream kind identifies a protocol, such as one RPC.
 pub type Kind = u64;
 
-/// The stream kinds whose traffic [`sent`] tells apart; a higher kind
-/// counts as the last.
+/// The stream kinds whose traffic [`sent`] and [`received`] tell apart; a
+/// higher kind counts as the last.
 pub const COUNTED_KINDS: usize = 16;
+
+/// The messages and message bytes on streams of each kind.
+type Counts = [[AtomicU64; 2]; COUNTED_KINDS];
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static SENT: [[AtomicU64; 2]; COUNTED_KINDS] = [ZERO; COUNTED_KINDS];
+static SENT: Counts = [ZERO; COUNTED_KINDS];
+static RECEIVED: Counts = [ZERO; COUNTED_KINDS];
 
-fn count_sent(kind: Kind, len: usize) {
-    let slot = &SENT[(kind as usize).min(COUNTED_KINDS - 1)];
+fn count(counts: &Counts, kind: Kind, len: usize) {
+    let slot = &counts[(kind as usize).min(COUNTED_KINDS - 1)];
     slot[0].fetch_add(1, Relaxed);
     slot[1].fetch_add(len as u64, Relaxed);
+}
+
+fn load(counts: &Counts) -> [(u64, u64); COUNTED_KINDS] {
+    std::array::from_fn(|k| (counts[k][0].load(Relaxed), counts[k][1].load(Relaxed)))
 }
 
 /// The messages and message bytes this process has queued to send on
 /// streams of each kind, before framing and encryption.
 pub fn sent() -> [(u64, u64); COUNTED_KINDS] {
-    std::array::from_fn(|k| (SENT[k][0].load(Relaxed), SENT[k][1].load(Relaxed)))
+    load(&SENT)
+}
+
+/// The messages and message bytes this process has read from streams of
+/// each kind, after decryption and reassembly.
+pub fn received() -> [(u64, u64); COUNTED_KINDS] {
+    load(&RECEIVED)
 }
 
 /// How many streams of one kind each side may open.
@@ -660,7 +674,7 @@ impl Stream {
                         )));
                     }
                     s.send_begin += 1;
-                    count_sent(s.kind, msg.len());
+                    count(&SENT, s.kind, msg.len());
                     let f = inner.frame(id);
                     f.header.payload_size = Some(msg.len() as u64);
                     f.header.msg_end = Some(true);
@@ -686,6 +700,7 @@ impl Stream {
                     };
                     let window = s.recv_msgs.len() as u64;
                     let msg = std::mem::take(&mut s.recv_msgs[(s.recv_begin % window) as usize]);
+                    count(&RECEIVED, s.kind, msg.len());
                     s.recv_begin += 1;
                     if s.recv_begin == s.recv_used {
                         inner.draining.remove(&id);
@@ -697,6 +712,7 @@ impl Stream {
                 }
                 let window = s.recv_msgs.len() as u64;
                 let msg = std::mem::take(&mut s.recv_msgs[(s.recv_begin % window) as usize]);
+                count(&RECEIVED, s.kind, msg.len());
                 s.recv_begin += 1;
                 if !s.closed_local {
                     s.recv_end = s.recv_begin + window;

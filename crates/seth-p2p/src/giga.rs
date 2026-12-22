@@ -82,6 +82,26 @@ const ALL: [Rpc; 9] = [
     GET_BLOCK,
 ];
 
+/// The name of each RPC in `ALL`, in the same order.
+const NAMES: [&str; ALL.len()] = [
+    "ping",
+    "lane_proposals",
+    "lane_votes",
+    "commit_qcs",
+    "app_votes",
+    "app_qcs",
+    "consensus",
+    "full_commit_qcs",
+    "get_block",
+];
+
+/// The name of the RPC whose stream kind is `kind`, or `other`.
+pub fn kind_name(kind: Kind) -> &'static str {
+    ALL.iter()
+        .position(|r| r.kind == kind)
+        .map_or("other", |i| NAMES[i])
+}
+
 fn config(kind: impl Fn(&Rpc) -> KindConfig) -> Config {
     Config {
         frame_size: FRAME_SIZE,

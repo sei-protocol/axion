@@ -27,6 +27,7 @@ use seth_wal::Log;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Error, Result};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -52,6 +53,13 @@ pub use serving::{serve, serve_node, serve_with_transport};
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
 const KEEP_QCS: usize = 256;
+/// Default transaction byte cap for a single road proposal (0 = uncapped).
+/// Under `pq`, matches the SIP-5 `MaxPQAuthBytesPerBlock` genesis budget (64 MiB)
+/// so a road proposal cannot overflow the per-block authorization byte limit.
+#[cfg(feature = "pq")]
+const DEFAULT_MAX_ROAD_BYTES: u64 = 64 << 20;
+#[cfg(not(feature = "pq"))]
+const DEFAULT_MAX_ROAD_BYTES: u64 = 0;
 
 pub struct Config {
     pub seed: [u8; 32],
@@ -103,6 +111,8 @@ pub struct Node {
     view_timeout: Duration,
     lane_votes_to_owner: bool,
     tick: Duration,
+    max_road_gas: u64,
+    max_road_bytes: AtomicU64,
     /// The tick loop and peer tasks both take this lock to make decisions.
     /// Only the persister releases outbound consensus messages after syncing.
     state: Mutex<State>,
@@ -305,6 +315,8 @@ impl Node {
             view_timeout: cfg.view_timeout,
             lane_votes_to_owner: cfg.lane_votes_to_owner,
             tick: cfg.tick,
+            max_road_gas: cfg.limits.gas_estimated,
+            max_road_bytes: AtomicU64::new(DEFAULT_MAX_ROAD_BYTES),
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
@@ -338,6 +350,12 @@ impl Node {
         }
         node.keep_app_qcs(&node.lock(), None);
         Ok(node)
+    }
+
+    /// Sets the maximum transaction bytes packed into a single road proposal
+    /// (`0` disables the byte cap).
+    pub fn set_max_road_bytes(&self, bytes: u64) {
+        self.max_road_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// The road being decided.

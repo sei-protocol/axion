@@ -5,9 +5,11 @@ use super::state::State;
 use super::{lane_of, other, Node};
 use crate::blocks::hex;
 use crate::stats::Stats;
-use seth_p2p::autobahn::{self, BlockHeader, Consensus as Msg, ConsensusMsg};
+use seth_p2p::autobahn::{self, BlockHeader, Consensus as Msg, ConsensusMsg, LaneQc};
 use seth_p2p::hot;
+use seth_p2p::verify::lane_range;
 use seth_wal::Syncer;
+use std::collections::HashMap;
 use std::io::Result;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -79,6 +81,171 @@ pub(super) fn room(st: &State, index: u64) -> bool {
     lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
 }
 
+/// Trims or drops lane certificates from `qcs` (and corresponding tip-vote
+/// `cuts` in hot mode) so the locally known gas and transaction bytes of the
+/// proposed road stay within `max_gas` and `max_bytes` (`0` disables either
+/// cap). Iterates lanes in rotating order by road index so deferred lanes
+/// advance on subsequent roads without starving, keeps the longest certified
+/// prefix of each lane whose blocks are held locally, and falls back to a
+/// single certified oversized block only when no other lane fits.
+pub(super) fn cap_proposal(
+    st: &State,
+    qcs: &mut HashMap<[u8; 32], LaneQc>,
+    mut cuts: Option<&mut HashMap<[u8; 32], crate::tips::Cut>>,
+    max_gas: u64,
+    max_bytes: u64,
+) {
+    if (max_gas == 0 && max_bytes == 0) || qcs.is_empty() {
+        return;
+    }
+    let members = st.epoch.committee.members();
+    if members.is_empty() {
+        return;
+    }
+    let committed = st.consensus.committed_header();
+    let cap = st.epoch.committee.lane_limits().range();
+    let start = (st.consensus.index() as usize) % members.len();
+    let (mut used_gas, mut used_bytes) = (0u64, 0u64);
+    let mut kept = 0usize;
+    let mut fallback: Option<([u8; 32], LaneQc, Option<Vec<autobahn::BlockHeader>>)> = None;
+    for offset in 0..members.len() {
+        let m = &members[(start + offset) % members.len()];
+        let Some(qc) = qcs.get(&m.key) else {
+            continue;
+        };
+        let Ok((_, first, _)) = lane_range(committed, (m.key, m.joined)) else {
+            continue;
+        };
+        let Some(tip) = qc.header().and_then(|h| h.block_number) else {
+            continue;
+        };
+        if tip < first || tip - first >= cap {
+            continue;
+        }
+        let lane_qcs = st.tally.qcs.get(&m.key);
+        let cut_len = cuts
+            .as_deref()
+            .and_then(|c| c.get(&m.key))
+            .map(|c| c.headers.len() as u64);
+        let header_at = |n: u64| -> Option<&autobahn::BlockHeader> {
+            st.lanes
+                .block(&m.key, n)
+                .and_then(|b| b.msg.as_ref())
+                .and_then(|b| b.header.as_ref())
+        };
+        let is_certified = |n: u64| -> bool {
+            if n == tip {
+                return true;
+            }
+            if let Some(extra) = cut_len {
+                tip.saturating_add(extra).saturating_sub(n) < seth_p2p::verify::MAX_TIP_CHAIN as u64
+                    && (n..=tip).all(|k| header_at(k).is_some())
+            } else {
+                lane_qcs.is_some_and(|m| m.contains_key(&n))
+            }
+        };
+        let trim_entry =
+            |n: u64, orig_qc: &LaneQc| -> Option<(LaneQc, Option<Vec<autobahn::BlockHeader>>)> {
+                if n == tip {
+                    return Some((orig_qc.clone(), None));
+                }
+                if let Some(cut) = cuts.as_deref().and_then(|c| c.get(&m.key)) {
+                    let mut trimmed = cut.qc.clone();
+                    trimmed.vote.as_mut()?.header = Some(header_at(n)?.clone());
+                    let mut headers: Vec<autobahn::BlockHeader> = (n + 1..=tip)
+                        .map(|k| header_at(k).cloned())
+                        .collect::<Option<_>>()?;
+                    headers.extend(cut.headers.iter().cloned());
+                    Some((trimmed, Some(headers)))
+                } else {
+                    Some((lane_qcs?.get(&n)?.clone(), None))
+                }
+            };
+        let block_cost = |n: u64| -> Option<(u64, u64)> {
+            let p = st
+                .lanes
+                .block(&m.key, n)
+                .and_then(|b| b.msg.as_ref())
+                .and_then(|b| b.payload.as_ref())?;
+            let g = p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0);
+            let b = if max_bytes == 0 {
+                0
+            } else {
+                p.txs
+                    .iter()
+                    .map(|t| t.len() as u64)
+                    .fold(0u64, u64::saturating_add)
+            };
+            Some((g, b))
+        };
+        let (mut prefix_gas, mut prefix_bytes) = (0u64, 0u64);
+        let mut best: Option<(u64, u64, u64)> = None;
+        let mut first_oversized = false;
+        for n in first..=tip {
+            let Some((g, b)) = block_cost(n) else {
+                // Defer blocks not held locally instead of under-counting them.
+                break;
+            };
+            let next_gas = prefix_gas.saturating_add(g);
+            let next_bytes = prefix_bytes.saturating_add(b);
+            let gas_ok = max_gas == 0 || used_gas.saturating_add(next_gas) <= max_gas;
+            let bytes_ok = max_bytes == 0 || used_bytes.saturating_add(next_bytes) <= max_bytes;
+            if gas_ok && bytes_ok {
+                prefix_gas = next_gas;
+                prefix_bytes = next_bytes;
+                if is_certified(n) {
+                    best = Some((n, prefix_gas, prefix_bytes));
+                }
+            } else {
+                if n == first && ((max_gas > 0 && g > max_gas) || (max_bytes > 0 && b > max_bytes))
+                {
+                    first_oversized = true;
+                }
+                break;
+            }
+        }
+        match best {
+            Some((best_n, bg, bb)) => {
+                if best_n < tip {
+                    if let Some((trimmed, headers)) = trim_entry(best_n, qc) {
+                        qcs.insert(m.key, trimmed.clone());
+                        if let (Some(cuts), Some(headers)) = (cuts.as_deref_mut(), headers) {
+                            if let Some(cut) = cuts.get_mut(&m.key) {
+                                cut.qc = trimmed;
+                                cut.headers = headers;
+                            }
+                        }
+                    }
+                }
+                used_gas = used_gas.saturating_add(bg);
+                used_bytes = used_bytes.saturating_add(bb);
+                if bg > 0 || bb > 0 {
+                    kept += 1;
+                }
+            }
+            None => {
+                if first_oversized && fallback.is_none() && is_certified(first) {
+                    if let Some((trimmed, headers)) = trim_entry(first, qc) {
+                        fallback = Some((m.key, trimmed, headers));
+                    }
+                }
+                qcs.remove(&m.key);
+            }
+        }
+    }
+    if kept == 0 {
+        if let Some((key, trimmed, headers)) = fallback {
+            qcs.insert(key, trimmed.clone());
+            if let (Some(cuts), Some(headers)) = (cuts, headers) {
+                if let Some(cut) = cuts.get_mut(&key) {
+                    cut.qc = trimmed;
+                    cut.headers = headers;
+                }
+            }
+        }
+    }
+}
+
 impl Node {
     /// Proposes, produces lane blocks and times views out until an error.
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -123,7 +290,7 @@ impl Node {
             if st.held.is_some() || !has_room(st) {
                 continue;
             }
-            if let Some(proposal) = Self::proposal(st)? {
+            if let Some(proposal) = self.proposal(st)? {
                 Stats::bump(&self.stats.proposals);
                 let step = st.consensus.on_proposal(proposal.clone()).map_err(other)?;
                 self.apply_consensus_step(st, step)?;
@@ -191,18 +358,25 @@ impl Node {
 
     /// Build a proposal from the lane certificates available under the state lock.
     /// The caller handles the local vote before queuing the proposal for broadcast.
-    fn proposal(st: &mut State) -> Result<Option<autobahn::FullProposal>> {
+    fn proposal(&self, st: &mut State) -> Result<Option<autobahn::FullProposal>> {
         let (mut cuts, tip_votes) = if hot::enabled() {
             let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
             st.tips.cuts(&st.epoch, &st.lanes, first)
         } else {
             Default::default()
         };
-        let qcs = if hot::enabled() {
+        let mut qcs = if hot::enabled() {
             cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect()
         } else {
             st.tally.usable()
         };
+        cap_proposal(
+            st,
+            &mut qcs,
+            hot::enabled().then_some(&mut cuts),
+            self.max_road_gas,
+            self.max_road_bytes.load(Relaxed),
+        );
         let Some(mut p) = st
             .consensus
             .propose(SystemTime::now(), &qcs)

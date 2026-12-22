@@ -3430,3 +3430,328 @@ async fn a_member_killed_mid_write_never_equivocates() {
         }
     }
 }
+
+/// Road proposals defer excess lanes when the combined locally known gas of
+/// certified lane blocks would exceed the road gas limit, and deferred lanes
+/// finalise on subsequent roads without starving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn road_proposal_caps_lane_gas_to_road_limit() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let max_road_gas = 100_000;
+    let nodes: Vec<_> = (0..4)
+        .map(|i| {
+            let mut cfg = net.config(i);
+            cfg.limits.gas_estimated = max_road_gas;
+            Node::open(cfg).unwrap()
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        tasks.extend(join(n, &nodes[..i]).await);
+    }
+
+    // Submit one 60k-gas tx to every validator (4 * 60k = 240k > 100k road limit).
+    for (i, n) in nodes.iter().enumerate() {
+        let mut sender = [0u8; 20];
+        sender[0] = (i + 1) as u8;
+        let tx = Tx {
+            raw: vec![(i + 1) as u8; 8],
+            sender,
+            nonce: 0,
+            gas_wanted: 60_000,
+            gas_estimated: 60_000,
+            cost: [0; 32],
+            ..Default::default()
+        };
+        n.submit(tx, 0, U256::ZERO, n.index(), false).unwrap();
+    }
+
+    // Wait until every lane has finalised its block across consecutive roads.
+    let keys: Vec<[u8; 32]> = nodes.iter().map(|n| n.key).collect();
+    let mut finalized_lanes = 0usize;
+    let mut checked_road = 0u64;
+    let mut lane_seen = [false; 4];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while finalized_lanes < 4 {
+            let qc = reach(&nodes[0], checked_road).await;
+            let mut road_gas = 0u64;
+            for (i, key) in keys.iter().enumerate() {
+                if extends(&qc, *key) {
+                    assert!(
+                        !lane_seen[i],
+                        "lane {i} unexpectedly extended twice with one tx"
+                    );
+                    lane_seen[i] = true;
+                    finalized_lanes += 1;
+                    road_gas += 60_000;
+                }
+            }
+            assert!(
+                road_gas <= max_road_gas,
+                "road {checked_road} packed {road_gas} gas, exceeding limit {max_road_gas}"
+            );
+            checked_road += 1;
+        }
+    })
+    .await
+    .expect("all 4 lanes finalise across consecutive roads");
+
+    assert_eq!(finalized_lanes, 4);
+    for t in tasks {
+        t.abort();
+    }
+}
+
+/// Road proposals also defer excess lanes when combined transaction bytes would
+/// exceed `max_road_bytes` (such as the SIP-5 `MaxPQAuthBytesPerBlock` budget),
+/// even when total gas is well below the road gas limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn road_proposal_caps_lane_bytes_to_road_limit() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let max_road_bytes = 1_000u64;
+    let nodes: Vec<_> = (0..4)
+        .map(|i| {
+            let node = Node::open(net.config(i)).unwrap();
+            node.set_max_road_bytes(max_road_bytes);
+            node
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        tasks.extend(join(n, &nodes[..i]).await);
+    }
+
+    // Submit one 600-byte tx to every validator (4 * 600 = 2400 > 1000 byte limit).
+    for (i, n) in nodes.iter().enumerate() {
+        let mut sender = [0u8; 20];
+        sender[0] = (i + 1) as u8;
+        let tx = Tx {
+            raw: vec![(i + 1) as u8; 600],
+            sender,
+            nonce: 0,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+            cost: [0; 32],
+            ..Default::default()
+        };
+        n.submit(tx, 0, U256::ZERO, n.index(), false).unwrap();
+    }
+
+    let keys: Vec<[u8; 32]> = nodes.iter().map(|n| n.key).collect();
+    let mut finalized_lanes = 0usize;
+    let mut checked_road = 0u64;
+    let mut lane_seen = [false; 4];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while finalized_lanes < 4 {
+            let qc = reach(&nodes[0], checked_road).await;
+            let mut road_bytes = 0u64;
+            for (i, key) in keys.iter().enumerate() {
+                if extends(&qc, *key) {
+                    assert!(
+                        !lane_seen[i],
+                        "lane {i} unexpectedly extended twice with one tx"
+                    );
+                    lane_seen[i] = true;
+                    finalized_lanes += 1;
+                    road_bytes += 600;
+                }
+            }
+            assert!(
+                road_bytes <= max_road_bytes,
+                "road {checked_road} packed {road_bytes} bytes, exceeding limit {max_road_bytes}"
+            );
+            checked_road += 1;
+        }
+    })
+    .await
+    .expect("all 4 lanes finalise across consecutive roads");
+
+    assert_eq!(finalized_lanes, 4);
+    for t in tasks {
+        t.abort();
+    }
+}
+
+/// A single lane with multiple certified pending blocks is trimmed to the
+/// longest prefix that fits the road budget instead of keeping its whole
+/// backlog, and a lane whose blocks are not held locally is deferred.
+#[test]
+fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
+    use seth_p2p::autobahn::{LaneId, LaneQc, LaneVote, Payload, PublicKey};
+
+    let net = Net::new();
+    let node = Node::open(net.config(0)).unwrap();
+    let mut st = node.lock();
+    let lane0 = ed25519::public(&net.seeds[0]);
+    let lane1 = ed25519::public(&net.seeds[1]);
+    let seed0 = &net.seeds[0];
+
+    let mut qcs = HashMap::new();
+    // Lane 0 has two certified blocks of 60k gas each (120k > 100k limit).
+    let mut prev_hash = vec![0u8; 32];
+    for n in 0..2u64 {
+        let payload = Payload {
+            txs: vec![vec![1u8; 600]],
+            created_at: Some(Timestamp {
+                seconds: Some(1),
+                nanos: Some(0),
+            }),
+            total_gas_estimated: Some(60_000),
+            total_gas_wanted: Some(60_000),
+        };
+        let header = BlockHeader {
+            lane_id: Some(LaneId {
+                validator: Some(PublicKey {
+                    ed25519: Some(lane0.to_vec()),
+                }),
+                joined: Some(0),
+            }),
+            block_number: Some(n),
+            parent_hash: Some(prev_hash.clone()),
+            payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
+        };
+        let block = Block {
+            header: Some(header.clone()),
+            payload: Some(payload),
+        };
+        prev_hash = block_header_hash(&header).unwrap().to_vec();
+        let signed = SignedBlock {
+            msg: Some(block.clone()),
+            sig: crate::signature(
+                0,
+                seed0,
+                &seth_p2p::autobahn::lane_proposal_hash(&block, None),
+            ),
+            epoch_index: None,
+        };
+        assert_eq!(st.lanes.push(signed).unwrap(), crate::lanes::Pushed::Added);
+        let qc = LaneQc {
+            vote: Some(LaneVote {
+                header: Some(header),
+                epoch_index: None,
+            }),
+            sigs: Vec::new(),
+        };
+        st.tally.take(lane0, n, &qc);
+        qcs.insert(lane0, qc);
+    }
+
+    // Lane 1 has a QC at block 0, but its block is not held locally.
+    let missing_qc = LaneQc {
+        vote: Some(LaneVote {
+            header: Some(BlockHeader {
+                lane_id: Some(LaneId {
+                    validator: Some(PublicKey {
+                        ed25519: Some(lane1.to_vec()),
+                    }),
+                    joined: Some(0),
+                }),
+                block_number: Some(0),
+                ..Default::default()
+            }),
+            epoch_index: None,
+        }),
+        sigs: Vec::new(),
+    };
+    st.tally.take(lane1, 0, &missing_qc);
+    qcs.insert(lane1, missing_qc);
+
+    super::tick::cap_proposal(&st, &mut qcs, None, 100_000, 1_000);
+    // Lane 0 is trimmed back from block 1 to block 0 (60k gas, 600 bytes).
+    assert_eq!(
+        qcs.get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "multi-block lane should be trimmed to the longest prefix that fits"
+    );
+    // Lane 1 is deferred because its block is missing locally.
+    assert!(
+        !qcs.contains_key(&lane1),
+        "lane with missing local block should be deferred"
+    );
+
+    // Hot (tip-vote) path with no tally QCs: trims the cut to block 0 and
+    // prepends block 1's header so the tip votes still certify block 0.
+    st.tally.qcs.clear();
+    let tip_header = st
+        .lanes
+        .block(&lane0, 1)
+        .unwrap()
+        .msg
+        .as_ref()
+        .unwrap()
+        .header
+        .clone()
+        .unwrap();
+    let tip_qc = LaneQc {
+        vote: Some(LaneVote {
+            header: Some(tip_header.clone()),
+            epoch_index: None,
+        }),
+        sigs: Vec::new(),
+    };
+    let mut hot_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    let mut cuts = HashMap::from([(
+        lane0,
+        crate::tips::Cut {
+            qc: tip_qc.clone(),
+            headers: Vec::new(),
+        },
+    )]);
+    super::tick::cap_proposal(&st, &mut hot_qcs, Some(&mut cuts), 100_000, 1_000);
+    assert_eq!(
+        hot_qcs
+            .get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "hot-mode cut should trim to block 0 without tally QCs"
+    );
+    assert_eq!(
+        cuts.get(&lane0).map(|c| c
+            .headers
+            .iter()
+            .filter_map(|h| h.block_number)
+            .collect::<Vec<_>>()),
+        Some(vec![1]),
+        "trimmed hot-mode cut should prepend block 1 to tip_headers"
+    );
+
+    // Classical path where only the tip (block 1) is certified and two blocks
+    // overflow: fallback must NOT keep the 2-block backlog.
+    let mut uncertified_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    super::tick::cap_proposal(&st, &mut uncertified_qcs, None, 100_000, 1_000);
+    assert!(
+        !uncertified_qcs.contains_key(&lane0),
+        "fallback must not keep a multi-block uncertified backlog"
+    );
+
+    // Single oversized block (60k gas > 50k cap) falls back to block 0 alone
+    // when nothing else fits.
+    let mut oversized_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    let mut oversized_cuts = HashMap::from([(
+        lane0,
+        crate::tips::Cut {
+            qc: tip_qc,
+            headers: Vec::new(),
+        },
+    )]);
+    super::tick::cap_proposal(
+        &st,
+        &mut oversized_qcs,
+        Some(&mut oversized_cuts),
+        50_000,
+        500,
+    );
+    assert_eq!(
+        oversized_qcs
+            .get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "single oversized block fallback should keep only block 0"
+    );
+}

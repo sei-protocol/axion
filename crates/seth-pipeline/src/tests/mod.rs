@@ -104,6 +104,7 @@ pub(super) fn chain() -> Chain {
             block_hash: [7; 32],
         },
         head: None,
+        head_gas_limited: std::collections::HashSet::new(),
         next: 9,
         started: 9,
         hashes: AppHashTracker {

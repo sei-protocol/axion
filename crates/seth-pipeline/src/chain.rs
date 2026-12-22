@@ -41,8 +41,8 @@ pub struct Chain {
     pub tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     pub head: Option<Arc<Road>>,
-    /// Senders refused on `head` because the road hit its gas limit.
-    pub head_gas_limited: HashSet<[u8; 20]>,
+    /// `(sender, nonce)` pairs refused on `head` because the road hit its gas limit.
+    pub head_gas_limited: HashSet<([u8; 20], u64)>,
     /// Execution has applied through `next - 1`. Confirmation and saves can lag.
     pub next: u64,
     /// The road this run started executing from.
@@ -270,7 +270,7 @@ impl Chain {
                 .rejected
                 .iter()
                 .filter(|tx| tx.refusal.reason() == Rejection::GasLimitReached)
-                .map(|tx| tx.sender),
+                .map(|tx| (tx.sender, tx.nonce)),
         );
         log_rejected(index, txs.len(), &executed.output, self.network.gas_limit);
         let (rows, deleted) = self.state.held();
@@ -353,7 +353,7 @@ impl Chain {
             head.number,
             |sender| self.state.nonce(sender),
             pays,
-            |sender| self.head_gas_limited.contains(sender),
+            |sender, nonce| self.head_gas_limited.contains(&(*sender, nonce)),
         )
         .map_err(|error| Halt::Fatal(format!("reading state for road {}: {error}", head.number)))?;
         Ok(())

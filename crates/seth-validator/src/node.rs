@@ -516,13 +516,13 @@ impl Node {
 
     /// Records an executed road using fallible reads from its state, where
     /// `pays` tells whether a sender's balance covers a cost and `gas_limited`
-    /// tells whether a sender was refused for hitting the road gas limit.
+    /// tells whether `(sender, nonce)` was refused for hitting the road gas limit.
     pub fn try_executed<E>(
         &self,
         road: u64,
         nonce: impl Fn(&[u8; 20]) -> std::result::Result<u64, E>,
         pays: impl Fn(&[u8; 20], &[u8; 32]) -> std::result::Result<bool, E>,
-        gas_limited: impl Fn(&[u8; 20]) -> bool,
+        gas_limited: impl Fn(&[u8; 20], u64) -> bool,
     ) -> std::result::Result<(), E> {
         self.lock_mempool()
             .try_executed(road, nonce, pays, gas_limited)

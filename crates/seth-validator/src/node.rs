@@ -103,6 +103,7 @@ pub struct Node {
     view_timeout: Duration,
     lane_votes_to_owner: bool,
     tick: Duration,
+    max_road_gas: u64,
     /// The tick loop and peer tasks both take this lock to make decisions.
     /// Only the persister releases outbound consensus messages after syncing.
     state: Mutex<State>,
@@ -305,6 +306,7 @@ impl Node {
             view_timeout: cfg.view_timeout,
             lane_votes_to_owner: cfg.lane_votes_to_owner,
             tick: cfg.tick,
+            max_road_gas: cfg.limits.gas_estimated,
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),

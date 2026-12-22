@@ -97,6 +97,9 @@ pub(super) struct State {
     pub(super) view_started: Instant,
     /// The view `view_started` belongs to.
     pub(super) view_recorded: View,
+    /// Start times of views entered for `view_recorded.index`, so a late
+    /// CommitQC for an earlier view of the same road is timed from its own start.
+    pub(super) view_starts: HashMap<u64, Instant>,
     /// Roads committed, by the view's leader.
     pub(super) leader_commits: HashMap<[u8; 32], u64>,
     /// Views timed out locally, by the view's leader.

@@ -65,10 +65,12 @@ impl Node {
         let epoch = st.epoch.index;
         let elapsed = st.view_started.elapsed();
         if let Some(qc) = step.committed {
-            let matches_view = road_of(&qc) == Some(st.view_recorded.index)
-                && qc.vote.as_ref().and_then(|v| v.view_number) == Some(st.view_recorded.number);
-            if matches_view {
-                self.stats.proposal_latency[ProposalStage::CommitQc as usize].observe(elapsed);
+            if road_of(&qc) == Some(st.view_recorded.index) {
+                let view_num = qc.vote.as_ref().and_then(|v| v.view_number);
+                if let Some(&started) = view_num.and_then(|n| st.view_starts.get(&n)) {
+                    self.stats.proposal_latency[ProposalStage::CommitQc as usize]
+                        .observe(started.elapsed());
+                }
             }
             self.committed(st, qc)?;
         }
@@ -100,8 +102,13 @@ impl Node {
         }
         let view = st.consensus.view();
         if view != st.view_recorded {
+            let now = Instant::now();
+            if view.index != st.view_recorded.index {
+                st.view_starts.clear();
+            }
             st.view_recorded = view;
-            st.view_started = Instant::now();
+            st.view_started = now;
+            st.view_starts.entry(view.number).or_insert(now);
         }
         self.bump(st);
         if entered {
@@ -266,8 +273,11 @@ impl Node {
     /// Lets consensus take up its road and hands it what came meanwhile.
     pub(super) fn release(&self, st: &mut State) -> Result<()> {
         st.held = None;
+        let now = Instant::now();
         st.view_recorded = st.consensus.view();
-        st.view_started = Instant::now();
+        st.view_started = now;
+        st.view_starts.clear();
+        st.view_starts.insert(st.view_recorded.number, now);
         for (from, m) in std::mem::take(&mut st.waiting) {
             self.dispatch_or_hold(st, from, m)?;
         }

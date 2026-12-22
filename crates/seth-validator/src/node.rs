@@ -245,6 +245,8 @@ impl Node {
         let opened = consensus.index().saturating_sub(1);
         let committee = RwLock::new(Arc::new(epoch.committee.clone()));
         let view_recorded = consensus.view();
+        let view_started = Instant::now();
+        let view_starts = HashMap::from([(view_recorded.number, view_started)]);
         let state = State {
             epoch,
             consensus,
@@ -277,8 +279,9 @@ impl Node {
             tips: Tips::default(),
             produced: VecDeque::new(),
             last_commit: None,
-            view_started: Instant::now(),
+            view_started,
             view_recorded,
+            view_starts,
             leader_commits: HashMap::new(),
             leader_timeouts: HashMap::new(),
             unsynced: None,

@@ -129,6 +129,8 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
             Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
             let block = match fetched {
                 Ok(road) => road.and_then(|road| {
+                    let received = Instant::now();
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
                     let index = road.road.index();
                     let span = tracing::debug_span!(
                         target: "seth_follow",
@@ -137,13 +139,12 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                         road = index,
                         epoch = road.road.header.epoch_index
                     );
-                    let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
-                    let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
                     let created = lane_created(&road);
-                    let received = Instant::now();
-                    if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                    if let Ok(now) = now {
                         METRICS.receive_latency.observe(&created, now);
                     }
+                    let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
+                    let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
                     Ok((road_block(road)?, proving, created, received, span))
                 }),
                 Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),

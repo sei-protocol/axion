@@ -603,6 +603,26 @@ impl Node {
                 }
                 match st.lanes.push_checked(&checked).map_err(other)? {
                     Pushed::Added => {
+                        if let Some(created) = checked
+                            .block()
+                            .msg
+                            .as_ref()
+                            .and_then(|b| b.payload.as_ref())
+                            .and_then(|p| p.created_at.as_ref())
+                            .and_then(|t| {
+                                Some(Duration::new(
+                                    t.seconds?.try_into().ok()?,
+                                    t.nanos?.try_into().ok()?,
+                                ))
+                            })
+                        {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default();
+                            self.stats
+                                .lane_block_receive
+                                .observe(now.saturating_sub(created));
+                        }
                         let header = checked.block().msg.as_ref().and_then(|b| b.header.as_ref());
                         let lane = header
                             .and_then(lane_of)

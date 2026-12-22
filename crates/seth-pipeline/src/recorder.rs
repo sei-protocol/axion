@@ -14,7 +14,7 @@ use seth_validator::stats::Actor;
 use seth_storage::history::Road;
 use seth_storage::{History, Result};
 
-use crate::metrics::{Metrics, METRICS};
+use crate::metrics::{Metrics, Stage, METRICS};
 
 /// Roads waiting beyond which recording another waits for the writer.
 const MAX_WAITING: usize = 1024;
@@ -347,8 +347,18 @@ impl Shared {
     ) -> Result<bool> {
         let started = Instant::now();
         history.record(roads, keep_from)?;
-        Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
+        let elapsed = started.elapsed();
+        Metrics::add_nanos(&METRICS.record_nanos, elapsed);
+        METRICS.observe_stage(Stage::Record, elapsed);
         METRICS.record_roads.fetch_add(roads.len() as u64, Relaxed);
+        let (mut ok, mut reverted) = (0u64, 0u64);
+        for road in roads {
+            let n = road.receipts.len() as u64;
+            let s = road.receipts.iter().filter(|r| r.status).count() as u64;
+            ok += s;
+            reverted += n - s;
+        }
+        METRICS.record_receipts_written(ok, reverted);
         *unsynced += roads.len() as u64;
         if *unsynced < SYNC_EVERY {
             return Ok(false);

@@ -9,6 +9,7 @@ use seth_p2p::autobahn::{self, BlockHeader, Consensus as Msg, ConsensusMsg};
 use seth_p2p::hot;
 use seth_wal::Syncer;
 use std::io::Result;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -94,6 +95,7 @@ impl Node {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut views = self.view.subscribe();
         let mut available_since = None;
+        let mut blocked_since: Option<Instant> = None;
         loop {
             // A view entered on a TimeoutQC is proposed in at once, as its
             // road has already waited out a view.
@@ -107,7 +109,9 @@ impl Node {
                     false
                 }
             };
-            if let Some(written) = self.produce_lane_block(ticked, &mut available_since)? {
+            if let Some(written) =
+                self.produce_lane_block(ticked, &mut available_since, &mut blocked_since)?
+            {
                 self.sync_and_vote(written).await?;
             }
             let mut st = self.lock();
@@ -137,6 +141,7 @@ impl Node {
         &self,
         ticked: bool,
         available_since: &mut Option<Instant>,
+        blocked_since: &mut Option<Instant>,
     ) -> Result<Option<(BlockHeader, Syncer)>> {
         let mut guard = self.lock();
         let st = &mut *guard;
@@ -144,12 +149,21 @@ impl Node {
             return Ok(None);
         }
         self.send_overdue(st);
-        if !st.lanes.has_capacity()
-            || st.epoch.committee.member(&self.key).is_none()
-            || !has_room(st)
-        {
+        let in_committee = st.epoch.committee.member(&self.key).is_some();
+        if !st.lanes.has_capacity() || !in_committee || !has_room(st) {
             *available_since = None;
+            if in_committee {
+                blocked_since.get_or_insert_with(Instant::now);
+                self.stats.lane_capacity_waiting.store(1, Relaxed);
+            } else {
+                *blocked_since = None;
+                self.stats.lane_capacity_waiting.store(0, Relaxed);
+            }
             return Ok(None);
+        }
+        if let Some(since) = blocked_since.take() {
+            self.stats.lane_capacity_wait.observe(since.elapsed());
+            self.stats.lane_capacity_waiting.store(0, Relaxed);
         }
         // Time waiting for lane capacity does not fill a partial block.
         let since = available_since.get_or_insert_with(Instant::now);
@@ -160,16 +174,18 @@ impl Node {
         let Some(payload) = payload else {
             return Ok(None);
         };
+        let n_txs = payload.txs.len() as u64;
         *available_since = Some(Instant::now());
         let block = st.lanes.produce(payload, st.epoch.index).map_err(other)?;
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
         let n = header.and_then(|h| h.block_number).unwrap_or_default();
         st.unsynced = Some(n);
-        st.produced.push_back((n, Instant::now()));
+        st.produced.push_back((n, Instant::now(), false));
         let mut blocks = self.lock_blocks();
         drop(guard);
         let written = self.append_lane_block(&mut blocks, &self.key, &block)?;
         Stats::bump(&self.stats.lane_blocks);
+        self.stats.produced_txs.fetch_add(n_txs, Relaxed);
         Ok(Some(written))
     }
 
@@ -261,6 +277,7 @@ impl Node {
                             // only the first run votes; later ones resend it.
                             if step.persist.is_some() {
                                 Stats::bump(&self.stats.views_timed_out);
+                                *st.leader_timeouts.entry(v.leader).or_default() += 1;
                                 unlogged += 1;
                             }
                             if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {

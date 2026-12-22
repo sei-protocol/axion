@@ -15,7 +15,7 @@ use crate::stats::LockTimes;
 use crate::tips::Tips;
 use seth_p2p::autobahn::{CommitQc, ConsensusMsg, LaneQc, SignedAppVote};
 use seth_p2p::giga::LaneVote;
-use seth_p2p::verify::{Committee, Epoch};
+use seth_p2p::verify::{Committee, Epoch, View};
 use seth_wal::Log;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -88,8 +88,22 @@ pub(super) struct State {
     /// This member's votes for the roads without an AppQC, to serve peers
     /// that connect.
     pub(super) app_votes: VecDeque<SignedAppVote>,
-    /// Own lane blocks not yet finalised, by number, with when each was made.
-    pub(super) produced: VecDeque<(u64, Instant)>,
+    /// Own lane blocks not yet finalised, by number, with when each was made
+    /// and whether its LaneQC wait has already been recorded.
+    pub(super) produced: VecDeque<(u64, Instant, bool)>,
+    /// When the last CommitQC was applied, for commit-to-commit interval.
+    pub(super) last_commit: Option<Instant>,
+    /// When consensus entered `view_recorded`, for proposal stage latency.
+    pub(super) view_started: Instant,
+    /// The view `view_started` belongs to.
+    pub(super) view_recorded: View,
+    /// Start times of views entered for `view_recorded.index`, so a late
+    /// CommitQC for an earlier view of the same road is timed from its own start.
+    pub(super) view_starts: HashMap<u64, Instant>,
+    /// Roads committed, by the view's leader.
+    pub(super) leader_commits: HashMap<[u8; 32], u64>,
+    /// Views timed out locally, by the view's leader.
+    pub(super) leader_timeouts: HashMap<[u8; 32], u64>,
     /// The last road with an AppQC when the lanes held were last set.
     pub(super) anchor: u64,
     /// The first road after the epoch of `anchor`.

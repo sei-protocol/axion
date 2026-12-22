@@ -6,7 +6,7 @@ use super::{kind, lane_of, other, Node, KEEP_QCS};
 use crate::consensus::{Consensus, Out, Step};
 use crate::persisted::Inner;
 use crate::persister::Point;
-use crate::stats::Stats;
+use crate::stats::{ProposalStage, Stats};
 use prost::Message;
 use seth_p2p::autobahn::{CommitQc, Consensus as Msg, ConsensusMsg, Hash, LaneQc, RoadBlockHeader};
 use seth_p2p::hot;
@@ -63,7 +63,15 @@ impl Node {
     /// after it, which a restart keeps only once that CommitQC is on disk.
     pub(super) fn apply_consensus_step(&self, st: &mut State, step: Step) -> Result<()> {
         let epoch = st.epoch.index;
+        let elapsed = st.view_started.elapsed();
         if let Some(qc) = step.committed {
+            if road_of(&qc) == Some(st.view_recorded.index) {
+                let view_num = qc.vote.as_ref().and_then(|v| v.view_number);
+                if let Some(&started) = view_num.and_then(|n| st.view_starts.get(&n)) {
+                    self.stats.proposal_latency[ProposalStage::CommitQc as usize]
+                        .observe(started.elapsed());
+                }
+            }
             self.committed(st, qc)?;
         }
         // Entering an epoch stores its own record; the old epoch's is stale.
@@ -75,10 +83,13 @@ impl Node {
             let t = match o {
                 Out::Prepare(v) => {
                     Stats::bump(&self.stats.prepare_votes);
+                    self.stats.proposal_latency[ProposalStage::PrepareVote as usize]
+                        .observe(elapsed);
                     Msg::PrepareVote(v)
                 }
                 Out::Commit(v) => {
                     Stats::bump(&self.stats.commit_votes);
+                    self.stats.proposal_latency[ProposalStage::PrepareQc as usize].observe(elapsed);
                     Msg::CommitVote(v)
                 }
                 Out::Timeout(v) => {
@@ -88,6 +99,16 @@ impl Node {
                 Out::TimeoutQc(q) => Msg::TimeoutQc(q),
             };
             self.persister.send(ConsensusMsg { t: Some(t) })?;
+        }
+        let view = st.consensus.view();
+        if view != st.view_recorded {
+            let now = Instant::now();
+            if view.index != st.view_recorded.index {
+                st.view_starts.clear();
+            }
+            st.view_recorded = view;
+            st.view_started = now;
+            st.view_starts.entry(view.number).or_insert(now);
         }
         self.bump(st);
         if entered {
@@ -113,6 +134,18 @@ impl Node {
         Self::queue_committed_road(st, index, &qc, missed);
         self.prune_finalised_lanes(st, index, &qc)?;
         self.synced(st, synced)?;
+        let now = Instant::now();
+        let view_num = qc
+            .vote
+            .as_ref()
+            .and_then(|v| v.view_number)
+            .unwrap_or_default();
+        if let Some(prev) = st.last_commit.replace(now) {
+            self.stats.commit_interval[usize::from(view_num > 0)]
+                .observe(now.saturating_duration_since(prev));
+        }
+        let leader = st.epoch.committee.leader(index, view_num);
+        *st.leader_commits.entry(leader).or_default() += 1;
         if st.qcs.len() == KEEP_QCS {
             st.qcs.pop_front();
         }
@@ -170,11 +203,13 @@ impl Node {
             let parent = (last != Hash::default()).then_some(last);
             st.lanes.prune(&m.key, next, parent);
             if m.key == self.key {
-                while let Some(&(_, made)) = st.produced.front().filter(|(n, _)| *n < next) {
+                while let Some(&(_, made, _)) = st.produced.front().filter(|(n, _, _)| *n < next) {
                     st.produced.pop_front();
                     self.lock_mempool().finalise(index);
+                    let elapsed = made.elapsed();
                     Stats::bump(&self.stats.lane_blocks_final);
-                    Stats::add(&self.stats.lane_final_nanos, made.elapsed());
+                    Stats::add(&self.stats.lane_final_nanos, elapsed);
+                    self.stats.lane_final.observe(elapsed);
                 }
             }
             prunes.push((m.key, next, st.lanes.parent_of_first(&m.key)));
@@ -238,6 +273,11 @@ impl Node {
     /// Lets consensus take up its road and hands it what came meanwhile.
     pub(super) fn release(&self, st: &mut State) -> Result<()> {
         st.held = None;
+        let now = Instant::now();
+        st.view_recorded = st.consensus.view();
+        st.view_started = now;
+        st.view_starts.clear();
+        st.view_starts.insert(st.view_recorded.number, now);
         for (from, m) in std::mem::take(&mut st.waiting) {
             self.dispatch_or_hold(st, from, m)?;
         }

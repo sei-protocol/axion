@@ -2488,7 +2488,7 @@ fn a_member_that_leaves_queues_its_unfinalised_transactions_again() {
     };
     n.lock_mempool().insert(tx, 0, U256::ZERO).unwrap();
     n.lock_mempool().seal(SystemTime::now());
-    st.produced.push_back((0, Instant::now()));
+    st.produced.push_back((0, Instant::now(), false));
     n.hand_over_lanes(&mut st, &away).unwrap();
     assert!(st.produced.is_empty());
     assert_eq!(n.lock_mempool().len(), 1);

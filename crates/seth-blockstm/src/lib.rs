@@ -10,13 +10,17 @@
 mod codes;
 mod evm2_vm;
 mod memory;
+pub mod metrics;
 mod scheduler;
 
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::Mutex;
 use std::thread;
 
@@ -39,6 +43,7 @@ use seth_evm_tx::DecodedTx;
 
 use codes::Codes;
 use memory::{seen, Entry, Location, Memory, Read};
+use metrics::{ConflictKind, RoadOutcome, METRICS};
 use scheduler::{Scheduler, Task};
 
 /// Executions after which a block where most validations fail falls back
@@ -132,6 +137,7 @@ impl BlockStm {
             .map(|tx| tx.gas_limit().saturating_sub(21_000))
             .fold(0u64, u64::saturating_add);
         if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
+            METRICS.record_sequential();
             return Ok(None);
         }
         let block = Block {
@@ -145,6 +151,7 @@ impl BlockStm {
             error: Mutex::new(None),
             executions: AtomicUsize::new(0),
             aborts: AtomicUsize::new(0),
+            conflicts: [const { AtomicUsize::new(0) }; ConflictKind::ALL.len()],
             contended: AtomicBool::new(false),
         };
         // A sender's next transaction reads the nonce its previous one writes.
@@ -165,10 +172,20 @@ impl BlockStm {
         if let Some(error) = block.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Err(error);
         }
+        let aborts = block.aborts.load(Relaxed);
+        let conflicts = block.conflicts.each_ref().map(|c| c.load(Relaxed));
         if block.contended.load(SeqCst) {
+            METRICS.record_attempted(RoadOutcome::Fallback, aborts, conflicts);
             return Ok(None);
         }
-        block.finish()
+        let output = block.finish()?;
+        let outcome = if output.is_some() {
+            RoadOutcome::Parallel
+        } else {
+            RoadOutcome::Fallback
+        };
+        METRICS.record_attempted(outcome, aborts, conflicts);
+        Ok(output)
     }
 }
 
@@ -226,6 +243,7 @@ struct Block<'a> {
     error: Mutex<Option<EngineError>>,
     executions: AtomicUsize,
     aborts: AtomicUsize,
+    conflicts: [AtomicUsize; ConflictKind::ALL.len()],
     /// Most transactions conflict, or a case only the sequential engine
     /// handles came up: the block runs on [`Sequential`] instead.
     contended: AtomicBool,
@@ -302,20 +320,27 @@ impl Block<'_> {
     }
 
     fn validate(&self, tx: usize, incarnation: usize) -> Option<Task> {
-        let valid = self.runs[tx]
+        let check = self.runs[tx]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map_or(Ok(false), |run| self.memory.validate(tx, &run.reads));
-        let valid = match valid {
-            Ok(valid) => valid,
+            .map_or(Ok(Some(None)), |run| {
+                self.memory
+                    .validate(tx, &run.reads)
+                    .map(|conflict| conflict.map(Some))
+            });
+        let conflict = match check {
+            Ok(conflict) => conflict,
             Err(error) => {
                 self.fail(EngineError::State(error));
                 return None;
             }
         };
-        let aborted = !valid && self.scheduler.try_validation_abort(tx, incarnation);
+        let aborted = conflict.is_some() && self.scheduler.try_validation_abort(tx, incarnation);
         if aborted {
+            if let Some(Some(kind)) = conflict {
+                self.conflicts[kind as usize].fetch_add(1, Relaxed);
+            }
             self.memory.estimate(tx);
             let aborts = self.aborts.fetch_add(1, SeqCst) + 1;
             let executions = self.executions.load(SeqCst);

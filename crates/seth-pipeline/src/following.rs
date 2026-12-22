@@ -159,8 +159,10 @@ async fn follow(
     let (mut ahead, mut failed) = (None, None);
     let mut lap = Lap::start();
     // When the lane blocks of each road fetched and not yet executed were
-    // created, in road order.
+    // created, in road order, along with the road height and receive time.
     let mut executing = VecDeque::new();
+    // Executed roads awaiting an AppQC, for certify stage latency.
+    let mut certifying: VecDeque<(u64, Vec<Duration>)> = VecDeque::new();
     loop {
         let awaits = {
             let chain = rpc.chain();
@@ -175,6 +177,7 @@ async fn follow(
         };
         if awaits {
             await_app_qc(rpc, certificates).await?;
+            observe_certified(&mut certifying, rpc.chain().hashes.checked);
             lap.step(Step::AppQc);
             continue;
         }
@@ -213,11 +216,20 @@ async fn follow(
                 break 'apply Some(halt);
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let created = executing.pop_front().unwrap_or_default();
-            METRICS
-                .execute_latency
-                .observe(&created, now.unwrap_or_default());
+            if let Some((height, created, received)) = executing.pop_front() {
+                METRICS
+                    .receive_to_execute_latency
+                    .observe(received.elapsed());
+                METRICS
+                    .execute_latency
+                    .observe(&created, now.unwrap_or_default());
+                if certifying.len() >= KEEP as usize {
+                    certifying.pop_front();
+                }
+                certifying.push_back((height, created));
+            }
             check_available(&mut chain, certificates)?;
+            observe_certified(&mut certifying, chain.hashes.checked);
             if logged.elapsed() >= LOG_INTERVAL {
                 let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
                 info!(
@@ -240,6 +252,17 @@ async fn follow(
         schedule_save(rpc).await?;
         rpc.announce();
         lap.step(Step::Save);
+    }
+}
+
+fn observe_certified(certifying: &mut VecDeque<(u64, Vec<Duration>)>, checked: u64) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    while certifying.front().is_some_and(|(h, _)| *h <= checked) {
+        if let Some((_, created)) = certifying.pop_front() {
+            METRICS.certify_latency.observe(&created, now);
+        }
     }
 }
 
@@ -351,7 +374,8 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
             txs: vec![],
         };
         let decoded = seth_giga::block::decode(&chain.network, block);
-        tx.try_send(Ok((decoded, None, vec![]))).unwrap();
+        tx.try_send(Ok((decoded, None, vec![], Instant::now())))
+            .unwrap();
     }
     tx.try_send(Err(invalid("end of input"))).unwrap();
 

@@ -4647,6 +4647,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-blockstm"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "evm2",
+ "rayon",
+ "revm",
+ "seth-engine",
+ "seth-evm-tx",
+]
+
+[[package]]
 name = "seth-engine"
 version = "0.1.0"
 dependencies = [
@@ -4799,6 +4811,7 @@ dependencies = [
  "serde",
  "serde_json",
  "seth-admission",
+ "seth-blockstm",
  "seth-engine",
  "seth-evm-tx",
  "seth-executor",

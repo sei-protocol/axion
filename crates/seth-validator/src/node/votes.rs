@@ -6,7 +6,7 @@ use super::tally::Vote;
 use super::{lane_of, other, Node};
 use crate::blocks::Blocks;
 use crate::persister::Point;
-use crate::stats::Signed;
+use crate::stats::{Signed, Stats};
 use seth_p2p::autobahn::{BlockHeader, Hash, LaneQc, SignedBlock, SignedTipVote};
 use seth_p2p::giga::LaneVote;
 use seth_p2p::hot;
@@ -185,7 +185,10 @@ impl Node {
             return Ok(());
         }
         match signed {
-            Ok(signer) => st.tips.take(signer, v),
+            Ok(signer) => {
+                Stats::bump(&self.stats.lane_votes);
+                st.tips.take(signer, v);
+            }
             Err(e) if e.is_bad_signature() => self.refuse(&mut st, peer, Signed::LaneVote)?,
             Err(_) => {}
         }
@@ -232,15 +235,32 @@ impl Node {
         let Ok((signer, hash)) = verified else {
             return;
         };
+        Stats::bump(&self.stats.lane_votes);
         let weight = c.member(&signer).map_or(0, |m| m.weight);
         let vote = Vote { header, sig, vote };
-        let qc = (st.tally)
-            .push(lane, signer, weight, c.faulty() + 1, vote, hash)
-            .filter(|_| lane == self.key && self.lane_votes_to_owner)
-            .cloned();
-        if let Some(qc) = qc {
+        let send_qc = lane == self.key && self.lane_votes_to_owner;
+        let formed = st
+            .tally
+            .push(lane, signer, weight, c.faulty() + 1, vote, hash);
+        if let Some(qc) = formed {
+            Stats::bump(&self.stats.lane_qcs);
+            let to_send = send_qc.then(|| qc.clone());
             let n = header.block_number.unwrap_or_default();
-            self.send_lane_qc(st, lane, n, qc);
+            if lane == self.key {
+                self.record_lane_qc_wait(st, n);
+                if let Some(qc) = to_send {
+                    self.send_lane_qc(st, lane, n, qc);
+                }
+            }
+        }
+    }
+
+    fn record_lane_qc_wait(&self, st: &mut State, n: u64) {
+        if let Some((_, made, qced)) = st.produced.iter_mut().find(|(num, _, _)| *num == n) {
+            if !*qced {
+                *qced = true;
+                self.stats.lane_qc_wait.observe(made.elapsed());
+            }
         }
     }
 
@@ -275,7 +295,13 @@ impl Node {
         }
         match verified {
             Ok(_) => {
+                if st.tally.in_window(&lane, n) && !st.tally.has_qc(&lane, n) {
+                    Stats::bump(&self.stats.lane_qcs);
+                }
                 st.tally.take(lane, n, qc);
+                if lane == self.key {
+                    self.record_lane_qc_wait(&mut st, n);
+                }
                 if st.overdue.iter().any(|(l, at)| *l == lane && *at <= n) {
                     self.send_lane_qc(&mut st, lane, n, qc.clone());
                 }

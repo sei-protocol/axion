@@ -81,6 +81,50 @@ pub enum InvalidTx {
     Ethereum(String),
 }
 
+/// A transaction of a committed block that no block may hold, which the block
+/// drops before it orders the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropped {
+    /// The position in the block.
+    pub index: usize,
+    /// `None` when the bytes do not decode.
+    pub tx_hash: Option<[u8; 32]>,
+    pub reason: InvalidTx,
+}
+
+impl From<Dropped> for BlockError {
+    fn from(tx: Dropped) -> Self {
+        Self::InvalidTx {
+            index: tx.index,
+            tx_hash: tx.tx_hash,
+            reason: tx.reason,
+        }
+    }
+}
+
+/// The transactions of a committed block.
+#[derive(Debug, Default)]
+pub struct DecodedTxs {
+    /// Those the block executes or rejects, in the order of the block.
+    pub txs: Vec<DecodedTx>,
+    /// The rest, in the order of the block.
+    pub dropped: Vec<Dropped>,
+}
+
+impl DecodedTxs {
+    /// The position in the block of each of `txs`, or `None` when nothing was
+    /// dropped and each has its own.
+    fn positions(&self) -> Option<Vec<usize>> {
+        let mut dropped = self.dropped.iter().map(|tx| tx.index).peekable();
+        dropped.peek()?;
+        let all = 0..self.txs.len() + self.dropped.len();
+        Some(
+            all.filter(|index| dropped.next_if_eq(index).is_none())
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug)]
 pub enum BlockError {
     ZeroGasLimit,
@@ -202,21 +246,30 @@ pub fn plan_block(
     block: &OrderedBlock,
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
-    let decoded = decode_block(&block.txs, chain)?;
-    plan_decoded(
+    let decoded = decode_block(&block.txs, chain);
+    let mut plan = plan_input(
         engine,
         natives,
         state.view(),
         absent,
         &block.context,
-        &decoded,
+        Input::Ordered(&decoded.txs),
+        &decoded.dropped,
         chain,
-    )
+    )?;
+    if let Some(positions) = decoded.positions() {
+        for position in &mut plan.txs {
+            *position = positions[*position];
+        }
+    }
+    Ok(plan)
 }
 
 /// Decodes a block's transactions and recovers their senders, which needs
-/// no state, so it can run before the block's turn to execute.
-pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
+/// no state, so it can run before the block's turn to execute. It drops each
+/// one that does not decode, so every node drops the same ones and executes
+/// the rest: a validator's lane block can commit any bytes.
+pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> DecodedTxs {
     decode_block_with(txs, chain, Path::Block, &|_| None)
 }
 
@@ -227,13 +280,24 @@ pub fn decode_block_with(
     chain: &ChainSpec,
     path: Path,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
-) -> Result<Vec<DecodedTx>, BlockError> {
+) -> DecodedTxs {
     let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain, path, known);
-    if txs.len() < PARALLEL_TXS {
+    let decoded: Vec<_> = if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
     } else {
         txs.par_iter().enumerate().map(decode_one).collect()
+    };
+    let mut out = DecodedTxs {
+        txs: Vec::with_capacity(txs.len()),
+        dropped: Vec::new(),
+    };
+    for tx in decoded {
+        match tx {
+            Ok(tx) => out.txs.push(tx),
+            Err(dropped) => out.dropped.push(dropped),
+        }
     }
+    out
 }
 
 /// Decodes a transaction offered for blocks at up to `base_fee`, refusing
@@ -283,22 +347,25 @@ pub fn plan_decoded(
         absent,
         context,
         Input::Ordered(decoded),
+        &[],
         chain,
     )
 }
 
 /// Authorize a cut before resolving nonce conflicts. Transaction positions
-/// in the plan refer to the original cut, not the candidate or execution order.
+/// in the plan refer to the original cut, dropped transactions included, not
+/// to the candidate or execution order.
 pub fn plan_cut(
     engine: &dyn Engine,
     natives: &dyn Natives,
     state: View<'_>,
     absent: &Absent,
     context: &BlockContext,
-    decoded: Vec<DecodedTx>,
+    decoded: DecodedTxs,
     chain: &ChainSpec,
 ) -> Result<(Planned, axion_ordering::Removed), BlockError> {
-    let mut cut = cut::Cut::new(decoded);
+    let positions = decoded.positions();
+    let mut cut = cut::Cut::new(decoded.txs);
     let mut plan = plan_input(
         engine,
         natives,
@@ -306,10 +373,14 @@ pub fn plan_cut(
         absent,
         context,
         Input::Cut(&mut cut),
+        &decoded.dropped,
         chain,
     )?;
     for position in &mut plan.txs {
         *position = cut.positions[*position];
+        if let Some(positions) = &positions {
+            *position = positions[*position];
+        }
     }
     Ok((plan, cut.removed))
 }
@@ -370,6 +441,7 @@ pub fn require_classical_state(state: View<'_>) -> Result<(), BlockError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_input(
     engine: &dyn Engine,
     natives: &dyn Natives,
@@ -377,6 +449,7 @@ fn plan_input(
     absent: &Absent,
     context: &BlockContext,
     mut input: Input<'_>,
+    #[cfg_attr(not(feature = "pq"), allow(unused_variables))] dropped: &[Dropped],
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
     let env = environment(context, chain)?;
@@ -389,7 +462,7 @@ fn plan_input(
         changes: &begun,
     };
     #[cfg(feature = "pq")]
-    let active = authorization::active(&start, input.txs())?;
+    let active = authorization::active(&start, input.txs(), dropped)?;
     #[cfg(feature = "pq")]
     let natives: &dyn Natives = &Registry::new(natives, active);
     #[cfg(feature = "pq")]
@@ -519,11 +592,7 @@ fn execute_authorized(
     .map_err(BlockError::Engine)
 }
 
-fn validate_decoded(
-    index: usize,
-    tx: DecodedTx,
-    chain: &ChainSpec,
-) -> Result<DecodedTx, BlockError> {
+fn validate_decoded(index: usize, tx: DecodedTx, chain: &ChainSpec) -> Result<DecodedTx, Dropped> {
     if let Err(error) = check_chain_id(&tx, chain.chain_id) {
         return Err(invalid(
             index,
@@ -542,7 +611,7 @@ fn validate_decoded(
         if axion_pq_auth::is_transaction_type(tx.tx_type()) {
             return Ok(tx);
         }
-        return Err(unsupported_type(index, &tx));
+        return Err(unsupported(index, &tx));
     }
     Ok(tx)
 }
@@ -553,8 +622,8 @@ fn decode_tx(
     chain: &ChainSpec,
     path: Path,
     known: &dyn Fn(&[u8; 32]) -> Option<[u8; 20]>,
-) -> Result<DecodedTx, BlockError> {
-    let tx = decode_with(raw, path, known).map_err(|error| BlockError::InvalidTx {
+) -> Result<DecodedTx, Dropped> {
+    let tx = decode_with(raw, path, known).map_err(|error| Dropped {
         index,
         tx_hash: None,
         reason: InvalidTx::Decode(error.to_string()),
@@ -572,20 +641,25 @@ fn check_fee_cap(tx: &DecodedTx, base_fee: U256) -> Result<(), BlockError> {
                 fee_cap: Box::new(fee_cap),
                 base_fee: Box::new(base_fee),
             },
-        ));
+        )
+        .into());
     }
     Ok(())
 }
 
-/// Why a block is not valid whose transaction `index` is `tx`, of a type the
-/// chain does not have.
+/// Why no block may hold `tx`, its transaction `index`, of a type the chain
+/// does not have.
 pub fn unsupported_type(index: usize, tx: &DecodedTx) -> BlockError {
+    unsupported(index, tx).into()
+}
+
+fn unsupported(index: usize, tx: &DecodedTx) -> Dropped {
     let reason = format!("unsupported transaction type {}", tx.tx_type());
     invalid(index, tx, InvalidTx::Decode(reason))
 }
 
-fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
-    BlockError::InvalidTx {
+fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> Dropped {
+    Dropped {
         index,
         tx_hash: Some(tx.hash),
         reason,

@@ -4,11 +4,13 @@
 
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axion_executor::Rows;
+use axion_executor::{Dropped, Rows};
 use axion_giga::block::{prevrandao, unix_nanos, Block, Decoded, Network};
+use axion_p2p::autobahn::LaneId;
 use axion_p2p::follow::{Epochs, Follower, RoadBlock};
 use axion_rpc::Rpc;
 use rayon::ThreadPool;
@@ -59,6 +61,63 @@ pub(super) fn road_block(road: RoadBlock) -> Result<Block> {
         hash: road.road.hash,
         txs,
     })
+}
+
+/// The lane each of a road's lane blocks extends and how many transactions the
+/// block has, in the order [`road_block`] takes them.
+pub(super) fn lane_txs(road: &RoadBlock) -> Vec<(LaneId, usize)> {
+    let lane = |b: &axion_p2p::autobahn::Block| {
+        let lane = b.header.as_ref().and_then(|h| h.lane_id.clone());
+        let txs = b.payload.as_ref().map_or(0, |p| p.txs.len());
+        (lane.unwrap_or_default(), txs)
+    };
+    road.blocks.iter().map(lane).collect()
+}
+
+/// The lane that committed transaction `index` of a road whose [`lane_txs`] are
+/// `lanes`, as `<validator key>@e<epoch it joined>`.
+pub(super) fn lane_of(lanes: &[(LaneId, usize)], mut index: usize) -> String {
+    for (lane, txs) in lanes {
+        if index < *txs {
+            let key = lane.validator.as_ref().and_then(|k| k.ed25519.as_deref());
+            let joined = lane.joined.unwrap_or_default();
+            return format!("{}@e{joined}", hex::encode(key.unwrap_or_default()));
+        }
+        index -= txs;
+    }
+    String::new()
+}
+
+/// Counts and logs the transactions a road drops because they do not decode,
+/// each of them at debug level, with the lane that committed it.
+pub(super) fn report_dropped(road: u64, dropped: &[Dropped], lanes: &[(LaneId, usize)]) {
+    let Some(first) = dropped.first() else {
+        return;
+    };
+    METRICS
+        .dropped
+        .fetch_add(dropped.len() as u64, Ordering::Relaxed);
+    tracing::warn!(
+        target: "axion::dropped",
+        road,
+        dropped = dropped.len(),
+        first_index = first.index,
+        first_lane = lane_of(lanes, first.index),
+        first_error = ?first.reason,
+        "road dropped transactions that do not decode"
+    );
+    if tracing::enabled!(target: "axion::dropped", tracing::Level::DEBUG) {
+        for tx in dropped {
+            tracing::debug!(
+                target: "axion::dropped",
+                road,
+                index = tx.index,
+                lane = lane_of(lanes, tx.index),
+                error = ?tx.reason,
+                "road dropped a transaction that does not decode"
+            );
+        }
+    }
 }
 
 /// When each of a road's lane blocks was created, since the Unix epoch.
@@ -145,7 +204,8 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     }
                     let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                     let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                    Ok((road_block(road)?, proving, created, received, span))
+                    let lanes = lane_txs(&road);
+                    Ok((road_block(road)?, lanes, proving, created, received, span))
                 }),
                 Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
             };
@@ -157,7 +217,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     }));
     while let Some(block) = fetched_rx.recv().await {
         let decoded = match block {
-            Ok((block, proving, created, received, span)) => {
+            Ok((block, lanes, proving, created, received, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
                 let queue = roads.clone();
@@ -166,6 +226,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     let started = Instant::now();
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     let decoded = decode_apart(&recoverer, &network, block, &take);
+                    report_dropped(decoded.block().height, decoded.dropped(), &lanes);
                     // With no decoded road queued, execution waits on decoding,
                     // so reading ahead would only take recovering threads from
                     // the next road.

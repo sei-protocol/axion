@@ -120,6 +120,8 @@ pub struct Metrics {
     /// Transactions the canonical order left out of roads, by reason, in the
     /// order of [`Removal::ALL`].
     pub removed: [AtomicU64; Removal::ALL.len()],
+    /// Transactions roads dropped because they do not decode.
+    pub dropped: AtomicU64,
     /// CPU time of the process's threads by pool, as last sampled.
     pub thread_cpu: ThreadCpu,
     /// Seconds from creating each lane block to receiving its road.
@@ -329,6 +331,7 @@ impl Metrics {
             held_deleted: AtomicU64::new(0),
             rejected: [const { AtomicU64::new(0) }; Rejection::ALL.len()],
             removed: [const { AtomicU64::new(0) }; Removal::ALL.len()],
+            dropped: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
             recover_threads: AtomicU64::new(0),
             thread_cpu: ThreadCpu::new(),
@@ -667,6 +670,7 @@ impl Metrics {
         }
         out += &self.sender_rows();
         out += &self.rejected_rows();
+        out += &self.dropped_rows();
         out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -809,6 +813,19 @@ impl Metrics {
             out += &format!("axion_follow_txs_rejected_total{{reason=\"{label}\"}} {count}\n");
         }
         out
+    }
+
+    /// The transactions roads dropped, by the stage that dropped them. A chain
+    /// runs one fork from genesis, so no transaction that parses is refused by
+    /// the rules of its road's fork.
+    fn dropped_rows(&self) -> String {
+        format!(
+            "# HELP axion_follow_txs_dropped_total Transactions roads dropped before ordering \
+             the rest, by the stage that dropped them.\n\
+             # TYPE axion_follow_txs_dropped_total counter\n\
+             axion_follow_txs_dropped_total{{stage=\"parse\"}} {}\n",
+            self.dropped.load(Relaxed)
+        )
     }
 
     /// The stores' bytes on disk and the `--data` volume's space, once sampled.
@@ -2058,6 +2075,9 @@ mod tests {
             assert!(rows.contains(row), "{row}");
         }
         assert_eq!(rows.matches("nonce_too_low").count(), 1);
+        m.dropped.fetch_add(3, Relaxed);
+        let rows = m.dropped_rows();
+        assert!(rows.contains("axion_follow_txs_dropped_total{stage=\"parse\"} 3\n"));
     }
 
     #[test]

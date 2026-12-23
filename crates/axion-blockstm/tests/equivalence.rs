@@ -350,7 +350,7 @@ fn engine(interpreter: Interpreter) -> BlockStm {
 /// list an unchanged account or slot the other leaves out, and an account
 /// without code may hold `None` or empty code.
 fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<EngineOutput> {
-    let txs = decode_block(&block.txs, &chain()).ok()?;
+    let txs = decode_block(&block.txs, &chain()).txs;
     let context = &block.context;
     let env = Env {
         chain_id: CHAIN_ID,

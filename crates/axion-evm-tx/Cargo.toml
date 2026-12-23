@@ -11,6 +11,7 @@ pq = ["dep:axion-pq-auth", "dep:once_cell"]
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+alloy-rlp = "0.3"
 once_cell = { version = "1.21", optional = true }
 axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" }
 

@@ -4,9 +4,10 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+use alloy_consensus::crypto::{secp256k1::recover_signer, RecoveryError};
 use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
 use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAuthorization};
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{keccak256, Address, B256, U256};
 
 #[cfg(feature = "pq")]
 mod pq;
@@ -33,6 +34,8 @@ pub enum TxError {
     ChainIdMismatch { expected: u64, actual: u64 },
     /// Sender recovery failed, including EIP-2 high-s signatures.
     Signature(String),
+    /// The cost at the fee cap needs more than 256 bits, which no balance covers.
+    Cost,
 }
 
 impl std::fmt::Display for TxError {
@@ -45,6 +48,7 @@ impl std::fmt::Display for TxError {
                 write!(f, "chain id {actual} does not match expected {expected}")
             }
             Self::Signature(e) => write!(f, "signature recovery failed: {e}"),
+            Self::Cost => write!(f, "gas * fee cap + value exceeds 256 bits"),
         }
     }
 }
@@ -61,10 +65,25 @@ pub struct DecodedTx {
     /// The decoded envelope. For a SIP-5 transaction it is the EIP-1559
     /// transaction that the engines run in its place, see `stand_in`.
     pub tx: TxEnvelope,
+    /// The fees of a transaction with one that needs more than 128 bits.
+    /// `tx` then holds the largest 128-bit value in its place.
+    pub wide: Option<Box<WideFees>>,
     /// The SIP-5 transaction, whose signatures are not yet verified:
     /// that needs the sender's binding.
     #[cfg(feature = "pq")]
     pub pq: Option<Box<PqTx>>,
+}
+
+/// The fee caps per gas of a classical transaction, one of them above 128 bits.
+///
+/// Such a transaction never runs, since it costs more than any balance of the
+/// chain or its tip cap exceeds its fee cap, but it is a transaction of its
+/// block, so it can win a nonce from one that would run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WideFees {
+    pub fee_cap: U256,
+    /// `None` for a transaction without a priority fee cap.
+    pub tip_cap: Option<U256>,
 }
 
 /// Decodes `raw` as an EIP-2718 transaction.
@@ -117,6 +136,9 @@ pub static RECOVERED: [Recovered; 4] = [
 /// [`decode`], taking the sender from `known` by transaction hash instead
 /// of recovering it when `known` has one. A sender `known` returns must be
 /// the one recovered from the transaction with that hash.
+///
+/// Only a committed transaction ([`Path::Follow`] and [`Path::Block`]) may
+/// have [`WideFees`].
 pub fn decode_with(
     raw: &[u8],
     path: Path,
@@ -125,11 +147,12 @@ pub fn decode_with(
     #[cfg(feature = "pq")]
     if is_pq(raw) {
         let pq = PqTx::decode(raw).map_err(|e| TxError::Rlp(e.to_string()))?;
-        let hash = alloy_primitives::keccak256(raw);
+        let hash = keccak256(raw);
         return Ok(DecodedTx {
             hash: hash.0,
             sender: pq.origin().into_array(),
             tx: stand_in(&pq, raw, hash),
+            wide: None,
             pq: Some(Box::new(pq)),
         });
     }
@@ -137,24 +160,118 @@ pub fn decode_with(
     if matches!(raw.first(), Some(0x70..=0x76)) {
         return Err(TxError::Rlp("SIP-5 requires --features pq".into()));
     }
-    let envelope = envelope(raw)?;
-    let hash = envelope.tx_hash().0;
-    let sender = match known(&hash) {
-        Some(sender) => sender,
-        None => {
-            let started = Instant::now();
-            let sender = envelope.recover_signer();
-            let recovered = &RECOVERED[path as usize];
-            recovered.count.fetch_add(1, Relaxed);
-            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            recovered.nanos.fetch_add(nanos, Relaxed);
-            sender
-                .map_err(|e| TxError::Signature(e.to_string()))?
-                .into_array()
+    let recover = |sender: &dyn Fn() -> Result<Address, RecoveryError>| {
+        let started = Instant::now();
+        let sender = sender();
+        let recovered = &RECOVERED[path as usize];
+        recovered.count.fetch_add(1, Relaxed);
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        recovered.nanos.fetch_add(nanos, Relaxed);
+        sender
+            .map(Address::into_array)
+            .map_err(|e| TxError::Signature(e.to_string()))
+    };
+    let tx = match envelope(raw) {
+        Ok(envelope) => {
+            let mut tx = DecodedTx::classical(envelope.tx_hash().0, [0; 20], envelope);
+            tx.check_cost()?;
+            tx.sender = match known(&tx.hash) {
+                Some(sender) => sender,
+                None => recover(&|| tx.tx.recover_signer())?,
+            };
+            tx
+        }
+        Err(error) => {
+            let committed = matches!(path, Path::Follow | Path::Block);
+            let (mut tx, signed) = committed.then(|| wide(raw)).flatten().ok_or(error)?;
+            tx.check_cost()?;
+            tx.sender = recover(&|| recover_signer(tx.tx.signature(), signed))?;
+            tx
         }
     };
-    Ok(DecodedTx::classical(hash, sender, envelope))
+    Ok(tx)
 }
+
+/// Decodes a transaction that [`envelope`] refuses only for fees above 128
+/// bits, without its sender, and the hash its signature signs. The Ethereum
+/// types hold a fee in 128 bits, so they decode it with the largest such fee.
+fn wide(raw: &[u8]) -> Option<(DecodedTx, B256)> {
+    let (ty, body) = match raw.first()? {
+        0xc0.. => (&raw[..0], raw),
+        1 | 2 | 4 => raw.split_at(1),
+        _ => return None,
+    };
+    let (true, mut rest, []) = item(body)? else {
+        return None;
+    };
+    let mut fields = Vec::new();
+    while !rest.is_empty() {
+        // A type 4 transaction has the most fields.
+        if fields.len() == 13 {
+            return None;
+        }
+        let (_, _, after) = item(rest)?;
+        fields.push(&rest[..rest.len() - after.len()]);
+        rest = after;
+    }
+    let encode = |fields: &[&[u8]]| {
+        let payload = fields.concat();
+        let mut out = ty.to_vec();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut out);
+        out.extend(payload);
+        out
+    };
+    // `item` takes a list framed with more bytes than it needs; no decoder does.
+    if encode(&fields) != raw {
+        return None;
+    }
+    // The fee cap, and the tip cap of the types that have one.
+    let (fee_cap, tip_cap) = match ty {
+        [] => (1, None),
+        [1] => (2, None),
+        _ => (3, Some(2)),
+    };
+    let signed_fields = fields.len().checked_sub(3)?;
+    let mut signed: Vec<_> = fields.get(..signed_fields)?.to_vec();
+    let mut narrow = |field: usize| -> Option<Option<U256>> {
+        let encoded = *fields.get(field)?;
+        // An integer of 17 to 32 bytes, whose first is not zero.
+        let wide = matches!(encoded, [0x91..=0xa0, first, ..] if *first != 0);
+        Some(wide.then(|| {
+            fields[field] = &WIDEST;
+            U256::from_be_slice(&encoded[1..])
+        }))
+    };
+    let wide_fee = narrow(fee_cap)?;
+    let wide_tip = tip_cap.map_or(Some(None), narrow)?;
+    if wide_fee.is_none() && wide_tip.is_none() {
+        return None;
+    }
+    let envelope = envelope(&encode(&fields)).ok()?;
+    let chain_id = envelope.chain_id().filter(|_| ty.is_empty());
+    let chain_id = chain_id.map(alloy_rlp::encode);
+    if let Some(chain_id) = &chain_id {
+        signed.extend([&chain_id[..], &[0x80], &[0x80]]);
+    }
+    let signed = keccak256(encode(&signed));
+    let mut tx = DecodedTx::classical(keccak256(raw).0, [0; 20], envelope);
+    tx.wide = Some(Box::new(WideFees {
+        fee_cap: wide_fee.unwrap_or_else(|| U256::from(tx.max_fee_per_gas())),
+        tip_cap: wide_tip.or(tx.max_priority_fee_per_gas().map(U256::from)),
+    }));
+    Some((tx, signed))
+}
+
+/// The RLP of the largest 128-bit integer.
+const WIDEST: [u8; 17] = {
+    let mut encoded = [0xff; 17];
+    encoded[0] = 0x90;
+    encoded
+};
 
 /// The destination of the EIP-2718 transaction `raw`, `None` for a contract
 /// creation or a blob transaction. It is for a transaction [`decode`] has
@@ -288,9 +405,19 @@ impl DecodedTx {
             hash,
             sender,
             tx,
+            wide: None,
             #[cfg(feature = "pq")]
             pq: None,
         }
+    }
+
+    /// Checks that the cost at the fee cap fits in 256 bits.
+    fn check_cost(&self) -> Result<(), TxError> {
+        self.fee_cap()
+            .checked_mul(U256::from(self.gas_limit()))
+            .and_then(|fee| fee.checked_add(self.value()))
+            .map(|_| ())
+            .ok_or(TxError::Cost)
     }
 
     /// Whether the transaction is replay protected: false only for a legacy
@@ -357,6 +484,24 @@ impl DecodedTx {
     /// The gas limit.
     pub fn gas_limit(&self) -> u64 {
         self.tx.gas_limit()
+    }
+
+    /// The signed fee cap per gas, which [`Self::max_fee_per_gas`] caps at
+    /// 128 bits.
+    pub fn fee_cap(&self) -> U256 {
+        match &self.wide {
+            Some(wide) => wide.fee_cap,
+            None => U256::from(self.max_fee_per_gas()),
+        }
+    }
+
+    /// The signed priority fee cap per gas, which
+    /// [`Self::max_priority_fee_per_gas`] caps at 128 bits.
+    pub fn tip_cap(&self) -> Option<U256> {
+        match &self.wide {
+            Some(wide) => wide.tip_cap,
+            None => self.max_priority_fee_per_gas().map(U256::from),
+        }
     }
 
     /// The fee cap per gas (`gas_price` for legacy transactions).

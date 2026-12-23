@@ -34,16 +34,25 @@ fn names_an_out_of_range_road_timestamp() {
 }
 
 #[test]
-fn times_each_lane_block_from_its_creation_not_the_road() {
-    use axion_p2p::autobahn::{Payload, Timestamp};
+fn times_each_lane_block_from_its_creation_and_names_its_lane() {
+    use axion_p2p::autobahn::{BlockHeader, LaneId, Payload, PublicKey, Timestamp};
     let at = |seconds, nanos| Timestamp {
         seconds: Some(seconds),
         nanos: Some(nanos),
     };
-    let block = |created_at| axion_p2p::autobahn::Block {
-        header: None,
+    let block = |created_at, key, txs| axion_p2p::autobahn::Block {
+        header: Some(BlockHeader {
+            lane_id: Some(LaneId {
+                validator: Some(PublicKey {
+                    ed25519: Some(vec![key; 2]),
+                }),
+                joined: Some(4),
+            }),
+            ..Default::default()
+        }),
         payload: Some(Payload {
             created_at,
+            txs: vec![vec![]; txs],
             ..Default::default()
         }),
     };
@@ -57,12 +66,19 @@ fn times_each_lane_block_from_its_creation_not_the_road() {
             header_hashes: Vec::new(),
         },
         qc: Default::default(),
-        blocks: vec![block(Some(at(1, 5))), block(Some(at(2, 0)))],
+        blocks: vec![
+            block(Some(at(1, 5)), 0xaa, 2),
+            block(None, 0xbb, 0),
+            block(Some(at(2, 0)), 0xcc, 1),
+        ],
     };
     assert_eq!(
         lane_created(&road),
         [Duration::new(1, 5), Duration::new(2, 0)]
     );
+    let lanes = lane_txs(&road);
+    let of_tx: Vec<_> = (0..3).map(|index| lane_of(&lanes, index)).collect();
+    assert_eq!(of_tx, ["aaaa@e4", "aaaa@e4", "cccc@e4"]);
 }
 
 #[test]

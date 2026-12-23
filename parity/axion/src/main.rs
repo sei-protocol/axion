@@ -4,7 +4,7 @@
 use axion_blockstm::{BlockStm, Interpreter};
 use axion_conformance::evm_only_input;
 use axion_engine::{Engine, Evm2Sequential, Natives, NoNatives, Sequential};
-use axion_executor::{execute_block_over, BlockOutput, FlatState, Receipt};
+use axion_executor::{decode_block, execute_block_over, plan_cut, FlatState, Receipt};
 use axion_giga::apphash::{
     effective_gas_price_u96, receipt_hash, AppHashData, Receipt as AppHashReceipt,
 };
@@ -138,50 +138,65 @@ fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
         Some(genesis) => genesis,
         None => natives,
     };
-    Ok(
-        match execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain) {
-            Ok(output) => {
-                let hashables: Vec<AppHashReceipt> = output
-                    .receipts
-                    .iter()
-                    .map(|r| {
-                        Ok(AppHashReceipt {
-                            success: r.status,
-                            tx_hash: r.tx_hash,
-                            gas_used: r.gas_used,
-                            tx_type: r.tx_type,
-                            from: r.sender,
-                            to: r.to,
-                            contract_address: r.contract_address,
-                            effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
-                                .map_err(str::to_owned)?,
-                            logs: &r.logs,
-                        })
+    let executed = if input["cut"] == true {
+        plan_cut(
+            engine,
+            natives,
+            state.view(),
+            &|_| None,
+            &block.context,
+            decode_block(&block.txs, &chain),
+            &chain,
+        )
+        .and_then(|(plan, _)| {
+            state.apply(block.context.number, &plan.writes)?;
+            Ok((plan.gas_used, plan.receipts, plan.txs))
+        })
+    } else {
+        execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain)
+            .map(|output| (output.gas_used, output.receipts, output.txs))
+    };
+    Ok(match executed {
+        Ok((gas_used, executed, positions)) => {
+            let hashables: Vec<AppHashReceipt> = executed
+                .iter()
+                .map(|r| {
+                    Ok(AppHashReceipt {
+                        success: r.status,
+                        tx_hash: r.tx_hash,
+                        gas_used: r.gas_used,
+                        tx_type: r.tx_type,
+                        from: r.sender,
+                        to: r.to,
+                        contract_address: r.contract_address,
+                        effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
+                            .map_err(str::to_owned)?,
+                        logs: &r.logs,
                     })
-                    .collect::<Result<_, String>>()?;
-                let rh = receipt_hash(&hashables);
-                let ah = AppHashData {
-                    chain_id: chain.chain_id,
-                    height: block.context.number,
-                    block_hash: block.context.parent_hash,
-                    state_hash: [0; 32],
-                    bud_hash: [0; 32],
-                    receipt_hash: rh,
-                    previous: [0; 32],
-                }
-                .hash();
-                json!({
-                    "valid": true,
-                    "gas_used": output.gas_used,
-                    "post_state": post_state(&state).map_err(|e| e.to_string())?,
-                    "receipts": receipts(&output, block.txs.len()),
-                    "receipt_hash": hex0x(rh),
-                    "app_hash": hex0x(ah),
                 })
+                .collect::<Result<_, String>>()?;
+            let rh = receipt_hash(&hashables);
+            let ah = AppHashData {
+                chain_id: chain.chain_id,
+                height: block.context.number,
+                block_hash: block.context.parent_hash,
+                state_hash: [0; 32],
+                bud_hash: [0; 32],
+                receipt_hash: rh,
+                previous: [0; 32],
             }
-            Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
-        },
-    )
+            .hash();
+            json!({
+                "valid": true,
+                "gas_used": gas_used,
+                "post_state": post_state(&state).map_err(|e| e.to_string())?,
+                "receipts": receipts(&executed, &positions, block.txs.len()),
+                "receipt_hash": hex0x(rh),
+                "app_hash": hex0x(ah),
+            })
+        }
+        Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
+    })
 }
 
 /// Compares Axion's output with sei-chain's field by field. Invalid blocks are
@@ -222,9 +237,9 @@ fn hex0x(bytes: impl AsRef<[u8]>) -> String {
 }
 
 /// One entry per transaction: its receipt, or null when it has none.
-fn receipts(output: &BlockOutput, txs: usize) -> Vec<Value> {
+fn receipts(executed: &[Receipt], positions: &[usize], txs: usize) -> Vec<Value> {
     let mut receipts = vec![Value::Null; txs];
-    for (r, &position) in output.receipts.iter().zip(&output.txs) {
+    for (r, &position) in executed.iter().zip(positions) {
         receipts[position] = receipt(r);
     }
     receipts

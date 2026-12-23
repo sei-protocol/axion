@@ -3,6 +3,8 @@
 package main
 
 import (
+	"context"
+
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
@@ -67,6 +69,12 @@ func newAutobahnFile(
 
 // g2 permits a committee without evm_alloc.
 func validateAutobahn(fc *autobahnFile) error { return fc.Validate() }
+
+const dropsInvalidTxs = false
+
+func executeCommitted(ctx context.Context, executor *evmonly.Executor, req evmonly.BlockRequest) (*evmonly.BlockResult, error) {
+	return executor.ExecuteBlock(ctx, req)
+}
 
 func nodeKey(key ed25519.SecretKey) p2p.NodePublicKey {
 	return p2p.NodeSecretKey(key).Public()

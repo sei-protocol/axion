@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand"
+	"slices"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -33,8 +34,9 @@ type sender struct {
 }
 
 // generate returns count random blocks of transfers, contract creations and
-// calls, storage writes, reverts, logs, and transactions the executor must
-// reject for their nonce, balance, gas or fee cap.
+// calls, storage writes, reverts, logs, transactions the executor must reject
+// for their nonce, balance, gas or fee cap, and transactions the block must
+// drop. Half of the blocks are cuts, whose transactions are in no order.
 func generate(seed int64, count int) []tcase {
 	r := rand.New(rand.NewSource(seed))
 	signer := ethtypes.LatestSignerForChainID(big.NewInt(chainID))
@@ -81,6 +83,12 @@ func generate(seed int64, count int) []tcase {
 				panic(err)
 			}
 			in.Txs = append(in.Txs, hexutil.Encode(raw))
+			if dropsInvalidTxs && r.Intn(4) == 0 {
+				in.Txs = append(in.Txs, hexutil.Encode(oddTx(r, s, raw)))
+			}
+		}
+		if in.Cut = r.Intn(2) == 0; in.Cut {
+			r.Shuffle(len(in.Txs), func(i, j int) { in.Txs[i], in.Txs[j] = in.Txs[j], in.Txs[i] })
 		}
 		cases[i] = tcase{Name: fmt.Sprintf("generated/%d/%d", seed, i), Input: in}
 	}
@@ -135,6 +143,53 @@ func randomTx(r *rand.Rand, s *sender, baseFee int64, gasLimit uint64, room *uin
 	default:
 		return &ethtypes.DynamicFeeTx{ChainID: big.NewInt(chainID), Nonce: nonce, GasTipCap: tip, GasFeeCap: feeCap, Gas: gas, To: to, Value: value, Data: data}
 	}
+}
+
+// oddTx returns bytes that a block must drop, or a transaction of s whose fees
+// need more than 128 bits, which can win a nonce but which s cannot pay for. raw
+// is a valid transaction to break.
+func oddTx(r *rand.Rand, s *sender, raw []byte) []byte {
+	chain, wide := big.NewInt(chainID), new(big.Int).Lsh(big.NewInt(1+int64(r.Intn(3))), uint(120+r.Intn(121)))
+	nonce := s.nonce - min(s.nonce, uint64(r.Intn(2)))
+	fee := ethtypes.DynamicFeeTx{ChainID: chain, Nonce: nonce, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2_000_000_000), Gas: 21_000, To: &deployed, Value: new(big.Int)}
+	var tx ethtypes.TxData = &fee
+	switch r.Intn(12) {
+	case 0:
+		return randBytes(r, r.Intn(200))
+	case 1:
+		return raw[:r.Intn(len(raw))]
+	case 2:
+		return append(slices.Clone(raw), byte(r.Intn(256)))
+	case 3, 4:
+		// The signature may recover another sender, fail, or be out of range.
+		broken := slices.Clone(raw)
+		broken[r.Intn(len(broken))] ^= byte(1 << r.Intn(8))
+		return broken
+	case 5:
+		fee.ChainID = big.NewInt(chainID + 1)
+	case 6:
+		broken, err := ethtypes.MustSignNewTx(s.key, ethtypes.HomesteadSigner{}, &ethtypes.LegacyTx{Nonce: nonce, GasPrice: fee.GasFeeCap, Gas: 21_000, To: &deployed}).MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		return broken
+	case 7:
+		// The cost is above 256 bits.
+		fee.Value = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	case 8:
+		fee.GasTipCap = wide
+	case 9:
+		fee.GasFeeCap, fee.GasTipCap = wide, new(big.Int).Rsh(wide, uint(r.Intn(3)))
+	case 10:
+		tx = &ethtypes.LegacyTx{Nonce: nonce, GasPrice: wide, Gas: 21_000, To: &deployed}
+	default:
+		tx = &ethtypes.AccessListTx{ChainID: chain, Nonce: nonce, GasPrice: wide, Gas: 21_000, To: &deployed}
+	}
+	odd, err := ethtypes.MustSignNewTx(s.key, ethtypes.LatestSignerForChainID(fee.ChainID), tx).MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	return odd
 }
 
 func randBytes(r *rand.Rand, n int) []byte {

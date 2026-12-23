@@ -254,17 +254,15 @@ fn pq_execution_output(case: &Value, engine: &dyn Engine) -> Result<Value, Strin
 
     let expected = &case["output"];
     let (mut state, block, chain) = evm_only_input(&case["input"])?;
-    let result = axion_executor::decode_block(&block.txs, &chain).and_then(|txs| {
-        axion_executor::plan_cut(
-            engine,
-            &NoNatives,
-            state.view(),
-            &|_| None,
-            &block.context,
-            txs,
-            &chain,
-        )
-    });
+    let result = axion_executor::plan_cut(
+        engine,
+        &NoNatives,
+        state.view(),
+        &|_| None,
+        &block.context,
+        axion_executor::decode_block(&block.txs, &chain),
+        &chain,
+    );
     let (plan, removed) = match result {
         Err(axion_executor::BlockError::InvalidTx {
             tx_hash: Some(hash),
@@ -340,6 +338,49 @@ fn pq_execution_output(case: &Value, engine: &dyn Engine) -> Result<Value, Strin
     output["receipts"] = json!(receipts);
     output["post_state"] = json!(post_state);
     Ok(output)
+}
+
+/// Compares the transactions a block keeps, with their senders, and their
+/// canonical order.
+fn check_dropped(case: &Value) -> Result<(), String> {
+    let chain = axion_executor::ChainSpec {
+        chain_id: case["input"]["chain_id"].as_u64().ok_or("chain ID")?,
+        spec: axion_executor::SpecId::AMSTERDAM,
+        h_batch: None,
+    };
+    let txs = case["input"]["txs"].as_array().ok_or("txs missing")?;
+    let txs = txs.iter().map(hex_value).collect::<Result<Vec<_>, _>>()?;
+    let decoded = axion_executor::decode_block(&txs, &chain);
+    let dropped: Vec<_> = decoded.dropped.iter().map(|tx| tx.index).collect();
+    let kept = (0..txs.len()).filter(|index| !dropped.contains(index));
+    let kept: Vec<_> = kept
+        .zip(&decoded.txs)
+        .map(|(index, tx)| {
+            serde_json::json!({
+                "index": index,
+                "hash": hex::encode(tx.hash),
+                "sender": hex::encode(tx.sender),
+            })
+        })
+        .collect();
+    let base_fee = case["input"]["base_fee"].as_str().ok_or("base fee")?;
+    let base_fee: U256 = base_fee.parse().map_err(|_| "base fee")?;
+    let metas = decoded.txs.iter().map(|tx| axion_ordering::TxMeta {
+        hash: tx.hash,
+        sender: tx.sender,
+        nonce: tx.nonce(),
+        tip: tx.fee_cap().checked_sub(base_fee).map(|room| {
+            let tip = tx.tip_cap().unwrap_or(tx.fee_cap());
+            room.min(tip)
+        }),
+    });
+    let metas: Vec<_> = metas.collect();
+    let order = axion_ordering::order(&metas, |_| Ok::<_, String>(0))?.txs;
+    let order: Vec<_> = order.iter().map(|&i| hex::encode(metas[i].hash)).collect();
+    let got = serde_json::json!({ "kept": kept, "order": order });
+    (dropped.len() + metas.len() == txs.len() && case["output"] == got)
+        .then_some(())
+        .ok_or_else(|| format!("got {got}, dropped {:?}", decoded.dropped))
 }
 
 fn check_evm_only(case: &Value) -> Result<(), String> {
@@ -2574,6 +2615,7 @@ fn vectors() {
                 "02" if stem == "02-road-parent" => check_road_parent(case),
                 "02" if stem == "02-timestamp" => check_timestamp(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
+                "03" if stem == "03-dropped-transactions" => check_dropped(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
                 "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 "03" if stem == "03-base-fee" => check_base_fee(case),

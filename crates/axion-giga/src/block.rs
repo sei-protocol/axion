@@ -5,7 +5,7 @@ use alloy_primitives::{hex, keccak256, U256};
 use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
     decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    FlatState, Path, Pending, Planned, RowChange, SpecId, View,
+    DecodedTxs, Dropped, FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use axion_gov::Governance;
 use axion_ordering::Removed;
@@ -160,7 +160,7 @@ pub fn execute(
 /// A block with its transactions decoded and their senders recovered.
 pub struct Decoded {
     block: Block,
-    txs: Result<Vec<DecodedTx>, BlockError>,
+    txs: DecodedTxs,
 }
 
 impl Decoded {
@@ -168,9 +168,14 @@ impl Decoded {
         &self.block
     }
 
-    /// The decoded transactions, none if the block failed to decode.
+    /// The decoded transactions, without those the block drops.
     pub fn txs(&self) -> &[DecodedTx] {
-        self.txs.as_deref().unwrap_or_default()
+        &self.txs.txs
+    }
+
+    /// The transactions the block drops because they do not decode.
+    pub fn dropped(&self) -> &[Dropped] {
+        &self.txs.dropped
     }
 }
 
@@ -247,7 +252,6 @@ fn plan_on(
     (parent_legacy, parent_hash): (&Hash, &Hash),
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let txs = txs.map_err(ExecuteError::Invalid)?;
     let scheduled = scheduled_base_fees(state)?;
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];

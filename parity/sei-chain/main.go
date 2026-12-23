@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/sei-protocol/sei-chain/giga/apphash"
 	"github.com/sei-protocol/sei-chain/giga/apphash/receipthash"
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
@@ -43,6 +44,9 @@ type input struct {
 	Context  blockCtx  `json:"context"`
 	PreState []account `json:"pre_state"`
 	Txs      []string  `json:"txs"`
+	// Cut says that txs are the transactions of the lane blocks, not yet in
+	// canonical order.
+	Cut bool `json:"cut,omitempty"`
 	// Autobahn is the autobahn.json whose custom precompiles run the block.
 	Autobahn string `json:"autobahn,omitempty"`
 	// AutobahnConfig is an autobahn.json that a node either starts from or
@@ -233,10 +237,10 @@ func run(in input) (*output, error) {
 	}
 	executor := evmonly.NewExecutor(cfg, opts...)
 	defer executor.Close()
-	result, err := executor.ExecuteBlock(context.Background(), evmonly.BlockRequest{
+	result, err := executeCommitted(context.Background(), executor, evmonly.BlockRequest{
 		Context:    block,
 		Txs:        txs,
-		TxsOrdered: true,
+		TxsOrdered: !in.Cut,
 	})
 	if err != nil {
 		return &output{Error: err.Error(), PostState: []account{}, Receipts: []*receipt{}}, nil
@@ -275,12 +279,20 @@ func run(in input) (*output, error) {
 		}
 	}
 	slices.SortFunc(o.PostState, func(x, y account) int { return strings.Compare(x.Address, y.Address) })
-	// A rejected transaction is left out of the block: it has no stored
-	// receipt, and the stored index counts only the executed transactions.
+	// A dropped, removed or rejected transaction is left out of the block: it
+	// has no stored receipt, and the stored index counts only the executed
+	// transactions.
+	o.Receipts = make([]*receipt, len(txs))
+	positions := map[common.Hash][]int{}
+	for i, raw := range txs {
+		hash := crypto.Keccak256Hash(raw)
+		positions[hash] = append(positions[hash], i)
+	}
 	var hashables []receipthash.HashableReceipt
 	for i, r := range result.Receipts {
+		position := positions[r.TxHash][0]
+		positions[r.TxHash] = positions[r.TxHash][1:]
 		if result.Txs[i].Rejected {
-			o.Receipts = append(o.Receipts, nil)
 			continue
 		}
 		stored, err := loadReceipt(receipts, r.TxHash)
@@ -292,7 +304,7 @@ func run(in input) (*output, error) {
 		}
 		rec := toReceipt(r, result.Txs[i])
 		rec.TransactionIndex = uint(stored.TransactionIndex)
-		o.Receipts = append(o.Receipts, &rec)
+		o.Receipts[position] = &rec
 
 		to := utils.None[common.Address]()
 		if result.Txs[i].To != nil {

@@ -11,7 +11,7 @@ use axion_blockstm::{BlockStm, Interpreter};
 use axion_engine::{Engine, Evm2Sequential, Sequential};
 use axion_executor::{
     execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, InvalidTx, NoNatives,
-    Planned, Refusal, Rejection, SpecId,
+    Planned, Refusal, Rejected, Rejection, SpecId,
 };
 use axion_pq::account::Key;
 use axion_pq_auth::{
@@ -1321,7 +1321,7 @@ fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
         epoch: None,
         closing_epoch: None,
     };
-    let decoded = axion_executor::decode_block(raw, &spec).unwrap();
+    let decoded = axion_executor::decode_block(raw, &spec);
     axion_executor::plan_cut(
         &Sequential,
         &NoNatives,
@@ -1608,19 +1608,16 @@ fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
     for tx in txs() {
         let mut chain = Chain::new();
         chain.state = FlatState::new();
-        let (hash, kind) = (keccak256(&tx).0, tx[0]);
-        // The block is not valid, after a transaction of another type or not.
-        match chain.try_block(vec![transfer(&classical(3), 0, other), tx]) {
-            Err(BlockError::InvalidTx {
-                index: 1,
-                tx_hash: Some(named),
-                reason: InvalidTx::Decode(why),
-            }) => {
-                assert_eq!(named, hash);
-                assert_eq!(why, format!("unsupported transaction type {kind}"));
-            }
-            other => panic!("type {kind:#x}: {other:?}"),
-        }
+        let hash = keccak256(&tx).0;
+        // The block leaves it out, as it does bytes that do not decode.
+        let raw = [transfer(&classical(3), 0, other), tx, vec![0xc0]];
+        let plan = plan_cut(&chain, &raw);
+        let why = Refusal::Unauthorized("unsupported transaction type");
+        let left_out = |tx: &Rejected| (tx.hash, &tx.refusal) == (hash, &why);
+        assert!(plan.rejected.iter().any(left_out), "{:?}", plan.rejected);
+        let output = chain.try_block(raw.to_vec()).unwrap();
+        assert!(matches!(&output.rejected[..], [tx] if left_out(tx)));
+        assert_eq!((output.receipts.len(), output.txs), (1, vec![0]));
     }
     // Where it is active, a block holds them all.
     let mut chain = Chain::new();

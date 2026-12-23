@@ -169,8 +169,8 @@ fn follow_bench() {
         });
         let mut chain = bench_chain(state, store);
         if env::var_os("KNOWN").is_some() {
-            let known = decode_block(&txs, &chain.network.evm).expect("decode");
-            for tx in known {
+            let known = decode_block(&txs, &chain.network.evm);
+            for tx in known.txs {
                 chain.senders.keep(tx.hash, tx.sender, 1);
             }
         }

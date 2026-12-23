@@ -47,7 +47,7 @@ blake3 = "=1.8.7"
 bytes = "=1.12.1"
 ed25519-dalek = { version = "=3.0.0", features = ["default"] }
 evm2 = { version = "=1.0.0", default-features = false, features = ["std", "map-foldhash", "secp256k1", "blst", "asm-keccak", "portable"] }
-fips204 = { version = "=0.5.1", default-features = false }
+fips204 = { version = "=0.5.2", default-features = false }
 hex = "=0.4.3"
 http-body = "=1.1.0"
 http-body-util = "=0.1.5"

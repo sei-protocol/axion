@@ -938,6 +938,7 @@ dependencies = [
  "axion-pq-auth",
  "k256 0.13.4",
  "once_cell",
+ "rayon",
 ]
 
 [[package]]
@@ -1105,6 +1106,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "proptest",
+ "rayon",
 ]
 
 [[package]]

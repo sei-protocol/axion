@@ -39,7 +39,7 @@ impl Cut {
     pub fn candidates(&mut self, base_fee: U256) {
         let mut keys: Vec<_> = self
             .txs
-            .iter()
+            .par_iter()
             .enumerate()
             .filter_map(|(i, tx)| {
                 let m = meta(tx, base_fee);
@@ -77,6 +77,7 @@ impl Cut {
             allowed.len()
         };
         let metas: Vec<_> = (0..n)
+            .into_par_iter()
             .map(|i| meta(&self.txs[candidate(i)], base_fee))
             .collect();
         let nonces = metas
@@ -123,21 +124,11 @@ impl Cut {
     }
 }
 
-/// Move `txs[order[k]]` to position `k` in place. Each index occurs at most once.
+/// Move `txs[order[k]]` to position `k`. Each index occurs at most once.
 fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
-    let mut to = vec![usize::MAX; txs.len()];
-    for (k, &i) in order.iter().enumerate() {
-        to[i] = k;
+    let mut slots: Vec<Option<DecodedTx>> = txs.drain(..).map(Some).collect();
+    txs.reserve(order.len());
+    for &i in order {
+        txs.push(slots[i].take().expect("unique index in order"));
     }
-    for (k, slot) in (order.len()..).zip(to.iter_mut().filter(|slot| **slot == usize::MAX)) {
-        *slot = k;
-    }
-    for i in 0..txs.len() {
-        while to[i] != i {
-            let j = to[i];
-            txs.swap(i, j);
-            to.swap(i, j);
-        }
-    }
-    txs.truncate(order.len());
 }

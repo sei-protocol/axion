@@ -96,8 +96,25 @@ fn commit_native(
 }
 
 /// `later`'s changes applied over `earlier`'s.
-pub fn merge(mut earlier: Changes, later: Changes) -> Changes {
+pub fn merge(mut earlier: Changes, mut later: Changes) -> Changes {
     if earlier.is_empty() {
+        return later;
+    }
+    if earlier.len() < later.len() {
+        for (address, before) in earlier {
+            match later.get_mut(&address) {
+                Some(after) if !after.storage_reset => {
+                    for (slot, value) in before.storage {
+                        after.storage.entry(slot).or_insert(value);
+                    }
+                    after.storage_reset |= before.storage_reset;
+                }
+                Some(_) => {}
+                None => {
+                    later.insert(address, before);
+                }
+            }
+        }
         return later;
     }
     for (address, change) in later {

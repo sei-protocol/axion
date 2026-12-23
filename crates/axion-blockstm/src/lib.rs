@@ -14,7 +14,7 @@ pub mod metrics;
 mod scheduler;
 
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{
@@ -42,7 +42,7 @@ use revm::{
 };
 
 use codes::Codes;
-use memory::{seen, Entry, Location, Memory, Read};
+use memory::{seen, Entry, Fx, Location, Memory, Read};
 use metrics::{ConflictKind, RoadOutcome, METRICS};
 use scheduler::{Scheduler, Task};
 
@@ -140,14 +140,14 @@ impl BlockStm {
             METRICS.record_sequential();
             return Ok(None);
         }
-        let block = Block {
+        let mut block = Block {
             interpreter: self.interpreter,
             env,
             natives,
             txs,
             memory: Memory::new(state, txs.len(), env.coinbase),
             scheduler: Scheduler::new(txs.len()),
-            runs: txs.iter().map(|_| Mutex::new(None)).collect(),
+            runs: (0..txs.len()).map(|_| Mutex::new(None)).collect(),
             error: Mutex::new(None),
             executions: AtomicUsize::new(0),
             aborts: AtomicUsize::new(0),
@@ -155,26 +155,29 @@ impl BlockStm {
             contended: AtomicBool::new(false),
         };
         // A sender's next transaction reads the nonce its previous one writes.
-        let mut last = BTreeMap::new();
-        for (index, tx) in txs.iter().enumerate() {
-            if let Some(previous) = last.insert(tx.sender, index) {
-                block
-                    .memory
-                    .expect_write(previous, Location::Account(Address::from(tx.sender)));
-            }
-        }
+        let mut last: HashMap<[u8; 20], usize, Fx> =
+            HashMap::with_capacity_and_hasher(txs.len(), Fx::default());
+        block
+            .memory
+            .expect_writes(txs.iter().enumerate().filter_map(|(index, tx)| {
+                last.insert(tx.sender, index)
+                    .map(|previous| (previous, Location::Account(Address::from(tx.sender))))
+            }));
         rayon::scope(|scope| {
             for _ in 1..self.workers.get() {
                 scope.spawn(|_| block.work());
             }
             block.work();
         });
-        if let Some(error) = block.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let error = block.error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(error) = error {
+            block.defer_drop();
             return Err(error);
         }
         let aborts = block.aborts.load(Relaxed);
         let conflicts = block.conflicts.each_ref().map(|c| c.load(Relaxed));
         if block.contended.load(SeqCst) {
+            block.defer_drop();
             METRICS.record_attempted(RoadOutcome::Fallback, aborts, conflicts);
             return Ok(None);
         }
@@ -553,12 +556,44 @@ impl Block<'_> {
                 return Ok(None);
             }
         }
+        let changes = self.memory.changes()?;
+        self.defer_drop();
         Ok(Some(EngineOutput {
             outcomes: runs,
-            changes: self.memory.changes()?,
+            changes,
         }))
     }
 
+    /// Moves owned multi-version memory and run buffers onto a bounded
+    /// background drop thread so freeing them does not stall the next road.
+    fn defer_drop(mut self) {
+        let garbage = (
+            self.memory.take_garbage(),
+            std::mem::take(&mut self.runs),
+            self.scheduler,
+        );
+        drop_apart(garbage);
+    }
+}
+
+/// Drops `value` on a bounded background thread so freeing one road's
+/// multi-version state does not hold up the next road. Drops in place while
+/// that thread is behind.
+fn drop_apart<T: Send + 'static>(value: T) {
+    const DROPS_AHEAD: usize = 4;
+    static DROPS: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
+        std::sync::OnceLock::new();
+    let drops = DROPS.get_or_init(|| {
+        let (drops, dropped) = std::sync::mpsc::sync_channel(DROPS_AHEAD);
+        let _ = thread::Builder::new()
+            .name("blockstm-drop".into())
+            .spawn(move || dropped.into_iter().for_each(drop));
+        drops
+    });
+    let _ = drops.try_send(Box::new(value));
+}
+
+impl Block<'_> {
     /// Re-runs the transactions from `cut` in order, with `remaining` block
     /// gas. False if the block needs the sequential engine.
     fn rerun(

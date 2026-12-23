@@ -419,24 +419,36 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
 /// message includes the batch identity and nonce, but not any signatures.
 pub struct Followers<'a> {
     txs: &'a [DecodedTx],
-    by_message: std::collections::HashMap<B256, (usize, Result<Member<'a>, &'static str>)>,
+    by_message: alloy_primitives::map::HashMap<B256, (usize, Result<Member<'a>, &'static str>)>,
 }
 
 impl<'a> Followers<'a> {
-    pub fn new<E>(
+    pub fn new<E: Send>(
         txs: &'a [DecodedTx],
         params: &Params,
         height: u64,
-        mut slot: impl FnMut(U256) -> Result<U256, E>,
+        slot: impl Fn(U256) -> Result<U256, E> + Sync,
     ) -> Result<Self, E> {
-        let mut by_message = std::collections::HashMap::new();
-        for (i, tx) in txs.iter().enumerate() {
-            if let Some(auth) = batch_member(tx)
-                .filter(|a| !a.leads() && a.hash_id == axion_pq_auth::tx::KECCAK_256)
-            {
-                let checks = member_checks(auth, params, height, &mut slot)?;
-                by_message.entry(auth.message()).or_insert((i, checks));
-            }
+        use rayon::prelude::*;
+
+        let entries: Vec<_> = txs
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, tx)| {
+                let auth = batch_member(tx)
+                    .filter(|a| !a.leads() && a.hash_id == axion_pq_auth::tx::KECCAK_256)?;
+                Some(
+                    member_checks(auth, params, height, &slot)
+                        .map(|checks| (auth.message(), i, checks)),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut by_message = alloy_primitives::map::HashMap::with_capacity_and_hasher(
+            entries.len(),
+            Default::default(),
+        );
+        for (message, i, checks) in entries {
+            by_message.entry(message).or_insert((i, checks));
         }
         Ok(Self { txs, by_message })
     }

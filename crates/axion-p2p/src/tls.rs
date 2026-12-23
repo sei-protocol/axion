@@ -118,8 +118,11 @@ pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("AXION_TRANSPORT").as_deref() {
         Ok("tls") => true,
-        Ok("") | Err(std::env::VarError::NotPresent) => false,
-        other => panic!("AXION_TRANSPORT is {other:?}: only `tls` is known"),
+        Ok("")
+        | Ok("secret-connection")
+        | Ok("secret_connection")
+        | Err(std::env::VarError::NotPresent) => false,
+        other => panic!("AXION_TRANSPORT is {other:?}: only `tls` or `secret-connection` is known"),
     })
 }
 

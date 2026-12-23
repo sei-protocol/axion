@@ -213,9 +213,9 @@ impl FromStr for HistorySpec {
             other => other
                 .parse::<u64>()
                 .ok()
-                .filter(|&n| n > 0)
+                .filter(|&n| n > 0 && n <= i64::MAX as u64)
                 .map(Self::Roads)
-                .ok_or("expected a positive integer, all, or none"),
+                .ok_or("expected an integer in 1..=9223372036854775807, all, or none"),
         }
     }
 }
@@ -249,10 +249,12 @@ impl<'de> Deserialize<'de> for HistorySpec {
             }
 
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                if v > 0 {
+                if v > 0 && v <= i64::MAX as u64 {
                     Ok(HistorySpec::Roads(v))
                 } else {
-                    Err(E::custom("history road count must be above 0"))
+                    Err(E::custom(
+                        "history road count must be in 1..=9223372036854775807",
+                    ))
                 }
             }
 
@@ -1139,9 +1141,14 @@ fn resolve_pq(layer: Option<PqLayer>) -> Result<Option<PqConfig>, ConfigError> {
                 )));
             }
             for (i, cert) in certs.iter().enumerate() {
-                if cert.is_empty() || hex::decode(cert).is_err() {
+                let bytes = hex::decode(cert).map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "pq.hot_certs[{validator_hex:?}][{i}] is not valid hex: {e}"
+                    ))
+                })?;
+                if axion_p2p::hot::Cert::decode(&bytes).is_none() {
                     return Err(ConfigError::Validation(format!(
-                        "pq.hot_certs[{validator_hex:?}][{i}] must be non-empty valid hex"
+                        "pq.hot_certs[{validator_hex:?}][{i}] is not a valid encoded hot-key certificate"
                     )));
                 }
             }
@@ -1152,13 +1159,10 @@ fn resolve_pq(layer: Option<PqLayer>) -> Result<Option<PqConfig>, ConfigError> {
                 )));
             }
         }
-        let slh_sign_threads = match pq.slh_sign_threads {
-            Some(n) => Some(require_positive_usize("pq.slh_sign_threads", n)?),
-            None => None,
-        };
+        // `0` is valid: `axion_slh::sign_threads` treats 0 as signing on the caller's thread.
         Ok(Some(PqConfig {
             hot_certs: normalized,
-            slh_sign_threads,
+            slh_sign_threads: pq.slh_sign_threads,
         }))
     }
 }
@@ -1317,12 +1321,26 @@ format = "text"
     #[test]
     fn pq_section_behavior_matches_feature_gate() {
         let pubkey_hex = "ab".repeat(32);
+        #[cfg(feature = "pq")]
+        let cert_hex = {
+            let scheme = axion_pq::hot::Scheme::MlDsa44;
+            let cert = axion_p2p::hot::Cert {
+                scheme,
+                serial: 1,
+                hot: vec![0x11; scheme.public_len()],
+                sig: vec![0x22; axion_pq::root::SIGNATURE_LEN],
+            };
+            hex::encode(cert.encode())
+        };
+        #[cfg(not(feature = "pq"))]
+        let cert_hex = "deadbeef".to_owned();
+
         let raw = format!(
             r#"
 [pq]
-slh_sign_threads = 4
+slh_sign_threads = 0
 [pq.hot_certs]
-"{pubkey_hex}" = ["deadbeef"]
+"{pubkey_hex}" = ["{cert_hex}"]
 "#
         );
         let file = ConfigFile::parse_toml(&raw).unwrap();
@@ -1342,8 +1360,21 @@ slh_sign_threads = 4
         {
             let cfg = res.unwrap();
             let pq = cfg.pq.unwrap();
-            assert_eq!(pq.slh_sign_threads, Some(4));
-            assert_eq!(pq.hot_certs[&pubkey_hex], vec!["deadbeef".to_string()]);
+            assert_eq!(pq.slh_sign_threads, Some(0));
+            assert_eq!(pq.hot_certs[&pubkey_hex], vec![cert_hex]);
+
+            // Malformed hot-key certificate hex must fail validation, not be dropped silently.
+            let bad = ConfigFile::parse_toml(&format!(
+                "[pq.hot_certs]\n\"{pubkey_hex}\" = [\"deadbeef\"]\n"
+            ))
+            .unwrap();
+            assert!(resolve(
+                Some(PathBuf::from("/h")),
+                bad,
+                ConfigFile::default(),
+                ConfigFile::default()
+            )
+            .is_err());
         }
     }
 

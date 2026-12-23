@@ -280,7 +280,7 @@ impl<E: Epochs> Follower<E> {
                             verify_block(&b, &want).is_ok().then_some(b)
                         };
                         let mut looks = if patient { HELD_FIRST } else { 1 };
-                        let mut tried_others = false;
+                        let mut primary_timeout = ASK_OTHER;
                         loop {
                             if let Some(b) = look().await {
                                 return Ok((offset, b));
@@ -310,16 +310,16 @@ impl<E: Epochs> Follower<E> {
                                 None => std::iter::once(None).chain(rest.map(Some)).collect(),
                             };
                             let has_ready_other = !ready.is_empty();
-                            let mut any_other_answered_none = false;
                             for peer in &order {
                                 let Some(i) = *peer else {
-                                    // Bound primary GET_BLOCK to ASK_OTHER only
-                                    // while a ready alternate exists and has not
-                                    // already failed for this block; start the
-                                    // timeout after acquiring a slot so local
-                                    // queueing never cancels a fast RPC.
-                                    let bound_primary = has_ready_other && !tried_others;
-                                    let _slot = if bound_primary {
+                                    // Bound primary GET_BLOCK while a ready
+                                    // alternate exists, starting the timeout
+                                    // after acquiring a slot so local queueing
+                                    // never cancels a fast RPC. Back off up to
+                                    // 4x ASK_OTHER across rounds so a slow
+                                    // primary still completes if alternates
+                                    // lack the block, without hanging for STALL.
+                                    let _slot = if has_ready_other {
                                         match slots.try_acquire() {
                                             Ok(s) => s,
                                             Err(_) => continue,
@@ -327,9 +327,9 @@ impl<E: Epochs> Follower<E> {
                                     } else {
                                         slots.acquire().await.map_err(Error::other)?
                                     };
-                                    let got = if bound_primary {
+                                    let got = if has_ready_other {
                                         match tokio::time::timeout(
-                                            ASK_OTHER,
+                                            primary_timeout,
                                             get_block(&mux, index, offset as u64),
                                         )
                                         .await
@@ -349,10 +349,9 @@ impl<E: Epochs> Follower<E> {
                                 if let Some(b) = others[i].ask(index, offset as u64, &want).await {
                                     return Ok((offset, b));
                                 }
-                                any_other_answered_none = true;
                             }
-                            if any_other_answered_none {
-                                tried_others = true;
+                            if has_ready_other {
+                                primary_timeout = (primary_timeout * 2).min(ASK_OTHER * 4);
                             }
                             tracing::debug!(offset, "no peer answered for a lane block");
                             tokio::time::sleep(RETRY).await;

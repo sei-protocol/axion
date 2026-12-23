@@ -129,6 +129,9 @@ impl RecentCache {
     }
 
     fn insert(&mut self, index: u64, road: Arc<Road>) {
+        if road.bytes > RECENT_BYTES {
+            return;
+        }
         if let Some(pos) = self.entries.iter().position(|(i, _)| *i == index) {
             if let Some((_, old)) = self.entries.remove(pos) {
                 self.bytes = self.bytes.saturating_sub(old.bytes);
@@ -1175,11 +1178,16 @@ mod tests {
         };
         // Wait until the waiter has cloned the in-flight Arc (strong_count >= 3:
         // loading map + leader LoadGuard + waiter).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while disk
             .lock_loading()
             .get(&1)
             .is_none_or(|slot| Arc::strong_count(slot) < 3)
         {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter did not park on the in-flight slot"
+            );
             thread::yield_now();
         }
         release.wait();

@@ -57,12 +57,12 @@ Same hardware and topology for both clients: 4 validators and 1 follower on 64-v
 
 | Workload | Axion | sei-chain | Axion PQ, unbatched | Axion PQ, 98% batched |
 | --- | --- | --- | --- | --- |
-| Transfer, no-op | 206.8k | 123.8k | 22k | 175k |
-| ERC20 transfer | 162.4k | 125.1k | 26k | 100k |
-| Native transfer | 122.9k | 125.2k | 26k | 138k |
-| CLOB | 41.2k | 11.8k | 26k | 44k |
+| Transfer, no-op | 206.8k | 123.8k | | |
+| ERC20 transfer | 162.4k | 125.1k | | |
+| Native transfer | 122.9k | 125.2k | ~80k | ~265k |
+| CLOB | 41.2k | 11.8k | | |
 
-The two PQ columns come from a different run: 40 validators on 32-vCPU c7i.8xlarge nodes, ML-DSA-65 for accounts and committee, on a build of the PQ stack ([`152a8e27`](https://github.com/sei-protocol/axion/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10)) rather than `main`. Each is the highest offered rate that passed three 120 s repeats. On that network, classical signatures reached 112k no-op transactions a second, so compare the PQ columns with that, not with the 4-validator ones. The CLOB row is zipfian hot keys in the 4-validator run.
+The PQ columns come from a different run: 40 validators in 5 AWS regions on c8i.16xlarge nodes, ML-DSA-44 for accounts and committee and post-quantum TLS between peers, on a build of [`69e5bbb`](https://github.com/sei-protocol/axion/commit/69e5bbb925839762c49cf536b85a81300e3c2085). Only native transfers were measured. Unbatched peaked at 81.7k; batched means every transaction was in a batch of 16 under one signature, sustaining 264k to 268k. The CLOB row is zipfian hot keys in the 4-validator run.
 
 At 100k transfers a second, Axion's validators used 9.7 cores against sei-chain's 17.4. At 10k no-op transactions a second, inclusion latency p99 was 0.25 s against 1.29 s. On one 8-vCPU machine with no network, Axion executes a median of 80,401 transfers a second.
 
@@ -74,12 +74,12 @@ A large enough quantum computer breaks secp256k1 and Ed25519. Axion's post-quant
 
 | Layer | What Axion does | Proposal |
 | --- | --- | --- |
-| Accounts | An existing address binds an ML-DSA-65 key (`0x08`) and keeps its balance, nonce, code and contracts. After a governance-set cutoff, a bound account sends only with its post-quantum key. New accounts can be created and funded atomically by a sponsor. SLH-DSA-SHAKE-192f (`0x0b`) is registered as a hash-based backup, and governance can enable ML-DSA-87 (`0x09`). Deprecating a scheme locks the accounts that use it. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md) |
+| Accounts | An existing address binds an ML-DSA-44 (`0x01`) or ML-DSA-65 (`0x08`) key and keeps its balance, nonce, code and contracts. After a governance-set cutoff, a bound account sends only with its post-quantum key. New accounts can be created and funded atomically by a sponsor. SLH-DSA-SHAKE-192f (`0x0b`) is registered as a hash-based backup, and governance can enable ML-DSA-87 (`0x09`). Deprecating a scheme locks the accounts that use it. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md) |
 | Batching | One signature covers 2 to 16 consecutive-nonce transactions from one sender. Each member keeps its own nonce, fees and receipt, and the signature is verified once for the whole batch. | [SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md) |
 | Validators | Each validator certifies hot keys with an offline SLH-DSA-SHAKE-192f root key. Hot keys sign votes, proposals and lane blocks with ML-DSA-65, ML-DSA-87 or SLH-DSA-SHAKE-192f, and a schedule fixed at genesis switches the committee's scheme at an epoch boundary. | |
 | Peer links | With `AXION_TRANSPORT=tls`, peers talk over mutually authenticated TLS 1.3 with ML-KEM-1024 key exchange and ML-DSA raw public keys, on three sockets: control, bulk and sync. Without it, a PQ committee adds ML-KEM-768 to the SecretConnection key agreement. | [SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md) |
 
-**Why batching matters.** A post-quantum signature is about 50 times larger than a secp256k1 one, so its bytes, not its verification, bound throughput. On 40 validators, ML-DSA-65 single transactions peaked at 22k no-op transactions a second, against 112k classical. With 98% of transactions batched, the same network included 175k, and each transaction carried 207 bytes instead of 3,381. Those numbers come from the PQ stack, not `main`; the [40-validator PQ benchmarks](docs/ARCHITECTURE.md#40-validator-pq-benchmarks) and [PQ scaling report](docs/pq-scale.md) have the method and the full results.
+**Why batching matters.** A post-quantum signature is many times larger than a secp256k1 one: 2,420 bytes for ML-DSA-44 against 65. On 40 ML-DSA-44 validators, an unbatched native transfer cost 102,236 gas, so the 2 Ggas road gas limit capped throughput at about 80k transfers a second, with roads 97% full and CPU far from saturated. Batching 16 transfers under one signature cut that to about 27.1k gas each, and the same network sustained about 265k. The [PQ scaling report](docs/pq-scale.md) has earlier runs on other schemes and committee sizes.
 
 **Why three sockets.** On one TCP connection, a lost segment of a lane block holds back every vote queued behind it. Separate control, bulk and sync connections keep votes moving while blocks and catch-up traffic flow.
 

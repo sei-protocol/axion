@@ -407,6 +407,14 @@ fn in_parallel<T: Send>(tasks: usize, threads: usize, run: impl Fn(usize) -> T +
 /// The most threads a signature may use.
 pub const MAX_SIGN_THREADS: usize = 8;
 
+static SIGN_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Sets the SLH-DSA signing thread count from resolved configuration before
+/// `sign_threads()` is first queried.
+pub fn set_sign_threads(threads: usize) {
+    let _ = SIGN_THREADS.set(threads.min(MAX_SIGN_THREADS));
+}
+
 /// How many threads a [`Signer`] signs on, from `AXION_SLH_SIGN_THREADS`, at
 /// most [`MAX_SIGN_THREADS`]. Unset or 0 leaves signing to the library, on
 /// the caller's thread.
@@ -415,8 +423,7 @@ pub const MAX_SIGN_THREADS: usize = 8;
 ///
 /// When `AXION_SLH_SIGN_THREADS` is set and is not a number.
 pub fn sign_threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| match std::env::var("AXION_SLH_SIGN_THREADS") {
+    *SIGN_THREADS.get_or_init(|| match std::env::var("AXION_SLH_SIGN_THREADS") {
         Ok(v) => {
             let n: usize = v.parse().expect("AXION_SLH_SIGN_THREADS is a number");
             n.min(MAX_SIGN_THREADS)

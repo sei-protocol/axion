@@ -3,6 +3,15 @@ name = "axion-follow"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "axion-follow"
+
+[[bin]]
+name = "axion"
+path = "src/bin/axion.rs"
+
+[[bin]]
+name = "axion-follow"
+path = "src/main.rs"
 
 [features]
 pq = [
@@ -19,6 +28,7 @@ pq = [
 [dependencies]
 alloy-primitives.workspace = true
 base64 = "=0.22.1"
+clap.workspace = true
 hex.workspace = true
 mimalloc = "=0.1.52"
 rayon.workspace = true
@@ -41,7 +51,7 @@ axion-storage = { path = "../axion-storage" }
 axion-validator = { path = "../axion-validator" }
 tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "=0.1.44"
-tracing-subscriber = "=0.3.23"
+tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 
 [dev-dependencies]
 alloy-consensus.workspace = true

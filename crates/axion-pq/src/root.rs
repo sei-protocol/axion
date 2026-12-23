@@ -16,6 +16,16 @@ impl Key {
         Self(slh_dsa::SigningKey::slh_keygen_internal(&sk, &prf, &pk))
     }
 
+    pub fn from_bytes(secret: &[u8; 96]) -> Result<Self, &'static str> {
+        let sk = slh_dsa::SigningKey::<Shake192f>::try_from(&secret[..])
+            .map_err(|_| "invalid SLH-DSA-SHAKE-192f secret key")?;
+        Ok(Self(sk))
+    }
+
+    pub fn secret_bytes(&self) -> [u8; 96] {
+        self.0.to_bytes().into()
+    }
+
     pub fn public(&self) -> [u8; PUBLIC_LEN] {
         let vk: &slh_dsa::VerifyingKey<Shake192f> = self.0.as_ref();
         vk.to_bytes().into()

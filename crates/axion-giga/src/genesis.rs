@@ -405,7 +405,7 @@ impl Genesis {
                     {
                         let _ = s;
                         return Err(format!(
-                            "validators[{i}].pq_root_key requires --features pq"
+                            "validators[{i}].pq_root_key: this build has no pq support; rebuild with --features pq"
                         ));
                     }
                     #[cfg(feature = "pq")]
@@ -540,7 +540,7 @@ impl Genesis {
                 #[cfg(not(feature = "pq"))]
                 {
                     let _ = rpq;
-                    return Err("pq genesis section requires --features pq".into());
+                    return Err("this build has no pq support; rebuild with --features pq".into());
                 }
                 #[cfg(feature = "pq")]
                 {

@@ -360,12 +360,25 @@ pub struct NodeLayer {
     pub first_road: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    pub validator_key: String,
+    pub node_key: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evm_rpc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_rpk: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct P2pLayer {
     pub peer: Option<String>,
     pub transport: Option<Transport>,
     pub tls_sig_alg: Option<TlsSigAlg>,
+    pub peers: Option<Vec<PeerConfig>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,6 +470,8 @@ pub struct PqLayer {
     /// Validator Ed25519 public key hex (32 bytes) -> list of hex-encoded
     /// `axion_p2p::hot::Cert` payloads.
     pub hot_certs: BTreeMap<String, Vec<String>>,
+    /// Optional directory containing hot-key certificate files (1-level walk).
+    pub hot_certs_dir: Option<PathBuf>,
     pub slh_sign_threads: Option<usize>,
 }
 
@@ -513,6 +528,7 @@ impl ConfigFile {
         take!(self.p2p.peer, overlay.p2p.peer);
         take!(self.p2p.transport, overlay.p2p.transport);
         take!(self.p2p.tls_sig_alg, overlay.p2p.tls_sig_alg);
+        take!(self.p2p.peers, overlay.p2p.peers);
 
         take!(self.rpc.listen, overlay.rpc.listen);
         take!(self.rpc.forward, overlay.rpc.forward);
@@ -562,6 +578,7 @@ impl ConfigFile {
             for (k, certs) in op.hot_certs {
                 p.hot_certs.insert(k, certs);
             }
+            take!(p.hot_certs_dir, op.hot_certs_dir);
             take!(p.slh_sign_threads, op.slh_sign_threads);
         }
 
@@ -674,6 +691,7 @@ impl ConfigFile {
         if let Some(threads) = parse_typed(&lookup, "AXION_SLH_SIGN_THREADS")? {
             cfg.pq = Some(PqLayer {
                 hot_certs: BTreeMap::new(),
+                hot_certs_dir: None,
                 slh_sign_threads: Some(threads),
             });
         }
@@ -719,6 +737,7 @@ pub struct P2pConfig {
     pub peer: Option<String>,
     pub transport: Transport,
     pub tls_sig_alg: TlsSigAlg,
+    pub peers: Vec<PeerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -800,6 +819,7 @@ pub struct LoggingConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PqConfig {
     pub hot_certs: BTreeMap<String, Vec<String>>,
+    pub hot_certs_dir: Option<PathBuf>,
     pub slh_sign_threads: Option<usize>,
 }
 
@@ -933,6 +953,15 @@ pub fn resolve(
         None => None,
     };
 
+    let peers = resolve_peers(merged.p2p.peers.unwrap_or_default())?;
+    if let Some(ref peer_addr) = merged.p2p.peer {
+        if !peers.iter().any(|p| &p.address == peer_addr) {
+            return Err(ConfigError::Validation(format!(
+                "p2p.peer {peer_addr:?} matches no entry in p2p.peers"
+            )));
+        }
+    }
+
     Ok(ResolvedConfig {
         home,
         node: NodeConfig {
@@ -947,6 +976,7 @@ pub fn resolve(
             peer: merged.p2p.peer,
             transport: merged.p2p.transport.unwrap_or_default(),
             tls_sig_alg: merged.p2p.tls_sig_alg.unwrap_or_default(),
+            peers,
         },
         rpc: RpcConfig {
             listen: merged.rpc.listen,
@@ -985,6 +1015,58 @@ pub fn resolve(
         },
         pq,
     })
+}
+
+fn resolve_peers(peers: Vec<PeerConfig>) -> Result<Vec<PeerConfig>, ConfigError> {
+    let mut out = Vec::with_capacity(peers.len());
+    for (i, mut p) in peers.into_iter().enumerate() {
+        let vk_raw = p
+            .validator_key
+            .strip_prefix("0x")
+            .unwrap_or(&p.validator_key);
+        let vk = hex::decode(vk_raw).map_err(|e| {
+            ConfigError::Validation(format!(
+                "p2p.peers[{i}].validator_key is not valid hex: {e}"
+            ))
+        })?;
+        if vk.len() != 32 {
+            return Err(ConfigError::Validation(format!(
+                "p2p.peers[{i}].validator_key must be 32 bytes (64 hex chars)"
+            )));
+        }
+        p.validator_key = hex::encode(vk);
+
+        let nk_raw = p.node_key.strip_prefix("0x").unwrap_or(&p.node_key);
+        let nk = hex::decode(nk_raw).map_err(|e| {
+            ConfigError::Validation(format!("p2p.peers[{i}].node_key is not valid hex: {e}"))
+        })?;
+        if nk.len() != 32 {
+            return Err(ConfigError::Validation(format!(
+                "p2p.peers[{i}].node_key must be 32 bytes (64 hex chars)"
+            )));
+        }
+        p.node_key = hex::encode(nk);
+
+        if p.address.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "p2p.peers[{i}].address must not be empty"
+            )));
+        }
+        if let Some(ref tls) = p.tls_rpk {
+            let tls_raw = tls.strip_prefix("0x").unwrap_or(tls);
+            let bytes = hex::decode(tls_raw).map_err(|e| {
+                ConfigError::Validation(format!("p2p.peers[{i}].tls_rpk is not valid hex: {e}"))
+            })?;
+            if bytes.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "p2p.peers[{i}].tls_rpk must not be empty"
+                )));
+            }
+            p.tls_rpk = Some(hex::encode(bytes));
+        }
+        out.push(p);
+    }
+    Ok(out)
 }
 
 fn resolve_validator(
@@ -1162,6 +1244,7 @@ fn resolve_pq(layer: Option<PqLayer>) -> Result<Option<PqConfig>, ConfigError> {
         // `0` is valid: `axion_slh::sign_threads` treats 0 as signing on the caller's thread.
         Ok(Some(PqConfig {
             hot_certs: normalized,
+            hot_certs_dir: pq.hot_certs_dir,
             slh_sign_threads: pq.slh_sign_threads,
         }))
     }

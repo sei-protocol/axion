@@ -40,9 +40,7 @@ Both clients run the same protocol and agree on every block. They differ in how 
 | Peer transport | sei-tendermint's SecretConnection, or optional post-quantum TLS 1.3 on three sockets ([SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md)) | SecretConnection |
 | Post-quantum | Account authorization ([SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md)), same-sender batching ([SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md)) and PQ committee keys with `--features pq`; PQ TLS transport in both builds | Classical |
 
-Where sei-chain's Giga network differs from the protocol, Axion copies it in a compatibility mode, and the [list of deviations](crates/axion-giga/src/lib.rs) names each one. A [parity harness](parity/README.md) runs the same blocks through both clients and reports every difference in validity, gas, receipts and post-state.
-
-`axion-follow` cannot follow giga-testnet-0, which started without the genesis balances (`evm_alloc`) that Axion requires.
+Sei Giga in `sei-chain` is under active development, and Axion tracks new features as they land. A [parity harness](parity/README.md) runs the same blocks through both clients and reports every difference in validity, gas, receipts and post-state.
 
 ## Why it is fast
 

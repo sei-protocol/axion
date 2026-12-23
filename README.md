@@ -1,6 +1,6 @@
 # Axion
 
-**A fast, post-quantum Rust client for Sei Giga.**
+**A blazing fast, post-quantum Rust client for Sei Giga.**
 
 Axion is a second, independent client for Sei's EVM-only Giga protocol, written in Rust. One binary, `axion-follow`, runs as a validator that helps produce the chain or as a follower that checks it and serves the Ethereum JSON-RPC API. It takes part in [Autobahn](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) consensus with [sei-chain](https://github.com/sei-protocol/sei-chain)'s validators on the same wire, executes the same blocks and must reach the same app hash on every road.
 

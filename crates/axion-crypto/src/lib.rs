@@ -1,4 +1,16 @@
-use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
+pub mod pem;
+
+use ed25519_dalek::{Signature as Ed25519Signature, SigningKey, VerifyingKey};
+
+/// Returns whether `key` is a valid, non-weak Ed25519 verifying key.
+pub fn is_valid_ed25519_pubkey(key: &[u8; 32]) -> bool {
+    VerifyingKey::from_bytes(key).is_ok_and(|vk| !vk.is_weak())
+}
+
+/// Derives the 32-byte Ed25519 public key from a 32-byte seed.
+pub fn ed25519_pubkey_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
 use k256::{
     ecdsa::{RecoveryId, Signature as EcdsaSignature, VerifyingKey as EcdsaVerifyingKey},
     elliptic_curve::sec1::ToEncodedPoint,

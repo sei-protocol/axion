@@ -287,7 +287,11 @@ fn consensus_key(key: Option<&str>) -> Option<B256> {
     Some(B256::from(bytes))
 }
 
-fn upgrades(release_names: &str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
+pub(crate) fn upgrades(
+    release_names: &str,
+    skip_heights: Vec<u64>,
+    test_upgrades: bool,
+) -> Upgrades {
     let mut handlers: std::collections::BTreeMap<Box<str>, Option<upgrade::Handler>> =
         release_names
             .lines()

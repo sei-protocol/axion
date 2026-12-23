@@ -858,6 +858,7 @@ dependencies = [
 name = "axion-crypto"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ed25519-dalek",
  "k256 0.13.4",
  "sha2 0.10.9",
@@ -931,6 +932,7 @@ dependencies = [
  "alloy-primitives",
  "axion-admission",
  "axion-blockstm",
+ "axion-crypto",
  "axion-engine",
  "axion-executor",
  "axion-giga",
@@ -943,6 +945,7 @@ dependencies = [
  "axion-state-sync",
  "axion-storage",
  "axion-validator",
+ "base64",
  "hex",
  "k256 0.13.4",
  "mimalloc",
@@ -962,11 +965,13 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "axion-blockstm",
+ "axion-crypto",
  "axion-engine",
  "axion-executor",
  "axion-gov",
  "axion-ordering",
  "axion-p2p",
+ "axion-pq",
  "axion-state-layout",
  "axion-types",
  "hex",

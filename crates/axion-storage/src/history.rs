@@ -13,6 +13,8 @@ use crate::storage::Result;
 pub use axion_rpc::Block as Road;
 
 const WIDE_FEES: u8 = 0x80;
+const WITH_RECIPIENT: u8 = 0x40;
+const FEE_FLAGS: u8 = WIDE_FEES | WITH_RECIPIENT;
 
 pub fn encode(road: &Road) -> Vec<u8> {
     let mut out = Vec::new();
@@ -28,8 +30,8 @@ pub fn encode(road: &Road) -> Vec<u8> {
             .receipts
             .iter()
             .any(|r| r.effective_gas_price.bit_len() > 128);
-    debug_assert!(road.base_fees.len() < usize::from(WIDE_FEES));
-    out.push(road.base_fees.len() as u8 | if wide { WIDE_FEES } else { 0 });
+    debug_assert!(road.base_fees.len() < usize::from(WITH_RECIPIENT));
+    out.push(road.base_fees.len() as u8 | WITH_RECIPIENT | if wide { WIDE_FEES } else { 0 });
     for fee in &road.base_fees {
         put_fee(&mut out, *fee, wide);
     }
@@ -45,6 +47,13 @@ pub fn encode(road: &Road) -> Vec<u8> {
         out.extend_from_slice(&r.tx_hash);
         out.extend_from_slice(&r.tx_index.to_be_bytes());
         out.extend_from_slice(&r.sender);
+        match &r.to {
+            Some(address) => {
+                out.push(1);
+                out.extend_from_slice(address);
+            }
+            None => out.push(0),
+        }
         match &r.contract_address {
             Some(address) => {
                 out.push(1);
@@ -95,10 +104,12 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
     };
     let fees = r.u8()?;
     let wide = fees & WIDE_FEES != 0;
-    for _ in 0..fees & !WIDE_FEES {
+    let with_recipient = fees & WITH_RECIPIENT != 0;
+    for _ in 0..fees & !FEE_FLAGS {
         road.base_fees.push(r.fee(wide)?);
     }
-    let receipts = r.count(RECEIPT + if wide { 16 } else { 0 })?;
+    let receipts =
+        r.count(RECEIPT + if wide { 16 } else { 0 } + if with_recipient { 1 } else { 0 })?;
     road.txs.reserve_exact(receipts);
     road.receipts.reserve_exact(receipts);
     for _ in 0..receipts {
@@ -116,6 +127,15 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
         let tx_hash = r.array()?;
         let tx_index = r.u64()?;
         let sender = r.array()?;
+        let to = if with_recipient {
+            match r.u8()? {
+                0 => None,
+                1 => Some(r.array()?),
+                _ => return Err("bad recipient address flag".into()),
+            }
+        } else {
+            None
+        };
         let contract_address = match r.u8()? {
             0 => None,
             1 => Some(r.array()?),
@@ -148,6 +168,7 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
             tx_hash,
             tx_index,
             sender,
+            to,
             contract_address,
         });
     }
@@ -256,6 +277,7 @@ pub mod tests {
             tx_hash: [number as u8 ^ index; 32],
             tx_index: index.into(),
             sender: [index; 20],
+            to: (index == 0).then_some([8; 20]),
             contract_address: (index == 1).then_some([9; 20]),
         };
         let log = Log {
@@ -318,6 +340,7 @@ pub mod tests {
         bare.time_nanos = unix_nanos(bare.timestamp, 0);
         bare.txs = vec![vec![]];
         bare.receipts.truncate(1);
+        bare.receipts[0].to = None;
         bare.receipts[0].logs.clear();
         let mut log = bare.clone();
         log.receipts[0].logs.push(Log {
@@ -330,12 +353,43 @@ pub mod tests {
         none.receipts.clear();
         // Without its nanoseconds a road ends on its last receipt.
         let ends = |road: &Road| encode(road).len() - 4;
-        assert_eq!(ends(&bare) - ends(&none), RECEIPT);
+        assert_eq!(ends(&bare) - ends(&none), RECEIPT + 1);
         assert_eq!(ends(&log) - ends(&bare), LOG);
         for road in [bare, log] {
             let encoded = encode(&road);
             assert_eq!(decode(&encoded[..ends(&road)]).unwrap(), road);
         }
+    }
+
+    #[test]
+    fn decodes_roads_recorded_without_recipient() {
+        let mut expected = road(7);
+        expected.txs = vec![vec![]];
+        expected.receipts.truncate(1);
+        expected.receipts[0].to = None;
+        expected.receipts[0].contract_address = Some([0x22; 20]);
+        expected.receipts[0].logs.clear();
+        let mut legacy = encode(&expected);
+        // Clear WITH_RECIPIENT in the fee-count byte and remove the single 0x00 `to` flag byte.
+        let fees_at = 4 * 8 + 4 * 32;
+        legacy[fees_at] &= !WITH_RECIPIENT;
+        let to_flag_at = fees_at
+            + 1
+            + expected.base_fees.len() * 16
+            + 4
+            + 4
+            + 1
+            + 1
+            + 8
+            + 8
+            + 16
+            + 256
+            + 32
+            + 8
+            + 20;
+        assert_eq!(legacy[to_flag_at], 0);
+        legacy.remove(to_flag_at);
+        assert_eq!(decode(&legacy).unwrap(), expected);
     }
 
     #[test]

@@ -205,6 +205,7 @@ pub struct Receipt {
     pub tx_hash: [u8; 32],
     pub tx_index: u64,
     pub sender: [u8; 20],
+    pub to: Option<[u8; 20]>,
     pub contract_address: Option<[u8; 20]>,
 }
 

@@ -5,8 +5,10 @@ use axion_engine::{
     Engine, Env, Evm2Sequential, HookError, NativeCall, NativeOutcome, NativeState, Natives,
     NoNatives, Sequential,
 };
-use axion_executor::{execute_block_over, ChainSpec, FlatState, SpecId};
-use axion_giga::apphash::AppHashData;
+use axion_executor::{execute_block_over, ChainSpec, FlatState, Log, SpecId};
+use axion_giga::apphash::{
+    effective_gas_price_u96, receipt_hash, AppHashData, Receipt as AppHashReceipt,
+};
 use axion_giga::base_fee::Rules;
 use axion_giga::cursor::{cursor_value, legacy_hash};
 use axion_giga::epochs::{
@@ -66,6 +68,68 @@ fn check_app_hash(case: &Value) -> Result<(), String> {
     .hash();
     if got != fixed_hex::<32>(&case["output"], "output")? {
         return Err(format!("app hash {}", hex::encode(got)));
+    }
+    Ok(())
+}
+
+fn check_receipt_hash(case: &Value) -> Result<(), String> {
+    let raw_receipts = case["input"]["receipts"]
+        .as_array()
+        .ok_or("receipts missing")?;
+    let mut parsed_logs = Vec::with_capacity(raw_receipts.len());
+    for r in raw_receipts {
+        let mut logs = Vec::new();
+        for l in r["logs"].as_array().ok_or("logs missing")? {
+            let mut topics = Vec::new();
+            for t in l["topics"].as_array().ok_or("topics missing")? {
+                topics.push(fixed_hex(t, "topic")?);
+            }
+            logs.push(Log {
+                address: fixed_hex(&l["address"], "log.address")?,
+                topics,
+                data: hex_value(&l["data"])?,
+            });
+        }
+        parsed_logs.push(logs);
+    }
+    let mut receipts = Vec::with_capacity(raw_receipts.len());
+    for (r, logs) in raw_receipts.iter().zip(&parsed_logs) {
+        let status = match u64_of(&r["status"])? {
+            0 => false,
+            1 => true,
+            other => return Err(format!("bad status {other}")),
+        };
+        let tx_type = u8::try_from(u64_of(&r["tx_type"])?).map_err(|_| "tx_type out of range")?;
+        let opt_addr = |v: &Value, name: &str| -> Result<Option<[u8; 20]>, String> {
+            if v.is_null() {
+                Ok(None)
+            } else {
+                Ok(Some(fixed_hex(v, name)?))
+            }
+        };
+        let price = match r["effective_gas_price"].as_str() {
+            Some(s) => s.parse::<U256>().map_err(|e| format!("{e:?}"))?,
+            None => U256::from(
+                r["effective_gas_price"]
+                    .as_u64()
+                    .ok_or("effective_gas_price missing")?,
+            ),
+        };
+        receipts.push(AppHashReceipt {
+            success: status,
+            tx_hash: fixed_hex(&r["tx_hash"], "tx_hash")?,
+            gas_used: u64_of(&r["gas_used"])?,
+            tx_type,
+            from: fixed_hex(&r["from"], "from")?,
+            to: opt_addr(&r["to"], "to")?,
+            contract_address: opt_addr(&r["contract_address"], "contract_address")?,
+            effective_gas_price: effective_gas_price_u96(price).map_err(str::to_owned)?,
+            logs,
+        });
+    }
+    let got = receipt_hash(&receipts);
+    if got != fixed_hex::<32>(&case["output"], "output")? {
+        return Err(format!("receipt hash {}", hex::encode(got)));
     }
     Ok(())
 }
@@ -2506,6 +2570,7 @@ fn vectors() {
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
                 "02" if stem == "02-genesis-autobahn" => check_genesis_autobahn(case),
                 "02" if stem == "02-messages" => check_message(case),
+                "02" if stem == "02-receipt-hash" => check_receipt_hash(case),
                 "02" if stem == "02-road-parent" => check_road_parent(case),
                 "02" if stem == "02-timestamp" => check_timestamp(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),

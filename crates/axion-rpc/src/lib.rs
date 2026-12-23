@@ -1059,6 +1059,7 @@ mod tests {
             tx_hash,
             tx_index: 0,
             sender: [0x22; 20],
+            to: None,
             contract_address,
         };
         let hash = decode(&raw).unwrap().hash;
@@ -1113,6 +1114,7 @@ mod tests {
             tx_hash: decode(&raw).unwrap().hash,
             tx_index: 0,
             sender: [0x22; 20],
+            to: Some([0x11; 20]),
             contract_address: None,
         };
         let mut block = Block {

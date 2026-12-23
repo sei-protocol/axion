@@ -641,6 +641,7 @@ fn receipt(
         tx_hash: tx.hash,
         tx_index: index,
         sender: tx.sender,
+        to: tx.to(),
         contract_address: tx
             .to()
             .is_none()

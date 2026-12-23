@@ -165,7 +165,7 @@ fn follows_a_road_calling_the_inactive_staking_address() {
     assert!(receipt.status);
     assert!(receipt.logs.is_empty());
     assert_eq!(chain.next, number + 1);
-    let app_hash = hex!("50f47dcce22d44a36020abaabd84d7427d22064948dc08183af886f06a6bdb76");
+    let app_hash = hex!("095a7a15d1d853c8a1a0dc9ffec458ef07d1276f9e89f06862947260e6b877a8");
     chain.receive(number, app_hash).unwrap();
     assert_eq!(chain.hashes.checked, number);
 }

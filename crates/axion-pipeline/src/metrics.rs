@@ -1458,23 +1458,23 @@ fn actor_rows() -> String {
 /// streams, by RPC.
 fn wire_rows() -> String {
     let mut messages = String::from(
-        "# HELP seth_p2p_messages_total Messages sent and read on peer streams, by RPC.\n\
-         # TYPE seth_p2p_messages_total counter\n",
+        "# HELP axion_p2p_messages_total Messages sent and read on peer streams, by RPC.\n\
+         # TYPE axion_p2p_messages_total counter\n",
     );
     let mut bytes = String::from(
-        "# HELP seth_p2p_message_bytes_total Message bytes sent and read on peer streams, by RPC, before framing and encryption.\n\
-         # TYPE seth_p2p_message_bytes_total counter\n",
+        "# HELP axion_p2p_message_bytes_total Message bytes sent and read on peer streams, by RPC, before framing and encryption.\n\
+         # TYPE axion_p2p_message_bytes_total counter\n",
     );
     let directions = [
-        ("sent", seth_p2p::mux::sent()),
-        ("received", seth_p2p::mux::received()),
+        ("sent", axion_p2p::mux::sent()),
+        ("received", axion_p2p::mux::received()),
     ];
     for (direction, counts) in directions {
         for (kind, (n, b)) in counts.into_iter().enumerate().filter(|(_, (n, _))| *n > 0) {
-            let rpc = seth_p2p::giga::kind_name(kind as u64);
+            let rpc = axion_p2p::giga::kind_name(kind as u64);
             let labels = format!("direction=\"{direction}\",rpc=\"{rpc}\"");
-            messages += &format!("seth_p2p_messages_total{{{labels}}} {n}\n");
-            bytes += &format!("seth_p2p_message_bytes_total{{{labels}}} {b}\n");
+            messages += &format!("axion_p2p_messages_total{{{labels}}} {n}\n");
+            bytes += &format!("axion_p2p_message_bytes_total{{{labels}}} {b}\n");
         }
     }
     messages + &bytes

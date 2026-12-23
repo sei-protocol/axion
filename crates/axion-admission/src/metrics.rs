@@ -1,5 +1,5 @@
 //! Atomic admission counters exported by `axion-pipeline`'s Prometheus listener
-//! under the `axion_follow_*` metric names.
+//! under the `axion_*` metric names.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;

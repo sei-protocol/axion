@@ -136,11 +136,11 @@ fn verified(node: &Node) -> [f64; 3] {
     };
     [
         sum([
-            "axion_follow_recover_seconds_total{",
-            "axion_follow_pq_verify_seconds_total ",
+            "axion_recover_seconds_total{",
+            "axion_pq_verify_seconds_total ",
         ]),
-        sum(["axion_follow_recoveries_total{"; 2]),
-        sum(["axion_follow_pq_verifies_total "; 2]),
+        sum(["axion_recoveries_total{"; 2]),
+        sum(["axion_pq_verifies_total "; 2]),
     ]
 }
 

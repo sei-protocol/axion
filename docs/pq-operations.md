@@ -6,7 +6,7 @@ Some post-quantum libraries used by `--features pq` are unaudited: `fips204` (ML
 
 ## Build
 
-The default build is classical. It omits post-quantum (PQ) RPC methods and refuses a network with `pq_consensus`, `h_batch` or an initialized SIP-5 registry. For a PQ network, build every validator and follower with `cargo build --release -p axion-follow --features pq`.
+The default build is classical. It omits post-quantum (PQ) RPC methods and refuses PQ key schemes, PQ genesis fields, `[pq]` in `axion.toml`, and PQ environment settings with `this build has no pq support; rebuild with --features pq` (exit code 3). For a PQ network, build every validator and follower with `cargo build --release -p axion-follow --bin axion --features pq` (`axion --version` reports `pq`).
 
 The feature adds support, not activation. The registry controls account authorization, `h_batch` controls batching, and `pq_consensus` selects committee signatures and hybrid peer key agreement. Relay transactions remain unauthorized. The `axion-pqload` and `axion-pqscale` tools also require `--features pq`.
 
@@ -23,7 +23,15 @@ Deprecating an account scheme locks the accounts that use it.
 
 ## Upgrade a committee
 
-Use a fresh data directory and distribute the same configuration to all validators and followers. Old SHA2 roots and certificates are incompatible. Each validator needs a separate offline SLH-DSA-SHAKE-192f root. Set `pq_root_key` to its 48-byte public key in hex. Use `axion_p2p::hot::Cert::certify` offline and put the hex-encoded `Cert::encode` results in `pq_hot_cert` as an array. Certify every scheduled key and the SHAKE backup even when no switch is planned. Axion selects the highest valid serial per scheme. The node derives its hot keys from the validator seed, not from the offline root.
+Use a fresh data directory and distribute the same `genesis.json` to all validators and followers. Old SHA2 roots and certificates are incompatible. Each validator needs a separate offline SLH-DSA-SHAKE-192f root (`axion key gen --scheme shake192f --out root.pem`), with its 48-byte public key set in `genesis.json`. The node derives its PQ hot keys from its validator seed, not from the offline root, and verifies at startup that the certified hot keys match its derived keys.
+
+To issue or rotate a hot-key certificate without changing genesis:
+
+1. Obtain the validator's 32-byte identity public key (`axion key pubkey validator.pem`) and its seed-derived hot public key for the target scheme (e.g. `mldsa44`).
+2. Certify that hot public key with the offline root key (`axion key cert --root-key root.pem --validator-key <validator-64-hex> --hot-scheme mldsa44 --hot-pubkey <hot-pub-hex> --serial N`, or `--hot-key <hot.pem>` when certifying a PEM directly).
+3. Add the printed `[pq.hot_certs]` snippet to `axion.toml` (or place the cert file in `[pq].hot_certs_dir`) and restart the node.
+
+Certify every scheduled scheme and the SHAKE backup even when no switch is planned. Axion selects the highest valid serial per scheme.
 
 ## Schedule a scheme switch
 
@@ -33,7 +41,7 @@ List changes in increasing epoch order and never repeat a scheme. The schedule i
 
 ## Peer transport
 
-`AXION_TRANSPORT=tls` carries peer connections over mutually authenticated TLS 1.3 across three sockets (control, bulk, and sync), instead of the SecretConnection that sei-chain uses. It works in both classical and `--features pq` builds, uses post-quantum algorithms only (ML-KEM-1024, AES-256-GCM-SHA384, and RFC 7250 raw public keys derived from the node seed), and supports optional `tls_rpk` hex pins per validator in `autobahn.json`. `AXION_TLS_SIG_ALG` selects `ml-dsa-65` or `ml-dsa-87` (default `ml-dsa-87`). Every node in the network must enable `AXION_TRANSPORT=tls` and set the same `AXION_TLS_SIG_ALG` (restarting together when upgrading); it is experimental and off by default.
+`AXION_TRANSPORT=tls` (or `[p2p].transport = "tls"` in `axion.toml`) carries peer connections over mutually authenticated TLS 1.3 across three sockets (control, bulk, and sync), instead of the SecretConnection that sei-chain uses. It works in both classical and `--features pq` builds, uses post-quantum algorithms only (ML-KEM-1024, AES-256-GCM-SHA384, and RFC 7250 raw public keys derived from the node seed), and supports optional `tls_rpk` hex pins per peer in `[[p2p.peers]]` of `axion.toml`. `AXION_TLS_SIG_ALG` selects `ml-dsa-65` or `ml-dsa-87` (default `ml-dsa-87`). Every node in the network must enable `AXION_TRANSPORT=tls` and set the same `AXION_TLS_SIG_ALG` (restarting together when upgrading); it is experimental and off by default.
 
 Without TLS, a PQ committee adds ML-KEM-768 to the key agreement of sei-tendermint's SecretConnection.
 

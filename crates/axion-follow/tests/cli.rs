@@ -558,9 +558,13 @@ fn status_queries_metrics_and_rpc_endpoints() {
             let n = stream.read(&mut req).unwrap();
             let head = String::from_utf8_lossy(&req[..n]);
             let resp = if head.starts_with("GET /healthz ") || head.starts_with("GET /readyz ") {
-                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n".to_owned()
             } else {
-                "HTTP/1.1 200 OK\r\nContent-Length: 109\r\n\r\nsingle_token\naxion_follow_next_road 42\naxion_follow_checked_road 41\naxion_follow_roads_total 40\naxion_txs_total 99\n"
+                let body = "single_token\naxion_next_road 42\naxion_checked_road 41\naxion_roads_total 40\naxion_txs_total 99\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
             };
             stream.write_all(resp.as_bytes()).unwrap();
         }
@@ -828,4 +832,56 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
         .output()
         .unwrap();
     assert_eq!(bad_hash.status.code(), Some(3));
+}
+
+#[test]
+fn genesis_rejects_empty_alloc_and_classical_rejects_pq_genesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let val_key = format!(
+        "0x{}",
+        hex::encode(axion_crypto::ed25519_pubkey_from_seed(&[9u8; 32]))
+    );
+    let empty_alloc = dir.path().join("empty_alloc.json");
+    std::fs::write(
+        &empty_alloc,
+        format!(
+            r#"{{
+  "version": 1,
+  "chain_id": "axion-test-1",
+  "evm_chain_id": 713715,
+  "genesis_time": "2026-01-01T00:00:00Z",
+  "initial_height": 1,
+  "block_gas_limit": 100000000,
+  "epoch": {{ "max_gas": 25000000 }},
+  "validators": [{{ "validator_key": "{val_key}" }}],
+  "evm_alloc": {{}}
+}}"#
+        ),
+    )
+    .unwrap();
+    let out = axion()
+        .args(["genesis", "validate", empty_alloc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+
+    let pq_genesis = dir.path().join("pq_genesis.json");
+    std::fs::write(&pq_genesis, minimal_genesis_json(true)).unwrap();
+    let pq_out = axion()
+        .args(["genesis", "validate", pq_genesis.to_str().unwrap()])
+        .output()
+        .unwrap();
+    #[cfg(not(feature = "pq"))]
+    {
+        assert_eq!(pq_out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&pq_out.stderr).contains(PQ_ERR));
+    }
+    #[cfg(feature = "pq")]
+    {
+        assert!(
+            pq_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pq_out.stderr)
+        );
+    }
 }

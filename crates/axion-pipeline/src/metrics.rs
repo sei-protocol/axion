@@ -195,7 +195,7 @@ impl Lap {
     }
 }
 
-/// Pipeline stages observed into `axion_follow_stage_latency_seconds`.
+/// Pipeline stages observed into `axion_stage_latency_seconds`.
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub enum Stage {
@@ -266,7 +266,7 @@ impl Latency {
 
     #[cfg(test)]
     fn rows(&self) -> String {
-        let name = "axion_follow_latency_seconds";
+        let name = "axion_latency_seconds";
         let mut out = format!(
             "# HELP {name} Seconds from creating each lane block to reaching each pipeline stage of its road.\n\
              # TYPE {name} histogram\n"
@@ -651,7 +651,7 @@ impl Metrics {
         let mut out = String::new();
         for (name, kind, help, value) in rows {
             out += &format!(
-                "# HELP axion_follow_{name} {help}\n# TYPE axion_follow_{name} {kind}\naxion_follow_{name} {value}\n"
+                "# HELP axion_{name} {help}\n# TYPE axion_{name} {kind}\naxion_{name} {value}\n"
             );
         }
         out += &self.latency_rows();
@@ -684,7 +684,7 @@ impl Metrics {
     /// Block latency by stage (`receive`, `execute`, `certify`) and monotonic
     /// receive-to-execute latency.
     fn latency_rows(&self) -> String {
-        let name = "axion_follow_latency_seconds";
+        let name = "axion_latency_seconds";
         let mut out = format!(
             "# HELP {name} Seconds from creating each lane block to reaching each pipeline stage of its road.\n\
              # TYPE {name} histogram\n"
@@ -695,7 +695,7 @@ impl Metrics {
             .append_series(&mut out, name, "execute");
         self.certify_latency
             .append_series(&mut out, name, "certify");
-        let r2e = "axion_follow_receive_to_execute_seconds";
+        let r2e = "axion_receive_to_execute_seconds";
         out += &format!(
             "# HELP {r2e} Seconds from receiving a road's lane blocks to executing it.\n\
              # TYPE {r2e} histogram\n"
@@ -706,7 +706,7 @@ impl Metrics {
 
     /// Per-road duration histograms for each pipeline stage.
     fn stage_latency_rows(&self) -> String {
-        let name = "axion_follow_stage_latency_seconds";
+        let name = "axion_stage_latency_seconds";
         let mut out = format!(
             "# HELP {name} Duration of each pipeline stage (per road; per batch for record; per save for save).\n\
              # TYPE {name} histogram\n"
@@ -726,14 +726,14 @@ impl Metrics {
     /// Executed transactions and recorded receipts broken down by EVM status.
     fn tx_status_rows(&self) -> String {
         format!(
-            "# HELP axion_follow_txs_by_status_total Executed transactions by EVM receipt status.\n\
-             # TYPE axion_follow_txs_by_status_total counter\n\
-             axion_follow_txs_by_status_total{{status=\"success\"}} {}\n\
-             axion_follow_txs_by_status_total{{status=\"reverted\"}} {}\n\
-             # HELP axion_follow_receipts_written_total Receipts written to the history store by EVM status.\n\
-             # TYPE axion_follow_receipts_written_total counter\n\
-             axion_follow_receipts_written_total{{status=\"success\"}} {}\n\
-             axion_follow_receipts_written_total{{status=\"reverted\"}} {}\n",
+            "# HELP axion_txs_by_status_total Executed transactions by EVM receipt status.\n\
+             # TYPE axion_txs_by_status_total counter\n\
+             axion_txs_by_status_total{{status=\"success\"}} {}\n\
+             axion_txs_by_status_total{{status=\"reverted\"}} {}\n\
+             # HELP axion_receipts_written_total Receipts written to the history store by EVM status.\n\
+             # TYPE axion_receipts_written_total counter\n\
+             axion_receipts_written_total{{status=\"success\"}} {}\n\
+             axion_receipts_written_total{{status=\"reverted\"}} {}\n",
             self.txs_by_status[0].load(Relaxed),
             self.txs_by_status[1].load(Relaxed),
             self.receipts_written[0].load(Relaxed),
@@ -744,11 +744,11 @@ impl Metrics {
     /// The admitted senders a road's decode took, and those dropped first.
     fn sender_rows(&self) -> String {
         format!(
-            "# HELP axion_follow_admitted_senders_total Senders of admitted transactions, \
+            "# HELP axion_admitted_senders_total Senders of admitted transactions, \
              by whether a road's decode took them or they were dropped first.\n\
-             # TYPE axion_follow_admitted_senders_total counter\n\
-             axion_follow_admitted_senders_total{{outcome=\"taken\"}} {}\n\
-             axion_follow_admitted_senders_total{{outcome=\"dropped\"}} {}\n",
+             # TYPE axion_admitted_senders_total counter\n\
+             axion_admitted_senders_total{{outcome=\"taken\"}} {}\n\
+             axion_admitted_senders_total{{outcome=\"dropped\"}} {}\n",
             axion_admission::METRICS.senders_taken.load(Relaxed),
             axion_admission::METRICS.senders_dropped.load(Relaxed),
         )
@@ -770,22 +770,22 @@ impl Metrics {
             ("record", "input", &self.record_input_wait_nanos),
         ];
         let mut out = String::from(
-            "# HELP axion_follow_stage_wait_seconds_total Time a pipeline stage waited, \
+            "# HELP axion_stage_wait_seconds_total Time a pipeline stage waited, \
              for its input (a road from consensus, its lane blocks, an AppQC) or for room \
-             downstream.\n# TYPE axion_follow_stage_wait_seconds_total counter\n",
+             downstream.\n# TYPE axion_stage_wait_seconds_total counter\n",
         );
         for (stage, on, nanos) in waits {
             out += &format!(
-                "axion_follow_stage_wait_seconds_total{{stage=\"{stage}\",on=\"{on}\"}} {}\n",
+                "axion_stage_wait_seconds_total{{stage=\"{stage}\",on=\"{on}\"}} {}\n",
                 seconds(nanos)
             );
         }
-        out += "# HELP axion_follow_road_loop_seconds_total Time the loop that executes roads \
+        out += "# HELP axion_road_loop_seconds_total Time the loop that executes roads \
                 one at a time spent in each step; the steps add up to its running time.\n\
-                # TYPE axion_follow_road_loop_seconds_total counter\n";
+                # TYPE axion_road_loop_seconds_total counter\n";
         for (step, label) in STEPS {
             out += &format!(
-                "axion_follow_road_loop_seconds_total{{step=\"{label}\"}} {}\n",
+                "axion_road_loop_seconds_total{{step=\"{label}\"}} {}\n",
                 seconds(&self.step_nanos[step as usize])
             );
         }
@@ -805,12 +805,12 @@ impl Metrics {
                 None => rows.push((label, count)),
             }
         }
-        let mut out = "# HELP axion_follow_txs_rejected_total Transactions roads rejected \
+        let mut out = "# HELP axion_txs_rejected_total Transactions roads rejected \
                        without running them or left out by the canonical order, by reason.\n\
-                       # TYPE axion_follow_txs_rejected_total counter\n"
+                       # TYPE axion_txs_rejected_total counter\n"
             .to_owned();
         for (label, count) in rows {
-            out += &format!("axion_follow_txs_rejected_total{{reason=\"{label}\"}} {count}\n");
+            out += &format!("axion_txs_rejected_total{{reason=\"{label}\"}} {count}\n");
         }
         out
     }
@@ -820,10 +820,10 @@ impl Metrics {
     /// the rules of its road's fork.
     fn dropped_rows(&self) -> String {
         format!(
-            "# HELP axion_follow_txs_dropped_total Transactions roads dropped before ordering \
+            "# HELP axion_txs_dropped_total Transactions roads dropped before ordering \
              the rest, by the stage that dropped them.\n\
-             # TYPE axion_follow_txs_dropped_total counter\n\
-             axion_follow_txs_dropped_total{{stage=\"parse\"}} {}\n",
+             # TYPE axion_txs_dropped_total counter\n\
+             axion_txs_dropped_total{{stage=\"parse\"}} {}\n",
             self.dropped.load(Relaxed)
         )
     }
@@ -838,21 +838,21 @@ impl Metrics {
             return String::new();
         }
         let mut out = String::from(
-            "# HELP axion_follow_disk_bytes Bytes a store holds on disk.\n\
-             # TYPE axion_follow_disk_bytes gauge\n",
+            "# HELP axion_disk_bytes Bytes a store holds on disk.\n\
+             # TYPE axion_disk_bytes gauge\n",
         );
         for (store, bytes) in disk.iter() {
-            out += &format!("axion_follow_disk_bytes{{store=\"{store}\"}} {bytes}\n");
+            out += &format!("axion_disk_bytes{{store=\"{store}\"}} {bytes}\n");
         }
         let size = axion_storage::METRICS.disk_size.load(Relaxed);
         if size > 0 {
             out += &format!(
-                "# HELP axion_follow_disk_free_bytes Bytes free to the follower on the --data volume.\n\
-                 # TYPE axion_follow_disk_free_bytes gauge\n\
-                 axion_follow_disk_free_bytes {}\n\
-                 # HELP axion_follow_disk_size_bytes Bytes in all on the --data volume.\n\
-                 # TYPE axion_follow_disk_size_bytes gauge\n\
-                 axion_follow_disk_size_bytes {size}\n",
+                "# HELP axion_disk_free_bytes Bytes free to the follower on the --data volume.\n\
+                 # TYPE axion_disk_free_bytes gauge\n\
+                 axion_disk_free_bytes {}\n\
+                 # HELP axion_disk_size_bytes Bytes in all on the --data volume.\n\
+                 # TYPE axion_disk_size_bytes gauge\n\
+                 axion_disk_size_bytes {size}\n",
                 axion_storage::METRICS.disk_free.load(Relaxed),
             );
         }
@@ -864,11 +864,11 @@ impl Metrics {
         let cpus = crate::cpus::budget();
         let tokio = Handle::try_current().map_or(0, |h| h.metrics().num_workers());
         let mut out = format!(
-            "# HELP axion_follow_cpus CPUs the process sizes its pools from: \
+            "# HELP axion_cpus CPUs the process sizes its pools from: \
              AXION_CPUS, else the fewer of its affinity and its cgroup's CPU quota.\n\
-             # TYPE axion_follow_cpus gauge\naxion_follow_cpus {cpus}\n\
-             # HELP axion_follow_threads Threads in each pool.\n\
-             # TYPE axion_follow_threads gauge\n"
+             # TYPE axion_cpus gauge\naxion_cpus {cpus}\n\
+             # HELP axion_threads Threads in each pool.\n\
+             # TYPE axion_threads gauge\n"
         );
         for (pool, threads) in [
             ("exec", rayon::current_num_threads()),
@@ -876,21 +876,21 @@ impl Metrics {
             ("recover", self.recover_threads.load(Relaxed) as usize),
             ("tokio", tokio),
         ] {
-            out += &format!("axion_follow_threads{{pool=\"{pool}\"}} {threads}\n");
+            out += &format!("axion_threads{{pool=\"{pool}\"}} {threads}\n");
         }
-        out += "# HELP axion_follow_thread_cpu_seconds_total CPU time the process's threads \
+        out += "# HELP axion_thread_cpu_seconds_total CPU time the process's threads \
                  have run, by pool.\n\
-                 # TYPE axion_follow_thread_cpu_seconds_total counter\n";
+                 # TYPE axion_thread_cpu_seconds_total counter\n";
         let seconds = self
             .thread_cpu
             .sample(std::path::Path::new("/proc/self/task"));
         for (pool, seconds) in POOLS.iter().zip(seconds) {
-            out += &format!("axion_follow_thread_cpu_seconds_total{{pool=\"{pool}\"}} {seconds}\n");
+            out += &format!("axion_thread_cpu_seconds_total{{pool=\"{pool}\"}} {seconds}\n");
         }
         for (name, help, value) in process() {
             out += &format!(
-                "# HELP axion_follow_process_{name} {help}\n\
-                 # TYPE axion_follow_process_{name} gauge\naxion_follow_process_{name} {value}\n"
+                "# HELP axion_process_{name} {help}\n\
+                 # TYPE axion_process_{name} gauge\naxion_process_{name} {value}\n"
             );
         }
         out
@@ -940,30 +940,29 @@ fn recovery_rows() -> String {
         (Path::Rpc, "rpc"),
     ];
     let mut out = String::from(
-        "# HELP axion_follow_recoveries_total Transaction senders recovered, by path.\n\
-         # TYPE axion_follow_recoveries_total counter\n",
+        "# HELP axion_recoveries_total Transaction senders recovered, by path.\n\
+         # TYPE axion_recoveries_total counter\n",
     );
     for (path, label) in PATHS {
         let count = RECOVERED[path as usize].count.load(Relaxed);
-        out += &format!("axion_follow_recoveries_total{{path=\"{label}\"}} {count}\n");
+        out += &format!("axion_recoveries_total{{path=\"{label}\"}} {count}\n");
     }
-    out +=
-        "# HELP axion_follow_recover_seconds_total Time recovering transaction senders, by path.\n\
-            # TYPE axion_follow_recover_seconds_total counter\n";
+    out += "# HELP axion_recover_seconds_total Time recovering transaction senders, by path.\n\
+            # TYPE axion_recover_seconds_total counter\n";
     for (path, label) in PATHS {
         let seconds = RECOVERED[path as usize].nanos.load(Relaxed) as f64 / 1e9;
-        out += &format!("axion_follow_recover_seconds_total{{path=\"{label}\"}} {seconds}\n");
+        out += &format!("axion_recover_seconds_total{{path=\"{label}\"}} {seconds}\n");
     }
     #[cfg(feature = "pq")]
     {
         let (verifies, nanos) = axion_pq_auth::auth::verified_so_far();
         out += &format!(
-            "# HELP axion_follow_pq_verifies_total SIP-5 account signatures verified.\n\
-         # TYPE axion_follow_pq_verifies_total counter\n\
-         axion_follow_pq_verifies_total {verifies}\n\
-         # HELP axion_follow_pq_verify_seconds_total Time verifying SIP-5 account signatures.\n\
-         # TYPE axion_follow_pq_verify_seconds_total counter\n\
-         axion_follow_pq_verify_seconds_total {}\n",
+            "# HELP axion_pq_verifies_total SIP-5 account signatures verified.\n\
+         # TYPE axion_pq_verifies_total counter\n\
+         axion_pq_verifies_total {verifies}\n\
+         # HELP axion_pq_verify_seconds_total Time verifying SIP-5 account signatures.\n\
+         # TYPE axion_pq_verify_seconds_total counter\n\
+         axion_pq_verify_seconds_total {}\n",
             nanos as f64 / 1e9
         );
     }
@@ -978,32 +977,29 @@ fn rpc_rows(calls: &axion_rpc::Calls) -> String {
         .filter(|(_, c)| c.calls.load(Relaxed) > 0)
         .collect();
     let mut out = format!(
-        "# HELP axion_follow_rpc_in_flight RPC calls started and not yet answered.\n\
-         # TYPE axion_follow_rpc_in_flight gauge\n\
-         axion_follow_rpc_in_flight {}\n\
-         # HELP axion_follow_rpc_subscriptions RPC subscriptions open.\n\
-         # TYPE axion_follow_rpc_subscriptions gauge\n\
-         axion_follow_rpc_subscriptions {}\n\
-         # HELP axion_follow_rpc_connections_limit HTTP requests and WebSocket connections the RPC serves at once.\n\
-         # TYPE axion_follow_rpc_connections_limit gauge\n\
-         axion_follow_rpc_connections_limit {}\n\
-         # HELP axion_follow_rpc_connections HTTP requests and WebSocket connections the RPC is serving, against its limit.\n\
-         # TYPE axion_follow_rpc_connections gauge\n",
+        "# HELP axion_rpc_in_flight RPC calls started and not yet answered.\n\
+         # TYPE axion_rpc_in_flight gauge\n\
+         axion_rpc_in_flight {}\n\
+         # HELP axion_rpc_subscriptions RPC subscriptions open.\n\
+         # TYPE axion_rpc_subscriptions gauge\n\
+         axion_rpc_subscriptions {}\n\
+         # HELP axion_rpc_connections_limit HTTP requests and WebSocket connections the RPC serves at once.\n\
+         # TYPE axion_rpc_connections_limit gauge\n\
+         axion_rpc_connections_limit {}\n\
+         # HELP axion_rpc_connections HTTP requests and WebSocket connections the RPC is serving, against its limit.\n\
+         # TYPE axion_rpc_connections gauge\n",
         calls.in_flight(),
         calls.subscriptions(),
         axion_rpc::MAX_CONNECTIONS,
     );
     // Unknown until the first call, rather than read as none.
     if let Some(connections) = calls.connections() {
-        out += &format!("axion_follow_rpc_connections {connections}\n");
+        out += &format!("axion_rpc_connections {connections}\n");
     }
     let mut series = |name: &str, help: &str, value: &dyn Fn(&axion_rpc::Count) -> f64| {
-        out += &format!("# HELP axion_follow_{name} {help}\n# TYPE axion_follow_{name} counter\n");
+        out += &format!("# HELP axion_{name} {help}\n# TYPE axion_{name} counter\n");
         for (method, count) in &called {
-            out += &format!(
-                "axion_follow_{name}{{method=\"{method}\"}} {}\n",
-                value(count)
-            );
+            out += &format!("axion_{name}{{method=\"{method}\"}} {}\n", value(count));
         }
     };
     series("rpc_calls_total", "RPC calls answered, by method.", &|c| {
@@ -1025,9 +1021,9 @@ fn rpc_rows(calls: &axion_rpc::Calls) -> String {
 /// The build and, once the flags are read, the node's role and history.
 fn build_rows(duty: Option<&Duty>) -> String {
     let mut out = format!(
-        "# HELP axion_follow_build_info The build of this binary and the node's role, in its labels.\n\
-         # TYPE axion_follow_build_info gauge\n\
-         axion_follow_build_info{{version=\"{}\",commit=\"{COMMIT}\",role=\"{}\"}} 1\n",
+        "# HELP axion_build_info The build of this binary and the node's role, in its labels.\n\
+         # TYPE axion_build_info gauge\n\
+         axion_build_info{{version=\"{}\",commit=\"{COMMIT}\",role=\"{}\"}} 1\n",
         env!("CARGO_PKG_VERSION"),
         duty.map_or("none", |duty| duty.role),
     );
@@ -1037,9 +1033,9 @@ fn build_rows(duty: Option<&Duty>) -> String {
             roads => roads.to_string(),
         };
         out += &format!(
-            "# HELP axion_follow_history_roads The latest roads the history keeps, +Inf for all.\n\
-             # TYPE axion_follow_history_roads gauge\n\
-             axion_follow_history_roads {roads}\n"
+            "# HELP axion_history_roads The latest roads the history keeps, +Inf for all.\n\
+             # TYPE axion_history_roads gauge\n\
+             axion_history_roads {roads}\n"
         );
     }
     out
@@ -1048,19 +1044,19 @@ fn build_rows(duty: Option<&Duty>) -> String {
 /// What the RPC's log queries have scanned, and those it refused.
 fn log_rows(logs: &axion_rpc::Logs) -> String {
     format!(
-        "# HELP axion_follow_rpc_log_blocks_total Blocks the RPC scanned for logs.\n\
-         # TYPE axion_follow_rpc_log_blocks_total counter\n\
-         axion_follow_rpc_log_blocks_total {}\n\
-         # HELP axion_follow_rpc_logs_examined_total Logs the RPC checked against a filter.\n\
-         # TYPE axion_follow_rpc_logs_examined_total counter\n\
-         axion_follow_rpc_logs_examined_total {}\n\
-         # HELP axion_follow_rpc_logs_matched_total Logs that matched a filter.\n\
-         # TYPE axion_follow_rpc_logs_matched_total counter\n\
-         axion_follow_rpc_logs_matched_total {}\n\
-         # HELP axion_follow_rpc_log_refusals_total Log queries refused, by the limit they passed.\n\
-         # TYPE axion_follow_rpc_log_refusals_total counter\n\
-         axion_follow_rpc_log_refusals_total{{limit=\"blocks\"}} {}\n\
-         axion_follow_rpc_log_refusals_total{{limit=\"logs\"}} {}\n",
+        "# HELP axion_rpc_log_blocks_total Blocks the RPC scanned for logs.\n\
+         # TYPE axion_rpc_log_blocks_total counter\n\
+         axion_rpc_log_blocks_total {}\n\
+         # HELP axion_rpc_logs_examined_total Logs the RPC checked against a filter.\n\
+         # TYPE axion_rpc_logs_examined_total counter\n\
+         axion_rpc_logs_examined_total {}\n\
+         # HELP axion_rpc_logs_matched_total Logs that matched a filter.\n\
+         # TYPE axion_rpc_logs_matched_total counter\n\
+         axion_rpc_logs_matched_total {}\n\
+         # HELP axion_rpc_log_refusals_total Log queries refused, by the limit they passed.\n\
+         # TYPE axion_rpc_log_refusals_total counter\n\
+         axion_rpc_log_refusals_total{{limit=\"blocks\"}} {}\n\
+         axion_rpc_log_refusals_total{{limit=\"logs\"}} {}\n",
         logs.blocks.load(Relaxed),
         logs.examined.load(Relaxed),
         logs.matched.load(Relaxed),
@@ -1072,12 +1068,12 @@ fn log_rows(logs: &axion_rpc::Logs) -> String {
 fn recorder_rows(recorder: &Recorder) -> String {
     let (waiting, failed) = recorder.status();
     format!(
-        "# HELP axion_follow_record_queue Roads waiting for the recorder to write them.\n\
-         # TYPE axion_follow_record_queue gauge\n\
-         axion_follow_record_queue {waiting}\n\
-         # HELP axion_follow_record_failed Whether recording into the history failed.\n\
-         # TYPE axion_follow_record_failed gauge\n\
-         axion_follow_record_failed {}\n",
+        "# HELP axion_record_queue Roads waiting for the recorder to write them.\n\
+         # TYPE axion_record_queue gauge\n\
+         axion_record_queue {waiting}\n\
+         # HELP axion_record_failed Whether recording into the history failed.\n\
+         # TYPE axion_record_failed gauge\n\
+         axion_record_failed {}\n",
         u8::from(failed)
     )
 }
@@ -1312,26 +1308,26 @@ fn render_duration_histogram(
 /// Block-STM parallel execution counters and per-road rerun depth histogram.
 fn blockstm_rows() -> String {
     let mut out = String::from(
-        "# HELP axion_follow_blockstm_roads_total Roads executed by Block-STM outcome.\n\
-         # TYPE axion_follow_blockstm_roads_total counter\n",
+        "# HELP axion_blockstm_roads_total Roads executed by Block-STM outcome.\n\
+         # TYPE axion_blockstm_roads_total counter\n",
     );
     for (outcome, label) in RoadOutcome::ALL {
         let count = BLOCKSTM.roads[outcome as usize].load(Relaxed);
-        out += &format!("axion_follow_blockstm_roads_total{{outcome=\"{label}\"}} {count}\n");
+        out += &format!("axion_blockstm_roads_total{{outcome=\"{label}\"}} {count}\n");
     }
     out += &format!(
-        "# HELP axion_follow_blockstm_reruns_total Speculative transaction validation aborts in Block-STM.\n\
-         # TYPE axion_follow_blockstm_reruns_total counter\n\
-         axion_follow_blockstm_reruns_total {}\n",
+        "# HELP axion_blockstm_reruns_total Speculative transaction validation aborts in Block-STM.\n\
+         # TYPE axion_blockstm_reruns_total counter\n\
+         axion_blockstm_reruns_total {}\n",
         BLOCKSTM.reruns.load(Relaxed),
     );
-    out += "# HELP axion_follow_blockstm_conflicts_total Block-STM validation conflicts by state kind.\n\
-            # TYPE axion_follow_blockstm_conflicts_total counter\n";
+    out += "# HELP axion_blockstm_conflicts_total Block-STM validation conflicts by state kind.\n\
+            # TYPE axion_blockstm_conflicts_total counter\n";
     for (kind, label) in ConflictKind::ALL {
         let count = BLOCKSTM.conflicts[kind as usize].load(Relaxed);
-        out += &format!("axion_follow_blockstm_conflicts_total{{kind=\"{label}\"}} {count}\n");
+        out += &format!("axion_blockstm_conflicts_total{{kind=\"{label}\"}} {count}\n");
     }
-    let name = "axion_follow_blockstm_rerun_depth";
+    let name = "axion_blockstm_rerun_depth";
     out += &format!(
         "# HELP {name} Validation aborts (reruns) per Block-STM attempted road.\n\
          # TYPE {name} histogram\n"
@@ -1786,10 +1782,8 @@ mod tests {
             (2, 2, 3, 3, 4)
         );
         let labels = r#"{resource="blocks",stage="execute"}"#;
-        assert!(rows.contains(&format!("axion_follow_latency_seconds_count{labels} 4\n")));
-        assert!(rows.contains(&format!(
-            "axion_follow_latency_seconds_sum{labels} 199.251\n"
-        )));
+        assert!(rows.contains(&format!("axion_latency_seconds_count{labels} 4\n")));
+        assert!(rows.contains(&format!("axion_latency_seconds_sum{labels} 199.251\n")));
     }
 
     #[test]
@@ -2020,22 +2014,19 @@ mod tests {
     fn exports_the_build() {
         let row = |role: &str| {
             format!(
-                "axion_follow_build_info{{version=\"{}\",commit=\"{}\",role=\"{role}\"}} 1\n",
+                "axion_build_info{{version=\"{}\",commit=\"{}\",role=\"{role}\"}} 1\n",
                 env!("CARGO_PKG_VERSION"),
                 option_env!("GIT_SHA").unwrap_or("unknown"),
             )
         };
         let rendered = METRICS.render();
         assert!(rendered.contains(&row("none")), "{rendered}");
-        assert!(
-            !rendered.contains("axion_follow_history_roads"),
-            "{rendered}"
-        );
+        assert!(!rendered.contains("axion_history_roads"), "{rendered}");
         for (role, history, roads) in [("rpc", 1_024, "1024"), ("archive", u64::MAX, "+Inf")] {
             let rows = build_rows(Some(&Duty { role, history }));
             assert!(rows.contains(&row(role)), "{rows}");
             assert!(
-                rows.ends_with(&format!("axion_follow_history_roads {roads}\n")),
+                rows.ends_with(&format!("axion_history_roads {roads}\n")),
                 "{rows}"
             );
         }
@@ -2051,8 +2042,8 @@ mod tests {
         assert!(saving() - before >= 2_000_000);
         let rendered = METRICS.render();
         for row in [
-            "axion_follow_road_loop_seconds_total{step=\"save\"} ",
-            "axion_follow_stage_wait_seconds_total{stage=\"decode\",on=\"blocks\"} ",
+            "axion_road_loop_seconds_total{step=\"save\"} ",
+            "axion_stage_wait_seconds_total{stage=\"decode\",on=\"blocks\"} ",
         ] {
             assert!(rendered.contains(row), "{rendered}");
         }
@@ -2077,18 +2068,18 @@ mod tests {
         assert_eq!(rows.matches("nonce_too_low").count(), 1);
         m.dropped.fetch_add(3, Relaxed);
         let rows = m.dropped_rows();
-        assert!(rows.contains("axion_follow_txs_dropped_total{stage=\"parse\"} 3\n"));
+        assert!(rows.contains("axion_txs_dropped_total{stage=\"parse\"} 3\n"));
     }
 
     #[test]
     fn exports_recoveries_by_path() {
         let rendered = METRICS.render();
         for row in [
-            "axion_follow_recoveries_total{path=\"admission\"} ",
-            "axion_follow_recoveries_total{path=\"follow\"} ",
-            "axion_follow_recoveries_total{path=\"block\"} ",
-            "axion_follow_recoveries_total{path=\"rpc\"} ",
-            "axion_follow_recover_seconds_total{path=\"follow\"} ",
+            "axion_recoveries_total{path=\"admission\"} ",
+            "axion_recoveries_total{path=\"follow\"} ",
+            "axion_recoveries_total{path=\"block\"} ",
+            "axion_recoveries_total{path=\"rpc\"} ",
+            "axion_recover_seconds_total{path=\"follow\"} ",
         ] {
             assert!(rendered.contains(row), "{row}");
         }
@@ -2105,20 +2096,20 @@ mod tests {
         }
         let rows = rpc_rows(&calls);
         for row in [
-            "axion_follow_rpc_calls_total{method=\"eth_call\"} 2\n",
-            "axion_follow_rpc_errors_total{method=\"eth_call\"} 1\n",
-            "axion_follow_rpc_seconds_total{method=\"eth_call\"} 1.5\n",
-            "axion_follow_rpc_calls_total{method=\"other\"} 2\n",
+            "axion_rpc_calls_total{method=\"eth_call\"} 2\n",
+            "axion_rpc_errors_total{method=\"eth_call\"} 1\n",
+            "axion_rpc_seconds_total{method=\"eth_call\"} 1.5\n",
+            "axion_rpc_calls_total{method=\"other\"} 2\n",
         ] {
             assert!(rows.contains(row), "{row} in {rows}");
         }
         assert!(!rows.contains("eth_chainId"), "{rows}");
-        assert!(!rows.contains("\naxion_follow_rpc_connections "), "{rows}");
+        assert!(!rows.contains("\naxion_rpc_connections "), "{rows}");
         for row in [
-            "axion_follow_rpc_in_flight 0\n",
-            "axion_follow_rpc_subscriptions 0\n",
+            "axion_rpc_in_flight 0\n",
+            "axion_rpc_subscriptions 0\n",
             &format!(
-                "axion_follow_rpc_connections_limit {}\n",
+                "axion_rpc_connections_limit {}\n",
                 axion_rpc::MAX_CONNECTIONS
             ),
         ] {
@@ -2130,11 +2121,11 @@ mod tests {
     fn exports_log_scans_and_refusals() {
         let rows = log_rows(&axion_rpc::LOGS);
         for row in [
-            "axion_follow_rpc_log_blocks_total ",
-            "axion_follow_rpc_logs_examined_total ",
-            "axion_follow_rpc_logs_matched_total ",
-            "axion_follow_rpc_log_refusals_total{limit=\"blocks\"} ",
-            "axion_follow_rpc_log_refusals_total{limit=\"logs\"} ",
+            "axion_rpc_log_blocks_total ",
+            "axion_rpc_logs_examined_total ",
+            "axion_rpc_logs_matched_total ",
+            "axion_rpc_log_refusals_total{limit=\"blocks\"} ",
+            "axion_rpc_log_refusals_total{limit=\"logs\"} ",
         ] {
             assert!(rows.contains(row), "{row} in {rows}");
         }
@@ -2144,8 +2135,8 @@ mod tests {
     fn exports_admitted_senders_by_outcome() {
         let rendered = METRICS.render();
         for row in [
-            "axion_follow_admitted_senders_total{outcome=\"taken\"} ",
-            "axion_follow_admitted_senders_total{outcome=\"dropped\"} ",
+            "axion_admitted_senders_total{outcome=\"taken\"} ",
+            "axion_admitted_senders_total{outcome=\"dropped\"} ",
         ] {
             assert!(rendered.contains(row), "{row}");
         }
@@ -2157,18 +2148,15 @@ mod tests {
         let cpus = crate::cpus::budget();
         let exec = rayon::current_num_threads();
         for row in [
-            format!("axion_follow_cpus {cpus}\n"),
-            format!("axion_follow_threads{{pool=\"exec\"}} {exec}\n"),
+            format!("axion_cpus {cpus}\n"),
+            format!("axion_threads{{pool=\"exec\"}} {exec}\n"),
             // Outside a runtime there are no tokio workers.
-            "axion_follow_threads{pool=\"tokio\"} 0\n".into(),
+            "axion_threads{pool=\"tokio\"} 0\n".into(),
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }
         for (name, _, _) in process() {
-            assert!(
-                rows.contains(&format!("axion_follow_process_{name} ")),
-                "{rows}"
-            );
+            assert!(rows.contains(&format!("axion_process_{name} ")), "{rows}");
         }
         #[cfg(target_os = "linux")]
         assert_eq!(process().len(), 4);
@@ -2200,32 +2188,32 @@ mod tests {
 
         let rendered = m.render();
         for expected in [
-            "axion_follow_latency_seconds_count{resource=\"blocks\",stage=\"receive\"} 1\n",
-            "axion_follow_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} 1\n",
-            "axion_follow_latency_seconds_count{resource=\"blocks\",stage=\"certify\"} 1\n",
-            "axion_follow_receive_to_execute_seconds_count 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"decode\"} 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"plan\"} 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"seal\"} 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"apply\"} 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"commit\"} 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"execute\"} 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"save\"} 1\n",
-            "axion_follow_stage_latency_seconds_count{stage=\"record\"} 1\n",
-            "axion_follow_txs_by_status_total{status=\"success\"} 7\n",
-            "axion_follow_txs_by_status_total{status=\"reverted\"} 2\n",
-            "axion_follow_receipts_written_total{status=\"success\"} 7\n",
-            "axion_follow_receipts_written_total{status=\"reverted\"} 2\n",
-            "axion_follow_tx_bytes_total 1024\n",
-            "axion_follow_save_queue 1\n",
-            "axion_follow_blockstm_roads_total{outcome=\"parallel\"} ",
-            "axion_follow_blockstm_roads_total{outcome=\"fallback\"} ",
-            "axion_follow_blockstm_roads_total{outcome=\"sequential\"} ",
-            "axion_follow_blockstm_reruns_total ",
-            "axion_follow_blockstm_conflicts_total{kind=\"account\"} ",
-            "axion_follow_blockstm_conflicts_total{kind=\"slot\"} ",
-            "axion_follow_blockstm_rerun_depth_bucket{le=\"0\"} ",
-            "axion_follow_blockstm_rerun_depth_count ",
+            "axion_latency_seconds_count{resource=\"blocks\",stage=\"receive\"} 1\n",
+            "axion_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} 1\n",
+            "axion_latency_seconds_count{resource=\"blocks\",stage=\"certify\"} 1\n",
+            "axion_receive_to_execute_seconds_count 1\n",
+            "axion_stage_latency_seconds_count{stage=\"decode\"} 1\n",
+            "axion_stage_latency_seconds_count{stage=\"plan\"} 1\n",
+            "axion_stage_latency_seconds_count{stage=\"seal\"} 1\n",
+            "axion_stage_latency_seconds_count{stage=\"apply\"} 1\n",
+            "axion_stage_latency_seconds_count{stage=\"commit\"} 1\n",
+            "axion_stage_latency_seconds_count{stage=\"execute\"} 1\n",
+            "axion_stage_latency_seconds_count{stage=\"save\"} 1\n",
+            "axion_stage_latency_seconds_count{stage=\"record\"} 1\n",
+            "axion_txs_by_status_total{status=\"success\"} 7\n",
+            "axion_txs_by_status_total{status=\"reverted\"} 2\n",
+            "axion_receipts_written_total{status=\"success\"} 7\n",
+            "axion_receipts_written_total{status=\"reverted\"} 2\n",
+            "axion_tx_bytes_total 1024\n",
+            "axion_save_queue 1\n",
+            "axion_blockstm_roads_total{outcome=\"parallel\"} ",
+            "axion_blockstm_roads_total{outcome=\"fallback\"} ",
+            "axion_blockstm_roads_total{outcome=\"sequential\"} ",
+            "axion_blockstm_reruns_total ",
+            "axion_blockstm_conflicts_total{kind=\"account\"} ",
+            "axion_blockstm_conflicts_total{kind=\"slot\"} ",
+            "axion_blockstm_rerun_depth_bucket{le=\"0\"} ",
+            "axion_blockstm_rerun_depth_count ",
         ] {
             assert!(rendered.contains(expected), "missing {expected}");
         }

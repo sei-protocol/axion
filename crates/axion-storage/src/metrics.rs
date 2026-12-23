@@ -1,5 +1,5 @@
 //! Atomic storage and disk-usage counters exported by `axion-pipeline`'s
-//! Prometheus listener under the `axion_follow_*` metric names.
+//! Prometheus listener under the `axion_*` metric names.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;

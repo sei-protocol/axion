@@ -86,29 +86,38 @@ fn dump(dir: &Path) {
     }
 }
 
-/// A follower of `dir`, whose stdout lines arrive on the receiver.
+/// Runs `axion snapshot import` (when `app_hash` is `Some`) or `axion node`
+/// (when `None`), returning its child handle and stdout line receiver.
 fn follow(
     dir: &Path,
     store: &str,
     app_hash: Option<u8>,
     stop_at: Option<&str>,
 ) -> (Child, mpsc::Receiver<String>) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_axion-follow"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_axion"));
     command
-        .arg(dir.join("autobahn.json"))
-        .arg("--genesis")
-        .arg(dir.join("genesis.json"))
-        .args(["--store", store, "--data"])
-        .arg(dir.join("data"))
+        .arg("--config")
+        .arg(dir.join("axion.toml"))
         .env_remove("AXION_FOLLOW_STOP_AT")
         .env_remove("RUST_LOG")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Some(byte) = app_hash {
         command
-            .arg("--import")
+            .args(["snapshot", "import"])
             .arg(dir.join("dump"))
-            .args(["--app-hash", &hex::encode([byte; 32])]);
+            .args(["--app-hash", &hex::encode([byte; 32])])
+            .arg("--genesis")
+            .arg(dir.join("genesis.json"))
+            .args(["--store", store, "--data"])
+            .arg(dir.join("data"));
+    } else {
+        command
+            .args(["node", "--role", "rpc"])
+            .arg("--genesis")
+            .arg(dir.join("genesis.json"))
+            .args(["--store", store, "--data"])
+            .arg(dir.join("data"));
     }
     if let Some(step) = stop_at {
         command.env("AXION_FOLLOW_STOP_AT", step);
@@ -166,17 +175,25 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
                 env::temp_dir().join(format!("axion-kill-{store}-{step}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             dump(&dir.join("dump"));
-            let key = |prefix: &str| format!("{prefix}{}", hex::encode([1; 32]));
+            let pub_hex = hex::encode([1; 32]);
             let funded = format!("0x{}", hex::encode([1; 20]));
             let balance = format!("{:#x}", U256::from_be_bytes([1; 32]));
-            let config = serde_json::json!({"evm_chain_id": 713_715, "evm_alloc": {funded: balance}, "validators": [{
-                "validator_key": key("validator:ed25519:public:"),
-                "node_key": key("node:ed25519:public:"),
-                "address": "127.0.0.1:1",
-            }]});
-            fs::write(dir.join("autobahn.json"), config.to_string()).unwrap();
-            let genesis = serde_json::json!({"consensus_params": {"block": {"max_gas": GAS}}});
+            let genesis = serde_json::json!({
+                "version": 1,
+                "chain_id": "axion-import-kill",
+                "evm_chain_id": 713_715,
+                "genesis_time": "2026-01-01T00:00:00Z",
+                "initial_height": 1,
+                "block_gas_limit": GAS.parse::<u64>().unwrap(),
+                "epoch": {"max_gas": GAS.parse::<u64>().unwrap()},
+                "validators": [{"validator_key": format!("0x{pub_hex}")}],
+                "evm_alloc": {funded: {"balance": balance}},
+            });
             fs::write(dir.join("genesis.json"), genesis.to_string()).unwrap();
+            let toml = format!(
+                "[[p2p.peers]]\nvalidator_key = \"{pub_hex}\"\nnode_key = \"{pub_hex}\"\naddress = \"127.0.0.1:1\"\n"
+            );
+            fs::write(dir.join("axion.toml"), toml).unwrap();
 
             let (child, lines) = follow(&dir, store, Some(5), Some(step));
             assert!(wait_for(&lines, "stopped at").is_some(), "{store} {step}");
@@ -190,17 +207,25 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
             } else {
                 assert_eq!(line, None, "{store} {step}: followed an unfinished import");
                 assert!(!child.wait_with_output().unwrap().status.success());
-            }
 
-            for _ in 0..2 {
-                let (child, lines) = follow(&dir, store, Some(5), None);
+                // Finishing the interrupted import succeeds and writes the tip.
+                let (mut child, _) = follow(&dir, store, Some(5), None);
+                assert!(child.wait().unwrap().success(), "{store} {step}");
+
+                let (child, lines) = follow(&dir, store, None, None);
                 let line = wait_for(&lines, "resuming");
                 assert!(resumed_at(line, &resumed), "{store} {step}");
                 killed(child);
             }
-            let (child, lines) = follow(&dir, store, Some(6), None);
-            assert_eq!(wait_for(&lines, "resuming"), None, "{store} {step}");
-            assert!(!child.wait_with_output().unwrap().status.success());
+
+            // Re-importing into an already-initialized data dir is refused (both same and mismatched hash).
+            for app_hash in [5u8, 6u8] {
+                let (mut child, _) = follow(&dir, store, Some(app_hash), None);
+                assert!(
+                    !child.wait().unwrap().success(),
+                    "{store} {step} hash={app_hash}"
+                );
+            }
             fs::remove_dir_all(&dir).unwrap();
         }
     }

@@ -2,9 +2,9 @@
 //! configuration and drives it open-loop with classical or SIP-5
 //! transactions, measuring what the chain includes.
 //!
-//! `axion-pqload net` writes `autobahn.json`, `genesis.json` and each node's
-//! keys. `axion-pqload run` sends one workload at stepped rates and writes
-//! what it measured as JSON.
+//! `axion-pqload net` writes native `genesis.json`, `axion.toml`, and each
+//! node's PKCS#8 PEM keys. `axion-pqload run` sends one workload at stepped
+//! rates and writes what it measured as JSON.
 
 mod net;
 mod run;
@@ -19,17 +19,175 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use axion_pq::account::Key;
 use axion_pq_auth::tx::{Fees, PqAuthTx};
 use axion_pq_auth::{ML_DSA_44, ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
+use clap::{Args, Parser, Subcommand};
 use k256::ecdsa::SigningKey;
 
-const USAGE: &str = "usage: axion-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa44|mldsa65|mldsa87|shake192f] [--fallback-epoch N]\n\
-                     \x20                      [--account-seed SEED --account-shards N]\n\
-                     \x20      axion-pqload net --format chart --dir DIR --validators N --chain-id ID --evm-chain-id N [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] [--consensus classical|mldsa44|mldsa65|mldsa87|shake192f] [--fallback-epoch N] [--funders N] [--funder-balance HEX] [--seed HEX]\n\
-                     \x20      axion-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
-                     \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
-                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
-                     \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
-                     \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
-                     net defaults to mldsa65. run uses the scheme saved by net; older directories require --auth.";
+const USAGE: &str = "run `axion-pqload --help` for usage";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "axion-pqload",
+    version,
+    about = "Post-quantum network generator and open-loop load runner for Axion"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Generate native genesis.json, axion.toml, and PKCS#8 PEM keys for a network.
+    Net(NetArgs),
+    /// Drive a running network with stepped open-loop workloads and record JSON results.
+    Run(RunArgs),
+}
+
+#[derive(Debug, Args)]
+struct NetArgs {
+    /// Output directory for generated network files.
+    #[arg(long)]
+    dir: String,
+    /// Number of validators.
+    #[arg(long)]
+    validators: String,
+    /// Number of funded load accounts (local format).
+    #[arg(long)]
+    accounts: Option<String>,
+    /// Output format (omit for local devnet, or "chart" for Helm values).
+    #[arg(long)]
+    format: Option<String>,
+    /// Chain ID (required with --format chart).
+    #[arg(long)]
+    chain_id: Option<String>,
+    /// EVM chain ID (required with --format chart).
+    #[arg(long)]
+    evm_chain_id: Option<String>,
+    /// Account auth scheme: classical, mldsa44, mldsa65, mldsa87, shake192f.
+    #[arg(long)]
+    auth: Option<String>,
+    /// Consensus committee scheme: classical, mldsa44, mldsa65, mldsa87, shake192f.
+    #[arg(long)]
+    consensus: Option<String>,
+    /// Base port for local network nodes.
+    #[arg(long)]
+    base_port: Option<String>,
+    /// Fallback epoch for PQ transition.
+    #[arg(long)]
+    fallback_epoch: Option<String>,
+    /// Account derivation seed (for sei-load compatibility).
+    #[arg(long)]
+    account_seed: Option<String>,
+    /// Number of account shards (with --account-seed).
+    #[arg(long)]
+    account_shards: Option<String>,
+    /// Number of chart funder accounts (--format chart).
+    #[arg(long)]
+    funders: Option<String>,
+    /// Hex balance per chart funder (--format chart).
+    #[arg(long)]
+    funder_balance: Option<String>,
+    /// Deterministic hex seed (--format chart).
+    #[arg(long)]
+    seed: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Network directory written by `axion-pqload net`.
+    #[arg(long)]
+    dir: String,
+    /// Workload: noop, erc20, or clob.
+    #[arg(long)]
+    workload: String,
+    /// Account auth scheme override (defaults to the network's saved scheme).
+    #[arg(long)]
+    auth: Option<String>,
+    /// Comma-separated target send rates (tx/s).
+    #[arg(long)]
+    rates: String,
+    /// First account index to use.
+    #[arg(long)]
+    first_account: String,
+    /// Number of accounts to drive.
+    #[arg(long)]
+    accounts: String,
+    /// Duration of each rate step in seconds.
+    #[arg(long)]
+    step_secs: String,
+    /// Output JSON results file path.
+    #[arg(long)]
+    out: String,
+    /// Optional PID file for node process metrics.
+    #[arg(long)]
+    pids: Option<String>,
+    /// Optional directory of pre-signed transactions.
+    #[arg(long)]
+    presigned: Option<String>,
+    /// Percentage of each step sent by maker accounts.
+    #[arg(long)]
+    maker_share: Option<String>,
+    /// Send rate per maker account (tx/s).
+    #[arg(long)]
+    maker_rate: Option<String>,
+    /// Batch signing window in milliseconds for maker accounts.
+    #[arg(long)]
+    batch_ms: Option<String>,
+}
+
+impl NetArgs {
+    fn to_map(&self) -> HashMap<&'static str, &str> {
+        let mut m = HashMap::new();
+        m.insert("dir", self.dir.as_str());
+        m.insert("validators", self.validators.as_str());
+        for (k, v) in [
+            ("accounts", &self.accounts),
+            ("format", &self.format),
+            ("chain-id", &self.chain_id),
+            ("evm-chain-id", &self.evm_chain_id),
+            ("auth", &self.auth),
+            ("consensus", &self.consensus),
+            ("base-port", &self.base_port),
+            ("fallback-epoch", &self.fallback_epoch),
+            ("account-seed", &self.account_seed),
+            ("account-shards", &self.account_shards),
+            ("funders", &self.funders),
+            ("funder-balance", &self.funder_balance),
+            ("seed", &self.seed),
+        ] {
+            if let Some(val) = v.as_deref() {
+                m.insert(k, val);
+            }
+        }
+        m
+    }
+}
+
+impl RunArgs {
+    fn to_map(&self) -> HashMap<&'static str, &str> {
+        let mut m = HashMap::new();
+        m.insert("dir", self.dir.as_str());
+        m.insert("workload", self.workload.as_str());
+        m.insert("rates", self.rates.as_str());
+        m.insert("first-account", self.first_account.as_str());
+        m.insert("accounts", self.accounts.as_str());
+        m.insert("step-secs", self.step_secs.as_str());
+        m.insert("out", self.out.as_str());
+        for (k, v) in [
+            ("auth", &self.auth),
+            ("pids", &self.pids),
+            ("presigned", &self.presigned),
+            ("maker-share", &self.maker_share),
+            ("maker-rate", &self.maker_rate),
+            ("batch-ms", &self.batch_ms),
+        ] {
+            if let Some(val) = v.as_deref() {
+                m.insert(k, val);
+            }
+        }
+        m
+    }
+}
 
 pub const CHAIN_ID: u64 = 713_799;
 
@@ -205,25 +363,11 @@ pub fn tx_hash(raw: &[u8]) -> B256 {
     keccak256(raw)
 }
 
-/// The value of each `--flag value` pair in `args`.
-fn flags(args: &[String]) -> Option<HashMap<&str, &str>> {
-    let mut flags = HashMap::new();
-    for pair in args.chunks(2) {
-        let [flag, value] = pair else { return None };
-        flags.insert(flag.strip_prefix("--")?, value.as_str());
-    }
-    Some(flags)
-}
-
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let ran = match (
-        args.first().map(String::as_str),
-        flags(args.get(1..).unwrap_or_default()),
-    ) {
-        (Some("net"), Some(flags)) => net::write(&flags),
-        (Some("run"), Some(flags)) => run::run(&flags),
-        _ => Err(USAGE.into()),
+    let cli = Cli::parse();
+    let ran = match cli.cmd {
+        Command::Net(args) => net::write(&args.to_map()),
+        Command::Run(args) => run::run(&args.to_map()),
     };
     match ran {
         Ok(()) => ExitCode::SUCCESS,

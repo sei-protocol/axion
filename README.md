@@ -2,7 +2,7 @@
 
 🌌 **A high-performance, post-quantum implementation of Sei Giga, written in Rust.**
 
-Axion is a second, independent client for Sei's EVM-only Giga protocol. One binary, `axion-follow`, runs as a validator that helps produce the chain, or as a follower that checks it and serves the Ethereum JSON-RPC API. It takes part in [Autobahn](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) consensus with [sei-chain](https://github.com/sei-protocol/sei-chain)'s validators on the same wire, executes the same blocks and must reach the same app hash on every road.
+Axion is a second, independent client for Sei's EVM-only Giga protocol. One binary, `axion`, runs as a validator (`axion node --role validator`) that helps produce the chain, or as a follower (`axion node --role rpc|archive`) that checks it and serves the Ethereum JSON-RPC API, along with subcommands for keys, config, genesis, offline DB maintenance, snapshots, status, and a single-node devnet. It takes part in [Autobahn](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) consensus with [sei-chain](https://github.com/sei-protocol/sei-chain)'s validators on the same wire, executes the same blocks and must reach the same app hash on every road.
 
 Three goals shape it:
 
@@ -82,7 +82,7 @@ SIP-5's initial profile is ML-DSA-44. Axion also implements ML-DSA-65, ML-DSA-87
 You need Rust 1.100 or newer and OpenSSL 3. Build the node, then start four validators on your machine:
 
 ```sh
-cargo build --release -p axion-follow
+cargo build --release -p axion-follow --bin axion
 scripts/localnet.sh
 ```
 
@@ -107,26 +107,22 @@ rm -r localnet
 A follower executes each road and checks its app hash against the one the committee signed. To follow the local network:
 
 ```sh
-(cd localnet && ../target/release/axion-follow autobahn.json --genesis genesis.json --data follower \
+(cd localnet && ../target/release/axion --config axion.toml node --role rpc \
+  --genesis genesis.json --data follower \
   --rpc 127.0.0.1:8545 --metrics 127.0.0.1:9464)
 ```
 
-For a live Giga network, use that network's `autobahn.json` and genesis file. See [Configuration](docs/configuration.md) for flags, node roles, Docker and metrics.
+For a live Giga network, use that network's `axion.toml` and `genesis.json`. See [Configuration](docs/configuration.md) for subcommands, `axion.toml`, node roles, Docker and metrics.
 
 ### Try contracts on a single node
 
-`axion-node` is a smaller devnet with one node and no consensus. Stop the follower first, because both use port 8545.
+`axion dev` runs a single-node devnet with no consensus. Stop any follower first, because both use port 8545.
 
 ```sh
-cat > devnet-genesis.json <<'JSON'
-{"chain_id": 713714, "gas_limit": 30000000, "alloc": [
-  {"address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266", "balance": "1000000000000000000000"}
-]}
-JSON
-cargo run --release -p axion-node -- --genesis devnet-genesis.json --data devnet-data --block-time 500
+./target/release/axion dev --block-time 500
 ```
 
-It serves JSON-RPC over HTTP on `127.0.0.1:8545` and WebSocket on `127.0.0.1:8546`.
+It serves JSON-RPC over HTTP and WebSocket on `127.0.0.1:8545` (and `127.0.0.1:8546`). Pass `--genesis <file>` to override the built-in devnet genesis or `--data <dir>` for persistent state.
 
 ## Contributing
 

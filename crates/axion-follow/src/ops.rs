@@ -430,12 +430,10 @@ pub(crate) fn run_status(opts: StatusOpts) -> Result<ExitCode, CliErr> {
         let mut roads_total: Option<u64> = None;
         let mut txs_total: Option<u64> = None;
         if let Ok((200, body)) = http_get(&opts.metrics, "/metrics", timeout).await {
-            next_road = parse_metric_u64(&body, &["axion_next_road", "axion_follow_next_road"]);
-            checked_road =
-                parse_metric_u64(&body, &["axion_checked_road", "axion_follow_checked_road"]);
-            roads_total =
-                parse_metric_u64(&body, &["axion_roads_total", "axion_follow_roads_total"]);
-            txs_total = parse_metric_u64(&body, &["axion_txs_total", "axion_follow_txs_total"]);
+            next_road = parse_metric_u64(&body, &["axion_next_road"]);
+            checked_road = parse_metric_u64(&body, &["axion_checked_road"]);
+            roads_total = parse_metric_u64(&body, &["axion_roads_total"]);
+            txs_total = parse_metric_u64(&body, &["axion_txs_total"]);
         }
 
         let mut rpc_chain_id: Option<String> = None;

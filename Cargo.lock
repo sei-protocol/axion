@@ -1229,6 +1229,7 @@ dependencies = [
  "axion-p2p",
  "axion-pq",
  "axion-pq-auth",
+ "clap",
  "hex",
  "jsonrpsee",
  "k256 0.13.4",

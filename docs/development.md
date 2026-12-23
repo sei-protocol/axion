@@ -4,7 +4,7 @@
 
 | Crate | What it does |
 | --- | --- |
-| `axion-follow` | The thin node binary: `main`, CLI, startup, and committee validator wiring. |
+| `axion-follow` | The `axion` CLI binary: clap subcommands, `axion.toml` config, startup, offline utilities, and committee validator wiring. |
 | `axion-pipeline` | The road pipeline: peer road sync, bounded decoding, execution/sealing, AppQC checking, checkpointing, snapshots, state sync, RPC chain serving, and Prometheus metrics. |
 | `axion-admission` | Transaction admission, sender-recovery caching, and mempool submission against published head state. |
 | `axion-storage` | Durable state and block history storage behind `State`, `History`, and `Store` (redb, sharded changelog, FlatKV import, disk accounting). |

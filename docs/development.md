@@ -29,7 +29,7 @@
 | `axion-slh` | Multi-threaded SLH-DSA-SHAKE signing (feature `pq`). |
 | `axion-node` | The single-node devnet. |
 | `axion-conformance` | Runs the protocol conformance tests. |
-| [PQ benchmark tools](../tools/) | `axion-pqload` and `axion-pqscale` (results in [docs/pq-scale.md](pq-scale.md)). |
+| [PQ benchmark tools](../tools/) | `axion-pqload` and `axion-pqscale`. |
 | [Parity harness](../parity/README.md) | Compares Axion with sei-chain. |
 | [Fuzz targets](../fuzz/Cargo.toml) | Fuzz targets, in a separate workspace. |
 

@@ -69,13 +69,13 @@ Axion covers post-quantum cryptography across accounts, validators and peer link
 | Accounts | An existing address binds an ML-DSA key and keeps its balance, nonce, code and contracts. After a cutoff set by governance, a bound account sends only with that key. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md) (final) |
 | Batching | One signature covers 2 to 16 consecutive transactions from one sender. Each keeps its own nonce, fees and receipt. | [SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md) (draft) |
 | Validators | An offline SLH-DSA root key certifies the hot keys that sign consensus messages. The committee can switch schemes at an epoch boundary. | Axion's own design |
-| Peer links | Mutually authenticated TLS 1.3 with ML-KEM-1024 and ML-DSA keys, on separate sockets for control, bulk and sync traffic. | [SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md) (draft) |
+| Peer links | Optional mutually authenticated TLS 1.3 with ML-KEM-1024 and ML-DSA keys (`AXION_TRANSPORT=tls`, off by default), on separate sockets for control, bulk and sync traffic. | [SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md) (draft) |
 
 SIP-5's initial profile is ML-DSA-44. Axion also implements ML-DSA-65, ML-DSA-87 and SLH-DSA-SHAKE-192f, which SIP-5 does not specify as account schemes.
 
 **Why batching matters.** An ML-DSA-44 signature is 2,420 bytes, against 65 for secp256k1. On 40 ML-DSA-44 validators, an unbatched native transfer cost 102,236 gas, so the 2 Ggas road gas limit capped throughput at ~80k transfers/s with roads 97% full. Batching 16 transfers under one signature cut that to ~27.1k gas each and raised sustained throughput to ~265k.
 
-[Post-quantum operations](docs/pq-operations.md) covers building, running and upgrading a post-quantum network. The [PQ scaling report](docs/pq-scale.md) measures batching by scheme and batch size.
+[Post-quantum operations](docs/pq-operations.md) covers building, running and upgrading a post-quantum network.
 
 ## Quick start
 

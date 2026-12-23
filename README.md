@@ -53,7 +53,7 @@ Where sei-chain's Giga network differs from the protocol, Axion copies it in a c
 
 ### Measured
 
-Native EVM transfers included per second, at the highest rate each run sustained under [sei-load](https://github.com/sei-protocol/sei-load).
+Native EVM transfers included per second, at the highest rate each run sustained.
 
 | Validators | Signatures | Transfers/s |
 | --- | --- | --- |

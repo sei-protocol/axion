@@ -107,6 +107,29 @@ impl SigAlg {
     }
 }
 
+static ON: OnceLock<bool> = OnceLock::new();
+static ALG: OnceLock<SigAlg> = OnceLock::new();
+
+/// Configures process-wide P2P TLS transport and signature algorithm from
+/// parsed config before any connection is opened.
+pub fn init(tls_enabled: bool, alg: SigAlg) -> std::result::Result<(), String> {
+    let _ = ON.set(tls_enabled);
+    if ON.get() != Some(&tls_enabled) {
+        return Err(format!(
+            "TLS transport already initialized as {}",
+            ON.get().copied().unwrap_or_default()
+        ));
+    }
+    let _ = ALG.set(alg);
+    if ALG.get() != Some(&alg) {
+        return Err(format!(
+            "TLS signature algorithm already initialized as {:?}",
+            ALG.get()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether this process's peer connections run over TLS: `AXION_TRANSPORT`
 /// is `tls`. Every node of a network must agree.
 ///
@@ -115,7 +138,6 @@ impl SigAlg {
 /// When `AXION_TRANSPORT` is set to anything else, which would otherwise
 /// leave the node on a transport its peers do not speak.
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("AXION_TRANSPORT").as_deref() {
         Ok("tls") => true,
         Ok("") | Err(std::env::VarError::NotPresent) => false,
@@ -130,7 +152,6 @@ pub fn enabled() -> bool {
 ///
 /// When `AXION_TLS_SIG_ALG` is set to an unknown algorithm name.
 pub fn sig_alg() -> SigAlg {
-    static ALG: OnceLock<SigAlg> = OnceLock::new();
     *ALG.get_or_init(|| match std::env::var("AXION_TLS_SIG_ALG").as_deref() {
         Ok("") | Err(std::env::VarError::NotPresent) => SigAlg::MlDsa87,
         Ok(raw) => SigAlg::parse(raw).unwrap_or_else(|| {

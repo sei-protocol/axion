@@ -5,6 +5,7 @@
 
 use std::io::Result;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -14,7 +15,8 @@ use axion_giga::autobahn_params::AutobahnParams;
 use axion_giga::block::Network;
 use axion_giga::cursor::{CURSOR_STORE, GENESIS_ALLOC_KEY};
 use axion_giga::epochs::{ConsensusParams, EpochParams};
-use axion_p2p::verify::Committee;
+use axion_giga::genesis::Genesis as NativeGenesis;
+use axion_p2p::verify::{Committee, Member};
 use axion_state_layout::flat;
 
 use crate::failure::invalid;
@@ -129,6 +131,66 @@ pub fn epoch_params(
         params,
         weights,
     }
+}
+
+/// Builds the genesis committee from a validated native [`NativeGenesis`].
+/// Every genesis validator has weight 1 and `joined = 0`.
+pub fn committee(genesis: &NativeGenesis) -> Result<Committee> {
+    let members = genesis
+        .validators
+        .iter()
+        .map(|v| Member {
+            key: v.validator_key,
+            joined: 0,
+            weight: 1,
+        })
+        .collect();
+    Committee::new(members).map_err(invalid)
+}
+
+/// Builds [`Network`], genesis [`Committee`], and genesis [`Alloc`] from a
+/// validated native [`NativeGenesis`].
+pub fn network_from_genesis(
+    genesis: &NativeGenesis,
+    first_road: u64,
+    release_names: &str,
+    skip_upgrades: Vec<u64>,
+    test_upgrades: bool,
+) -> Result<(Network, Committee, Arc<Alloc>)> {
+    let committee = committee(genesis)?;
+    let mut network = Network::giga_testnet_0(genesis.block_gas_limit);
+    network.evm.chain_id = genesis.evm_chain_id;
+    #[cfg(feature = "pq")]
+    {
+        network.evm.h_batch = genesis.pq.as_ref().and_then(|pq| pq.h_batch);
+    }
+    network.initial_height = Some(genesis.initial_height);
+    let alloc = Arc::new(genesis.evm_alloc.clone());
+    network.alloc = Some(alloc.clone());
+    network.missing_account_balance = None;
+    network.governance = genesis
+        .build_governance(release_names, skip_upgrades, test_upgrades)
+        .map_err(invalid)?
+        .map(|gov| {
+            #[cfg(feature = "pq")]
+            let gov = if axion_p2p::hot::enabled() {
+                gov.without_validator_creation()
+            } else {
+                gov
+            };
+            Arc::new(gov)
+        });
+    network.epochs = Some(Arc::new(epoch_params(
+        first_road,
+        genesis.epoch,
+        &committee,
+    )));
+    Ok((network, committee, alloc))
+}
+
+/// Canonical deterministic genesis fingerprint (`SHA-256("axion-genesis-v1" || ...)`).
+pub fn genesis_fingerprint(genesis: &NativeGenesis) -> [u8; 32] {
+    genesis.hash()
 }
 
 /// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
@@ -251,5 +313,42 @@ mod tests {
         for bad in [json!({}), json!({"chain_id": ""}), json!({"chain_id": 1})] {
             assert_eq!(id(bad.clone()), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn builds_network_committee_and_fingerprint_from_native_genesis() {
+        let doc = r#"{
+            "version": 1,
+            "chain_id": "axion-test-1",
+            "evm_chain_id": 1328,
+            "genesis_time": "2026-01-01T00:00:00Z",
+            "initial_height": 1,
+            "block_gas_limit": 50000000,
+            "epoch": { "max_gas": 40000000 },
+            "validators": [{
+                "validator_key": "0x0101010101010101010101010101010101010101010101010101010101010101"
+            }],
+            "evm_alloc": {
+                "0x0000000000000000000000000000000000000001": {
+                    "balance": "0xde0b6b3a7640000"
+                }
+            }
+        }"#;
+        let native = NativeGenesis::from_bytes(doc.as_bytes()).unwrap();
+        let (network, comm, alloc) = network_from_genesis(
+            &native,
+            1,
+            axion_giga::governance::RELEASE_NAMES,
+            vec![],
+            false,
+        )
+        .unwrap();
+        assert_eq!(network.gas_limit, 50_000_000);
+        assert_eq!(network.evm.chain_id, 1328);
+        assert_eq!(network.initial_height, Some(1));
+        assert_eq!(comm.members().len(), 1);
+        assert_eq!(comm.members()[0].key, [1u8; 32]);
+        assert_eq!(alloc.accounts.len(), 1);
+        assert_eq!(genesis_fingerprint(&native), native.hash());
     }
 }

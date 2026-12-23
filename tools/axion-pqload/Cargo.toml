@@ -11,7 +11,7 @@ pq = [
     "dep:alloy-consensus",
     "dep:alloy-eips",
     "dep:alloy-primitives",
-    "dep:base64",
+    "dep:axion-crypto",
     "dep:hex",
     "dep:jsonrpsee",
     "dep:k256",
@@ -30,7 +30,7 @@ pq = [
 alloy-consensus = { optional = true, workspace = true }
 alloy-eips = { optional = true, workspace = true }
 alloy-primitives = { optional = true, workspace = true }
-base64 = { optional = true, version = "=0.22.1" }
+axion-crypto = { optional = true, path = "../../crates/axion-crypto" }
 hex = { optional = true, workspace = true }
 jsonrpsee = { optional = true, workspace = true, features = ["http-client"] }
 k256 = { optional = true, workspace = true }
@@ -49,6 +49,8 @@ tokio = { optional = true, workspace = true }
 workspace = true
 
 [dev-dependencies]
+axion-follow = { path = "../../crates/axion-follow", features = ["pq"] }
+axion-giga = { path = "../../crates/axion-giga", features = ["pq"] }
 tempfile = "=3.27.0"
 
 [[bin]]

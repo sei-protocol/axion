@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use alloy_primitives::U256;
 use axion_executor::FlatState;
 use axion_giga::autobahn::Alloc;
 use axion_giga::autobahn_params::AutobahnParams;
@@ -148,6 +149,46 @@ pub fn committee(genesis: &NativeGenesis) -> Result<Committee> {
     Committee::new(members).map_err(invalid)
 }
 
+fn registry_slot(alloc: &Alloc) -> impl Fn(U256) -> U256 + '_ {
+    let registry = alloc
+        .accounts
+        .iter()
+        .find(|(address, _)| *address == axion_executor::REGISTRY)
+        .map(|(_, account)| &account.storage[..])
+        .unwrap_or_default();
+    move |slot| {
+        registry
+            .binary_search_by_key(&slot, |&(key, _)| key)
+            .map_or(U256::ZERO, |index| registry[index].1)
+    }
+}
+
+#[cfg(not(feature = "pq"))]
+fn check_genesis_registry(alloc: &Alloc) -> Result<()> {
+    let slot = registry_slot(alloc);
+    let params = axion_executor::RegistryParameterWords::read(|key| {
+        Ok::<_, std::convert::Infallible>(slot(key))
+    })
+    .unwrap();
+    if params.active() {
+        return Err(invalid("SIP-5 genesis requires --features pq"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pq")]
+fn check_genesis_registry(alloc: &Alloc, pq_committee: bool) -> Result<()> {
+    use axion_pq_auth::state::Params;
+
+    let slot = registry_slot(alloc);
+    let params = Params::read(|key| -> Result<_> { Ok(slot(key)) })?;
+    match (params != Params::inactive(), pq_committee) {
+        (true, false) => Err(invalid("Axion PQ genesis requires a PQ committee")),
+        (false, true) => Err(invalid("Axion PQ genesis requires registry parameters")),
+        _ => Ok(()),
+    }
+}
+
 /// Builds [`Network`], genesis [`Committee`], and genesis [`Alloc`] from a
 /// validated native [`NativeGenesis`].
 pub fn network_from_genesis(
@@ -157,6 +198,16 @@ pub fn network_from_genesis(
     skip_upgrades: Vec<u64>,
     test_upgrades: bool,
 ) -> Result<(Network, Committee, Arc<Alloc>)> {
+    #[cfg(feature = "pq")]
+    let pq_committee = genesis
+        .pq
+        .as_ref()
+        .is_some_and(|pq| !pq.consensus_schedule.is_empty());
+    #[cfg(feature = "pq")]
+    check_genesis_registry(&genesis.evm_alloc, pq_committee)?;
+    #[cfg(not(feature = "pq"))]
+    check_genesis_registry(&genesis.evm_alloc)?;
+
     let committee = committee(genesis)?;
     let mut network = Network::giga_testnet_0(genesis.block_gas_limit);
     network.evm.chain_id = genesis.evm_chain_id;
@@ -173,7 +224,7 @@ pub fn network_from_genesis(
         .map_err(invalid)?
         .map(|gov| {
             #[cfg(feature = "pq")]
-            let gov = if axion_p2p::hot::enabled() {
+            let gov = if pq_committee {
                 gov.without_validator_creation()
             } else {
                 gov
@@ -350,5 +401,48 @@ mod tests {
         assert_eq!(comm.members()[0].key, [1u8; 32]);
         assert_eq!(alloc.accounts.len(), 1);
         assert_eq!(genesis_fingerprint(&native), native.hash());
+    }
+
+    #[test]
+    fn rejects_mismatched_pq_registry_in_native_genesis() {
+        let registry = format!("0x{}", hex::encode(axion_executor::REGISTRY));
+        let doc = format!(
+            r#"{{
+            "version": 1,
+            "chain_id": "axion-test-1",
+            "evm_chain_id": 1328,
+            "genesis_time": "2026-01-01T00:00:00Z",
+            "initial_height": 1,
+            "block_gas_limit": 50000000,
+            "epoch": {{ "max_gas": 40000000 }},
+            "validators": [{{
+                "validator_key": "0x0101010101010101010101010101010101010101010101010101010101010101"
+            }}],
+            "evm_alloc": {{
+                "0x0000000000000000000000000000000000000001": {{
+                    "balance": "0x1"
+                }},
+                "{registry}": {{
+                    "storage": {{
+                        "0x0000000000000000000000000000000000000000000000000000000000000007": "0x0000000000000000000000000000000000000000000000000000000000000001"
+                    }}
+                }}
+            }}
+        }}"#
+        );
+        let native = NativeGenesis::from_bytes(doc.as_bytes()).unwrap();
+        let err = network_from_genesis(
+            &native,
+            1,
+            axion_giga::governance::RELEASE_NAMES,
+            vec![],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("PQ") || err.contains("SIP-5"),
+            "unexpected error: {err}"
+        );
     }
 }

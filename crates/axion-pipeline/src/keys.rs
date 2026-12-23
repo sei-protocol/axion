@@ -133,23 +133,25 @@ pub fn load_hot_certs_dir(dir: &Path) -> Result<Vec<Vec<u8>>> {
         }
         let raw = fs::read(&path)?;
         if let Ok(text) = std::str::from_utf8(&raw) {
-            let lines: Vec<&str> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .collect();
-            if !lines.is_empty()
-                && lines.iter().all(|l| {
-                    let h = l.strip_prefix("0x").unwrap_or(l);
-                    !h.is_empty() && h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-            {
-                for l in lines {
-                    let h = l.strip_prefix("0x").unwrap_or(l);
-                    out.push(hex::decode(h).map_err(invalid)?);
+            for (line_no, raw_line) in text.lines().enumerate() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
                 }
-                continue;
+                let h = line.strip_prefix("0x").unwrap_or(line);
+                if h.is_empty() || h.len() % 2 != 0 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid(format!(
+                        "{}:{}: invalid hex hot-key certificate",
+                        path.display(),
+                        line_no + 1
+                    )));
+                }
+                out.push(
+                    hex::decode(h)
+                        .map_err(|e| invalid(format!("{}:{}: {e}", path.display(), line_no + 1)))?,
+                );
             }
+            continue;
         }
         out.push(raw);
     }
@@ -318,5 +320,10 @@ mod tests {
             certs,
             vec![vec![1, 2, 3], vec![4, 5], vec![0xff, 0x00, 0xaa]]
         );
+
+        let bad = dir.path().join("03-bad.cert");
+        fs::write(&bad, "0102\nnot-hex\n").unwrap();
+        let err = load_hot_certs_dir(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("03-bad.cert"), "expected path in error: {err}");
     }
 }

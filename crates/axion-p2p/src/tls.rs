@@ -113,6 +113,18 @@ static ALG: OnceLock<SigAlg> = OnceLock::new();
 /// Configures process-wide P2P TLS transport and signature algorithm from
 /// parsed config before any connection is opened.
 pub fn init(tls_enabled: bool, alg: SigAlg) -> std::result::Result<(), String> {
+    if let Some(&prev) = ON.get() {
+        if prev != tls_enabled {
+            return Err(format!("TLS transport already initialized as {prev}"));
+        }
+    }
+    if let Some(&prev) = ALG.get() {
+        if prev != alg {
+            return Err(format!(
+                "TLS signature algorithm already initialized as {prev:?}"
+            ));
+        }
+    }
     let _ = ON.set(tls_enabled);
     if ON.get() != Some(&tls_enabled) {
         return Err(format!(

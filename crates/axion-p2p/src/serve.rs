@@ -9,7 +9,7 @@ use std::io::{Error, Result};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 use crate::autobahn::{
@@ -72,33 +72,37 @@ pub fn is_refused(e: &Error) -> bool {
     e.get_ref().is_some_and(|e| e.is::<Refused>())
 }
 
-/// Offers `rpc` to the client again and again, handling each call on a task
-/// of its own. The tasks are aborted once this returns or is dropped.
+/// Offers up to `rpc.concurrent` streams to the client in parallel, handling
+/// each call on its own worker so high-RTT links are not serialised to one
+/// stream offer per RTT. Workers are aborted once this returns or is dropped.
 async fn each<D, F, Fut>(rpc: &Rpc, mux: &Mux, data: &Arc<D>, handle: F) -> Result<()>
 where
     D: Send + Sync + 'static,
-    F: Fn(Stream, Arc<D>) -> Fut,
+    F: Fn(Stream, Arc<D>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let (refuse, mut refused) = mpsc::channel(1);
-    let accept = async {
-        let mut tasks = JoinSet::new();
-        loop {
-            let stream = rpc.serve(mux).await?;
-            while tasks.try_join_next().is_some() {}
-            let (handled, refuse) = (handle(stream, data.clone()), refuse.clone());
-            tasks.spawn(async move {
-                if let Err(e) = handled.await {
+    let rpc = *rpc;
+    let handle = Arc::new(handle);
+    let mut tasks = JoinSet::new();
+    for _ in 0..rpc.concurrent.max(1) {
+        let (mux, data, handle) = (mux.clone(), data.clone(), handle.clone());
+        tasks.spawn(async move {
+            loop {
+                let stream = rpc.serve(&mux).await?;
+                let mut call = JoinSet::new();
+                call.spawn(handle(stream, data.clone()));
+                if let Some(Ok(Err(e))) = call.join_next().await {
                     if is_refused(&e) {
-                        let _ = refuse.try_send(e);
+                        return Err(e);
                     }
                 }
-            });
-        }
-    };
-    tokio::select! {
-        r = accept => r,
-        Some(e) = refused.recv() => Err(e),
+            }
+        });
+    }
+    match tasks.join_next().await {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => Err(Error::other(e)),
+        None => Ok(()),
     }
 }
 
@@ -184,7 +188,7 @@ pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>)
         each(&PING, mux, &v, ping),
         each(&CONSENSUS, mux, &v, move |s, v| consensus(s, v, from)),
         each(&STREAM_LANE_PROPOSALS, mux, &v, lane_proposals),
-        each(&STREAM_LANE_VOTES, mux, &v, |s, v: Arc<V>| {
+        each(&STREAM_LANE_VOTES, mux, &v, move |s, v: Arc<V>| {
             let votes = v.lane_votes();
             feed(s, votes, move |(v, to)| {
                 to.is_none_or(|to| to == from).then_some(v)
@@ -570,5 +574,89 @@ mod tests {
         let s = PING.call(&client).await.unwrap();
         s.send_msg(&PingReq {}).await.unwrap();
         s.recv_msg::<PingResp>().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offers_concurrent_get_block_streams_in_parallel() {
+        // Delay each chunk by 40ms from its own arrival timestamp (80ms RTT).
+        // Opening 10 concurrent GET_BLOCK streams takes ~1 RTT (~80ms) with
+        // parallel workers vs >= 10 RTTs (~800ms) with a serial accept loop.
+        let delay = Duration::from_millis(40);
+        let (a_side, a_wire) = tokio::io::duplex(1 << 20);
+        let (b_side, b_wire) = tokio::io::duplex(1 << 20);
+        let (a_rx, a_tx) = tokio::io::split(a_wire);
+        let (b_rx, b_tx) = tokio::io::split(b_wire);
+        let pipe = |mut r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+                    mut w: tokio::io::WriteHalf<tokio::io::DuplexStream>| {
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx
+                        .send((tokio::time::Instant::now() + delay, buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                while let Some((at, chunk)) = rx.recv().await {
+                    tokio::time::sleep_until(at).await;
+                    if w.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        };
+        pipe(a_rx, b_tx);
+        pipe(b_rx, a_tx);
+        let (a, b) = tokio::join!(SecretConnection::new(a_side), SecretConnection::new(b_side));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (server, client) = (Mux::new(server_config()), Mux::new(client_config()));
+        tokio::spawn({
+            let m = server.clone();
+            async move { m.run(a.reader, a.writer).await }
+        });
+        tokio::spawn({
+            let m = client.clone();
+            async move { m.run(b.reader, b.writer).await }
+        });
+        tokio::spawn(async move { serve(&server, Arc::new(Held)).await });
+
+        let started = tokio::time::Instant::now();
+        let mut opens = JoinSet::new();
+        for _ in 0..GET_BLOCK.concurrent {
+            let client = client.clone();
+            opens.spawn(async move { GET_BLOCK.call(&client).await.unwrap() });
+        }
+        let mut streams = Vec::new();
+        while let Some(s) = opens.join_next().await {
+            streams.push(s.unwrap());
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < delay * GET_BLOCK.concurrent as u32,
+            "opening {} GET_BLOCK streams took {elapsed:?} (expected parallel offers)",
+            GET_BLOCK.concurrent
+        );
+        for s in streams {
+            s.send_msg(&GetBlockReq {
+                pos: Some(LaneBlockPos {
+                    index: Some(1),
+                    offset: Some(0),
+                }),
+            })
+            .await
+            .unwrap();
+            let resp = s.recv_msg::<GetBlockResp>().await.unwrap();
+            assert!(resp.block.is_some());
+        }
     }
 }

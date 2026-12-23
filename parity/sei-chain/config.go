@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
@@ -12,46 +13,73 @@ import (
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/distribution"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/gov"
+	chainparams "github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/params"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
 	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
 	atypes "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/types"
-	"github.com/sei-protocol/sei-chain/sei-tendermint/config"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/crypto/ed25519"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/evmonlyapp"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
+	jsonutil "github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/json"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/types"
 )
 
-type genesisAccount = types.EVMGenesisAccount
+type (
+	genesisAccount    = types.EVMGenesisAccount
+	autobahnValidator = types.AutobahnGenesisValidator
+	evmGovernance     = types.EVMGovernance
+	evmStaking        = types.EVMStaking
+	evmGenesisStake   = types.EVMGenesisStake
+)
 
-// autobahnFile is a fixture autobahn.json: a node's autobahn config with the
-// evm_chain_id and evm_alloc that the node reads from genesis.json.
-type autobahnFile struct {
-	config.AutobahnFileConfig
-	EVMChainID uint64                            `json:"evm_chain_id"`
-	EVMAlloc   map[common.Address]genesisAccount `json:"evm_alloc,omitempty"`
+func newEVMGovernanceParams(p gov.Params) types.EVMGovernanceParams {
+	return types.NewEVMGovernanceParams(p)
 }
 
-func newAutobahnFile(fc config.AutobahnFileConfig, alloc map[common.Address]genesisAccount) *autobahnFile {
-	return &autobahnFile{AutobahnFileConfig: fc, EVMChainID: chainID, EVMAlloc: alloc}
+func newEVMStakingParams(p chainparams.Staking) types.EVMStakingParams {
+	return types.NewEVMStakingParams(p)
 }
 
-// validateAutobahn refuses fc as a node refuses its autobahn config or genesis.
-func validateAutobahn(fc *autobahnFile) error {
-	if err := fc.Validate(); err != nil {
-		return err
+func newAutobahnValidator(name string, i int, voter common.Address, stake evmGenesisStake) autobahnValidator {
+	return autobahnValidator{
+		ValidatorKey: atypes.SecretKeyFromED25519(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/validator/%d", name, i)))).Public(),
+		EVMVoter:     utils.Some(voter),
+		EVMStake:     utils.Some(stake),
 	}
+}
+
+// autobahnFile is a fixture autobahn genesis object.
+type autobahnFile struct {
+	types.AutobahnParams
+	EVMChainID uint64 `json:"evm_chain_id"`
+}
+
+func newAutobahnFile(validators []autobahnValidator, governance utils.Option[evmGovernance], stakingCfg utils.Option[evmStaking], alloc map[common.Address]genesisAccount) *autobahnFile {
+	return &autobahnFile{
+		AutobahnParams: types.AutobahnParams{
+			EVMChainID:    utils.Some(jsonutil.Uint64(chainID)),
+			EVMAlloc:      alloc,
+			Validators:    validators,
+			EVMGovernance: governance,
+			EVMStaking:    stakingCfg,
+		},
+		EVMChainID: chainID,
+	}
+}
+
+// validateAutobahn refuses fc as a node refuses its autobahn genesis.
+func validateAutobahn(fc *autobahnFile) error {
 	if fc.EVMChainID == 0 {
 		return errors.New("evm_chain_id must be set")
+	}
+	fc.AutobahnParams.EVMChainID = utils.Some(jsonutil.Uint64(fc.EVMChainID))
+	if err := fc.AutobahnParams.Validate(); err != nil {
+		return err
 	}
 	if len(fc.EVMAlloc) == 0 {
 		return errors.New("autobahn config sets no evm_alloc")
 	}
 	return nil
-}
-
-func nodeKey(key ed25519.SecretKey) atypes.NodePublicKey {
-	return atypes.NodeSecretKeyFromED25519(key).Public()
 }
 
 // genesisAlloc is sei-tendermint/node's evmGenesisAlloc.

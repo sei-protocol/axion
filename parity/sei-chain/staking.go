@@ -21,12 +21,8 @@ import (
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/gov"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
 	atypes "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/types"
-	"github.com/sei-protocol/sei-chain/sei-tendermint/config"
-	"github.com/sei-protocol/sei-chain/sei-tendermint/crypto/ed25519"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/evmonlyapp"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
-	jsonutil "github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/json"
-	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/tcp"
 )
 
 // stakingBlockSeconds is the time between the blocks of a staking chain.
@@ -142,29 +138,21 @@ func newStakingAccount(name string) stakingAccount {
 // one validator per operator staking stakes[i] SEI, and an evm_alloc paying
 // each operator its stake and 5 SEI more, and each of funded 1000 SEI.
 func stakingConfig(name string, operators []stakingAccount, stakes []int64, funded []stakingAccount) *autobahnFile {
-	fc := config.AutobahnFileConfig{
-		PersistentStateDir: "/tmp/axion-parity",
-		DialInterval:       jsonutil.Duration(10 * time.Second),
-		EVMGovernance:      utils.Some(config.EVMGovernance{Params: config.NewEVMGovernanceParams(gov.DefaultParams())}),
-		EVMStaking:         utils.Some(config.EVMStaking{}),
-	}
+	governance := utils.Some(evmGovernance{Params: newEVMGovernanceParams(gov.DefaultParams())})
+	stakingCfg := utils.Some(evmStaking{})
+	validators := make([]autobahnValidator, 0, len(operators))
 	alloc := map[common.Address]genesisAccount{}
 	for i, op := range operators {
-		host, err := tcp.ParseHostPort(fmt.Sprintf("localhost:%d", 26660+i))
-		if err != nil {
-			panic(err)
-		}
-		fc.Validators = append(fc.Validators, config.AutobahnValidator{
-			ValidatorKey: atypes.SecretKeyFromED25519(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/validator/%d", name, i)))).Public(),
-			NodeKey:      nodeKey(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/node/%d", name, i)))),
-			Address:      host,
-			EVMVoter:     utils.Some(common.BigToAddress(big.NewInt(int64(0xc1 + i)))),
-			EVMStake: utils.Some(config.EVMGenesisStake{
+		validators = append(validators, newAutobahnValidator(
+			name,
+			i,
+			common.BigToAddress(big.NewInt(int64(0xc1+i))),
+			evmGenesisStake{
 				Operator:          op.addr,
 				SelfDelegation:    hexAmount(sei(stakes[i])),
 				MinSelfDelegation: hexAmount(sei(1)),
-			}),
-		})
+			},
+		))
 		alloc[op.addr] = genesisAccount{Balance: utils.Some(hexAmount(sei(stakes[i] + 5)))}
 	}
 	for _, a := range funded {
@@ -199,7 +187,7 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 		},
 	}
 	alloc[common.HexToAddress("0xb0b")] = genesisAccount{Nonce: 2, Balance: utils.Some(hexAmount(new(big.Int)))}
-	return newAutobahnFile(fc, alloc)
+	return newAutobahnFile(validators, governance, stakingCfg, alloc)
 }
 
 // stakingContract is an evm_alloc account with code, a nonce and storage and
@@ -266,10 +254,10 @@ func stakingChain(seed int64, c int) []tcase {
 	case 1:
 		params.MaxVotingPowerRatio = big.NewInt(600_000_000_000_000_000)
 		params.MaxVotingPowerEnforcementThreshold = new(big.Int)
-		fc.EVMStaking = utils.Some(config.EVMStaking{Params: utils.Some(config.NewEVMStakingParams(params))})
+		fc.EVMStaking = utils.Some(evmStaking{Params: utils.Some(newEVMStakingParams(params))})
 	default:
 		params.MaxValidators = uint32(len(operators))
-		fc.EVMStaking = utils.Some(config.EVMStaking{Params: utils.Some(config.NewEVMStakingParams(params))})
+		fc.EVMStaking = utils.Some(evmStaking{Params: utils.Some(newEVMStakingParams(params))})
 	}
 	raw := marshalAutobahn(fc)
 	if _, err := loadAutobahn(string(raw)); err != nil {

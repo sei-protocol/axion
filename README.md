@@ -51,22 +51,20 @@ Where sei-chain's Giga network differs from the protocol, Axion copies it in a c
 - **No garbage collector.** Memory is owned and every queue and cache is bounded, so there are no GC pauses.
 - **Consensus comes first.** Execution, sealing and recovery run at nice 19; under TLS, votes travel on their own socket, so a lost lane-block segment does not hold them back.
 
-### Measured against sei-chain
+### Measured
 
-Same hardware and topology for both clients: 4 validators and 1 follower on 64-vCPU Graviton nodes, loaded by [sei-load](https://github.com/sei-protocol/sei-load). Included transactions per second per validator, at the highest offered rate each client reached. Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58), sei-chain `c81203dc`.
+Native EVM transfers included per second, at the highest rate each run sustained under [sei-load](https://github.com/sei-protocol/sei-load).
 
-| Workload | Axion | sei-chain | Axion PQ, unbatched | Axion PQ, 98% batched |
-| --- | --- | --- | --- | --- |
-| Transfer, no-op | 206.8k | 123.8k | | |
-| ERC20 transfer | 162.4k | 125.1k | | |
-| Native transfer | 122.9k | 125.2k | ~80k | ~265k |
-| CLOB | 41.2k | 11.8k | | |
+| Client | Validators | Signatures | Transfers/s |
+| --- | --- | --- | --- |
+| sei-chain | 4 | secp256k1 | 125.2k |
+| Axion | 4 | secp256k1 | 122.9k |
+| Axion | 40, in 5 regions | ML-DSA-44, one per transaction | ~80k |
+| Axion | 40, in 5 regions | ML-DSA-44, one per 16 transactions | ~265k |
 
-The PQ columns come from a different run: 40 validators in 5 AWS regions on c8i.16xlarge nodes, ML-DSA-44 for accounts and committee and post-quantum TLS between peers, on a build of [`69e5bbb`](https://github.com/sei-protocol/axion/commit/69e5bbb925839762c49cf536b85a81300e3c2085). Only native transfers were measured. Unbatched peaked at 81.7k; batched means every transaction was in a batch of 16 under one signature, sustaining 264k to 268k. The CLOB row is zipfian hot keys in the 4-validator run.
+Classical rows: 64-vCPU Graviton nodes, Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58) against sei-chain `c81203dc`. PQ rows: c8i.16xlarge nodes, ML-DSA-44 accounts and committee, post-quantum TLS, Axion [`69e5bbb`](https://github.com/sei-protocol/axion/commit/69e5bbb925839762c49cf536b85a81300e3c2085).
 
-At 100k transfers a second, Axion's validators used 9.7 cores against sei-chain's 17.4. At 10k no-op transactions a second, inclusion latency p99 was 0.25 s against 1.29 s. On one 8-vCPU machine with no network, Axion executes a median of 80,401 transfers a second.
-
-Axion is not ahead everywhere. Native transfers are level, its follower falls behind before its validators do, and at full load its validators hold more memory for served roads unless `--served-mib` is lowered. The [measurements](docs/ARCHITECTURE.md#measurements) give every caveat.
+At level throughput Axion does the work with less: at 100k transfers a second its validators used 9.7 cores against sei-chain's 17.4. Fully post-quantum and batched, 40 validators across 5 regions still clear twice sei-chain's classical 4-validator rate. The [measurements](docs/ARCHITECTURE.md#measurements) cover the other workloads and every caveat.
 
 ## Post-quantum
 

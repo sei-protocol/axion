@@ -16,7 +16,10 @@ use rayon::ThreadPool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
+use crate::apphash::{
+    bud_hash, bud_payload, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash,
+    Receipt,
+};
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
@@ -475,14 +478,21 @@ pub fn seal(
         .planned
         .receipts
         .iter()
-        .map(|r| Receipt {
-            success: r.status,
-            tx_hash: r.tx_hash,
-            block_index: r.tx_index,
-            gas_used: r.gas_used,
-            logs: &r.logs,
+        .map(|r| {
+            Ok(Receipt {
+                success: r.status,
+                tx_hash: r.tx_hash,
+                gas_used: r.gas_used,
+                tx_type: r.tx_type,
+                from: r.sender,
+                to: r.to,
+                contract_address: r.contract_address,
+                effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
+                    .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))?,
+                logs: &r.logs,
+            })
         })
-        .collect();
+        .collect::<Result<_, ExecuteError>>()?;
     let receipt_hash = receipt_hash(&receipts);
     let app_data = AppHashData {
         chain_id: network.evm.chain_id,

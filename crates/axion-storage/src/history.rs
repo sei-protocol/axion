@@ -45,6 +45,13 @@ pub fn encode(road: &Road) -> Vec<u8> {
         out.extend_from_slice(&r.tx_hash);
         out.extend_from_slice(&r.tx_index.to_be_bytes());
         out.extend_from_slice(&r.sender);
+        match &r.to {
+            Some(address) => {
+                out.push(1);
+                out.extend_from_slice(address);
+            }
+            None => out.push(0),
+        }
         match &r.contract_address {
             Some(address) => {
                 out.push(1);
@@ -74,7 +81,7 @@ pub fn hash_of(bytes: &[u8]) -> Result<[u8; 32]> {
 }
 
 /// The fewest bytes a transaction with its receipt, and a log, encode to.
-const RECEIPT: usize = 4 + 1 + 1 + 8 + 8 + 16 + 256 + 32 + 8 + 20 + 1 + 4;
+const RECEIPT: usize = 4 + 1 + 1 + 8 + 8 + 16 + 256 + 32 + 8 + 20 + 1 + 1 + 4;
 const LOG: usize = 20 + 4 + 4;
 
 pub fn decode(bytes: &[u8]) -> Result<Road> {
@@ -116,6 +123,11 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
         let tx_hash = r.array()?;
         let tx_index = r.u64()?;
         let sender = r.array()?;
+        let to = match r.u8()? {
+            0 => None,
+            1 => Some(r.array()?),
+            _ => return Err("bad recipient address flag".into()),
+        };
         let contract_address = match r.u8()? {
             0 => None,
             1 => Some(r.array()?),
@@ -148,6 +160,7 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
             tx_hash,
             tx_index,
             sender,
+            to,
             contract_address,
         });
     }
@@ -256,6 +269,7 @@ pub mod tests {
             tx_hash: [number as u8 ^ index; 32],
             tx_index: index.into(),
             sender: [index; 20],
+            to: (index == 0).then_some([8; 20]),
             contract_address: (index == 1).then_some([9; 20]),
         };
         let log = Log {
@@ -318,6 +332,7 @@ pub mod tests {
         bare.time_nanos = unix_nanos(bare.timestamp, 0);
         bare.txs = vec![vec![]];
         bare.receipts.truncate(1);
+        bare.receipts[0].to = None;
         bare.receipts[0].logs.clear();
         let mut log = bare.clone();
         log.receipts[0].logs.push(Log {

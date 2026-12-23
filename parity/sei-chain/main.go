@@ -18,6 +18,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/sei-protocol/sei-chain/giga/apphash"
+	"github.com/sei-protocol/sei-chain/giga/apphash/receipthash"
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
 	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
 	abevm "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/evm"
@@ -76,11 +78,13 @@ type slot struct {
 }
 
 type output struct {
-	Valid     bool       `json:"valid"`
-	Error     string     `json:"error,omitempty"`
-	GasUsed   uint64     `json:"gas_used"`
-	PostState []account  `json:"post_state"`
-	Receipts  []*receipt `json:"receipts"`
+	Valid       bool       `json:"valid"`
+	Error       string     `json:"error,omitempty"`
+	GasUsed     uint64     `json:"gas_used"`
+	PostState   []account  `json:"post_state"`
+	Receipts    []*receipt `json:"receipts"`
+	ReceiptHash string     `json:"receipt_hash,omitempty"`
+	AppHash     string     `json:"app_hash,omitempty"`
 }
 
 type receipt struct {
@@ -273,6 +277,7 @@ func run(in input) (*output, error) {
 	slices.SortFunc(o.PostState, func(x, y account) int { return strings.Compare(x.Address, y.Address) })
 	// A rejected transaction is left out of the block: it has no stored
 	// receipt, and the stored index counts only the executed transactions.
+	var hashables []receipthash.HashableReceipt
 	for i, r := range result.Receipts {
 		if result.Txs[i].Rejected {
 			o.Receipts = append(o.Receipts, nil)
@@ -288,7 +293,29 @@ func run(in input) (*output, error) {
 		rec := toReceipt(r, result.Txs[i])
 		rec.TransactionIndex = uint(stored.TransactionIndex)
 		o.Receipts = append(o.Receipts, &rec)
+
+		to := utils.None[common.Address]()
+		if result.Txs[i].To != nil {
+			to = utils.Some(*result.Txs[i].To)
+		}
+		hr, err := receipthash.ConvertEthReceiptToHashableReceipt(r, result.Txs[i].Sender, to)
+		if err != nil {
+			return nil, fmt.Errorf("tx %d: hashable receipt: %w", i, err)
+		}
+		hashables = append(hashables, hr)
 	}
+	rh := receipthash.ComputeReceiptHash(hashables)
+	ah := apphash.NewAppHashData(
+		in.ChainID,
+		in.Context.Number,
+		common.HexToHash(in.Context.ParentHash),
+		common.Hash{},
+		apphash.BUDHash{},
+		rh,
+		common.Hash{},
+	).AppHash()
+	o.ReceiptHash = hexutil.Encode(rh[:])
+	o.AppHash = hexutil.Encode(ah[:])
 	return o, nil
 }
 

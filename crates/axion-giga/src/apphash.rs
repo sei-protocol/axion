@@ -1,14 +1,17 @@
 //! The app hash giga-testnet-0 validators sign in App QCs, as defined by
 //! sei-chain's `giga/apphash` specifications.
 
+use alloy_primitives::U256;
 use axion_executor::Log;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
 
-pub const VERSION: u8 = 1;
-/// Serialized length of `data(S)` (chapter 02 §2.6, version 1).
+pub const VERSION: u8 = 2;
+pub const RECEIPT_VERSION: u8 = 2;
+const BUD_VERSION: u8 = 1;
+/// Serialized length of `data(S)` (chapter 02 §2.6, version 2).
 pub const DATA_LEN: usize = 177;
 
 /// Leaves from which a tree is hashed in parallel.
@@ -28,7 +31,7 @@ pub struct AppHashData {
 }
 
 impl AppHashData {
-    /// Serializes `data(S)` in the 177-byte version-1 format (chapter 02 §2.6).
+    /// Serializes `data(S)` in the 177-byte version-2 format (chapter 02 §2.6).
     pub fn encode(&self) -> [u8; DATA_LEN] {
         let mut out = [0u8; DATA_LEN];
         out[0] = VERSION;
@@ -42,7 +45,7 @@ impl AppHashData {
         out
     }
 
-    /// Parses a 177-byte version-1 `data(S)` buffer (chapter 02 §2.6).
+    /// Parses a 177-byte version-2 `data(S)` buffer (chapter 02 §2.6).
     pub fn decode(bytes: &[u8; DATA_LEN]) -> Result<Self, &'static str> {
         if bytes[0] != VERSION {
             return Err("unsupported app hash data version");
@@ -123,14 +126,37 @@ fn varint(out: &mut Vec<u8>, mut x: u64) {
     out.push(x as u8);
 }
 
+/// Encodes an effective gas price as a 12-byte big-endian unsigned 96-bit
+/// integer (chapter 02 §2.6.2).
+pub fn effective_gas_price_u96(price: U256) -> Result<[u8; 12], &'static str> {
+    if price.bit_len() > 96 {
+        return Err("effective gas price exceeds 96 bits");
+    }
+    let bytes = price.to_be_bytes::<32>();
+    Ok(bytes[20..32].try_into().expect("12 bytes"))
+}
+
+fn opt_address(out: &mut Vec<u8>, address: Option<[u8; 20]>) {
+    match address {
+        Some(addr) => {
+            out.push(1);
+            out.extend_from_slice(&addr);
+        }
+        None => out.push(0),
+    }
+}
+
 /// The receipt of a transaction that consumed a nonce.
 #[derive(Debug, Clone, Copy)]
 pub struct Receipt<'a> {
     pub success: bool,
     pub tx_hash: Hash,
-    /// Position in the block, counting rejected transactions.
-    pub block_index: u64,
     pub gas_used: u64,
+    pub tx_type: u8,
+    pub from: [u8; 20],
+    pub to: Option<[u8; 20]>,
+    pub contract_address: Option<[u8; 20]>,
+    pub effective_gas_price: [u8; 12],
     pub logs: &'a [Log],
 }
 
@@ -142,12 +168,16 @@ impl Receipt<'_> {
                 .map(|log| leaf_hash(&log_leaf(log)))
                 .collect(),
         );
-        let mut out = Vec::with_capacity(95);
+        let mut out = Vec::with_capacity(145);
         out.push(self.success as u8);
         out.extend_from_slice(&self.tx_hash);
-        varint(&mut out, self.block_index);
         varint(&mut out, self.gas_used);
         varint(&mut out, self.logs.len() as u64);
+        out.push(self.tx_type);
+        out.extend_from_slice(&self.from);
+        opt_address(&mut out, self.to);
+        opt_address(&mut out, self.contract_address);
+        out.extend_from_slice(&self.effective_gas_price);
         out.extend_from_slice(&logs);
         out
     }
@@ -165,12 +195,12 @@ fn log_leaf(log: &Log) -> Vec<u8> {
     out
 }
 
-/// The receipt hash of a block's receipts, in block order.
+/// The receipt hash of a block's receipts, in block order (chapter 02 §2.6.2).
 pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
     let root = merkle_root(&map(receipts, Receipt::preimage));
     Sha256::new()
         .chain_update(b"sei-receipts")
-        .chain_update([VERSION])
+        .chain_update([RECEIPT_VERSION])
         .chain_update((receipts.len() as u64).to_be_bytes())
         .chain_update(root)
         .finalize()
@@ -224,7 +254,7 @@ pub fn bud_hash(budlets: &[Budlet]) -> Result<Hash, &'static str> {
         .ok_or("BUD field longer than 2^32 - 1 bytes")?;
     Ok(Sha256::new()
         .chain_update(b"sei-bud")
-        .chain_update([VERSION])
+        .chain_update([BUD_VERSION])
         .chain_update((budlets.len() as u64).to_be_bytes())
         .chain_update(merkle_root(&leaves))
         .finalize()
@@ -272,18 +302,24 @@ mod tests {
     #[test]
     fn app_hash_vector() {
         let data = AppHashData {
-            chain_id: 0x1112131415161718,
-            height: 0x0102030405060708,
-            block_hash: [0xa1; 32],
-            state_hash: [0xb2; 32],
-            bud_hash: [0xc3; 32],
-            receipt_hash: [0xd4; 32],
-            previous: [0xe5; 32],
+            chain_id: 713715,
+            height: 1,
+            block_hash: [0x11; 32],
+            state_hash: [0x22; 32],
+            bud_hash: [0x33; 32],
+            receipt_hash: [0x44; 32],
+            previous: [0x00; 32],
         };
         assert_eq!(
             data.hash(),
-            h("5cc80f7617e8286151501cfccacbf5bc8b60826b7e224832519b84bdfef6c533")
+            h("9532fe9c550db2a2fbb82fbd1577a61f601c65ef92d817be910a264c256d0207")
         );
+        let encoded = data.encode();
+        assert_eq!(encoded[0], 2);
+        assert_eq!(AppHashData::decode(&encoded), Ok(data));
+        let mut v1 = encoded;
+        v1[0] = 1;
+        assert!(AppHashData::decode(&v1).is_err());
     }
 
     #[test]
@@ -342,26 +378,60 @@ mod tests {
             h("c6ab01a590f123c121f3dad8fcc5e8a59ef73156492f384931e0158cd6d12e4e")
         );
         let only1 = [log1];
-        let r = |success, byte, block_index, gas_used, logs| Receipt {
+        let r = |success,
+                 byte,
+                 gas_used,
+                 tx_type,
+                 from: u8,
+                 to: Option<u8>,
+                 contract: Option<u8>,
+                 price: u64,
+                 logs| Receipt {
             success,
             tx_hash: [byte; 32],
-            block_index,
             gas_used,
+            tx_type,
+            from: [from; 20],
+            to: to.map(|b| [b; 20]),
+            contract_address: contract.map(|b| [b; 20]),
+            effective_gas_price: effective_gas_price_u96(U256::from(price)).unwrap(),
             logs,
         };
         let receipts = [
-            r(true, 0xaa, 0, 21_000, &logs[..]),
-            r(false, 0xbb, 2, 250_000, &[]),
-            r(true, 0xcc, 3, 50_000, &only1[..]),
+            r(
+                true,
+                0xaa,
+                21_000,
+                2,
+                0x44,
+                Some(0x55),
+                None,
+                1_000_000_000,
+                &logs[..],
+            ),
+            r(false, 0xbb, 250_000, 0, 0x66, Some(0x55), None, 7, &[]),
+            r(
+                true,
+                0xcc,
+                50_000,
+                2,
+                0x44,
+                None,
+                Some(0x77),
+                1_000_000_000,
+                &only1[..],
+            ),
         ];
         let want = [
-            "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-            "32b95177fd02367881c7fbadad25ace4c913704bfb0461a4933801f6707f84c8",
-            "dcb5777bf0270f28d32b8753e0234b9c2944f80f6ebcae7aa6d1f29699700b37",
-            "3bc5f724a5daab50b2875110abf0c268a7d3e0fd6d23b91f5537a51d9cccb358",
+            "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
+            "0fb6fc395bf510ce75a320f0b64e0108ebeb717d472e37ca3d3567e870c089e4",
+            "043f4cf6df59862a97fa3386694e3590b1c38e2cdd8edfd4ef4cff776532acdb",
+            "53654830f2503e000ff55116cf9453518727b19a1fe7736ec415b9806969d257",
         ];
         for (n, want) in want.iter().enumerate() {
             assert_eq!(receipt_hash(&receipts[..n]), h(want), "{n} receipts");
         }
+        assert!(effective_gas_price_u96(U256::ONE << 96).is_err());
+        assert!(effective_gas_price_u96((U256::ONE << 96) - U256::ONE).is_ok());
     }
 }

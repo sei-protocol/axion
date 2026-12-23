@@ -2538,6 +2538,21 @@ fn vectors() {
         skipped.join(", ")
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let expected_challenge_skips = [
+        "02-messages/sign validator challenge",
+        "02-messages/sign validator challenge of the client in epoch zero",
+        "02-messages/signed validator challenge",
+    ];
+    let mut non_pq_skips: Vec<&str> = skipped
+        .iter()
+        .map(String::as_str)
+        .filter(|entry| cfg!(feature = "pq") || !entry.starts_with("05-"))
+        .collect();
+    non_pq_skips.sort_unstable();
+    assert_eq!(
+        non_pq_skips, expected_challenge_skips,
+        "unexpected skipped vectors"
+    );
 }
 
 #[cfg(feature = "pq")]

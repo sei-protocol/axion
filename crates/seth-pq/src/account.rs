@@ -33,8 +33,9 @@ pub struct Scheme {
     pub name: &'static str,
     pub public_len: usize,
     pub signature_len: usize,
-    /// SIP-5 `G_pq_verify`. PIN: 50,000 for each 44 microseconds a
-    /// verification was measured to take.
+    /// SIP-5 `G_pq_verify`, matching the specs chapter 05 scheme table.
+    /// ML-DSA-65, ML-DSA-87 and SLH-DSA-SHAKE-192f follow ~50,000 gas per
+    /// 44 microseconds of verification; ML-DSA-44 keeps the spec's 40,000.
     pub verify_gas: u64,
 }
 

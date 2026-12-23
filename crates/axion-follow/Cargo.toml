@@ -18,12 +18,14 @@ pq = [
 
 [dependencies]
 alloy-primitives.workspace = true
+base64 = "=0.22.1"
 hex.workspace = true
 mimalloc = "=0.1.52"
 rayon.workspace = true
 serde_json.workspace = true
 axion-admission = { path = "../axion-admission" }
 axion-blockstm = { path = "../axion-blockstm" }
+axion-crypto = { path = "../axion-crypto" }
 axion-engine = { path = "../axion-engine" }
 axion-executor = { path = "../axion-executor" }
 axion-giga = { path = "../axion-giga" }

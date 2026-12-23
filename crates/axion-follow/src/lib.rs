@@ -21,6 +21,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer as _;
 
+mod key;
 mod startup;
 mod validator;
 
@@ -47,6 +48,16 @@ fn init_logs() -> std::result::Result<(), String> {
 }
 
 pub fn entrypoint() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("key") {
+        return match key::run(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Err(e) = init_logs() {
         eprintln!("{e}");
         return ExitCode::FAILURE;

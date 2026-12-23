@@ -261,8 +261,11 @@ impl Genesis {
     /// Parses and validates a strict Axion-native `genesis.json` from bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         check_no_duplicate_keys(bytes)?;
-        let raw: RawGenesis =
+        let val: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid genesis JSON: {e}"))?;
+        check_object_shapes(&val)?;
+        let raw: RawGenesis =
+            serde_json::from_value(val).map_err(|e| format!("invalid genesis JSON: {e}"))?;
 
         if raw.version != GENESIS_VERSION {
             return Err(format!(
@@ -283,7 +286,7 @@ impl Genesis {
         if raw.block_gas_limit == 0 {
             return Err("block_gas_limit must be positive".into());
         }
-        if raw.evm_distribution.as_ref().is_some_and(|v| !v.is_null()) {
+        if raw.evm_distribution.is_some() {
             return Err("evm_distribution is reserved and not yet implemented in Axion".into());
         }
 
@@ -315,6 +318,11 @@ impl Genesis {
         for (i, rv) in raw.validators.iter().enumerate() {
             let validator_key = parse_hex_fixed::<32>(&rv.validator_key)
                 .map_err(|e| format!("validators[{i}].validator_key: {e}"))?;
+            if !axion_crypto::is_valid_ed25519_pubkey(&validator_key) {
+                return Err(format!(
+                    "validators[{i}].validator_key is not a valid Ed25519 public key"
+                ));
+            }
             if !seen_keys.insert(validator_key) {
                 return Err(format!("validators[{i}].validator_key is duplicated"));
             }
@@ -738,6 +746,11 @@ fn parse_alloc(initial_height: u64, raw: BTreeMap<String, RawAccount>) -> Result
                 let hex = s
                     .strip_prefix("0x")
                     .ok_or_else(|| format!("evm_alloc[{addr}].code: missing 0x prefix"))?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "evm_alloc[{addr}].code: non-hex character in {s:?}"
+                    ));
+                }
                 Bytes::from(
                     alloy_primitives::hex::decode(hex)
                         .map_err(|e| format!("evm_alloc[{addr}].code: {e}"))?,
@@ -799,7 +812,7 @@ fn parse_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], String> {
 
 fn parse_u256(s: &str) -> Result<U256, String> {
     if let Some(hex) = s.strip_prefix("0x") {
-        if hex.is_empty() || hex.len() > 64 {
+        if hex.is_empty() || hex.len() > 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid 0x U256 {s:?}"));
         }
         U256::from_str_radix(hex, 16).map_err(|e| format!("invalid 0x U256 {s:?}: {e}"))
@@ -808,6 +821,71 @@ fn parse_u256(s: &str) -> Result<U256, String> {
     } else {
         Err(format!("expected 0x-hex or decimal U256 string, got {s:?}"))
     }
+}
+
+/// Rejects positional JSON arrays for any struct field and rejects the reserved
+/// `evm_distribution` key even when its value is `null`.
+fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
+    let root = val
+        .as_object()
+        .ok_or_else(|| "genesis root must be a JSON object".to_string())?;
+    if root.contains_key("evm_distribution") {
+        return Err("evm_distribution is reserved and not yet implemented in Axion".into());
+    }
+    fn require_obj<'a>(
+        map: &'a serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        required: bool,
+    ) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, String> {
+        match map.get(key) {
+            Some(v) if v.is_object() => Ok(v.as_object()),
+            Some(v) if v.is_null() && !required => Ok(None),
+            Some(_) => Err(format!("{key} must be a JSON object")),
+            None if required => Err(format!("missing required field {key}")),
+            None => Ok(None),
+        }
+    }
+    require_obj(root, "epoch", true)?;
+    if let Some(vals) = root.get("validators").and_then(|v| v.as_array()) {
+        for (i, v) in vals.iter().enumerate() {
+            let Some(vobj) = v.as_object() else {
+                return Err(format!("validators[{i}] must be a JSON object"));
+            };
+            if let Some(stake) = vobj.get("evm_stake") {
+                if !stake.is_null() && !stake.is_object() {
+                    return Err(format!("validators[{i}].evm_stake must be a JSON object"));
+                }
+            }
+        }
+    }
+    if let Some(alloc) = require_obj(root, "evm_alloc", true)? {
+        for (addr, acct) in alloc {
+            let Some(aobj) = acct.as_object() else {
+                return Err(format!("evm_alloc[{addr:?}] must be a JSON object"));
+            };
+            if let Some(storage) = aobj.get("storage") {
+                if !storage.is_null() && !storage.is_object() {
+                    return Err(format!("evm_alloc[{addr:?}].storage must be a JSON object"));
+                }
+            }
+        }
+    }
+    if let Some(gov) = require_obj(root, "evm_governance", false)? {
+        require_obj(gov, "params", true)?;
+    }
+    if let Some(staking) = require_obj(root, "evm_staking", false)? {
+        require_obj(staking, "params", false)?;
+    }
+    require_obj(root, "pq", false)?;
+    Ok(())
+}
+
+fn parse_ascii_digits<T: std::str::FromStr>(s: &str, label: &str, full: &str) -> Result<T, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {label} in {full:?}"));
+    }
+    s.parse()
+        .map_err(|_| format!("invalid {label} in {full:?}"))
 }
 
 /// Parses an RFC 3339 timestamp into normalized UTC `(seconds, nanos)`.
@@ -825,24 +903,12 @@ fn parse_rfc3339(s: &str) -> Result<GenesisTime, String> {
     {
         return Err(format!("genesis_time {s:?} is not RFC 3339"));
     }
-    let year: i64 = s[0..4]
-        .parse()
-        .map_err(|_| format!("invalid year in {s:?}"))?;
-    let month: u32 = s[5..7]
-        .parse()
-        .map_err(|_| format!("invalid month in {s:?}"))?;
-    let day: u32 = s[8..10]
-        .parse()
-        .map_err(|_| format!("invalid day in {s:?}"))?;
-    let hour: u32 = s[11..13]
-        .parse()
-        .map_err(|_| format!("invalid hour in {s:?}"))?;
-    let min: u32 = s[14..16]
-        .parse()
-        .map_err(|_| format!("invalid minute in {s:?}"))?;
-    let sec: u32 = s[17..19]
-        .parse()
-        .map_err(|_| format!("invalid second in {s:?}"))?;
+    let year: i64 = parse_ascii_digits(&s[0..4], "year", s)?;
+    let month: u32 = parse_ascii_digits(&s[5..7], "month", s)?;
+    let day: u32 = parse_ascii_digits(&s[8..10], "day", s)?;
+    let hour: u32 = parse_ascii_digits(&s[11..13], "hour", s)?;
+    let min: u32 = parse_ascii_digits(&s[14..16], "minute", s)?;
+    let sec: u32 = parse_ascii_digits(&s[17..19], "second", s)?;
 
     if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
         return Err(format!("out-of-range component in genesis_time {s:?}"));
@@ -859,9 +925,7 @@ fn parse_rfc3339(s: &str) -> Result<GenesisTime, String> {
         if frac_len == 0 || frac_len > 9 {
             return Err(format!("invalid fractional seconds in genesis_time {s:?}"));
         }
-        let mut val: u32 = after_dot[..frac_len]
-            .parse()
-            .map_err(|_| format!("invalid fractional seconds in {s:?}"))?;
+        let mut val: u32 = parse_ascii_digits(&after_dot[..frac_len], "fractional seconds", s)?;
         for _ in frac_len..9 {
             val *= 10;
         }
@@ -875,12 +939,8 @@ fn parse_rfc3339(s: &str) -> Result<GenesisTime, String> {
         && (rest.starts_with('+') || rest.starts_with('-'))
         && rest.as_bytes()[3] == b':'
     {
-        let oh: i64 = rest[1..3]
-            .parse()
-            .map_err(|_| format!("invalid offset in {s:?}"))?;
-        let om: i64 = rest[4..6]
-            .parse()
-            .map_err(|_| format!("invalid offset in {s:?}"))?;
+        let oh: i64 = parse_ascii_digits(&rest[1..3], "offset", s)?;
+        let om: i64 = parse_ascii_digits(&rest[4..6], "offset", s)?;
         if oh > 23 || om > 59 {
             return Err(format!("out-of-range timezone offset in {s:?}"));
         }
@@ -1232,6 +1292,100 @@ mod tests {
             let pq = g.pq.unwrap();
             assert_eq!(pq.h_batch, Some(10));
             assert_eq!(pq.consensus_schedule, vec![(1, "shake192f".to_string())]);
+        }
+    }
+
+    #[test]
+    fn rejects_null_evm_distribution() {
+        let doc = minimal_json().replace(
+            r#""evm_chain_id": 1328,"#,
+            r#""evm_chain_id": 1328, "evm_distribution": null,"#,
+        );
+        assert!(Genesis::from_bytes(doc.as_bytes())
+            .unwrap_err()
+            .contains("evm_distribution"));
+    }
+
+    #[test]
+    fn rejects_positional_arrays_for_structs() {
+        let mut doc: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        doc["epoch"] =
+            serde_json::json!([108000, 1500000000, 150000000, 10, 40, 100000000, 50000000, 2000]);
+        assert!(Genesis::from_bytes(&serde_json::to_vec(&doc).unwrap())
+            .unwrap_err()
+            .contains("must be a JSON object"));
+
+        let mut doc: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        doc["evm_alloc"]["0x0000000000000000000000000000000000000001"] =
+            serde_json::json!(["0xde0b6b3a7640000", 0, null, {}]);
+        assert!(Genesis::from_bytes(&serde_json::to_vec(&doc).unwrap())
+            .unwrap_err()
+            .contains("must be a JSON object"));
+    }
+
+    #[test]
+    fn rejects_malformed_timestamps_hex_and_invalid_ed25519_key() {
+        for bad_ts in [
+            "2026-+1-01T00:00:00Z",
+            "2026-01-01T00:00:00+-1:00",
+            "+202-01-01T00:00:00Z",
+            "2026-01-01T+0:00:00Z",
+        ] {
+            let doc = minimal_json().replace("2026-01-01T00:00:00Z", bad_ts);
+            assert!(
+                Genesis::from_bytes(doc.as_bytes()).is_err(),
+                "expected error for {bad_ts}"
+            );
+        }
+
+        // Underscore in U256 hex must be rejected.
+        let bad_u256 = minimal_json().replace("0xde0b6b3a7640000", "0xde0b_6b3a7640000");
+        assert!(Genesis::from_bytes(bad_u256.as_bytes()).is_err());
+
+        // Double 0x prefix in code must be rejected.
+        let bad_code = minimal_json().replace(
+            r#""balance": "0xde0b6b3a7640000""#,
+            r#""balance": "0xde0b6b3a7640000", "code": "0x0x60""#,
+        );
+        assert!(Genesis::from_bytes(bad_code.as_bytes()).is_err());
+
+        // Non-curve Ed25519 point must be rejected (0x00..00 with sign bit / invalid compressed y).
+        let bad_key = minimal_json().replace(
+            "0x0101010101010101010101010101010101010101010101010101010101010101",
+            "0x0200000000000000000000000000000000000000000000000000000000000000",
+        );
+        assert!(Genesis::from_bytes(bad_key.as_bytes())
+            .unwrap_err()
+            .contains("valid Ed25519 public key"));
+    }
+
+    #[test]
+    fn hash_changes_for_each_field() {
+        let base_val: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        let base_hash = Genesis::from_bytes(&serde_json::to_vec(&base_val).unwrap())
+            .unwrap()
+            .hash();
+        let mutations: [fn(&mut serde_json::Value); 7] = [
+            |v| v["chain_id"] = serde_json::json!("axion-test-2"),
+            |v| v["evm_chain_id"] = serde_json::json!(1329),
+            |v| v["genesis_time"] = serde_json::json!("2026-01-01T00:00:01Z"),
+            |v| v["initial_height"] = serde_json::json!(2),
+            |v| v["block_gas_limit"] = serde_json::json!(99_999_999),
+            |v| v["epoch"]["max_gas"] = serde_json::json!(99_999_999),
+            |v| {
+                v["evm_alloc"]["0x0000000000000000000000000000000000000001"]["balance"] =
+                    serde_json::json!("0xde0b6b3a7640001")
+            },
+        ];
+        for (i, mutate) in mutations.iter().enumerate() {
+            let mut v = base_val.clone();
+            mutate(&mut v);
+            let g = Genesis::from_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
+            assert_ne!(
+                g.hash(),
+                base_hash,
+                "variant {i} did not change genesis hash"
+            );
         }
     }
 }

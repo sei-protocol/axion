@@ -11,6 +11,7 @@ pq = ["dep:axion-p2p"]
 [dependencies]
 alloy-primitives = { workspace = true }
 rayon = { workspace = true }
+axion-crypto = { path = "../axion-crypto" }
 axion-engine = { path = "../axion-engine" }
 axion-executor = { path = "../axion-executor" }
 axion-ordering = { path = "../axion-ordering" }

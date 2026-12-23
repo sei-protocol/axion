@@ -218,6 +218,9 @@ pub fn decode(pem: &str) -> Result<(KeyKind, Vec<u8>), String> {
             seed.to_vec()
         }
         KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
+            if pub_key_bytes.is_some() {
+                return Err("ML-DSA PKCS#8 embedded publicKey is not supported".into());
+            }
             let (seed, inner_rest) = read_tlv(priv_octets, 0x80)?;
             if !inner_rest.is_empty() || seed.len() != 32 {
                 return Err("ML-DSA PKCS#8 privateKey must wrap a 32-byte [0] seed".into());
@@ -227,6 +230,14 @@ pub fn decode(pem: &str) -> Result<(KeyKind, Vec<u8>), String> {
         KeyKind::SlhDsaShake192f => {
             if priv_octets.len() != 96 {
                 return Err("SLH-DSA-SHAKE-192f PKCS#8 privateKey must be 96 bytes".into());
+            }
+            if let Some(pk) = pub_key_bytes {
+                // SLH-DSA-SHAKE-192f secret key layout is SK.seed(24) || SK.prf(24) || PK.seed(24) || PK.root(24).
+                if pk != &priv_octets[48..96] {
+                    return Err(
+                        "PKCS#8 publicKey does not match SLH-DSA-SHAKE-192f private key".into(),
+                    );
+                }
             }
             priv_octets.to_vec()
         }

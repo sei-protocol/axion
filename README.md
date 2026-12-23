@@ -62,7 +62,7 @@ Sei Giga in `sei-chain` is under active development, and Axion tracks new featur
 
 ## Post-quantum
 
-A large enough quantum computer breaks secp256k1 and Ed25519. Axion covers the three places a Sei network depends on them, using the NIST standards ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), SLH-DSA ([FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) and ML-KEM ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)).
+Axion covers post-quantum cryptography across accounts, validators and peer links, using the NIST standards ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), SLH-DSA ([FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) and ML-KEM ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)).
 
 | Layer | What Axion does | Proposal |
 | --- | --- | --- |

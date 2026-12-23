@@ -1470,8 +1470,11 @@ fn wire_rows() -> String {
         ("received", axion_p2p::mux::received()),
     ];
     for (direction, counts) in directions {
-        for (kind, (n, b)) in counts.into_iter().enumerate().filter(|(_, (n, _))| *n > 0) {
+        for (kind, (n, b)) in counts.into_iter().enumerate() {
             let rpc = axion_p2p::giga::kind_name(kind as u64);
+            if n == 0 && rpc == "other" {
+                continue;
+            }
             let labels = format!("direction=\"{direction}\",rpc=\"{rpc}\"");
             messages += &format!("axion_p2p_messages_total{{{labels}}} {n}\n");
             bytes += &format!("axion_p2p_message_bytes_total{{{labels}}} {b}\n");

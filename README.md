@@ -1,8 +1,6 @@
 # Axion
 
-**A fast, post-quantum Rust client for Sei Giga.**
-
-> **Status: highly experimental.** Do not run a production node on Axion. Its flags, files and APIs will change.
+**A high-performance, post-quantum implementation of Sei Giga, written in Rust.**
 
 Axion is a second, independent client for Sei's EVM-only Giga protocol, written in Rust. One binary, `axion-follow`, runs as a validator that helps produce the chain or as a follower that checks it and serves the Ethereum JSON-RPC API. It takes part in [Autobahn](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) consensus with [sei-chain](https://github.com/sei-protocol/sei-chain)'s validators on the same wire, executes the same blocks and must reach the same app hash on every road.
 
@@ -53,20 +51,14 @@ Where sei-chain's Giga network differs from the protocol, Axion copies it in a c
 - **No garbage collector.** Memory is owned and every queue and cache is bounded, so there are no GC pauses.
 - **Consensus comes first.** Execution, sealing and recovery run at nice 19; under TLS, votes travel on their own socket, so a lost lane-block segment does not hold them back.
 
-### Measured against sei-chain
+### Measured
 
-Same hardware and topology for both clients: 4 validators and 1 follower on 64-vCPU Graviton nodes, loaded by [sei-load](https://github.com/sei-protocol/sei-load). Included transactions per second per validator, at the highest offered rate each client reached. Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58), sei-chain `c81203dc`.
+| ML-DSA-44 signatures | Native EVM transfers/s |
+| --- | --- |
+| Unbatched | ~80k |
+| Batched, 16 per signature | ~265k |
 
-| Workload | Axion | sei-chain |
-| --- | --- | --- |
-| Transfer, no-op | 206.8k | 123.8k |
-| ERC20 transfer | 162.4k | 125.1k |
-| Native transfer | 122.9k | 125.2k |
-| CLOB, zipfian hot keys | 41.2k | 11.8k |
-
-At 100k transfers a second, Axion's validators used 9.7 cores against sei-chain's 17.4. At 10k no-op transactions a second, inclusion latency p99 was 0.25 s against 1.29 s. On one 8-vCPU machine with no network, Axion executes a median of 80,401 transfers a second.
-
-Axion is not ahead everywhere. Native transfers are level, its follower falls behind before its validators do, and at full load its validators hold more memory for served roads unless `--served-mib` is lowered. The [measurements](docs/ARCHITECTURE.md#measurements) give every caveat.
+40 validators spread across 5 AWS regions in Europe and US East, with post-quantum accounts, consensus and TLS.
 
 ## Post-quantum
 
@@ -74,12 +66,12 @@ A large enough quantum computer breaks secp256k1 and Ed25519. Axion's post-quant
 
 | Layer | What Axion does | Proposal |
 | --- | --- | --- |
-| Accounts | An existing address binds an ML-DSA-65 key (`0x08`) and keeps its balance, nonce, code and contracts. After a governance-set cutoff, a bound account sends only with its post-quantum key. New accounts can be created and funded atomically by a sponsor. SLH-DSA-SHAKE-192f (`0x0b`) is registered as a hash-based backup, and governance can enable ML-DSA-87 (`0x09`). Deprecating a scheme locks the accounts that use it. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md) |
+| Accounts | An existing address binds an ML-DSA-44 (`0x01`) or ML-DSA-65 (`0x08`) key and keeps its balance, nonce, code and contracts. After a governance-set cutoff, a bound account sends only with its post-quantum key. New accounts can be created and funded atomically by a sponsor. SLH-DSA-SHAKE-192f (`0x0b`) is registered as a hash-based backup, and governance can enable ML-DSA-87 (`0x09`). Deprecating a scheme locks the accounts that use it. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md) |
 | Batching | One signature covers 2 to 16 consecutive-nonce transactions from one sender. Each member keeps its own nonce, fees and receipt, and the signature is verified once for the whole batch. | [SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md) |
 | Validators | Each validator certifies hot keys with an offline SLH-DSA-SHAKE-192f root key. Hot keys sign votes, proposals and lane blocks with ML-DSA-65, ML-DSA-87 or SLH-DSA-SHAKE-192f, and a schedule fixed at genesis switches the committee's scheme at an epoch boundary. | |
 | Peer links | With `AXION_TRANSPORT=tls`, peers talk over mutually authenticated TLS 1.3 with ML-KEM-1024 key exchange and ML-DSA raw public keys, on three sockets: control, bulk and sync. Without it, a PQ committee adds ML-KEM-768 to the SecretConnection key agreement. | [SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md) |
 
-**Why batching matters.** A post-quantum signature is about 50 times larger than a secp256k1 one, so its bytes, not its verification, bound throughput. On 40 validators, ML-DSA-65 single transactions peaked at 22k no-op transactions a second, against 112k classical. With 98% of transactions batched, the same network included 175k, and each transaction carried 207 bytes instead of 3,381. Those numbers come from the PQ stack, not `main`; the [40-validator PQ benchmarks](docs/ARCHITECTURE.md#40-validator-pq-benchmarks) and [PQ scaling report](docs/pq-scale.md) have the method and the full results.
+**Why batching matters.** A post-quantum signature is many times larger than a secp256k1 one: 2,420 bytes for ML-DSA-44 against 65. On 40 ML-DSA-44 validators, an unbatched native transfer cost 102,236 gas, so the 2 Ggas road gas limit capped throughput at about 80k transfers a second, with roads 97% full and CPU far from saturated. Batching 16 transfers under one signature cut that to about 27.1k gas each, and the same network sustained about 265k. The [PQ scaling report](docs/pq-scale.md) has earlier runs on other schemes and committee sizes.
 
 **Why three sockets.** On one TCP connection, a lost segment of a lane block holds back every vote queued behind it. Separate control, bulk and sync connections keep votes moving while blocks and catch-up traffic flow.
 

@@ -10,7 +10,7 @@ Three goals shape it:
 - **Post-quantum security.** Accounts, validators and peer links each have a post-quantum path.
 - **Client diversity.** A second implementation in a second language, checked block by block against sei-chain.
 
-[Quick start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/configuration.md) · [Post-quantum operations](docs/pq-operations.md)
+[Quick start](#quick-start) · [Architecture](docs/architecture.md) · [Configuration](docs/configuration.md) · [Post-quantum operations](docs/pq-operations.md)
 
 ## How a transaction flows
 
@@ -21,7 +21,7 @@ Each validator has its own **lane**, a chain of blocks that only it produces. Co
 3. Every node puts the road's transactions in [SIP-6](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) order, executes them in parallel with Block-STM, and computes the app hash.
 4. Validators sign the app hash. A quorum of matching signatures forms the road's certificate, the **AppQC**. Every node checks its own app hash against it and stops at the first difference.
 
-The [architecture overview](docs/ARCHITECTURE.md) covers the crates, threads, storage and benchmarks with their methods and hardware.
+The [architecture overview](docs/architecture.md) covers the crates, threads, storage and benchmarks with their methods and hardware.
 
 ## Axion and sei-chain
 

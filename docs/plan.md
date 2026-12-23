@@ -1,6 +1,6 @@
 # Plan
 
-Axion implements the Giga protocol of `sei-protocol/specs`: Autobahn consensus, canonical ordering, EVM-only execution, and FlatKV state. There is no Tendermint, Cosmos, or pre-Giga history support. [ARCHITECTURE.md](ARCHITECTURE.md) lists the crates.
+Axion implements the Giga protocol of `sei-protocol/specs`: Autobahn consensus, canonical ordering, EVM-only execution, and FlatKV state. There is no Tendermint, Cosmos, or pre-Giga history support. [architecture.md](architecture.md) lists the crates.
 
 ## Milestones
 

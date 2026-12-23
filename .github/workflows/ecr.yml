@@ -44,7 +44,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-region: us-east-2
-          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-axion
           role-duration-seconds: 900
       - name: Login to Amazon ECR
         id: login-ecr
@@ -76,13 +76,13 @@ jobs:
           build-args: |
             GIT_SHA=${{ steps.tag.outputs.commit }}
           push: true
-          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
-          # IAM can't limit ECR access by tag, so this writes only the seth-<arch>
+          tags: ${{ steps.login-ecr.outputs.registry }}/sei/axion:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
+          # IAM can't limit ECR access by tag, so this writes only the axion-<arch>
           # tag in the shared sei/build-cache and never another repository's. Only
           # pushes to main write it, so a dispatched branch build can't replace
           # main's dependency layer.
-          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth-${{ matrix.arch }}
-          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:seth-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
+          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:axion-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:axion-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
 
   publisher:
     name: Publish Container
@@ -102,7 +102,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-region: us-east-2
-          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-axion
           role-duration-seconds: 900
       - name: Login to Amazon ECR
         id: login-ecr
@@ -125,7 +125,7 @@ jobs:
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
       - name: Tag the amd64 and arm64 images
         env:
-          REPO: ${{ steps.login-ecr.outputs.registry }}/sei/seth
+          REPO: ${{ steps.login-ecr.outputs.registry }}/sei/axion
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           docker buildx imagetools create -t "$REPO:$TAG" "$REPO:amd64-$TAG" "$REPO:arm64-$TAG"
@@ -158,7 +158,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-region: us-east-2
-          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-axion
           role-duration-seconds: 900
       - name: Login to Amazon ECR
         id: login-ecr
@@ -189,9 +189,9 @@ jobs:
             GIT_SHA=${{ steps.tag.outputs.commit }}
             FEATURES=pq
           push: true
-          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-pq-${{ steps.tag.outputs.tag }}
-          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth-pq-${{ matrix.arch }}
-          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:seth-pq-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
+          tags: ${{ steps.login-ecr.outputs.registry }}/sei/axion:${{ matrix.arch }}-pq-${{ steps.tag.outputs.tag }}
+          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:axion-pq-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:axion-pq-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
 
   publisher-pq:
     name: Publish Container (pq)
@@ -211,7 +211,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-region: us-east-2
-          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-axion
           role-duration-seconds: 900
       - name: Login to Amazon ECR
         id: login-ecr
@@ -232,7 +232,7 @@ jobs:
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
       - name: Tag the amd64 and arm64 pq images
         env:
-          REPO: ${{ steps.login-ecr.outputs.registry }}/sei/seth
+          REPO: ${{ steps.login-ecr.outputs.registry }}/sei/axion
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           docker buildx imagetools create -t "$REPO:pq-$TAG" "$REPO:amd64-pq-$TAG" "$REPO:arm64-pq-$TAG"

@@ -396,7 +396,7 @@ impl Consensus {
         Ok(step)
     }
 
-    fn committed_header(&self) -> Option<&RoadBlockHeader> {
+    pub(crate) fn committed_header(&self) -> Option<&RoadBlockHeader> {
         self.committed.as_ref()?.vote.as_ref()?.header.as_ref()
     }
 

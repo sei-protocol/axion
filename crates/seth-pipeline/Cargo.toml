@@ -65,3 +65,7 @@ k256.workspace = true
 redb = "=3.1.3"
 seth-storage = { path = "../seth-storage", features = ["test-support"] }
 tempfile = "=3.27.0"
+
+[[test]]
+name = "follower_auth"
+required-features = ["pq"]

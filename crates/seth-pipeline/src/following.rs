@@ -13,6 +13,7 @@ use seth_p2p::autobahn::{AppQc, LaneBlockPos};
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Held};
 use seth_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS, SYNC_KINDS};
 use seth_p2p::handshake::{handshake, handshake_over};
+use seth_p2p::hot;
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::Data;
 use seth_p2p::tcp;
@@ -404,6 +405,7 @@ const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct Peer {
+    pub validator_key: [u8; 32],
     pub node_key: [u8; 32],
     pub address: String,
     /// Optional hex-decoded RFC 7250 SPKI DER to pin during TLS handshakes.
@@ -443,83 +445,89 @@ impl Skips {
     }
 }
 
+fn verify_peer(peer: &Peer, remote: &seth_p2p::handshake::Peer) -> Result<()> {
+    if remote.node_key != peer.node_key {
+        return Err(invalid("peer has a different node key"));
+    }
+    if hot::enabled() {
+        match &remote.validator {
+            Some(claim) if claim.key == peer.validator_key => {}
+            Some(_) => return Err(invalid("peer has a different validator key")),
+            None => return Err(invalid("peer did not prove its validator key")),
+        }
+    }
+    Ok(())
+}
+
 /// Connects to a peer, returning its mux and the task that drives it.
 async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+    if tls::enabled() {
+        connect_tls(peer, seed).await
+    } else {
+        connect_secret(peer, seed).await
+    }
+}
+
+#[doc(hidden)]
+pub async fn connect_tls(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let mux = Mux::new(client_config());
     let run = mux.clone();
-    if tls::enabled() {
-        let local = tls::Identity::from_seed(seed, tls::sig_alg())?;
-        async fn open_plane(
-            address: &str,
-            plane: Plane,
-            local: &tls::Identity,
-            pin: Option<&[u8]>,
-            seed: &[u8; 32],
-        ) -> Result<(
-            seth_p2p::secret::SecretConnection<tls::Io>,
-            seth_p2p::handshake::Peer,
-            Vec<u8>,
-        )> {
-            let (conn, rpk) = tls::connect(tcp::dial(address).await?, plane, local, pin).await?;
-            let (conn, remote) = handshake_over(conn, seed, None).await?;
-            Ok((conn, remote, rpk))
-        }
-        // The bulk and sync connections name their control connection by challenge
-        // and pin the exact ML-DSA raw public key authenticated on control.
-        let (conn, bulk, sync) = tokio::time::timeout(DIAL_TIMEOUT, async {
-            let (mut conn, remote, peer_rpk) = open_plane(
-                &peer.address,
-                Plane::Control,
-                &local,
-                peer.tls_rpk.as_deref(),
-                seed,
-            )
-            .await?;
-            if remote.node_key != peer.node_key {
-                return Err(invalid("peer has a different node key"));
-            }
-            // The peer says when it waits for the bulk and sync connections.
-            conn.reader.read_sized(1).await?;
-            let (mut bulk, same_bulk, _) =
-                open_plane(&peer.address, Plane::Bulk, &local, Some(&peer_rpk), seed).await?;
-            if same_bulk.node_key != peer.node_key {
-                return Err(invalid("peer has a different node key"));
-            }
-            bulk.writer.write_sized(&conn.challenge).await?;
-            bulk.writer.flush().await?;
-            let (mut sync, same_sync, _) =
-                open_plane(&peer.address, Plane::Sync, &local, Some(&peer_rpk), seed).await?;
-            if same_sync.node_key != peer.node_key {
-                return Err(invalid("peer has a different node key"));
-            }
-            sync.writer.write_sized(&conn.challenge).await?;
-            sync.writer.flush().await?;
-            Ok::<_, Error>((conn, bulk, sync))
-        })
-        .await
-        .map_err(timed_out)??;
-        let run = tokio::spawn(async move {
-            let _ = run
-                .run_three_planes(
-                    (conn.reader, conn.writer),
-                    (bulk.reader, bulk.writer),
-                    (sync.reader, sync.writer),
-                    &BULK_KINDS,
-                    &SYNC_KINDS,
-                )
-                .await;
-        });
-        return Ok((mux, run));
+    let local = tls::Identity::from_seed(seed, tls::sig_alg())?;
+    async fn open_plane(
+        peer: &Peer,
+        plane: Plane,
+        local: &tls::Identity,
+        pin: Option<&[u8]>,
+        seed: &[u8; 32],
+    ) -> Result<(seth_p2p::secret::SecretConnection<tls::Io>, Vec<u8>)> {
+        let (conn, rpk) = tls::connect(tcp::dial(&peer.address).await?, plane, local, pin).await?;
+        let (conn, remote) = handshake_over(conn, seed, None).await?;
+        verify_peer(peer, &remote)?;
+        Ok((conn, rpk))
     }
+    // The bulk and sync connections name their control connection by challenge
+    // and pin the exact ML-DSA raw public key authenticated on control.
+    let (conn, bulk, sync) = tokio::time::timeout(DIAL_TIMEOUT, async {
+        let (mut conn, peer_rpk) =
+            open_plane(peer, Plane::Control, &local, peer.tls_rpk.as_deref(), seed).await?;
+        // The peer says when it waits for the bulk and sync connections.
+        conn.reader.read_sized(1).await?;
+        let (mut bulk, _) = open_plane(peer, Plane::Bulk, &local, Some(&peer_rpk), seed).await?;
+        bulk.writer.write_sized(&conn.challenge).await?;
+        bulk.writer.flush().await?;
+        let (mut sync, _) = open_plane(peer, Plane::Sync, &local, Some(&peer_rpk), seed).await?;
+        sync.writer.write_sized(&conn.challenge).await?;
+        sync.writer.flush().await?;
+        Ok::<_, Error>((conn, bulk, sync))
+    })
+    .await
+    .map_err(timed_out)??;
+    let run = tokio::spawn(async move {
+        let _ = run
+            .run_three_planes(
+                (conn.reader, conn.writer),
+                (bulk.reader, bulk.writer),
+                (sync.reader, sync.writer),
+                &BULK_KINDS,
+                &SYNC_KINDS,
+            )
+            .await;
+    });
+    Ok((mux, run))
+}
+
+#[doc(hidden)]
+pub async fn connect_secret(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+    let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
+    let mux = Mux::new(client_config());
+    let run = mux.clone();
     let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
         handshake(tcp::dial(&peer.address).await?, seed, None).await
     })
     .await
     .map_err(timed_out)??;
-    if remote.node_key != peer.node_key {
-        return Err(invalid("peer has a different node key"));
-    }
+    verify_peer(peer, &remote)?;
     let run = tokio::spawn(async move {
         let _ = run.run(conn.reader, conn.writer).await;
     });

@@ -103,14 +103,24 @@ fn rejects_bad_configs() {
             r#"{{"validator_key":"validator:ed25519:public:{key}","node_key":"node:ed25519:public:{node}","address":"a:1"}}"#
         )
     };
-    let (k1, k2) = ("11".repeat(32), "22".repeat(32));
+    let (k1, k2, n1, n2) = (
+        "11".repeat(32),
+        "22".repeat(32),
+        "aa".repeat(32),
+        "bb".repeat(32),
+    );
     let load = |json: &str| load(json.as_bytes(), 1);
-    let ok = load(&format!(
+    let (_, peers, _) = load(&format!(
         r#"{{"validators":[{},{}]}}"#,
-        v(&k1, &k1),
-        v(&k2, &k2)
-    ));
-    assert_eq!(ok.unwrap().1.len(), 2);
+        v(&k1, &n1),
+        v(&k2, &n2)
+    ))
+    .unwrap();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[0].validator_key, [0x11; 32]);
+    assert_eq!(peers[0].node_key, [0xaa; 32]);
+    assert_eq!(peers[1].validator_key, [0x22; 32]);
+    assert_eq!(peers[1].node_key, [0xbb; 32]);
     for bad in [
         format!(r#"{{"validators":[{},{}]}}"#, v(&k1, &k1), v(&k1, &k2)),
         format!(r#"{{"validators":[{}]}}"#, v(&k1[2..], &k1)),

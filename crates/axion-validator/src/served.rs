@@ -5,13 +5,13 @@
 //! own with their AppQCs, so a restarted member serves the roads and AppQCs it
 //! held before.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Result, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use axion_p2p::autobahn::{AppQc, Block, FullCommitQc};
@@ -34,8 +34,13 @@ const WRITES_AHEAD: usize = 8;
 /// The most files of roads no longer served removed per road written.
 const PRUNE_PER_ROAD: usize = 16;
 /// The most roads read from disk kept decoded, for the lane block requests
-/// that follow a road's FullCommitQC.
-const RECENT: usize = 8;
+/// that follow a road's FullCommitQC. Sized above Follower's prefetch window
+/// (16) so prefetched QC reads do not evict the front road before its blocks
+/// are served.
+const RECENT: usize = 32;
+/// Byte budget for the decoded-road cache in [`Disk`], bounding memory when
+/// roads carry large lane blocks.
+const RECENT_BYTES: usize = 64 << 20;
 const LOCK: &str = "lock";
 const APP_DIR: &str = "app";
 
@@ -70,12 +75,77 @@ struct Record {
 pub struct Road {
     pub qc: FullCommitQc,
     blocks: Vec<Option<Block>>,
+    bytes: usize,
 }
 
 impl Road {
     /// The lane block at `offset` among the road's headers, if held.
     pub fn block(&self, offset: u64) -> Option<&Block> {
         self.blocks.get(usize::try_from(offset).ok()?)?.as_ref()
+    }
+}
+
+type InFlight = Arc<(Mutex<Option<Option<Arc<Road>>>>, Condvar)>;
+
+/// Removes an in-flight entry and wakes waiters even if reading panics.
+struct LoadGuard<'a> {
+    disk: &'a Disk,
+    index: u64,
+    slot: InFlight,
+    result: Option<Option<Arc<Road>>>,
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or(None);
+        {
+            let mut guard = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(result);
+            self.slot.1.notify_all();
+        }
+        let mut loading = self.disk.lock_loading();
+        if loading
+            .get(&self.index)
+            .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
+        {
+            loading.remove(&self.index);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecentCache {
+    entries: VecDeque<(u64, Arc<Road>)>,
+    bytes: usize,
+}
+
+impl RecentCache {
+    fn get(&mut self, index: u64) -> Option<Arc<Road>> {
+        let pos = self.entries.iter().position(|(i, _)| *i == index)?;
+        let entry = self.entries.remove(pos)?;
+        let road = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(road)
+    }
+
+    fn insert(&mut self, index: u64, road: Arc<Road>) {
+        if road.bytes > RECENT_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(i, _)| *i == index) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+            }
+        }
+        while self.entries.len() >= RECENT
+            || (!self.entries.is_empty() && self.bytes.saturating_add(road.bytes) > RECENT_BYTES)
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(road.bytes);
+        self.entries.push_back((index, road));
     }
 }
 
@@ -87,7 +157,8 @@ pub struct Disk {
     first: AtomicU64,
     /// The road after the last one on disk.
     next: AtomicU64,
-    recent: Mutex<VecDeque<(u64, Arc<Road>)>>,
+    recent: Mutex<RecentCache>,
+    loading: Mutex<HashMap<u64, InFlight>>,
 }
 
 impl Disk {
@@ -99,15 +170,50 @@ impl Disk {
     }
 
     /// Reads road `index` if it is served from disk, blocking on the disk.
+    /// Concurrent callers for the same road share a single disk read and decode.
     pub fn road(&self, index: u64) -> Option<Arc<Road>> {
+        self.road_with(index, read_road)
+    }
+
+    fn road_with(
+        &self,
+        index: u64,
+        read: impl FnOnce(&Path, u64) -> Result<Road>,
+    ) -> Option<Arc<Road>> {
         let (first, next) = self.window();
         if !(first..next).contains(&index) {
             return None;
         }
-        if let Some((_, r)) = self.lock_recent().iter().find(|(i, _)| *i == index) {
-            return Some(r.clone());
+        if let Some(r) = self.lock_recent().get(index) {
+            return Some(r);
         }
-        let road = match read_road(&self.dir, index) {
+        let (slot, leader) = {
+            let mut loading = self.lock_loading();
+            if let Some(r) = self.lock_recent().get(index) {
+                return Some(r);
+            }
+            if let Some(slot) = loading.get(&index) {
+                (slot.clone(), false)
+            } else {
+                let slot = Arc::new((Mutex::new(None), Condvar::new()));
+                loading.insert(index, slot.clone());
+                (slot, true)
+            }
+        };
+        if !leader {
+            let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_none() {
+                guard = slot.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            return guard.as_ref().and_then(Clone::clone);
+        }
+        let mut load = LoadGuard {
+            disk: self,
+            index,
+            slot,
+            result: None,
+        };
+        let road = match read(&self.dir, index) {
             Ok(r) => Arc::new(r),
             Err(e) => {
                 if index >= self.first.load(Ordering::Acquire) {
@@ -117,18 +223,17 @@ impl Disk {
                 return None;
             }
         };
-        let mut recent = self.lock_recent();
-        if !recent.iter().any(|(i, _)| *i == index) {
-            if recent.len() >= RECENT {
-                recent.pop_front();
-            }
-            recent.push_back((index, road.clone()));
-        }
+        self.lock_recent().insert(index, road.clone());
+        load.result = Some(Some(road.clone()));
         Some(road)
     }
 
-    fn lock_recent(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, Arc<Road>)>> {
+    fn lock_recent(&self) -> std::sync::MutexGuard<'_, RecentCache> {
         self.recent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_loading(&self) -> std::sync::MutexGuard<'_, HashMap<u64, InFlight>> {
+        self.loading.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -233,7 +338,8 @@ impl Served {
             dir: dir.to_owned(),
             first: AtomicU64::new(first),
             next: AtomicU64::new(next.unwrap_or(first)),
-            recent: Mutex::new(VecDeque::new()),
+            recent: Mutex::new(RecentCache::default()),
+            loading: Mutex::new(HashMap::new()),
         });
         let mut served = Self {
             writes: None,
@@ -682,6 +788,7 @@ fn read_road(dir: &Path, index: u64) -> Result<Road> {
     Ok(Road {
         qc: r.qc.unwrap_or_default(),
         blocks: blocks.collect(),
+        bytes: record.len(),
     })
 }
 
@@ -847,7 +954,7 @@ mod tests {
         let read = |s: &Served| {
             let recent = s.disk.recent.lock().unwrap();
             let held = s.roads.iter().map(|r| r.0);
-            held.chain(recent.iter().map(|r| r.0))
+            held.chain(recent.entries.iter().map(|r| r.0))
                 .filter(|&r| r < 3)
                 .count()
         };
@@ -1021,5 +1128,79 @@ mod tests {
         assert_eq!(s.full_commit_qc_now(1), Some(qc(2)));
         assert_eq!(s.block_now(1, 0), None);
         assert_eq!(s.block_now(2, 0), Some(block(2)));
+    }
+
+    #[test]
+    fn deduplicates_concurrent_disk_reads_and_retains_prefetch_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Served::open(dir.path(), limits(1, 64)).unwrap();
+        for i in 1..=20 {
+            s.push_road(i, qc(i), vec![Some(block(i))]).unwrap();
+        }
+        written(&s);
+
+        let disk = match s.block(1, 0).unwrap() {
+            Found::OnDisk(disk, _) => disk,
+            Found::Held(_) => panic!("expected road 1 on disk"),
+        };
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let leader = {
+            let (disk, reads, entered, release) = (
+                disk.clone(),
+                reads.clone(),
+                entered.clone(),
+                release.clone(),
+            );
+            thread::spawn(move || {
+                disk.road_with(1, |d, idx| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    entered.wait();
+                    release.wait();
+                    read_road(d, idx)
+                })
+                .unwrap()
+            })
+        };
+        // Wait until the leader is inside `read_road`, then start a follower
+        // that must park on the in-flight slot instead of calling `read_road`.
+        entered.wait();
+        let waiter = {
+            let (disk, reads) = (disk.clone(), reads.clone());
+            thread::spawn(move || {
+                disk.road_with(1, |d, idx| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    read_road(d, idx)
+                })
+                .unwrap()
+            })
+        };
+        // Wait until the waiter has cloned the in-flight Arc (strong_count >= 3:
+        // loading map + leader LoadGuard + waiter).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while disk
+            .lock_loading()
+            .get(&1)
+            .is_none_or(|slot| Arc::strong_count(slot) < 3)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter did not park on the in-flight slot"
+            );
+            thread::yield_now();
+        }
+        release.wait();
+        let first = leader.join().unwrap();
+        let second = waiter.join().unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Reading 19 later roads leaves road 1 in the 32-road LRU cache.
+        for i in 2..=20 {
+            assert!(disk.road(i).is_some());
+        }
+        let again = disk.road(1).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
     }
 }

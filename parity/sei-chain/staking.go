@@ -21,8 +21,12 @@ import (
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/gov"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
 	atypes "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/types"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/config"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/crypto/ed25519"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/evmonlyapp"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
+	jsonutil "github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/json"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/tcp"
 )
 
 // stakingBlockSeconds is the time between the blocks of a staking chain.
@@ -138,14 +142,21 @@ func newStakingAccount(name string) stakingAccount {
 // one validator per operator staking stakes[i] SEI, and an evm_alloc paying
 // each operator its stake and 5 SEI more, and each of funded 1000 SEI.
 func stakingConfig(name string, operators []stakingAccount, stakes []int64, funded []stakingAccount) *autobahnFile {
-	governance := utils.Some(evmGovernance{Params: newEVMGovernanceParams(gov.DefaultParams())})
-	stakingCfg := utils.Some(evmStaking{})
-	validators := make([]autobahnValidator, 0, len(operators))
+	fc := config.AutobahnFileConfig{
+		PersistentStateDir: "/tmp/axion-parity",
+		DialInterval:       jsonutil.Duration(10 * time.Second),
+	}
+	var validators []autobahnValidator
 	alloc := map[common.Address]genesisAccount{}
 	for i, op := range operators {
+		host, err := tcp.ParseHostPort(fmt.Sprintf("localhost:%d", 26660+i))
+		if err != nil {
+			panic(err)
+		}
 		validators = append(validators, newAutobahnValidator(
-			name,
-			i,
+			atypes.SecretKeyFromED25519(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/validator/%d", name, i)))).Public(),
+			ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/node/%d", name, i))),
+			host,
 			common.BigToAddress(big.NewInt(int64(0xc1+i))),
 			evmGenesisStake{
 				Operator:          op.addr,
@@ -187,7 +198,13 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 		},
 	}
 	alloc[common.HexToAddress("0xb0b")] = genesisAccount{Nonce: 2, Balance: utils.Some(hexAmount(new(big.Int)))}
-	return newAutobahnFile(validators, governance, stakingCfg, alloc)
+	return newAutobahnFile(
+		fc,
+		validators,
+		utils.Some(evmGovernance{Params: newEVMGovernanceParams(gov.DefaultParams())}),
+		utils.Some(evmStaking{}),
+		alloc,
+	)
 }
 
 // stakingContract is an evm_alloc account with code, a nonce and storage and

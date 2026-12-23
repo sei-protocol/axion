@@ -830,6 +830,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-crypto"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "k256 0.13.4",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+]
+
+[[package]]
 name = "axion-engine"
 version = "0.1.0"
 dependencies = [
@@ -906,11 +917,13 @@ name = "axion-giga"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "axion-crypto",
  "axion-engine",
  "axion-executor",
  "axion-gov",
  "axion-ordering",
  "axion-p2p",
+ "axion-pq",
  "axion-state-layout",
  "axion-types",
  "rayon",
@@ -3222,6 +3235,7 @@ dependencies = [
  "elliptic-curve 0.13.8",
  "once_cell",
  "sha2 0.10.9",
+ "signature 2.2.0",
 ]
 
 [[package]]

@@ -3,15 +3,11 @@
 package main
 
 import (
-	"fmt"
-	"time"
-
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/gov"
-	chainparams "github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/params"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
 	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
 	atypes "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/types"
@@ -20,56 +16,61 @@ import (
 	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/evmonlyapp"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/p2p"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
-	jsonutil "github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/json"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/tcp"
 )
 
 type (
 	genesisAccount    = config.EVMGenesisAccount
-	autobahnValidator = config.AutobahnValidator
 	evmGovernance     = config.EVMGovernance
 	evmStaking        = config.EVMStaking
 	evmGenesisStake   = config.EVMGenesisStake
+	autobahnValidator = config.AutobahnValidator
 	autobahnFile      = config.AutobahnFileConfig
 )
 
-func newEVMGovernanceParams(p gov.Params) config.EVMGovernanceParams {
-	return config.NewEVMGovernanceParams(p)
-}
+var (
+	newEVMGovernanceParams = config.NewEVMGovernanceParams
+	newEVMStakingParams    = config.NewEVMStakingParams
+)
 
-func newEVMStakingParams(p chainparams.Staking) config.EVMStakingParams {
-	return config.NewEVMStakingParams(p)
-}
-
-func newAutobahnValidator(name string, i int, voter common.Address, stake evmGenesisStake) autobahnValidator {
-	host, err := tcp.ParseHostPort(fmt.Sprintf("localhost:%d", 26660+i))
-	if err != nil {
-		panic(err)
-	}
-	return autobahnValidator{
-		ValidatorKey: atypes.SecretKeyFromED25519(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/validator/%d", name, i)))).Public(),
-		NodeKey:      p2p.NodeSecretKey(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/node/%d", name, i)))).Public(),
-		Address:      host,
+func newAutobahnValidator(
+	validatorKey atypes.PublicKey,
+	nodeSecretKey ed25519.SecretKey,
+	addr tcp.HostPort,
+	voter common.Address,
+	stake evmGenesisStake,
+) autobahnValidator {
+	return config.AutobahnValidator{
+		ValidatorKey: validatorKey,
+		NodeKey:      nodeKey(nodeSecretKey),
+		Address:      addr,
 		EVMVoter:     utils.Some(voter),
 		EVMStake:     utils.Some(stake),
 	}
 }
 
-func newAutobahnFile(validators []autobahnValidator, governance utils.Option[evmGovernance], stakingCfg utils.Option[evmStaking], alloc map[common.Address]genesisAccount) *autobahnFile {
-	return &config.AutobahnFileConfig{
-		PersistentStateDir: "/tmp/axion-parity",
-		DialInterval:       jsonutil.Duration(10 * time.Second),
-		MaxTxsPerBlock:     5_000,
-		EVMChainID:         chainID,
-		EVMAlloc:           utils.Some(alloc),
-		Validators:         validators,
-		EVMGovernance:      governance,
-		EVMStaking:         stakingCfg,
-	}
+func newAutobahnFile(
+	fc config.AutobahnFileConfig,
+	validators []autobahnValidator,
+	governance utils.Option[evmGovernance],
+	stakingCfg utils.Option[evmStaking],
+	alloc map[common.Address]genesisAccount,
+) *autobahnFile {
+	fc.MaxTxsPerBlock = 5_000
+	fc.EVMChainID = chainID
+	fc.Validators = validators
+	fc.EVMGovernance = governance
+	fc.EVMStaking = stakingCfg
+	fc.EVMAlloc = utils.Some(alloc)
+	return &fc
 }
 
 // g2 permits a committee without evm_alloc.
 func validateAutobahn(fc *autobahnFile) error { return fc.Validate() }
+
+func nodeKey(key ed25519.SecretKey) p2p.NodePublicKey {
+	return p2p.NodeSecretKey(key).Public()
+}
 
 func genesisAlloc(fc *autobahnFile) map[common.Address]evmonly.GenesisAccount {
 	return fc.EVMGenesisAlloc().Or(nil)

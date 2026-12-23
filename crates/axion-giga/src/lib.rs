@@ -30,4 +30,5 @@ pub mod base_fee;
 pub mod block;
 pub mod cursor;
 pub mod epochs;
+pub mod genesis;
 pub mod governance;

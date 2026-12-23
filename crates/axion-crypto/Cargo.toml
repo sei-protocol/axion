@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "=0.22.1"
 ed25519-dalek.workspace = true
 k256.workspace = true
 sha2.workspace = true

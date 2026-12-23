@@ -933,6 +933,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
+ "alloy-rlp",
  "axion-crypto",
  "axion-pq-auth",
  "k256 0.13.4",

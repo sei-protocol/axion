@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
 
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
@@ -14,6 +16,7 @@ import (
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/gov"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
 	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
+	abevm "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/evm"
 	atypes "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/types"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/config"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/crypto/ed25519"
@@ -120,6 +123,31 @@ func validateAutobahn(fc *autobahnFile) error {
 		EVMStaking:    fc.EVMStaking,
 	}
 	return params.Validate()
+}
+
+// dropsInvalidTxs says whether a committed block drops the transactions that
+// are not valid instead of being invalid itself.
+const dropsInvalidTxs = true
+
+// executeCommitted executes a block as a node executes a committed one: the
+// Autobahn executor drops what does not parse, and the app what the block's
+// fork does not admit.
+func executeCommitted(ctx context.Context, executor *evmonly.Executor, req evmonly.BlockRequest) (*evmonly.BlockResult, error) {
+	txs, _ := abevm.NewSigner(ethtypes.LatestSignerForChainID(req.Context.ChainID), 0, 1).ParseValidTxs(req.Txs)
+	prepared, _, err := executor.PrepareDecodedBlock(ctx, req.Context, txs)
+	if err != nil {
+		return nil, err
+	}
+	prepared.TxsOrdered = req.TxsOrdered
+	result, err := executor.ExecutePreparedBlock(ctx, prepared)
+	if err != nil {
+		return nil, err
+	}
+	if err := executor.AwaitCommits(); err != nil {
+		result.Release()
+		return nil, err
+	}
+	return result, nil
 }
 
 func nodeKey(key ed25519.SecretKey) atypes.NodePublicKey {

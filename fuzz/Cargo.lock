@@ -858,6 +858,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
+ "alloy-rlp",
  "axion-pq-auth",
  "once_cell",
 ]

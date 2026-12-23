@@ -489,10 +489,10 @@ fn decodes_a_known_sender_without_recovering_it() {
     let txs = [raw];
     let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
     assert_eq!(
-        decode_block_with(&txs, &chain, Path::Block, &known).unwrap()[0].sender,
+        decode_block_with(&txs, &chain, Path::Block, &known).txs[0].sender,
         [9; 20]
     );
-    assert_eq!(decode_block(&txs, &chain).unwrap()[0].sender, sender);
+    assert_eq!(decode_block(&txs, &chain).txs[0].sender, sender);
 }
 
 fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
@@ -791,36 +791,116 @@ fn empty_block_accepts_wide_base_fee() {
     assert!(result.is_ok(), "wide base fee was rejected: {result:?}");
 }
 
+const CHAIN: ChainSpec = ChainSpec {
+    chain_id: 713_715,
+    spec: SpecId::AMSTERDAM,
+    h_batch: None,
+};
+
 #[test]
-fn unprotected_legacy_transaction_invalidates_the_block() {
-    let (raw, sender) = sign(TxLegacy {
-        chain_id: None,
-        nonce: 0,
-        gas_price: 10,
-        gas_limit: 21_000,
-        to: TxKind::Call(address!("1111111111111111111111111111111111111111")),
-        value: U256::from(100u64),
-        input: Bytes::new(),
-    });
-    let mut state = FlatState::with_account(0, sender, U256::from(1_000_000u64), 0, Vec::new(), [])
-        .expect("state");
-    let before = state.clone();
-    let chain = ChainSpec {
-        chain_id: 713_715,
-        spec: SpecId::AMSTERDAM,
-        h_batch: Some(0),
+fn a_block_drops_what_does_not_decode_and_executes_the_rest() {
+    let transfer = |chain_id, nonce| {
+        sign(TxLegacy {
+            chain_id,
+            nonce,
+            gas_price: 10,
+            gas_limit: 21_000,
+            to: TxKind::Call(address!("1111111111111111111111111111111111111111")),
+            value: U256::from(100u64),
+            input: Bytes::new(),
+        })
     };
-    let error = execute_block(&mut state, &block(vec![raw.clone()]), &chain).unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            BlockError::InvalidTx { index: 0, reason: InvalidTx::Decode(reason), .. }
-                if reason == "unprotected Ethereum transaction"
-        ),
-        "{error:?}"
-    );
-    assert_eq!(state.checksum(), before.checksum());
-    assert!(admit(&raw, &chain, U256::ZERO).is_err());
+    let (first, sender) = transfer(Some(CHAIN.chain_id), 0);
+    let (second, _) = transfer(Some(CHAIN.chain_id), 1);
+    let (unprotected, _) = transfer(None, 0);
+    let (other_chain, _) = transfer(Some(1), 0);
+    for raw in [&unprotected, &other_chain] {
+        assert!(admit(raw, &CHAIN, U256::ZERO).is_err());
+    }
+    let mixed = block(vec![
+        unprotected,
+        first.clone(),
+        vec![],
+        other_chain,
+        second.clone(),
+        vec![0xc0],
+    ]);
+    let decoded = decode_block(&mixed.txs, &CHAIN);
+    let dropped: Vec<_> = decoded.dropped.iter().map(|tx| tx.index).collect();
+    assert_eq!(dropped, [0, 2, 3, 5]);
+
+    let state = FlatState::with_account(0, sender, U256::from(1_000_000u64), 0, Vec::new(), [])
+        .expect("state");
+    let run = |block: &OrderedBlock| execute_block(&mut state.clone(), block, &CHAIN).unwrap();
+    let without = run(&block(vec![first, second]));
+    assert_eq!((without.receipts.len(), &without.txs[..]), (2, &[0, 1][..]));
+    let output = run(&mixed);
+    assert_eq!(output.txs, [1, 4]);
+    let txs = without.txs.clone();
+    assert_eq!(BlockOutput { txs, ..output }, without);
+
+    let (cut, removed) = plan_cut(
+        &Sequential,
+        &NoNatives,
+        state.view(),
+        &|_| None,
+        &mixed.context,
+        decoded,
+        &CHAIN,
+    )
+    .unwrap();
+    assert_eq!((cut.txs, removed.iter().sum()), (vec![1, 4], 0u64));
+    assert_eq!(cut.receipts, without.receipts);
+    assert_eq!(cut.writes, without.writes);
+
+    let empty = run(&block(vec![vec![0xc0]]));
+    assert!(empty.receipts.is_empty() && empty.writes.is_empty());
+}
+
+#[test]
+fn a_fee_above_128_bits_wins_its_nonce_and_never_runs() {
+    // Nonces 0 and 1 at a fee cap of 10, and nonce 0 at a fee cap of 2^128,
+    // each with a tip cap of 1. At a base fee of 10 only the last pays a tip.
+    let first = hex!("02f865830ae3f380010a8252089400000000000000000000000000000000000000a10180c001a0db400674d809ce6e773168860fc9fbc102e2d5e29e83ea654ac02faead86eaada05ce44068001b7b2aed02a75d5483e25205cf8ce9c466c1681ff8d8dc6d59e981").to_vec();
+    let second = hex!("02f865830ae3f301010a8252089400000000000000000000000000000000000000a10180c080a00857d9a54921948d808caa6dddb6c977c88676e472c264e289efa49313776aa4a0121a579fcc3dbc3c45f434122c1e26ef88bf9b914ff4ee16df1a2e9b381b9bb0").to_vec();
+    let wide = hex!("02f876830ae3f380019101000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a0b148ebe446041ceff8739d1d99982d723762ca02f37bb55711e548644534fc74a0715ee9103d4129acf0ad9fe2c77a1a79345f443a08973127b44de69d4c71a1f2").to_vec();
+    let sender = hex!("2f2965c66227deda47c5815a5487637874ff4a4c");
+    assert!(decode(&wide).is_err(), "admission takes no such fee");
+    let tx = &decode_block(std::slice::from_ref(&wide), &CHAIN).txs[0];
+    assert_eq!((tx.sender, tx.hash), (sender, keccak256(&wide).0));
+    assert_eq!(tx.fee_cap(), U256::ONE << 128);
+    assert_eq!(tx.tip_cap(), Some(U256::ONE));
+
+    let state = FlatState::with_account(0, sender, U256::from(u128::MAX), 0, Vec::new(), [])
+        .expect("state");
+    let context = wide_fee_context(U256::from(10).to_be_bytes());
+    let plan = |txs: &[Vec<u8>]| {
+        let (plan, removed) = plan_cut(
+            &Sequential,
+            &NoNatives,
+            state.view(),
+            &|_| None,
+            &context,
+            decode_block(txs, &CHAIN),
+            &CHAIN,
+        )
+        .unwrap();
+        assert_eq!(removed[axion_ordering::Removal::NonceConflict as usize], 1);
+        assert_eq!((plan.receipts.len(), plan.writes.len()), (0, 0));
+        plan.rejected
+    };
+    let rejected = plan(&[first, second, wide.clone()]);
+    assert_eq!(rejected[0].hash, keccak256(&wide).0);
+    assert_eq!(rejected.len(), 2);
+
+    // Nonce 0 at a fee cap of 2^130, with tip caps of 2^128 and 2^129. The
+    // first has the lower hash, so it would win a tie at 128 bits.
+    let lower = hex!("02f887830ae3f3809101000000000000000000000000000000009104000000000000000000000000000000008252089400000000000000000000000000000000000000a10d80c001a08422d98dc5b2aded4b7edbeed72c96c2f4f36b69698c9d557f5908e9f0058999a010617f2751e97a8260561707df2ca784740b70bc712e7f59abe19d124b096954").to_vec();
+    let higher = hex!("02f887830ae3f3809102000000000000000000000000000000009104000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a04c04164440381ca97d4ffb86e39908c0d6a9e0c2ad81644fb8a0b3cb375fb7ada07029c8aac089559b4cd805aa38618408d0e448b781208d7e31633153a9ab53b5").to_vec();
+    assert!(keccak256(&lower) < keccak256(&higher));
+    let rejected = plan(&[lower, higher.clone()]);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].hash, keccak256(&higher).0);
 }
 
 #[test]

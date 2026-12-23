@@ -7,8 +7,11 @@ receipt field, and the full post-state.
 `sei-chain/` is a Go runner that executes the specs execution vectors and
 seeded random blocks through sei-chain and writes each case with its output.
 `axion/` runs the same cases through `axion-executor`, once with each engine, and
-prints every field that differs. Blocks are given already ordered, so canonical ordering is not
-compared.
+prints every field that differs. Half of the random blocks are given as the
+transactions of the lane blocks, so both clients put them in canonical order; the
+other blocks are given already ordered. Random blocks also hold transactions that
+do not decode, which both must drop, and transactions with a fee above 128 bits.
+The `g2` profile leaves both kinds out, since that release rejects the whole block.
 
 The runner also generates chains that run EVM-only staking from an
 autobahn.json with `evm_governance` and `evm_staking`. Each block of a chain

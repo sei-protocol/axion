@@ -132,6 +132,30 @@ fn matches_sei_chain() {
     check(&network, expected);
 }
 
+#[test]
+fn transactions_that_do_not_decode_leave_the_app_hash_alone() {
+    let run = |txs| {
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        let block = test_block(1, txs);
+        let mut state = FlatState::new();
+        execute(&Sequential, &mut state, &network, &Tip::default(), block).expect("executes")
+    };
+    let clean = run(vec![legacy_transfer(1), legacy_transfer(0)]);
+    let dirty = run(vec![
+        vec![0xc0],
+        legacy_transfer(1),
+        vec![3],
+        legacy_transfer(0),
+    ]);
+    assert_eq!(dirty.tip, clean.tip);
+    assert_eq!(dirty.output.receipts, clean.output.receipts);
+    assert_eq!(
+        (clean.output.txs, dirty.output.txs),
+        (vec![1, 0], vec![3, 1])
+    );
+}
+
 /// App hashes of blocks run by sei-chain's EVM-only app (d1142e120) from
 /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
 /// signer and 7 wei for 0x…02: a transfer from the signer beside one from

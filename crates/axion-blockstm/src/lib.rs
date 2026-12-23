@@ -735,7 +735,7 @@ mod tests {
         }
         let mut state = FlatState::new();
         state.apply(0, &writes).expect("pre-state");
-        let txs = decode_block(&raw, &chain).expect("decode");
+        let txs = decode_block(&raw, &chain).txs;
         let env = Env {
             chain_id: chain.chain_id,
             spec: chain.spec,

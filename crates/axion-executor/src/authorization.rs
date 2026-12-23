@@ -4,17 +4,24 @@ use super::*;
 use axion_engine::EngineError;
 use axion_pq_auth::state::Params;
 
-pub(super) fn active(pre: &dyn PreState, txs: &[DecodedTx]) -> Result<bool, BlockError> {
+/// Whether SIP-5 is active at `pre`. A block on such a chain is not valid with
+/// a transaction that it would drop elsewhere, nor with a classical one.
+pub(super) fn active(
+    pre: &dyn PreState,
+    txs: &[DecodedTx],
+    dropped: &[Dropped],
+) -> Result<bool, BlockError> {
     // A chain that never wrote the registry's parameters has no registry.
     let params = Params::read(|slot| pre.storage(REGISTRY, slot));
     let active =
         params.map_err(|e| BlockError::Engine(EngineError::State(e)))? != Params::inactive();
-    if let Some((index, tx)) = txs
-        .iter()
-        .enumerate()
-        .find(|(_, tx)| tx.pq.is_some() != active)
-    {
-        return Err(unsupported_type(index, tx));
+    if active {
+        if let Some(tx) = dropped.first() {
+            return Err(tx.clone().into());
+        }
+        if let Some((index, tx)) = txs.iter().enumerate().find(|(_, tx)| tx.pq.is_none()) {
+            return Err(unsupported_type(index, tx));
+        }
     }
     Ok(active)
 }
@@ -26,10 +33,17 @@ pub(super) fn authorize(
     h_batch: Option<u64>,
     active: bool,
 ) -> Result<Authorization, BlockError> {
-    if let Input::Cut(cut) = input {
-        if active {
-            cut.candidates(env.base_fee);
+    if !active {
+        let mut auth = Authorization::default();
+        if input.txs().iter().any(|tx| tx.pq.is_some()) {
+            let why = "unsupported transaction type";
+            let refused = |tx: &DecodedTx| tx.pq.is_some().then_some(why);
+            auth.refused = input.txs().iter().map(refused).collect();
         }
+        return Ok(auth);
+    }
+    if let Input::Cut(cut) = input {
+        cut.candidates(env.base_fee);
     }
     unauthorized(
         env,
@@ -59,9 +73,6 @@ fn unauthorized(
 ) -> Result<Authorization, EngineError> {
     let slot = |slot| state.storage(REGISTRY, slot);
     let params = Params::read(slot).map_err(EngineError::State)?;
-    if params == Params::inactive() && txs.iter().all(|tx| tx.pq.is_none()) {
-        return Ok(Authorization::default());
-    }
     // Each leader names its own members. A follower has no signature or
     // proof field, so its signing hash identifies its entire envelope.
     let followers =

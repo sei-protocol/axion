@@ -14,8 +14,8 @@ pub(super) struct Cut {
 }
 
 fn meta(tx: &DecodedTx, base_fee: U256) -> TxMeta {
-    let cap = U256::from(tx.max_fee_per_gas());
-    let tip = tx.max_priority_fee_per_gas().map_or(cap, U256::from);
+    let cap = tx.fee_cap();
+    let tip = tx.tip_cap().unwrap_or(cap);
     TxMeta {
         hash: tx.hash,
         sender: tx.sender,

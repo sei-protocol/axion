@@ -33,7 +33,8 @@
 #   BATCH_MS      how long a maker gathers a batch  (default 100)
 #   PQ_CONSENSUS  committee signatures of the SIP-5 variants: mldsa87,
 #                 mldsa65, classical                (default mldsa87)
-#   BASELINE_REF  the classical baseline            (default origin/main)
+#   BASELINE_REF  the classical baseline, must include the `axion` CLI binary
+#                 with native genesis/PEM support   (default origin/main)
 #   PQ_RACE_DIR   where networks and logs go        (default target/pq-race)
 #   PQ_RACE_OUT   where the combined results go     (default pq-race.json)
 #
@@ -128,6 +129,10 @@ for variant in $variants; do
         [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
         (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p axion-follow)
         node=$work/baseline-target/release/axion
+        if [ ! -x "$node" ]; then
+            echo "BASELINE_REF=$baseline_ref did not build the axion CLI binary ($node); use a ref with native config support" >&2
+            exit 1
+        fi
     else
         case $variant in
         sip5) auth=mldsa87 prefix=RATES ;;

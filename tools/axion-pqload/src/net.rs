@@ -176,7 +176,8 @@ fn write_local(flags: &HashMap<&str, &str>) -> Result<(), String> {
     // Shared axion.toml at the network root plus per-node configs.
     let root = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let genesis_path = toml_string(&root.join("genesis.json").to_string_lossy());
-    let shared_toml = render_shared_toml(&peers, &hot_certs);
+    let hot_certs_dir = write_hot_certs_dir(dir, &hot_certs).map_err(io)?;
+    let shared_toml = render_shared_toml(&peers, hot_certs_dir.as_deref());
     fs::write(dir.join("axion.toml"), &shared_toml).map_err(io)?;
 
     for (i, peer) in peers.iter().enumerate() {
@@ -306,7 +307,26 @@ fn toml_string(s: &str) -> String {
     serde_json::to_string(s).expect("string serializes as valid TOML basic string")
 }
 
-fn render_shared_toml(peers: &[PeerEntry], hot_certs: &BTreeMap<String, Vec<String>>) -> String {
+fn write_hot_certs_dir(
+    dir: &Path,
+    hot_certs: &BTreeMap<String, Vec<String>>,
+) -> io::Result<Option<std::path::PathBuf>> {
+    if hot_certs.is_empty() {
+        return Ok(None);
+    }
+    let certs_dir = dir.join("hot_certs");
+    fs::create_dir_all(&certs_dir)?;
+    for (val_pub, certs) in hot_certs {
+        let mut body = String::new();
+        for cert in certs {
+            writeln!(body, "{cert}").unwrap();
+        }
+        fs::write(certs_dir.join(format!("{val_pub}.hex")), body)?;
+    }
+    Ok(Some(fs::canonicalize(&certs_dir).unwrap_or(certs_dir)))
+}
+
+fn render_shared_toml(peers: &[PeerEntry], hot_certs_dir: Option<&Path>) -> String {
     let mut out = String::new();
     for peer in peers {
         writeln!(out, "[[p2p.peers]]").unwrap();
@@ -316,18 +336,14 @@ fn render_shared_toml(peers: &[PeerEntry], hot_certs: &BTreeMap<String, Vec<Stri
         writeln!(out, "evm_rpc = \"{}\"", peer.evm_rpc).unwrap();
         writeln!(out).unwrap();
     }
-    if !hot_certs.is_empty() {
-        writeln!(out, "[pq.hot_certs]").unwrap();
-        for (val_pub, certs) in hot_certs {
-            write!(out, "\"{val_pub}\" = [").unwrap();
-            for (idx, cert) in certs.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                write!(out, "\"{cert}\"").unwrap();
-            }
-            writeln!(out, "]").unwrap();
-        }
+    if let Some(dir) = hot_certs_dir {
+        writeln!(out, "[pq]").unwrap();
+        writeln!(
+            out,
+            "hot_certs_dir = {}",
+            toml_string(&dir.to_string_lossy())
+        )
+        .unwrap();
     }
     out
 }
@@ -629,7 +645,12 @@ fn write_chart(flags: &HashMap<&str, &str>) -> Result<(), String> {
     )
     .map_err(io)?;
 
-    fs::write(dir.join("axion.toml"), render_shared_toml(&[], &hot_certs)).map_err(io)?;
+    let hot_certs_dir = write_hot_certs_dir(dir, &hot_certs).map_err(io)?;
+    fs::write(
+        dir.join("axion.toml"),
+        render_shared_toml(&[], hot_certs_dir.as_deref()),
+    )
+    .map_err(io)?;
     fs::write(dir.join("values.yaml"), yaml).map_err(io)
 }
 
@@ -904,10 +925,14 @@ mod tests {
         assert!(parsed.validators[0].pq_root_key.is_some());
 
         let root = fs::canonicalize(dir.path()).unwrap();
+        let expected_certs_dir = root.join("hot_certs");
         let shared_cfg = axion_follow::config::ConfigFile::load(&dir.path().join("axion.toml"))
             .expect("shared axion.toml loads strictly");
         assert_eq!(shared_cfg.p2p.peers.as_ref().unwrap().len(), 1);
-        assert_eq!(shared_cfg.pq.as_ref().unwrap().hot_certs.len(), 1);
+        assert_eq!(
+            shared_cfg.pq.as_ref().unwrap().hot_certs_dir.as_deref(),
+            Some(expected_certs_dir.as_path())
+        );
 
         let val_file = axion_follow::config::ConfigFile::load(&dir.path().join("v0/axion.toml"))
             .expect("validator axion.toml loads strictly");
@@ -917,7 +942,25 @@ mod tests {
         assert_eq!(val_cfg.node.genesis, root.join("genesis.json"));
         assert!(val_cfg.node.genesis.is_file());
         assert_eq!(val_cfg.p2p.peers.len(), 1);
-        assert_eq!(val_cfg.pq.as_ref().unwrap().hot_certs.len(), 1);
+        assert_eq!(
+            val_cfg.pq.as_ref().unwrap().hot_certs_dir.as_deref(),
+            Some(expected_certs_dir.as_path())
+        );
+        let cert_files: Vec<_> = fs::read_dir(&expected_certs_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(cert_files.len(), 1);
+        let cert_lines: Vec<String> = fs::read_to_string(&cert_files[0])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(cert_lines.len(), 2);
+        for line in &cert_lines {
+            let bytes = hex::decode(line).expect("valid cert hex");
+            Cert::decode(&bytes).expect("valid hot cert");
+        }
         let node_key_path = val_cfg.node.node_key.as_ref().expect("node_key resolved");
         assert_eq!(node_key_path, &root.join("v0/keys/node.pem"));
         pem::decode_ed25519(&fs::read_to_string(node_key_path).unwrap())
@@ -937,7 +980,10 @@ mod tests {
         assert_eq!(fol_cfg.node.role, Some(axion_follow::config::Role::Rpc));
         assert!(fol_cfg.validator.is_none());
         assert_eq!(fol_cfg.p2p.peers.len(), 1);
-        assert_eq!(fol_cfg.pq.as_ref().unwrap().hot_certs.len(), 1);
+        assert_eq!(
+            fol_cfg.pq.as_ref().unwrap().hot_certs_dir.as_deref(),
+            Some(expected_certs_dir.as_path())
+        );
 
         let doc: serde_json::Value = serde_json::from_slice(&raw_genesis).unwrap();
         let alloc = doc["evm_alloc"].as_object().unwrap();
@@ -1106,7 +1152,14 @@ mod tests {
 
         let chart_cfg = axion_follow::config::ConfigFile::load(&dir.path().join("axion.toml"))
             .expect("PQ chart axion.toml loads strictly");
-        assert_eq!(chart_cfg.pq.as_ref().unwrap().hot_certs.len(), 2);
+        let certs_dir = chart_cfg
+            .pq
+            .as_ref()
+            .unwrap()
+            .hot_certs_dir
+            .as_ref()
+            .expect("hot_certs_dir set");
+        assert_eq!(fs::read_dir(certs_dir).unwrap().count(), 2);
 
         let values = fs::read_to_string(dir.path().join("values.yaml")).unwrap();
         assert!(values.contains("pq:\n  enabled: true\n  consensus: \"mldsa65\""));

@@ -118,6 +118,26 @@ receipts_mib = 128
         .unwrap();
     assert_eq!(bad.status.code(), Some(3));
 
+    // Malformed AXION_LOG_LEVEL exits 3 (config error, not clap exit 2).
+    let bad_env = axion()
+        .args(["--config", cfg_path.to_str().unwrap(), "config", "validate"])
+        .env("AXION_LOG_LEVEL", "verbose")
+        .output()
+        .unwrap();
+    assert_eq!(bad_env.status.code(), Some(3));
+
+    // [p2p].peer matching no [[p2p.peers]] exits 3.
+    let bad_peer = dir.path().join("bad-peer.toml");
+    write_file(
+        &bad_peer,
+        "[node]\ngenesis = \"/tmp/genesis.json\"\n[p2p]\npeer = \"127.0.0.1:26656\"\n",
+    );
+    let peer_out = axion()
+        .args(["--config", bad_peer.to_str().unwrap(), "config", "validate"])
+        .output()
+        .unwrap();
+    assert_eq!(peer_out.status.code(), Some(3));
+
     // Classical build rejects [pq] with exact message and exit 3.
     let pq_path = dir.path().join("pq.toml");
     write_file(&pq_path, "[pq]\nslh_sign_threads = 2\n");

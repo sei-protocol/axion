@@ -52,11 +52,11 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 
     /// Base log level for Axion targets (overridden by RUST_LOG when set).
-    #[arg(long, global = true, env = "AXION_LOG_LEVEL")]
+    #[arg(long, global = true)]
     pub log_level: Option<LogLevel>,
 
     /// Log output format (text or json).
-    #[arg(long, global = true, env = "AXION_LOG_FORMAT")]
+    #[arg(long, global = true)]
     pub log_format: Option<LogFormat>,
 
     /// Emit machine-readable JSON for utility subcommands.
@@ -409,10 +409,16 @@ fn load_and_resolve(
     let file = match config_path {
         Some(path) => ConfigFile::load(&path).map_err(|e| CliErr::config(e.to_string()))?,
         None => match home.as_ref().map(|h| h.join("axion.toml")) {
-            Some(default_path) if default_path.exists() => {
-                ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
-            }
-            _ => ConfigFile::default(),
+            Some(default_path) => match default_path.try_exists() {
+                Ok(true) => {
+                    ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
+                }
+                Ok(false) => ConfigFile::default(),
+                Err(e) => {
+                    return Err(CliErr::config(format!("{}: {e}", default_path.display())));
+                }
+            },
+            None => ConfigFile::default(),
         },
     };
     let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
@@ -458,7 +464,7 @@ fn apply_process_config(cfg: &ResolvedConfig) -> Result<(), CliErr> {
     if let Some(recover) = cfg.runtime.recover_threads {
         axion_pipeline::pools::set_recover_threads(recover);
     }
-    if let Some(sims) = cfg.rpc.max_simulations {
+    if let Some(sims) = cfg.rpc.max_simulations.or(cfg.runtime.cpus) {
         axion_rpc::set_max_simulations(sims);
     }
     #[cfg(feature = "pq")]

@@ -232,6 +232,10 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         served_roads: flags.served_roads,
         served_disk_gib: flags.served_disk_gib,
         pem_keys: true,
+        genesis_time: Some(axion_p2p::autobahn::Timestamp {
+            seconds: Some(native.genesis_time.seconds),
+            nanos: Some(native.genesis_time.nanos as i32),
+        }),
     });
 
     let snapshot_chain_id = flags.snapshots.as_ref().map(|_| native.chain_id.clone());
@@ -303,6 +307,7 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
         served_roads: flags.served_roads,
         served_disk_gib: flags.served_disk_gib,
         pem_keys: false,
+        genesis_time: None,
     });
     let autobahn = fs::read(config).map_err(|e| format!("{config}: {e}"))?;
     let (chain_id, alloc) =
@@ -772,6 +777,76 @@ mod tests {
         assert_eq!(ended("x", tokio::spawn(async {})).await, "x stopped");
         let panicked = tokio::spawn(async { panic!("p") });
         assert_eq!(ended("x", panicked).await, "x panicked");
+    }
+
+    #[test]
+    fn read_native_config_loads_genesis_pem_peers_and_offset_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let val_seed = [9u8; 32];
+        let val_pub = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&val_seed));
+        let node_pub = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&[10u8; 32]));
+        let val_pem = dir.path().join("validator.pem");
+        fs::write(&val_pem, axion_crypto::pem::encode_ed25519(&val_seed)).unwrap();
+        let genesis_path = dir.path().join("genesis.json");
+        fs::write(
+            &genesis_path,
+            format!(
+                r#"{{
+  "version": 1,
+  "chain_id": "axion-native-1",
+  "evm_chain_id": 713715,
+  "genesis_time": "2026-01-01T02:00:00+02:00",
+  "initial_height": 1,
+  "block_gas_limit": 100000000,
+  "epoch": {{ "max_gas": 25000000 }},
+  "validators": [{{ "validator_key": "0x{val_pub}" }}],
+  "evm_alloc": {{ "0x0000000000000000000000000000000000000001": {{ "balance": "0x1000" }} }}
+}}"#
+            ),
+        )
+        .unwrap();
+        let toml_str = format!(
+            r#"
+[node]
+role = "validator"
+genesis = "{}"
+data = "{}"
+
+[p2p]
+peer = "127.0.0.1:26656"
+
+[[p2p.peers]]
+validator_key = "{val_pub}"
+node_key = "{node_pub}"
+address = "127.0.0.1:26656"
+evm_rpc = "http://127.0.0.1:8545"
+
+[validator]
+key = "{}"
+listen = "127.0.0.1:26656"
+addr = "127.0.0.1:26656"
+evm_rpc = "http://127.0.0.1:8545"
+"#,
+            genesis_path.display(),
+            dir.path().join("data").display(),
+            val_pem.display(),
+        );
+        let file = crate::config::ConfigFile::parse_toml(&toml_str).unwrap();
+        let resolved = crate::config::resolve(
+            None,
+            file,
+            crate::config::ConfigFile::default(),
+            crate::config::ConfigFile::default(),
+        )
+        .unwrap();
+        let cfg = read_native_config(&resolved).unwrap();
+        assert_eq!(cfg.peers.len(), 1);
+        assert_eq!(cfg.peers[0].address, "127.0.0.1:26656");
+        let v = cfg.validator.expect("validator options");
+        assert!(v.pem_keys);
+        let ts = v.genesis_time.expect("pre-parsed genesis_time");
+        assert_eq!(ts.seconds, Some(1_767_225_600));
+        assert_eq!(ts.nanos, Some(0));
     }
 
     #[cfg(feature = "pq")]

@@ -67,6 +67,9 @@ pub struct Options {
     pub served_disk_gib: u64,
     /// When true, `key` is loaded as PKCS#8 PEM rather than legacy seid JSON.
     pub pem_keys: bool,
+    /// Pre-parsed genesis timestamp from native `genesis.json` (avoids re-parsing
+    /// with the stricter CometBFT UTC-Z parser).
+    pub genesis_time: Option<Timestamp>,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -95,8 +98,12 @@ pub async fn start(
     }
     #[cfg(feature = "pq")]
     axion_p2p::hot::check_signer(&key)?;
-    let genesis =
-        genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?;
+    let genesis = match opts.genesis_time.clone() {
+        Some(t) => t,
+        None => {
+            genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?
+        }
+    };
     let node = Node::open(Config {
         seed: key,
         dir: dir.to_owned(),

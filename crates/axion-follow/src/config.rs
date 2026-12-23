@@ -953,6 +953,15 @@ pub fn resolve(
         None => None,
     };
 
+    let peers = resolve_peers(merged.p2p.peers.unwrap_or_default())?;
+    if let Some(ref peer_addr) = merged.p2p.peer {
+        if !peers.iter().any(|p| &p.address == peer_addr) {
+            return Err(ConfigError::Validation(format!(
+                "p2p.peer {peer_addr:?} matches no entry in p2p.peers"
+            )));
+        }
+    }
+
     Ok(ResolvedConfig {
         home,
         node: NodeConfig {
@@ -967,7 +976,7 @@ pub fn resolve(
             peer: merged.p2p.peer,
             transport: merged.p2p.transport.unwrap_or_default(),
             tls_sig_alg: merged.p2p.tls_sig_alg.unwrap_or_default(),
-            peers: resolve_peers(merged.p2p.peers.unwrap_or_default())?,
+            peers,
         },
         rpc: RpcConfig {
             listen: merged.rpc.listen,

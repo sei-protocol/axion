@@ -11,6 +11,13 @@ use base64::Engine;
 const SECRET_KEY: &str = "tendermint/PrivKeyEd25519";
 const PUBLIC_KEY: &str = "tendermint/PubKeyEd25519";
 
+/// Reads the 32-byte Ed25519 seed from a PKCS#8 PEM file at `path`.
+pub fn load_pem(path: &Path) -> Result<[u8; 32]> {
+    let pem = std::fs::read_to_string(path)?;
+    axion_crypto::pem::decode_ed25519(&pem)
+        .map_err(|e| Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+}
+
 /// Reads the ed25519 seed from the key file at `path`, checking that the
 /// public key it records is the seed's.
 pub fn load(path: &Path) -> Result<[u8; 32]> {
@@ -101,5 +108,25 @@ mod tests {
         assert_eq!(load_node(&path).unwrap(), seed);
         std::fs::write(&path, file(ed25519::public(&[8; 32]))).unwrap();
         assert!(load_node(&path).is_err());
+    }
+
+    #[test]
+    fn loads_ed25519_pkcs8_pem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validator.pem");
+        let seed = [42u8; 32];
+        let pem = axion_crypto::pem::encode_ed25519(&seed);
+        std::fs::write(&path, pem).unwrap();
+        assert_eq!(load_pem(&path).unwrap(), seed);
+
+        // Wrong key scheme (ML-DSA-65) must be rejected.
+        let mldsa =
+            axion_crypto::pem::encode_mldsa(axion_crypto::pem::KeyKind::MlDsa65, &seed).unwrap();
+        std::fs::write(&path, mldsa).unwrap();
+        assert_eq!(load_pem(&path).unwrap_err().kind(), ErrorKind::InvalidData);
+
+        // Malformed PEM must be rejected.
+        std::fs::write(&path, "not a pem file").unwrap();
+        assert_eq!(load_pem(&path).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

@@ -1,0 +1,36 @@
+[package]
+name = "axion-pqscale"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = [
+    "dep:alloy-primitives",
+    "dep:aws-lc-rs",
+    "dep:fips204",
+    "dep:fips205",
+    "dep:libcrux-ml-dsa",
+    "dep:serde_json",
+    "dep:axion-pq",
+    "dep:axion-pq-auth",
+    "dep:slh-dsa",
+]
+
+[dependencies]
+alloy-primitives = { optional = true, workspace = true }
+aws-lc-rs = { optional = true, version = "=1.19.0" }
+fips204 = { optional = true, workspace = true, features = ["ml-dsa-87"] }
+fips205 = { optional = true, version = "=0.4.1" }
+libcrux-ml-dsa = { optional = true, version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
+serde_json = { optional = true, workspace = true }
+axion-pq = { optional = true, path = "../../crates/axion-pq", features = ["pq"] }
+axion-pq-auth = { optional = true, path = "../../crates/axion-pq-auth", features = ["pq"] }
+slh-dsa = { optional = true, version = "=0.2.0" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "axion-pqscale"
+required-features = ["pq"]

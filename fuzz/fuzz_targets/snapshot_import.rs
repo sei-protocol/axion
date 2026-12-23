@@ -4,10 +4,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use seth_pipeline::snapshot;
-use seth_pipeline::{Backend, Retention};
-use seth_p2p::follow::Epochs;
-use seth_p2p::verify::{Committee, Epoch, Member};
+use axion_pipeline::snapshot;
+use axion_pipeline::{Backend, Retention};
+use axion_p2p::follow::Epochs;
+use axion_p2p::verify::{Committee, Epoch, Member};
 
 const GAS_LIMIT: u64 = 35_000_000;
 const COMMITTEE: &[u8] = b"committee";
@@ -26,7 +26,7 @@ fn epochs() -> &'static Fixed {
     static EPOCHS: OnceLock<Fixed> = OnceLock::new();
     EPOCHS.get_or_init(|| {
         let value: serde_json::Value =
-            serde_json::from_str(include_str!("../../crates/seth-p2p/testdata/autobahn_golden.json"))
+            serde_json::from_str(include_str!("../../crates/axion-p2p/testdata/autobahn_golden.json"))
                 .unwrap();
         let members = value["members"]
             .as_array()

@@ -1,36 +1,36 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/seth-crypto",
-    "crates/seth-pq",
-    "tools/seth-pqload",
-    "tools/seth-pqscale",
-    "crates/seth-pq-auth",
-    "crates/seth-evm-tx",
-    "crates/seth-lthash",
-    "crates/seth-ordering",
-    "crates/seth-state-layout",
-    "crates/seth-state-sync",
-    "crates/seth-engine",
-    "crates/seth-flat-state",
-    "crates/seth-executor",
-    "crates/seth-blockstm",
-    "crates/seth-node",
-    "crates/seth-p2p",
-    "crates/seth-storage",
-    "crates/seth-admission",
-    "crates/seth-pipeline",
-    "crates/seth-follow",
-    "crates/seth-giga",
-    "crates/seth-gov",
-    "crates/seth-rpc",
-    "crates/seth-slh",
-    "crates/seth-types",
-    "crates/seth-validator",
-    "crates/seth-wal",
-    "crates/seth-conformance",
+    "crates/axion-crypto",
+    "crates/axion-pq",
+    "tools/axion-pqload",
+    "tools/axion-pqscale",
+    "crates/axion-pq-auth",
+    "crates/axion-evm-tx",
+    "crates/axion-lthash",
+    "crates/axion-ordering",
+    "crates/axion-state-layout",
+    "crates/axion-state-sync",
+    "crates/axion-engine",
+    "crates/axion-flat-state",
+    "crates/axion-executor",
+    "crates/axion-blockstm",
+    "crates/axion-node",
+    "crates/axion-p2p",
+    "crates/axion-storage",
+    "crates/axion-admission",
+    "crates/axion-pipeline",
+    "crates/axion-follow",
+    "crates/axion-giga",
+    "crates/axion-gov",
+    "crates/axion-rpc",
+    "crates/axion-slh",
+    "crates/axion-types",
+    "crates/axion-validator",
+    "crates/axion-wal",
+    "crates/axion-conformance",
     "parity/giga",
-    "parity/seth",
+    "parity/axion",
 ]
 
 [workspace.package]
@@ -51,7 +51,7 @@ fips204 = { version = "=0.5.2", default-features = false }
 hex = "=0.4.3"
 http-body = "=1.1.0"
 http-body-util = "=0.1.5"
-# On an upgrade, re-check the batch handling copied into seth-rpc's calls.rs.
+# On an upgrade, re-check the batch handling copied into axion-rpc's calls.rs.
 jsonrpsee = "=0.25.1"
 k256 = { version = "=0.13.4", features = ["ecdsa"] }
 proptest = "=1.10.0"
@@ -78,7 +78,7 @@ curve25519-dalek = { opt-level = 3 }
 ed25519-dalek = { opt-level = 3 }
 keccak = { opt-level = 3 }
 poly1305 = { opt-level = 3 }
-seth-slh = { opt-level = 3 }
+axion-slh = { opt-level = 3 }
 sha2 = { opt-level = 3 }
 shake = { opt-level = 3 }
 slh-dsa = { opt-level = 3 }

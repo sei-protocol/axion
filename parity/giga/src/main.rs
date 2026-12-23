@@ -1,6 +1,6 @@
-//! Replays giga-testnet-0 blocks written by `fetch.py` through Seth's
+//! Replays giga-testnet-0 blocks written by `fetch.py` through Axion's
 //! compatibility mode, starting each from the live pre-state the prestate
-//! tracer reports, and prints every receipt or post-state field where Seth and
+//! tracer reports, and prints every receipt or post-state field where Axion and
 //! the live network disagree.
 
 use std::collections::{btree_map::Entry, BTreeMap};
@@ -11,13 +11,13 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{keccak256, Address, Signature, TxKind, B256, U256};
+use axion_blockstm::{BlockStm, Interpreter};
+use axion_conformance::{fixed_hex, hex_value};
+use axion_engine::{Engine, Receipt, Sequential};
+use axion_flat_state::FlatState;
+use axion_giga::block::{execute, Block, Network, Tip};
+use axion_state_layout::flat::Write;
 use serde_json::{Map, Value};
-use seth_blockstm::{BlockStm, Interpreter};
-use seth_conformance::{fixed_hex, hex_value};
-use seth_engine::{Engine, Receipt, Sequential};
-use seth_flat_state::FlatState;
-use seth_giga::block::{execute, Block, Network, Tip};
-use seth_state_layout::flat::Write;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
         _ => &Sequential,
     };
     if args.is_empty() {
-        eprintln!("usage: seth-giga-replay [--block-stm|--evm2-block-stm] <block.json>...");
+        eprintln!("usage: axion-giga-replay [--block-stm|--evm2-block-stm] <block.json>...");
         return ExitCode::from(2);
     }
     let mut differences = 0usize;
@@ -110,12 +110,12 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
             txs,
         },
     )
-    .map_err(|e| format!("block rejected by Seth: {e:?}"))?;
+    .map_err(|e| format!("block rejected by Axion: {e:?}"))?;
 
     let mut found = Vec::new();
-    let mut check = |what: String, seth: String, live: String| {
-        if seth != live {
-            found.push(format!("{what}: seth={seth} live={live}"));
+    let mut check = |what: String, axion: String, live: String| {
+        if axion != live {
+            found.push(format!("{what}: axion={axion} live={live}"));
         }
     };
     check(
@@ -140,7 +140,7 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
     }
     let post = post_state(pre, &doc["diff"])?;
     for (address, live) in &post {
-        let seth = Account {
+        let axion = Account {
             balance: state.balance(&address.0 .0).map_err(|e| e.to_string())?,
             nonce: state.nonce(&address.0 .0).map_err(|e| e.to_string())?,
             code: state.code(&address.0 .0).map_err(|e| e.to_string())?,
@@ -157,14 +157,14 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
         };
         check(
             format!("{address}"),
-            format!("{seth:?}"),
+            format!("{axion:?}"),
             format!("{live:?}"),
         );
     }
     Ok(found)
 }
 
-/// A receipt as both sides render it. Seth reports a rejected transaction as
+/// A receipt as both sides render it. Axion reports a rejected transaction as
 /// using no gas; the live node stores no receipt for it.
 fn summary(r: &Receipt) -> String {
     if r.gas_used == 0 {
@@ -362,26 +362,26 @@ fn writes(pre: &BTreeMap<Address, Account>) -> Vec<Write> {
         let a = &address.0 .0;
         if !account.balance.is_zero() {
             put(
-                &seth_state_layout::balance_key(a),
+                &axion_state_layout::balance_key(a),
                 account.balance.to_be_bytes_vec(),
             );
         }
         if account.nonce != 0 {
             put(
-                &seth_state_layout::nonce_key(a),
+                &axion_state_layout::nonce_key(a),
                 account.nonce.to_be_bytes().to_vec(),
             );
         }
         if !account.code.is_empty() {
-            put(&seth_state_layout::code_key(a), account.code.clone());
+            put(&axion_state_layout::code_key(a), account.code.clone());
             put(
-                &seth_state_layout::code_hash_key(a),
+                &axion_state_layout::code_hash_key(a),
                 keccak256(&account.code).to_vec(),
             );
         }
         for (slot, value) in &account.storage {
             if !value.is_zero() {
-                put(&seth_state_layout::storage_key(a, &slot.0), value.to_vec());
+                put(&axion_state_layout::storage_key(a, &slot.0), value.to_vec());
             }
         }
     }

@@ -4,7 +4,7 @@ use std::io::{Cursor, Read};
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use seth_state_layout::snapshot::{chunk_name, put_uvarint, Manifest, RowReader, FORMAT};
+use axion_state_layout::snapshot::{chunk_name, put_uvarint, Manifest, RowReader, FORMAT};
 
 #[derive(Arbitrary, Debug)]
 struct Snapshot {

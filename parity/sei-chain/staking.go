@@ -143,7 +143,7 @@ func newStakingAccount(name string) stakingAccount {
 // each operator its stake and 5 SEI more, and each of funded 1000 SEI.
 func stakingConfig(name string, operators []stakingAccount, stakes []int64, funded []stakingAccount) *autobahnFile {
 	fc := config.AutobahnFileConfig{
-		PersistentStateDir: "/tmp/seth-parity",
+		PersistentStateDir: "/tmp/axion-parity",
 		DialInterval:       jsonutil.Duration(10 * time.Second),
 		EVMGovernance:      utils.Some(config.EVMGovernance{Params: config.NewEVMGovernanceParams(gov.DefaultParams())}),
 		EVMStaking:         utils.Some(config.EVMStaking{}),

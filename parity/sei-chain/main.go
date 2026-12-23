@@ -1,6 +1,6 @@
 // Command sei-chain runs EVM-only blocks through sei-chain's giga/evmonly
-// executor and writes each case with sei-chain's output, for seth-parity to
-// compare against Seth.
+// executor and writes each case with sei-chain's output, for axion-parity to
+// compare against Axion.
 package main
 
 import (

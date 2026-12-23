@@ -1,0 +1,34 @@
+[package]
+name = "axion-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = ["axion-executor/pq", "axion-p2p/pq", "dep:axion-pq", "dep:axion-pq-auth"]
+
+[dependencies]
+alloy-primitives.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+axion-executor = { path = "../axion-executor" }
+axion-pq = { optional = true, path = "../axion-pq" }
+axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" }
+axion-state-layout = { path = "../axion-state-layout" }
+axion-types = { path = "../axion-types" }
+
+[dev-dependencies]
+revm.workspace = true
+axion-blockstm = { path = "../axion-blockstm" }
+axion-ordering = { path = "../axion-ordering" }
+axion-crypto = { path = "../axion-crypto" }
+axion-engine = { path = "../axion-engine" }
+axion-giga = { path = "../axion-giga" }
+axion-gov = { path = "../axion-gov" }
+axion-lthash = { path = "../axion-lthash" }
+axion-p2p = { path = "../axion-p2p" }
+axion-state-sync = { path = "../axion-state-sync" }
+prost = "=0.13.5"
+
+[lints]
+workspace = true

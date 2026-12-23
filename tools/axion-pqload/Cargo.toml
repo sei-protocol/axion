@@ -1,0 +1,56 @@
+[package]
+name = "axion-pqload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = [
+    "axion-evm-tx/pq",
+    "axion-p2p/pq",
+    "dep:alloy-consensus",
+    "dep:alloy-eips",
+    "dep:alloy-primitives",
+    "dep:base64",
+    "dep:hex",
+    "dep:jsonrpsee",
+    "dep:k256",
+    "dep:rayon",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:axion-evm-tx",
+    "dep:axion-p2p",
+    "dep:axion-pq",
+    "dep:axion-pq-auth",
+    "dep:sha2",
+    "dep:tokio",
+]
+
+[dependencies]
+alloy-consensus = { optional = true, workspace = true }
+alloy-eips = { optional = true, workspace = true }
+alloy-primitives = { optional = true, workspace = true }
+base64 = { optional = true, version = "=0.22.1" }
+hex = { optional = true, workspace = true }
+jsonrpsee = { optional = true, workspace = true, features = ["http-client"] }
+k256 = { optional = true, workspace = true }
+rayon = { optional = true, workspace = true }
+# jsonrpsee-types needs serde's std support even in a standalone build.
+serde = { optional = true, workspace = true }
+serde_json = { optional = true, workspace = true }
+axion-evm-tx = { optional = true, path = "../../crates/axion-evm-tx" }
+axion-p2p = { optional = true, path = "../../crates/axion-p2p" }
+axion-pq = { optional = true, path = "../../crates/axion-pq", features = ["pq"] }
+axion-pq-auth = { optional = true, path = "../../crates/axion-pq-auth", features = ["pq"] }
+sha2 = { optional = true, workspace = true }
+tokio = { optional = true, workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[[bin]]
+name = "axion-pqload"
+required-features = ["pq"]

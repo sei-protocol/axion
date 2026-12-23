@@ -1,0 +1,71 @@
+[package]
+name = "axion-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = [
+    "dep:axion-pq",
+    "dep:axion-pq-auth",
+    "axion-admission/pq",
+    "axion-evm-tx/pq",
+    "axion-executor/pq",
+    "axion-giga/pq",
+    "axion-rpc/pq",
+    "axion-validator/pq",
+    "axion-p2p/pq",
+]
+fuzzing = ["axion-storage/fuzzing"]
+
+[dependencies]
+alloy-primitives.workspace = true
+blake3.workspace = true
+hex.workspace = true
+prost = "=0.13.5"
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axion-admission = { path = "../axion-admission" }
+axion-blockstm = { path = "../axion-blockstm" }
+axion-engine = { path = "../axion-engine" }
+axion-executor = { path = "../axion-executor" }
+axion-evm-tx = { path = "../axion-evm-tx" }
+axion-giga = { path = "../axion-giga" }
+axion-gov = { path = "../axion-gov" }
+axion-lthash = { path = "../axion-lthash" }
+axion-ordering = { path = "../axion-ordering" }
+axion-p2p = { path = "../axion-p2p" }
+axion-pq = { optional = true, features = ["pq"], path = "../axion-pq" }
+axion-rpc = { path = "../axion-rpc" }
+axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" }
+axion-state-layout = { path = "../axion-state-layout" }
+axion-state-sync = { path = "../axion-state-sync" }
+axion-storage = { path = "../axion-storage" }
+axion-validator = { path = "../axion-validator" }
+axion-wal = { path = "../axion-wal" }
+tar = "=0.4.45"
+tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "=0.1.44"
+zstd = "=0.13.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pprof = { version = "=0.15.0", default-features = false, features = ["frame-pointer"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+jsonrpsee = { workspace = true, features = ["http-client"] }
+k256.workspace = true
+redb = "=3.1.3"
+axion-storage = { path = "../axion-storage", features = ["test-support"] }
+tempfile = "=3.27.0"
+
+[[test]]
+name = "follower_auth"
+required-features = ["pq"]

@@ -1,6 +1,6 @@
 // Prints seeded random calls to the evmonly staking precompile, each followed
 // by its block's EndBlock, with what each returned, logged, failed and
-// changed: the vectors in crates/seth-gov/tests/testdata/staking_calls.json.
+// changed: the vectors in crates/axion-gov/tests/testdata/staking_calls.json.
 // Run with parity/run.sh.
 package main
 

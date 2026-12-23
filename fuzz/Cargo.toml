@@ -1,5 +1,5 @@
 [package]
-name = "seth-fuzz"
+name = "axion-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -8,19 +8,19 @@ edition = "2021"
 cargo-fuzz = true
 
 [features]
-pq = ["seth-pipeline/pq"]
+pq = ["axion-pipeline/pq"]
 
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 libfuzzer-sys = "=0.4.10"
 hex = "=0.4.3"
 prost = "=0.13.5"
-seth-evm-tx = { path = "../crates/seth-evm-tx" }
-seth-pipeline = { path = "../crates/seth-pipeline", features = ["fuzzing"] }
-seth-p2p = { path = "../crates/seth-p2p" }
-seth-rpc = { path = "../crates/seth-rpc", features = ["fuzzing"] }
-seth-state-layout = { path = "../crates/seth-state-layout" }
-seth-validator = { path = "../crates/seth-validator" }
+axion-evm-tx = { path = "../crates/axion-evm-tx" }
+axion-pipeline = { path = "../crates/axion-pipeline", features = ["fuzzing"] }
+axion-p2p = { path = "../crates/axion-p2p" }
+axion-rpc = { path = "../crates/axion-rpc", features = ["fuzzing"] }
+axion-state-layout = { path = "../crates/axion-state-layout" }
+axion-validator = { path = "../crates/axion-validator" }
 serde_json = "=1.0.157"
 tar = "=0.4.45"
 tokio = { version = "=1.53.3", features = ["io-util", "rt"] }

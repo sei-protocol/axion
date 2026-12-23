@@ -55,12 +55,14 @@ Where sei-chain's Giga network differs from the protocol, Axion copies it in a c
 
 Same hardware and topology for both clients: 4 validators and 1 follower on 64-vCPU Graviton nodes, loaded by [sei-load](https://github.com/sei-protocol/sei-load). Included transactions per second per validator, at the highest offered rate each client reached. Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58), sei-chain `c81203dc`.
 
-| Workload | Axion | sei-chain |
-| --- | --- | --- |
-| Transfer, no-op | 206.8k | 123.8k |
-| ERC20 transfer | 162.4k | 125.1k |
-| Native transfer | 122.9k | 125.2k |
-| CLOB, zipfian hot keys | 41.2k | 11.8k |
+| Workload | Axion | sei-chain | Axion PQ, unbatched | Axion PQ, 98% batched |
+| --- | --- | --- | --- | --- |
+| Transfer, no-op | 206.8k | 123.8k | 22k | 175k |
+| ERC20 transfer | 162.4k | 125.1k | 26k | 100k |
+| Native transfer | 122.9k | 125.2k | 26k | 138k |
+| CLOB | 41.2k | 11.8k | 26k | 44k |
+
+The two PQ columns come from a different run: 40 validators on 32-vCPU c7i.8xlarge nodes, ML-DSA-65 for accounts and committee, on a build of the PQ stack ([`152a8e27`](https://github.com/sei-protocol/axion/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10)) rather than `main`. Each is the highest offered rate that passed three 120 s repeats. On that network, classical signatures reached 112k no-op transactions a second, so compare the PQ columns with that, not with the 4-validator ones. The CLOB row is zipfian hot keys in the 4-validator run.
 
 At 100k transfers a second, Axion's validators used 9.7 cores against sei-chain's 17.4. At 10k no-op transactions a second, inclusion latency p99 was 0.25 s against 1.29 s. On one 8-vCPU machine with no network, Axion executes a median of 80,401 transfers a second.
 

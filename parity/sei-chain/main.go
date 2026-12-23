@@ -41,11 +41,14 @@ type input struct {
 	Context  blockCtx  `json:"context"`
 	PreState []account `json:"pre_state"`
 	Txs      []string  `json:"txs"`
-	// Autobahn is the autobahn.json whose custom precompiles run the block.
-	Autobahn string `json:"autobahn,omitempty"`
-	// AutobahnConfig is an autobahn.json that a node either starts from or
-	// refuses; such a case has no block.
-	AutobahnConfig string `json:"autobahn_config,omitempty"`
+	// Genesis is the Axion-native strict genesis.json whose custom precompiles
+	// run the block.
+	Genesis string `json:"genesis,omitempty"`
+	// GenesisConfig is an Axion-native strict genesis.json that a node either
+	// starts from or refuses; such a case has no block.
+	GenesisConfig string `json:"genesis_config,omitempty"`
+	// autobahn holds the sei-chain config used to run the block on the Go side.
+	autobahn *autobahnFile `json:"-"`
 }
 
 type blockCtx struct {
@@ -195,15 +198,12 @@ func run(in input) (*output, error) {
 		evmonly.WithReceiptStore(receipts),
 	}
 	var alloc map[common.Address]evmonly.GenesisAccount
-	if in.Autobahn != "" {
-		fc, err := loadAutobahn(in.Autobahn)
-		if err != nil {
+	if in.autobahn != nil {
+		var err error
+		if cfg.CustomPrecompiles, err = customPrecompiles(in.autobahn); err != nil {
 			return nil, err
 		}
-		if cfg.CustomPrecompiles, err = customPrecompiles(fc); err != nil {
-			return nil, err
-		}
-		alloc = genesisAlloc(fc)
+		alloc = genesisAlloc(in.autobahn)
 	}
 	// A chain's first block is 1, and it sets up the protocol accounts and
 	// the evm_alloc accounts, as a node does at its initial height.

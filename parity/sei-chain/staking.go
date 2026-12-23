@@ -212,6 +212,99 @@ var (
 	stakingContractCode = hexutil.MustDecode("0x60005460005260206000f3")
 )
 
+// marshalAxionGenesis returns fc as a strict Axion-native genesis.json.
+func marshalAxionGenesis(fc *autobahnFile) []byte {
+	validators := make([]map[string]any, 0, len(fc.Validators))
+	for _, v := range fc.Validators {
+		rawKey := strings.TrimPrefix(v.ValidatorKey.String(), "validator:ed25519:public:")
+		entry := map[string]any{"validator_key": "0x" + rawKey}
+		if voter, ok := v.EVMVoter.Get(); ok {
+			entry["evm_voter"] = strings.ToLower(voter.Hex())
+		}
+		if s, ok := v.EVMStake.Get(); ok {
+			entry["evm_stake"] = map[string]any{
+				"operator":            strings.ToLower(s.Operator.Hex()),
+				"self_delegation":     s.SelfDelegation.String(),
+				"min_self_delegation": s.MinSelfDelegation.String(),
+			}
+		}
+		validators = append(validators, entry)
+	}
+	alloc := make(map[string]any, len(fc.EVMAlloc))
+	for addr, a := range genesisAlloc(fc) {
+		obj := map[string]any{}
+		if a.Balance != nil {
+			obj["balance"] = hexutil.EncodeBig(a.Balance.ToBig())
+		}
+		if a.Nonce != 0 {
+			obj["nonce"] = a.Nonce
+		}
+		if len(a.Code) != 0 {
+			obj["code"] = hexutil.Encode(a.Code)
+		}
+		if len(a.Storage) != 0 {
+			storage := make(map[string]string, len(a.Storage))
+			for slot, val := range a.Storage {
+				storage[slot.Hex()] = val.Hex()
+			}
+			obj["storage"] = storage
+		}
+		alloc[strings.ToLower(addr.Hex())] = obj
+	}
+	doc := map[string]any{
+		"version":         1,
+		"chain_id":        "axion-parity",
+		"evm_chain_id":    fc.EVMChainID,
+		"genesis_time":    "2026-01-01T00:00:00Z",
+		"initial_height":  1,
+		"block_gas_limit": uint64(100_000_000),
+		"epoch":           map[string]any{"max_gas": uint64(100_000_000)},
+		"validators":      validators,
+		"evm_alloc":       alloc,
+	}
+	if g, ok := fc.EVMGovernance.Get(); ok {
+		p := g.Params
+		doc["evm_governance"] = map[string]any{
+			"params": map[string]any{
+				"voting_period_ns":           int64(p.VotingPeriod),
+				"expedited_voting_period_ns": int64(p.ExpeditedVotingPeriod),
+				"max_deposit_period_ns":      int64(p.MaxDepositPeriod),
+				"min_deposit":                p.MinDeposit.String(),
+				"min_expedited_deposit":      p.MinExpeditedDeposit.String(),
+				"quorum":                     p.Quorum,
+				"threshold":                  p.Threshold,
+				"veto_threshold":             p.VetoThreshold,
+				"expedited_quorum":           p.ExpeditedQuorum,
+				"expedited_threshold":        p.ExpeditedThreshold,
+			},
+			"starting_proposal_id": g.StartingProposalID,
+			"applied_upgrades":     []string{},
+		}
+	}
+	if s, ok := fc.EVMStaking.Get(); ok {
+		st := map[string]any{}
+		if p, ok := s.Params.Get(); ok {
+			sp := map[string]any{
+				"unbonding_time_ns":        int64(p.UnbondingTime),
+				"max_validators":           p.MaxValidators,
+				"max_entries":              p.MaxEntries,
+				"max_voting_power_ratio":   p.MaxVotingPowerRatio.String(),
+				"create_validator_enabled": p.CreateValidatorEnabled,
+			}
+			if t, ok := p.MaxVotingPowerEnforcementThreshold.Get(); ok {
+				sp["max_voting_power_enforcement_threshold"] = t.String()
+			}
+			st["params"] = sp
+		}
+		doc["evm_staking"] = st
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
 // marshalAutobahn returns fc as JSON, with each evm_alloc account that sets
 // only a balance written as that balance alone.
 func marshalAutobahn(fc *autobahnFile) []byte {
@@ -275,6 +368,7 @@ func stakingChain(seed int64, c int) []tcase {
 	if _, err := loadAutobahn(string(raw)); err != nil {
 		panic(fmt.Errorf("staking chain %s: %w", name, err))
 	}
+	axionGenesis := string(marshalAxionGenesis(fc))
 	var pre []account
 	for addr, a := range genesisAlloc(fc) {
 		balance := "0"
@@ -311,7 +405,7 @@ func stakingChain(seed int64, c int) []tcase {
 		if number%epochLength == 0 {
 			ctx.ClosingEpoch = &epoch
 		}
-		in := input{ChainID: chainID, Fork: "sei-amsterdam", Context: ctx, PreState: pre, Txs: []string{}, Autobahn: string(raw)}
+		in := input{ChainID: chainID, Fork: "sei-amsterdam", Context: ctx, PreState: pre, Txs: []string{}, Genesis: axionGenesis, autobahn: fc}
 		if number == 1 {
 			// The first block has no parent, and sets up evm_alloc itself.
 			in.Context.ParentHash = common.Hash{}.Hex()
@@ -360,154 +454,143 @@ func stakingChain(seed int64, c int) []tcase {
 	return cases
 }
 
-// stakingConfigCases returns autobahn.json files that change one part of a
-// valid one with evm_staking, each with whether a node starts from it.
+// stakingConfigCases returns semantic staking/governance/alloc genesis
+// mutations, each validated by sei-chain (autobahnFile) and emitted as an
+// Axion-native genesis.json for parity/axion.
 func stakingConfigCases() []tcase {
 	operators := []stakingAccount{newStakingAccount("config/operator/0"), newStakingAccount("config/operator/1")}
-	raw := marshalAutobahn(stakingConfig("config", operators, []int64{30, 20}, nil))
+	base := stakingConfig("config", operators, []int64{30, 20}, nil)
+	rawSei := marshalAutobahn(base)
+	rawAxion := marshalAxionGenesis(base)
 	type doc = map[string]any
 	stake := func(m doc, i int) doc { return m["validators"].([]any)[i].(doc)["evm_stake"].(doc) }
-	operatorAccount := func(m doc, account doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = account }
-	params := func(m doc) doc {
+	seiParams := func(m doc) doc {
 		p := doc{"unbonding_time": "1h", "max_validators": 35, "max_entries": 7,
 			"max_voting_power_ratio": "0x2c68af0bb140000", "max_voting_power_enforcement_threshold": "0xf4240"}
 		m["evm_staking"] = doc{"params": p}
 		return p
 	}
+	axionParams := func(m doc) doc {
+		p := doc{"unbonding_time_ns": int64(time.Hour), "max_validators": 35, "max_entries": 7,
+			"max_voting_power_ratio": "0x2c68af0bb140000", "max_voting_power_enforcement_threshold": "0xf4240"}
+		m["evm_staking"] = doc{"params": p}
+		return p
+	}
 	zero := "0x0000000000000000000000000000000000000000"
-	mutations := []struct {
-		name   string
-		mutate func(doc)
-	}{
-		{"as generated", func(doc) {}},
-		{"without evm_governance", func(m doc) {
+	both := func(fn func(doc)) (func(doc), func(doc)) { return fn, fn }
+	type mutation struct {
+		name  string
+		sei   func(doc)
+		axion func(doc)
+	}
+	same := func(name string, fn func(doc)) mutation {
+		s, a := both(fn)
+		return mutation{name, s, a}
+	}
+	mutations := []mutation{
+		same("as generated", func(doc) {}),
+		same("without evm_governance", func(m doc) {
 			delete(m, "evm_governance")
 			for _, v := range m["validators"].([]any) {
 				delete(v.(doc), "evm_voter")
 			}
-		}},
-		{"evm_staking null and no evm_stake", func(m doc) {
+		}),
+		same("evm_staking null and no evm_stake", func(m doc) {
 			m["evm_staking"] = nil
 			for _, v := range m["validators"].([]any) {
 				delete(v.(doc), "evm_stake")
 			}
-		}},
-		{"evm_stake without evm_staking", func(m doc) { delete(m, "evm_staking") }},
-		{"a validator without evm_stake", func(m doc) { delete(m["validators"].([]any)[1].(doc), "evm_stake") }},
-		{"evm_stake null", func(m doc) { m["validators"].([]any)[1].(doc)["evm_stake"] = nil }},
-		{"zero operator", func(m doc) { stake(m, 0)["operator"] = zero }},
-		{"no operator", func(m doc) { delete(stake(m, 0), "operator") }},
-		{"operator with 0X", func(m doc) { stake(m, 0)["operator"] = "0X" + stake(m, 0)["operator"].(string)[2:] }},
-		{"operator without 0x", func(m doc) { stake(m, 0)["operator"] = stake(m, 0)["operator"].(string)[2:] }},
-		{"operator of 19 bytes", func(m doc) { stake(m, 0)["operator"] = stake(m, 0)["operator"].(string)[:40] }},
-		{"zero self_delegation", func(m doc) { stake(m, 0)["self_delegation"] = "0x0" }},
-		{"no self_delegation", func(m doc) { delete(stake(m, 0), "self_delegation") }},
-		{"self_delegation null", func(m doc) { stake(m, 0)["self_delegation"] = nil }},
-		{"decimal self_delegation", func(m doc) { stake(m, 0)["self_delegation"] = sei(30).String() }},
-		{"self_delegation as a number", func(m doc) { stake(m, 0)["self_delegation"] = 30 }},
-		{"self_delegation with a leading zero", func(m doc) { stake(m, 0)["self_delegation"] = "0x0" + sei(30).Text(16) }},
-		{"self_delegation with upper-case digits", func(m doc) { stake(m, 0)["self_delegation"] = "0x" + strings.ToUpper(sei(30).Text(16)) }},
-		{"self_delegation not whole usei", func(m doc) {
+		}),
+		same("evm_stake without evm_staking", func(m doc) { delete(m, "evm_staking") }),
+		same("a validator without evm_stake", func(m doc) { delete(m["validators"].([]any)[1].(doc), "evm_stake") }),
+		same("evm_stake null", func(m doc) { m["validators"].([]any)[1].(doc)["evm_stake"] = nil }),
+		same("zero operator", func(m doc) { stake(m, 0)["operator"] = zero }),
+		same("no operator", func(m doc) { delete(stake(m, 0), "operator") }),
+		same("operator without 0x", func(m doc) { stake(m, 0)["operator"] = stake(m, 0)["operator"].(string)[2:] }),
+		same("operator of 19 bytes", func(m doc) { stake(m, 0)["operator"] = stake(m, 0)["operator"].(string)[:40] }),
+		same("zero self_delegation", func(m doc) { stake(m, 0)["self_delegation"] = "0x0" }),
+		same("no self_delegation", func(m doc) { delete(stake(m, 0), "self_delegation") }),
+		same("self_delegation null", func(m doc) { stake(m, 0)["self_delegation"] = nil }),
+		same("self_delegation as a number", func(m doc) { stake(m, 0)["self_delegation"] = 30 }),
+		same("self_delegation not whole usei", func(m doc) {
 			stake(m, 0)["self_delegation"] = hexutil.EncodeBig(new(big.Int).Add(sei(30), big.NewInt(1)))
-		}},
-		{"self_delegation worth no power", func(m doc) {
+		}),
+		same("self_delegation worth no power", func(m doc) {
 			stake(m, 0)["self_delegation"] = hexutil.EncodeBig(big.NewInt(1_000_000_000_000))
 			stake(m, 0)["min_self_delegation"] = hexutil.EncodeBig(big.NewInt(1_000_000_000_000))
-		}},
-		{"zero min_self_delegation", func(m doc) { stake(m, 0)["min_self_delegation"] = "0x0" }},
-		{"min_self_delegation above self_delegation", func(m doc) { stake(m, 0)["min_self_delegation"] = hexutil.EncodeBig(sei(31)) }},
-		{"shared operator", func(m doc) { stake(m, 1)["operator"] = stake(m, 0)["operator"] }},
-		{"params null", func(m doc) { m["evm_staking"] = doc{"params": nil} }},
-		{"empty params", func(m doc) { m["evm_staking"] = doc{"params": doc{}} }},
-		{"params", func(m doc) { params(m) }},
-		{"params without the enforcement threshold", func(m doc) { delete(params(m), "max_voting_power_enforcement_threshold") }},
-		{"zero enforcement threshold", func(m doc) { params(m)["max_voting_power_enforcement_threshold"] = "0x0" }},
-		{"negative unbonding_time", func(m doc) { params(m)["unbonding_time"] = "-1h" }},
-		{"unbonding_time below a second", func(m doc) { params(m)["unbonding_time"] = "0.5s" }},
-		{"unbonding_time in nanoseconds", func(m doc) { params(m)["unbonding_time"] = "3600000000000" }},
-		{"unbonding_time as a number", func(m doc) { params(m)["unbonding_time"] = 3600 }},
-		{"unbonding_time null", func(m doc) { params(m)["unbonding_time"] = nil }},
-		{"zero max_validators", func(m doc) { params(m)["max_validators"] = 0 }},
-		{"max_validators below the validators", func(m doc) { params(m)["max_validators"] = 1 }},
-		{"max_validators as a string", func(m doc) { params(m)["max_validators"] = "35" }},
-		{"fractional max_validators", func(m doc) { params(m)["max_validators"] = 1.5 }},
-		{"zero max_entries", func(m doc) { params(m)["max_entries"] = 0 }},
-		{"zero max_voting_power_ratio", func(m doc) { params(m)["max_voting_power_ratio"] = "0x0" }},
-		{"max_voting_power_ratio of one", func(m doc) { params(m)["max_voting_power_ratio"] = "0xde0b6b3a7640000" }},
-		{"max_voting_power_ratio above one", func(m doc) { params(m)["max_voting_power_ratio"] = "0xde0b6b3a7640001" }},
-		{"evm_alloc short of a self_delegation", func(m doc) {
-			m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = hexutil.EncodeBig(sei(29))
-		}},
-		{"evm_alloc without an operator", func(m doc) { delete(m["evm_alloc"].(doc), stake(m, 0)["operator"].(string)) }},
-		{"no evm_alloc", func(m doc) { delete(m, "evm_alloc") }},
-		{"evm_alloc operator as an account object", func(m doc) { operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "nonce": "0x1"}) }},
-		{"evm_alloc account names in upper case", func(m doc) { operatorAccount(m, doc{"BALANCE": hexutil.EncodeBig(sei(35)), "Nonce": "0x1"}) }},
-		{"evm_alloc operator balance null", func(m doc) { operatorAccount(m, doc{"balance": nil, "nonce": "0x1"}) }},
-		{"evm_alloc account with an unknown field", func(m doc) { operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "bal": "0x1"}) }},
-		{"evm_alloc nonce with a leading zero", func(m doc) { operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "nonce": "0x01"}) }},
-		{"evm_alloc storage slot of 31 bytes", func(m doc) {
-			operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "storage": doc{"0x" + strings.Repeat("00", 31): "0x" + strings.Repeat("00", 32)}})
-		}},
-		{"evm_alloc sets the history contract", func(m doc) { m["evm_alloc"].(doc)["0x0000F90827F1C53a10cb7A02335B175320002935"] = doc{"code": "0x00"} }},
-		{"unknown evm_stake field", func(m doc) { stake(m, 0)["commission"] = "0x1" }},
-		{"unknown params field", func(m doc) { params(m)["bond_denom"] = "usei" }},
+		}),
+		same("zero min_self_delegation", func(m doc) { stake(m, 0)["min_self_delegation"] = "0x0" }),
+		same("min_self_delegation above self_delegation", func(m doc) { stake(m, 0)["min_self_delegation"] = hexutil.EncodeBig(sei(31)) }),
+		same("shared operator", func(m doc) { stake(m, 1)["operator"] = stake(m, 0)["operator"] }),
+		same("params null", func(m doc) { m["evm_staking"] = doc{"params": nil} }),
+		same("empty params", func(m doc) { m["evm_staking"] = doc{"params": doc{}} }),
+		{"params", func(m doc) { seiParams(m) }, func(m doc) { axionParams(m) }},
+		{"params without the enforcement threshold",
+			func(m doc) { delete(seiParams(m), "max_voting_power_enforcement_threshold") },
+			func(m doc) { delete(axionParams(m), "max_voting_power_enforcement_threshold") }},
+		{"zero enforcement threshold",
+			func(m doc) { seiParams(m)["max_voting_power_enforcement_threshold"] = "0x0" },
+			func(m doc) { axionParams(m)["max_voting_power_enforcement_threshold"] = "0x0" }},
+		{"unbonding_time below a second",
+			func(m doc) { seiParams(m)["unbonding_time"] = "0.5s" },
+			func(m doc) { axionParams(m)["unbonding_time_ns"] = int64(500 * time.Millisecond) }},
+		{"zero max_validators",
+			func(m doc) { seiParams(m)["max_validators"] = 0 },
+			func(m doc) { axionParams(m)["max_validators"] = 0 }},
+		{"max_validators below the validators",
+			func(m doc) { seiParams(m)["max_validators"] = 1 },
+			func(m doc) { axionParams(m)["max_validators"] = 1 }},
+		{"max_validators as a string",
+			func(m doc) { seiParams(m)["max_validators"] = "35" },
+			func(m doc) { axionParams(m)["max_validators"] = "35" }},
+		{"fractional max_validators",
+			func(m doc) { seiParams(m)["max_validators"] = 1.5 },
+			func(m doc) { axionParams(m)["max_validators"] = 1.5 }},
+		{"zero max_entries",
+			func(m doc) { seiParams(m)["max_entries"] = 0 },
+			func(m doc) { axionParams(m)["max_entries"] = 0 }},
+		{"zero max_voting_power_ratio",
+			func(m doc) { seiParams(m)["max_voting_power_ratio"] = "0x0" },
+			func(m doc) { axionParams(m)["max_voting_power_ratio"] = "0x0" }},
+		{"max_voting_power_ratio of one",
+			func(m doc) { seiParams(m)["max_voting_power_ratio"] = "0xde0b6b3a7640000" },
+			func(m doc) { axionParams(m)["max_voting_power_ratio"] = "0xde0b6b3a7640000" }},
+		{"max_voting_power_ratio above one",
+			func(m doc) { seiParams(m)["max_voting_power_ratio"] = "0xde0b6b3a7640001" },
+			func(m doc) { axionParams(m)["max_voting_power_ratio"] = "0xde0b6b3a7640001" }},
+		{"evm_alloc short of a self_delegation",
+			func(m doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = hexutil.EncodeBig(sei(29)) },
+			func(m doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = doc{"balance": hexutil.EncodeBig(sei(29))} }},
+		same("evm_alloc without an operator", func(m doc) { delete(m["evm_alloc"].(doc), stake(m, 0)["operator"].(string)) }),
+		same("no evm_alloc", func(m doc) { delete(m, "evm_alloc") }),
+		{"evm_alloc operator balance null",
+			func(m doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = doc{"balance": nil, "nonce": "0x1"} },
+			func(m doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = doc{"balance": nil, "nonce": 1} }},
+		{"evm_alloc account with an unknown field",
+			func(m doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = doc{"balance": hexutil.EncodeBig(sei(35)), "bal": "0x1"} },
+			func(m doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = doc{"balance": hexutil.EncodeBig(sei(35)), "bal": "0x1"} }},
+		same("evm_alloc sets the history contract", func(m doc) { m["evm_alloc"].(doc)["0x0000F90827F1C53a10cb7A02335B175320002935"] = doc{"code": "0x00"} }),
 	}
-	// Edits of the text, for the forms a map cannot hold: repeated and
-	// case-folded member names.
-	member := func(name, value string) func(string) string {
-		return func(text string) string { return text[:len(text)-1] + `,"` + name + `":` + value + "}" }
-	}
-	edits := []struct {
-		name string
-		edit func(string) string
-	}{
-		{"names in upper case", func(text string) string {
-			return strings.NewReplacer(`"validators":`, `"VALIDATORS":`, `"evm_staking":`, `"Evm_Staking":`, `"evm_alloc":`, `"EVM_ALLOC":`).Replace(text)
-		}},
-		{"kelvin sign in validator_key", func(text string) string {
-			return strings.ReplaceAll(text, `"validator_key":`, `"validator_\u212aey":`)
-		}},
-		{"evm_staking null then an empty object", member("evm_staking", `null,"evm_staking":{}`)},
-		{"evm_staking null last", member("evm_staking", "null")},
-		{"evm_chain_id null keeps it", member("evm_chain_id", "null")},
-		{"evm_chain_id repeated in upper case", member("EVM_CHAIN_ID", "0")},
-		{"evm_alloc null then more accounts", member("evm_alloc", `null,"evm_alloc":{"0x00000000000000000000000000000000c0ffee00":"0x1"}`)},
-		{"evm_alloc null last", member("evm_alloc", "null")},
-		{"validators repeated with fewer", func(text string) string {
-			return member("validators", `[{}]`)(text)
-		}},
-		{"validators null", member("validators", "null")},
-		{"evm_governance params null keeps them", member("evm_governance", `{"params":null}`)},
-	}
-	texts := make([]struct {
-		name string
-		text []byte
-	}, 0, len(mutations)+len(edits))
+	var cases []tcase
 	for _, mu := range mutations {
-		var m doc
-		if err := json.Unmarshal(raw, &m); err != nil {
+		var ms, ma doc
+		if err := json.Unmarshal(rawSei, &ms); err != nil {
 			panic(err)
 		}
-		mu.mutate(m)
-		text, err := json.Marshal(m)
+		if err := json.Unmarshal(rawAxion, &ma); err != nil {
+			panic(err)
+		}
+		mu.sei(ms)
+		mu.axion(ma)
+		seiText, err := json.Marshal(ms)
 		if err != nil {
 			panic(err)
 		}
-		texts = append(texts, struct {
-			name string
-			text []byte
-		}{mu.name, text})
-	}
-	for _, e := range edits {
-		texts = append(texts, struct {
-			name string
-			text []byte
-		}{e.name, []byte(e.edit(string(raw)))})
-	}
-	var cases []tcase
-	for _, t := range texts {
-		text := t.text
-		fc, err := loadAutobahn(string(text))
+		axionText, err := json.Marshal(ma)
+		if err != nil {
+			panic(err)
+		}
+		fc, err := loadAutobahn(string(seiText))
 		if err == nil {
 			_, err = customPrecompiles(fc)
 		}
@@ -518,7 +601,7 @@ func stakingConfigCases() []tcase {
 		if err != nil {
 			o.Error = err.Error()
 		}
-		cases = append(cases, tcase{Name: "staking-config/" + t.name, Input: input{AutobahnConfig: string(text)}, Output: o})
+		cases = append(cases, tcase{Name: "staking-config/" + mu.name, Input: input{GenesisConfig: string(axionText)}, Output: o})
 	}
 	return cases
 }

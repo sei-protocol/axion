@@ -6,7 +6,7 @@ This document describes Axion's architecture and compares it with seid. Paths ar
 
 | Crate | Role |
 | --- | --- |
-| `axion-follow` | The thin node binary: `main`, CLI, startup, and committee validator wiring. With `--validator-key` it also starts the committee member. |
+| `axion-follow` | The `axion` CLI binary (`crates/axion-follow/src/bin/axion.rs`): subcommands, layered `axion.toml` config, startup, and committee validator wiring. |
 | `axion-pipeline` | The road pipeline: syncs roads, decodes ahead, executes and seals, checks AppQCs, schedules saves and snapshots, serves RPC, and exports metrics. |
 | `axion-admission` | Transaction admission, sender-recovery caching, and mempool submission against published head state. |
 | `axion-storage` | Durable state and block history storage behind `State`, `History`, and `Store` (redb, sharded changelog, FlatKV import, disk accounting). |
@@ -34,7 +34,7 @@ This document describes Axion's architecture and compares it with seid. Paths ar
 
 ## Threads
 
-`axion-follow` is one process (`crates/axion-follow/src/main.rs`). `AXION_CPUS` sets its CPU budget; without it the budget is the CPUs the process may run on (`axion-pipeline/src/cpus.rs`).
+`axion` is one process (`crates/axion-follow/src/bin/axion.rs`). `AXION_CPUS` sets its CPU budget; without it the budget is the CPUs the process may run on (`axion-pipeline/src/cpus.rs`).
 
 | Pool | Threads | Priority | Work |
 | --- | --- | --- | --- |
@@ -47,7 +47,7 @@ This document describes Axion's architecture and compares it with seid. Paths ar
 | `recorder` | 1 | nice 19 on a validator | Writes block history (`recorder.rs`) |
 | `save`, `drop-layer`, `snapshot`, `disk` | 1 each | nice 19 | State saves every 1,000 roads, snapshots, disk usage sampling |
 
-Bulk work runs at nice 19 so consensus and networking get the CPU first (`priority.rs`). The `axion_follow_thread_cpu_seconds_total` metric splits CPU time by these pools (`threads.rs`).
+Bulk work runs at nice 19 so consensus and networking get the CPU first (`priority.rs`). The `axion_thread_cpu_seconds_total` metric splits CPU time by these pools (`threads.rs`).
 
 ## Transaction flow
 
@@ -156,7 +156,7 @@ Same hardware and topology for both clients, run on 2026-12-02 by a separate ses
 | Command per shard | `seiload --config=phase-N.json --account-shard=$shard --send-batch-size=100 --max-in-flight=8000 --post-summary-flush-delay=45s`, with `--track-receipts=false` on shards 2 to 15 |
 | Workloads | `EVMTransferNoop`, `EVMTransfer`, `ERC20`, `CLOB` zipfian (theta 0.99, 64 records) and `CLOB` uniform (1,271 records). CLOB operations: rest 2651, cancel 2651, cancel_missing 2802, post_only_reject 1859, take 36 |
 | Steps | 10k, 25k, 50k, 75k, 100k, 125k tx/s offered (625 to 7,812.5 per shard), 240 s each, 60 s between workloads |
-| Included tx/s, CPU, RSS | Prometheus, 15 s scrape, mean of the last 180 s of each step. Included: rate of `axion_follow_txs_total` or `sei_chain_giga_evmonly_txs_executed_total` per pod. CPU: `container_cpu_usage_seconds_total`. RSS: `max_over_time(container_memory_rss)` |
+| Included tx/s, CPU, RSS | Prometheus, 15 s scrape, mean of the last 180 s of each step. Included: rate of `axion_txs_total` or `sei_chain_giga_evmonly_txs_executed_total` per pod. CPU: `container_cpu_usage_seconds_total`. RSS: `max_over_time(container_memory_rss)` |
 | Follower lag | Axion: highest validator `next_road` minus follower `next_road`, read in parallel every 2 s. seid: highest validator height minus follower height, every 5 s. The roads and blocks have different rates, so the units differ |
 | AppHash | Axion's follower checks every road against its AppQC; no mismatch. seid: every 5 s, block hash and state root compared across the nodes at the RPC node's head and across the validators at the lowest validator head; 1,487 of 1,487 samples agreed |
 | Latency | sei-load inclusion tracker. It falls behind at 25k to 50k on both clients, so latency is given only at 10k |
@@ -166,7 +166,7 @@ These are the rates each client reached on this ladder, not absolute limits: the
 
 ### Giga SLO
 
-The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/alerts/giga/slo.yaml` in platform `20f0f1f`). seid's execution finality SLO needs 99% of lane blocks executed within 250 ms of creation, from the `tendermint_internal_autobahn_data_latency` histogram. Axion records the same histogram as `axion_follow_latency_seconds`, but the ladder below predates it, so its Axion column uses a proxy: the mean time from lane block to CommitQC (`axion_validator_lane_final_seconds_total`) plus the mean execute time per road (`axion_follow_execute_seconds_total`). A mean leaves out the queue before execution, so the proxy can show only a clear pass or a clear fail. The Axion proxy comes from the main ladder (`5a35e191`); on transfer-noop, transfer and ERC20 the `dd80706b` pass differs by at most 0.006 s.
+The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/alerts/giga/slo.yaml` in platform `20f0f1f`). seid's execution finality SLO needs 99% of lane blocks executed within 250 ms of creation, from the `tendermint_internal_autobahn_data_latency` histogram. Axion records the same histogram as `axion_latency_seconds`, but the ladder below predates it, so its Axion column uses a proxy: the mean time from lane block to CommitQC (`axion_validator_lane_final_seconds_total`) plus the mean execute time per road (`axion_execute_seconds_total`). A mean leaves out the queue before execution, so the proxy can show only a clear pass or a clear fail. The Axion proxy comes from the main ladder (`5a35e191`); on transfer-noop, transfer and ERC20 the `dd80706b` pass differs by at most 0.006 s.
 
 | Workload | seid: lane blocks within 250 ms | Axion proxy mean |
 | --- | --- | --- |

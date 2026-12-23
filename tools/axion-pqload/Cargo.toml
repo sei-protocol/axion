@@ -12,6 +12,7 @@ pq = [
     "dep:alloy-eips",
     "dep:alloy-primitives",
     "dep:axion-crypto",
+    "dep:clap",
     "dep:hex",
     "dep:jsonrpsee",
     "dep:k256",
@@ -31,6 +32,7 @@ alloy-consensus = { optional = true, workspace = true }
 alloy-eips = { optional = true, workspace = true }
 alloy-primitives = { optional = true, workspace = true }
 axion-crypto = { optional = true, path = "../../crates/axion-crypto" }
+clap = { optional = true, workspace = true }
 hex = { optional = true, workspace = true }
 jsonrpsee = { optional = true, workspace = true, features = ["http-client"] }
 k256 = { optional = true, workspace = true }

@@ -14,34 +14,6 @@ use serde_json::json;
 
 const CHAIN_ID: u64 = 713_715;
 
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(match i <= chunk.len() {
-                true => DIGITS[(n >> (18 - 6 * i) & 63) as usize].into(),
-                false => '=',
-            });
-        }
-    }
-    out
-}
-
-/// A sei-tendermint key file for `seed`.
-fn key_file(seed: &[u8; 32]) -> serde_json::Value {
-    let public = axion_p2p::ed25519::public(seed);
-    let secret = [&seed[..], &public].concat();
-    json!({
-        "priv_key": {"type": "tendermint/PrivKeyEd25519", "value": base64(&secret)},
-        "pub_key": {"type": "tendermint/PubKeyEd25519", "value": base64(&public)},
-    })
-}
-
 fn port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -108,36 +80,51 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     let point = sender.verifying_key().to_encoded_point(false);
     let from = hex::encode(&keccak256(&point.as_bytes()[1..])[12..]);
     let public = |seed| hex::encode(axion_p2p::ed25519::public(seed));
-    let autobahn = json!({
-        "evm_chain_id": CHAIN_ID,
-        "evm_alloc": {format!("0x{from}"): "0x1000000000000000000000000"},
-        "validators": [{
-            "validator_key": format!("validator:ed25519:public:{}", public(&validator)),
-            "node_key": format!("node:ed25519:public:{}", public(&node)),
-            "address": format!("127.0.0.1:{listen}"),
-        }],
-    });
+    let val_pub = public(&validator);
+    let node_pub = public(&node);
     let genesis = json!({
+        "version": 1,
+        "chain_id": "axion-devnet-test",
+        "evm_chain_id": CHAIN_ID,
         "genesis_time": "2026-01-01T00:00:00Z",
-        "consensus_params": {"block": {"max_gas": "35000000", "max_gas_wanted": "35000000"}},
+        "initial_height": 1,
+        "block_gas_limit": 35_000_000u64,
+        "epoch": {"max_gas": 35_000_000u64},
+        "validators": [{"validator_key": format!("0x{val_pub}")}],
+        "evm_alloc": {format!("0x{from}"): {"balance": "0x1000000000000000000000000"}},
     });
-    for (file, value) in [
-        ("autobahn.json", autobahn),
-        ("genesis.json", genesis),
-        ("validator.json", key_file(&validator)),
-        ("node.json", key_file(&node)),
-    ] {
-        fs::write(dir.join(file), value.to_string()).unwrap();
-    }
+    let axion_toml = format!(
+        "[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:{listen}\"\n"
+    );
+    fs::write(dir.join("genesis.json"), genesis.to_string()).unwrap();
+    fs::write(dir.join("axion.toml"), axion_toml).unwrap();
+    fs::write(
+        dir.join("validator.pem"),
+        axion_crypto::pem::encode_ed25519(&validator),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("node.pem"),
+        axion_crypto::pem::encode_ed25519(&node),
+    )
+    .unwrap();
     let path = |file: &str| dir.join(file).display().to_string();
     let addr = |port| format!("127.0.0.1:{port}");
     let _follower = Killed(
-        Command::new(env!("CARGO_BIN_EXE_axion-follow"))
-            .arg(path("autobahn.json"))
-            .args(["--genesis", &path("genesis.json"), "--data", &path("data")])
+        Command::new(env!("CARGO_BIN_EXE_axion"))
+            .args(["--config", &path("axion.toml")])
+            .args([
+                "node",
+                "--role",
+                "validator",
+                "--genesis",
+                &path("genesis.json"),
+                "--data",
+                &path("data"),
+            ])
             .args(["--metrics", &addr(metrics), "--rpc", &addr(rpc)])
-            .args(["--node-key", &path("node.json")])
-            .args(["--validator-key", &path("validator.json")])
+            .args(["--node-key", &path("node.pem")])
+            .args(["--validator-key", &path("validator.pem")])
             .args([
                 "--validator-listen",
                 &addr(listen),
@@ -152,7 +139,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
             .unwrap(),
     );
 
-    let count = "axion_follow_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} ";
+    let count = "axion_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} ";
     let deadline = Instant::now() + Duration::from_secs(60);
     let (mut nonce, mut scraped) = (0, String::new());
     while Instant::now() < deadline {

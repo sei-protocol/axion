@@ -76,8 +76,8 @@ jobs:
             exit 1
           fi
 
-      - name: Check the standalone follower
-        run: cargo check --locked -p axion-follow --bin axion-follow ${{ matrix.features }}
+      - name: Check the axion CLI binary
+        run: cargo check --locked -p axion-follow --bin axion ${{ matrix.features }}
 
       - name: Check classical admission with a PQ decoder
         if: matrix.name == 'check-pq'

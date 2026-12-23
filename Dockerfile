@@ -20,14 +20,14 @@ COPY . .
 ARG GIT_SHA
 # Removing target leaves only the binary in the layer each commit caches.
 RUN if [ -n "$FEATURES" ]; then \
-        cargo build --locked --release -p axion-follow --features "$FEATURES"; \
+        cargo build --locked --release -p axion-follow --bin axion --features "$FEATURES"; \
     else \
-        cargo build --locked --release -p axion-follow; \
+        cargo build --locked --release -p axion-follow --bin axion; \
     fi \
-    && cp target/release/axion-follow /usr/bin/ && rm -rf target && mkdir /data
+    && cp target/release/axion /usr/bin/ && rm -rf target && mkdir /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
-COPY --from=build /usr/bin/axion-follow /usr/bin/axion-follow
+COPY --from=build /usr/bin/axion /usr/bin/axion
 # Named volumes mounted at /data take this owner, the nonroot user.
 COPY --from=build --chown=65532:65532 /data /data
-ENTRYPOINT ["/usr/bin/axion-follow"]
+ENTRYPOINT ["/usr/bin/axion"]

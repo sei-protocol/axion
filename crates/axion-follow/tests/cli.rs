@@ -558,9 +558,13 @@ fn status_queries_metrics_and_rpc_endpoints() {
             let n = stream.read(&mut req).unwrap();
             let head = String::from_utf8_lossy(&req[..n]);
             let resp = if head.starts_with("GET /healthz ") || head.starts_with("GET /readyz ") {
-                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n".to_owned()
             } else {
-                "HTTP/1.1 200 OK\r\nContent-Length: 109\r\n\r\nsingle_token\naxion_follow_next_road 42\naxion_follow_checked_road 41\naxion_follow_roads_total 40\naxion_txs_total 99\n"
+                let body = "single_token\naxion_next_road 42\naxion_checked_road 41\naxion_roads_total 40\naxion_txs_total 99\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
             };
             stream.write_all(resp.as_bytes()).unwrap();
         }

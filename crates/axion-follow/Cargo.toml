@@ -3,15 +3,11 @@ name = "axion-follow"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-default-run = "axion-follow"
+default-run = "axion"
 
 [[bin]]
 name = "axion"
 path = "src/bin/axion.rs"
-
-[[bin]]
-name = "axion-follow"
-path = "src/main.rs"
 
 [features]
 pq = [

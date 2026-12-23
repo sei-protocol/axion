@@ -23,6 +23,7 @@ use tracing_subscriber::Layer as _;
 
 pub mod cli;
 pub mod config;
+mod db_snap;
 mod key;
 mod ops;
 mod startup;

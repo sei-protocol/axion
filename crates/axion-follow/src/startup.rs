@@ -255,7 +255,7 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
             routes,
             alloc,
             snapshot_chain_id,
-            genesis_time_secs: None,
+            genesis_time_secs: Some(native.genesis_time.seconds.max(0) as u64),
             expected: import::ChainParams {
                 gas_limit: native.block_gas_limit,
                 first_road,
@@ -263,6 +263,77 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
             },
         },
     })
+}
+
+/// Summary of a completed offline `axion snapshot restore` or `axion snapshot import`.
+pub(crate) struct RestoredSummary {
+    pub next_road: u64,
+    pub checked_road: u64,
+    pub app_hash: [u8; 32],
+    pub imported_app_hash: Option<[u8; 32]>,
+}
+
+/// Restores a snapshot (`restore = Some(path)`) or imports a FlatKV dump
+/// (`dump = Some(path)`) into `cfg.node.data` using the native genesis and
+/// storage backend from `cfg`, then closes the store cleanly without starting
+/// consensus or RPC services.
+pub(crate) fn restore_or_import_native(
+    cfg: &crate::config::ResolvedConfig,
+    restore: Option<std::path::PathBuf>,
+    dump: Option<std::path::PathBuf>,
+    app_hash: Option<[u8; 32]>,
+) -> std::result::Result<RestoredSummary, String> {
+    if restore.is_some() && dump.is_some() {
+        return Err("cannot pass both restore and dump".into());
+    }
+    cli::check_restore_pin(restore.as_deref(), app_hash.is_some())?;
+    let mut config = read_native_config(cfg)?;
+    config.flags.restore = restore;
+    config.flags.dump = dump;
+    config.flags.app_hash = app_hash;
+    config.flags.snapshots = None;
+    config.flags.state_sync_snapshots = None;
+    let dir = config
+        .flags
+        .data
+        .clone()
+        .ok_or_else(|| "a data directory is required for restore/import".to_owned())?;
+    if store_has_existing_tip(&dir, config.flags.backend)? {
+        return Err(format!(
+            "{}: data directory already contains saved state; clear it before restoring or importing",
+            dir.display()
+        ));
+    }
+    let chain = open_chain(&config.flags, config.chain, false)?;
+    let store = chain
+        .store
+        .as_ref()
+        .ok_or_else(|| format!("{}: store was not opened", dir.display()))?;
+    let imported_app_hash = store
+        .imported()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(RestoredSummary {
+        next_road: chain.next,
+        checked_road: chain.hashes.checked,
+        app_hash: chain.tip.app_hash,
+        imported_app_hash,
+    })
+}
+
+fn store_has_existing_tip(
+    dir: &Path,
+    backend: axion_storage::Backend,
+) -> std::result::Result<bool, String> {
+    let has_store = dir.join("state.redb").is_file() || dir.join("state").is_dir();
+    if !has_store {
+        return Ok(false);
+    }
+    let store = backend
+        .open(dir, axion_storage::Retention::ALL)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    store
+        .has_tip()
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {

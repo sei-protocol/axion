@@ -684,3 +684,148 @@ fn config_validate_rejects_bad_rust_log_and_duplicate_peer_addrs() {
         .unwrap();
     assert_eq!(dup.status.code(), Some(3));
 }
+
+#[test]
+fn db_inspect_and_prune_and_snapshot_inspect_errors() {
+    use axion_giga::block::Tip;
+    use axion_storage::history::Road;
+    use axion_storage::{Backend, Retention};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty_dir = dir.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    // `db inspect` refuses an empty directory without creating a store inside it.
+    let empty_insp = axion()
+        .args(["db", "inspect", "--data", empty_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(empty_insp.status.code(), Some(3));
+    assert!(!empty_dir.join("state").exists());
+    assert!(!empty_dir.join("history.redb").exists());
+
+    // Seed a real changelog store with 10 recorded roads (1..=10) and a saved tip at next=11.
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    {
+        let store = Backend::Changelog.open(&data, Retention::ALL).unwrap();
+        let roads: Vec<Arc<Road>> = (1..=10u64)
+            .map(|n| {
+                Arc::new(Road {
+                    number: n,
+                    hash: [n as u8; 32],
+                    parent_hash: [(n - 1) as u8; 32],
+                    timestamp: 1_700_000_000 + n,
+                    time_nanos: (1_700_000_000 + n) * 1_000_000_000,
+                    mix_hash: [0u8; 32],
+                    gas_limit: 30_000_000,
+                    gas_used: 0,
+                    state_root: [0u8; 32],
+                    base_fees: Vec::new(),
+                    txs: Vec::new(),
+                    receipts: Vec::new(),
+                })
+            })
+            .collect();
+        store.record(&roads, 1).unwrap();
+        store.sync().unwrap();
+        let tip = Tip {
+            app_hash: [0xaa; 32],
+            legacy_hash: [0xbb; 32],
+            block_hash: [10u8; 32],
+        };
+        store
+            .write(
+                (11, 10, &tip),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
+                &Default::default(),
+            )
+            .unwrap();
+    }
+
+    // Inspect reports initialized tip and first_history_road == 1.
+    let insp = axion()
+        .args(["--json", "db", "inspect", "--data", data.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(doc["store"], "changelog");
+    assert_eq!(doc["initialized"], true);
+    assert_eq!(doc["next_road"], 11);
+    assert_eq!(doc["first_history_road"], 1);
+
+    // Prune keeping the latest 3 roads (8, 9, 10): older roads 1..=7 must be deleted.
+    let prune = axion()
+        .args([
+            "--json",
+            "db",
+            "prune",
+            "--data",
+            data.to_str().unwrap(),
+            "--keep",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    let pdoc: serde_json::Value = serde_json::from_slice(&prune.stdout).unwrap();
+    assert_eq!(pdoc["kept_roads"], 3);
+    assert_eq!(pdoc["first_history_road"], 8);
+
+    // Reopen via `db inspect` and confirm the pruned range persisted while tip stayed intact.
+    let after = axion()
+        .args(["--json", "db", "inspect", "--data", data.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(after.status.success());
+    let adoc: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(adoc["next_road"], 11);
+    assert_eq!(adoc["first_history_road"], 8);
+
+    // Non-existent data dir exits 3.
+    let missing = axion()
+        .args([
+            "db",
+            "inspect",
+            "--data",
+            dir.path().join("nope").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(3));
+
+    // Non-snapshot dir exits 3 on `snapshot inspect`.
+    let bad_snap = axion()
+        .args(["snapshot", "inspect", data.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_snap.status.code(), Some(3));
+
+    // Invalid app-hash hex exits 3 on `snapshot import`.
+    let bad_hash = axion()
+        .args([
+            "snapshot",
+            "import",
+            data.to_str().unwrap(),
+            "--app-hash",
+            "not-hex",
+            "--genesis",
+            dir.path().join("genesis.json").to_str().unwrap(),
+            "--data",
+            data.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_hash.status.code(), Some(3));
+}

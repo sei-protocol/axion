@@ -134,6 +134,16 @@ pub enum Command {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
+    /// Inspect or prune an offline Axion data directory.
+    Db {
+        #[command(subcommand)]
+        cmd: DbCmd,
+    },
+    /// Inspect, restore, or import Axion state snapshots and FlatKV dumps.
+    Snapshot {
+        #[command(subcommand)]
+        cmd: SnapshotCmd,
+    },
     /// Generate shell completion scripts for bash, zsh, fish, elvish, or powershell.
     Completions {
         /// Target shell.
@@ -280,6 +290,80 @@ pub struct NodeArgs {
     /// First road height to execute.
     #[arg(long)]
     pub first_road: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DbCmd {
+    /// Inspect saved state tip, history range, and disk usage of a data directory.
+    Inspect {
+        /// Persistent data directory (defaults to resolved axion.toml/home data dir).
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Storage backend override (redb or changelog; auto-detected if omitted).
+        #[arg(long)]
+        store: Option<StoreBackend>,
+    },
+    /// Prune stored block history down to the latest N roads (0 removes all history).
+    Prune {
+        /// Number of latest roads of history to keep (0 drops all history).
+        #[arg(long)]
+        keep: u64,
+        /// Persistent data directory (defaults to resolved axion.toml/home data dir).
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Storage backend override (redb or changelog; auto-detected if omitted).
+        #[arg(long)]
+        store: Option<StoreBackend>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCmd {
+    /// Inspect a chapter 04 state-sync snapshot directory manifest.
+    Inspect {
+        /// Path to the chapter 04 state-sync snapshot directory.
+        path: PathBuf,
+    },
+    /// Restore a chapter 04 snapshot directory or zstd/tar archive into a data directory.
+    Restore {
+        /// Path to a chapter 04 snapshot directory, zstd/tar archive, or "-" for stdin.
+        path: PathBuf,
+        /// Optional pinned 32-byte app hash (64 hex chars) for chapter 04 restore.
+        #[arg(long)]
+        app_hash: Option<String>,
+        /// Path to native genesis.json.
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        /// Target persistent data directory.
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Storage backend (redb or changelog).
+        #[arg(long)]
+        store: Option<StoreBackend>,
+        /// Block history retention (positive road count, all, or none).
+        #[arg(long)]
+        history: Option<HistorySpec>,
+    },
+    /// Import a FlatKV state dump into a data directory with a pinned app hash.
+    Import {
+        /// Path to FlatKV dump file.
+        path: PathBuf,
+        /// Required pinned 32-byte app hash (64 hex chars).
+        #[arg(long)]
+        app_hash: String,
+        /// Path to native genesis.json.
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        /// Target persistent data directory.
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Storage backend (redb or changelog).
+        #[arg(long)]
+        store: Option<StoreBackend>,
+        /// Block history retention (positive road count, all, or none).
+        #[arg(long)]
+        history: Option<HistorySpec>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -533,6 +617,22 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
         }
         Command::Genesis { cmd } => run_genesis(cmd, cli.json),
         Command::Key { cmd } => run_key(cmd, cli.json),
+        Command::Db { cmd } => run_db(
+            cli.home,
+            cli.config,
+            cli.log_level,
+            cli.log_format,
+            cmd,
+            cli.json,
+        ),
+        Command::Snapshot { cmd } => run_snapshot(
+            cli.home,
+            cli.config,
+            cli.log_level,
+            cli.log_format,
+            cmd,
+            cli.json,
+        ),
         Command::Node(args) => run_node(cli.home, cli.config, cli.log_level, cli.log_format, *args),
         Command::Completions { shell } => crate::ops::run_completions(shell),
         Command::Man { out_dir } => crate::ops::run_man(&out_dir),
@@ -668,6 +768,90 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     cfg.upgrades.unsafe_skip = args.unsafe_skip_upgrades;
     cfg.upgrades.giga_test = args.giga_test_upgrades;
     cfg
+}
+
+fn run_db(
+    home: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    log_level: Option<LogLevel>,
+    log_format: Option<LogFormat>,
+    cmd: DbCmd,
+    json: bool,
+) -> Result<ExitCode, CliErr> {
+    let (data_arg, store_arg, keep_opt) = match cmd {
+        DbCmd::Inspect { data, store } => (data, store, None),
+        DbCmd::Prune { keep, data, store } => (data, store, Some(keep)),
+    };
+    let (data, store) = if let Some(d) = data_arg {
+        (d, store_arg)
+    } else if config_path.is_some() || home.is_some() {
+        let resolved = load_and_resolve(
+            home,
+            config_path,
+            log_level,
+            log_format,
+            ConfigFile::default(),
+        )?;
+        let d = resolved
+            .node
+            .data
+            .ok_or_else(|| CliErr::config("pass --data or set [node].data / --home"))?;
+        (d, store_arg.or(Some(resolved.storage.store)))
+    } else {
+        return Err(CliErr::config(
+            "pass --data <dir> (or --home / --config with [node].data)",
+        ));
+    };
+
+    match keep_opt {
+        None => crate::db_snap::run_db_inspect(&data, store, json),
+        Some(keep) => crate::db_snap::run_db_prune(&data, store, keep, json),
+    }
+}
+
+fn run_snapshot(
+    home: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    log_level: Option<LogLevel>,
+    log_format: Option<LogFormat>,
+    cmd: SnapshotCmd,
+    json: bool,
+) -> Result<ExitCode, CliErr> {
+    match cmd {
+        SnapshotCmd::Inspect { path } => crate::db_snap::run_snapshot_inspect(&path, json),
+        SnapshotCmd::Restore {
+            path,
+            app_hash,
+            genesis,
+            data,
+            store,
+            history,
+        } => {
+            let mut layer = ConfigFile::default();
+            layer.node.genesis = genesis;
+            layer.node.data = data;
+            layer.storage.store = store;
+            layer.storage.history = history;
+            let resolved = load_and_resolve(home, config_path, log_level, log_format, layer)?;
+            crate::db_snap::run_snapshot_restore(&resolved, path, app_hash.as_deref(), json)
+        }
+        SnapshotCmd::Import {
+            path,
+            app_hash,
+            genesis,
+            data,
+            store,
+            history,
+        } => {
+            let mut layer = ConfigFile::default();
+            layer.node.genesis = genesis;
+            layer.node.data = data;
+            layer.storage.store = store;
+            layer.storage.history = history;
+            let resolved = load_and_resolve(home, config_path, log_level, log_format, layer)?;
+            crate::db_snap::run_snapshot_import(&resolved, path, &app_hash, json)
+        }
+    }
 }
 
 fn run_genesis(cmd: GenesisCmd, json: bool) -> Result<ExitCode, CliErr> {

@@ -80,6 +80,9 @@ pub(crate) fn run_init(opts: InitOpts) -> Result<ExitCode, CliErr> {
         .map_err(|e| CliErr::runtime(format!("{}: {e}", keys_dir.display())))?;
     fs::create_dir_all(&data_dir)
         .map_err(|e| CliErr::runtime(format!("{}: {e}", data_dir.display())))?;
+    let abs_keys_dir = fs::canonicalize(&keys_dir)
+        .map_err(|e| CliErr::runtime(format!("{}: {e}", keys_dir.display())))?;
+    let abs_node_key_path = abs_keys_dir.join("node.pem");
 
     let node_seed = random_seed()?;
     let node_pub = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&node_seed));
@@ -123,30 +126,31 @@ pub(crate) fn run_init(opts: InitOpts) -> Result<ExitCode, CliErr> {
     let genesis_str = serde_json::to_string_pretty(&genesis_json)
         .map_err(|e| CliErr::runtime(e.to_string()))?
         + "\n";
-    let toml_str = render_init_toml(opts.role, &node_key_path, &val_pub, &node_pub);
+    let toml_str = render_init_toml(opts.role, &abs_node_key_path, &val_pub, &node_pub);
 
-    // Stage every file before renaming into place so a write failure never
-    // leaves an existing home half-replaced or missing its keys.
+    // Stage every file with create_new(true) and a random suffix before renaming
+    // into place so symlinks cannot be followed and write failures leave the
+    // existing home untouched.
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(4);
     let stage_result = (|| -> Result<(), CliErr> {
-        let node_tmp = stage_path(&node_key_path);
-        write_staged_key(&node_tmp, &node_pem)?;
+        let node_tmp = stage_path(&node_key_path)?;
+        write_pem_0600(&node_tmp, &node_pem)
+            .map_err(|e| CliErr::runtime(format!("{}: {e}", node_tmp.display())))?;
         staged.push((node_tmp, node_key_path.clone()));
 
         if let Some(ref val_pem) = val_pem_opt {
-            let val_tmp = stage_path(&val_key_path);
-            write_staged_key(&val_tmp, val_pem)?;
+            let val_tmp = stage_path(&val_key_path)?;
+            write_pem_0600(&val_tmp, val_pem)
+                .map_err(|e| CliErr::runtime(format!("{}: {e}", val_tmp.display())))?;
             staged.push((val_tmp, val_key_path.clone()));
         }
 
-        let genesis_tmp = stage_path(&genesis_path);
-        fs::write(&genesis_tmp, &genesis_str)
-            .map_err(|e| CliErr::runtime(format!("{}: {e}", genesis_tmp.display())))?;
+        let genesis_tmp = stage_path(&genesis_path)?;
+        write_staged_text(&genesis_tmp, &genesis_str)?;
         staged.push((genesis_tmp, genesis_path.clone()));
 
-        let config_tmp = stage_path(&config_path);
-        fs::write(&config_tmp, &toml_str)
-            .map_err(|e| CliErr::runtime(format!("{}: {e}", config_tmp.display())))?;
+        let config_tmp = stage_path(&config_path)?;
+        write_staged_text(&config_tmp, &toml_str)?;
         staged.push((config_tmp, config_path.clone()));
 
         Ok(())
@@ -193,20 +197,27 @@ pub(crate) fn run_init(opts: InitOpts) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn stage_path(dst: &Path) -> PathBuf {
-    let pid = std::process::id();
+fn stage_path(dst: &Path) -> Result<PathBuf, CliErr> {
+    let rand = random_seed()?;
+    let suffix = hex::encode(&rand[..8]);
     let mut name = dst.file_name().map(ToOwned::to_owned).unwrap_or_default();
-    name.push(format!(".tmp.{pid}"));
-    dst.with_file_name(name)
+    name.push(format!(".tmp.{suffix}"));
+    Ok(dst.with_file_name(name))
 }
 
-fn write_staged_key(tmp: &Path, pem: &str) -> Result<(), CliErr> {
-    match fs::remove_file(tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(CliErr::runtime(format!("{}: {e}", tmp.display()))),
+fn write_staged_text(tmp: &Path, content: &str) -> Result<(), CliErr> {
+    use std::io::Write as _;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|e| CliErr::runtime(format!("{}: {e}", tmp.display())))?;
+    let res = f.write_all(content.as_bytes()).and_then(|()| f.sync_all());
+    if let Err(e) = res {
+        let _ = fs::remove_file(tmp);
+        return Err(CliErr::runtime(format!("{}: {e}", tmp.display())));
     }
-    write_pem_0600(tmp, pem).map_err(|e| CliErr::runtime(format!("{}: {e}", tmp.display())))
+    Ok(())
 }
 
 fn render_init_toml(role: Role, node_key_path: &Path, val_pub: &str, node_pub: &str) -> String {

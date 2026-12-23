@@ -54,6 +54,34 @@ pub fn is_snapshot_dir(path: &Path) -> bool {
     path.is_dir() && path.join(MANIFEST_ID_FILE).is_file()
 }
 
+/// Reads and parses the manifest from a chapter 04 snapshot directory without
+/// restoring chunks or verifying an external trust anchor.
+pub fn inspect_dir(snapshot_dir: &Path) -> Result<(ObjectId, Manifest, AppHashData)> {
+    let objects_root = resolve_objects_root(snapshot_dir)?;
+    let id_raw = read_bounded(&snapshot_dir.join(MANIFEST_ID_FILE), MAX_MANIFEST_ID_BYTES)?;
+    let id_hex = std::str::from_utf8(&id_raw)
+        .map_err(|e| format!("{MANIFEST_ID_FILE}: invalid utf-8: {e}"))?;
+    let id_bytes =
+        hex::decode(id_hex.trim()).map_err(|e| format!("{MANIFEST_ID_FILE}: invalid hex: {e}"))?;
+    let manifest_id: ObjectId = id_bytes
+        .try_into()
+        .map_err(|_| format!("{MANIFEST_ID_FILE}: expected 32-byte Blake3-256 hex"))?;
+    let manifest_file = File::open(object_path(&objects_root, &manifest_id))?;
+    let manifest_bytes = decode_manifest(manifest_file).map_err(|e| e.to_string())?;
+    let actual_id = object_id(&manifest_bytes);
+    if actual_id != manifest_id {
+        return Err(format!(
+            "manifest content hash {} does not match {MANIFEST_ID_FILE} {}",
+            hex::encode(actual_id),
+            hex::encode(manifest_id),
+        )
+        .into());
+    }
+    let parsed = Manifest::parse(&manifest_bytes).map_err(|e| e.to_string())?;
+    let app_data = parsed.app_data().map_err(|e| e.to_owned())?;
+    Ok((manifest_id, parsed, app_data))
+}
+
 fn object_path(objects_root: &Path, id: &ObjectId) -> PathBuf {
     let hex_id = hex::encode(id);
     objects_root.join(&hex_id[..2]).join(&hex_id)

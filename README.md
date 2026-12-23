@@ -53,17 +53,12 @@ Where sei-chain's Giga network differs from the protocol, Axion copies it in a c
 
 ### Measured
 
-Native EVM transfers included per second, at the highest rate each run sustained.
+| ML-DSA-44 signatures | Native EVM transfers/s |
+| --- | --- |
+| Unbatched | ~80k |
+| Batched, 16 per signature | ~265k |
 
-| Validators | Signatures | Transfers/s |
-| --- | --- | --- |
-| 4 | secp256k1 | 122.9k |
-| 40, in 5 regions | ML-DSA-44, one per transaction | ~80k |
-| 40, in 5 regions | ML-DSA-44, one per 16 transactions | ~265k |
-
-The 4-validator row ran on 64-vCPU Graviton nodes at Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58). The 40-validator rows ran on c8i.16xlarge nodes with ML-DSA-44 accounts and committee and post-quantum TLS, at Axion [`69e5bbb`](https://github.com/sei-protocol/axion/commit/69e5bbb925839762c49cf536b85a81300e3c2085).
-
-On the same 4-validator hardware at 100k transfers a second, Axion's validators used 9.7 cores against sei-chain's 17.4. The [measurements](docs/ARCHITECTURE.md#measurements) cover the other workloads, the full sei-chain comparison and every caveat.
+40 validators spread across 5 AWS regions in Europe and US East, with post-quantum accounts, consensus and TLS.
 
 ## Post-quantum
 

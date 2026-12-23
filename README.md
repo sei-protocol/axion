@@ -36,9 +36,11 @@ Both clients run the same protocol and agree on every block. They differ in how 
 | State | FlatKV rows in redb, with the LtHash state commitment in the same commit; or sharded append-only logs in memory | FlatKV over Pebble |
 | History | Separate redb history database; validators do consensus and execution and keep 1,024 roads, while RPC and archive followers keep the rest | LittDB bodies with a Pebble index |
 | Peer transport | sei-tendermint's SecretConnection, or optional post-quantum TLS 1.3 on three sockets ([SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md)) | SecretConnection |
-| Post-quantum | Account authorization ([SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md)), same-sender batching ([SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md)), PQ committee keys and PQ transport, with `--features pq` | Classical |
+| Post-quantum | Account authorization ([SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md)), same-sender batching ([SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md)) and PQ committee keys with `--features pq`; PQ TLS transport in both builds | Classical |
 
 Where sei-chain's Giga network differs from the protocol, Axion copies it in a compatibility mode, and the [list of deviations](crates/axion-giga/src/lib.rs) names each one. A [parity harness](parity/README.md) runs the same blocks through both clients and reports every difference in validity, gas, receipts and post-state.
+
+`axion-follow` does not follow giga-testnet-0. That network started without an `evm_alloc` and gave every account with no state a balance of 2^200 wei, which Axion does not do, so adding an `evm_alloc` does not make it followable.
 
 ## Why it is fast
 
@@ -291,6 +293,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
+
+The conformance tests read their vectors from the directory in `SPECS_DIR`, so `cargo test --workspace` needs it set. [CI](.github/workflows/ci.yml) pins the revision of those vectors; point `SPECS_DIR` at the same revision and run `scripts/conformance.sh --features pq` to reproduce its conformance run.
 
 [CI](.github/workflows/ci.yml) also runs the tests with the `pq` feature and `cargo nextest`, the crash tests, `cargo deny`, the [parity harness](parity/README.md) against sei-chain and an aarch64 build, and pins the inputs each of them needs.
 

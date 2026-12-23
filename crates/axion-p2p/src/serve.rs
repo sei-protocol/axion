@@ -89,7 +89,9 @@ where
         tasks.spawn(async move {
             loop {
                 let stream = rpc.serve(&mux).await?;
-                if let Err(e) = handle(stream, data.clone()).await {
+                let mut call = JoinSet::new();
+                call.spawn(handle(stream, data.clone()));
+                if let Some(Ok(Err(e))) = call.join_next().await {
                     if is_refused(&e) {
                         return Err(e);
                     }
@@ -576,19 +578,61 @@ mod tests {
 
     #[tokio::test]
     async fn offers_concurrent_get_block_streams_in_parallel() {
-        let (server, client) = pair().await;
+        // Delay each direction by 40ms (80ms RTT). With a serial accept loop,
+        // opening 10 concurrent GET_BLOCK streams takes >= 10 RTTs (~800ms);
+        // with parallel workers, all 10 offers arrive in ~1 RTT.
+        let delay = Duration::from_millis(40);
+        let (a_side, a_wire) = tokio::io::duplex(1 << 20);
+        let (b_side, b_wire) = tokio::io::duplex(1 << 20);
+        let (a_rx, a_tx) = tokio::io::split(a_wire);
+        let (b_rx, b_tx) = tokio::io::split(b_wire);
+        let pipe = |mut r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+                    mut w: tokio::io::WriteHalf<tokio::io::DuplexStream>| {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(delay).await;
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let _p1 = pipe(a_rx, b_tx);
+        let _p2 = pipe(b_rx, a_tx);
+        let (a, b) = tokio::join!(SecretConnection::new(a_side), SecretConnection::new(b_side));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (server, client) = (Mux::new(server_config()), Mux::new(client_config()));
+        tokio::spawn({
+            let m = server.clone();
+            async move { m.run(a.reader, a.writer).await }
+        });
+        tokio::spawn({
+            let m = client.clone();
+            async move { m.run(b.reader, b.writer).await }
+        });
         tokio::spawn(async move { serve(&server, Arc::new(Held)).await });
 
-        // Open all GET_BLOCK.concurrent streams concurrently before sending any
-        // request so each stream remains open while the rest are accepted.
-        let mut streams = Vec::new();
+        let started = std::time::Instant::now();
+        let mut opens = JoinSet::new();
         for _ in 0..GET_BLOCK.concurrent {
-            let s = tokio::time::timeout(Duration::from_secs(2), GET_BLOCK.call(&client))
-                .await
-                .expect("server must pre-offer concurrent GET_BLOCK streams in parallel")
-                .unwrap();
-            streams.push(s);
+            let client = client.clone();
+            opens.spawn(async move { GET_BLOCK.call(&client).await.unwrap() });
         }
+        let mut streams = Vec::new();
+        while let Some(s) = opens.join_next().await {
+            streams.push(s.unwrap());
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < delay * GET_BLOCK.concurrent as u32,
+            "opening {} GET_BLOCK streams took {elapsed:?} (expected parallel offers)",
+            GET_BLOCK.concurrent
+        );
         for s in streams {
             s.send_msg(&GetBlockReq {
                 pos: Some(LaneBlockPos {

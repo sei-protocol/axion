@@ -280,6 +280,7 @@ impl<E: Epochs> Follower<E> {
                             verify_block(&b, &want).is_ok().then_some(b)
                         };
                         let mut looks = if patient { HELD_FIRST } else { 1 };
+                        let mut tried_others = false;
                         loop {
                             if let Some(b) = look().await {
                                 return Ok((offset, b));
@@ -308,22 +309,36 @@ impl<E: Epochs> Follower<E> {
                                     .collect(),
                                 None => std::iter::once(None).chain(rest.map(Some)).collect(),
                             };
+                            let has_ready_other = !ready.is_empty();
+                            let mut any_other_answered_none = false;
                             for peer in &order {
                                 let Some(i) = *peer else {
-                                    // Every call waiting for a stream wakes on each frame
-                                    // the connection carries, so only as many wait as can
-                                    // be served.
-                                    let ask_mux = async {
-                                        let _slot = slots.acquire().await.map_err(Error::other)?;
-                                        get_block(&mux, index, offset as u64).await
-                                    };
-                                    let got = if others.is_empty() {
-                                        ask_mux.await?
+                                    // Bound primary GET_BLOCK to ASK_OTHER only
+                                    // while a ready alternate exists and has not
+                                    // already failed for this block; start the
+                                    // timeout after acquiring a slot so local
+                                    // queueing never cancels a fast RPC.
+                                    let bound_primary = has_ready_other && !tried_others;
+                                    let _slot = if bound_primary {
+                                        match slots.try_acquire() {
+                                            Ok(s) => s,
+                                            Err(_) => continue,
+                                        }
                                     } else {
-                                        match tokio::time::timeout(ASK_OTHER, ask_mux).await {
+                                        slots.acquire().await.map_err(Error::other)?
+                                    };
+                                    let got = if bound_primary {
+                                        match tokio::time::timeout(
+                                            ASK_OTHER,
+                                            get_block(&mux, index, offset as u64),
+                                        )
+                                        .await
+                                        {
                                             Ok(r) => r?,
                                             Err(_) => None,
                                         }
+                                    } else {
+                                        get_block(&mux, index, offset as u64).await?
                                     };
                                     if let Some(b) = got {
                                         verify_block(&b, &want).map_err(invalid)?;
@@ -334,6 +349,10 @@ impl<E: Epochs> Follower<E> {
                                 if let Some(b) = others[i].ask(index, offset as u64, &want).await {
                                     return Ok((offset, b));
                                 }
+                                any_other_answered_none = true;
+                            }
+                            if any_other_answered_none {
+                                tried_others = true;
                             }
                             tracing::debug!(offset, "no peer answered for a lane block");
                             tokio::time::sleep(RETRY).await;

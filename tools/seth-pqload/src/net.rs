@@ -277,6 +277,13 @@ fn write_chart(flags: &HashMap<&str, &str>) -> Result<(), String> {
     {
         return Err("--fallback-epoch requires ML-DSA consensus and a positive epoch".into());
     }
+    let funders: u64 = match flags.get("funders") {
+        Some(_) => flag(flags, "funders")?,
+        None => 1,
+    };
+    if !(1..=64).contains(&funders) {
+        return Err("--funders must be between 1 and 64".into());
+    }
     let funder_balance = match flags.get("funder-balance").copied() {
         Some(raw) => parse_funder_balance(raw)?,
         None => DEFAULT_FUNDER_BALANCE.to_string(),
@@ -306,16 +313,22 @@ fn write_chart(flags: &HashMap<&str, &str>) -> Result<(), String> {
     )
     .map_err(io)?;
 
-    let funder_seed = chart_seed(&master, b"funder", 0);
-    let funder = Account::from_seed(B256::from(funder_seed), auth);
-    let funder_dir = dir.join("funder");
-    fs::create_dir_all(&funder_dir).map_err(io)?;
-    write_secret(&funder_dir.join("key"), hex::encode(funder_seed).as_bytes()).map_err(io)?;
-    fs::write(
-        funder_dir.join("address"),
-        format!("{:#x}\n", funder.address),
-    )
-    .map_err(io)?;
+    // Each funder signs from its own nonce stream, so load generators that
+    // run setup at the same time each need their own.
+    let mut funder_accounts = Vec::new();
+    for i in 0..funders {
+        let funder_seed = chart_seed(&master, b"funder", i);
+        let funder = Account::from_seed(B256::from(funder_seed), auth);
+        let funder_dir = dir.join("funders").join(i.to_string());
+        fs::create_dir_all(&funder_dir).map_err(io)?;
+        write_secret(&funder_dir.join("key"), hex::encode(funder_seed).as_bytes()).map_err(io)?;
+        fs::write(
+            funder_dir.join("address"),
+            format!("{:#x}\n", funder.address),
+        )
+        .map_err(io)?;
+        funder_accounts.push(funder);
+    }
 
     let mut yaml = String::new();
     writeln!(yaml, "chain:").unwrap();
@@ -323,7 +336,9 @@ fn write_chart(flags: &HashMap<&str, &str>) -> Result<(), String> {
     writeln!(yaml, "  evmChainId: {evm_chain_id}").unwrap();
     writeln!(yaml, "  genesisTime: \"{genesis_time}\"").unwrap();
     writeln!(yaml, "  evmAlloc:").unwrap();
-    writeln!(yaml, "    \"{:#x}\": \"{funder_balance}\"", funder.address).unwrap();
+    for funder in &funder_accounts {
+        writeln!(yaml, "    \"{:#x}\": \"{funder_balance}\"", funder.address).unwrap();
+    }
     writeln!(yaml, "validators:").unwrap();
 
     for i in 0..validators {
@@ -375,7 +390,7 @@ fn write_chart(flags: &HashMap<&str, &str>) -> Result<(), String> {
         }
     }
 
-    if let Some((alg, pk)) = funder.public() {
+    if let Auth::Pq(_) = auth {
         let mut allowed = vec!["mldsa65", "shake192f"];
         if !allowed.contains(&auth_name) {
             allowed.push(auth_name);
@@ -392,16 +407,19 @@ fn write_chart(flags: &HashMap<&str, &str>) -> Result<(), String> {
             writeln!(yaml, "  consensusSchedule:").unwrap();
             writeln!(yaml, "    - [{epoch}, \"shake192f\"]").unwrap();
         }
-        let binding = Binding {
-            alg,
-            transition_mode: SOLO,
-            migration_nonce: 0,
-            activate_height: 0,
-            key_hash: keccak256(&pk).0,
-        };
         writeln!(yaml, "  registryStorage:").unwrap();
-        for (slot, value) in binding.words(funder.address, &pk, None) {
-            writeln!(yaml, "    \"{slot:#066x}\": \"{value:#066x}\"").unwrap();
+        for funder in &funder_accounts {
+            let (alg, pk) = funder.public().expect("PQ funders have a public key");
+            let binding = Binding {
+                alg,
+                transition_mode: SOLO,
+                migration_nonce: 0,
+                activate_height: 0,
+                key_hash: keccak256(&pk).0,
+            };
+            for (slot, value) in binding.words(funder.address, &pk, None) {
+                writeln!(yaml, "    \"{slot:#066x}\": \"{value:#066x}\"").unwrap();
+            }
         }
     }
 
@@ -772,13 +790,13 @@ mod tests {
                 );
             }
         }
-        let funder_key = dir.path().join("funder").join("key");
+        let funder_key = dir.path().join("funders").join("0").join("key");
         assert_eq!(
             fs::metadata(&funder_key).unwrap().permissions().mode() & 0o777,
             0o600
         );
         assert_eq!(fs::read_to_string(&funder_key).unwrap().len(), 64);
-        let funder_addr = fs::read_to_string(dir.path().join("funder").join("address"))
+        let funder_addr = fs::read_to_string(dir.path().join("funders").join("0").join("address"))
             .unwrap()
             .trim()
             .to_string();
@@ -799,6 +817,7 @@ mod tests {
             ("auth", "mldsa44"),
             ("consensus", "mldsa65"),
             ("fallback-epoch", "10"),
+            ("funders", "3"),
             (
                 "seed",
                 "2222222222222222222222222222222222222222222222222222222222222222",
@@ -828,7 +847,7 @@ mod tests {
             assert!(!values.contains(root_seed.trim()));
         }
 
-        // Verify registryStorage decodes back to the funder's exact ML-DSA-44 binding.
+        // Verify registryStorage decodes back to each funder's exact ML-DSA-44 binding.
         let mut storage = HashMap::<U256, U256>::new();
         let mut in_storage = false;
         for line in values.lines() {
@@ -847,19 +866,29 @@ mod tests {
                 storage.insert(k, v);
             }
         }
-        let funder_seed_hex = fs::read_to_string(dir.path().join("funder").join("key")).unwrap();
-        let funder_seed: [u8; 32] = hex::decode(funder_seed_hex.trim())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let funder = Account::from_seed(B256::from(funder_seed), Auth::Pq(ML_DSA_44));
-        let (alg, pk) = funder.public().unwrap();
         let slot = |s: U256| Ok::<_, Infallible>(storage.get(&s).copied().unwrap_or(U256::ZERO));
-        let binding = Binding::read(funder.address, slot).unwrap().unwrap();
-        assert_eq!(binding.alg, alg);
-        assert_eq!(
-            binding.stored_key(funder.address, slot).unwrap().unwrap(),
-            pk
-        );
+        let mut addresses = std::collections::HashSet::new();
+        for i in 0..3 {
+            let funder_dir = dir.path().join("funders").join(i.to_string());
+            let funder_seed: [u8; 32] =
+                hex::decode(fs::read_to_string(funder_dir.join("key")).unwrap().trim())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            let funder = Account::from_seed(B256::from(funder_seed), Auth::Pq(ML_DSA_44));
+            assert!(addresses.insert(funder.address));
+            assert!(values.contains(&format!(
+                "\"{:#x}\": \"{DEFAULT_FUNDER_BALANCE}\"",
+                funder.address
+            )));
+            let (alg, pk) = funder.public().unwrap();
+            let binding = Binding::read(funder.address, slot).unwrap().unwrap();
+            assert_eq!(binding.alg, alg);
+            assert_eq!(
+                binding.stored_key(funder.address, slot).unwrap().unwrap(),
+                pk
+            );
+        }
+        assert!(!dir.path().join("funders").join("3").exists());
     }
 }

@@ -23,7 +23,7 @@ use seth_pq_auth::{ML_DSA_44, ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa44|mldsa65|mldsa87|shake192f] [--fallback-epoch N]\n\
                      \x20                      [--account-seed SEED --account-shards N]\n\
-                     \x20      seth-pqload net --format chart --dir DIR --validators N --chain-id ID --evm-chain-id N [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] [--consensus classical|mldsa44|mldsa65|mldsa87|shake192f] [--fallback-epoch N] [--funder-balance HEX] [--seed HEX]\n\
+                     \x20      seth-pqload net --format chart --dir DIR --validators N --chain-id ID --evm-chain-id N [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] [--consensus classical|mldsa44|mldsa65|mldsa87|shake192f] [--fallback-epoch N] [--funders N] [--funder-balance HEX] [--seed HEX]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa44|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\

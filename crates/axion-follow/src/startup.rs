@@ -69,8 +69,31 @@ pub(super) async fn run() -> std::result::Result<(), String> {
         validator,
         peers,
     } = read_config(flags)?;
+    run_with_config(flags, chain, validator, peers, false).await
+}
+
+pub(crate) async fn run_resolved(
+    cfg: &crate::config::ResolvedConfig,
+) -> std::result::Result<(), String> {
+    let Config {
+        flags,
+        chain,
+        validator,
+        peers,
+    } = read_native_config(cfg)?;
+    run_with_config(flags, chain, validator, peers, true).await
+}
+
+async fn run_with_config(
+    flags: Flags,
+    chain: ChainConfig,
+    validator: Option<validator::Options>,
+    peers: Vec<Peer>,
+    pem_keys: bool,
+) -> std::result::Result<(), String> {
     let chain = open_chain(&flags, chain, validator.is_some())?;
     let seed = match &flags.node_key {
+        Some(path) if pem_keys => axion_validator::key::load_pem(path),
         Some(path) => axion_validator::key::load_node(path),
         None => seed(flags.data.as_deref()),
     }
@@ -102,6 +125,140 @@ struct ChainConfig {
     alloc: Arc<Alloc>,
     snapshot_chain_id: Option<String>,
     genesis_time_secs: Option<u64>,
+}
+
+fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Result<Config, String> {
+    let mut flags = Flags::from_resolved(cfg);
+    let genesis_path = &flags.genesis;
+    let first_road = flags.first_road;
+    let _ = METRICS.duty.set(metrics::Duty {
+        role: flags.role.map_or("none", Role::name),
+        history: if flags.data.is_some() {
+            flags.retention.roads
+        } else {
+            0
+        },
+    });
+    #[cfg(target_os = "linux")]
+    if flags.cpu_profile {
+        #[cfg(not(frame_pointers))]
+        warn!(
+            "--cpu-profile on a build without frame pointers: stacks may be cut short or wrong; \
+             build with RUSTFLAGS=\"-C force-frame-pointers=yes\" and \
+             CFLAGS=-fno-omit-frame-pointer, see README"
+        );
+        profile::check_temp_dir(&std::env::temp_dir())?;
+    }
+
+    let native = axion_giga::genesis::Genesis::from_path(genesis_path)?;
+    #[cfg(feature = "pq")]
+    {
+        let mut hot_certs = Vec::new();
+        if let Some(pq) = &cfg.pq {
+            for certs in pq.hot_certs.values() {
+                for cert_hex in certs {
+                    let bytes = hex::decode(cert_hex)
+                        .map_err(|e| format!("pq.hot_certs hex decode: {e}"))?;
+                    hot_certs.push(bytes);
+                }
+            }
+            if let Some(dir) = &pq.hot_certs_dir {
+                let mut from_dir = axion_pipeline::keys::load_hot_certs_dir(dir)
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+                hot_certs.append(&mut from_dir);
+            }
+        }
+        axion_pipeline::keys::install_hot_keys_from_genesis(&native, &hot_certs)
+            .map_err(|e| format!("{}: {e}", genesis_path.display()))?;
+    }
+
+    let names = flags
+        .release_names
+        .as_ref()
+        .map(|file| fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display())))
+        .transpose()?;
+    let (network, committee, alloc) = axion_pipeline::genesis::network_from_genesis(
+        &native,
+        first_road,
+        names.as_deref().unwrap_or(governance::RELEASE_NAMES),
+        std::mem::take(&mut flags.skip_upgrades),
+        flags.test_upgrades,
+    )
+    .map_err(|e| format!("{}: {e}", genesis_path.display()))?;
+
+    let mut peers = Vec::with_capacity(cfg.p2p.peers.len());
+    let mut routes = Routes::new();
+    for p in &cfg.p2p.peers {
+        let mut validator_key = [0u8; 32];
+        hex::decode_to_slice(&p.validator_key, &mut validator_key)
+            .map_err(|e| format!("p2p.peers validator_key: {e}"))?;
+        let mut node_key = [0u8; 32];
+        hex::decode_to_slice(&p.node_key, &mut node_key)
+            .map_err(|e| format!("p2p.peers node_key: {e}"))?;
+        if let Some(url) = &p.evm_rpc {
+            routes.insert(validator_key, url.clone());
+        }
+        let tls_rpk = p
+            .tls_rpk
+            .as_deref()
+            .map(|h| hex::decode(h).map_err(|e| format!("p2p.peers tls_rpk: {e}")))
+            .transpose()?;
+        peers.push(Peer {
+            validator_key,
+            node_key,
+            address: p.address.clone(),
+            tls_rpk,
+        });
+    }
+    if let Some(address) = &flags.peer {
+        peers.retain(|p| &p.address == address);
+        if peers.is_empty() {
+            return Err(format!("{address} is not in p2p.peers"));
+        }
+    }
+
+    let params = native.epoch;
+    let validator = flags.validator.take().map(|v| validator::Options {
+        key: v.key,
+        listen: v.listen,
+        addr: v.addr,
+        evm_rpc: v.evm_rpc,
+        genesis: genesis_path.clone(),
+        params,
+        lane_votes_to_owner: false,
+        tick: flags.tick,
+        mempool: flags.mempool,
+        served_mib: flags.served_mib,
+        served_roads: flags.served_roads,
+        served_disk_gib: flags.served_disk_gib,
+        pem_keys: true,
+    });
+
+    let snapshot_chain_id = flags.snapshots.as_ref().map(|_| native.chain_id.clone());
+    let genesis = Genesis {
+        committee,
+        first_road,
+        length: params.epoch_length,
+    };
+
+    Ok(Config {
+        flags,
+        peers,
+        validator,
+        chain: ChainConfig {
+            network,
+            genesis,
+            routes,
+            alloc,
+            snapshot_chain_id,
+            genesis_time_secs: None,
+            expected: import::ChainParams {
+                gas_limit: native.block_gas_limit,
+                first_road,
+                params,
+            },
+        },
+    })
 }
 
 fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
@@ -145,6 +302,7 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
         served_mib: flags.served_mib,
         served_roads: flags.served_roads,
         served_disk_gib: flags.served_disk_gib,
+        pem_keys: false,
     });
     let autobahn = fs::read(config).map_err(|e| format!("{config}: {e}"))?;
     let (chain_id, alloc) =

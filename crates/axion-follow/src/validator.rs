@@ -65,6 +65,8 @@ pub struct Options {
     pub served_mib: usize,
     pub served_roads: u64,
     pub served_disk_gib: u64,
+    /// When true, `key` is loaded as PKCS#8 PEM rather than legacy seid JSON.
+    pub pem_keys: bool,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -79,8 +81,12 @@ pub async fn start(
     start: u64,
     peers: &[Peer],
 ) -> std::result::Result<(Arc<Node>, JoinHandle<String>), String> {
-    let key = axion_validator::key::load(&opts.key)
-        .map_err(|e| format!("{}: {e}", opts.key.display()))?;
+    let key = if opts.pem_keys {
+        axion_validator::key::load_pem(&opts.key)
+    } else {
+        axion_validator::key::load(&opts.key)
+    }
+    .map_err(|e| format!("{}: {e}", opts.key.display()))?;
     let epoch = epochs
         .epoch(start)
         .ok_or_else(|| format!("no committee for road {start}"))?;

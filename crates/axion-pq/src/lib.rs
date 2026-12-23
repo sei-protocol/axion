@@ -23,6 +23,8 @@ pub mod hot;
 pub mod kem;
 pub mod root;
 
+pub use axion_slh::set_sign_threads;
+
 use sha2::{Digest, Sha256};
 
 fn committee_seeds(domain: &[u8], seed: &[u8; 32]) -> [[u8; 24]; 3] {

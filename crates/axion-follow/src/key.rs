@@ -112,7 +112,7 @@ pub fn import_seid_json(bytes: &[u8]) -> Result<String, String> {
 
 /// Atomically creates a new file with mode `0600` (`O_CREAT | O_EXCL`),
 /// refusing existing files and symlinks. Removes the file on partial write failure.
-fn write_pem_0600(path: &Path, pem: &str) -> Result<(), String> {
+pub(crate) fn write_pem_0600(path: &Path, pem: &str) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -156,6 +156,78 @@ pub(super) struct ValidatorFlags {
     pub(super) evm_rpc: String,
 }
 
+impl Flags {
+    pub(super) fn from_resolved(cfg: &crate::config::ResolvedConfig) -> Self {
+        let role = cfg.node.role.map(|r| match r {
+            crate::config::Role::Validator => Role::Validator,
+            crate::config::Role::Rpc => Role::Rpc,
+            crate::config::Role::Archive => Role::Archive,
+        });
+        let serving = matches!(
+            cfg.node.role,
+            Some(crate::config::Role::Rpc | crate::config::Role::Archive)
+        );
+        let (v_flags, tick, mempool, served_mib, served_roads, served_disk_gib) =
+            match &cfg.validator {
+                Some(v) => (
+                    Some(ValidatorFlags {
+                        key: v.key.clone(),
+                        listen: v.listen.clone(),
+                        addr: v.addr.clone(),
+                        evm_rpc: v.evm_rpc.clone(),
+                    }),
+                    v.tick(),
+                    v.mempool_txs,
+                    v.served_mib,
+                    v.served_roads,
+                    v.served_disk_gib,
+                ),
+                None => (
+                    None,
+                    validator::TICK,
+                    validator::MEMPOOL,
+                    validator::SERVED_MIB,
+                    validator::SERVED_ROADS,
+                    validator::SERVED_DISK_GIB,
+                ),
+            };
+        Self {
+            config: String::new(),
+            peer: cfg.p2p.peer.clone(),
+            first_road: cfg.node.first_road,
+            data: cfg.node.data.clone(),
+            metrics: cfg.metrics.listen.clone(),
+            cpu_profile: cfg.metrics.cpu_profile,
+            sequential: cfg.node.sequential,
+            rpc_addr: cfg.rpc.listen,
+            forward: cfg.rpc.forward.clone(),
+            backend: cfg.storage.store.into(),
+            dump: None,
+            app_hash: None,
+            retention: cfg.storage.retention(),
+            role,
+            serving,
+            restore: None,
+            snapshots: cfg.storage.snapshots_dir.clone(),
+            state_sync_snapshots: cfg.storage.state_sync_dir.clone(),
+            snapshot_every: cfg.storage.snapshot_every,
+            min_free_gib: cfg.storage.min_free_gib,
+            skip_upgrades: cfg.upgrades.unsafe_skip.clone(),
+            test_upgrades: cfg.upgrades.giga_test,
+            release_names: cfg.upgrades.names_file.clone(),
+            validator: v_flags,
+            genesis: cfg.node.genesis.clone(),
+            tick,
+            mempool,
+            served_mib,
+            served_roads,
+            served_disk_gib,
+            receipts_mib: cfg.rpc.receipts_mib,
+            node_key: cfg.node.node_key.clone(),
+        }
+    }
+}
+
 /// Parses the command line after the program name, refusing unknown flags,
 /// bad values and flags that need or exclude others.
 pub(super) fn parse(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, String> {

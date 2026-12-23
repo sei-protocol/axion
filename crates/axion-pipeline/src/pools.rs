@@ -4,7 +4,7 @@
 use std::env;
 use std::num::NonZero;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axion_giga::block::{decode_with, Block, Decoded, Network};
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -31,13 +31,34 @@ pub(super) fn seal_threads(budget: usize) -> usize {
     bulk_share(budget, CPUS_PER_SEAL_THREAD)
 }
 
+static SEAL_OVERRIDE: OnceLock<usize> = OnceLock::new();
+static RECOVER_OVERRIDE: OnceLock<usize> = OnceLock::new();
+
+/// Overrides sealing thread count from resolved configuration before `sealer()` runs.
+pub fn set_seal_threads(threads: usize) {
+    if threads > 0 {
+        let _ = SEAL_OVERRIDE.set(threads);
+    }
+}
+
+/// Overrides sender-recovery thread count from resolved configuration before `recoverer()` runs.
+pub fn set_recover_threads(threads: usize) {
+    if threads > 0 {
+        let _ = RECOVER_OVERRIDE.set(threads);
+    }
+}
+
 pub fn sealer() -> std::result::Result<ThreadPool, String> {
-    let threads = match env::var("AXION_SEAL_THREADS") {
-        Ok(threads) => threads
-            .parse::<NonZero<usize>>()
-            .map_err(|e| format!("AXION_SEAL_THREADS: {e}"))?
-            .get(),
-        Err(_) => seal_threads(cpus::budget()),
+    let threads = if let Some(&n) = SEAL_OVERRIDE.get() {
+        n
+    } else {
+        match env::var("AXION_SEAL_THREADS") {
+            Ok(threads) => threads
+                .parse::<NonZero<usize>>()
+                .map_err(|e| format!("AXION_SEAL_THREADS: {e}"))?
+                .get(),
+            Err(_) => seal_threads(cpus::budget()),
+        }
     };
     METRICS.seal_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -66,12 +87,16 @@ pub(super) fn recover_threads(budget: usize, validator: bool) -> usize {
 }
 
 pub fn recoverer(validator: bool) -> std::result::Result<Arc<ThreadPool>, String> {
-    let threads = match env::var("AXION_RECOVER_THREADS") {
-        Ok(threads) => threads
-            .parse::<NonZero<usize>>()
-            .map_err(|e| format!("AXION_RECOVER_THREADS: {e}"))?
-            .get(),
-        Err(_) => recover_threads(cpus::budget(), validator),
+    let threads = if let Some(&n) = RECOVER_OVERRIDE.get() {
+        n
+    } else {
+        match env::var("AXION_RECOVER_THREADS") {
+            Ok(threads) => threads
+                .parse::<NonZero<usize>>()
+                .map_err(|e| format!("AXION_RECOVER_THREADS: {e}"))?
+                .get(),
+            Err(_) => recover_threads(cpus::budget(), validator),
+        }
     };
     METRICS.recover_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()

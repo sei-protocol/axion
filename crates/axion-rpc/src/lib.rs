@@ -51,10 +51,22 @@ use tokio::sync::{broadcast, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
+static MAX_SIMULATIONS_OVERRIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Overrides the simulation concurrency limit from resolved configuration.
+pub fn set_max_simulations(limit: usize) {
+    if limit > 0 {
+        let _ = MAX_SIMULATIONS_OVERRIDE.set(limit.min(Semaphore::MAX_PERMITS));
+    }
+}
+
 /// The most `eth_call` and `eth_estimateGas` requests that run at once:
 /// `AXION_MAX_SIMULATIONS` when set, otherwise one per CPU in `AXION_CPUS`, or
 /// per core.
 pub fn max_simulations() -> usize {
+    if let Some(&n) = MAX_SIMULATIONS_OVERRIDE.get() {
+        return n;
+    }
     let var = |name| std::env::var(name).ok();
     simulations(
         var("AXION_MAX_SIMULATIONS").as_deref(),

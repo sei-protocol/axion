@@ -658,6 +658,7 @@ impl Metrics {
         out += &build_rows(self.duty.get());
         out += &self.thread_rows();
         out += &actor_rows();
+        out += &wire_rows();
         out += &recovery_rows();
         out += &self.wait_rows();
         if let Some(calls) = axion_rpc::CALLS.get() {
@@ -1451,6 +1452,35 @@ fn actor_rows() -> String {
         out += &format!("axion_actor_up{{actor=\"{actor}\"}} {}\n", u8::from(up));
     }
     out
+}
+
+/// The messages and message bytes this process sent and read on peer
+/// streams, by RPC.
+fn wire_rows() -> String {
+    let mut messages = String::from(
+        "# HELP axion_p2p_messages_total Messages sent and read on peer streams, by RPC.\n\
+         # TYPE axion_p2p_messages_total counter\n",
+    );
+    let mut bytes = String::from(
+        "# HELP axion_p2p_message_bytes_total Message bytes sent and read on peer streams, by RPC, before framing and encryption.\n\
+         # TYPE axion_p2p_message_bytes_total counter\n",
+    );
+    let directions = [
+        ("sent", axion_p2p::mux::sent()),
+        ("received", axion_p2p::mux::received()),
+    ];
+    for (direction, counts) in directions {
+        for (kind, (n, b)) in counts.into_iter().enumerate() {
+            let rpc = axion_p2p::giga::kind_name(kind as u64);
+            if n == 0 && rpc == "other" {
+                continue;
+            }
+            let labels = format!("direction=\"{direction}\",rpc=\"{rpc}\"");
+            messages += &format!("axion_p2p_messages_total{{{labels}}} {n}\n");
+            bytes += &format!("axion_p2p_message_bytes_total{{{labels}}} {b}\n");
+        }
+    }
+    messages + &bytes
 }
 
 /// Peers' failed signatures by class, and the connections closed for them.

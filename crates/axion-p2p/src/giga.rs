@@ -82,6 +82,26 @@ const ALL: [Rpc; 9] = [
     GET_BLOCK,
 ];
 
+/// The name of each RPC in `ALL`, in the same order.
+const NAMES: [&str; ALL.len()] = [
+    "ping",
+    "lane_proposals",
+    "lane_votes",
+    "commit_qcs",
+    "app_votes",
+    "app_qcs",
+    "consensus",
+    "full_commit_qcs",
+    "get_block",
+];
+
+/// The name of the RPC whose stream kind is `kind`, or `other`.
+pub fn kind_name(kind: Kind) -> &'static str {
+    ALL.iter()
+        .position(|r| r.kind == kind)
+        .map_or("other", |i| NAMES[i])
+}
+
 fn config(kind: impl Fn(&Rpc) -> KindConfig) -> Config {
     Config {
         frame_size: FRAME_SIZE,
@@ -322,6 +342,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::autobahn::{AppProposal, AppQc, Payload};
     use crate::secret::SecretConnection;
+
+    #[test]
+    fn names_each_rpc_apart() {
+        let names: std::collections::BTreeSet<_> = ALL.iter().map(|r| kind_name(r.kind)).collect();
+        assert_eq!(names.len(), ALL.len());
+        assert!(!names.contains("other"));
+        assert_eq!(kind_name(99), "other");
+    }
 
     pub(crate) async fn pair() -> (Mux, Mux) {
         let (a, b) = tokio::io::duplex(1 << 16);

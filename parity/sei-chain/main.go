@@ -19,7 +19,6 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
-	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
 	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
 	abevm "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/evm"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
@@ -279,7 +278,7 @@ func run(in input) (*output, error) {
 			o.Receipts = append(o.Receipts, nil)
 			continue
 		}
-		stored, err := receipts.GetReceipt(sdk.Context{}, r.TxHash)
+		stored, err := loadReceipt(receipts, r.TxHash)
 		if err != nil {
 			return nil, fmt.Errorf("tx %d: no stored receipt: %w", i, err)
 		}
@@ -291,6 +290,15 @@ func run(in input) (*output, error) {
 		o.Receipts = append(o.Receipts, &rec)
 	}
 	return o, nil
+}
+
+// storedReceipt is what the receipt store keeps of a transaction's receipt.
+type storedReceipt struct {
+	BlockNumber       uint64
+	Status            uint32
+	GasUsed           uint64
+	CumulativeGasUsed uint64
+	TransactionIndex  uint32
 }
 
 func toReceipt(r *ethtypes.Receipt, tx evmonly.TxResult) receipt {

@@ -55,16 +55,15 @@ Where sei-chain's Giga network differs from the protocol, Axion copies it in a c
 
 Native EVM transfers included per second, at the highest rate each run sustained under [sei-load](https://github.com/sei-protocol/sei-load).
 
-| Client | Validators | Signatures | Transfers/s |
-| --- | --- | --- | --- |
-| sei-chain | 4 | secp256k1 | 125.2k |
-| Axion | 4 | secp256k1 | 122.9k |
-| Axion | 40, in 5 regions | ML-DSA-44, one per transaction | ~80k |
-| Axion | 40, in 5 regions | ML-DSA-44, one per 16 transactions | ~265k |
+| Validators | Signatures | Transfers/s |
+| --- | --- | --- |
+| 4 | secp256k1 | 122.9k |
+| 40, in 5 regions | ML-DSA-44, one per transaction | ~80k |
+| 40, in 5 regions | ML-DSA-44, one per 16 transactions | ~265k |
 
-Classical rows: 64-vCPU Graviton nodes, Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58) against sei-chain `c81203dc`. PQ rows: c8i.16xlarge nodes, ML-DSA-44 accounts and committee, post-quantum TLS, Axion [`69e5bbb`](https://github.com/sei-protocol/axion/commit/69e5bbb925839762c49cf536b85a81300e3c2085).
+The 4-validator row ran on 64-vCPU Graviton nodes at Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58). The 40-validator rows ran on c8i.16xlarge nodes with ML-DSA-44 accounts and committee and post-quantum TLS, at Axion [`69e5bbb`](https://github.com/sei-protocol/axion/commit/69e5bbb925839762c49cf536b85a81300e3c2085).
 
-At level throughput Axion does the work with less: at 100k transfers a second its validators used 9.7 cores against sei-chain's 17.4. Fully post-quantum and batched, 40 validators across 5 regions still clear twice sei-chain's classical 4-validator rate. The [measurements](docs/ARCHITECTURE.md#measurements) cover the other workloads and every caveat.
+On the same 4-validator hardware at 100k transfers a second, Axion's validators used 9.7 cores against sei-chain's 17.4. The [measurements](docs/ARCHITECTURE.md#measurements) cover the other workloads, the full sei-chain comparison and every caveat.
 
 ## Post-quantum
 

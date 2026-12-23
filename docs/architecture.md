@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes Axion at commit `dd80706b` and compares it with seid at sei-chain `014c57c08`. Paths are relative to the repository root of each client. Constants come from the code; every measured number comes from a run in [Measurements](#measurements).
+This document describes Axion's architecture and compares it with seid. Paths are relative to the repository root of each client. Constants come from the code; every measured number comes from the commit and run cited in [Measurements](#measurements).
 
 ## Crates
 
@@ -15,7 +15,7 @@ This document describes Axion at commit `dd80706b` and compares it with seid at 
 | `axion-giga` | Network rules on top of the executor: block context, SIP-6 ordering, base fee, cursor and epoch rows, AppHash. |
 | `axion-executor` | Executes one ordered road against `FlatState`, builds receipts and the state hash. |
 | `axion-flat-state` | In-memory FlatKV state, layered views, and LtHash commitments. |
-| `axion-engine` | Engine interface and the `Sequential` reference engine (revm). |
+| `axion-engine` | Engine interface and the `Sequential` reference engines (`revm` and `evm2`). |
 | `axion-blockstm` | Block-STM engine. Its result must equal `Sequential`. |
 | `axion-ordering` | SIP-6 canonical order of one cut. |
 | `axion-evm-tx` | EIP-2718 decoding and sender recovery. |
@@ -25,11 +25,12 @@ This document describes Axion at commit `dd80706b` and compares it with seid at 
 | `axion-gov` | Staking, governance and upgrade precompile state. |
 | `axion-wal` | Append-only segment log and slot file used by the validator. |
 | `axion-crypto`, `axion-types` | Hashes, addresses, shared types. |
+| `axion-state-sync` | State sync snapshots: chunking, manifests and proof checks. |
 | `axion-pq`, `axion-pq-auth` | Post-quantum signatures/hybrid key agreement and chapter-05 PQ account authorization (feature `pq`). |
-| `axion-slh` | SLH-DSA-SHAKE signing on a bounded number of threads, off unless `AXION_SLH_SIGN_THREADS` is set. No other crate uses it yet. |
+| `axion-slh` | Multi-threaded SLH-DSA-SHAKE signing (used by `axion-pq`; thread count set by `AXION_SLH_SIGN_THREADS`). |
 | `axion-node` | Single-node devnet. |
-| `axion-conformance` | Runs the `specs` vectors. |
-| `tools/axion-pqload`, `tools/axion-pqscale` | PQ benchmark tools (results in `docs/pq-scale.md`). |
+| `axion-conformance` | Runs the protocol conformance vectors. |
+| `tools/axion-pqload`, `tools/axion-pqscale` | PQ benchmark tools. |
 
 ## Threads
 
@@ -40,7 +41,7 @@ This document describes Axion at commit `dd80706b` and compares it with seid at 
 | Tokio | budget, or `TOKIO_WORKER_THREADS` | default | Networking, consensus, RPC, admission, road sync |
 | `exec-*` (global Rayon) | min(budget, 16), or `RAYON_NUM_THREADS` | nice 19 | Execution, Block-STM workers, nonce reads for ordering |
 | `seal-*` | max(budget / 8, min(budget, 8)), or `AXION_SEAL_THREADS` | nice 19 | Lattice hash and receipts of road N while road N+1 executes |
-| `recover-*` | max(budget / 4, min(budget, 8)), or `AXION_RECOVER_THREADS` | nice 19 | Decoding and sender recovery of roads ahead of execution |
+| `recover-*` | max(budget / 4, min(budget, 8)) on validators, max(budget / 2, min(budget, 8)) on followers, or `AXION_RECOVER_THREADS` | nice 19 | Decoding and sender recovery of roads ahead of execution |
 | `axion-persist` | 1 | default | Syncs the consensus record before a message is sent (`axion-validator/src/persister.rs`) |
 | `served-log` | 1 | default | Writes served roads to disk (`axion-validator/src/served.rs`) |
 | `recorder` | 1 | nice 19 on a validator | Writes block history (`recorder.rs`) |
@@ -74,16 +75,16 @@ The state database uses redb's default 1 GiB page cache; the history database us
 
 ## Axion and seid
 
-| Dimension | Axion (`dd80706b`) | seid (`014c57c08`) |
+| Dimension | Axion | seid (`014c57c08`) |
 | --- | --- | --- |
 | Consensus | `axion-validator`: an IO-free Autobahn state machine that follows sei-tendermint's rules; `axion-p2p` speaks the same wire | `sei-tendermint/internal/autobahn` in the same Go process as the app |
 | Execution engine | Block-STM (`axion-blockstm`): multi-version memory, collaborative scheduler, re-execution on read change; coinbase credits commute | OCC (`giga/evmonly/occ.go`): speculative chunks over `occ_workers` (default GOMAXPROCS), in-order validation, serial back-off, sequential fallback |
-| EVM | revm 42 | go-ethereum `core.ApplyMessage` (`giga/evmonly`) |
+| EVM | revm 43, with evm2 as an alternative interpreter | go-ethereum `core.ApplyMessage` (`giga/evmonly`) |
 | Pipelining | Seal N while executing N+1; decode 4 roads ahead | Up to `max_blocks_in_flight` 3 blocks: one executing, the rest prepared (`sei-tendermint/internal/autobahn/execution`) |
 | Ordering | SIP-6 (`axion-ordering`), nonces read in parallel | SIP-6 (`sei-tendermint/autobahn/evm/order.go`) |
 | State store | FlatKV rows in redb, or sharded logs; LtHash in the same commit | FlatKV over pebble (`sei-db/state_db/sc/flatkv`) |
 | Receipts | redb history database | LittDB bodies with a pebble tag index (`sei-db/receipt_db/littidx`) |
-| Sender recovery | `recover-*` pool, max(budget / 4, min(budget, 8)) threads, roads ahead of execution; senders this node admitted are reused, at most 1,048,576 (`axion-admission/src/lib.rs`) | `parse_workers` goroutines, default GOMAXPROCS, with a cache of 4,194,304 verified senders (`sei-tendermint/autobahn/evm/parser.go`, `sei-tendermint/node/node.go`) |
+| Sender recovery | `recover-*` pool, max(budget / 4, min(budget, 8)) threads on validators and max(budget / 2, min(budget, 8)) on followers, roads ahead of execution; senders this node admitted are reused, at most 1,048,576 (`axion-admission/src/lib.rs`) | `parse_workers` goroutines, default GOMAXPROCS, with a cache of 4,194,304 verified senders (`sei-tendermint/autobahn/evm/parser.go`, `sei-tendermint/node/node.go`) |
 | RPC | jsonrpsee 0.25 on Tokio, head state only | go-ethereum `rpc` server (`giga/evmonly/rpc`), in process |
 | Memory | Rust ownership, mimalloc, no GC; bounded queues and caches listed above | Go GC with `gc_percent` 400 by default, heap capped from the container limit (`giga/config/config.go`) |
 | Process | One Rust binary; bulk threads at nice 19 | One Go binary; goroutines share GOMAXPROCS |

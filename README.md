@@ -1,12 +1,89 @@
 # Axion
 
-**Status: highly experimental.** Axion is a work in progress. Do not use it to run a production node. Its flags, files and APIs will change.
+**A fast, post-quantum Rust client for Sei Giga.**
 
-Axion is a Sei client written in Rust. It runs the EVM-only Giga protocol, as a follower that checks the chain or as a validator that helps produce it. It takes part in Autobahn consensus, executes EVM transactions, keeps its state in FlatKV, and serves the Ethereum JSON-RPC API.
+> **Status: highly experimental.** Do not run a production node on Axion. Its flags, files and APIs will change.
 
-Axion is written from the [Sei specification](https://github.com/sei-protocol/specs), not from the [sei-chain source](https://github.com/sei-protocol/sei-chain). The specification's test vectors are Axion's conformance tests. A separate [parity harness](parity/README.md) runs the same blocks through Axion and sei-chain and reports every difference.
+Axion is a second, independent client for Sei's EVM-only Giga protocol, written in Rust. One binary, `axion-follow`, runs as a validator that helps produce the chain or as a follower that checks it and serves the Ethereum JSON-RPC API. It takes part in [Autobahn](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) consensus with [sei-chain](https://github.com/sei-protocol/sei-chain)'s validators on the same wire, executes the same blocks and must reach the same app hash on every road.
 
-To follow a Giga network that sei-chain runs, Axion has a compatibility mode that copies sei-chain where sei-chain differs from the specification. The [list of deviations](crates/axion-giga/src/lib.rs) names each one. `axion-follow` no longer follows giga-testnet-0: that network started without an `evm_alloc` and gave every account with no state a balance of 2^200 wei, which Axion no longer does, so adding an `evm_alloc` does not make it followable. The [project plan](docs/PLAN.md) shows what is done and what is still open.
+Three goals shape it:
+
+- **Speed.** Use every core on every block, and keep consensus off the data path.
+- **Post-quantum security.** Accounts, validators and peer links each have a post-quantum path, behind one build feature.
+- **Client diversity.** A second implementation in a second language, checked block by block against sei-chain.
+
+## How a transaction flows
+
+1. A validator admits the transaction from `eth_sendRawTransaction` against its latest head state, keeps it in its mempool and seals it into its own lane block.
+2. Autobahn consensus orders certified lane blocks into roads. Every validator proposes lane blocks at once; the leader orders references to them, not their bytes.
+3. Every node orders the road's transactions by [SIP-6](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md), executes them in parallel with Block-STM, and computes the state hash, the receipts hash and the app hash.
+4. Validators sign the app hash. A quorum of matching signatures is the road's AppQC, and every node checks its own app hash against it and stops at the first difference.
+
+The [architecture overview](docs/ARCHITECTURE.md) covers the crates, threads, storage and every benchmark with its method and hardware.
+
+## Axion and sei-chain
+
+Both clients run the same protocol and agree on every block. They differ in how they get there.
+
+| Design choice | Axion | sei-chain (`seid`) |
+| --- | --- | --- |
+| Language and runtime | Rust, no garbage collector, mimalloc, bounded queues and caches | Go, garbage collected (`gc_percent` 400 by default) |
+| Process | One binary for every role; bulk work at nice 19 so consensus and networking get the CPU first | One binary; consensus, execution and RPC goroutines share GOMAXPROCS |
+| Consensus | An IO-free Autobahn state machine that follows sei-tendermint's rules and speaks its wire | Autobahn inside `sei-tendermint`, in the same process as the app |
+| Parallel execution | Block-STM: multi-version memory, a collaborative scheduler, re-execution only when a read changes; coinbase credits commute so they never conflict | OCC: speculative chunks, in-order validation, serial back-off and a sequential fallback |
+| EVM | revm, with evm2 as an alternative interpreter | go-ethereum `core.ApplyMessage` |
+| Pipelining | Seals road N while road N+1 executes; decodes and recovers senders 4 roads ahead | Up to 3 blocks in flight: one executing, the rest prepared |
+| State | FlatKV rows in redb, with the LtHash state commitment in the same commit; or sharded append-only logs in memory | FlatKV over Pebble |
+| History | Separate redb history database; validators do consensus and execution and keep 1,024 roads, while RPC and archive followers keep the rest | LittDB bodies with a Pebble index |
+| Peer transport | sei-tendermint's SecretConnection, or optional post-quantum TLS 1.3 on three sockets ([SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md)) | SecretConnection |
+| Post-quantum | Account authorization ([SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md)), same-sender batching ([SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md)) and PQ committee keys with `--features pq`; PQ TLS transport in both builds | Classical |
+
+Where sei-chain's Giga network differs from the protocol, Axion copies it in a compatibility mode, and the [list of deviations](crates/axion-giga/src/lib.rs) names each one. A [parity harness](parity/README.md) runs the same blocks through both clients and reports every difference in validity, gas, receipts and post-state.
+
+`axion-follow` does not follow giga-testnet-0. That network started without an `evm_alloc` and gave every account with no state a balance of 2^200 wei, which Axion does not do, so adding an `evm_alloc` does not make it followable.
+
+## Why it is fast
+
+- **Every validator proposes.** Lanes let all validators disseminate transactions at once, so throughput uses the whole committee's bandwidth rather than one proposer's.
+- **Admission never waits for execution.** A validator checks new transactions against the head state published after each road.
+- **Senders are recovered ahead of time.** A dedicated pool decodes and recovers the senders of the next 4 roads while the current one executes, and reuses senders the node already admitted.
+- **Execution and sealing overlap.** While road N+1 executes on the staged state of road N, another pool computes road N's state hash, receipts and app hash.
+- **Parallel execution that rarely retries.** Block-STM re-executes a transaction only when a value it read changes, and fee credits to the coinbase commute instead of conflicting on every transaction.
+- **A state hash with no tree to rewrite.** LtHash is homomorphic: each road adds its delta to the accumulator, with no Merkle trie to update.
+- **No garbage collector.** Memory is owned and every queue and cache is bounded, so there are no GC pauses.
+- **Consensus comes first.** Execution, sealing and recovery run at nice 19; under TLS, votes travel on their own socket, so a lost lane-block segment does not hold them back.
+
+### Measured against sei-chain
+
+Same hardware and topology for both clients: 4 validators and 1 follower on 64-vCPU Graviton nodes, loaded by [sei-load](https://github.com/sei-protocol/sei-load). Included transactions per second per validator, at the highest offered rate each client reached. Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58), sei-chain `c81203dc`.
+
+| Workload | Axion | sei-chain |
+| --- | --- | --- |
+| Transfer, no-op | 206.8k | 123.8k |
+| ERC20 transfer | 162.4k | 125.1k |
+| Native transfer | 122.9k | 125.2k |
+| CLOB, zipfian hot keys | 41.2k | 11.8k |
+
+At 100k transfers a second, Axion's validators used 9.7 cores against sei-chain's 17.4. At 10k no-op transactions a second, inclusion latency p99 was 0.25 s against 1.29 s. On one 8-vCPU machine with no network, Axion executes a median of 80,401 transfers a second.
+
+Axion is not ahead everywhere. Native transfers are level, its follower falls behind before its validators do, and at full load its validators hold more memory for served roads unless `--served-mib` is lowered. The [measurements](docs/ARCHITECTURE.md#measurements) give every caveat.
+
+## Post-quantum
+
+A large enough quantum computer breaks secp256k1 and Ed25519. Axion's post-quantum work covers all three places a Sei network depends on them: account signatures, validator signatures and the links between peers. It uses only NIST-standard schemes, ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), SLH-DSA ([FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) and ML-KEM ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), and names every scheme by an ID, so a network can change schemes without a new transaction format or a hard fork.
+
+| Layer | What Axion does | Proposal |
+| --- | --- | --- |
+| Accounts | An existing address binds an ML-DSA-65 key (`0x08`) and keeps its balance, nonce, code and contracts. After a governance-set cutoff, a bound account sends only with its post-quantum key. New accounts can be created and funded atomically by a sponsor. SLH-DSA-SHAKE-192f (`0x0b`) is registered as a hash-based backup, and governance can enable ML-DSA-87 (`0x09`). Deprecating a scheme locks the accounts that use it. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md) |
+| Batching | One signature covers 2 to 16 consecutive-nonce transactions from one sender. Each member keeps its own nonce, fees and receipt, and the signature is verified once for the whole batch. | [SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md) |
+| Validators | Each validator certifies hot keys with an offline SLH-DSA-SHAKE-192f root key. Hot keys sign votes, proposals and lane blocks with ML-DSA-65, ML-DSA-87 or SLH-DSA-SHAKE-192f, and a schedule fixed at genesis switches the committee's scheme at an epoch boundary. | |
+| Peer links | With `AXION_TRANSPORT=tls`, peers talk over mutually authenticated TLS 1.3 with ML-KEM-1024 key exchange and ML-DSA raw public keys, on three sockets: control, bulk and sync. Without it, a PQ committee adds ML-KEM-768 to the SecretConnection key agreement. | [SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md) |
+
+**Why batching matters.** A post-quantum signature is about 50 times larger than a secp256k1 one, so its bytes, not its verification, bound throughput. On 40 validators, ML-DSA-65 single transactions peaked at 22k no-op transactions a second, against 112k classical. With 98% of transactions batched, the same network included 175k, and each transaction carried 207 bytes instead of 3,381. Those numbers come from the PQ stack, not `main`; the [40-validator PQ benchmarks](docs/ARCHITECTURE.md#40-validator-pq-benchmarks) and [PQ scaling report](docs/pq-scale.md) have the method and the full results.
+
+**Why three sockets.** On one TCP connection, a lost segment of a lane block holds back every vote queued behind it. Separate control, bulk and sync connections keep votes moving while blocks and catch-up traffic flow.
+
+Post-quantum accounts, batching and committee keys are a build feature, not a default: the classical build refuses a network that turns any of them on. The TLS transport works in both builds. The quick start below shows both builds.
 
 ## Quick start
 
@@ -107,47 +184,6 @@ JSON
 cargo run --release -p axion-node -- --genesis devnet-genesis.json --data devnet-data --block-time 500
 ```
 
-## How Axion works
-
-The [architecture overview](docs/ARCHITECTURE.md) explains the crates, threads, transaction flow and storage, and compares Axion with seid. It also records each benchmark with its method and hardware. In short, a transaction goes through four steps:
-
-1. A validator accepts the transaction from `eth_sendRawTransaction`, keeps it in its mempool, and puts it in a lane block.
-2. Autobahn consensus orders lane blocks into roads.
-3. Every node orders the road's transactions by SIP-6, executes them with Block-STM, and computes the state hash, the receipts hash and the app hash.
-4. Validators sign the app hash. A quorum of matching signatures is the road's AppQC. Every node checks its own app hash against the AppQC.
-
-The execution engine and the state store are behind interfaces, so you can replace them. Axion has three engines: sequential revm, sequential evm2, and Block-STM, which runs on either interpreter. Block-STM must always give the same result as sequential revm. By default `axion-follow` uses Block-STM on revm, and `--sequential` selects sequential revm. State is kept in redb by default; `--store changelog` keeps it in sharded append-only logs and holds every row in memory, so it needs enough RAM for the whole state.
-
-## Crates
-
-| Crate | What it does |
-| --- | --- |
-| `axion-follow` | The thin node binary: `main`, CLI, startup, and committee validator wiring. |
-| `axion-pipeline` | The road pipeline: peer road sync, bounded decoding, execution/sealing, AppQC checking, checkpointing, snapshots, state sync, RPC chain serving, and Prometheus metrics. |
-| `axion-admission` | Transaction admission, sender-recovery caching, and mempool submission against published head state. |
-| `axion-storage` | Durable state and block history storage behind `State`, `History`, and `Store` (redb, sharded changelog, FlatKV import, disk accounting). |
-| `axion-validator` | Committee member: consensus, lanes, mempool and app votes. |
-| `axion-p2p` | Peer connections, handshake and typed messages, with signature and QC checks. |
-| `axion-wal` | The append-only log a validator keeps of what it signed. |
-| `axion-giga` | Giga network rules: ordering, base fee, epochs and the app hash. |
-| `axion-executor` | Executes an ordered road against the state and builds receipts. |
-| `axion-flat-state` | In-memory FlatKV state, layered views, and LtHash commitments. |
-| `axion-engine` | The execution engine interface and the sequential engines. |
-| `axion-blockstm` | The Block-STM parallel engine. |
-| `axion-ordering` | SIP-6 canonical transaction order. |
-| `axion-evm-tx` | Transaction decoding and sender recovery. |
-| `axion-gov` | Staking, governance and upgrade precompiles. |
-| `axion-state-layout` | FlatKV keys. |
-| `axion-lthash` | The lattice state hash. |
-| `axion-rpc` | Ethereum JSON-RPC over HTTP and WebSocket. |
-| `axion-crypto`, `axion-types` | Shared cryptography and types. |
-| `axion-pq`, `axion-pq-auth` | Post-quantum signatures/hybrid key agreement and chapter-05 PQ account authorization (feature `pq`). |
-| `axion-node` | The single-node devnet. |
-| `axion-conformance` | Runs the specification's test vectors. |
-| [PQ benchmark tools](tools/) | `axion-pqload` and `axion-pqscale` (results in [docs/pq-scale.md](docs/pq-scale.md)). |
-| [Parity harness](parity/README.md) | Compares Axion with sei-chain. |
-| [Fuzz targets](fuzz/Cargo.toml) | Fuzz targets, in a separate workspace. |
-
 ## Configuration
 
 `axion-follow` has no configuration file of its own. It reads two input files and its flags. The committee file, `autobahn.json`, is the first argument. It lists the genesis committee and gives the EVM chain ID (`evm_chain_id`) and the genesis balances (`evm_alloc`), which are both required. The genesis file, given with `--genesis`, is a CometBFT genesis file. Axion reads the genesis time, the block gas limits and the Autobahn parameters from it.
@@ -218,45 +254,35 @@ The same port serves two health probes. `/healthz` answers `ok` while the proces
 RUSTFLAGS="-C force-frame-pointers=yes" CFLAGS="-fno-omit-frame-pointer" cargo build --locked --profile profiling -p axion-follow
 ```
 
-## Testing
+## Crates
 
-The tests use the [Sei specification](https://github.com/sei-protocol/specs) revision pinned in [CI](.github/workflows/ci.yml). From an Axion checkout with a sibling specs clone, load the vectors without changing either checkout:
-
-```sh
-export SPECS_DIR=$(mktemp -d)
-git -C ../specs archive ff9aa16d00e0db759ef73b7618a409d1f986f11a vectors | tar -x -C "$SPECS_DIR"
-cargo test --workspace
-scripts/conformance.sh --features pq
-```
-
-CI also runs the tests with `cargo nextest`, runs the crash tests, checks dependencies with `cargo deny`, and builds for aarch64.
-
-The parity harness needs Go and a sei-chain checkout. While it runs, it copies its runner into that checkout, and it removes the runner when it ends. The [parity guide](parity/README.md) explains the output and the giga-testnet-0 replay.
-
-```sh
-SPECS_DIR=$PWD/../specs parity/run.sh ../sei-chain
-```
-
-The fuzz targets are in a [separate fuzz workspace](fuzz/Cargo.toml). They need a nightly toolchain and `cargo-fuzz`. This runs one target for 30 seconds:
-
-```sh
-cd fuzz && cargo +nightly fuzz run evm_tx_decode -- -max_total_time=30
-```
-
-## Benchmarks
-
-Both early benchmarks used Axion [`dd80706b`](https://github.com/sei-protocol/axion/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58). In the [offline benchmark](docs/ARCHITECTURE.md#offline-ceiling), Axion executed a median of 80,401 transfers a second on 8 vCPUs with Block-STM. In the [four-validator limits test](docs/ARCHITECTURE.md#limits), on 64-vCPU Graviton nodes, each validator included up to 206.8k transfer-noop transactions a second.
-
-See the [40-validator PQ benchmarks](docs/ARCHITECTURE.md#40-validator-pq-benchmarks) for classical and ML-DSA-65 results on Axion build [`152a8e27`](https://github.com/sei-protocol/axion/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10) from the PQ stack, not `main`.
-
-To measure the offline ceiling yourself, make inputs with [sei-load](https://github.com/sei-protocol/sei-load) and give them to the `ceiling` example:
-
-```sh
-go run ./cmd/offline-inputs -kind transfer -senders 20000 -out "$HOME/ceil/transfer"   # in sei-load
-cargo run --release -p axion-giga --example ceiling -- "$HOME/ceil/transfer" 2000 8      # in axion
-```
-
-The comment at the top of the [ceiling example](crates/axion-giga/examples/ceiling.rs) explains its options, such as `SEQUENTIAL`, `EVM2` and `EVM2_BLOCK_STM`.
+| Crate | What it does |
+| --- | --- |
+| `axion-follow` | The thin node binary: `main`, CLI, startup, and committee validator wiring. |
+| `axion-pipeline` | The road pipeline: peer road sync, bounded decoding, execution/sealing, AppQC checking, checkpointing, snapshots, state sync, RPC chain serving, and Prometheus metrics. |
+| `axion-admission` | Transaction admission, sender-recovery caching, and mempool submission against published head state. |
+| `axion-storage` | Durable state and block history storage behind `State`, `History`, and `Store` (redb, sharded changelog, FlatKV import, disk accounting). |
+| `axion-validator` | Committee member: consensus, lanes, mempool and app votes. |
+| `axion-p2p` | Peer connections, handshake and typed messages, with signature and QC checks. |
+| `axion-wal` | The append-only log a validator keeps of what it signed. |
+| `axion-giga` | Giga network rules: ordering, base fee, epochs and the app hash. |
+| `axion-executor` | Executes an ordered road against the state and builds receipts. |
+| `axion-flat-state` | In-memory FlatKV state, layered views, and LtHash commitments. |
+| `axion-engine` | The execution engine interface and the sequential engines. |
+| `axion-blockstm` | The Block-STM parallel engine. |
+| `axion-ordering` | SIP-6 canonical transaction order. |
+| `axion-evm-tx` | Transaction decoding and sender recovery. |
+| `axion-gov` | Staking, governance and upgrade precompiles. |
+| `axion-state-layout` | FlatKV keys. |
+| `axion-lthash` | The lattice state hash. |
+| `axion-rpc` | Ethereum JSON-RPC over HTTP and WebSocket. |
+| `axion-crypto`, `axion-types` | Shared cryptography and types. |
+| `axion-pq`, `axion-pq-auth` | Post-quantum signatures/hybrid key agreement and chapter-05 PQ account authorization (feature `pq`). |
+| `axion-node` | The single-node devnet. |
+| `axion-conformance` | Runs the protocol conformance tests. |
+| [PQ benchmark tools](tools/) | `axion-pqload` and `axion-pqscale` (results in [docs/pq-scale.md](docs/pq-scale.md)). |
+| [Parity harness](parity/README.md) | Compares Axion with sei-chain. |
+| [Fuzz targets](fuzz/Cargo.toml) | Fuzz targets, in a separate workspace. |
 
 ## Contributing
 
@@ -265,9 +291,25 @@ Before you push, run the formatter, clippy and the tests:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
 ```
 
-The fuzz workspace has its own lock file. When you change a dependency, update the [fuzz lock file](fuzz/Cargo.lock) too.
+The conformance tests read their vectors from the directory in `SPECS_DIR`, so `cargo test --workspace` needs it set. [CI](.github/workflows/ci.yml) pins the revision of those vectors; point `SPECS_DIR` at the same revision and run `scripts/conformance.sh --features pq` to reproduce its conformance run.
+
+[CI](.github/workflows/ci.yml) also runs the tests with the `pq` feature and `cargo nextest`, the crash tests, `cargo deny`, the [parity harness](parity/README.md) against sei-chain and an aarch64 build, and pins the inputs each of them needs.
+
+The [fuzz targets](fuzz/Cargo.toml) are in a separate workspace with its own lock file. When you change a dependency, update the [fuzz lock file](fuzz/Cargo.lock) too. This runs one target for 30 seconds with a nightly toolchain and `cargo-fuzz`:
+
+```sh
+cd fuzz && cargo +nightly fuzz run evm_tx_decode -- -max_total_time=30
+```
+
+To measure the offline execution ceiling yourself, make inputs with [sei-load](https://github.com/sei-protocol/sei-load) and give them to the [`ceiling` example](crates/axion-giga/examples/ceiling.rs):
+
+```sh
+go run ./cmd/offline-inputs -kind transfer -senders 20000 -out "$HOME/ceil/transfer"   # in sei-load
+cargo run --release -p axion-giga --example ceiling -- "$HOME/ceil/transfer" 2000 8      # in axion
+```
 
 ## License
 

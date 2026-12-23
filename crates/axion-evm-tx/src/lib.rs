@@ -76,9 +76,10 @@ pub struct DecodedTx {
 
 /// The fee caps per gas of a classical transaction, one of them above 128 bits.
 ///
-/// Such a transaction never runs, since it costs more than any balance of the
-/// chain or its tip cap exceeds its fee cap, but it is a transaction of its
-/// block, so it can win a nonce from one that would run.
+/// Such a transaction never runs, since its tip cap exceeds its fee cap or it
+/// costs more than any balance of the chain, but it is a transaction of its
+/// block, so it can win a nonce from one that would run. The genesis file does
+/// not enforce the bound on balances: `21000 * 2^128` wei, about `7e42`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WideFees {
     pub fee_cap: U256,

@@ -874,20 +874,33 @@ fn a_fee_above_128_bits_wins_its_nonce_and_never_runs() {
     let state = FlatState::with_account(0, sender, U256::from(u128::MAX), 0, Vec::new(), [])
         .expect("state");
     let context = wide_fee_context(U256::from(10).to_be_bytes());
-    let (plan, removed) = plan_cut(
-        &Sequential,
-        &NoNatives,
-        state.view(),
-        &|_| None,
-        &context,
-        decode_block(&[first, second, wide.clone()], &CHAIN),
-        &CHAIN,
-    )
-    .unwrap();
-    assert_eq!(removed[axion_ordering::Removal::NonceConflict as usize], 1);
-    assert_eq!((plan.receipts.len(), plan.writes.len()), (0, 0));
-    assert_eq!(plan.rejected[0].hash, keccak256(&wide).0);
-    assert_eq!(plan.rejected.len(), 2);
+    let plan = |txs: &[Vec<u8>]| {
+        let (plan, removed) = plan_cut(
+            &Sequential,
+            &NoNatives,
+            state.view(),
+            &|_| None,
+            &context,
+            decode_block(txs, &CHAIN),
+            &CHAIN,
+        )
+        .unwrap();
+        assert_eq!(removed[axion_ordering::Removal::NonceConflict as usize], 1);
+        assert_eq!((plan.receipts.len(), plan.writes.len()), (0, 0));
+        plan.rejected
+    };
+    let rejected = plan(&[first, second, wide.clone()]);
+    assert_eq!(rejected[0].hash, keccak256(&wide).0);
+    assert_eq!(rejected.len(), 2);
+
+    // Nonce 0 at a fee cap of 2^130, with tip caps of 2^128 and 2^129. The
+    // first has the lower hash, so it would win a tie at 128 bits.
+    let lower = hex!("02f887830ae3f3809101000000000000000000000000000000009104000000000000000000000000000000008252089400000000000000000000000000000000000000a10d80c001a08422d98dc5b2aded4b7edbeed72c96c2f4f36b69698c9d557f5908e9f0058999a010617f2751e97a8260561707df2ca784740b70bc712e7f59abe19d124b096954").to_vec();
+    let higher = hex!("02f887830ae3f3809102000000000000000000000000000000009104000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a04c04164440381ca97d4ffb86e39908c0d6a9e0c2ad81644fb8a0b3cb375fb7ada07029c8aac089559b4cd805aa38618408d0e448b781208d7e31633153a9ab53b5").to_vec();
+    assert!(keccak256(&lower) < keccak256(&higher));
+    let rejected = plan(&[lower, higher.clone()]);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].hash, keccak256(&higher).0);
 }
 
 #[test]

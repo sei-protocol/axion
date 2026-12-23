@@ -425,6 +425,18 @@ pub fn sign_threads() -> usize {
     })
 }
 
+/// The FIPS 205 context string exceeds 255 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextTooLong;
+
+impl std::fmt::Display for ContextTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SLH-DSA context exceeds 255 bytes")
+    }
+}
+
+impl std::error::Error for ContextTooLong {}
+
 /// An SLH-DSA-SHAKE-192f private key. Its signature does not depend on how
 /// many threads it signs on.
 pub struct Signer(Inner);
@@ -467,19 +479,22 @@ impl Signer {
     /// Signs `msg` under the empty context, deterministically.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         self.sign_with_context(msg, &[])
+            .expect("empty context is at most 255 bytes")
     }
 
-    pub fn sign_with_context(&self, msg: &[u8], context: &[u8]) -> Vec<u8> {
-        match &self.0 {
+    /// Signs `msg` under `context`, deterministically. Returns [`ContextTooLong`]
+    /// when `context` exceeds 255 bytes (FIPS 205 Algorithm 22).
+    pub fn sign_with_context(&self, msg: &[u8], context: &[u8]) -> Result<Vec<u8>, ContextTooLong> {
+        let len = u8::try_from(context.len()).map_err(|_| ContextTooLong)?;
+        Ok(match &self.0 {
             Inner::Library(sk) => sk
                 .try_sign_with_context(msg, context, None)
-                .expect("the context is under 256 bytes")
+                .map_err(|_| ContextTooLong)?
                 .to_vec(),
             Inner::Threaded(key, threads) => {
-                let len = u8::try_from(context.len()).expect("the context is under 256 bytes");
                 key.sign_internal(&[&[0, len][..], context, msg].concat(), *threads)
             }
-        }
+        })
     }
 }
 
@@ -536,6 +551,30 @@ mod tests {
         ));
         assert_eq!(threaded.public(), library.public());
         assert!(threaded.sign(b"a road") == library.sign(b"a road"));
+    }
+
+    #[test]
+    fn sign_with_context_rejects_contexts_over_255_bytes() {
+        let (a, b, c) = ([1; 24], [2; 24], [3; 24]);
+        let (library, threaded) = (Signer::on(&a, &b, &c, 0), Signer::on(&a, &b, &c, 4));
+        let max_ctx = [0xab; 255];
+        let lib_sig = library.sign_with_context(b"a road", &max_ctx).unwrap();
+        let thr_sig = threaded.sign_with_context(b"a road", &max_ctx).unwrap();
+        assert_eq!(thr_sig, lib_sig);
+        let vk = slh_dsa::VerifyingKey::<Shake192f>::try_from(library.public().as_slice()).unwrap();
+        let sig = slh_dsa::Signature::<Shake192f>::try_from(thr_sig.as_slice()).unwrap();
+        vk.try_verify_with_context(b"a road", &max_ctx, &sig)
+            .unwrap();
+
+        let over_ctx = [0xab; 256];
+        assert_eq!(
+            library.sign_with_context(b"a road", &over_ctx),
+            Err(ContextTooLong)
+        );
+        assert_eq!(
+            threaded.sign_with_context(b"a road", &over_ctx),
+            Err(ContextTooLong)
+        );
     }
 
     #[test]

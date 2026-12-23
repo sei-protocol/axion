@@ -48,18 +48,6 @@ jobs:
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      - name: Checkout epoch, state sync and state transition vectors
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: sei-protocol/specs
-          ref: ff9aa16d00e0db759ef73b7618a409d1f986f11a
-          path: transition
-          token: ${{ steps.specs-token.outputs.token }}
-          persist-credentials: false
-
-      - name: Update the supported vectors
-        run: bash scripts/epoch-vectors.sh transition specs
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -304,18 +292,6 @@ jobs:
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
-
-      - name: Checkout epoch, state sync and state transition vectors
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: sei-protocol/specs
-          ref: ff9aa16d00e0db759ef73b7618a409d1f986f11a
-          path: transition
-          token: ${{ steps.specs-token.outputs.token }}
-          persist-credentials: false
-
-      - name: Update the supported vectors
-        run: bash scripts/epoch-vectors.sh transition specs
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

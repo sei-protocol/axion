@@ -112,7 +112,9 @@ impl Key {
     pub fn sign_consensus(&self, msg: &[u8]) -> Vec<u8> {
         match &self.0 {
             Signing::Ml(_, _, key) => key.sign(msg),
-            Signing::Slh(key) => key.sign_with_context(msg, account::CONTEXT),
+            Signing::Slh(key) => key
+                .sign_with_context(msg, account::CONTEXT)
+                .expect("the context is under 256 bytes"),
         }
     }
 }

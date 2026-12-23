@@ -2,9 +2,9 @@ pub mod pem;
 
 use ed25519_dalek::{Signature as Ed25519Signature, SigningKey, VerifyingKey};
 
-/// Returns whether `key` is a valid Ed25519 verifying key.
+/// Returns whether `key` is a valid, non-weak Ed25519 verifying key.
 pub fn is_valid_ed25519_pubkey(key: &[u8; 32]) -> bool {
-    VerifyingKey::from_bytes(key).is_ok()
+    VerifyingKey::from_bytes(key).is_ok_and(|vk| !vk.is_weak())
 }
 
 /// Derives the 32-byte Ed25519 public key from a 32-byte seed.

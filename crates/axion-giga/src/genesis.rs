@@ -23,7 +23,6 @@ use sha2::{Digest, Sha256};
 use crate::autobahn::{Account, Alloc};
 use crate::epochs::{ConsensusParams, LaneLimits};
 use crate::governance;
-use axion_types::MAX_TXS_PER_LANE_BLOCK;
 
 const GENESIS_VERSION: u8 = 1;
 const GENESIS_HASH_DOMAIN: &[u8] = b"axion-genesis-v1";
@@ -139,26 +138,54 @@ struct RawEpoch {
     max_txs: u64,
 }
 
+// Frozen v1 genesis defaults. Changing live protocol defaults must never
+// alter the parsed values or hash of an existing v1 genesis document.
+const V1_DEFAULT_EPOCH_LENGTH: u64 = 108_000;
+const V1_DEFAULT_VIEW_TIMEOUT_NS: u64 = 1_500_000_000;
+const V1_DEFAULT_ROAD_INTERVAL_NS: u64 = 150_000_000;
+const V1_DEFAULT_LANE_RANGE_CAP: u64 = 10;
+const V1_DEFAULT_LANE_BUFFER_CAP: u64 = 40;
+const V1_DEFAULT_MAX_GAS_WANTED: u64 = 50_000_000;
+const V1_DEFAULT_MAX_TXS: u64 = 2_000;
+
+const V1_DEFAULT_STAKING_UNBONDING_TIME_NS: u64 = 21 * 24 * 3_600 * 1_000_000_000;
+const V1_DEFAULT_STAKING_MAX_VALIDATORS: u32 = 35;
+const V1_DEFAULT_STAKING_MAX_ENTRIES: u32 = 7;
+const V1_DEFAULT_STAKING_MAX_VOTING_POWER_RATIO: u64 = 200_000_000_000_000_000;
+const V1_DEFAULT_STAKING_MAX_VOTING_POWER_THRESHOLD: u64 = 1_000_000;
+
 fn default_epoch_length() -> u64 {
-    ConsensusParams::default().epoch_length
+    V1_DEFAULT_EPOCH_LENGTH
 }
 fn default_view_timeout_ns() -> u64 {
-    ConsensusParams::default().view_timeout.as_nanos() as u64
+    V1_DEFAULT_VIEW_TIMEOUT_NS
 }
 fn default_road_interval_ns() -> u64 {
-    ConsensusParams::default().road_interval.as_nanos() as u64
+    V1_DEFAULT_ROAD_INTERVAL_NS
 }
 fn default_lane_range_cap() -> u64 {
-    LaneLimits::default().range()
+    V1_DEFAULT_LANE_RANGE_CAP
 }
 fn default_lane_buffer_cap() -> u64 {
-    LaneLimits::default().buffer()
+    V1_DEFAULT_LANE_BUFFER_CAP
 }
 fn default_max_gas_wanted() -> u64 {
-    ConsensusParams::default().max_gas_wanted
+    V1_DEFAULT_MAX_GAS_WANTED
 }
 fn default_max_txs() -> u64 {
-    MAX_TXS_PER_LANE_BLOCK as u64
+    V1_DEFAULT_MAX_TXS
+}
+fn v1_default_staking_params() -> params::Staking {
+    params::Staking {
+        unbonding_time: V1_DEFAULT_STAKING_UNBONDING_TIME_NS,
+        max_validators: V1_DEFAULT_STAKING_MAX_VALIDATORS,
+        max_entries: V1_DEFAULT_STAKING_MAX_ENTRIES,
+        max_voting_power_ratio: U256::from(V1_DEFAULT_STAKING_MAX_VOTING_POWER_RATIO),
+        max_voting_power_enforcement_threshold: U256::from(
+            V1_DEFAULT_STAKING_MAX_VOTING_POWER_THRESHOLD,
+        ),
+        create_validator_enabled: false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -471,7 +498,7 @@ impl Genesis {
                         p.validate().map_err(|e| format!("evm_staking: {e}"))?;
                         p
                     }
-                    None => staking::default_params(),
+                    None => v1_default_staking_params(),
                 };
                 let mut staking_vals = Vec::with_capacity(validators.len());
                 for (i, v) in validators.iter().enumerate() {
@@ -1349,14 +1376,31 @@ mod tests {
         );
         assert!(Genesis::from_bytes(bad_code.as_bytes()).is_err());
 
-        // Non-curve Ed25519 point must be rejected (0x00..00 with sign bit / invalid compressed y).
-        let bad_key = minimal_json().replace(
-            "0x0101010101010101010101010101010101010101010101010101010101010101",
+        // Non-curve and small-order Ed25519 points must be rejected.
+        for invalid in [
             "0x0200000000000000000000000000000000000000000000000000000000000000",
+            "0x0100000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let bad_key = minimal_json().replace(
+                "0x0101010101010101010101010101010101010101010101010101010101010101",
+                invalid,
+            );
+            assert!(
+                Genesis::from_bytes(bad_key.as_bytes())
+                    .unwrap_err()
+                    .contains("valid Ed25519 public key"),
+                "expected invalid/weak key error for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn pins_v1_defaults_golden_hash() {
+        let g = Genesis::from_bytes(minimal_json().as_bytes()).unwrap();
+        assert_eq!(
+            hex::encode(g.hash()),
+            "51aba978553a5e80004538a99b58e8f012792d956e06e3e0917d3e893769bd66"
         );
-        assert!(Genesis::from_bytes(bad_key.as_bytes())
-            .unwrap_err()
-            .contains("valid Ed25519 public key"));
     }
 
     #[test]

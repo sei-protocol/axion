@@ -94,14 +94,14 @@ start() {
     stop
     sudo -n iptables -N $chain 2>/dev/null && sudo -n iptables -A OUTPUT -o lo -p tcp -j $chain || true
     while IFS=$'\t' read -r name p2p rpc metrics; do
-        local args=("$net/autobahn.json" --genesis "$net/genesis.json" --data "$net/$name/data"
+        local args=(node --config "$net/$name/axion.toml" --genesis "$net/genesis.json" --data "$net/$name/data"
             --rpc "127.0.0.1:$rpc" --metrics "127.0.0.1:$metrics")
         if [ "$name" != follower ]; then
-            args+=(--validator-key "$net/$name/priv_validator_key.json" --node-key "$net/$name/node_key.json"
-                --validator-listen "127.0.0.1:$p2p" --validator-addr "127.0.0.1:$p2p"
-                --evm-rpc "http://127.0.0.1:$rpc" --mempool-txs 200000)
+            args+=(--role validator --mempool-txs 200000)
             sudo -n iptables -A $chain -p tcp --dport "$p2p" 2>/dev/null || true
             sudo -n iptables -A $chain -p tcp --sport "$p2p" 2>/dev/null || true
+        else
+            args+=(--role rpc)
         fi
         env AXION_WIRE_STATS="$net/$name/wire" "$node" "${args[@]}" >"$net/$name/log" 2>&1 &
         echo "$name $!" >>"$work/pids"
@@ -127,7 +127,7 @@ for variant in $variants; do
         auth=classical consensus=classical prefix=RATES
         [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
         (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p axion-follow)
-        node=$work/baseline-target/release/axion-follow
+        node=$work/baseline-target/release/axion
     else
         case $variant in
         sip5) auth=mldsa87 prefix=RATES ;;
@@ -138,7 +138,7 @@ for variant in $variants; do
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
         consensus=$pq_consensus
-        node=$root/target/release/axion-follow
+        node=$root/target/release/axion
     fi
     for n in $sizes; do
         size_rates=${prefix}_$n

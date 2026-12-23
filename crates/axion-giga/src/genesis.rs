@@ -544,24 +544,31 @@ impl Genesis {
                 }
                 #[cfg(feature = "pq")]
                 {
-                    let mut prev_epoch: Option<u64> = None;
-                    for (epoch_num, scheme) in &rpq.consensus_schedule {
-                        if let Some(prev) = prev_epoch {
-                            if *epoch_num <= prev {
-                                return Err(
-                                    "pq.consensus_schedule epochs must be strictly increasing"
-                                        .into(),
-                                );
-                            }
+                    if !rpq.consensus_schedule.is_empty() {
+                        let mut entries = Vec::with_capacity(rpq.consensus_schedule.len());
+                        for (epoch_num, scheme_str) in &rpq.consensus_schedule {
+                            let scheme =
+                                axion_pq::hot::Scheme::parse(scheme_str).ok_or_else(|| {
+                                    format!("pq.consensus_schedule: unknown scheme {scheme_str:?}")
+                                })?;
+                            entries.push((*epoch_num, scheme));
                         }
-                        prev_epoch = Some(*epoch_num);
-                        if !matches!(
-                            scheme.as_str(),
-                            "none" | "ed25519" | "shake192f" | "mldsa65"
-                        ) {
+                        let schedule = axion_p2p::hot::Schedule::new(entries)
+                            .map_err(|e| format!("pq.consensus_schedule: {e}"))?;
+                        let limit = axion_p2p::giga::SHAKE_MEMBERS;
+                        if schedule.uses_shake() && validators.len() > limit {
                             return Err(format!(
-                                "pq.consensus_schedule: unknown scheme {scheme:?}"
+                                "pq.consensus_schedule: SHAKE committee messages support at most {limit} validators"
                             ));
+                        }
+                        if schedule.required().next().is_some() {
+                            for (i, v) in validators.iter().enumerate() {
+                                if v.pq_root_key.is_none() {
+                                    return Err(format!(
+                                        "pq.consensus_schedule: validators[{i}] is missing pq_root_key"
+                                    ));
+                                }
+                            }
                         }
                     }
                     Some(PqGenesis {
@@ -1305,20 +1312,40 @@ mod tests {
 
     #[test]
     fn pq_genesis_gated_by_feature() {
-        let doc = minimal_json().replace(
-            r#""evm_chain_id": 1328,"#,
-            r#""evm_chain_id": 1328, "pq": { "h_batch": 10, "consensus_schedule": [[1, "shake192f"]] },"#,
-        );
+        let mut doc: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        doc["pq"] = serde_json::json!({
+            "h_batch": 10,
+            "consensus_schedule": [[0, "shake192f"]]
+        });
+        doc["validators"][0]["pq_root_key"] = serde_json::json!(format!("0x{}", "ab".repeat(48)));
+        let bytes = serde_json::to_vec(&doc).unwrap();
         #[cfg(not(feature = "pq"))]
-        assert!(Genesis::from_bytes(doc.as_bytes())
+        assert!(Genesis::from_bytes(&bytes)
             .unwrap_err()
             .contains("--features pq"));
         #[cfg(feature = "pq")]
         {
-            let g = Genesis::from_bytes(doc.as_bytes()).unwrap();
+            let g = Genesis::from_bytes(&bytes).unwrap();
             let pq = g.pq.unwrap();
             assert_eq!(pq.h_batch, Some(10));
-            assert_eq!(pq.consensus_schedule, vec![(1, "shake192f".to_string())]);
+            assert_eq!(pq.consensus_schedule, vec![(0, "shake192f".to_string())]);
+
+            // Schedule not starting at epoch 0 must be rejected.
+            let mut bad_start = doc.clone();
+            bad_start["pq"]["consensus_schedule"] = serde_json::json!([[1, "shake192f"]]);
+            assert!(Genesis::from_bytes(&serde_json::to_vec(&bad_start).unwrap()).is_err());
+
+            // Missing pq_root_key when a PQ scheme is scheduled must be rejected.
+            let mut missing_root = doc.clone();
+            missing_root["validators"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("pq_root_key");
+            assert!(
+                Genesis::from_bytes(&serde_json::to_vec(&missing_root).unwrap())
+                    .unwrap_err()
+                    .contains("pq_root_key")
+            );
         }
     }
 

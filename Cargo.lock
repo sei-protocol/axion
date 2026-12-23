@@ -971,6 +971,7 @@ dependencies = [
  "axion-gov",
  "axion-ordering",
  "axion-p2p",
+ "axion-pq",
  "axion-state-layout",
  "axion-types",
  "hex",

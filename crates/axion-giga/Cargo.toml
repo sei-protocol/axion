@@ -6,7 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [features]
-pq = ["dep:axion-p2p"]
+pq = ["dep:axion-p2p", "dep:axion-pq"]
 
 [dependencies]
 alloy-primitives = { workspace = true }
@@ -16,6 +16,7 @@ axion-engine = { path = "../axion-engine" }
 axion-executor = { path = "../axion-executor" }
 axion-ordering = { path = "../axion-ordering" }
 axion-p2p = { path = "../axion-p2p", features = ["pq"], optional = true }
+axion-pq = { path = "../axion-pq", features = ["pq"], optional = true }
 axion-gov = { path = "../axion-gov" }
 axion-state-layout = { path = "../axion-state-layout" }
 axion-types = { path = "../axion-types" }

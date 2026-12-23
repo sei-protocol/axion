@@ -15,13 +15,7 @@ pub(crate) fn run_db_inspect(
     store_backend: Option<StoreBackend>,
     json: bool,
 ) -> Result<ExitCode, CliErr> {
-    if !data.is_dir() {
-        return Err(CliErr::config(format!(
-            "{}: data directory does not exist",
-            data.display()
-        )));
-    }
-    let (backend, backend_name) = resolve_backend(data, store_backend);
+    let (backend, backend_name) = resolve_existing_backend(data, store_backend)?;
     let store = backend
         .open(data, Retention::ALL)
         .map_err(|e| CliErr::runtime(format!("{}: {e}", data.display())))?;
@@ -107,13 +101,7 @@ pub(crate) fn run_db_prune(
     keep_roads: u64,
     json: bool,
 ) -> Result<ExitCode, CliErr> {
-    if !data.is_dir() {
-        return Err(CliErr::config(format!(
-            "{}: data directory does not exist",
-            data.display()
-        )));
-    }
-    let (backend, _) = resolve_backend(data, store_backend);
+    let (backend, _) = resolve_existing_backend(data, store_backend)?;
     let retention = Retention {
         roads: keep_roads,
         prune: true,
@@ -121,6 +109,27 @@ pub(crate) fn run_db_prune(
     let store = backend
         .open(data, retention)
         .map_err(|e| CliErr::runtime(format!("{}: {e}", data.display())))?;
+    if keep_roads > 0 {
+        if let Some((next_road, _, _, _, _)) = store
+            .load()
+            .map_err(|e| CliErr::runtime(format!("{}: {e}", data.display())))?
+        {
+            let keep_from = next_road.saturating_sub(keep_roads);
+            let mut prev_first = None;
+            while let Some(first) = store
+                .first()
+                .map_err(|e| CliErr::runtime(format!("{}: {e}", data.display())))?
+            {
+                if first >= keep_from || prev_first == Some(first) {
+                    break;
+                }
+                prev_first = Some(first);
+                store
+                    .record(&[], keep_from)
+                    .map_err(|e| CliErr::runtime(format!("{}: {e}", data.display())))?;
+            }
+        }
+    }
     store
         .sync()
         .map_err(|e| CliErr::runtime(format!("{}: {e}", data.display())))?;
@@ -273,17 +282,49 @@ fn parse_hash32(s: &str) -> Result<[u8; 32], CliErr> {
         .map_err(|_| CliErr::config("app_hash must be 32 bytes (64 hex chars)"))
 }
 
-fn resolve_backend(data: &Path, explicit: Option<StoreBackend>) -> (Backend, &'static str) {
+fn resolve_existing_backend(
+    data: &Path,
+    explicit: Option<StoreBackend>,
+) -> Result<(Backend, &'static str), CliErr> {
+    if !data.is_dir() {
+        return Err(CliErr::config(format!(
+            "{}: data directory does not exist",
+            data.display()
+        )));
+    }
+    let has_redb = data.join("state.redb").is_file();
+    let has_changelog = data.join("state").is_dir();
     match explicit {
-        Some(StoreBackend::Redb) => (Backend::Redb, "redb"),
-        Some(StoreBackend::Changelog) => (Backend::Changelog, "changelog"),
-        None => {
-            if data.join("state.redb").is_file() && !data.join("changelog").exists() {
-                (Backend::Redb, "redb")
-            } else {
-                (Backend::Changelog, "changelog")
+        Some(StoreBackend::Redb) => {
+            if !has_redb {
+                return Err(CliErr::config(format!(
+                    "{}: no redb store found (missing state.redb)",
+                    data.display()
+                )));
             }
+            Ok((Backend::Redb, "redb"))
         }
+        Some(StoreBackend::Changelog) => {
+            if !has_changelog {
+                return Err(CliErr::config(format!(
+                    "{}: no changelog store found (missing state/)",
+                    data.display()
+                )));
+            }
+            Ok((Backend::Changelog, "changelog"))
+        }
+        None => match (has_redb, has_changelog) {
+            (true, false) => Ok((Backend::Redb, "redb")),
+            (false, true) => Ok((Backend::Changelog, "changelog")),
+            (true, true) => Err(CliErr::config(format!(
+                "{}: both redb and changelog stores present; pass --store",
+                data.display()
+            ))),
+            (false, false) => Err(CliErr::config(format!(
+                "{}: no axion store found (missing state/ or state.redb)",
+                data.display()
+            ))),
+        },
     }
 }
 

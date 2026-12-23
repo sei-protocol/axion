@@ -68,6 +68,15 @@ pub fn inspect_dir(snapshot_dir: &Path) -> Result<(ObjectId, Manifest, AppHashDa
         .map_err(|_| format!("{MANIFEST_ID_FILE}: expected 32-byte Blake3-256 hex"))?;
     let manifest_file = File::open(object_path(&objects_root, &manifest_id))?;
     let manifest_bytes = decode_manifest(manifest_file).map_err(|e| e.to_string())?;
+    let actual_id = object_id(&manifest_bytes);
+    if actual_id != manifest_id {
+        return Err(format!(
+            "manifest content hash {} does not match {MANIFEST_ID_FILE} {}",
+            hex::encode(actual_id),
+            hex::encode(manifest_id),
+        )
+        .into());
+    }
     let parsed = Manifest::parse(&manifest_bytes).map_err(|e| e.to_string())?;
     let app_data = parsed.app_data().map_err(|e| e.to_owned())?;
     Ok((manifest_id, parsed, app_data))

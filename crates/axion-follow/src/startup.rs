@@ -298,6 +298,12 @@ pub(crate) fn restore_or_import_native(
         .data
         .clone()
         .ok_or_else(|| "a data directory is required for restore/import".to_owned())?;
+    if store_has_existing_tip(&dir, config.flags.backend)? {
+        return Err(format!(
+            "{}: data directory already contains saved state; clear it before restoring or importing",
+            dir.display()
+        ));
+    }
     let chain = open_chain(&config.flags, config.chain, false)?;
     let store = chain
         .store
@@ -306,19 +312,28 @@ pub(crate) fn restore_or_import_native(
     let imported_app_hash = store
         .imported()
         .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let (next_road, checked_road, tip_app_hash) = match store
-        .load()
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-    {
-        Some((next, checked, tip, _, _)) => (next, checked, tip.app_hash),
-        None => (chain.next, chain.hashes.checked, chain.tip.app_hash),
-    };
     Ok(RestoredSummary {
-        next_road,
-        checked_road,
-        app_hash: tip_app_hash,
+        next_road: chain.next,
+        checked_road: chain.hashes.checked,
+        app_hash: chain.tip.app_hash,
         imported_app_hash,
     })
+}
+
+fn store_has_existing_tip(
+    dir: &Path,
+    backend: axion_storage::Backend,
+) -> std::result::Result<bool, String> {
+    let has_store = dir.join("state.redb").is_file() || dir.join("state").is_dir();
+    if !has_store {
+        return Ok(false);
+    }
+    let store = backend
+        .open(dir, axion_storage::Retention::ALL)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    store
+        .has_tip()
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {

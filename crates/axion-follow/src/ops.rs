@@ -212,10 +212,12 @@ fn write_staged_text(tmp: &Path, content: &str) -> Result<(), CliErr> {
         .create_new(true)
         .open(tmp)
         .map_err(|e| CliErr::runtime(format!("{}: {e}", tmp.display())))?;
-    f.write_all(content.as_bytes())
-        .map_err(|e| CliErr::runtime(format!("{}: {e}", tmp.display())))?;
-    f.sync_all()
-        .map_err(|e| CliErr::runtime(format!("{}: {e}", tmp.display())))
+    let res = f.write_all(content.as_bytes()).and_then(|()| f.sync_all());
+    if let Err(e) = res {
+        let _ = fs::remove_file(tmp);
+        return Err(CliErr::runtime(format!("{}: {e}", tmp.display())));
+    }
+    Ok(())
 }
 
 fn render_init_toml(role: Role, node_key_path: &Path, val_pub: &str, node_pub: &str) -> String {

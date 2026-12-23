@@ -477,7 +477,7 @@ fn init_generates_valid_home_for_all_roles() {
             String::from_utf8_lossy(&gen_val.stderr)
         );
 
-        // Generated axion.toml passes `axion config validate`.
+        // Generated axion.toml passes `axion config validate` and wires keys/node.pem.
         let cfg_val = axion()
             .args(["--home", home.to_str().unwrap(), "config", "validate"])
             .output()
@@ -486,6 +486,16 @@ fn init_generates_valid_home_for_all_roles() {
             cfg_val.status.success(),
             "{role} config: {}",
             String::from_utf8_lossy(&cfg_val.stderr)
+        );
+        let cfg_show = axion()
+            .args(["--home", home.to_str().unwrap(), "--json", "config", "show"])
+            .output()
+            .unwrap();
+        assert!(cfg_show.status.success());
+        let shown: serde_json::Value = serde_json::from_slice(&cfg_show.stdout).unwrap();
+        assert_eq!(
+            shown["node"]["node_key"],
+            home.join("keys/node.pem").to_str().unwrap()
         );
 
         // Refuses overwrite without --force; succeeds with --force.
@@ -550,7 +560,7 @@ fn status_queries_metrics_and_rpc_endpoints() {
             let resp = if head.starts_with("GET /healthz ") || head.starts_with("GET /readyz ") {
                 "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"
             } else {
-                "HTTP/1.1 200 OK\r\nContent-Length: 55\r\n\r\naxion_road 42\naxion_block 128\naxion_peers 4\n"
+                "HTTP/1.1 200 OK\r\nContent-Length: 109\r\n\r\nsingle_token\naxion_follow_next_road 42\naxion_follow_checked_road 41\naxion_follow_roads_total 40\naxion_txs_total 99\n"
             };
             stream.write_all(resp.as_bytes()).unwrap();
         }
@@ -596,9 +606,10 @@ fn status_queries_metrics_and_rpc_endpoints() {
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["healthy"], true);
     assert_eq!(doc["ready"], true);
-    assert_eq!(doc["road"], 42);
-    assert_eq!(doc["block"], 128);
-    assert_eq!(doc["peers"], 4);
+    assert_eq!(doc["next_road"], 42);
+    assert_eq!(doc["checked_road"], 41);
+    assert_eq!(doc["roads_total"], 40);
+    assert_eq!(doc["txs_total"], 99);
     assert_eq!(doc["rpc_chain_id"], "0xae3f3");
     assert_eq!(doc["rpc_block_number"], "0x80");
 

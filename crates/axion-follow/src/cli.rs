@@ -82,6 +82,9 @@ pub enum Command {
         /// Numeric EVM chain ID for the generated genesis.json.
         #[arg(long, default_value_t = 713715)]
         evm_chain_id: u64,
+        /// Fund the well-known Anvil/Hardhat dev account (for local testing only).
+        #[arg(long)]
+        dev_fund: bool,
         /// Overwrite existing config, genesis, and key files in the home directory.
         #[arg(long)]
         force: bool,
@@ -97,10 +100,10 @@ pub enum Command {
         /// Block production interval in milliseconds.
         #[arg(long, default_value_t = 500)]
         block_time: u64,
-        /// HTTP JSON-RPC listen address.
+        /// Primary JSON-RPC listen address (serves both HTTP and WebSocket).
         #[arg(long, default_value = "127.0.0.1:8545")]
         rpc: SocketAddr,
-        /// WebSocket JSON-RPC listen address.
+        /// Secondary JSON-RPC listen address (also serves both HTTP and WebSocket).
         #[arg(long, default_value = "127.0.0.1:8546")]
         ws: SocketAddr,
     },
@@ -453,12 +456,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
             role,
             chain_id,
             evm_chain_id,
+            dev_fund,
             force,
         } => crate::ops::run_init(crate::ops::InitOpts {
             home: cli.home.unwrap_or_else(|| PathBuf::from("axion-home")),
             role,
             chain_id,
             evm_chain_id,
+            dev_fund,
             force,
             json: cli.json,
         }),
@@ -486,26 +491,35 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
             rpc,
             timeout,
         } => {
-            let (cfg_metrics, cfg_rpc) =
-                if metrics.is_none() && (cli.config.is_some() || cli.home.is_some()) {
-                    let explicit_config = cli.config.is_some();
-                    match load_and_resolve(
+            let need_cfg = cli.config.is_some()
+                || (cli.home.is_some() && (metrics.is_none() || rpc.is_none()));
+            let (cfg_metrics, cfg_rpc) = if need_cfg {
+                let has_file = cli.config.is_some()
+                    || cli
+                        .home
+                        .as_ref()
+                        .map(|h| h.join("axion.toml").try_exists())
+                        .transpose()
+                        .map_err(|e| CliErr::config(e.to_string()))?
+                        .unwrap_or(false);
+                if has_file {
+                    let resolved = load_and_resolve(
                         cli.home,
                         cli.config,
                         cli.log_level,
                         cli.log_format,
                         ConfigFile::default(),
-                    ) {
-                        Ok(resolved) => (
-                            resolved.metrics.listen,
-                            resolved.rpc.listen.map(|a| a.to_string()),
-                        ),
-                        Err(e) if explicit_config => return Err(e),
-                        Err(_) => (None, None),
-                    }
+                    )?;
+                    (
+                        resolved.metrics.listen,
+                        resolved.rpc.listen.map(|a| a.to_string()),
+                    )
                 } else {
                     (None, None)
-                };
+                }
+            } else {
+                (None, None)
+            };
             let metrics = metrics
                 .or(cfg_metrics)
                 .unwrap_or_else(|| "127.0.0.1:9090".to_owned());

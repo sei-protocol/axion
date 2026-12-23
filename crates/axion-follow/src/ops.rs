@@ -33,6 +33,7 @@ pub(crate) struct InitOpts {
     pub role: Role,
     pub chain_id: String,
     pub evm_chain_id: u64,
+    pub dev_fund: bool,
     pub force: bool,
     pub json: bool,
 }
@@ -82,17 +83,28 @@ pub(crate) fn run_init(opts: InitOpts) -> Result<ExitCode, CliErr> {
 
     let node_seed = random_seed()?;
     let node_pub = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&node_seed));
-    write_key_file(&node_key_path, &pem::encode_ed25519(&node_seed), opts.force)?;
+    let node_pem = pem::encode_ed25519(&node_seed);
 
-    let (val_pub, val_key_created) = if opts.role == Role::Validator {
+    let (val_pub, val_pem_opt, val_key_created) = if opts.role == Role::Validator {
         let val_seed = random_seed()?;
         let pub_hex = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&val_seed));
-        write_key_file(&val_key_path, &pem::encode_ed25519(&val_seed), opts.force)?;
-        (pub_hex, Some(val_key_path.clone()))
+        (
+            pub_hex,
+            Some(pem::encode_ed25519(&val_seed)),
+            Some(val_key_path.clone()),
+        )
     } else {
-        // Placeholder committee validator key for non-validator templates.
-        let pub_hex = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]));
-        (pub_hex, None)
+        // Fresh random placeholder committee key (never a well-known seed).
+        let placeholder_seed = random_seed()?;
+        let pub_hex = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&placeholder_seed));
+        (pub_hex, None, None)
+    };
+
+    let alloc_addr = if opts.dev_fund {
+        DEFAULT_DEV_ACCOUNT.to_owned()
+    } else {
+        let rand_addr = random_seed()?;
+        format!("0x{}", hex::encode(&rand_addr[..20]))
     };
 
     let genesis_json = serde_json::json!({
@@ -105,18 +117,49 @@ pub(crate) fn run_init(opts: InitOpts) -> Result<ExitCode, CliErr> {
         "epoch": { "max_gas": 25_000_000u64 },
         "validators": [{ "validator_key": format!("0x{val_pub}") }],
         "evm_alloc": {
-            DEFAULT_DEV_ACCOUNT: { "balance": DEFAULT_DEV_BALANCE_HEX }
+            alloc_addr: { "balance": DEFAULT_DEV_BALANCE_HEX }
         }
     });
     let genesis_str = serde_json::to_string_pretty(&genesis_json)
         .map_err(|e| CliErr::runtime(e.to_string()))?
         + "\n";
-    fs::write(&genesis_path, genesis_str)
-        .map_err(|e| CliErr::runtime(format!("{}: {e}", genesis_path.display())))?;
+    let toml_str = render_init_toml(opts.role, &node_key_path, &val_pub, &node_pub);
 
-    let toml_str = render_init_toml(opts.role, &val_pub, &node_pub);
-    fs::write(&config_path, toml_str)
-        .map_err(|e| CliErr::runtime(format!("{}: {e}", config_path.display())))?;
+    // Stage every file before renaming into place so a write failure never
+    // leaves an existing home half-replaced or missing its keys.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(4);
+    let stage_result = (|| -> Result<(), CliErr> {
+        let node_tmp = stage_path(&node_key_path);
+        write_staged_key(&node_tmp, &node_pem)?;
+        staged.push((node_tmp, node_key_path.clone()));
+
+        if let Some(ref val_pem) = val_pem_opt {
+            let val_tmp = stage_path(&val_key_path);
+            write_staged_key(&val_tmp, val_pem)?;
+            staged.push((val_tmp, val_key_path.clone()));
+        }
+
+        let genesis_tmp = stage_path(&genesis_path);
+        fs::write(&genesis_tmp, &genesis_str)
+            .map_err(|e| CliErr::runtime(format!("{}: {e}", genesis_tmp.display())))?;
+        staged.push((genesis_tmp, genesis_path.clone()));
+
+        let config_tmp = stage_path(&config_path);
+        fs::write(&config_tmp, &toml_str)
+            .map_err(|e| CliErr::runtime(format!("{}: {e}", config_tmp.display())))?;
+        staged.push((config_tmp, config_path.clone()));
+
+        Ok(())
+    })();
+    if let Err(e) = stage_result {
+        for (tmp, _) in &staged {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    for (tmp, dst) in staged {
+        fs::rename(&tmp, &dst).map_err(|e| CliErr::runtime(format!("{}: {e}", dst.display())))?;
+    }
 
     if opts.json {
         println!(
@@ -150,20 +193,30 @@ pub(crate) fn run_init(opts: InitOpts) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_key_file(path: &Path, pem: &str, force: bool) -> Result<(), CliErr> {
-    if force {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(CliErr::runtime(format!("{}: {e}", path.display()))),
-        }
-    }
-    write_pem_0600(path, pem).map_err(|e| CliErr::runtime(format!("{}: {e}", path.display())))
+fn stage_path(dst: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let mut name = dst.file_name().map(ToOwned::to_owned).unwrap_or_default();
+    name.push(format!(".tmp.{pid}"));
+    dst.with_file_name(name)
 }
 
-fn render_init_toml(role: Role, val_pub: &str, node_pub: &str) -> String {
+fn write_staged_key(tmp: &Path, pem: &str) -> Result<(), CliErr> {
+    match fs::remove_file(tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CliErr::runtime(format!("{}: {e}", tmp.display()))),
+    }
+    write_pem_0600(tmp, pem).map_err(|e| CliErr::runtime(format!("{}: {e}", tmp.display())))
+}
+
+fn render_init_toml(role: Role, node_key_path: &Path, val_pub: &str, node_pub: &str) -> String {
+    let node_key_escaped = node_key_path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let mut out = format!(
-        "[node]\nrole = \"{}\"\n\n[rpc]\nlisten = \"127.0.0.1:8545\"\n\n[metrics]\nlisten = \"127.0.0.1:9090\"\n\n[p2p]\ntransport = \"secret-connection\"\n\n[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:26656\"\nevm_rpc = \"http://127.0.0.1:8545\"\n",
+        "[node]\nrole = \"{}\"\nnode_key = \"{node_key_escaped}\"\n\n[rpc]\nlisten = \"127.0.0.1:8545\"\n\n[metrics]\nlisten = \"127.0.0.1:9090\"\n\n[p2p]\ntransport = \"secret-connection\"\n\n[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:26656\"\nevm_rpc = \"http://127.0.0.1:8545\"\n",
         role.as_str(),
     );
     match role {
@@ -296,6 +349,12 @@ fn load_dev_genesis(path: &Path) -> Result<serde_json::Value, CliErr> {
             .map_err(|e| CliErr::config(format!("{}: {e}", path.display())))?;
         let mut alloc = Vec::with_capacity(native.evm_alloc.accounts.len());
         for (addr, acct) in &native.evm_alloc.accounts {
+            if !acct.storage.is_empty() {
+                return Err(CliErr::config(format!(
+                    "{}: account {addr:#x} has initial storage slots, which `axion dev` does not support",
+                    path.display()
+                )));
+            }
             alloc.push(serde_json::json!({
                 "address": format!("{addr:#x}"),
                 "balance": acct.balance.unwrap_or_default().to_string(),
@@ -355,13 +414,17 @@ pub(crate) fn run_status(opts: StatusOpts) -> Result<ExitCode, CliErr> {
         let readyz = http_get(&opts.metrics, "/readyz", timeout).await;
         let ready = matches!(&readyz, Ok((200, _)));
 
-        let mut road: Option<u64> = None;
-        let mut block: Option<u64> = None;
-        let mut peers: Option<u64> = None;
+        let mut next_road: Option<u64> = None;
+        let mut checked_road: Option<u64> = None;
+        let mut roads_total: Option<u64> = None;
+        let mut txs_total: Option<u64> = None;
         if let Ok((200, body)) = http_get(&opts.metrics, "/metrics", timeout).await {
-            road = parse_metric_u64(&body, &["axion_road", "axion_follow_road"]);
-            block = parse_metric_u64(&body, &["axion_block", "axion_follow_block"]);
-            peers = parse_metric_u64(&body, &["axion_peers", "axion_follow_peers"]);
+            next_road = parse_metric_u64(&body, &["axion_next_road", "axion_follow_next_road"]);
+            checked_road =
+                parse_metric_u64(&body, &["axion_checked_road", "axion_follow_checked_road"]);
+            roads_total =
+                parse_metric_u64(&body, &["axion_roads_total", "axion_follow_roads_total"]);
+            txs_total = parse_metric_u64(&body, &["axion_txs_total", "axion_follow_txs_total"]);
         }
 
         let mut rpc_chain_id: Option<String> = None;
@@ -382,34 +445,38 @@ pub(crate) fn run_status(opts: StatusOpts) -> Result<ExitCode, CliErr> {
                     "metrics": opts.metrics,
                     "healthy": healthy,
                     "ready": ready,
-                    "road": road,
-                    "block": block,
-                    "peers": peers,
+                    "next_road": next_road,
+                    "checked_road": checked_road,
+                    "roads_total": roads_total,
+                    "txs_total": txs_total,
                     "rpc": opts.rpc,
                     "rpc_chain_id": rpc_chain_id,
                     "rpc_block_number": rpc_block_number,
                 })
             );
         } else {
-            println!("metrics: {}", opts.metrics);
-            println!("healthy: {healthy}");
-            println!("ready:   {ready}");
-            if let Some(r) = road {
-                println!("road:    {r}");
+            println!("metrics:      {}", opts.metrics);
+            println!("healthy:      {healthy}");
+            println!("ready:        {ready}");
+            if let Some(r) = next_road {
+                println!("next_road:    {r}");
             }
-            if let Some(b) = block {
-                println!("block:   {b}");
+            if let Some(c) = checked_road {
+                println!("checked_road: {c}");
             }
-            if let Some(p) = peers {
-                println!("peers:   {p}");
+            if let Some(rt) = roads_total {
+                println!("roads_total:  {rt}");
+            }
+            if let Some(tx) = txs_total {
+                println!("txs_total:    {tx}");
             }
             if let Some(ref addr) = opts.rpc {
-                println!("rpc:     {addr}");
+                println!("rpc:          {addr}");
                 if let Some(ref cid) = rpc_chain_id {
-                    println!("chain:   {cid}");
+                    println!("chain:        {cid}");
                 }
                 if let Some(ref blk) = rpc_block_number {
-                    println!("head:    {blk}");
+                    println!("head:         {blk}");
                 }
             }
         }
@@ -499,8 +566,9 @@ fn parse_metric_u64(body: &str, names: &[&str]) -> Option<u64> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let metric = parts.next()?;
-        let val = parts.next()?;
+        let (Some(metric), Some(val)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         let base = metric.split('{').next().unwrap_or(metric);
         if names.contains(&base) {
             if let Ok(n) = val.parse::<u64>() {

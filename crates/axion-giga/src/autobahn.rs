@@ -191,10 +191,11 @@ impl Alloc {
         Self::from_document(doc, height)
     }
 
-    fn from_document(doc: Document, height: u64) -> Result<Option<Self>, AllocError> {
-        let Some(accounts) = doc.alloc else {
-            return Ok(None);
-        };
+    /// Validates and builds an [`Alloc`] from an address-sorted account map.
+    pub fn from_accounts(
+        height: u64,
+        accounts: BTreeMap<Address, Account>,
+    ) -> Result<Self, AllocError> {
         if accounts.contains_key(&HISTORY_STORAGE_ADDRESS) {
             return Err(AllocError::ProtocolAccount(HISTORY_STORAGE_ADDRESS));
         }
@@ -209,10 +210,17 @@ impl Alloc {
                     .ok_or(AllocError::BalanceOverflow)?;
             }
         }
-        Ok(Some(Self {
+        Ok(Self {
             height,
             accounts: accounts.into_iter().collect(),
-        }))
+        })
+    }
+
+    fn from_document(doc: Document, height: u64) -> Result<Option<Self>, AllocError> {
+        let Some(accounts) = doc.alloc else {
+            return Ok(None);
+        };
+        Self::from_accounts(height, accounts).map(Some)
     }
 
     /// The balance the alloc gives `address`, if it lists it with one.

@@ -1,3 +1,5 @@
+pub mod pem;
+
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use k256::{
     ecdsa::{RecoveryId, Signature as EcdsaSignature, VerifyingKey as EcdsaVerifyingKey},

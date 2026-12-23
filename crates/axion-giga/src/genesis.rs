@@ -1,0 +1,1237 @@
+//! Axion-native strict `genesis.json` parser, validator, and deterministic hash.
+//!
+//! Enforces exact lowercase field names, rejects unknown fields (including
+//! deprecated sei-chain fields `min_road_block_interval`, `lane_block_interval`,
+//! and unimplemented `lane_vote_routing`), rejects duplicate JSON object keys
+//! anywhere in the document, requires numeric JSON numbers for integer fields,
+//! requires explicit `block_gas_limit` and `epoch.max_gas` with no fallback,
+//! and rejects the reserved `evm_distribution` field until implemented.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use alloy_primitives::{Address, Bytes, B256, U256};
+use axion_gov::gov::{Electorate, Genesis as GovGenesis};
+use axion_gov::params::{self, Gov};
+use axion_gov::staking::{self, GenesisValidator as StakingValidator};
+use axion_gov::{upgrade, Governance};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::autobahn::{Account, Alloc};
+use crate::epochs::{ConsensusParams, LaneLimits};
+use crate::governance;
+use axion_types::MAX_TXS_PER_LANE_BLOCK;
+
+const GENESIS_VERSION: u8 = 1;
+const GENESIS_HASH_DOMAIN: &[u8] = b"axion-genesis-v1";
+const MAX_COMMITTEE_SIZE: usize = 100;
+const MAX_JSON_DEPTH: usize = 32;
+
+/// Normalized UTC genesis timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenesisTime {
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+/// Validated Axion-native genesis document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Genesis {
+    pub version: u8,
+    pub chain_id: String,
+    pub evm_chain_id: u64,
+    pub genesis_time: GenesisTime,
+    pub initial_height: u64,
+    pub block_gas_limit: u64,
+    pub epoch: ConsensusParams,
+    pub validators: Vec<GenesisValidator>,
+    pub evm_alloc: Alloc,
+    pub evm_governance: Option<EvmGovernance>,
+    pub evm_staking: Option<EvmStaking>,
+    pub pq: Option<PqGenesis>,
+}
+
+/// One genesis validator entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisValidator {
+    pub validator_key: [u8; 32],
+    pub evm_voter: Option<Address>,
+    pub evm_stake: Option<GenesisStake>,
+    pub pq_root_key: Option<[u8; 48]>,
+}
+
+/// Initial EVM staking delegation for a genesis validator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisStake {
+    pub operator: Address,
+    pub self_delegation: U256,
+    pub min_self_delegation: U256,
+}
+
+/// Initial EVM governance configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmGovernance {
+    pub params: Gov,
+    pub starting_proposal_id: u64,
+    pub applied_upgrades: Vec<String>,
+}
+
+/// Initial EVM staking configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmStaking {
+    pub params: params::Staking,
+}
+
+/// Optional post-quantum genesis configuration (requires `--features pq`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqGenesis {
+    pub h_batch: Option<u64>,
+    pub consensus_schedule: Vec<(u64, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGenesis {
+    version: u8,
+    chain_id: String,
+    evm_chain_id: u64,
+    genesis_time: String,
+    #[serde(default = "default_initial_height")]
+    initial_height: u64,
+    block_gas_limit: u64,
+    epoch: RawEpoch,
+    validators: Vec<RawValidator>,
+    evm_alloc: BTreeMap<String, RawAccount>,
+    #[serde(default)]
+    evm_governance: Option<RawGovernance>,
+    #[serde(default)]
+    evm_staking: Option<RawStaking>,
+    #[serde(default)]
+    evm_distribution: Option<serde_json::Value>,
+    #[serde(default)]
+    pq: Option<RawPq>,
+}
+
+fn default_initial_height() -> u64 {
+    1
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEpoch {
+    #[serde(default = "default_epoch_length")]
+    epoch_length: u64,
+    #[serde(default = "default_view_timeout_ns")]
+    view_timeout_ns: u64,
+    #[serde(default = "default_road_interval_ns")]
+    road_interval_ns: u64,
+    #[serde(default = "default_lane_range_cap")]
+    lane_range_cap: u64,
+    #[serde(default = "default_lane_buffer_cap")]
+    lane_buffer_cap: u64,
+    max_gas: u64,
+    #[serde(default = "default_max_gas_wanted")]
+    max_gas_wanted: u64,
+    #[serde(default = "default_max_txs")]
+    max_txs: u64,
+}
+
+fn default_epoch_length() -> u64 {
+    ConsensusParams::default().epoch_length
+}
+fn default_view_timeout_ns() -> u64 {
+    ConsensusParams::default().view_timeout.as_nanos() as u64
+}
+fn default_road_interval_ns() -> u64 {
+    ConsensusParams::default().road_interval.as_nanos() as u64
+}
+fn default_lane_range_cap() -> u64 {
+    LaneLimits::default().range()
+}
+fn default_lane_buffer_cap() -> u64 {
+    LaneLimits::default().buffer()
+}
+fn default_max_gas_wanted() -> u64 {
+    ConsensusParams::default().max_gas_wanted
+}
+fn default_max_txs() -> u64 {
+    MAX_TXS_PER_LANE_BLOCK as u64
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawValidator {
+    validator_key: String,
+    #[serde(default)]
+    evm_voter: Option<String>,
+    #[serde(default)]
+    evm_stake: Option<RawStake>,
+    #[serde(default)]
+    pq_root_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStake {
+    operator: String,
+    self_delegation: String,
+    min_self_delegation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAccount {
+    #[serde(default)]
+    balance: Option<String>,
+    #[serde(default)]
+    nonce: u64,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    storage: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGovernance {
+    params: RawGovParams,
+    #[serde(default)]
+    starting_proposal_id: u64,
+    #[serde(default)]
+    applied_upgrades: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGovParams {
+    voting_period_ns: u64,
+    expedited_voting_period_ns: u64,
+    max_deposit_period_ns: u64,
+    min_deposit: String,
+    min_expedited_deposit: String,
+    quorum: u64,
+    threshold: u64,
+    veto_threshold: u64,
+    expedited_quorum: u64,
+    expedited_threshold: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStaking {
+    #[serde(default)]
+    params: Option<RawStakingParams>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStakingParams {
+    #[serde(default)]
+    unbonding_time_ns: u64,
+    #[serde(default)]
+    max_validators: u32,
+    #[serde(default)]
+    max_entries: u32,
+    max_voting_power_ratio: String,
+    max_voting_power_enforcement_threshold: String,
+    #[serde(default)]
+    create_validator_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "pq"), allow(dead_code))]
+struct RawPq {
+    #[serde(default)]
+    h_batch: Option<u64>,
+    #[serde(default)]
+    consensus_schedule: Vec<(u64, String)>,
+}
+
+impl Genesis {
+    /// Reads and validates a strict Axion-native `genesis.json` from disk.
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Parses and validates a strict Axion-native `genesis.json` from bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        check_no_duplicate_keys(bytes)?;
+        let raw: RawGenesis =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid genesis JSON: {e}"))?;
+
+        if raw.version != GENESIS_VERSION {
+            return Err(format!(
+                "unsupported genesis version {}, expected {GENESIS_VERSION}",
+                raw.version
+            ));
+        }
+        if raw.chain_id.is_empty() {
+            return Err("chain_id must not be empty".into());
+        }
+        if raw.evm_chain_id == 0 {
+            return Err("evm_chain_id must be positive".into());
+        }
+        let genesis_time = parse_rfc3339(&raw.genesis_time)?;
+        if raw.initial_height == 0 {
+            return Err("initial_height must be at least 1".into());
+        }
+        if raw.block_gas_limit == 0 {
+            return Err("block_gas_limit must be positive".into());
+        }
+        if raw.evm_distribution.as_ref().is_some_and(|v| !v.is_null()) {
+            return Err("evm_distribution is reserved and not yet implemented in Axion".into());
+        }
+
+        let lanes = LaneLimits::new(raw.epoch.lane_range_cap, raw.epoch.lane_buffer_cap)
+            .map_err(|e| format!("invalid epoch lane limits: {e}"))?;
+        let epoch = ConsensusParams {
+            epoch_length: raw.epoch.epoch_length,
+            view_timeout: Duration::from_nanos(raw.epoch.view_timeout_ns),
+            road_interval: Duration::from_nanos(raw.epoch.road_interval_ns),
+            lanes,
+            max_gas: raw.epoch.max_gas,
+            max_gas_wanted: raw.epoch.max_gas_wanted,
+            max_txs: raw.epoch.max_txs,
+        };
+        epoch
+            .validate()
+            .map_err(|e| format!("invalid epoch params: {e}"))?;
+
+        if raw.validators.is_empty() || raw.validators.len() > MAX_COMMITTEE_SIZE {
+            return Err(format!(
+                "validators must contain 1..={MAX_COMMITTEE_SIZE} entries, got {}",
+                raw.validators.len()
+            ));
+        }
+
+        let mut seen_keys = BTreeSet::new();
+        let mut seen_voters = BTreeSet::new();
+        let mut validators = Vec::with_capacity(raw.validators.len());
+        for (i, rv) in raw.validators.iter().enumerate() {
+            let validator_key = parse_hex_fixed::<32>(&rv.validator_key)
+                .map_err(|e| format!("validators[{i}].validator_key: {e}"))?;
+            if !seen_keys.insert(validator_key) {
+                return Err(format!("validators[{i}].validator_key is duplicated"));
+            }
+            let evm_voter = match &rv.evm_voter {
+                Some(s) => {
+                    let addr =
+                        parse_address(s).map_err(|e| format!("validators[{i}].evm_voter: {e}"))?;
+                    if addr.is_zero() {
+                        return Err(format!("validators[{i}].evm_voter must not be zero"));
+                    }
+                    if !seen_voters.insert(addr) {
+                        return Err(format!("validators[{i}].evm_voter {addr} is duplicated"));
+                    }
+                    Some(addr)
+                }
+                None => None,
+            };
+            let evm_stake = match &rv.evm_stake {
+                Some(rs) => {
+                    let operator = parse_address(&rs.operator)
+                        .map_err(|e| format!("validators[{i}].evm_stake.operator: {e}"))?;
+                    if operator.is_zero() {
+                        return Err(format!(
+                            "validators[{i}].evm_stake.operator must not be zero"
+                        ));
+                    }
+                    let self_delegation = parse_u256(&rs.self_delegation)
+                        .map_err(|e| format!("validators[{i}].evm_stake.self_delegation: {e}"))?;
+                    let min_self_delegation = parse_u256(&rs.min_self_delegation).map_err(|e| {
+                        format!("validators[{i}].evm_stake.min_self_delegation: {e}")
+                    })?;
+                    if self_delegation.is_zero() {
+                        return Err(format!(
+                            "validators[{i}].evm_stake.self_delegation must be positive"
+                        ));
+                    }
+                    if min_self_delegation.is_zero() {
+                        return Err(format!(
+                            "validators[{i}].evm_stake.min_self_delegation must be positive"
+                        ));
+                    }
+                    Some(GenesisStake {
+                        operator,
+                        self_delegation,
+                        min_self_delegation,
+                    })
+                }
+                None => None,
+            };
+            let pq_root_key = match &rv.pq_root_key {
+                Some(s) => {
+                    #[cfg(not(feature = "pq"))]
+                    {
+                        let _ = s;
+                        return Err(format!(
+                            "validators[{i}].pq_root_key requires --features pq"
+                        ));
+                    }
+                    #[cfg(feature = "pq")]
+                    {
+                        Some(
+                            parse_hex_fixed::<48>(s)
+                                .map_err(|e| format!("validators[{i}].pq_root_key: {e}"))?,
+                        )
+                    }
+                }
+                None => None,
+            };
+            validators.push(GenesisValidator {
+                validator_key,
+                evm_voter,
+                evm_stake,
+                pq_root_key,
+            });
+        }
+
+        let evm_alloc = parse_alloc(raw.initial_height, raw.evm_alloc)?;
+
+        let evm_governance = match raw.evm_governance {
+            Some(rg) => {
+                for (i, v) in validators.iter().enumerate() {
+                    if v.evm_voter.is_none() {
+                        return Err(format!(
+                            "evm_governance: validators[{i}] is missing evm_voter"
+                        ));
+                    }
+                }
+                upgrade::check_genesis_names(&rg.applied_upgrades)
+                    .map_err(|e| format!("evm_governance: {e}"))?;
+                let params = Gov {
+                    voting_period: rg.params.voting_period_ns,
+                    expedited_voting_period: rg.params.expedited_voting_period_ns,
+                    max_deposit_period: rg.params.max_deposit_period_ns,
+                    min_deposit: parse_u256(&rg.params.min_deposit)
+                        .map_err(|e| format!("evm_governance.params.min_deposit: {e}"))?,
+                    min_expedited_deposit: parse_u256(&rg.params.min_expedited_deposit)
+                        .map_err(|e| format!("evm_governance.params.min_expedited_deposit: {e}"))?,
+                    quorum: U256::from(rg.params.quorum),
+                    threshold: U256::from(rg.params.threshold),
+                    veto_threshold: U256::from(rg.params.veto_threshold),
+                    expedited_quorum: U256::from(rg.params.expedited_quorum),
+                    expedited_threshold: U256::from(rg.params.expedited_threshold),
+                };
+                params
+                    .validate()
+                    .map_err(|e| format!("evm_governance: {e}"))?;
+                Some(EvmGovernance {
+                    params,
+                    starting_proposal_id: rg.starting_proposal_id,
+                    applied_upgrades: rg.applied_upgrades,
+                })
+            }
+            None => {
+                if validators.iter().any(|v| v.evm_voter.is_some()) {
+                    return Err("a validator sets evm_voter without evm_governance".into());
+                }
+                None
+            }
+        };
+
+        let evm_staking = match raw.evm_staking {
+            Some(rs) => {
+                if evm_governance.is_none() {
+                    return Err("evm_staking requires evm_governance".into());
+                }
+                let params = match rs.params {
+                    Some(rp) => {
+                        let p = params::Staking {
+                            unbonding_time: rp.unbonding_time_ns,
+                            max_validators: rp.max_validators,
+                            max_entries: rp.max_entries,
+                            max_voting_power_ratio: parse_u256(&rp.max_voting_power_ratio)
+                                .map_err(|e| {
+                                    format!("evm_staking.params.max_voting_power_ratio: {e}")
+                                })?,
+                            max_voting_power_enforcement_threshold: parse_u256(
+                                &rp.max_voting_power_enforcement_threshold,
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "evm_staking.params.max_voting_power_enforcement_threshold: {e}"
+                                )
+                            })?,
+                            create_validator_enabled: rp.create_validator_enabled,
+                        };
+                        p.validate().map_err(|e| format!("evm_staking: {e}"))?;
+                        p
+                    }
+                    None => staking::default_params(),
+                };
+                let mut staking_vals = Vec::with_capacity(validators.len());
+                for (i, v) in validators.iter().enumerate() {
+                    let s = v.evm_stake.as_ref().ok_or_else(|| {
+                        format!("evm_staking: validators[{i}] is missing evm_stake")
+                    })?;
+                    let balance = evm_alloc.balance(s.operator).unwrap_or_default();
+                    if balance < s.self_delegation {
+                        return Err(format!(
+                            "evm_staking: operator {} holds {balance} wei in evm_alloc, less than self_delegation {}",
+                            s.operator, s.self_delegation
+                        ));
+                    }
+                    staking_vals.push(StakingValidator {
+                        operator: s.operator,
+                        consensus_pubkey: B256::from(v.validator_key),
+                        self_delegation: s.self_delegation,
+                        min_self_delegation: s.min_self_delegation,
+                    });
+                }
+                staking::Genesis {
+                    params: params.clone(),
+                    validators: staking_vals,
+                }
+                .validate()
+                .map_err(|e| format!("evm_staking: {e}"))?;
+                Some(EvmStaking { params })
+            }
+            None => {
+                if validators.iter().any(|v| v.evm_stake.is_some()) {
+                    return Err("a validator sets evm_stake without evm_staking".into());
+                }
+                None
+            }
+        };
+
+        let pq = match raw.pq {
+            Some(rpq) => {
+                #[cfg(not(feature = "pq"))]
+                {
+                    let _ = rpq;
+                    return Err("pq genesis section requires --features pq".into());
+                }
+                #[cfg(feature = "pq")]
+                {
+                    let mut prev_epoch: Option<u64> = None;
+                    for (epoch_num, scheme) in &rpq.consensus_schedule {
+                        if let Some(prev) = prev_epoch {
+                            if *epoch_num <= prev {
+                                return Err(
+                                    "pq.consensus_schedule epochs must be strictly increasing"
+                                        .into(),
+                                );
+                            }
+                        }
+                        prev_epoch = Some(*epoch_num);
+                        if !matches!(
+                            scheme.as_str(),
+                            "none" | "ed25519" | "shake192f" | "mldsa65"
+                        ) {
+                            return Err(format!(
+                                "pq.consensus_schedule: unknown scheme {scheme:?}"
+                            ));
+                        }
+                    }
+                    Some(PqGenesis {
+                        h_batch: rpq.h_batch,
+                        consensus_schedule: rpq.consensus_schedule,
+                    })
+                }
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            version: raw.version,
+            chain_id: raw.chain_id,
+            evm_chain_id: raw.evm_chain_id,
+            genesis_time,
+            initial_height: raw.initial_height,
+            block_gas_limit: raw.block_gas_limit,
+            epoch,
+            validators,
+            evm_alloc,
+            evm_governance,
+            evm_staking,
+            pq,
+        })
+    }
+
+    /// Deterministic `SHA-256("axion-genesis-v1" || canonical_bytes)` over all
+    /// validated genesis fields.
+    pub fn hash(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(GENESIS_HASH_DOMAIN);
+        h.update([self.version]);
+        put_str(&mut h, &self.chain_id);
+        h.update(self.evm_chain_id.to_be_bytes());
+        h.update(self.genesis_time.seconds.to_be_bytes());
+        h.update(self.genesis_time.nanos.to_be_bytes());
+        h.update(self.initial_height.to_be_bytes());
+        h.update(self.block_gas_limit.to_be_bytes());
+
+        // Epoch parameters
+        h.update(self.epoch.epoch_length.to_be_bytes());
+        h.update((self.epoch.view_timeout.as_nanos() as u64).to_be_bytes());
+        h.update((self.epoch.road_interval.as_nanos() as u64).to_be_bytes());
+        h.update(self.epoch.lanes.range().to_be_bytes());
+        h.update(self.epoch.lanes.buffer().to_be_bytes());
+        h.update(self.epoch.max_gas.to_be_bytes());
+        h.update(self.epoch.max_gas_wanted.to_be_bytes());
+        h.update(self.epoch.max_txs.to_be_bytes());
+
+        // Validators (in genesis order)
+        h.update((self.validators.len() as u64).to_be_bytes());
+        for v in &self.validators {
+            h.update(v.validator_key);
+            match v.evm_voter {
+                Some(addr) => {
+                    h.update([1]);
+                    h.update(addr.as_slice());
+                }
+                None => h.update([0]),
+            }
+            match &v.evm_stake {
+                Some(s) => {
+                    h.update([1]);
+                    h.update(s.operator.as_slice());
+                    h.update(s.self_delegation.to_be_bytes::<32>());
+                    h.update(s.min_self_delegation.to_be_bytes::<32>());
+                }
+                None => h.update([0]),
+            }
+            match v.pq_root_key {
+                Some(k) => {
+                    h.update([1]);
+                    h.update(k);
+                }
+                None => h.update([0]),
+            }
+        }
+
+        // Alloc digest
+        h.update(self.evm_alloc.digest());
+
+        // Governance
+        match &self.evm_governance {
+            Some(g) => {
+                h.update([1]);
+                h.update(g.params.voting_period.to_be_bytes());
+                h.update(g.params.expedited_voting_period.to_be_bytes());
+                h.update(g.params.max_deposit_period.to_be_bytes());
+                h.update(g.params.min_deposit.to_be_bytes::<32>());
+                h.update(g.params.min_expedited_deposit.to_be_bytes::<32>());
+                h.update(g.params.quorum.to_be_bytes::<32>());
+                h.update(g.params.threshold.to_be_bytes::<32>());
+                h.update(g.params.veto_threshold.to_be_bytes::<32>());
+                h.update(g.params.expedited_quorum.to_be_bytes::<32>());
+                h.update(g.params.expedited_threshold.to_be_bytes::<32>());
+                h.update(g.starting_proposal_id.to_be_bytes());
+                h.update((g.applied_upgrades.len() as u64).to_be_bytes());
+                for name in &g.applied_upgrades {
+                    put_str(&mut h, name);
+                }
+            }
+            None => h.update([0]),
+        }
+
+        // Staking
+        match &self.evm_staking {
+            Some(s) => {
+                h.update([1]);
+                h.update(s.params.unbonding_time.to_be_bytes());
+                h.update(s.params.max_validators.to_be_bytes());
+                h.update(s.params.max_entries.to_be_bytes());
+                h.update(s.params.max_voting_power_ratio.to_be_bytes::<32>());
+                h.update(
+                    s.params
+                        .max_voting_power_enforcement_threshold
+                        .to_be_bytes::<32>(),
+                );
+                h.update([u8::from(s.params.create_validator_enabled)]);
+            }
+            None => h.update([0]),
+        }
+
+        // PQ
+        match &self.pq {
+            Some(pq) => {
+                h.update([1]);
+                match pq.h_batch {
+                    Some(hb) => {
+                        h.update([1]);
+                        h.update(hb.to_be_bytes());
+                    }
+                    None => h.update([0]),
+                }
+                h.update((pq.consensus_schedule.len() as u64).to_be_bytes());
+                for (epoch, scheme) in &pq.consensus_schedule {
+                    h.update(epoch.to_be_bytes());
+                    put_str(&mut h, scheme);
+                }
+            }
+            None => h.update([0]),
+        }
+
+        h.finalize().into()
+    }
+
+    /// Builds the [`Governance`] instance for this genesis, matching sei-chain's
+    /// first-EndBlock genesis initialization semantics.
+    pub fn build_governance(
+        &self,
+        release_names: &str,
+        skip_heights: Vec<u64>,
+        test_upgrades: bool,
+    ) -> Option<Governance> {
+        let g = self.evm_governance.as_ref()?;
+        let voters = self
+            .validators
+            .iter()
+            .map(|v| (v.evm_voter.expect("validated"), U256::from(1)));
+        let gov = Governance::new(
+            GovGenesis {
+                params: g.params.clone(),
+                starting_proposal_id: g.starting_proposal_id,
+                applied_upgrades: g.applied_upgrades.clone(),
+            },
+            Electorate::new(voters),
+            governance::upgrades(release_names, skip_heights, test_upgrades),
+        );
+        Some(match &self.evm_staking {
+            Some(s) => {
+                let validators = self
+                    .validators
+                    .iter()
+                    .map(|v| {
+                        let st = v.evm_stake.as_ref().expect("validated");
+                        StakingValidator {
+                            operator: st.operator,
+                            consensus_pubkey: B256::from(v.validator_key),
+                            self_delegation: st.self_delegation,
+                            min_self_delegation: st.min_self_delegation,
+                        }
+                    })
+                    .collect();
+                gov.with_staking(staking::Genesis {
+                    params: s.params.clone(),
+                    validators,
+                })
+            }
+            None => gov,
+        })
+    }
+}
+
+fn put_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_be_bytes());
+    h.update(s.as_bytes());
+}
+
+fn parse_alloc(initial_height: u64, raw: BTreeMap<String, RawAccount>) -> Result<Alloc, String> {
+    let mut accounts = BTreeMap::new();
+    for (addr_str, ra) in raw {
+        let addr = parse_address(&addr_str).map_err(|e| format!("evm_alloc[{addr_str:?}]: {e}"))?;
+        let balance = match ra.balance {
+            Some(s) => Some(parse_u256(&s).map_err(|e| format!("evm_alloc[{addr}].balance: {e}"))?),
+            None => None,
+        };
+        let code = match ra.code {
+            Some(s) => {
+                let hex = s
+                    .strip_prefix("0x")
+                    .ok_or_else(|| format!("evm_alloc[{addr}].code: missing 0x prefix"))?;
+                Bytes::from(
+                    alloy_primitives::hex::decode(hex)
+                        .map_err(|e| format!("evm_alloc[{addr}].code: {e}"))?,
+                )
+            }
+            None => Bytes::new(),
+        };
+        let mut storage_map = BTreeMap::new();
+        for (slot_str, val_str) in ra.storage {
+            let slot = parse_u256(&slot_str)
+                .map_err(|e| format!("evm_alloc[{addr}].storage[{slot_str:?}]: {e}"))?;
+            let val = parse_u256(&val_str)
+                .map_err(|e| format!("evm_alloc[{addr}].storage[{slot_str:?}]: {e}"))?;
+            if storage_map.insert(slot, val).is_some() {
+                return Err(format!("evm_alloc[{addr}].storage: duplicate slot {slot}"));
+            }
+        }
+        if accounts
+            .insert(
+                addr,
+                Account {
+                    balance,
+                    nonce: ra.nonce,
+                    code,
+                    storage: storage_map.into_iter().collect(),
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("evm_alloc: duplicate address {addr}"));
+        }
+    }
+    Alloc::from_accounts(initial_height, accounts).map_err(|e| e.to_string())
+}
+
+fn parse_address(s: &str) -> Result<Address, String> {
+    let hex = s
+        .strip_prefix("0x")
+        .ok_or_else(|| format!("expected 0x-prefixed 20-byte hex address, got {s:?}"))?;
+    if hex.len() != 40 {
+        return Err(format!("expected 40 hex chars, got {}", hex.len()));
+    }
+    hex.parse::<Address>()
+        .map_err(|e| format!("invalid hex address: {e}"))
+}
+
+fn parse_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], String> {
+    let hex = s
+        .strip_prefix("0x")
+        .ok_or_else(|| format!("expected 0x-prefixed {N}-byte hex string"))?;
+    if hex.len() != N * 2 {
+        return Err(format!("expected {} hex chars, got {}", N * 2, hex.len()));
+    }
+    let mut out = [0u8; N];
+    alloy_primitives::hex::decode_to_slice(hex, &mut out)
+        .map_err(|e| format!("invalid hex: {e}"))?;
+    Ok(out)
+}
+
+fn parse_u256(s: &str) -> Result<U256, String> {
+    if let Some(hex) = s.strip_prefix("0x") {
+        if hex.is_empty() || hex.len() > 64 {
+            return Err(format!("invalid 0x U256 {s:?}"));
+        }
+        U256::from_str_radix(hex, 16).map_err(|e| format!("invalid 0x U256 {s:?}: {e}"))
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        U256::from_str_radix(s, 10).map_err(|e| format!("invalid decimal U256 {s:?}: {e}"))
+    } else {
+        Err(format!("expected 0x-hex or decimal U256 string, got {s:?}"))
+    }
+}
+
+/// Parses an RFC 3339 timestamp into normalized UTC `(seconds, nanos)`.
+fn parse_rfc3339(s: &str) -> Result<GenesisTime, String> {
+    if !s.is_ascii() {
+        return Err(format!("genesis_time {s:?} must be ASCII RFC 3339"));
+    }
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return Err(format!("genesis_time {s:?} is not RFC 3339"));
+    }
+    let year: i64 = s[0..4]
+        .parse()
+        .map_err(|_| format!("invalid year in {s:?}"))?;
+    let month: u32 = s[5..7]
+        .parse()
+        .map_err(|_| format!("invalid month in {s:?}"))?;
+    let day: u32 = s[8..10]
+        .parse()
+        .map_err(|_| format!("invalid day in {s:?}"))?;
+    let hour: u32 = s[11..13]
+        .parse()
+        .map_err(|_| format!("invalid hour in {s:?}"))?;
+    let min: u32 = s[14..16]
+        .parse()
+        .map_err(|_| format!("invalid minute in {s:?}"))?;
+    let sec: u32 = s[17..19]
+        .parse()
+        .map_err(|_| format!("invalid second in {s:?}"))?;
+
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
+        return Err(format!("out-of-range component in genesis_time {s:?}"));
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return Err(format!("invalid calendar date in genesis_time {s:?}"));
+    }
+
+    let mut rest = &s[19..];
+    let mut nanos: u32 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if frac_len == 0 || frac_len > 9 {
+            return Err(format!("invalid fractional seconds in genesis_time {s:?}"));
+        }
+        let mut val: u32 = after_dot[..frac_len]
+            .parse()
+            .map_err(|_| format!("invalid fractional seconds in {s:?}"))?;
+        for _ in frac_len..9 {
+            val *= 10;
+        }
+        nanos = val;
+        rest = &after_dot[frac_len..];
+    }
+
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let oh: i64 = rest[1..3]
+            .parse()
+            .map_err(|_| format!("invalid offset in {s:?}"))?;
+        let om: i64 = rest[4..6]
+            .parse()
+            .map_err(|_| format!("invalid offset in {s:?}"))?;
+        if oh > 23 || om > 59 {
+            return Err(format!("out-of-range timezone offset in {s:?}"));
+        }
+        let total = oh * 3600 + om * 60;
+        if rest.starts_with('-') {
+            -total
+        } else {
+            total
+        }
+    } else {
+        return Err(format!("invalid timezone in genesis_time {s:?}"));
+    };
+
+    let days = days_from_civil(year, month as i64, day as i64);
+    let seconds =
+        days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64) - offset_secs;
+    Ok(GenesisTime { seconds, nanos })
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Strict recursive JSON key uniqueness checker (runs before `serde_json`).
+fn check_no_duplicate_keys(input: &[u8]) -> Result<(), String> {
+    let s = std::str::from_utf8(input).map_err(|e| format!("genesis is not valid UTF-8: {e}"))?;
+    let mut p = JsonScanner {
+        bytes: s.as_bytes(),
+        pos: 0,
+    };
+    p.skip_ws();
+    p.scan_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing data after JSON document".into());
+    }
+    Ok(())
+}
+
+struct JsonScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn scan_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.scan_object(depth + 1),
+            Some(b'[') => self.scan_array(depth + 1),
+            Some(b'"') => {
+                self.scan_string()?;
+                Ok(())
+            }
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.scan_number(),
+            _ => Err(format!("unexpected JSON token at byte {}", self.pos)),
+        }
+    }
+
+    fn scan_object(&mut self, depth: usize) -> Result<(), String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        let mut keys = HashSet::new();
+        loop {
+            self.skip_ws();
+            let key = self.scan_string()?;
+            if !keys.insert(key.clone()) {
+                return Err(format!("duplicate JSON key {key:?}"));
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            self.scan_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+            }
+        }
+    }
+
+    fn scan_array(&mut self, depth: usize) -> Result<(), String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.scan_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+            }
+        }
+    }
+
+    fn scan_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at byte {}", self.pos));
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    let raw = &self.bytes[start..self.pos];
+                    return serde_json::from_slice::<String>(raw)
+                        .map_err(|e| format!("invalid JSON string: {e}"));
+                }
+                b'\\' => {
+                    self.pos += 2;
+                }
+                0x00..=0x1f => return Err("unescaped control character in JSON string".into()),
+                _ => self.pos += 1,
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn scan_number(&mut self) -> Result<(), String> {
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+            )
+        {
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at byte {}", self.pos))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_json() -> &'static str {
+        r#"{
+  "version": 1,
+  "chain_id": "axion-test-1",
+  "evm_chain_id": 1328,
+  "genesis_time": "2026-01-01T00:00:00Z",
+  "initial_height": 1,
+  "block_gas_limit": 100000000,
+  "epoch": {
+    "max_gas": 100000000
+  },
+  "validators": [
+    {
+      "validator_key": "0x0101010101010101010101010101010101010101010101010101010101010101"
+    }
+  ],
+  "evm_alloc": {
+    "0x0000000000000000000000000000000000000001": {
+      "balance": "0xde0b6b3a7640000"
+    }
+  }
+}"#
+    }
+
+    #[test]
+    fn parses_minimal_genesis_and_hashes_deterministically() {
+        let g1 = Genesis::from_bytes(minimal_json().as_bytes()).unwrap();
+        // Equivalent timestamp with +02:00 offset normalizes to the same UTC instant and hash.
+        let with_offset =
+            minimal_json().replace("2026-01-01T00:00:00Z", "2026-01-01T02:00:00+02:00");
+        let g2 = Genesis::from_bytes(with_offset.as_bytes()).unwrap();
+        assert_eq!(g1, g2);
+        assert_eq!(g1.hash(), g2.hash());
+        assert_eq!(g1.block_gas_limit, 100_000_000);
+        assert_eq!(g1.epoch.max_gas, 100_000_000);
+        assert_eq!(g1.epoch.max_gas_wanted, 50_000_000);
+        assert_eq!(g1.epoch.max_txs, 2_000);
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_and_unknown_or_deprecated_fields() {
+        let dup = minimal_json().replace(
+            r#""evm_chain_id": 1328,"#,
+            r#""evm_chain_id": 1328, "evm_chain_id": 1329,"#,
+        );
+        assert!(Genesis::from_bytes(dup.as_bytes())
+            .unwrap_err()
+            .contains("duplicate JSON key"));
+
+        for bad in [
+            r#""min_road_block_interval": 150000000,"#,
+            r#""lane_block_interval": 50000000,"#,
+            r#""lane_vote_routing": "owner","#,
+        ] {
+            let doc = minimal_json().replace(
+                r#""max_gas": 100000000"#,
+                &format!("{bad} \"max_gas\": 100000000"),
+            );
+            assert!(
+                Genesis::from_bytes(doc.as_bytes()).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_required_gas_fields() {
+        let no_block_gas = minimal_json().replace(r#""block_gas_limit": 100000000,"#, "");
+        assert!(Genesis::from_bytes(no_block_gas.as_bytes()).is_err());
+
+        let no_epoch_gas = minimal_json().replace(r#""max_gas": 100000000"#, "");
+        assert!(Genesis::from_bytes(no_epoch_gas.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_reserved_evm_distribution() {
+        let with_dist = minimal_json().replace(
+            r#""evm_chain_id": 1328,"#,
+            r#""evm_chain_id": 1328, "evm_distribution": {},"#,
+        );
+        let err = Genesis::from_bytes(with_dist.as_bytes()).unwrap_err();
+        assert!(err.contains("evm_distribution is reserved"), "got {err}");
+    }
+
+    #[test]
+    fn builds_governance_and_staking() {
+        let doc = r#"{
+  "version": 1,
+  "chain_id": "axion-gov-1",
+  "evm_chain_id": 1328,
+  "genesis_time": "2026-01-01T00:00:00Z",
+  "block_gas_limit": 100000000,
+  "epoch": { "max_gas": 100000000 },
+  "validators": [
+    {
+      "validator_key": "0x0101010101010101010101010101010101010101010101010101010101010101",
+      "evm_voter": "0x0000000000000000000000000000000000000002",
+      "evm_stake": {
+        "operator": "0x0000000000000000000000000000000000000001",
+        "self_delegation": "0xde0b6b3a7640000",
+        "min_self_delegation": "0x1"
+      }
+    }
+  ],
+  "evm_alloc": {
+    "0x0000000000000000000000000000000000000001": {
+      "balance": "0xde0b6b3a7640000"
+    }
+  },
+  "evm_governance": {
+    "params": {
+      "voting_period_ns": 172800000000000,
+      "expedited_voting_period_ns": 86400000000000,
+      "max_deposit_period_ns": 172800000000000,
+      "min_deposit": "0xde0b6b3a7640000",
+      "min_expedited_deposit": "0x1bc16d674ec80000",
+      "quorum": 334000000000000000,
+      "threshold": 500000000000000000,
+      "veto_threshold": 334000000000000000,
+      "expedited_quorum": 400000000000000000,
+      "expedited_threshold": 667000000000000000
+    },
+    "starting_proposal_id": 1,
+    "applied_upgrades": []
+  },
+  "evm_staking": {}
+}"#;
+        let g = Genesis::from_bytes(doc.as_bytes()).unwrap();
+        assert!(g
+            .build_governance(governance::RELEASE_NAMES, vec![], false)
+            .is_some());
+    }
+
+    #[test]
+    fn pq_genesis_gated_by_feature() {
+        let doc = minimal_json().replace(
+            r#""evm_chain_id": 1328,"#,
+            r#""evm_chain_id": 1328, "pq": { "h_batch": 10, "consensus_schedule": [[1, "shake192f"]] },"#,
+        );
+        #[cfg(not(feature = "pq"))]
+        assert!(Genesis::from_bytes(doc.as_bytes())
+            .unwrap_err()
+            .contains("--features pq"));
+        #[cfg(feature = "pq")]
+        {
+            let g = Genesis::from_bytes(doc.as_bytes()).unwrap();
+            let pq = g.pq.unwrap();
+            assert_eq!(pq.h_batch, Some(10));
+            assert_eq!(pq.consensus_schedule, vec![(1, "shake192f".to_string())]);
+        }
+    }
+}

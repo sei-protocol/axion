@@ -255,13 +255,69 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
             routes,
             alloc,
             snapshot_chain_id,
-            genesis_time_secs: None,
+            genesis_time_secs: Some(native.genesis_time.seconds.max(0) as u64),
             expected: import::ChainParams {
                 gas_limit: native.block_gas_limit,
                 first_road,
                 params,
             },
         },
+    })
+}
+
+/// Summary of a completed offline `axion snapshot restore` or `axion snapshot import`.
+pub(crate) struct RestoredSummary {
+    pub next_road: u64,
+    pub checked_road: u64,
+    pub app_hash: [u8; 32],
+    pub imported_app_hash: Option<[u8; 32]>,
+}
+
+/// Restores a snapshot (`restore = Some(path)`) or imports a FlatKV dump
+/// (`dump = Some(path)`) into `cfg.node.data` using the native genesis and
+/// storage backend from `cfg`, then closes the store cleanly without starting
+/// consensus or RPC services.
+pub(crate) fn restore_or_import_native(
+    cfg: &crate::config::ResolvedConfig,
+    restore: Option<std::path::PathBuf>,
+    dump: Option<std::path::PathBuf>,
+    app_hash: Option<[u8; 32]>,
+) -> std::result::Result<RestoredSummary, String> {
+    if restore.is_some() && dump.is_some() {
+        return Err("cannot pass both restore and dump".into());
+    }
+    cli::check_restore_pin(restore.as_deref(), app_hash.is_some())?;
+    let mut config = read_native_config(cfg)?;
+    config.flags.restore = restore;
+    config.flags.dump = dump;
+    config.flags.app_hash = app_hash;
+    config.flags.snapshots = None;
+    config.flags.state_sync_snapshots = None;
+    let dir = config
+        .flags
+        .data
+        .clone()
+        .ok_or_else(|| "a data directory is required for restore/import".to_owned())?;
+    let chain = open_chain(&config.flags, config.chain, false)?;
+    let store = chain
+        .store
+        .as_ref()
+        .ok_or_else(|| format!("{}: store was not opened", dir.display()))?;
+    let imported_app_hash = store
+        .imported()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (next_road, checked_road, tip_app_hash) = match store
+        .load()
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+    {
+        Some((next, checked, tip, _, _)) => (next, checked, tip.app_hash),
+        None => (chain.next, chain.hashes.checked, chain.tip.app_hash),
+    };
+    Ok(RestoredSummary {
+        next_road,
+        checked_road,
+        app_hash: tip_app_hash,
+        imported_app_hash,
     })
 }
 

@@ -684,3 +684,91 @@ fn config_validate_rejects_bad_rust_log_and_duplicate_peer_addrs() {
         .unwrap();
     assert_eq!(dup.status.code(), Some(3));
 }
+
+#[test]
+fn db_inspect_and_prune_and_snapshot_inspect_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+
+    // Inspect an empty changelog data dir.
+    let insp = axion()
+        .args([
+            "--json",
+            "db",
+            "inspect",
+            "--data",
+            data.to_str().unwrap(),
+            "--store",
+            "changelog",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(doc["store"], "changelog");
+    assert_eq!(doc["initialized"], false);
+
+    // Prune the empty changelog data dir cleanly.
+    let prune = axion()
+        .args([
+            "--json",
+            "db",
+            "prune",
+            "--data",
+            data.to_str().unwrap(),
+            "--store",
+            "changelog",
+            "--keep",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    let pdoc: serde_json::Value = serde_json::from_slice(&prune.stdout).unwrap();
+    assert_eq!(pdoc["kept_roads"], 0);
+
+    // Non-existent data dir exits 3.
+    let missing = axion()
+        .args([
+            "db",
+            "inspect",
+            "--data",
+            dir.path().join("nope").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(3));
+
+    // Non-snapshot dir exits 3 on `snapshot inspect`.
+    let bad_snap = axion()
+        .args(["snapshot", "inspect", data.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_snap.status.code(), Some(3));
+
+    // Invalid app-hash hex exits 3 on `snapshot import`.
+    let bad_hash = axion()
+        .args([
+            "snapshot",
+            "import",
+            data.to_str().unwrap(),
+            "--app-hash",
+            "not-hex",
+            "--genesis",
+            dir.path().join("genesis.json").to_str().unwrap(),
+            "--data",
+            data.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_hash.status.code(), Some(3));
+}

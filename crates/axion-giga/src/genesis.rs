@@ -722,12 +722,21 @@ impl Genesis {
         release_names: &str,
         skip_heights: Vec<u64>,
         test_upgrades: bool,
-    ) -> Option<Governance> {
-        let g = self.evm_governance.as_ref()?;
-        let voters = self
+    ) -> Result<Option<Governance>, String> {
+        let Some(g) = self.evm_governance.as_ref() else {
+            return Ok(None);
+        };
+        let voters: Vec<(Address, U256)> = self
             .validators
             .iter()
-            .map(|v| (v.evm_voter.expect("validated"), U256::from(1)));
+            .enumerate()
+            .map(|(i, v)| {
+                let voter = v.evm_voter.ok_or_else(|| {
+                    format!("evm_governance: validators[{i}] is missing evm_voter")
+                })?;
+                Ok((voter, U256::from(1)))
+            })
+            .collect::<Result<_, String>>()?;
         let gov = Governance::new(
             GovGenesis {
                 params: g.params.clone(),
@@ -737,28 +746,31 @@ impl Genesis {
             Electorate::new(voters),
             governance::upgrades(release_names, skip_heights, test_upgrades),
         );
-        Some(match &self.evm_staking {
+        match &self.evm_staking {
             Some(s) => {
                 let validators = self
                     .validators
                     .iter()
-                    .map(|v| {
-                        let st = v.evm_stake.as_ref().expect("validated");
-                        StakingValidator {
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let st = v.evm_stake.as_ref().ok_or_else(|| {
+                            format!("evm_staking: validators[{i}] is missing evm_stake")
+                        })?;
+                        Ok(StakingValidator {
                             operator: st.operator,
                             consensus_pubkey: B256::from(v.validator_key),
                             self_delegation: st.self_delegation,
                             min_self_delegation: st.min_self_delegation,
-                        }
+                        })
                     })
-                    .collect();
-                gov.with_staking(staking::Genesis {
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(Some(gov.with_staking(staking::Genesis {
                     params: s.params.clone(),
                     validators,
-                })
+                })))
             }
-            None => gov,
-        })
+            None => Ok(Some(gov)),
+        }
     }
 }
 
@@ -1307,6 +1319,7 @@ mod tests {
         let g = Genesis::from_bytes(doc.as_bytes()).unwrap();
         assert!(g
             .build_governance(governance::RELEASE_NAMES, vec![], false)
+            .unwrap()
             .is_some());
     }
 
@@ -1421,6 +1434,87 @@ mod tests {
         }
     }
 
+    fn full_fixture() -> serde_json::Value {
+        #[allow(unused_mut)]
+        let mut doc = serde_json::json!({
+            "version": 1,
+            "chain_id": "axion-full-1",
+            "evm_chain_id": 1328,
+            "genesis_time": "2026-01-01T00:00:00Z",
+            "initial_height": 1,
+            "block_gas_limit": 50000000,
+            "epoch": {
+                "epoch_length": 108000,
+                "view_timeout_ns": 1500000000,
+                "road_interval_ns": 150000000,
+                "lane_range_cap": 10,
+                "lane_buffer_cap": 40,
+                "max_gas": 50000000,
+                "max_gas_wanted": 50000000,
+                "max_txs": 2000
+            },
+            "validators": [{
+                "validator_key": "0x0101010101010101010101010101010101010101010101010101010101010101",
+                "evm_voter": "0x0000000000000000000000000000000000000001",
+                "evm_stake": {
+                    "operator": "0x0000000000000000000000000000000000000001",
+                    "self_delegation": "0xde0b6b3a7640000",
+                    "min_self_delegation": "0x1"
+                }
+            }],
+            "evm_alloc": {
+                "0x0000000000000000000000000000000000000001": {
+                    "balance": "0x1bc16d674ec80000",
+                    "nonce": 1,
+                    "code": "0x6000",
+                    "storage": {
+                        "0x0000000000000000000000000000000000000000000000000000000000000001":
+                        "0x0000000000000000000000000000000000000000000000000000000000000002"
+                    }
+                },
+                "0x0000000000000000000000000000000000000002": {
+                    "balance": "0xde0b6b3a7640000"
+                }
+            },
+            "evm_governance": {
+                "params": {
+                    "voting_period_ns": 60000000000_u64,
+                    "expedited_voting_period_ns": 30000000000_u64,
+                    "max_deposit_period_ns": 60000000000_u64,
+                    "min_deposit": "0xe8d4a51000",
+                    "min_expedited_deposit": "0x2ba7def3000",
+                    "quorum": 334000000000000000_u64,
+                    "threshold": 500000000000000000_u64,
+                    "veto_threshold": 334000000000000000_u64,
+                    "expedited_quorum": 400000000000000000_u64,
+                    "expedited_threshold": 667000000000000000_u64
+                },
+                "starting_proposal_id": 1,
+                "applied_upgrades": ["v6.0.0"]
+            },
+            "evm_staking": {
+                "params": {
+                    "unbonding_time_ns": 1814400000000000_u64,
+                    "max_validators": 35,
+                    "max_entries": 7,
+                    "max_voting_power_ratio": "0x2c68af0bb140000",
+                    "max_voting_power_enforcement_threshold": "0xf4240",
+                    "create_validator_enabled": false
+                }
+            }
+        });
+        #[cfg(feature = "pq")]
+        {
+            doc["validators"][0]["pq_root_key"] =
+                serde_json::json!(format!("0x{}", "ab".repeat(48)));
+            doc["pq"] = serde_json::json!({
+                "h_batch": 10,
+                "consensus_schedule": [[0, "shake192f"]]
+            });
+        }
+        doc
+    }
+
     #[test]
     fn pins_v1_defaults_golden_hash() {
         let g = Genesis::from_bytes(minimal_json().as_bytes()).unwrap();
@@ -1428,35 +1522,189 @@ mod tests {
             hex::encode(g.hash()),
             "51aba978553a5e80004538a99b58e8f012792d956e06e3e0917d3e893769bd66"
         );
+        let full = Genesis::from_bytes(&serde_json::to_vec(&full_fixture()).unwrap()).unwrap();
+        #[cfg(not(feature = "pq"))]
+        assert_eq!(
+            hex::encode(full.hash()),
+            "deafbef81de93a514549862750001c24364721ba63b67f17c32e484050e420fc"
+        );
+        #[cfg(feature = "pq")]
+        assert_eq!(
+            hex::encode(full.hash()),
+            "562759046a8ea5775e2d17b7dfc3c95f36b0124b25fa526af2880655432bbe53"
+        );
     }
 
     #[test]
     fn hash_changes_for_each_field() {
-        let base_val: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        let base_val = full_fixture();
         let base_hash = Genesis::from_bytes(&serde_json::to_vec(&base_val).unwrap())
             .unwrap()
             .hash();
-        let mutations: [fn(&mut serde_json::Value); 7] = [
-            |v| v["chain_id"] = serde_json::json!("axion-test-2"),
-            |v| v["evm_chain_id"] = serde_json::json!(1329),
-            |v| v["genesis_time"] = serde_json::json!("2026-01-01T00:00:01Z"),
-            |v| v["initial_height"] = serde_json::json!(2),
-            |v| v["block_gas_limit"] = serde_json::json!(99_999_999),
-            |v| v["epoch"]["max_gas"] = serde_json::json!(99_999_999),
-            |v| {
+        type Mutation = (&'static str, fn(&mut serde_json::Value));
+        #[allow(unused_mut)]
+        let mut mutations: Vec<Mutation> = vec![
+            ("chain_id", |v| {
+                v["chain_id"] = serde_json::json!("axion-full-2")
+            }),
+            ("evm_chain_id", |v| {
+                v["evm_chain_id"] = serde_json::json!(1329)
+            }),
+            ("genesis_time", |v| {
+                v["genesis_time"] = serde_json::json!("2026-01-01T00:00:01Z")
+            }),
+            ("initial_height", |v| {
+                v["initial_height"] = serde_json::json!(2)
+            }),
+            ("block_gas_limit", |v| {
+                v["block_gas_limit"] = serde_json::json!(99_999_999)
+            }),
+            ("epoch.epoch_length", |v| {
+                v["epoch"]["epoch_length"] = serde_json::json!(108_001)
+            }),
+            ("epoch.view_timeout_ns", |v| {
+                v["epoch"]["view_timeout_ns"] = serde_json::json!(1_600_000_000)
+            }),
+            ("epoch.road_interval_ns", |v| {
+                v["epoch"]["road_interval_ns"] = serde_json::json!(160_000_000)
+            }),
+            ("epoch.lane_range_cap", |v| {
+                v["epoch"]["lane_range_cap"] = serde_json::json!(11)
+            }),
+            ("epoch.lane_buffer_cap", |v| {
+                v["epoch"]["lane_buffer_cap"] = serde_json::json!(41)
+            }),
+            ("epoch.max_gas", |v| {
+                v["epoch"]["max_gas"] = serde_json::json!(99_999_999)
+            }),
+            ("epoch.max_gas_wanted", |v| {
+                v["epoch"]["max_gas_wanted"] = serde_json::json!(99_999_999)
+            }),
+            ("epoch.max_txs", |v| {
+                v["epoch"]["max_txs"] = serde_json::json!(1_999)
+            }),
+            ("validators.validator_key", |v| {
+                v["validators"][0]["validator_key"] = serde_json::json!(
+                    "0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+                );
+            }),
+            ("validators.evm_voter", |v| {
+                v["validators"][0]["evm_voter"] =
+                    serde_json::json!("0x0000000000000000000000000000000000000002");
+            }),
+            ("validators.evm_stake.operator", |v| {
+                v["validators"][0]["evm_stake"]["operator"] =
+                    serde_json::json!("0x0000000000000000000000000000000000000002");
+            }),
+            ("validators.evm_stake.self_delegation", |v| {
+                v["validators"][0]["evm_stake"]["self_delegation"] =
+                    serde_json::json!("0x1bc16d674ec80000");
+            }),
+            ("validators.evm_stake.min_self_delegation", |v| {
+                v["validators"][0]["evm_stake"]["min_self_delegation"] = serde_json::json!("0x2");
+            }),
+            ("evm_alloc.balance", |v| {
                 v["evm_alloc"]["0x0000000000000000000000000000000000000001"]["balance"] =
-                    serde_json::json!("0xde0b6b3a7640001")
-            },
+                    serde_json::json!("0xde0b6b3a7640001");
+            }),
+            ("evm_alloc.nonce", |v| {
+                v["evm_alloc"]["0x0000000000000000000000000000000000000001"]["nonce"] =
+                    serde_json::json!(2);
+            }),
+            ("evm_alloc.code", |v| {
+                v["evm_alloc"]["0x0000000000000000000000000000000000000001"]["code"] =
+                    serde_json::json!("0x6001");
+            }),
+            ("evm_alloc.storage", |v| {
+                v["evm_alloc"]["0x0000000000000000000000000000000000000001"]["storage"]
+                    ["0x0000000000000000000000000000000000000000000000000000000000000001"] = serde_json::json!(
+                    "0x0000000000000000000000000000000000000000000000000000000000000003"
+                );
+            }),
+            ("evm_governance.voting_period_ns", |v| {
+                v["evm_governance"]["params"]["voting_period_ns"] =
+                    serde_json::json!(61_000_000_000_u64);
+            }),
+            ("evm_governance.expedited_voting_period_ns", |v| {
+                v["evm_governance"]["params"]["expedited_voting_period_ns"] =
+                    serde_json::json!(31_000_000_000_u64);
+            }),
+            ("evm_governance.max_deposit_period_ns", |v| {
+                v["evm_governance"]["params"]["max_deposit_period_ns"] =
+                    serde_json::json!(61_000_000_000_u64);
+            }),
+            ("evm_governance.min_deposit", |v| {
+                v["evm_governance"]["params"]["min_deposit"] = serde_json::json!("0x1d1a94a2000");
+            }),
+            ("evm_governance.min_expedited_deposit", |v| {
+                v["evm_governance"]["params"]["min_expedited_deposit"] =
+                    serde_json::json!("0x3a352944000");
+            }),
+            ("evm_governance.quorum", |v| {
+                v["evm_governance"]["params"]["quorum"] =
+                    serde_json::json!(335_000_000_000_000_000_u64);
+            }),
+            ("evm_governance.threshold", |v| {
+                v["evm_governance"]["params"]["threshold"] =
+                    serde_json::json!(501_000_000_000_000_000_u64);
+            }),
+            ("evm_governance.veto_threshold", |v| {
+                v["evm_governance"]["params"]["veto_threshold"] =
+                    serde_json::json!(335_000_000_000_000_000_u64);
+            }),
+            ("evm_governance.expedited_quorum", |v| {
+                v["evm_governance"]["params"]["expedited_quorum"] =
+                    serde_json::json!(401_000_000_000_000_000_u64);
+            }),
+            ("evm_governance.expedited_threshold", |v| {
+                v["evm_governance"]["params"]["expedited_threshold"] =
+                    serde_json::json!(668_000_000_000_000_000_u64);
+            }),
+            ("evm_governance.starting_proposal_id", |v| {
+                v["evm_governance"]["starting_proposal_id"] = serde_json::json!(2);
+            }),
+            ("evm_governance.applied_upgrades", |v| {
+                v["evm_governance"]["applied_upgrades"] = serde_json::json!(["v6.0.0", "v6.1.0"]);
+            }),
+            ("evm_staking.unbonding_time_ns", |v| {
+                v["evm_staking"]["params"]["unbonding_time_ns"] =
+                    serde_json::json!(1_814_400_000_000_001_u64);
+            }),
+            ("evm_staking.max_validators", |v| {
+                v["evm_staking"]["params"]["max_validators"] = serde_json::json!(36);
+            }),
+            ("evm_staking.max_entries", |v| {
+                v["evm_staking"]["params"]["max_entries"] = serde_json::json!(8);
+            }),
+            ("evm_staking.max_voting_power_ratio", |v| {
+                v["evm_staking"]["params"]["max_voting_power_ratio"] =
+                    serde_json::json!("0x2c68af0bb140001");
+            }),
+            ("evm_staking.max_voting_power_enforcement_threshold", |v| {
+                v["evm_staking"]["params"]["max_voting_power_enforcement_threshold"] =
+                    serde_json::json!("0xf4241");
+            }),
+            ("evm_staking.create_validator_enabled", |v| {
+                v["evm_staking"]["params"]["create_validator_enabled"] = serde_json::json!(true);
+            }),
         ];
-        for (i, mutate) in mutations.iter().enumerate() {
+        #[cfg(feature = "pq")]
+        {
+            mutations.push(("validators.pq_root_key", |v| {
+                v["validators"][0]["pq_root_key"] =
+                    serde_json::json!(format!("0x{}", "cd".repeat(48)));
+            }));
+            mutations.push(("pq.h_batch", |v| v["pq"]["h_batch"] = serde_json::json!(11)));
+            mutations.push(("pq.consensus_schedule", |v| {
+                v["pq"]["consensus_schedule"] = serde_json::json!([[0, "mldsa65"]]);
+            }));
+        }
+        for (name, mutate) in mutations {
             let mut v = base_val.clone();
             mutate(&mut v);
-            let g = Genesis::from_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
-            assert_ne!(
-                g.hash(),
-                base_hash,
-                "variant {i} did not change genesis hash"
-            );
+            let g = Genesis::from_bytes(&serde_json::to_vec(&v).unwrap())
+                .unwrap_or_else(|e| panic!("mutation {name} failed to parse: {e}"));
+            assert_ne!(g.hash(), base_hash, "mutation {name} did not change hash");
         }
     }
 }

@@ -3,7 +3,7 @@
 use super::commits::road_of;
 use super::peers::{Checked, Connected};
 use super::state::State;
-use super::{kind, lane_id, other, Node};
+use super::{kind, lane_id, lane_of, other, Node};
 use crate::persister::Point;
 use crate::served::{self, Found, Served};
 use crate::stats::Signed;
@@ -172,10 +172,75 @@ impl Node {
         if added {
             self.served_changed.send_modify(|n| *n += 1);
         }
+        if !st.unserved.iter().any(|u| u.full.is_none()) {
+            st.clear_pruned();
+        }
         self.publish_unserved_front(st);
     }
 
-    pub(super) fn queue_committed_road(st: &mut State, index: u64, qc: &CommitQc, missed: u64) {
+    /// Attaches `full` to road `index` in `unserved` and fills any blocks
+    /// already held in memory from recent lane prunes or active lanes.
+    pub(super) fn keep_full_commit_qc(&self, st: &mut State, index: u64, full: FullCommitQc) {
+        let Some(pos) = st
+            .unserved
+            .iter()
+            .position(|u| u.index == index && u.full.is_none())
+        else {
+            return;
+        };
+        let mut found = Vec::new();
+        for (offset, h) in full.headers.iter().enumerate() {
+            if st.unserved[pos]
+                .blocks
+                .get(offset)
+                .is_some_and(Option::is_some)
+            {
+                continue;
+            }
+            let Ok(want) = block_header_hash(h) else {
+                continue;
+            };
+            let block = st.take_pruned(&want).or_else(|| {
+                let lane = lane_of(h)?;
+                let n = h.block_number?;
+                st.lanes
+                    .block(&lane, n)
+                    .and_then(|b| b.msg.clone())
+                    .filter(|b| {
+                        b.header
+                            .as_ref()
+                            .is_some_and(|bh| block_header_hash(bh).ok() == Some(want))
+                    })
+            });
+            if let Some(b) = block {
+                found.push((offset, b));
+            }
+        }
+        let u = &mut st.unserved[pos];
+        u.blocks.resize(full.headers.len(), None);
+        for (offset, b) in found {
+            let size = b.encoded_len();
+            if let Some(old) = u.blocks[offset].replace(b) {
+                st.unserved_bytes -= old.encoded_len();
+            }
+            st.unserved_bytes += size;
+        }
+        u.full = Some(full);
+        let needs_blocks = !u.complete();
+        st.trim_pruned();
+        self.serve_known(st);
+        if needs_blocks {
+            self.fill_changed.send_modify(|n| *n += 1);
+        }
+    }
+
+    pub(super) fn queue_committed_road(
+        &self,
+        st: &mut State,
+        index: u64,
+        qc: &CommitQc,
+        missed: u64,
+    ) {
         let missed = missed.max(index.saturating_sub(MAX_UNSERVED as u64));
         st.unserved.extend((missed..index).map(|index| Unserved {
             index,
@@ -183,11 +248,16 @@ impl Node {
             blocks: Vec::new(),
         }));
         let road = served_road(st, &st.epoch, index, qc);
+        let incomplete = missed < index || !road.complete();
         if !road.complete() {
             tracing::debug!(target: "seth_validator::node", road = index, "waits for a lane block from another member");
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
+        st.trim_pruned();
+        if incomplete {
+            self.fill_changed.send_modify(|n| *n += 1);
+        }
     }
 
     /// Queues the roads of the commits log after the last one `served` holds,
@@ -200,6 +270,7 @@ impl Node {
         let next = self.lock_served().next().unwrap_or(first);
         let from = next.max((last + 1).saturating_sub(MAX_UNSERVED as u64));
         let mut epoch: Option<Epoch> = None;
+        let mut incomplete = false;
         for index in from..=last {
             let road = match st.qcs.iter().find(|q| road_of(q) == Some(index)) {
                 Some(qc) => {
@@ -214,10 +285,15 @@ impl Node {
                     blocks: Vec::new(),
                 },
             };
+            incomplete |= !road.complete();
             st.unserved_bytes += road.bytes();
             st.unserved.push_back(road);
         }
+        st.trim_pruned();
         self.serve_known(st);
+        if incomplete {
+            self.fill_changed.send_modify(|n| *n += 1);
+        }
     }
 }
 

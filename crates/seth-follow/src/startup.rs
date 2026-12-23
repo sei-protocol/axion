@@ -313,6 +313,7 @@ fn open_chain(
         state: FlatState::new(),
         tip: Tip::default(),
         head: None,
+        head_gas_limited: std::collections::HashSet::new(),
         next: first_road,
         started: first_road,
         hashes,

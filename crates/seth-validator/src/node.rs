@@ -27,6 +27,7 @@ use seth_wal::Log;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Error, Result};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -52,6 +53,13 @@ pub use serving::{serve, serve_node, serve_with_transport};
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
 const KEEP_QCS: usize = 256;
+/// Default transaction byte cap for a single road proposal (0 = uncapped).
+/// Under `pq`, matches the SIP-5 `MaxPQAuthBytesPerBlock` genesis budget (64 MiB)
+/// so a road proposal cannot overflow the per-block authorization byte limit.
+#[cfg(feature = "pq")]
+const DEFAULT_MAX_ROAD_BYTES: u64 = 64 << 20;
+#[cfg(not(feature = "pq"))]
+const DEFAULT_MAX_ROAD_BYTES: u64 = 0;
 
 pub struct Config {
     pub seed: [u8; 32],
@@ -103,6 +111,8 @@ pub struct Node {
     view_timeout: Duration,
     lane_votes_to_owner: bool,
     tick: Duration,
+    max_road_gas: u64,
+    max_road_bytes: AtomicU64,
     /// The tick loop and peer tasks both take this lock to make decisions.
     /// Only the persister releases outbound consensus messages after syncing.
     state: Mutex<State>,
@@ -131,6 +141,9 @@ pub struct Node {
     /// so that tasks fetching its missing blocks take the lock only once it
     /// moves.
     unserved_front: watch::Sender<Option<(u64, bool)>>,
+    /// Bumped whenever unclaimed catch-up work becomes available in
+    /// `State::unserved`.
+    fill_changed: watch::Sender<u64>,
     /// Consensus's current view, so that a peer's proposal for it has its
     /// signatures checked before the lock is taken.
     view: watch::Sender<Option<View>>,
@@ -261,6 +274,11 @@ impl Node {
             unserved: VecDeque::new(),
             unserved_bytes: 0,
             max_unserved_bytes: cfg.served_bytes,
+            pruned_blocks: HashMap::new(),
+            pruned_order: VecDeque::new(),
+            pruned_bytes: 0,
+            fill_qcs: HashSet::new(),
+            fill_blocks: HashSet::new(),
             lane_votes: Vec::new(),
             unsettled: VecDeque::new(),
             overdue: HashSet::new(),
@@ -297,6 +315,8 @@ impl Node {
             view_timeout: cfg.view_timeout,
             lane_votes_to_owner: cfg.lane_votes_to_owner,
             tick: cfg.tick,
+            max_road_gas: cfg.limits.gas_estimated,
+            max_road_bytes: AtomicU64::new(DEFAULT_MAX_ROAD_BYTES),
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
@@ -306,6 +326,7 @@ impl Node {
             kept_qcs: watch::channel(kept_qcs).0,
             own_lane: watch::channel((None, None)).0,
             unserved_front: watch::channel(None).0,
+            fill_changed: watch::channel(0).0,
             view: watch::channel(None).0,
             out,
             persister,
@@ -329,6 +350,12 @@ impl Node {
         }
         node.keep_app_qcs(&node.lock(), None);
         Ok(node)
+    }
+
+    /// Sets the maximum transaction bytes packed into a single road proposal
+    /// (`0` disables the byte cap).
+    pub fn set_max_road_bytes(&self, bytes: u64) {
+        self.max_road_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// The road being decided.
@@ -488,14 +515,17 @@ impl Node {
     }
 
     /// Records an executed road using fallible reads from its state, where
-    /// `pays` tells whether a sender's balance covers a cost.
+    /// `pays` tells whether a sender's balance covers a cost and `gas_limited`
+    /// tells whether `(sender, nonce)` was refused for hitting the road gas limit.
     pub fn try_executed<E>(
         &self,
         road: u64,
         nonce: impl Fn(&[u8; 20]) -> std::result::Result<u64, E>,
         pays: impl Fn(&[u8; 20], &[u8; 32]) -> std::result::Result<bool, E>,
+        gas_limited: impl Fn(&[u8; 20], u64) -> bool,
     ) -> std::result::Result<(), E> {
-        self.lock_mempool().try_executed(road, nonce, pays)
+        self.lock_mempool()
+            .try_executed(road, nonce, pays, gas_limited)
     }
 
     /// Syncs every AppQC this member has kept to disk, returning the first

@@ -2105,6 +2105,343 @@ async fn a_member_fills_a_road_from_peers_holding_parts_of_it() {
     until_served(&member, index, &want).await;
 }
 
+/// Skipping over a road via CommitQC keeps the pushed lane blocks already
+/// pruned from memory so filling its FullCommitQC requires zero GET_BLOCK RPCs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skipped_road_keeps_its_pushed_lane_blocks_without_fetching() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (index, _full, want) = served_road_of(&peer, 2).await;
+    let next_full = serve::Data::full_commit_qc(&*peer, index + 1)
+        .await
+        .unwrap();
+    let next_blocks: Vec<_> = {
+        let s = peer.lock_served();
+        (0..next_full.headers.len() as u64)
+            .map(|o| s.block_now(index + 1, o))
+            .collect()
+    };
+    let next_qc = next_full.qc.clone().unwrap();
+
+    // Open member 3, populate its lanes with the pushed blocks of `index` and
+    // `index + 1`, then commit `index + 1` directly so `index` is queued as a
+    // skipped road (`full: None`) and `prune_finalised_lanes` prunes `index`'s blocks.
+    let member = net.open(3);
+    // Advance commits next to `index` so `append_commit(index + 1)` marks `index` missed.
+    if index > 0 {
+        let prev = serve::Data::full_commit_qc(&*peer, index - 1)
+            .await
+            .unwrap();
+        let mut st = member.lock();
+        member.committed(&mut st, prev.qc.unwrap()).unwrap();
+        st.unserved.clear();
+        st.unserved_bytes = 0;
+    }
+    {
+        let mut st = member.lock();
+        for b in want.iter().chain(next_blocks.iter()).flatten() {
+            let h = b.header.as_ref().unwrap();
+            let lane = lane_of(h).unwrap();
+            let seed = net
+                .seeds
+                .iter()
+                .find(|s| ed25519::public(s) == lane)
+                .unwrap();
+            let signed = SignedBlock {
+                msg: Some(b.clone()),
+                sig: crate::signature(0, seed, &seth_p2p::autobahn::lane_proposal_hash(b, None)),
+                epoch_index: None,
+            };
+            assert_eq!(st.lanes.push(signed).unwrap(), crate::lanes::Pushed::Added);
+        }
+        member.committed(&mut st, next_qc).unwrap();
+        assert!(st
+            .unserved
+            .iter()
+            .any(|u| u.index == index && u.full.is_none()));
+    }
+
+    let (mux, _tasks) = dial(member.key, peer).await;
+    let m = member.clone();
+    let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
+    until_served(&member, index, &want).await;
+    assert_eq!(
+        member.stats.fetches.load(Relaxed),
+        0,
+        "skipped road re-fetched blocks already received by push"
+    );
+    assert!(member.lock().pruned_blocks.is_empty());
+}
+
+/// Multi-peer fill_from with injected cross-region RTT (80 ms) deduplicates
+/// block fetches across peers and fetches blocks in parallel rather than
+/// repeating every block sequentially on every peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() {
+    use seth_p2p::autobahn::{GetBlockReq, GetBlockResp};
+    use seth_p2p::giga::GET_BLOCK;
+
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (index, full, want) = served_road_of(&peer, 3).await;
+
+    let member = net.open(3);
+    wait_with(&member, index, &full, &want, |_| false);
+
+    let rtt = Duration::from_millis(80);
+    let mut _tasks = Vec::new();
+    for _ in 0..3 {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let (c, s) = (client.clone(), server.clone());
+        _tasks.push(tokio::spawn(async move {
+            drop(c.run(x.reader, x.writer).await)
+        }));
+        _tasks.push(tokio::spawn(async move {
+            drop(s.run(y.reader, y.writer).await)
+        }));
+        let blocks = want.clone();
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = GET_BLOCK.serve(&server).await {
+                let blocks = blocks.clone();
+                tokio::spawn(async move {
+                    let Ok(req) = stream.recv_msg::<GetBlockReq>().await else {
+                        return;
+                    };
+                    tokio::time::sleep(rtt).await;
+                    let offset = req.pos.and_then(|p| p.offset).unwrap_or(0) as usize;
+                    let block = blocks.get(offset).and_then(Clone::clone);
+                    let _ = stream.send_msg(&GetBlockResp { block }).await;
+                });
+            }
+        }));
+        let m = member.clone();
+        _tasks.push(tokio::spawn(
+            async move { drop(m.fill_from(&client).await) },
+        ));
+    }
+
+    let started = Instant::now();
+    until_served(&member, index, &want).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        member.stats.fetches.load(Relaxed),
+        want.len() as u64,
+        "each missing block should be fetched once across all peers"
+    );
+    // Sequential fetching would take at least `want.len() * rtt` (>= 240 ms);
+    // parallel sharded fetching completes in ~1 RTT (~80 ms).
+    assert!(
+        elapsed < rtt * (want.len() as u32),
+        "expected parallel catch-up faster than sequential ({elapsed:?} vs {:?})",
+        rtt * (want.len() as u32)
+    );
+}
+
+/// A peer that keeps streaming genuine older FullCommitQCs must not hold the
+/// exclusive `fill_qcs` claim indefinitely; the claim is released as a miss so
+/// another peer can serve the wanted road.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_qcs_from_releases_claim_on_older_qc() {
+    use seth_p2p::autobahn::{GetBlockReq, GetBlockResp, StreamQcsReq};
+    use seth_p2p::giga::{GET_BLOCK, STREAM_FULL_COMMIT_QCS};
+
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (older_idx, older_full, _) = served_road_of(&peer, 1).await;
+    let index = older_idx + 2;
+    let full = loop {
+        if let Ok(qc) = serve::Data::full_commit_qc(&*peer, index).await {
+            break qc;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let want: Vec<_> = {
+        let s = peer.lock_served();
+        (0..full.headers.len() as u64)
+            .map(|o| s.block_now(index, o))
+            .collect()
+    };
+    assert!(index > older_idx);
+
+    let member = net.open(3);
+    {
+        let mut st = member.lock();
+        st.unserved.push_back(Unserved {
+            index,
+            full: None,
+            blocks: Vec::new(),
+        });
+        st.synced = index + 1;
+        member.publish_unserved_front(&st);
+    }
+
+    let mut _tasks = Vec::new();
+    let claimed = Arc::new(tokio::sync::Notify::new());
+    // Stalling peer: streams a genuine older FullCommitQC repeatedly.
+    {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let (c, s) = (client.clone(), server.clone());
+        _tasks.push(tokio::spawn(async move {
+            drop(c.run(x.reader, x.writer).await)
+        }));
+        _tasks.push(tokio::spawn(async move {
+            drop(s.run(y.reader, y.writer).await)
+        }));
+        let claimed = claimed.clone();
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = STREAM_FULL_COMMIT_QCS.serve(&server).await {
+                let older = older_full.clone();
+                let claimed = claimed.clone();
+                tokio::spawn(async move {
+                    let Ok(_) = stream.recv_msg::<StreamQcsReq>().await else {
+                        return;
+                    };
+                    claimed.notify_one();
+                    for _ in 0..100 {
+                        if stream.send_msg(&older).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        }));
+        let m = member.clone();
+        _tasks.push(tokio::spawn(
+            async move { drop(m.fill_from(&client).await) },
+        ));
+    }
+
+    // Wait until the stalling peer has received the StreamQcsReq and holds the claim.
+    claimed.notified().await;
+
+    // Healthy peer: serves the wanted FullCommitQC and its lane blocks.
+    {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let (c, s) = (client.clone(), server.clone());
+        _tasks.push(tokio::spawn(async move {
+            drop(c.run(x.reader, x.writer).await)
+        }));
+        _tasks.push(tokio::spawn(async move {
+            drop(s.run(y.reader, y.writer).await)
+        }));
+        let full_qc = full.clone();
+        let s_qc = server.clone();
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = STREAM_FULL_COMMIT_QCS.serve(&s_qc).await {
+                let full_qc = full_qc.clone();
+                tokio::spawn(async move {
+                    let Ok(_) = stream.recv_msg::<StreamQcsReq>().await else {
+                        return;
+                    };
+                    let _ = stream.send_msg(&full_qc).await;
+                });
+            }
+        }));
+        let blocks = want.clone();
+        _tasks.push(tokio::spawn(async move {
+            while let Ok(stream) = GET_BLOCK.serve(&server).await {
+                let blocks = blocks.clone();
+                tokio::spawn(async move {
+                    let Ok(req) = stream.recv_msg::<GetBlockReq>().await else {
+                        return;
+                    };
+                    let offset = req.pos.and_then(|p| p.offset).unwrap_or(0) as usize;
+                    let block = blocks.get(offset).and_then(Clone::clone);
+                    let _ = stream.send_msg(&GetBlockResp { block }).await;
+                });
+            }
+        }));
+        let m = member.clone();
+        _tasks.push(tokio::spawn(
+            async move { drop(m.fill_from(&client).await) },
+        ));
+    }
+
+    until_served(&member, index, &want).await;
+}
+
+/// Filling a single missing block does not wake every peer task via
+/// `fill_changed`, avoiding a lock-contending scan per block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_block_does_not_wake_fill_changed() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let up = start(&net, 0..3).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+    let peer = up[0].0.clone();
+    let (index, full, want) = served_road_of(&peer, 3).await;
+
+    let member = net.open(3);
+    wait_with(&member, index, &full, &want, |_| false);
+    let before = *member.fill_changed.borrow();
+    let first = want[0].clone().expect("road holds at least one block");
+    member.keep_block(index, full.headers.len(), 0, first);
+    assert_eq!(
+        *member.fill_changed.borrow(),
+        before,
+        "keep_block should not wake waiting fill_from tasks"
+    );
+}
+
+/// `pruned_blocks` and `unserved` share the single `max_unserved_bytes` budget.
+#[test]
+fn pruned_blocks_share_max_unserved_bytes_budget() {
+    use prost::Message;
+    use seth_p2p::autobahn::{Block, BlockHeader, Payload};
+
+    let net = Net::new();
+    let member = net.open(0);
+    let make = |n: u64| Block {
+        header: Some(BlockHeader {
+            block_number: Some(n),
+            ..Default::default()
+        }),
+        payload: Some(Payload {
+            txs: vec![vec![n as u8; 64]],
+            ..Default::default()
+        }),
+    };
+    let b0 = make(0);
+    let size = b0.encoded_len();
+    let mut st = member.lock();
+    st.max_unserved_bytes = size * 2;
+    st.keep_pruned([1; 32], b0);
+    st.keep_pruned([2; 32], make(1));
+    assert_eq!(st.pruned_bytes, size * 2);
+
+    st.unserved_bytes = size;
+    st.trim_pruned();
+    assert!(
+        st.unserved_bytes + st.pruned_bytes <= st.max_unserved_bytes,
+        "trim_pruned must keep combined bytes within max_unserved_bytes"
+    );
+    st.keep_pruned([3; 32], make(2));
+    assert!(
+        st.unserved_bytes + st.pruned_bytes <= st.max_unserved_bytes,
+        "keep_pruned must respect remaining budget after unserved_bytes"
+    );
+}
+
 /// A member that stops mid-run and reopens from its records rejoins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_member_rejoins() {
@@ -3092,4 +3429,329 @@ async fn a_member_killed_mid_write_never_equivocates() {
             }
         }
     }
+}
+
+/// Road proposals defer excess lanes when the combined locally known gas of
+/// certified lane blocks would exceed the road gas limit, and deferred lanes
+/// finalise on subsequent roads without starving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn road_proposal_caps_lane_gas_to_road_limit() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let max_road_gas = 100_000;
+    let nodes: Vec<_> = (0..4)
+        .map(|i| {
+            let mut cfg = net.config(i);
+            cfg.limits.gas_estimated = max_road_gas;
+            Node::open(cfg).unwrap()
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        tasks.extend(join(n, &nodes[..i]).await);
+    }
+
+    // Submit one 60k-gas tx to every validator (4 * 60k = 240k > 100k road limit).
+    for (i, n) in nodes.iter().enumerate() {
+        let mut sender = [0u8; 20];
+        sender[0] = (i + 1) as u8;
+        let tx = Tx {
+            raw: vec![(i + 1) as u8; 8],
+            sender,
+            nonce: 0,
+            gas_wanted: 60_000,
+            gas_estimated: 60_000,
+            cost: [0; 32],
+            ..Default::default()
+        };
+        n.submit(tx, 0, U256::ZERO, n.index(), false).unwrap();
+    }
+
+    // Wait until every lane has finalised its block across consecutive roads.
+    let keys: Vec<[u8; 32]> = nodes.iter().map(|n| n.key).collect();
+    let mut finalized_lanes = 0usize;
+    let mut checked_road = 0u64;
+    let mut lane_seen = [false; 4];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while finalized_lanes < 4 {
+            let qc = reach(&nodes[0], checked_road).await;
+            let mut road_gas = 0u64;
+            for (i, key) in keys.iter().enumerate() {
+                if extends(&qc, *key) {
+                    assert!(
+                        !lane_seen[i],
+                        "lane {i} unexpectedly extended twice with one tx"
+                    );
+                    lane_seen[i] = true;
+                    finalized_lanes += 1;
+                    road_gas += 60_000;
+                }
+            }
+            assert!(
+                road_gas <= max_road_gas,
+                "road {checked_road} packed {road_gas} gas, exceeding limit {max_road_gas}"
+            );
+            checked_road += 1;
+        }
+    })
+    .await
+    .expect("all 4 lanes finalise across consecutive roads");
+
+    assert_eq!(finalized_lanes, 4);
+    for t in tasks {
+        t.abort();
+    }
+}
+
+/// Road proposals also defer excess lanes when combined transaction bytes would
+/// exceed `max_road_bytes` (such as the SIP-5 `MaxPQAuthBytesPerBlock` budget),
+/// even when total gas is well below the road gas limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn road_proposal_caps_lane_bytes_to_road_limit() {
+    let _one = COMMITTEE.lock().await;
+    let net = Net::new();
+    let max_road_bytes = 1_000u64;
+    let nodes: Vec<_> = (0..4)
+        .map(|i| {
+            let node = Node::open(net.config(i)).unwrap();
+            node.set_max_road_bytes(max_road_bytes);
+            node
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        tasks.extend(join(n, &nodes[..i]).await);
+    }
+
+    // Submit one 600-byte tx to every validator (4 * 600 = 2400 > 1000 byte limit).
+    for (i, n) in nodes.iter().enumerate() {
+        let mut sender = [0u8; 20];
+        sender[0] = (i + 1) as u8;
+        let tx = Tx {
+            raw: vec![(i + 1) as u8; 600],
+            sender,
+            nonce: 0,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+            cost: [0; 32],
+            ..Default::default()
+        };
+        n.submit(tx, 0, U256::ZERO, n.index(), false).unwrap();
+    }
+
+    let keys: Vec<[u8; 32]> = nodes.iter().map(|n| n.key).collect();
+    let mut finalized_lanes = 0usize;
+    let mut checked_road = 0u64;
+    let mut lane_seen = [false; 4];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while finalized_lanes < 4 {
+            let qc = reach(&nodes[0], checked_road).await;
+            let mut road_bytes = 0u64;
+            for (i, key) in keys.iter().enumerate() {
+                if extends(&qc, *key) {
+                    assert!(
+                        !lane_seen[i],
+                        "lane {i} unexpectedly extended twice with one tx"
+                    );
+                    lane_seen[i] = true;
+                    finalized_lanes += 1;
+                    road_bytes += 600;
+                }
+            }
+            assert!(
+                road_bytes <= max_road_bytes,
+                "road {checked_road} packed {road_bytes} bytes, exceeding limit {max_road_bytes}"
+            );
+            checked_road += 1;
+        }
+    })
+    .await
+    .expect("all 4 lanes finalise across consecutive roads");
+
+    assert_eq!(finalized_lanes, 4);
+    for t in tasks {
+        t.abort();
+    }
+}
+
+/// A single lane with multiple certified pending blocks is trimmed to the
+/// longest prefix that fits the road budget instead of keeping its whole
+/// backlog, and a lane whose blocks are not held locally is deferred.
+#[test]
+fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
+    use seth_p2p::autobahn::{LaneId, LaneQc, LaneVote, Payload, PublicKey};
+
+    let net = Net::new();
+    let node = Node::open(net.config(0)).unwrap();
+    let mut st = node.lock();
+    let lane0 = ed25519::public(&net.seeds[0]);
+    let lane1 = ed25519::public(&net.seeds[1]);
+    let seed0 = &net.seeds[0];
+
+    let mut qcs = HashMap::new();
+    // Lane 0 has two certified blocks of 60k gas each (120k > 100k limit).
+    let mut prev_hash = vec![0u8; 32];
+    for n in 0..2u64 {
+        let payload = Payload {
+            txs: vec![vec![1u8; 600]],
+            created_at: Some(Timestamp {
+                seconds: Some(1),
+                nanos: Some(0),
+            }),
+            total_gas_estimated: Some(60_000),
+            total_gas_wanted: Some(60_000),
+        };
+        let header = BlockHeader {
+            lane_id: Some(LaneId {
+                validator: Some(PublicKey {
+                    ed25519: Some(lane0.to_vec()),
+                }),
+                joined: Some(0),
+            }),
+            block_number: Some(n),
+            parent_hash: Some(prev_hash.clone()),
+            payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
+        };
+        let block = Block {
+            header: Some(header.clone()),
+            payload: Some(payload),
+        };
+        prev_hash = block_header_hash(&header).unwrap().to_vec();
+        let signed = SignedBlock {
+            msg: Some(block.clone()),
+            sig: crate::signature(
+                0,
+                seed0,
+                &seth_p2p::autobahn::lane_proposal_hash(&block, None),
+            ),
+            epoch_index: None,
+        };
+        assert_eq!(st.lanes.push(signed).unwrap(), crate::lanes::Pushed::Added);
+        let qc = LaneQc {
+            vote: Some(LaneVote {
+                header: Some(header),
+                epoch_index: None,
+            }),
+            sigs: Vec::new(),
+        };
+        st.tally.take(lane0, n, &qc);
+        qcs.insert(lane0, qc);
+    }
+
+    // Lane 1 has a QC at block 0, but its block is not held locally.
+    let missing_qc = LaneQc {
+        vote: Some(LaneVote {
+            header: Some(BlockHeader {
+                lane_id: Some(LaneId {
+                    validator: Some(PublicKey {
+                        ed25519: Some(lane1.to_vec()),
+                    }),
+                    joined: Some(0),
+                }),
+                block_number: Some(0),
+                ..Default::default()
+            }),
+            epoch_index: None,
+        }),
+        sigs: Vec::new(),
+    };
+    st.tally.take(lane1, 0, &missing_qc);
+    qcs.insert(lane1, missing_qc);
+
+    super::tick::cap_proposal(&st, &mut qcs, None, 100_000, 1_000);
+    // Lane 0 is trimmed back from block 1 to block 0 (60k gas, 600 bytes).
+    assert_eq!(
+        qcs.get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "multi-block lane should be trimmed to the longest prefix that fits"
+    );
+    // Lane 1 is deferred because its block is missing locally.
+    assert!(
+        !qcs.contains_key(&lane1),
+        "lane with missing local block should be deferred"
+    );
+
+    // Hot (tip-vote) path with no tally QCs: trims the cut to block 0 and
+    // prepends block 1's header so the tip votes still certify block 0.
+    st.tally.qcs.clear();
+    let tip_header = st
+        .lanes
+        .block(&lane0, 1)
+        .unwrap()
+        .msg
+        .as_ref()
+        .unwrap()
+        .header
+        .clone()
+        .unwrap();
+    let tip_qc = LaneQc {
+        vote: Some(LaneVote {
+            header: Some(tip_header.clone()),
+            epoch_index: None,
+        }),
+        sigs: Vec::new(),
+    };
+    let mut hot_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    let mut cuts = HashMap::from([(
+        lane0,
+        crate::tips::Cut {
+            qc: tip_qc.clone(),
+            headers: Vec::new(),
+        },
+    )]);
+    super::tick::cap_proposal(&st, &mut hot_qcs, Some(&mut cuts), 100_000, 1_000);
+    assert_eq!(
+        hot_qcs
+            .get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "hot-mode cut should trim to block 0 without tally QCs"
+    );
+    assert_eq!(
+        cuts.get(&lane0).map(|c| c
+            .headers
+            .iter()
+            .filter_map(|h| h.block_number)
+            .collect::<Vec<_>>()),
+        Some(vec![1]),
+        "trimmed hot-mode cut should prepend block 1 to tip_headers"
+    );
+
+    // Classical path where only the tip (block 1) is certified and two blocks
+    // overflow: fallback must NOT keep the 2-block backlog.
+    let mut uncertified_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    super::tick::cap_proposal(&st, &mut uncertified_qcs, None, 100_000, 1_000);
+    assert!(
+        !uncertified_qcs.contains_key(&lane0),
+        "fallback must not keep a multi-block uncertified backlog"
+    );
+
+    // Single oversized block (60k gas > 50k cap) falls back to block 0 alone
+    // when nothing else fits.
+    let mut oversized_qcs = HashMap::from([(lane0, tip_qc.clone())]);
+    let mut oversized_cuts = HashMap::from([(
+        lane0,
+        crate::tips::Cut {
+            qc: tip_qc,
+            headers: Vec::new(),
+        },
+    )]);
+    super::tick::cap_proposal(
+        &st,
+        &mut oversized_qcs,
+        Some(&mut oversized_cuts),
+        50_000,
+        500,
+    );
+    assert_eq!(
+        oversized_qcs
+            .get(&lane0)
+            .and_then(|qc| qc.header())
+            .and_then(|h| h.block_number),
+        Some(0),
+        "single oversized block fallback should keep only block 0"
+    );
 }

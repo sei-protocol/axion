@@ -13,7 +13,8 @@ use crate::mempool::Mempool;
 use crate::served::Served;
 use crate::stats::LockTimes;
 use crate::tips::Tips;
-use seth_p2p::autobahn::{CommitQc, ConsensusMsg, LaneQc, SignedAppVote};
+use prost::Message;
+use seth_p2p::autobahn::{Block, CommitQc, ConsensusMsg, Hash, LaneQc, SignedAppVote};
 use seth_p2p::giga::LaneVote;
 use seth_p2p::verify::{Committee, Epoch, View};
 use seth_wal::Log;
@@ -74,6 +75,16 @@ pub(super) struct State {
     pub(super) unserved_bytes: usize,
     /// The lane blocks waiting in `unserved` encode to at most this many bytes.
     pub(super) max_unserved_bytes: usize,
+    /// Recently pruned lane blocks kept by header hash while an earlier road
+    /// in `unserved` still lacks its FullCommitQC. Shares `max_unserved_bytes`
+    /// with `unserved_bytes`.
+    pub(super) pruned_blocks: HashMap<Hash, Block>,
+    pub(super) pruned_order: VecDeque<Hash>,
+    pub(super) pruned_bytes: usize,
+    /// Roads whose FullCommitQC is currently being fetched by a peer task.
+    pub(super) fill_qcs: HashSet<u64>,
+    /// `(road, offset)` lane blocks currently being fetched by a peer task.
+    pub(super) fill_blocks: HashSet<(u64, usize)>,
     /// This member's votes for the lane blocks it holds, and the LaneQCs of
     /// its own lane that it sends every member.
     pub(super) lane_votes: Vec<LaneVote>,
@@ -130,6 +141,66 @@ pub(super) struct State {
     pub(super) early_qcs: HashMap<[u8; 32], LaneQc>,
     /// The tip votes of a post-quantum committee.
     pub(super) tips: Tips,
+}
+
+impl State {
+    pub(super) fn keep_pruned(&mut self, hash: Hash, block: Block) {
+        let size = block.encoded_len();
+        if self.unserved_bytes.saturating_add(size) > self.max_unserved_bytes
+            || self.pruned_blocks.contains_key(&hash)
+        {
+            return;
+        }
+        while self
+            .unserved_bytes
+            .saturating_add(self.pruned_bytes)
+            .saturating_add(size)
+            > self.max_unserved_bytes
+        {
+            let Some(oldest) = self.pruned_order.pop_front() else {
+                return;
+            };
+            if let Some(old) = self.pruned_blocks.remove(&oldest) {
+                self.pruned_bytes -= old.encoded_len();
+            }
+        }
+        self.pruned_bytes += size;
+        self.pruned_order.push_back(hash);
+        self.pruned_blocks.insert(hash, block);
+        if self.pruned_order.len() > self.pruned_blocks.len().saturating_mul(2) + 64 {
+            self.pruned_order
+                .retain(|h| self.pruned_blocks.contains_key(h));
+        }
+    }
+
+    pub(super) fn trim_pruned(&mut self) {
+        while self.unserved_bytes.saturating_add(self.pruned_bytes) > self.max_unserved_bytes {
+            let Some(oldest) = self.pruned_order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.pruned_blocks.remove(&oldest) {
+                self.pruned_bytes -= old.encoded_len();
+            }
+        }
+        if self.pruned_blocks.is_empty() {
+            self.pruned_order.clear();
+        }
+    }
+
+    pub(super) fn take_pruned(&mut self, hash: &Hash) -> Option<Block> {
+        let block = self.pruned_blocks.remove(hash)?;
+        self.pruned_bytes -= block.encoded_len();
+        if self.pruned_blocks.is_empty() {
+            self.pruned_order.clear();
+        }
+        Some(block)
+    }
+
+    pub(super) fn clear_pruned(&mut self) {
+        self.pruned_blocks.clear();
+        self.pruned_order.clear();
+        self.pruned_bytes = 0;
+    }
 }
 
 impl Node {

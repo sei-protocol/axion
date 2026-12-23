@@ -1,6 +1,7 @@
 //! Executes, seals, and applies roads in order. Only apply advances the live
 //! head under the chain write lock; saving and recording own disk durability.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,6 +41,8 @@ pub struct Chain {
     pub tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     pub head: Option<Arc<Road>>,
+    /// `(sender, nonce)` pairs refused on `head` because the road hit its gas limit.
+    pub head_gas_limited: HashSet<([u8; 20], u64)>,
     /// Execution has applied through `next - 1`. Confirmation and saves can lag.
     pub next: u64,
     /// The road this run started executing from.
@@ -202,6 +205,7 @@ impl Chain {
         (self.hashes.computed, self.state, self.saves.saved) = (computed, state, next - 1);
         self.published.reset(&self.state, next);
         self.head = store.road(next - 1)?.map(Arc::new);
+        self.head_gas_limited.clear();
         Ok(true)
     }
 
@@ -259,6 +263,15 @@ impl Chain {
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
         METRICS.rejected(&executed.output.rejected);
         METRICS.removed(&executed.removed);
+        self.head_gas_limited.clear();
+        self.head_gas_limited.extend(
+            executed
+                .output
+                .rejected
+                .iter()
+                .filter(|tx| tx.refusal.reason() == Rejection::GasLimitReached)
+                .map(|tx| (tx.sender, tx.nonce)),
+        );
         log_rejected(index, txs.len(), &executed.output, self.network.gas_limit);
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
@@ -336,10 +349,13 @@ impl Chain {
         };
         v.app_vote(head.number, self.tip.app_hash);
         let pays = |sender: &[u8; 20], cost: &[u8; 32]| self.pays(sender, cost);
-        v.try_executed(head.number, |sender| self.state.nonce(sender), pays)
-            .map_err(|error| {
-                Halt::Fatal(format!("reading state for road {}: {error}", head.number))
-            })?;
+        v.try_executed(
+            head.number,
+            |sender| self.state.nonce(sender),
+            pays,
+            |sender, nonce| self.head_gas_limited.contains(&(*sender, nonce)),
+        )
+        .map_err(|error| Halt::Fatal(format!("reading state for road {}: {error}", head.number)))?;
         Ok(())
     }
 

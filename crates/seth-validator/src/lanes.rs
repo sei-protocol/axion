@@ -336,6 +336,18 @@ impl Lanes {
     /// The lane's parent becomes the dropped block `first - 1`, else `parent`,
     /// the header hash of that block if the caller knows it.
     pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Option<Hash>) {
+        self.prune_keeping(validator, first, parent, |_, _| {});
+    }
+
+    /// Like [`Self::prune`], passing each dropped block and its header hash to
+    /// `keep` before discarding it.
+    pub fn prune_keeping(
+        &mut self,
+        validator: &[u8; 32],
+        first: u64,
+        parent: Option<Hash>,
+        mut keep: impl FnMut(Hash, Block),
+    ) {
         let Some(lane) = self.lanes.get_mut(validator) else {
             return;
         };
@@ -344,9 +356,15 @@ impl Lanes {
         }
         let skip = first - lane.first;
         let drop = skip.min(lane.blocks.len() as u64);
-        let last = lane.blocks.drain(..drop as usize).next_back();
+        let mut last = None;
+        for (h, b) in lane.blocks.drain(..drop as usize) {
+            if let Some(msg) = b.msg {
+                keep(h, msg);
+            }
+            last = Some(h);
+        }
         lane.first = first;
-        let dropped = last.filter(|_| drop == skip).map(|(h, _)| h);
+        let dropped = last.filter(|_| drop == skip);
         if let Some(h) = dropped.or(parent) {
             lane.parent_of_first = Some(h);
         } else if skip > 0 {

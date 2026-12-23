@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
-use seth_p2p::autobahn::*;
-use seth_p2p::ed25519;
-use seth_p2p::verify::*;
-use seth_validator::app;
+use axion_p2p::autobahn::*;
+use axion_p2p::ed25519;
+use axion_p2p::verify::*;
+use axion_validator::app;
 
 /// The seeds of the committee members, as `EPOCH` keys them.
 const SEEDS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
@@ -77,7 +77,7 @@ fuzz_target!(|data: &[u8]| {
                     seconds: Some(1_700_000_000),
                     nanos: Some(0),
                 };
-                let view = seth_p2p::verify::View {
+                let view = axion_p2p::verify::View {
                     epoch: 1,
                     index: 100,
                     number: 0,

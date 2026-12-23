@@ -1,0 +1,18 @@
+[package]
+name = "axion-state-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+prost = "=0.13.5"
+rayon.workspace = true
+axion-giga = { path = "../axion-giga" }
+axion-lthash = { path = "../axion-lthash" }
+axion-p2p = { path = "../axion-p2p" }
+axion-state-layout = { path = "../axion-state-layout" }
+zstd = "=0.13.4"
+
+[lints]
+workspace = true

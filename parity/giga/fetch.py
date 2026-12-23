@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetches blocks from a giga-testnet-0 EVM RPC for seth-giga-replay: each
+"""Fetches blocks from a giga-testnet-0 EVM RPC for axion-giga-replay: each
 block with its transactions, receipts and prestate traces, one file per block.
 
 usage: fetch.py <rpc url> <first block> <last block> <out dir>

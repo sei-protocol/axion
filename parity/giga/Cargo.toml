@@ -1,5 +1,5 @@
 [package]
-name = "seth-giga-replay"
+name = "axion-giga-replay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,12 +9,12 @@ alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 serde_json.workspace = true
-seth-blockstm = { path = "../../crates/seth-blockstm" }
-seth-conformance = { path = "../../crates/seth-conformance" }
-seth-engine = { path = "../../crates/seth-engine" }
-seth-flat-state = { path = "../../crates/seth-flat-state" }
-seth-giga = { path = "../../crates/seth-giga" }
-seth-state-layout = { path = "../../crates/seth-state-layout" }
+axion-blockstm = { path = "../../crates/axion-blockstm" }
+axion-conformance = { path = "../../crates/axion-conformance" }
+axion-engine = { path = "../../crates/axion-engine" }
+axion-flat-state = { path = "../../crates/axion-flat-state" }
+axion-giga = { path = "../../crates/axion-giga" }
+axion-state-layout = { path = "../../crates/axion-state-layout" }
 
 [lints]
 workspace = true

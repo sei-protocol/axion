@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use seth_state_layout::snapshot::{Manifest, RowReader};
+use axion_state_layout::snapshot::{Manifest, RowReader};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&which, data)) = data.split_first() else {

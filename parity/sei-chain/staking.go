@@ -39,23 +39,20 @@ func sei(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), seiWei) }
 func hexAmount(v *big.Int) hexutil.U256 { return hexutil.U256(*uint256.MustFromBig(v)) }
 
 // loadAutobahn reads an autobahn.json as a node does before it starts.
-func loadAutobahn(text string) (*config.AutobahnFileConfig, error) {
-	var fc config.AutobahnFileConfig
+func loadAutobahn(text string) (*autobahnFile, error) {
+	var fc autobahnFile
 	if err := json.Unmarshal([]byte(text), &fc); err != nil {
 		return nil, err
 	}
-	if err := fc.Validate(); err != nil {
+	if err := validateAutobahn(&fc); err != nil {
 		return nil, err
-	}
-	if missingAlloc(&fc) {
-		return nil, errors.New("autobahn config sets no evm_alloc")
 	}
 	return &fc, nil
 }
 
 // customPrecompiles builds the fixture registry with equal voter weights
 // and staking when fc sets evm_staking.
-func customPrecompiles(fc *config.AutobahnFileConfig) (precompiles.Registry, error) {
+func customPrecompiles(fc *autobahnFile) (precompiles.Registry, error) {
 	governance, ok := fc.EVMGovernance.Get()
 	if !ok {
 		return nil, errors.New("no evm_governance")
@@ -86,7 +83,7 @@ func customPrecompiles(fc *config.AutobahnFileConfig) (precompiles.Registry, err
 }
 
 // stakingGenesis is sei-tendermint/node's evmOnlyStakingGenesis.
-func stakingGenesis(fc *config.AutobahnFileConfig) (utils.Option[staking.Genesis], error) {
+func stakingGenesis(fc *autobahnFile) (utils.Option[staking.Genesis], error) {
 	stakingConfig, ok := fc.EVMStaking.Get()
 	if !ok {
 		return utils.None[staking.Genesis](), nil
@@ -144,16 +141,14 @@ func newStakingAccount(name string) stakingAccount {
 // stakingConfig returns an autobahn.json with evm_governance and evm_staking,
 // one validator per operator staking stakes[i] SEI, and an evm_alloc paying
 // each operator its stake and 5 SEI more, and each of funded 1000 SEI.
-func stakingConfig(name string, operators []stakingAccount, stakes []int64, funded []stakingAccount) *config.AutobahnFileConfig {
-	fc := &config.AutobahnFileConfig{
-		MaxTxsPerBlock:     5_000,
-		PersistentStateDir: "/tmp/seth-parity",
+func stakingConfig(name string, operators []stakingAccount, stakes []int64, funded []stakingAccount) *autobahnFile {
+	fc := config.AutobahnFileConfig{
+		PersistentStateDir: "/tmp/axion-parity",
 		DialInterval:       jsonutil.Duration(10 * time.Second),
-		EVMChainID:         chainID,
 		EVMGovernance:      utils.Some(config.EVMGovernance{Params: config.NewEVMGovernanceParams(gov.DefaultParams())}),
 		EVMStaking:         utils.Some(config.EVMStaking{}),
 	}
-	alloc := map[common.Address]config.EVMGenesisAccount{}
+	alloc := map[common.Address]genesisAccount{}
 	for i, op := range operators {
 		host, err := tcp.ParseHostPort(fmt.Sprintf("localhost:%d", 26660+i))
 		if err != nil {
@@ -170,10 +165,10 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 				MinSelfDelegation: hexAmount(sei(1)),
 			}),
 		})
-		alloc[op.addr] = config.EVMGenesisAccount{Balance: utils.Some(hexAmount(sei(stakes[i] + 5)))}
+		alloc[op.addr] = genesisAccount{Balance: utils.Some(hexAmount(sei(stakes[i] + 5)))}
 	}
 	for _, a := range funded {
-		alloc[a.addr] = config.EVMGenesisAccount{Balance: utils.Some(hexAmount(sei(1000)))}
+		alloc[a.addr] = genesisAccount{Balance: utils.Some(hexAmount(sei(1000)))}
 	}
 	if len(operators) > 0 {
 		first := alloc[operators[0].addr]
@@ -181,20 +176,20 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 		alloc[operators[0].addr] = first
 	}
 	// Storage gives an evm_alloc account no nonce, with or without a balance.
-	alloc[storageAccount] = config.EVMGenesisAccount{
+	alloc[storageAccount] = genesisAccount{
 		Balance: utils.Some(hexAmount(sei(1))),
 		Storage: map[common.Hash]common.Hash{common.BigToHash(big.NewInt(0)): common.BigToHash(big.NewInt(9))},
 	}
-	alloc[storageOnlyAccount] = config.EVMGenesisAccount{
+	alloc[storageOnlyAccount] = genesisAccount{
 		Storage: map[common.Hash]common.Hash{
 			common.BigToHash(big.NewInt(0)): common.BigToHash(big.NewInt(11)),
 			common.BigToHash(big.NewInt(3)): {},
 		},
 	}
-	alloc[zeroStorageAccount] = config.EVMGenesisAccount{
+	alloc[zeroStorageAccount] = genesisAccount{
 		Storage: map[common.Hash]common.Hash{common.BigToHash(big.NewInt(2)): {}},
 	}
-	alloc[stakingContract] = config.EVMGenesisAccount{
+	alloc[stakingContract] = genesisAccount{
 		Nonce: 1,
 		Code:  stakingContractCode,
 		Storage: map[common.Hash]common.Hash{
@@ -203,9 +198,8 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 			common.BigToHash(big.NewInt(5)): common.BigToHash(big.NewInt(7)),
 		},
 	}
-	alloc[common.HexToAddress("0xb0b")] = config.EVMGenesisAccount{Nonce: 2, Balance: utils.Some(hexAmount(new(big.Int)))}
-	setAlloc(fc, alloc)
-	return fc
+	alloc[common.HexToAddress("0xb0b")] = genesisAccount{Nonce: 2, Balance: utils.Some(hexAmount(new(big.Int)))}
+	return newAutobahnFile(fc, alloc)
 }
 
 // stakingContract is an evm_alloc account with code, a nonce and storage and
@@ -220,7 +214,7 @@ var (
 
 // marshalAutobahn returns fc as JSON, with each evm_alloc account that sets
 // only a balance written as that balance alone.
-func marshalAutobahn(fc *config.AutobahnFileConfig) []byte {
+func marshalAutobahn(fc *autobahnFile) []byte {
 	raw, err := json.Marshal(fc)
 	if err != nil {
 		panic(err)
@@ -531,7 +525,7 @@ func stakingConfigCases() []tcase {
 
 // protocolAccountInAlloc returns an error when fc's evm_alloc sets a protocol
 // account, which makes a node panic as it builds its executor.
-func protocolAccountInAlloc(fc *config.AutobahnFileConfig) error {
+func protocolAccountInAlloc(fc *autobahnFile) error {
 	alloc := genesisAlloc(fc)
 	for addr := range evmonly.ProtocolAccounts() {
 		if _, ok := alloc[addr]; ok {

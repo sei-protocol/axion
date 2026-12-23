@@ -1,0 +1,792 @@
+//! A Block-STM engine (Gelashvili et al., 2022) for Axion.
+//!
+//! Every transaction runs optimistically on a worker against multi-version
+//! memory and records what it read. Validation re-reads those values in
+//! block order; a transaction whose reads changed runs again. Fee credits
+//! to `COINBASE` are kept as commutative credits, so they conflict only with
+//! transactions that read the coinbase account. The result equals the
+//! [`Sequential`] engine's.
+
+mod codes;
+mod evm2_vm;
+mod memory;
+pub mod metrics;
+mod scheduler;
+
+use rayon::prelude::*;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
+use std::sync::Mutex;
+use std::thread;
+
+use alloy_primitives::{Address, B256, U256};
+use axion_engine::{
+    check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Evm2Sequential,
+    Natives, Outcome, PreState, Refusal, Sequential, StateReadError, TxHandler,
+};
+use axion_evm_tx::DecodedTx;
+use revm::{
+    context::{
+        result::{EVMError, InvalidTransaction},
+        ContextSetters, JournalTr,
+    },
+    handler::Handler,
+    primitives::{StorageKey, StorageValue, KECCAK_EMPTY},
+    state::{AccountInfo, Bytecode, EvmState},
+    Database, ExecuteEvm,
+};
+
+use codes::Codes;
+use memory::{seen, Entry, Location, Memory, Read};
+use metrics::{ConflictKind, RoadOutcome, METRICS};
+use scheduler::{Scheduler, Task};
+
+/// Executions after which a block where most validations fail falls back
+/// to [`Sequential`].
+const CONTENTION_SAMPLE: usize = 64;
+
+/// The Block-STM engine.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockStm {
+    /// Worker threads, by default one per thread of the rayon pool
+    /// [`BlockStm::default`] is called on.
+    pub workers: NonZeroUsize,
+    /// Blocks with fewer transactions run on [`Sequential`].
+    pub min_txs: usize,
+    /// Blocks whose transactions declare less gas than this beyond the
+    /// intrinsic 21,000 each run on [`Sequential`]: their transactions are
+    /// too cheap for parallel execution to pay off.
+    pub min_gas: u64,
+    /// The interpreter transactions run on.
+    pub interpreter: Interpreter,
+}
+
+/// The EVM implementation a [`BlockStm`] runs transactions on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Interpreter {
+    /// revm, falling back to [`Sequential`].
+    #[default]
+    Revm,
+    /// `evm2`, falling back to [`Evm2Sequential`].
+    Evm2,
+}
+
+impl Interpreter {
+    /// The engine blocks run on when Block-STM does not pay off.
+    fn sequential(self) -> &'static dyn Engine {
+        match self {
+            Interpreter::Revm => &Sequential,
+            Interpreter::Evm2 => &Evm2Sequential,
+        }
+    }
+}
+
+impl Default for BlockStm {
+    fn default() -> Self {
+        Self {
+            workers: NonZeroUsize::new(rayon::current_num_threads()).unwrap_or(NonZeroUsize::MIN),
+            min_txs: 64,
+            min_gas: 4_000_000,
+            interpreter: Interpreter::Revm,
+        }
+    }
+}
+
+impl Engine for BlockStm {
+    fn execute(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+    ) -> Result<EngineOutput, EngineError> {
+        if self.interpreter == Interpreter::Revm && env.needs_wide_base_fee() {
+            return Self {
+                interpreter: Interpreter::Evm2,
+                ..*self
+            }
+            .execute(env, txs, state, natives);
+        }
+        match self.speculate(env, txs, state, natives)? {
+            Some(output) => Ok(output),
+            None => self
+                .interpreter
+                .sequential()
+                .execute(env, txs, state, natives),
+        }
+    }
+}
+
+impl BlockStm {
+    /// Runs the block in parallel, or `None` when it needs the sequential
+    /// engine instead.
+    fn speculate(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+    ) -> Result<Option<EngineOutput>, EngineError> {
+        let gas = txs
+            .iter()
+            .map(|tx| tx.gas_limit().saturating_sub(21_000))
+            .fold(0u64, u64::saturating_add);
+        if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
+            METRICS.record_sequential();
+            return Ok(None);
+        }
+        let block = Block {
+            interpreter: self.interpreter,
+            env,
+            natives,
+            txs,
+            memory: Memory::new(state, txs.len(), env.coinbase),
+            scheduler: Scheduler::new(txs.len()),
+            runs: txs.iter().map(|_| Mutex::new(None)).collect(),
+            error: Mutex::new(None),
+            executions: AtomicUsize::new(0),
+            aborts: AtomicUsize::new(0),
+            conflicts: [const { AtomicUsize::new(0) }; ConflictKind::ALL.len()],
+            contended: AtomicBool::new(false),
+        };
+        // A sender's next transaction reads the nonce its previous one writes.
+        let mut last = BTreeMap::new();
+        for (index, tx) in txs.iter().enumerate() {
+            if let Some(previous) = last.insert(tx.sender, index) {
+                block
+                    .memory
+                    .expect_write(previous, Location::Account(Address::from(tx.sender)));
+            }
+        }
+        rayon::scope(|scope| {
+            for _ in 1..self.workers.get() {
+                scope.spawn(|_| block.work());
+            }
+            block.work();
+        });
+        if let Some(error) = block.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(error);
+        }
+        let aborts = block.aborts.load(Relaxed);
+        let conflicts = block.conflicts.each_ref().map(|c| c.load(Relaxed));
+        if block.contended.load(SeqCst) {
+            METRICS.record_attempted(RoadOutcome::Fallback, aborts, conflicts);
+            return Ok(None);
+        }
+        let output = block.finish()?;
+        let outcome = if output.is_some() {
+            RoadOutcome::Parallel
+        } else {
+            RoadOutcome::Fallback
+        };
+        METRICS.record_attempted(outcome, aborts, conflicts);
+        Ok(output)
+    }
+}
+
+/// One execution of one transaction.
+struct Run {
+    outcome: Outcome,
+    reads: Vec<Read>,
+}
+
+impl Run {
+    fn rejected(refusal: Refusal) -> Self {
+        Run {
+            outcome: Outcome::Rejected(refusal),
+            reads: Vec::new(),
+        }
+    }
+}
+
+enum Stop {
+    /// It read a location an unfinished lower transaction is rewriting.
+    Blocked(usize),
+    /// The block needs the sequential engine.
+    Sequential,
+    Fatal(EngineError),
+}
+
+/// Runs transactions of a [`Block`] against its memory.
+trait Worker {
+    /// Runs `tx` against the memory as seen from its position.
+    fn execute(
+        &mut self,
+        block: &Block<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop>;
+}
+
+impl Worker for WorkerEvm<'_> {
+    fn execute(
+        &mut self,
+        block: &Block<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
+        block.execute(self, tx)
+    }
+}
+
+struct Block<'a> {
+    interpreter: Interpreter,
+    env: &'a Env,
+    natives: &'a dyn Natives,
+    txs: &'a [DecodedTx],
+    memory: Memory<'a>,
+    scheduler: Scheduler,
+    runs: Vec<Mutex<Option<Run>>>,
+    error: Mutex<Option<EngineError>>,
+    executions: AtomicUsize,
+    aborts: AtomicUsize,
+    conflicts: [AtomicUsize; ConflictKind::ALL.len()],
+    /// Most transactions conflict, or a case only the sequential engine
+    /// handles came up: the block runs on [`Sequential`] instead.
+    contended: AtomicBool,
+}
+
+impl Block<'_> {
+    fn with_worker<R>(&self, f: impl FnOnce(&mut dyn Worker) -> R) -> R {
+        match self.interpreter {
+            Interpreter::Revm => f(&mut self.evm()),
+            Interpreter::Evm2 => evm2_vm::with_worker(self, f),
+        }
+    }
+
+    fn work(&self) {
+        self.with_worker(|worker| self.run(worker));
+    }
+
+    fn run(&self, worker: &mut dyn Worker) {
+        let mut task = None;
+        let mut idle = 0u32;
+        while !self.scheduler.done() {
+            task = match task {
+                Some(Task::Execute(tx, incarnation)) => self.try_execute(worker, tx, incarnation),
+                Some(Task::Validate(tx, incarnation)) => self.validate(tx, incarnation),
+                None => {
+                    let next = self.scheduler.next_task();
+                    if next.is_some() {
+                        idle = 0;
+                    } else if idle < 128 {
+                        idle += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        thread::yield_now();
+                    }
+                    next
+                }
+            };
+        }
+    }
+
+    fn fail(&self, error: EngineError) {
+        self.error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(error);
+        self.scheduler.halt();
+    }
+
+    fn try_execute(&self, worker: &mut dyn Worker, tx: usize, incarnation: usize) -> Option<Task> {
+        loop {
+            match worker.execute(self, tx) {
+                Ok((run, writes)) => {
+                    self.executions.fetch_add(1, SeqCst);
+                    let wrote_new = self.memory.record(tx, writes);
+                    *self.runs[tx].lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+                    return self.scheduler.finish_execution(tx, incarnation, wrote_new);
+                }
+                Err(Stop::Blocked(blocking)) => {
+                    if self.scheduler.add_dependency(tx, blocking) {
+                        return None;
+                    }
+                }
+                Err(Stop::Sequential) => {
+                    self.contended.store(true, SeqCst);
+                    self.scheduler.halt();
+                    return None;
+                }
+                Err(Stop::Fatal(error)) => {
+                    self.fail(error);
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn validate(&self, tx: usize, incarnation: usize) -> Option<Task> {
+        let check = self.runs[tx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(Ok(Some(None)), |run| {
+                self.memory
+                    .validate(tx, &run.reads)
+                    .map(|conflict| conflict.map(Some))
+            });
+        let conflict = match check {
+            Ok(conflict) => conflict,
+            Err(error) => {
+                self.fail(EngineError::State(error));
+                return None;
+            }
+        };
+        let aborted = conflict.is_some() && self.scheduler.try_validation_abort(tx, incarnation);
+        if aborted {
+            if let Some(Some(kind)) = conflict {
+                self.conflicts[kind as usize].fetch_add(1, Relaxed);
+            }
+            self.memory.estimate(tx);
+            let aborts = self.aborts.fetch_add(1, SeqCst) + 1;
+            let executions = self.executions.load(SeqCst);
+            if executions >= CONTENTION_SAMPLE.min(self.txs.len()) && aborts * 2 > executions {
+                self.contended.store(true, SeqCst);
+                self.scheduler.halt();
+            }
+        }
+        self.scheduler.finish_validation(tx, aborted)
+    }
+
+    /// A revm worker.
+    fn evm(&self) -> WorkerEvm<'_> {
+        let db = MemoryDb {
+            memory: &self.memory,
+            env: self.env,
+            tx: 0,
+            reads: Vec::new(),
+            codes: Codes::default(),
+        };
+        axion_engine::evm(self.env, db, self.natives)
+    }
+
+    fn execute(
+        &self,
+        evm: &mut WorkerEvm<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
+        let decoded = &self.txs[tx];
+        if decoded.gas_limit() > self.env.gas_limit {
+            return Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()));
+        }
+        let db = evm.ctx.journaled_state.db_mut();
+        db.tx = tx;
+        db.reads.clear();
+        evm.precompiles.begin_tx(decoded);
+        evm.ctx.set_tx(tx_env(decoded));
+        // [`Block::writes`] credits the coinbase its tip.
+        let mut handler = TxHandler::<_, EVMError<MemoryError, InvalidTransaction>, _>::new(
+            decoded.surcharge(),
+            false,
+        );
+        let result = handler.run(evm);
+        let state = evm.finalize();
+        let reads = std::mem::take(&mut evm.ctx.journaled_state.db_mut().reads);
+        match result {
+            Ok(result) => {
+                if matches!(
+                    result,
+                    revm::context::result::ExecutionResult::Halt {
+                        reason: revm::context::result::HaltReason::OverflowPayment,
+                        ..
+                    }
+                ) {
+                    // A speculative read can observe a double-counted balance;
+                    // let the sequential engine confirm whether it is real.
+                    return Err(Stop::Sequential);
+                }
+                let fee = self.env.fee(decoded, result.tx_gas_used());
+                if check_balances_conserved(
+                    state.values().filter(|a| a.is_touched()).map(|a| {
+                        let after = if a.is_selfdestructed() {
+                            U256::ZERO
+                        } else {
+                            a.info.balance
+                        };
+                        (a.original_info().balance, after)
+                    }),
+                    fee,
+                )
+                .is_err()
+                {
+                    return Err(Stop::Sequential);
+                }
+                let writes = self.writes(state, fee)?;
+                let run = Run {
+                    outcome: Outcome::Executed(result),
+                    reads,
+                };
+                Ok((run, writes))
+            }
+            Err(EVMError::Database(MemoryError::Blocked(blocking))) => Err(Stop::Blocked(blocking)),
+            Err(EVMError::Database(MemoryError::State(error))) => {
+                Err(Stop::Fatal(EngineError::State(error)))
+            }
+            Err(EVMError::Database(MemoryError::BalanceOverflow)) => Err(Stop::Sequential),
+            Err(EVMError::Transaction(error)) => {
+                let run = Run {
+                    outcome: Outcome::Rejected(Refusal::Invalid(error)),
+                    reads,
+                };
+                Ok((run, Vec::new()))
+            }
+            Err(EVMError::Header(error)) => Err(Stop::Fatal(EVMError::Header(error).into())),
+            Err(EVMError::Custom(error)) => {
+                let error: EngineError = EVMError::Custom(error).into();
+                if matches!(error, EngineError::BalanceOverflow) {
+                    Err(Stop::Sequential)
+                } else {
+                    Err(Stop::Fatal(error))
+                }
+            }
+            Err(EVMError::CustomAny(error)) => Err(Stop::Fatal(EVMError::CustomAny(error).into())),
+        }
+    }
+
+    /// The writes of one transaction, with its `fee` credited to the coinbase.
+    fn writes(&self, state: EvmState, fee: U256) -> Result<Vec<(Location, Entry)>, Stop> {
+        let coinbase = self.env.coinbase;
+        let mut writes = Vec::new();
+        let mut credited = fee.is_zero();
+        for (address, account) in state {
+            if !account.is_touched() {
+                continue;
+            }
+            if account.is_selfdestructed() {
+                if address == coinbase && !credited {
+                    // The sequential engine pays the tip into the destroyed
+                    // account before it is cleared; let it decide.
+                    return Err(Stop::Sequential);
+                }
+                writes.push((Location::Account(address), Entry::Account(None)));
+                writes.push((Location::Reset(address), Entry::Reset));
+                continue;
+            }
+            let created = account.is_created();
+            if created {
+                writes.push((Location::Reset(address), Entry::Reset));
+            }
+            let original = account.original_info();
+            let mut info = account.info;
+            if address == coinbase {
+                info.balance = info.balance.checked_add(fee).ok_or(Stop::Sequential)?;
+                credited = true;
+            }
+            if let Some(code) = new_code(&original, &info) {
+                self.memory.add_code(info.code_hash, code.clone());
+            }
+            if created || address == coinbase || seen(&Some(info.clone())) != seen(&Some(original))
+            {
+                let info = (!info.is_empty()).then_some(info);
+                writes.push((Location::Account(address), Entry::Account(info)));
+            }
+            for (slot, value) in account.storage {
+                if created || value.is_changed() {
+                    writes.push((
+                        Location::Slot(address, slot),
+                        Entry::Slot(value.present_value()),
+                    ));
+                }
+            }
+        }
+        if !credited {
+            writes.push((Location::Account(coinbase), Entry::Credit(fee)));
+        }
+        Ok(writes)
+    }
+
+    /// Applies the block gas pool in order. Transactions from the first one
+    /// that no longer fits are re-run in order on the final prefix. `None`
+    /// if the block needs the sequential engine.
+    fn finish(mut self) -> Result<Option<EngineOutput>, EngineError> {
+        let mut runs = std::mem::take(&mut self.runs)
+            .into_par_iter()
+            .map(|run| {
+                let run = run.into_inner().unwrap_or_else(|e| e.into_inner());
+                run.map(|run| run.outcome)
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(EngineError::Invariant("a transaction never ran"))?;
+        let mut remaining = self.env.gas_limit;
+        let mut cut = None;
+        let mut interrupted = axion_engine::InterruptedBatches::default();
+        for (index, outcome) in runs.iter_mut().enumerate() {
+            if let Some(reason) = interrupted.refusal(&self.txs[index]) {
+                if matches!(outcome, Outcome::Executed(_)) {
+                    cut = Some(index);
+                    break;
+                }
+                *outcome = Outcome::Rejected(reason);
+                continue;
+            }
+            let fits = self.txs[index].gas_limit() <= remaining;
+            match outcome {
+                Outcome::Executed(_) if !fits => {
+                    cut = Some(index);
+                    break;
+                }
+                Outcome::Executed(result) => {
+                    remaining = remaining.saturating_sub(result.tx_gas_used());
+                }
+                // The sequential engine checks the block gas before the nonce
+                // and the balance.
+                Outcome::Rejected(refusal) => {
+                    interrupted.reject(&self.txs[index]);
+                    if !fits {
+                        *refusal = Refusal::GasLimitReached;
+                    }
+                }
+            }
+        }
+        if let Some(cut) = cut {
+            for tx in cut..self.txs.len() {
+                self.memory.record(tx, Vec::new());
+            }
+            let rerun = self.with_worker(|worker| {
+                self.rerun(worker, &mut runs, cut, remaining, &mut interrupted)
+            })?;
+            if !rerun {
+                return Ok(None);
+            }
+        }
+        Ok(Some(EngineOutput {
+            outcomes: runs,
+            changes: self.memory.changes()?,
+        }))
+    }
+
+    /// Re-runs the transactions from `cut` in order, with `remaining` block
+    /// gas. False if the block needs the sequential engine.
+    fn rerun(
+        &self,
+        worker: &mut dyn Worker,
+        runs: &mut [Outcome],
+        cut: usize,
+        mut remaining: u64,
+        interrupted: &mut axion_engine::InterruptedBatches,
+    ) -> Result<bool, EngineError> {
+        for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
+            let run = if let Some(reason) = interrupted.refusal(&self.txs[tx]) {
+                Ok((Run::rejected(reason), Vec::new()))
+            } else if self.txs[tx].gas_limit() > remaining {
+                Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
+            } else {
+                worker.execute(self, tx)
+            };
+            let (run, writes) = match run {
+                Ok(executed) => executed,
+                Err(Stop::Sequential) => return Ok(false),
+                Err(Stop::Blocked(_)) => {
+                    return Err(EngineError::Invariant("blocked after scheduling"))
+                }
+                Err(Stop::Fatal(error)) => return Err(error),
+            };
+            self.memory.record(tx, writes);
+            if let Outcome::Executed(result) = &run.outcome {
+                remaining = remaining.saturating_sub(result.tx_gas_used());
+            } else {
+                interrupted.reject(&self.txs[tx]);
+            }
+            *outcome = run.outcome;
+        }
+        Ok(true)
+    }
+}
+
+/// The code `info` holds when it differs from `original`'s, as after a
+/// creation or an EIP-7702 delegation. Other code is already readable.
+fn new_code<'a>(original: &AccountInfo, info: &'a AccountInfo) -> Option<&'a Bytecode> {
+    info.code
+        .as_ref()
+        .filter(|code| info.code_hash != original.code_hash && !code.is_empty())
+}
+
+#[derive(Debug)]
+enum MemoryError {
+    Blocked(usize),
+    State(StateReadError),
+    BalanceOverflow,
+}
+
+impl fmt::Display for MemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Blocked(tx) => write!(f, "blocked on transaction {tx}"),
+            Self::State(error) => error.fmt(f),
+            Self::BalanceOverflow => f.write_str("balance credit exceeds 2^256 - 1 wei"),
+        }
+    }
+}
+
+impl std::error::Error for MemoryError {}
+
+impl revm::database_interface::DBErrorMarker for MemoryError {}
+
+type WorkerEvm<'a> = axion_engine::NativeEvm<'a, MemoryDb<'a>>;
+
+/// The view of one transaction: memory below its index, plus its reads.
+struct MemoryDb<'a> {
+    memory: &'a Memory<'a>,
+    env: &'a Env,
+    tx: usize,
+    reads: Vec<Read>,
+    /// This worker's code, for the whole block.
+    codes: Codes,
+}
+
+impl Database for MemoryDb<'_> {
+    type Error = MemoryError;
+
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
+        let (mut info, from_pre) = self.memory.account(address, self.tx)?;
+        self.reads.push(Read::Account {
+            address,
+            seen: seen(&info),
+            from_pre,
+        });
+        if let Some(info) = info.as_mut().filter(|info| info.code_hash != KECCAK_EMPTY) {
+            let (memory, hash, code) = (self.memory, info.code_hash, info.code.take());
+            info.code = Some(
+                self.codes
+                    .get(hash, || code.map_or_else(|| memory.code_by_hash(hash), Ok))
+                    .map_err(MemoryError::State)?,
+            );
+        }
+        Ok(info)
+    }
+
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, MemoryError> {
+        let memory = self.memory;
+        self.codes
+            .get(code_hash, || memory.code_by_hash(code_hash))
+            .map_err(MemoryError::State)
+    }
+
+    fn storage(
+        &mut self,
+        address: Address,
+        index: StorageKey,
+    ) -> Result<StorageValue, MemoryError> {
+        let (value, from_pre) = self.memory.storage(address, index, self.tx)?;
+        self.reads.push(Read::Slot {
+            address,
+            slot: index,
+            value,
+            from_pre,
+        });
+        Ok(value)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Result<B256, MemoryError> {
+        let env = self.env;
+        env.block_hash(number, |slot| {
+            self.storage(axion_engine::HISTORY_STORAGE_ADDRESS, slot)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{keccak256, Bytes, Signature, TxKind, B256};
+    use axion_engine::NoNatives;
+    use axion_executor::{decode_block, ChainSpec, FlatState, SpecId};
+    use axion_state_layout::{balance_key, flat};
+    use k256::ecdsa::SigningKey;
+
+    #[test]
+    fn independent_transfers_run_in_parallel_on_both_interpreters() {
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+            h_batch: Some(0),
+        };
+        let keys = (1..=8u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+        let (mut writes, mut raw) = (Vec::new(), Vec::new());
+        for (i, key) in keys.enumerate() {
+            let point = key.verifying_key().to_encoded_point(false);
+            let sender = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
+            writes.push(flat::Write {
+                key: balance_key(&sender.into()).to_vec(),
+                value: Some(U256::from(10u64.pow(18)).to_be_bytes::<32>().to_vec()),
+            });
+            let tx = TxEip1559 {
+                chain_id: chain.chain_id,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 8,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x90 + i as u8)),
+                value: U256::from(1),
+                ..Default::default()
+            };
+            let (sig, recid) = key
+                .sign_prehash_recoverable(tx.signature_hash().as_slice())
+                .expect("signature");
+            let signature = Signature::from_bytes_and_parity(&sig.to_bytes(), recid.is_y_odd());
+            let mut encoded = Vec::new();
+            TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut encoded);
+            raw.push(encoded);
+        }
+        let mut state = FlatState::new();
+        state.apply(0, &writes).expect("pre-state");
+        let txs = decode_block(&raw, &chain).expect("decode");
+        let env = Env {
+            chain_id: chain.chain_id,
+            spec: chain.spec,
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            coinbase: Address::repeat_byte(0xcb),
+            base_fee: U256::from(7),
+            prevrandao: B256::repeat_byte(1),
+            parent_hash: B256::repeat_byte(2),
+            epoch: None,
+            closing_epoch: None,
+        };
+        for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+            let engine = BlockStm {
+                workers: NonZeroUsize::new(4).expect("workers"),
+                min_txs: 0,
+                min_gas: 0,
+                interpreter,
+            };
+            let parallel = engine
+                .speculate(&env, &txs, &state, &NoNatives)
+                .expect("execute")
+                .unwrap_or_else(|| panic!("{interpreter:?} fell back to sequential"));
+            let sequential = interpreter
+                .sequential()
+                .execute(&env, &txs, &state, &NoNatives)
+                .expect("sequential");
+            assert_eq!(parallel.outcomes, sequential.outcomes, "{interpreter:?}");
+        }
+    }
+
+    #[test]
+    fn new_code_only_when_code_hash_changes() {
+        let contract = Bytecode::new_legacy(Bytes::from_static(&[0x60, 0x00, 0x00]));
+        let created = AccountInfo::default().with_code(contract.clone());
+        let eoa = AccountInfo {
+            nonce: 1,
+            ..AccountInfo::default()
+        };
+        let delegation = Bytecode::new_eip7702(Address::repeat_byte(0x11));
+        let delegated = eoa.clone().with_code(delegation.clone());
+        assert_eq!(new_code(&AccountInfo::default(), &created), Some(&contract));
+        assert_eq!(new_code(&eoa, &delegated), Some(&delegation));
+        let called = AccountInfo {
+            balance: U256::from(1),
+            ..created.clone()
+        };
+        assert_eq!(new_code(&created, &called), None);
+        assert_eq!(new_code(&delegated, &delegated), None);
+        assert_eq!(new_code(&eoa, &eoa), None);
+    }
+}

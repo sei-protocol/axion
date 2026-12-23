@@ -104,4 +104,4 @@ jobs:
           cargo fetch --locked
           cargo check --workspace --all-targets
           cargo test --workspace --no-run
-          rm -rf target/debug/incremental target/debug/build/seth-*
+          rm -rf target/debug/incremental target/debug/build/axion-*

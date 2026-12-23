@@ -1,12 +1,12 @@
 # sei-chain parity
 
-Checks that Seth and sei-chain's `giga/evmonly` executor produce the same
+Checks that Axion and sei-chain's `giga/evmonly` executor produce the same
 result for the same block and pre-state: block validity, gas used, every
 receipt field, and the full post-state.
 
 `sei-chain/` is a Go runner that executes the specs execution vectors and
 seeded random blocks through sei-chain and writes each case with its output.
-`seth/` runs the same cases through `seth-executor`, once with each engine, and
+`axion/` runs the same cases through `axion-executor`, once with each engine, and
 prints every field that differs. Blocks are given already ordered, so canonical ordering is not
 compared.
 
@@ -18,12 +18,12 @@ runner builds the custom precompiles from the autobahn.json, so
 the chains cover staking's genesis at the first block, its place in the
 begin- and end-block order, and its epoch snapshots. It also writes
 autobahn.json files that change one part of a valid one, each with whether a
-node starts from it, and Seth reads each and compares whether it accepts it.
+node starts from it, and Axion reads each and compares whether it accepts it.
 The runner is built under `sei-tendermint/internal` for that, since the node's
 registry is internal to sei-tendermint. The fixture uses equal voter weights;
 it does not test stake-weighted governance or full application hashes.
 
-Every case runs under Sei Amsterdam (`sei-amsterdam`). Seth fixes that fork at
+Every case runs under Sei Amsterdam (`sei-amsterdam`). Axion fixes that fork at
 genesis, so it has no counterpart of the `osaka_time` and `sei_amsterdam_time`
 fields of sei-chain's `ChainConfig`.
 
@@ -31,7 +31,7 @@ fields of sei-chain's `ChainConfig`.
 each followed by its block's EndBlock, through sei-chain's precompile directly.
 Before some EndBlocks it empties an escrow or corrupts a queue, and puts the
 state back after, so the vectors also cover EndBlock's failures.
-Seth's `seth-gov` staking test replays them and compares each call's result,
+Axion's `axion-gov` staking test replays them and compares each call's result,
 logs, storage and balance changes, and each EndBlock's failures and changes.
 The default profile targets sei-chain `main`. Select `g2` for
 `release/giga-testnet/g2` and revisions with its older Go API.
@@ -53,15 +53,15 @@ test stops at its first mismatch.
 
 ## giga-testnet-0 replay
 
-`giga/` replays live giga-testnet-0 blocks through Seth's compatibility mode.
+`giga/` replays live giga-testnet-0 blocks through Axion's compatibility mode.
 `fetch.py` reads each block, its receipts and its prestate traces from a node's
-EVM RPC; `seth-giga-replay` re-encodes the transactions, checks they reproduce
+EVM RPC; `axion-giga-replay` re-encodes the transactions, checks they reproduce
 their hashes, runs the block from the traced pre-state, and compares gas used,
 every receipt and the post-state of every account the block touched.
 
 ```sh
 parity/giga/fetch.py https://giga-testnet-0-evm.prod.platform.sei.io 206300 206304 blocks
-cargo run --release -p seth-giga-replay -- [--block-stm] blocks/*.json
+cargo run --release -p axion-giga-replay -- [--block-stm] blocks/*.json
 ```
 
 The pre-state covers only what the block touched, so app hashes are not

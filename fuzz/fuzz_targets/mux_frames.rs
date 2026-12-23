@@ -1,9 +1,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use seth_p2p::giga::server_config;
-use seth_p2p::mux::Mux;
-use seth_p2p::secret::SecretConnection;
+use axion_p2p::giga::server_config;
+use axion_p2p::mux::Mux;
+use axion_p2p::secret::SecretConnection;
 use tokio::io::duplex;
 use tokio::task::yield_now;
 

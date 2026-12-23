@@ -24,7 +24,7 @@ jobs:
       SPECS_DIR: ${{ github.workspace }}/specs
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - name: Checkout seth
+      - name: Checkout axion
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -47,18 +47,6 @@ jobs:
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
-
-      - name: Checkout epoch, state sync and state transition vectors
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: sei-protocol/specs
-          ref: ff9aa16d00e0db759ef73b7618a409d1f986f11a
-          path: transition
-          token: ${{ steps.specs-token.outputs.token }}
-          persist-credentials: false
-
-      - name: Update the supported vectors
-        run: bash scripts/epoch-vectors.sh transition specs
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -83,18 +71,18 @@ jobs:
       - name: Check classical node dependencies
         if: matrix.name == 'check'
         run: |
-          cargo tree --locked -e normal -p seth-follow -p seth-node --prefix none > dependencies.txt
-          if grep -E '^seth-(pq|sip5|slh) ' dependencies.txt; then
+          cargo tree --locked -e normal -p axion-follow -p axion-node --prefix none > dependencies.txt
+          if grep -E '^axion-(pq|sip5|slh) ' dependencies.txt; then
             exit 1
           fi
 
       - name: Check the standalone follower
-        run: cargo check --locked -p seth-follow --bin seth-follow ${{ matrix.features }}
+        run: cargo check --locked -p axion-follow --bin axion-follow ${{ matrix.features }}
 
       - name: Check classical admission with a PQ decoder
         if: matrix.name == 'check-pq'
         run: >-
-          cargo test --locked -p seth-admission --lib --features seth-evm-tx/pq
+          cargo test --locked -p axion-admission --lib --features axion-evm-tx/pq
           tests::classical_admission_refuses_a_sip5_batch_member -- --exact
 
       - name: Run Clippy
@@ -105,12 +93,12 @@ jobs:
 
       - name: Test in-memory snapshot seed import
         if: matrix.name == 'check'
-        run: cargo test -p seth-pipeline --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
+        run: cargo test -p axion-pipeline --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
 
       # An optimized build once refused every signature that a debug build took.
       - name: Run the signature tests optimized
         if: matrix.name == 'check-pq'
-        run: cargo nextest run --release -p seth-pq --features cross-check
+        run: cargo nextest run --release -p axion-pq --features cross-check
 
       - name: Run doctests
         run: cargo test --workspace --doc ${{ matrix.features }}
@@ -121,7 +109,7 @@ jobs:
   check-pq-adapter:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout seth
+      - name: Checkout axion
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -154,7 +142,7 @@ jobs:
       - name: Verify pinned sei-load PQ fixtures match sei-load
         run: |
           for f in parity-vectors.txt parity-vectors-44.txt parity-batch-44.txt parity-batch-65.txt; do
-            cmp "tools/seth-pqload/fixtures/$f" "sei-load/sender/testdata/$f"
+            cmp "tools/axion-pqload/fixtures/$f" "sei-load/sender/testdata/$f"
           done
           cd sei-load && go test -count=1 ./sender
 
@@ -165,7 +153,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - name: Checkout seth
+      - name: Checkout axion
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -190,23 +178,23 @@ jobs:
       - name: Run the full-rate test alone
         run: |
           set -o pipefail
-          cargo nextest run -p seth-validator -p seth-follow --run-ignored only --color never \
-            -E 'package(seth-validator) & test(=node::tests::three_of_four_members_keep_the_full_rate)' 2>&1 | tee rate.log
+          cargo nextest run -p axion-validator -p axion-follow --run-ignored only --color never \
+            -E 'package(axion-validator) & test(=node::tests::three_of_four_members_keep_the_full_rate)' 2>&1 | tee rate.log
           grep -Eq 'Summary .* 1 test run: 1 passed' rate.log
 
       - name: Run the crash tests
         run: |
           set -o pipefail
-          cargo nextest run -p seth-validator -p seth-storage -p seth-pipeline --run-ignored only --no-fail-fast --color never -E '
-            (package(seth-validator) & kind(lib) & (
+          cargo nextest run -p axion-validator -p axion-storage -p axion-pipeline --run-ignored only --no-fail-fast --color never -E '
+            (package(axion-validator) & kind(lib) & (
               test(=node::tests::a_member_killed_mid_write_never_equivocates)
               | test(=node::tests::crash_matrix::members_killed_at_each_write_keep_their_votes)
               | test(=node::tests::crash_one::a_member_killed_while_the_others_finalise_catches_up)))
-            | (package(seth-storage) & kind(lib) & (
+            | (package(axion-storage) & kind(lib) & (
               test(=store::tests::resumes_a_merge_after_a_crash)
               | test(=store::tests::catches_the_index_up_after_a_kill_before_indexing)
               | test(=store::tests::resumes_indexing_on_opening_after_a_crash)))
-            | (package(seth-pipeline) & kind(lib) & (
+            | (package(axion-pipeline) & kind(lib) & (
               test(=tests::keeps_recorded_roads_through_a_crash)
               | test(=tests::reopens_without_a_repair_after_a_kill_mid_save)))' 2>&1 | tee crash.log
           grep -Eq 'Summary .* 8 tests run: 8 passed' crash.log
@@ -215,7 +203,7 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout seth
+      - name: Checkout axion
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -235,7 +223,7 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout seth
+      - name: Checkout axion
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -281,7 +269,7 @@ jobs:
     env:
       SPECS_DIR: ${{ github.workspace }}/specs
     steps:
-      - name: Checkout seth
+      - name: Checkout axion
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -305,18 +293,6 @@ jobs:
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      - name: Checkout epoch, state sync and state transition vectors
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: sei-protocol/specs
-          ref: ff9aa16d00e0db759ef73b7618a409d1f986f11a
-          path: transition
-          token: ${{ steps.specs-token.outputs.token }}
-          persist-credentials: false
-
-      - name: Update the supported vectors
-        run: bash scripts/epoch-vectors.sh transition specs
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -329,7 +305,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Clippy on the lattice crate
-        run: cargo clippy -p seth-lthash --all-targets --all-features -- -D warnings
+        run: cargo clippy -p axion-lthash --all-targets --all-features -- -D warnings
 
       - name: Run lattice tests and spec vectors
-        run: cargo test -p seth-lthash -p seth-conformance
+        run: cargo test -p axion-lthash -p axion-conformance

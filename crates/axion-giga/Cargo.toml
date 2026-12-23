@@ -1,0 +1,38 @@
+[package]
+name = "axion-giga"
+description = "Compatibility with the live giga-testnet-0 network"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+pq = ["dep:axion-p2p"]
+
+[dependencies]
+alloy-primitives = { workspace = true }
+rayon = { workspace = true }
+axion-engine = { path = "../axion-engine" }
+axion-executor = { path = "../axion-executor" }
+axion-ordering = { path = "../axion-ordering" }
+axion-p2p = { path = "../axion-p2p", features = ["pq"], optional = true }
+axion-gov = { path = "../axion-gov" }
+axion-state-layout = { path = "../axion-state-layout" }
+axion-types = { path = "../axion-types" }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+
+# The legacy hash is SHA-256 over every write; this uses the ARMv8 SHA-2 instructions.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
+[dev-dependencies]
+alloy-consensus = { workspace = true }
+alloy-eips = { workspace = true }
+hex = { workspace = true }
+k256 = { workspace = true }
+mimalloc = "=0.1.52"
+axion-blockstm = { path = "../axion-blockstm" }
+
+[lints]
+workspace = true

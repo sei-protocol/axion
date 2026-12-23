@@ -9,6 +9,6 @@ committee = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # The committee tests are the longest run, so they start first.
-filter = 'package(seth-validator) & kind(lib) & test(/^node::tests::/)'
+filter = 'package(axion-validator) & kind(lib) & test(/^node::tests::/)'
 test-group = "committee"
 priority = 50

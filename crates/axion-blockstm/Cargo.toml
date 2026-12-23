@@ -1,0 +1,25 @@
+[package]
+name = "axion-blockstm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+evm2.workspace = true
+rayon.workspace = true
+revm.workspace = true
+axion-engine = { path = "../axion-engine" }
+axion-evm-tx = { path = "../axion-evm-tx" }
+
+[dev-dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+k256.workspace = true
+proptest.workspace = true
+axion-executor = { path = "../axion-executor" }
+axion-state-layout = { path = "../axion-state-layout" }
+axion-types = { path = "../axion-types" }
+
+[lints]
+workspace = true

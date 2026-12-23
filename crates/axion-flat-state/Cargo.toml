@@ -1,0 +1,16 @@
+[package]
+name = "axion-flat-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+rayon.workspace = true
+revm.workspace = true
+axion-engine = { path = "../axion-engine" }
+axion-lthash = { path = "../axion-lthash" }
+axion-state-layout = { path = "../axion-state-layout" }
+
+[lints]
+workspace = true

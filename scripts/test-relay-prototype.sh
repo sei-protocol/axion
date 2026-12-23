@@ -35,10 +35,10 @@ tar -xf "$dir/source.tar" -C "$dir"
     cd "$dir"
     export CARGO_TARGET_DIR="$PWD/target"
     if [ "$#" -eq 1 ]; then
-        run_tests seth-sip5 --lib -- --exact tx::tests::a_relayed_batch_names_its_transactions_and_shares_their_cost
+        run_tests axion-sip5 --lib -- --exact tx::tests::a_relayed_batch_names_its_transactions_and_shares_their_cost
     fi
-    run_tests seth-executor --test sip5 -- relay
-    run_tests seth-executor --test sip5 -- grant --skip relay
-    run_tests seth-validator --lib -- relay
-    run_tests seth-node --test rpc -- --exact a_follower_names_and_serves_every_transaction_of_a_batch
+    run_tests axion-executor --test sip5 -- relay
+    run_tests axion-executor --test sip5 -- grant --skip relay
+    run_tests axion-validator --lib -- relay
+    run_tests axion-node --test rpc -- --exact a_follower_names_and_serves_every_transaction_of_a_batch
 )

@@ -1,0 +1,35 @@
+[package]
+name = "axion-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = ["dep:axion-pq-auth", "axion-evm-tx/pq"]
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+rayon.workspace = true
+revm.workspace = true
+axion-engine = { path = "../axion-engine" }
+axion-evm-tx = { path = "../axion-evm-tx" }
+axion-flat-state = { path = "../axion-flat-state" }
+axion-ordering = { path = "../axion-ordering" }
+axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" }
+axion-state-layout = { path = "../axion-state-layout" }
+axion-types = { path = "../axion-types" }
+
+[dev-dependencies]
+k256.workspace = true
+axion-blockstm = { path = "../axion-blockstm" }
+axion-lthash = { path = "../axion-lthash" }
+axion-pq = { path = "../axion-pq" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "sip5"
+required-features = ["pq"]

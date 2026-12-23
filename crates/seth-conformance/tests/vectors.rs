@@ -2543,11 +2543,12 @@ fn vectors() {
         "02-messages/sign validator challenge of the client in epoch zero",
         "02-messages/signed validator challenge",
     ];
-    let non_pq_skips: Vec<&str> = skipped
+    let mut non_pq_skips: Vec<&str> = skipped
         .iter()
         .map(String::as_str)
         .filter(|entry| cfg!(feature = "pq") || !entry.starts_with("05-"))
         .collect();
+    non_pq_skips.sort_unstable();
     assert_eq!(
         non_pq_skips, expected_challenge_skips,
         "unexpected skipped vectors"

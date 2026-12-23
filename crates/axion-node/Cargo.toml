@@ -1,0 +1,33 @@
+[package]
+name = "axion-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = ["axion-pq-auth/pq", "axion-pq/pq", "axion-rpc/pq", "axion-executor/pq"]
+
+[dependencies]
+alloy-primitives.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+axion-blockstm = { path = "../axion-blockstm" }
+axion-evm-tx = { path = "../axion-evm-tx" }
+axion-executor = { path = "../axion-executor" }
+axion-ordering = { path = "../axion-ordering" }
+axion-rpc = { path = "../axion-rpc" }
+axion-state-layout = { path = "../axion-state-layout" }
+axion-types = { path = "../axion-types" }
+tokio.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+jsonrpsee = { workspace = true, features = ["http-client", "server", "ws-client"] }
+k256.workspace = true
+axion-pq = { path = "../axion-pq" }
+axion-pq-auth = { path = "../axion-pq-auth" }
+tokio.workspace = true

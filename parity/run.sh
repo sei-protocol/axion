@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the same blocks through sei-chain's giga/evmonly executor and Seth, and
+# Runs the same blocks through sei-chain's giga/evmonly executor and Axion, and
 # prints every field where they differ.
 #
 # Usage: parity/run.sh <sei-chain checkout> [seed] [count]
@@ -14,7 +14,7 @@ out=$root/target/parity
 mkdir -p "$out"
 
 # Compile as an internal package without writing to the sei-chain checkout.
-pkg=./sei-tendermint/internal/_seth_parity
+pkg=./sei-tendermint/internal/_axion_parity
 overlay=$(mktemp "$out/overlay.XXXXXXXX")
 trap 'rm -f "$overlay"' EXIT
 python3 - "$root/parity/sei-chain" "$sei_chain/$pkg" >"$overlay" <<'PY'
@@ -44,9 +44,9 @@ fi
 	status=0
 	for engine in sequential block-stm evm2-block-stm; do
 		echo "engine $engine"
-		cargo run -q --release -p seth-parity -- "$out/sei-chain.json" "$engine" || status=1
+		cargo run -q --release -p axion-parity -- "$out/sei-chain.json" "$engine" || status=1
 	done
 	echo "staking calls and EndBlock"
-	STAKING_CALLS=$out/staking-calls.json cargo test -q --release -p seth-gov --test staking calls_match_sei_chain 2>&1 || status=1
+	STAKING_CALLS=$out/staking-calls.json cargo test -q --release -p axion-gov --test staking calls_match_sei_chain 2>&1 || status=1
 	exit $status
 } | tee "$out/report.txt"

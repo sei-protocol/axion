@@ -12,22 +12,22 @@ FROM chef AS build
 ARG FEATURES=""
 COPY --from=plan /src/recipe.json recipe.json
 RUN if [ -n "$FEATURES" ]; then \
-        cargo chef cook --locked --release -p seth-follow --features "$FEATURES" --recipe-path recipe.json; \
+        cargo chef cook --locked --release -p axion-follow --features "$FEATURES" --recipe-path recipe.json; \
     else \
-        cargo chef cook --locked --release -p seth-follow --recipe-path recipe.json; \
+        cargo chef cook --locked --release -p axion-follow --recipe-path recipe.json; \
     fi
 COPY . .
 ARG GIT_SHA
 # Removing target leaves only the binary in the layer each commit caches.
 RUN if [ -n "$FEATURES" ]; then \
-        cargo build --locked --release -p seth-follow --features "$FEATURES"; \
+        cargo build --locked --release -p axion-follow --features "$FEATURES"; \
     else \
-        cargo build --locked --release -p seth-follow; \
+        cargo build --locked --release -p axion-follow; \
     fi \
-    && cp target/release/seth-follow /usr/bin/ && rm -rf target && mkdir /data
+    && cp target/release/axion-follow /usr/bin/ && rm -rf target && mkdir /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
-COPY --from=build /usr/bin/seth-follow /usr/bin/seth-follow
+COPY --from=build /usr/bin/axion-follow /usr/bin/axion-follow
 # Named volumes mounted at /data take this owner, the nonroot user.
 COPY --from=build --chown=65532:65532 /data /data
-ENTRYPOINT ["/usr/bin/seth-follow"]
+ENTRYPOINT ["/usr/bin/axion-follow"]

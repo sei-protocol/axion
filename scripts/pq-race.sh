@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Races this branch's post-quantum Seth against classical Seth on local
+# Races this branch's post-quantum Axion against classical Axion on local
 # networks and writes pq-race.json at the repository root.
 #
 # For each network size it starts that many validators and one follower,
@@ -69,8 +69,8 @@ chain=PQRACE
 
 mkdir -p "$work/results"
 cd "$root"
-cargo build --release --locked --features pq -p seth-follow -p seth-pqload
-load=$root/target/release/seth-pqload
+cargo build --release --locked --features pq -p axion-follow -p axion-pqload
+load=$root/target/release/axion-pqload
 
 stop() {
     local pid
@@ -103,7 +103,7 @@ start() {
             sudo -n iptables -A $chain -p tcp --dport "$p2p" 2>/dev/null || true
             sudo -n iptables -A $chain -p tcp --sport "$p2p" 2>/dev/null || true
         fi
-        env SETH_WIRE_STATS="$net/$name/wire" "$node" "${args[@]}" >"$net/$name/log" 2>&1 &
+        env AXION_WIRE_STATS="$net/$name/wire" "$node" "${args[@]}" >"$net/$name/log" 2>&1 &
         echo "$name $!" >>"$work/pids"
     done <"$net/nodes.tsv"
     # The network is up once the follower's head moves.
@@ -126,8 +126,8 @@ for variant in $variants; do
     if [ "$variant" = classical ]; then
         auth=classical consensus=classical prefix=RATES
         [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
-        (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p seth-follow)
-        node=$work/baseline-target/release/seth-follow
+        (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p axion-follow)
+        node=$work/baseline-target/release/axion-follow
     else
         case $variant in
         sip5) auth=mldsa87 prefix=RATES ;;
@@ -138,7 +138,7 @@ for variant in $variants; do
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
         consensus=$pq_consensus
-        node=$root/target/release/seth-follow
+        node=$root/target/release/axion-follow
     fi
     for n in $sizes; do
         size_rates=${prefix}_$n

@@ -800,6 +800,340 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-admission"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-engine",
+ "axion-evm-tx",
+ "axion-executor",
+ "axion-giga",
+ "axion-pq-auth",
+ "axion-rpc",
+ "axion-state-layout",
+ "axion-validator",
+ "rayon",
+ "rustix",
+ "tracing",
+]
+
+[[package]]
+name = "axion-blockstm"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-engine",
+ "axion-evm-tx",
+ "evm2",
+ "rayon",
+ "revm",
+]
+
+[[package]]
+name = "axion-engine"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-primitives",
+ "axion-evm-tx",
+ "evm2",
+ "revm",
+]
+
+[[package]]
+name = "axion-evm-tx"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "axion-pq-auth",
+ "once_cell",
+]
+
+[[package]]
+name = "axion-executor"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "axion-engine",
+ "axion-evm-tx",
+ "axion-flat-state",
+ "axion-ordering",
+ "axion-pq-auth",
+ "axion-state-layout",
+ "axion-types",
+ "rayon",
+ "revm",
+]
+
+[[package]]
+name = "axion-flat-state"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-engine",
+ "axion-lthash",
+ "axion-state-layout",
+ "rayon",
+ "revm",
+]
+
+[[package]]
+name = "axion-fuzz"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "axion-evm-tx",
+ "axion-p2p",
+ "axion-pipeline",
+ "axion-rpc",
+ "axion-state-layout",
+ "axion-validator",
+ "hex",
+ "libfuzzer-sys",
+ "prost",
+ "serde_json",
+ "tar",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "axion-giga"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-engine",
+ "axion-executor",
+ "axion-gov",
+ "axion-ordering",
+ "axion-p2p",
+ "axion-state-layout",
+ "axion-types",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "axion-gov"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "axion-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axion-lthash"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
+name = "axion-ordering"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+]
+
+[[package]]
+name = "axion-p2p"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "aws-lc-rs",
+ "axion-pq",
+ "axion-types",
+ "chacha20poly1305",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "hkdf",
+ "merlin",
+ "prost",
+ "rustls",
+ "sha2 0.10.9",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "axion-pipeline"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-admission",
+ "axion-blockstm",
+ "axion-engine",
+ "axion-evm-tx",
+ "axion-executor",
+ "axion-giga",
+ "axion-gov",
+ "axion-lthash",
+ "axion-ordering",
+ "axion-p2p",
+ "axion-pq",
+ "axion-pq-auth",
+ "axion-rpc",
+ "axion-state-layout",
+ "axion-state-sync",
+ "axion-storage",
+ "axion-validator",
+ "axion-wal",
+ "blake3",
+ "hex",
+ "pprof",
+ "prost",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
+name = "axion-pq"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "axion-slh",
+ "fips204",
+ "libcrux-ml-dsa",
+ "sha2 0.10.9",
+ "shake",
+ "slh-dsa",
+]
+
+[[package]]
+name = "axion-pq-auth"
+version = "0.1.0"
+dependencies = [
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "axion-pq",
+ "axion-state-layout",
+]
+
+[[package]]
+name = "axion-rpc"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-engine",
+ "axion-evm-tx",
+ "axion-flat-state",
+ "axion-pq-auth",
+ "bytes",
+ "hex",
+ "http-body",
+ "http-body-util",
+ "jsonrpsee",
+ "revm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "axion-slh"
+version = "0.1.0"
+dependencies = [
+ "shake",
+ "slh-dsa",
+ "zeroize",
+]
+
+[[package]]
+name = "axion-state-layout"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axion-state-sync"
+version = "0.1.0"
+dependencies = [
+ "axion-giga",
+ "axion-lthash",
+ "axion-p2p",
+ "axion-state-layout",
+ "blake3",
+ "prost",
+ "rayon",
+ "zstd",
+]
+
+[[package]]
+name = "axion-storage"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-engine",
+ "axion-flat-state",
+ "axion-giga",
+ "axion-lthash",
+ "axion-rpc",
+ "axion-state-layout",
+ "axion-state-sync",
+ "blake3",
+ "hex",
+ "redb",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "axion-types"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+]
+
+[[package]]
+name = "axion-validator"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "axion-p2p",
+ "axion-wal",
+ "base64",
+ "prost",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "axion-wal"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "backtrace"
 version = "0.3.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4626,340 +4960,6 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct 1.0.0",
  "serde",
-]
-
-[[package]]
-name = "seth-admission"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "rayon",
- "rustix",
- "seth-engine",
- "seth-evm-tx",
- "seth-executor",
- "seth-giga",
- "seth-pq-auth",
- "seth-rpc",
- "seth-state-layout",
- "seth-validator",
- "tracing",
-]
-
-[[package]]
-name = "seth-blockstm"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "evm2",
- "rayon",
- "revm",
- "seth-engine",
- "seth-evm-tx",
-]
-
-[[package]]
-name = "seth-engine"
-version = "0.1.0"
-dependencies = [
- "alloy-consensus",
- "alloy-primitives",
- "evm2",
- "revm",
- "seth-evm-tx",
-]
-
-[[package]]
-name = "seth-evm-tx"
-version = "0.1.0"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-primitives",
- "once_cell",
- "seth-pq-auth",
-]
-
-[[package]]
-name = "seth-executor"
-version = "0.1.0"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-primitives",
- "rayon",
- "revm",
- "seth-engine",
- "seth-evm-tx",
- "seth-flat-state",
- "seth-ordering",
- "seth-pq-auth",
- "seth-state-layout",
- "seth-types",
-]
-
-[[package]]
-name = "seth-flat-state"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "rayon",
- "revm",
- "seth-engine",
- "seth-lthash",
- "seth-state-layout",
-]
-
-[[package]]
-name = "seth-fuzz"
-version = "0.0.0"
-dependencies = [
- "arbitrary",
- "hex",
- "libfuzzer-sys",
- "prost",
- "serde_json",
- "seth-evm-tx",
- "seth-p2p",
- "seth-pipeline",
- "seth-rpc",
- "seth-state-layout",
- "seth-validator",
- "tar",
- "tokio",
- "zstd",
-]
-
-[[package]]
-name = "seth-giga"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "rayon",
- "serde",
- "serde_json",
- "seth-engine",
- "seth-executor",
- "seth-gov",
- "seth-ordering",
- "seth-p2p",
- "seth-state-layout",
- "seth-types",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "seth-gov"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-sol-types",
- "serde",
- "serde_json",
- "seth-engine",
-]
-
-[[package]]
-name = "seth-lthash"
-version = "0.1.0"
-dependencies = [
- "blake3",
-]
-
-[[package]]
-name = "seth-ordering"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
-]
-
-[[package]]
-name = "seth-p2p"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "aws-lc-rs",
- "chacha20poly1305",
- "curve25519-dalek",
- "ed25519-dalek",
- "hkdf",
- "merlin",
- "prost",
- "rustls",
- "seth-pq",
- "seth-types",
- "sha2 0.10.9",
- "socket2",
- "tokio",
- "tokio-rustls",
- "tracing",
- "x25519-dalek",
-]
-
-[[package]]
-name = "seth-pipeline"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "blake3",
- "hex",
- "pprof",
- "prost",
- "rayon",
- "rustix",
- "serde",
- "serde_json",
- "seth-admission",
- "seth-blockstm",
- "seth-engine",
- "seth-evm-tx",
- "seth-executor",
- "seth-giga",
- "seth-gov",
- "seth-lthash",
- "seth-ordering",
- "seth-p2p",
- "seth-pq",
- "seth-pq-auth",
- "seth-rpc",
- "seth-state-layout",
- "seth-state-sync",
- "seth-storage",
- "seth-validator",
- "seth-wal",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "zstd",
-]
-
-[[package]]
-name = "seth-pq"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "fips204",
- "libcrux-ml-dsa",
- "seth-slh",
- "sha2 0.10.9",
- "shake",
- "slh-dsa",
-]
-
-[[package]]
-name = "seth-pq-auth"
-version = "0.1.0"
-dependencies = [
- "alloy-eips",
- "alloy-primitives",
- "alloy-rlp",
- "seth-pq",
- "seth-state-layout",
-]
-
-[[package]]
-name = "seth-rpc"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "bytes",
- "hex",
- "http-body",
- "http-body-util",
- "jsonrpsee",
- "revm",
- "serde",
- "serde_json",
- "seth-engine",
- "seth-evm-tx",
- "seth-flat-state",
- "seth-pq-auth",
- "tokio",
- "tower",
-]
-
-[[package]]
-name = "seth-slh"
-version = "0.1.0"
-dependencies = [
- "shake",
- "slh-dsa",
- "zeroize",
-]
-
-[[package]]
-name = "seth-state-layout"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "seth-state-sync"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "prost",
- "rayon",
- "seth-giga",
- "seth-lthash",
- "seth-p2p",
- "seth-state-layout",
- "zstd",
-]
-
-[[package]]
-name = "seth-storage"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "blake3",
- "hex",
- "redb",
- "rustix",
- "serde",
- "serde_json",
- "seth-engine",
- "seth-flat-state",
- "seth-giga",
- "seth-lthash",
- "seth-rpc",
- "seth-state-layout",
- "seth-state-sync",
- "tracing",
-]
-
-[[package]]
-name = "seth-types"
-version = "0.1.0"
-dependencies = [
- "hex",
- "serde_json",
-]
-
-[[package]]
-name = "seth-validator"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "base64",
- "prost",
- "serde_json",
- "seth-p2p",
- "seth-wal",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "seth-wal"
-version = "0.1.0"
-dependencies = [
- "blake3",
 ]
 
 [[package]]

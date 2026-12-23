@@ -2,11 +2,11 @@
 
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
-use seth_p2p::autobahn::{
+use axion_p2p::autobahn::{
     AppQc, Block, ConsensusMsg, FullCommitQc, FullTimeoutVote, GetBlockReq, GetBlockResp, LaneQc,
     StateSyncProof, StreamQcsReq,
 };
-use seth_p2p::giga::{AppVote, LaneProposal, LaneVote, StreamLaneProposalsReq};
+use axion_p2p::giga::{AppVote, LaneProposal, LaneVote, StreamLaneProposalsReq};
 
 fn decode<M: Message + Default>(data: &[u8]) {
     let _ = M::decode(data);

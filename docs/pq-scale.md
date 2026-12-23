@@ -1,4 +1,4 @@
-# Scaling post-quantum authorization in Seth
+# Scaling post-quantum authorization in Axion
 
 Genesis enables ML-DSA-65 (`alg_id` 0x08) and SLH-DSA-SHAKE-192f by default.
 The measurements used ML-DSA-87 (FIPS 204, now `alg_id` 0x09) and
@@ -71,7 +71,7 @@ nothing tells it so today except the missing receipts.
 
 ### Bytes and cost by batch size
 
-`cargo run --release -p seth-pqscale --features pq -- batch`, a 68-byte call per
+`cargo run --release -p axion-pqscale --features pq -- batch`, a 68-byte call per
 transaction, one core **[measured]**:
 
 | Scheme | Per signature | Auth B/tx | Block B/tx | Surcharge gas/tx | Sign µs/tx | Verify µs/tx |
@@ -86,7 +86,7 @@ transaction, one core **[measured]**:
 | SLH-DSA-SHAKE-192f | 256 | 169 | 283 | 21,177 | 299 | 18 |
 
 ML-DSA-87 signing rejects and retries, so its time per signature varies
-between runs from 250 to 750 µs. `seth-pqscale impls` races the
+between runs from 250 to 750 µs. `axion-pqscale impls` races the
 implementations: `libcrux-ml-dsa` verifies ML-DSA-87 in 117 µs against 300
 for `fips204`, and RustCrypto `slh-dsa` verifies SLH-DSA-SHAKE-192f in 4.1 ms
 against 7.6 for `fips205` **[measured]**. Verification gas is priced from

@@ -1,0 +1,143 @@
+//! SIP-6 ordering for a finalized cut. Positions always refer to the original
+//! cut, even when authorization leaves transactions out.
+
+use alloy_primitives::U256;
+use axion_ordering::{order, Removed, TxMeta};
+use rayon::prelude::*;
+
+use super::{Authorization, BlockError, DecodedTx, View};
+
+pub(super) struct Cut {
+    pub txs: Vec<DecodedTx>,
+    pub positions: Vec<usize>,
+    pub removed: Removed,
+}
+
+fn meta(tx: &DecodedTx, base_fee: U256) -> TxMeta {
+    let cap = U256::from(tx.max_fee_per_gas());
+    let tip = tx.max_priority_fee_per_gas().map_or(cap, U256::from);
+    TxMeta {
+        hash: tx.hash,
+        sender: tx.sender,
+        nonce: tx.nonce(),
+        tip: cap.checked_sub(base_fee).map(|room| room.min(tip)),
+    }
+}
+
+impl Cut {
+    pub fn new(txs: Vec<DecodedTx>) -> Self {
+        Self {
+            txs,
+            positions: Vec::new(),
+            removed: Removed::default(),
+        }
+    }
+
+    /// On a SIP-5 chain spend the budget in decreasing tip, then increasing
+    /// hash order. Neither lane order nor a repeated hash can change it.
+    #[cfg(feature = "pq")]
+    pub fn candidates(&mut self, base_fee: U256) {
+        let mut keys: Vec<_> = self
+            .txs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tx)| {
+                let m = meta(tx, base_fee);
+                Some((std::cmp::Reverse(m.tip?), m.hash, i))
+            })
+            .collect();
+        self.removed[axion_ordering::Removal::InvalidFee as usize] =
+            (self.txs.len() - keys.len()) as u64;
+        keys.par_sort_unstable();
+        let before = keys.len();
+        keys.dedup_by_key(|k| k.1);
+        self.removed[axion_ordering::Removal::Duplicate as usize] = (before - keys.len()) as u64;
+        self.positions = keys.into_iter().map(|(_, _, i)| i).collect();
+        arrange(&mut self.txs, &self.positions);
+    }
+
+    pub fn order(
+        &mut self,
+        state: View<'_>,
+        base_fee: U256,
+        auth: &mut Authorization,
+    ) -> Result<(), BlockError> {
+        let refused = &auth.refused;
+        let allowed: Vec<_> = if refused.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.txs.len())
+                .filter(|&i| refused[i].is_none())
+                .collect()
+        };
+        let candidate = |i: usize| if refused.is_empty() { i } else { allowed[i] };
+        let n = if refused.is_empty() {
+            self.txs.len()
+        } else {
+            allowed.len()
+        };
+        let metas: Vec<_> = (0..n)
+            .map(|i| meta(&self.txs[candidate(i)], base_fee))
+            .collect();
+        let nonces = metas
+            .par_iter()
+            .map(|m| state.nonce(&m.sender))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| BlockError::Internal(e.to_string()))?;
+        let mut ordered = order(&metas, |i| Ok::<_, BlockError>(nonces[i]))?;
+        for (total, count) in self.removed.iter_mut().zip(ordered.removed) {
+            *total += count;
+        }
+        for i in &mut ordered.txs {
+            *i = candidate(*i);
+        }
+        auth.refused.clear();
+        if !auth.whole.is_empty() {
+            // An authorized replacement may win a nonce. Only a batch
+            // whose entire signed set survives can run.
+            let mut kept = vec![false; self.txs.len()];
+            for &i in &ordered.txs {
+                kept[i] = true;
+            }
+            let mut whole = vec![false; self.txs.len()];
+            for unit in auth.whole.drain(..) {
+                if unit.iter().all(|&i| kept[i]) {
+                    for i in unit {
+                        whole[i] = true;
+                    }
+                }
+            }
+            auth.refused.extend(ordered.txs.iter().map(|&i| {
+                (!whole[i] && axion_evm_tx::batch_of(&self.txs[i]).is_some())
+                    .then_some("batched transaction outside its whole batch")
+            }));
+        }
+        arrange(&mut self.txs, &ordered.txs);
+        if !self.positions.is_empty() {
+            for i in &mut ordered.txs {
+                *i = self.positions[*i];
+            }
+        }
+        self.positions = ordered.txs;
+        Ok(())
+    }
+}
+
+/// Move `txs[order[k]]` to position `k` in place. Each index occurs at most once.
+fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
+    let mut to = vec![usize::MAX; txs.len()];
+    for (k, &i) in order.iter().enumerate() {
+        to[i] = k;
+    }
+    for (k, slot) in (order.len()..).zip(to.iter_mut().filter(|slot| **slot == usize::MAX)) {
+        *slot = k;
+    }
+    for i in 0..txs.len() {
+        while to[i] != i {
+            let j = to[i];
+            txs.swap(i, j);
+            to.swap(i, j);
+        }
+    }
+    txs.truncate(order.len());
+}

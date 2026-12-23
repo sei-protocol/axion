@@ -1,0 +1,18 @@
+[package]
+name = "axion-parity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex.workspace = true
+serde_json.workspace = true
+axion-blockstm = { path = "../../crates/axion-blockstm" }
+axion-conformance = { path = "../../crates/axion-conformance" }
+axion-engine = { path = "../../crates/axion-engine" }
+axion-executor = { path = "../../crates/axion-executor" }
+axion-giga = { path = "../../crates/axion-giga" }
+axion-state-layout = { path = "../../crates/axion-state-layout" }
+
+[lints]
+workspace = true

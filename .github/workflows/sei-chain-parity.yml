@@ -36,7 +36,7 @@ jobs:
       SEED: ${{ inputs.seed || github.run_number }}
       SEI_CHAIN_PROFILE: ${{ inputs.sei_chain_profile || 'main' }}
     steps:
-      - name: Checkout seth
+      - name: Checkout axion
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false

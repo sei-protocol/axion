@@ -1,0 +1,34 @@
+[package]
+name = "axion-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+fuzzing = []
+test-support = []
+
+[dependencies]
+alloy-primitives.workspace = true
+blake3.workspace = true
+hex.workspace = true
+redb = "=3.1.3"
+serde.workspace = true
+serde_json.workspace = true
+axion-engine = { path = "../axion-engine" }
+axion-flat-state = { path = "../axion-flat-state" }
+axion-giga = { path = "../axion-giga" }
+axion-lthash = { path = "../axion-lthash" }
+axion-rpc = { path = "../axion-rpc" }
+axion-state-layout = { path = "../axion-state-layout" }
+axion-state-sync = { path = "../axion-state-sync" }
+tracing = "=0.1.44"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true

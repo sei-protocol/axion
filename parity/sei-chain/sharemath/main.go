@@ -1,6 +1,6 @@
 // Prints x/staking's share math for seeded random validators, the vectors in
-// crates/seth-gov/tests/testdata/staking_share_math.json. From a sei-chain
-// checkout, run go run /path/to/seth/parity/sei-chain/sharemath/main.go.
+// crates/axion-gov/tests/testdata/staking_share_math.json. From a sei-chain
+// checkout, run go run /path/to/axion/parity/sei-chain/sharemath/main.go.
 package main
 
 import (

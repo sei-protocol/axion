@@ -1,0 +1,18 @@
+[package]
+name = "axion-pq-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = ["dep:alloy-eips", "dep:alloy-primitives", "dep:alloy-rlp", "dep:axion-pq", "dep:axion-state-layout"]
+
+[dependencies]
+alloy-eips = { optional = true, workspace = true }
+alloy-primitives = { optional = true, workspace = true }
+alloy-rlp = { optional = true, version = "0.3" }
+axion-pq = { optional = true, path = "../axion-pq", features = ["pq"] }
+axion-state-layout = { optional = true, path = "../axion-state-layout" }
+
+[lints]
+workspace = true

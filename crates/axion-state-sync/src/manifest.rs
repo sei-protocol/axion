@@ -1,0 +1,304 @@
+//! Snapshot manifest encoding, decoding, and construction (chapter 04 §4.3).
+
+use axion_giga::apphash::{AppHashData, Hash, DATA_LEN};
+use axion_lthash::{framed_entry_hash, LtHash};
+use axion_state_layout::flat::Database;
+
+use crate::chunk::{cut_database, object_id, Cutter};
+use crate::rows::{database_of, db_index, parse_chunk_rows, DATABASES};
+use crate::{Error, ObjectId, Params, Step, MAGIC};
+
+/// One chunk reference in a manifest (chapter 04 §4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub id: ObjectId,
+    pub length: u32,
+    pub first_key: Vec<u8>,
+}
+
+/// Decoded snapshot manifest (chapter 04 §4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    /// Raw 177-byte `data(S)` payload (chapter 02 §2.6).
+    pub data: [u8; DATA_LEN],
+    /// Chunk lists in canonical order: `[Account, Code, Storage, Misc]`.
+    pub sections: [Vec<ChunkRef>; 4],
+}
+
+impl Manifest {
+    /// Encodes this manifest and enforces `len <= params.max_manifest`.
+    pub fn encode(&self, params: &Params) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(MAGIC.len() + DATA_LEN + 16);
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&self.data);
+        for refs in &self.sections {
+            let count = u32::try_from(refs.len())
+                .map_err(|_| Error::new(Step::ManifestTooLarge, "chunk count exceeds u32::MAX"))?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for r in refs {
+                let klen = u32::try_from(r.first_key.len()).map_err(|_| {
+                    Error::new(Step::ManifestTooLarge, "first_key length exceeds u32::MAX")
+                })?;
+                out.extend_from_slice(&r.id);
+                out.extend_from_slice(&r.length.to_le_bytes());
+                out.extend_from_slice(&klen.to_le_bytes());
+                out.extend_from_slice(&r.first_key);
+                if out.len() > params.max_manifest {
+                    return Err(Error::new(
+                        Step::ManifestTooLarge,
+                        format!("manifest exceeds max_manifest {}", params.max_manifest),
+                    ));
+                }
+            }
+        }
+        if out.len() > params.max_manifest {
+            return Err(Error::new(
+                Step::ManifestTooLarge,
+                format!("manifest exceeds max_manifest {}", params.max_manifest),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Parses a manifest from raw bytes (chapter 04 §4.3, §4.5 steps M2 and M3).
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() < MAGIC.len() || bytes[..MAGIC.len()] != MAGIC {
+            return Err(Error::new(Step::M2, "bad manifest magic"));
+        }
+        let mut i = MAGIC.len();
+        let data: [u8; DATA_LEN] = bytes
+            .get(i..i + DATA_LEN)
+            .ok_or_else(|| Error::new(Step::M3, "truncated manifest app hash data"))?
+            .try_into()
+            .expect("DATA_LEN bytes");
+        i += DATA_LEN;
+
+        let mut sections: [Vec<ChunkRef>; 4] = Default::default();
+        for section in &mut sections {
+            let count = read_u32_le(bytes, &mut i)?;
+            // Each ChunkRef is at least 40 bytes (32 id + 4 len + 4 klen); avoid
+            // pre-allocating on an adversarial count.
+            let remaining = bytes.len() - i;
+            if (count as usize) > remaining / 40 {
+                return Err(Error::new(Step::M3, "truncated chunk reference list"));
+            }
+            section.reserve(count as usize);
+            for _ in 0..count {
+                let id: ObjectId = bytes
+                    .get(i..i + 32)
+                    .ok_or_else(|| Error::new(Step::M3, "truncated chunk id"))?
+                    .try_into()
+                    .expect("32 bytes");
+                i += 32;
+                let length = read_u32_le(bytes, &mut i)?;
+                let klen = read_u32_le(bytes, &mut i)? as usize;
+                let key_end = i
+                    .checked_add(klen)
+                    .ok_or_else(|| Error::new(Step::M3, "first_key length overflow"))?;
+                let first_key = bytes
+                    .get(i..key_end)
+                    .ok_or_else(|| Error::new(Step::M3, "truncated chunk first_key"))?
+                    .to_vec();
+                i = key_end;
+                section.push(ChunkRef {
+                    id,
+                    length,
+                    first_key,
+                });
+            }
+        }
+        if i != bytes.len() {
+            return Err(Error::new(Step::M3, "trailing bytes after manifest"));
+        }
+        Ok(Self { data, sections })
+    }
+
+    /// Parses the 177-byte `data(S)` payload as [`AppHashData`].
+    pub fn app_data(&self) -> Result<AppHashData, &'static str> {
+        AppHashData::decode(&self.data)
+    }
+
+    /// Total uncompressed bytes across all referenced chunks (for disk-space
+    /// pre-checks, chapter 04 §4.7).
+    pub fn total_chunk_bytes(&self) -> u64 {
+        self.sections
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|r| u64::from(r.length))
+            .sum()
+    }
+
+    /// Total number of chunks across all four databases.
+    pub fn chunk_count(&self) -> usize {
+        self.sections.iter().map(Vec::len).sum()
+    }
+
+    /// Iterates `(database, chunk_index_in_db, &ChunkRef)` in canonical order.
+    pub fn iter_refs(&self) -> impl Iterator<Item = (Database, usize, &ChunkRef)> {
+        DATABASES
+            .into_iter()
+            .zip(self.sections.iter())
+            .flat_map(|(db, refs)| refs.iter().enumerate().map(move |(idx, r)| (db, idx, r)))
+    }
+}
+
+fn read_u32_le(bytes: &[u8], i: &mut usize) -> Result<u32, Error> {
+    let raw: [u8; 4] = bytes
+        .get(*i..*i + 4)
+        .ok_or_else(|| Error::new(Step::M3, "truncated u32 in manifest"))?
+        .try_into()
+        .expect("4 bytes");
+    *i += 4;
+    Ok(u32::from_le_bytes(raw))
+}
+
+/// Output of [`build_snapshot`].
+#[derive(Debug, Clone)]
+pub struct BuiltSnapshot {
+    pub manifest: Manifest,
+    pub manifest_bytes: Vec<u8>,
+    pub manifest_id: ObjectId,
+    /// Chunks in canonical order (account, code, storage, misc).
+    pub chunks: Vec<Vec<u8>>,
+    pub state_hash: Hash,
+    pub app_hash: Hash,
+}
+
+/// The manifest of a snapshot that [`SnapshotWriter`] wrote.
+#[derive(Debug, Clone)]
+pub struct BuiltManifest {
+    pub manifest: Manifest,
+    pub manifest_bytes: Vec<u8>,
+    pub manifest_id: ObjectId,
+    pub state_hash: Hash,
+    pub app_hash: Hash,
+}
+
+/// Builds a chapter 04 snapshot from per-database strictly ascending row slices.
+///
+/// `app_data.state_hash` is overwritten with the LtHash checksum computed from
+/// the rows so callers can pass a template `AppHashData` (or pass the already
+/// known state hash and verify equality).
+pub fn build_snapshot<'a>(
+    app_data: AppHashData,
+    by_db: [&[(&'a [u8], &'a [u8])]; 4],
+    params: &Params,
+) -> Result<BuiltSnapshot, Error> {
+    let mut writer = SnapshotWriter::new(*params);
+    let mut chunks = Vec::new();
+    for (db_idx, (&db, rows)) in DATABASES.iter().zip(by_db.iter()).enumerate() {
+        for chunk in cut_database(db, rows.iter().copied(), params)? {
+            chunks.push(writer.seal(db_idx, chunk)?);
+        }
+    }
+    let built = writer.manifest(app_data)?;
+    Ok(BuiltSnapshot {
+        manifest: built.manifest,
+        manifest_bytes: built.manifest_bytes,
+        manifest_id: built.manifest_id,
+        chunks,
+        state_hash: built.state_hash,
+        app_hash: built.app_hash,
+    })
+}
+
+/// Builds a chapter 04 snapshot from rows that arrive one database after
+/// another in canonical order, each in strictly ascending key order. It holds
+/// at most one chunk, and hands each chunk to its caller to store.
+pub struct SnapshotWriter {
+    params: Params,
+    db: usize,
+    cutter: Cutter,
+    lattice: LtHash,
+    sections: [Vec<ChunkRef>; 4],
+}
+
+impl SnapshotWriter {
+    pub fn new(params: Params) -> Self {
+        Self {
+            params,
+            db: 0,
+            cutter: Cutter::new(DATABASES[0], params),
+            lattice: LtHash::new(),
+            sections: Default::default(),
+        }
+    }
+
+    /// Adds a row and returns the chunk that it closes, if any.
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let db = database_of(key).map(db_index).ok_or_else(|| {
+            Error::new(
+                Step::C4,
+                "row key is empty or under forbidden _meta/ prefix",
+            )
+        })?;
+        if db < self.db {
+            return Err(Error::new(
+                Step::C4,
+                "rows are not in canonical database order",
+            ));
+        }
+        // A database ends its last chunk; the first row of the next one
+        // cannot close a chunk, so at most one chunk closes here.
+        let mut closed = None;
+        if db > self.db {
+            closed = self.next_cutter(db).map(|chunk| (self.db, chunk));
+            self.db = db;
+        }
+        if let Some(chunk) = self.cutter.push(key, value)? {
+            closed = Some((db, chunk));
+        }
+        closed.map(|(db, chunk)| self.seal(db, chunk)).transpose()
+    }
+
+    /// Returns the last chunk, if any, and the manifest over every chunk.
+    pub fn finish(
+        mut self,
+        app_data: AppHashData,
+    ) -> Result<(Option<Vec<u8>>, BuiltManifest), Error> {
+        let last = self.next_cutter(self.db);
+        let last = last.map(|chunk| self.seal(self.db, chunk)).transpose()?;
+        Ok((last, self.manifest(app_data)?))
+    }
+
+    fn next_cutter(&mut self, db: usize) -> Option<Vec<u8>> {
+        let next = Cutter::new(DATABASES[db], self.params);
+        std::mem::replace(&mut self.cutter, next).finish()
+    }
+
+    fn seal(&mut self, db: usize, chunk: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let parsed = parse_chunk_rows(&chunk)?;
+        for row in &parsed {
+            self.lattice.add(&framed_entry_hash(row.framed));
+        }
+        let first_key = parsed[0].key.to_vec();
+        let length = u32::try_from(chunk.len())
+            .map_err(|_| Error::new(Step::W1, "chunk length exceeds u32::MAX"))?;
+        self.sections[db].push(ChunkRef {
+            id: object_id(&chunk),
+            length,
+            first_key,
+        });
+        Ok(chunk)
+    }
+
+    fn manifest(self, mut app_data: AppHashData) -> Result<BuiltManifest, Error> {
+        let state_hash = self.lattice.checksum();
+        app_data.state_hash = state_hash;
+        let data = app_data.encode();
+        let app_hash = app_data.hash();
+        let manifest = Manifest {
+            data,
+            sections: self.sections,
+        };
+        let manifest_bytes = manifest.encode(&self.params)?;
+        let manifest_id = object_id(&manifest_bytes);
+        Ok(BuiltManifest {
+            manifest,
+            manifest_bytes,
+            manifest_id,
+            state_hash,
+            app_hash,
+        })
+    }
+}

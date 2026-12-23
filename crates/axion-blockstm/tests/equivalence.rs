@@ -1,0 +1,992 @@
+//! Block-STM must return exactly what the sequential engine returns.
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_eips::eip7702::Authorization;
+use alloy_primitives::{hex, keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use axion_blockstm::{BlockStm, Interpreter};
+use axion_engine::{
+    AccountChange, Engine, EngineError, EngineOutput, Env, Evm2Sequential, InvalidTransaction,
+    NoNatives, Outcome, PreState, Refusal, Sequential,
+};
+use axion_executor::{
+    decode_block, execute_block, execute_block_over, execute_block_with, AccountInfo, ChainSpec,
+    FlatState, SpecId,
+};
+use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
+use axion_types::{BlockContext, OrderedBlock};
+use k256::ecdsa::SigningKey;
+use revm::context::result::{ExecutionResult, HaltReason, OutOfGasError, SuccessReason};
+
+const CHAIN_ID: u64 = 713_715;
+/// slot0 += 1
+const COUNTER: &[u8] = &[0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00];
+/// slot[calldata[32..64]] = calldata[0..32], then LOG0
+const KEYED: &[u8] = &[
+    0x60, 0x00, 0x35, 0x60, 0x20, 0x35, 0x55, 0x60, 0x20, 0x60, 0x00, 0xa0, 0x00,
+];
+/// slot0 = BALANCE(COINBASE)
+const COINBASE_READER: &[u8] = &[0x41, 0x31, 0x60, 0x00, 0x55, 0x00];
+/// slot0 += 1, then REVERT
+const REVERTER: &[u8] = &[
+    0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd,
+];
+/// SELFDESTRUCT(COINBASE)
+const DESTRUCTOR: &[u8] = &[0x41, 0xff];
+/// Sends CALLVALUE on to calldata[12..32] and stores the balance of it.
+const FORWARDER: &[u8] = &[
+    0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x34, 0x60, 0x00, 0x35, 0x5a, 0xf1, 0x50, 0x60,
+    0x00, 0x35, 0x31, 0x60, 0x00, 0x55, 0x00,
+];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn address(key: &SigningKey) -> [u8; 20] {
+    let point = key.verifying_key().to_encoded_point(false);
+    keccak256(&point.as_bytes()[1..])[12..]
+        .try_into()
+        .expect("address")
+}
+
+fn ecdsa(key: &SigningKey, hash: B256) -> Signature {
+    let (sig, recid) = key
+        .sign_prehash_recoverable(hash.as_slice())
+        .expect("signature");
+    Signature::new(
+        U256::from_be_slice(&sig.to_bytes()[..32]),
+        U256::from_be_slice(&sig.to_bytes()[32..]),
+        recid.is_y_odd(),
+    )
+}
+
+fn sign(key: &SigningKey, tx: TxEip1559) -> Vec<u8> {
+    let signature = ecdsa(key, tx.signature_hash());
+    let mut raw = Vec::new();
+    TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+/// Init code that stores 1 in slot 0 and returns `runtime`.
+fn init_code(runtime: &[u8]) -> Vec<u8> {
+    let mut code = vec![
+        0x60,
+        0x01,
+        0x60,
+        0x00,
+        0x55,
+        0x60,
+        runtime.len() as u8,
+        0x60,
+        0x11,
+        0x60,
+        0x00,
+        0x39,
+        0x60,
+        runtime.len() as u8,
+        0x60,
+        0x00,
+        0xf3,
+    ];
+    code.extend_from_slice(runtime);
+    code
+}
+
+fn account_writes(addr: [u8; 20], balance: U256, code: &[u8]) -> Vec<flat::Write> {
+    let mut writes = vec![
+        flat::Write {
+            key: balance_key(&addr).to_vec(),
+            value: Some(balance.to_be_bytes::<32>().to_vec()),
+        },
+        flat::Write {
+            key: nonce_key(&addr).to_vec(),
+            value: (!code.is_empty()).then(|| 1u64.to_be_bytes().to_vec()),
+        },
+    ];
+    if !code.is_empty() {
+        writes.push(flat::Write {
+            key: code_key(&addr).to_vec(),
+            value: Some(code.to_vec()),
+        });
+        writes.push(flat::Write {
+            key: code_hash_key(&addr).to_vec(),
+            value: Some(keccak256(code).to_vec()),
+        });
+    }
+    writes
+}
+
+struct Case {
+    state: FlatState,
+    block: OrderedBlock,
+}
+
+fn case(seed: u64) -> Case {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let keys = (1..=6u8)
+        .map(|i| SigningKey::from_slice(&[i; 32]).expect("key"))
+        .collect::<Vec<_>>();
+    let senders = keys.iter().map(address).collect::<Vec<_>>();
+    let contracts = [
+        COUNTER,
+        KEYED,
+        COINBASE_READER,
+        REVERTER,
+        DESTRUCTOR,
+        FORWARDER,
+    ];
+    let contract_addresses = (0..contracts.len())
+        .map(|i| [0xc0 + i as u8; 20])
+        .collect::<Vec<_>>();
+    let coinbase = match rng.below(3) {
+        0 => senders[0],
+        1 => contract_addresses[1],
+        _ => [0xd2; 20],
+    };
+    let mut writes = Vec::new();
+    for sender in &senders {
+        writes.extend(account_writes(
+            *sender,
+            U256::from(rng.below(3) + 1) * U256::from(10u64).pow(U256::from(16)),
+            &[],
+        ));
+    }
+    for (addr, code) in contract_addresses.iter().zip(contracts) {
+        writes.extend(account_writes(*addr, U256::from(1000), code));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+
+    let mut nonces = vec![0u64; keys.len()];
+    let len = 2 + rng.below(40) as usize;
+    let gas_limit = if rng.below(3) == 0 {
+        200_000 + rng.below(400_000)
+    } else {
+        30_000_000
+    };
+    let mut txs = Vec::with_capacity(len);
+    for _ in 0..len {
+        let from = rng.below(keys.len() as u64) as usize;
+        let nonce = match rng.below(20) {
+            0 => nonces[from] + 1,
+            1 => nonces[from].saturating_sub(1),
+            _ => nonces[from],
+        };
+        if nonce == nonces[from] {
+            nonces[from] += 1;
+        }
+        let word = |value: U256| value.to_be_bytes::<32>().to_vec();
+        let (to, input, gas) = match rng.below(8) {
+            0 => (
+                TxKind::Call(senders[rng.below(senders.len() as u64) as usize].into()),
+                Vec::new(),
+                21_000,
+            ),
+            1 => (TxKind::Call(coinbase.into()), Vec::new(), 30_000),
+            2 => (
+                TxKind::Create,
+                init_code(if rng.below(2) == 0 {
+                    COUNTER
+                } else {
+                    DESTRUCTOR
+                }),
+                150_000,
+            ),
+            3 => {
+                let mut input = word(U256::from(rng.below(4)));
+                input.extend(word(U256::from(rng.below(3))));
+                (TxKind::Call(contract_addresses[1].into()), input, 60_000)
+            }
+            4 => {
+                let target = [senders[0], coinbase, contract_addresses[0]][rng.below(3) as usize];
+                let mut input = vec![0; 12];
+                input.extend_from_slice(&target);
+                (TxKind::Call(contract_addresses[5].into()), input, 80_000)
+            }
+            _ => {
+                let contract = [0, 2, 3, 4][rng.below(4) as usize];
+                (
+                    TxKind::Call(contract_addresses[contract].into()),
+                    Vec::new(),
+                    60_000,
+                )
+            }
+        };
+        let gas_limit_tx = if rng.below(15) == 0 {
+            gas_limit + 1
+        } else {
+            gas
+        };
+        let value = match rng.below(10) {
+            0 => U256::from(10u64).pow(U256::from(17)),
+            1..=4 => U256::from(rng.below(1000)),
+            _ => U256::ZERO,
+        };
+        txs.push(sign(
+            &keys[from],
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce,
+                max_priority_fee_per_gas: rng.below(5) as u128,
+                max_fee_per_gas: 7 + rng.below(20) as u128,
+                gas_limit: gas_limit_tx,
+                to,
+                value,
+                access_list: Default::default(),
+                input: Bytes::from(input),
+            },
+        ));
+    }
+    Case {
+        state,
+        block: OrderedBlock {
+            context: BlockContext {
+                number: 5,
+                timestamp: 1_700_000_000,
+                time_nanos: 1_700_000_000_000_000_000,
+                gas_limit,
+                chain_id: CHAIN_ID,
+                coinbase,
+                base_fee: U256::from(7).to_be_bytes::<32>(),
+                prevrandao: [1; 32],
+                parent_hash: [2; 32],
+                epoch: None,
+                closing_epoch: None,
+            },
+            txs,
+        },
+    }
+}
+
+fn chain() -> ChainSpec {
+    ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
+    }
+}
+
+#[test]
+fn production_block_stm_accepts_wide_base_fee() {
+    let sender = hex!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266");
+    let recipient = hex!("00000000000000000000000000000000000000a5");
+    let coinbase = hex!("00000000000000000000000000000000000000cb");
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: 713_700,
+            coinbase,
+            base_fee: (U256::ONE << 64usize).to_be_bytes(),
+            prevrandao: [0; 32],
+            parent_hash: [0; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: vec![hex!("02f86e830ae3e48001890100000000000000018252089400000000000000000000000000000000000000a50180c080a0a2a4af84f35e9725f611969dfaeb80af2ecb4deb7cf6ccf23cf7321b68de8531a01ca26df5b5f058fe9c8e77fecc6b0fef320393dc0008d0d1f7dc560f1ae45434").to_vec()],
+    };
+    let mut state = FlatState::default();
+    state
+        .apply(0, &account_writes(sender, U256::ONE << 90usize, &[]))
+        .expect("sender");
+    let output = execute_block_over(
+        &BlockStm::default(),
+        &NoNatives,
+        &mut state,
+        &|_| None,
+        &block,
+        &ChainSpec {
+            chain_id: 713_700,
+            spec: SpecId::AMSTERDAM,
+            h_batch: None,
+        },
+    )
+    .expect("wide base fee");
+    let [receipt] = output.receipts.as_slice() else {
+        panic!("expected one receipt, got {output:?}");
+    };
+    assert!(receipt.status);
+    assert_eq!(receipt.gas_used, 21_000);
+    assert_eq!(output.gas_used, 21_000);
+    assert_eq!(state.balance(&recipient).unwrap(), U256::ONE);
+    assert_eq!(
+        state.balance(&coinbase).unwrap(),
+        U256::from(387381625547900583957000u128)
+    );
+    assert_eq!(receipt.logs.len(), 1);
+}
+
+const INTERPRETERS: [Interpreter; 2] = [Interpreter::Revm, Interpreter::Evm2];
+
+fn engine(interpreter: Interpreter) -> BlockStm {
+    BlockStm {
+        workers: NonZeroUsize::new(4).expect("workers"),
+        min_txs: 0,
+        min_gas: 0,
+        interpreter,
+    }
+}
+
+/// Runs both engines on `block` over `state` and returns the sequential
+/// engine's output. They must give the same outcomes and leave every account
+/// the same, code included: `AccountInfo` equality skips code. An engine may
+/// list an unchanged account or slot the other leaves out, and an account
+/// without code may hold `None` or empty code.
+fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<EngineOutput> {
+    let txs = decode_block(&block.txs, &chain()).ok()?;
+    let context = &block.context;
+    let env = Env {
+        chain_id: CHAIN_ID,
+        spec: chain().spec,
+        number: context.number,
+        timestamp: context.timestamp,
+        time_nanos: context.time_nanos,
+        gas_limit: context.gas_limit,
+        coinbase: context.coinbase.into(),
+        base_fee: U256::from_be_bytes(context.base_fee),
+        prevrandao: context.prevrandao.into(),
+        parent_hash: context.parent_hash.into(),
+        epoch: None,
+        closing_epoch: None,
+    };
+    // Built from entries, so the state indexes its code as a node's does.
+    let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
+    let sequential = Sequential.execute(&env, &txs, &state, &NoNatives);
+    let (block_stm, evm2_block_stm) = (engine(Interpreter::Revm), engine(Interpreter::Evm2));
+    for (name, other) in [
+        ("block-stm", &block_stm as &dyn Engine),
+        ("evm2", &Evm2Sequential as &dyn Engine),
+        ("evm2-block-stm", &evm2_block_stm as &dyn Engine),
+    ] {
+        let actual = other.execute(&env, &txs, &state, &NoNatives);
+        let (sequential, actual) = match (&sequential, actual) {
+            (Ok(sequential), Ok(actual)) => (sequential, actual),
+            (sequential, actual) => {
+                assert_eq!(
+                    actual.err().map(|e| e.to_string()),
+                    sequential.as_ref().err().map(|e| e.to_string()),
+                    "{case} ({name})"
+                );
+                continue;
+            }
+        };
+        assert_eq!(actual.outcomes, sequential.outcomes, "{case} ({name})");
+        let code = |info: &Option<AccountInfo>| {
+            info.as_ref()
+                .map(|info| info.code.clone().filter(|code| !code.is_empty()))
+        };
+        for address in actual.changes.keys().chain(sequential.changes.keys()) {
+            let changes = [&actual, sequential].map(|output| output.changes.get(address));
+            let [info, expected] = changes.map(|change| {
+                change.map_or_else(
+                    || state.account(*address).unwrap(),
+                    |change| change.info.clone(),
+                )
+            });
+            assert_eq!(info, expected, "{case} ({name}): {address}");
+            assert_eq!(code(&info), code(&expected), "{case} ({name}): {address}");
+            let reset =
+                |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
+            assert_eq!(
+                reset(changes[0]),
+                reset(changes[1]),
+                "{case} ({name}): {address}"
+            );
+            let slot = |change: Option<&AccountChange>, slot: U256| match change
+                .and_then(|change| change.storage.get(&slot))
+            {
+                Some(value) => *value,
+                None if reset(change) => U256::ZERO,
+                None => PreState::storage(&state, *address, slot).unwrap(),
+            };
+            for key in changes
+                .iter()
+                .flatten()
+                .flat_map(|change| change.storage.keys())
+            {
+                let values = changes.map(|change| slot(change, *key));
+                assert_eq!(
+                    values[0], values[1],
+                    "{case} ({name}): {address} slot {key}"
+                );
+            }
+        }
+    }
+    sequential.ok()
+}
+
+#[test]
+fn block_stm_matches_sequential_execution() {
+    let chain = chain();
+    let mut executed = 0;
+    for seed in 0..400 {
+        let Case { state, block } = case(seed);
+        engines_agree(&state, &block, &format!("seed {seed}"));
+        let mut sequential_state = state.clone();
+        let sequential =
+            execute_block(&mut sequential_state, &block, &chain).map_err(|e| format!("{e:?}"));
+        for interpreter in INTERPRETERS {
+            let engine = engine(interpreter);
+            let case = format!("seed {seed} ({interpreter:?})");
+            let mut based =
+                FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
+            assert_eq!(
+                execute_block_with(&engine, &mut based, &block, &chain)
+                    .map_err(|e| format!("{e:?}")),
+                sequential,
+                "{case}"
+            );
+            assert_eq!(based.checksum(), sequential_state.checksum(), "{case}");
+            let sequential_rows = sequential_state.entries();
+            for key in state.entries().keys().chain(sequential_rows.keys()) {
+                let row = sequential_rows.get(key);
+                assert_eq!(based.row(key).unwrap().as_deref(), row, "{case}");
+            }
+            for _ in 0..3 {
+                let mut parallel_state = state.clone();
+                let parallel = execute_block_with(&engine, &mut parallel_state, &block, &chain)
+                    .map_err(|e| format!("{e:?}"));
+                assert_eq!(parallel, sequential, "{case}");
+                assert_eq!(
+                    parallel_state.entries(),
+                    sequential_state.entries(),
+                    "{case}"
+                );
+            }
+        }
+        if let Ok(output) = &sequential {
+            executed += output.receipts.iter().filter(|r| r.status).count();
+        }
+    }
+    assert!(executed > 2_000, "only {executed} transactions succeeded");
+}
+
+#[test]
+fn block_stm_runs_code_set_earlier_in_the_block() {
+    let keys = (1..=4u8)
+        .map(|i| SigningKey::from_slice(&[i; 32]).expect("key"))
+        .collect::<Vec<_>>();
+    let senders = keys.iter().map(address).collect::<Vec<_>>();
+    let counter = [0xc0; 20];
+    let mut writes = account_writes(counter, U256::ZERO, COUNTER);
+    for sender in &senders {
+        writes.extend(account_writes(
+            *sender,
+            U256::from(10u64).pow(U256::from(17)),
+            &[],
+        ));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+
+    let call = |nonce, to: [u8; 20], input: Vec<u8>| TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: 10,
+        gas_limit: 150_000,
+        to: TxKind::Call(to.into()),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: Bytes::from(input),
+    };
+    let created = Address::from(senders[0]).create(0);
+    let authorization = Authorization {
+        chain_id: U256::from(CHAIN_ID),
+        address: counter.into(),
+        nonce: 0,
+    };
+    let authorization = {
+        let signature = ecdsa(&keys[3], authorization.signature_hash());
+        authorization.into_signed(signature)
+    };
+    let delegate = TxEip7702 {
+        chain_id: CHAIN_ID,
+        nonce: 0,
+        gas_limit: 100_000,
+        max_fee_per_gas: 10,
+        max_priority_fee_per_gas: 1,
+        to: senders[2].into(),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: Bytes::new(),
+        authorization_list: vec![authorization],
+    };
+    let delegate = {
+        let signature = ecdsa(&keys[2], delegate.signature_hash());
+        let mut raw = Vec::new();
+        TxEnvelope::Eip7702(delegate.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    };
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xd2; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: vec![
+            sign(
+                &keys[0],
+                TxEip1559 {
+                    to: TxKind::Create,
+                    ..call(0, [0; 20], init_code(COUNTER))
+                },
+            ),
+            sign(&keys[1], call(0, created.into(), Vec::new())),
+            delegate,
+            sign(&keys[1], call(1, senders[3], Vec::new())),
+        ],
+    };
+
+    engines_agree(&state, &block, "code set earlier").expect("engines");
+    let mut sequential_state = state.clone();
+    let sequential = execute_block(&mut sequential_state, &block, &chain()).expect("sequential");
+    assert!(sequential.receipts.iter().all(|r| r.status));
+    let slot0 =
+        |addr: &[u8; 20]| U256::from_be_bytes(sequential_state.storage(addr, &[0; 32]).unwrap());
+    assert_eq!(slot0(&created.into()), U256::from(2));
+    assert_eq!(slot0(&senders[3]), U256::from(1));
+    for interpreter in INTERPRETERS {
+        for _ in 0..20 {
+            let mut parallel_state = state.clone();
+            let parallel =
+                execute_block_with(&engine(interpreter), &mut parallel_state, &block, &chain());
+            assert_eq!(parallel.expect("parallel"), sequential);
+            assert_eq!(parallel_state.entries(), sequential_state.entries());
+        }
+    }
+}
+
+#[test]
+fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
+    let coinbase = [0xcb; 20];
+    let keys = [7u8, 8].map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+    let mut writes = account_writes(coinbase, U256::ZERO, &[0x00]);
+    for key in &keys {
+        writes.extend(account_writes(address(key), U256::from(10u64.pow(18)), &[]));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+    let txs = keys
+        .iter()
+        .map(|key| {
+            sign(
+                key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 8,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::repeat_byte(0x99)),
+                    value: U256::from(1),
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            )
+        })
+        .collect();
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase,
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs,
+    };
+    let sequential = engines_agree(&state, &block, "contract coinbase").expect("engines");
+    let info = sequential.changes[&Address::from(coinbase)].info.as_ref();
+    assert!(info.and_then(|info| info.code.as_ref()).is_some());
+}
+#[test]
+fn a_destroyed_account_keeps_its_balance_on_every_engine() {
+    let keys = [7u8, 8].map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+    let mut writes = Vec::new();
+    for key in &keys {
+        writes.extend(account_writes(address(key), U256::from(10u64.pow(18)), &[]));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+    // A creation whose init code is SELFDESTRUCT(ADDRESS), and a transfer.
+    let txs = [
+        (TxKind::Create, vec![0x30, 0xff]),
+        (TxKind::Call(Address::repeat_byte(0x99)), vec![]),
+    ]
+    .into_iter()
+    .zip(&keys)
+    .map(|((to, input), key)| {
+        sign(
+            key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 8,
+                gas_limit: 100_000,
+                to,
+                value: U256::from(1000),
+                access_list: Default::default(),
+                input: input.into(),
+            },
+        )
+    })
+    .collect();
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xcb; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs,
+    };
+    let sequential = engines_agree(&state, &block, "destroyed account").expect("engines");
+    let created = Address::from(address(&keys[0])).create(0);
+    let info = sequential.changes[&created].info.as_ref();
+    assert_eq!(info.map(|info| info.balance), Some(U256::from(1000)));
+}
+
+#[test]
+fn balance_credit_overflow_halts_all_engines() {
+    let coinbase = [0xee; 20];
+    let recipient = Address::repeat_byte(0xdd);
+    let destructor = Address::repeat_byte(0xcc);
+    let keys: Vec<SigningKey> = (1u8..=2)
+        .map(|seed| SigningKey::from_slice(&[seed; 32]).expect("key"))
+        .collect();
+    let senders: Vec<[u8; 20]> = keys.iter().map(address).collect();
+
+    let make_state = |coinbase_bal: U256, recipient_bal: U256, destructor_bal: U256| {
+        let mut writes = Vec::new();
+        for sender in &senders {
+            writes.extend(account_writes(*sender, U256::from(1_000_000_000u64), &[]));
+        }
+        if !coinbase_bal.is_zero() {
+            writes.extend(account_writes(coinbase, coinbase_bal, &[]));
+        }
+        if !recipient_bal.is_zero() {
+            writes.extend(account_writes(recipient.0 .0, recipient_bal, &[]));
+        }
+        if !destructor_bal.is_zero() {
+            writes.extend(account_writes(destructor.0 .0, destructor_bal, DESTRUCTOR));
+        }
+        let mut state = FlatState::new();
+        state.apply(0, &writes).expect("pre-state");
+        state
+    };
+
+    let make_block = |base_fee: u64, txs: Vec<Vec<u8>>| OrderedBlock {
+        context: BlockContext {
+            number: 1,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase,
+            base_fee: U256::from(base_fee).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs,
+    };
+
+    let tx = |key: &SigningKey, to: Address, value: U256, max_fee: u128, tip: u128| {
+        sign(
+            key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce: 0,
+                max_priority_fee_per_gas: tip,
+                max_fee_per_gas: max_fee,
+                gas_limit: 50_000,
+                to: TxKind::Call(to),
+                value,
+                access_list: Default::default(),
+                input: Bytes::new(),
+            },
+        )
+    };
+
+    // 1. Direct value transfer overflow.
+    // 2. Base-fee credit overflow on coinbase.
+    // 3. Tip credit overflow on coinbase (base_fee = 0).
+    // 4. Parallel fee accumulation overflow in Block-STM (two txs, neither touching coinbase).
+    // 5. SELFDESTRUCT balance transfer overflow to coinbase.
+    let cases: Vec<(&str, FlatState, OrderedBlock)> = vec![
+        (
+            "value transfer",
+            make_state(U256::ZERO, U256::MAX, U256::ZERO),
+            make_block(
+                0,
+                vec![
+                    tx(&keys[0], recipient, U256::from(1), 0, 0),
+                    tx(&keys[1], Address::repeat_byte(0x01), U256::ZERO, 0, 0),
+                ],
+            ),
+        ),
+        (
+            "base fee credit",
+            make_state(U256::MAX, U256::ZERO, U256::ZERO),
+            make_block(
+                1,
+                vec![
+                    tx(&keys[0], Address::repeat_byte(0x01), U256::ZERO, 1, 0),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 1, 0),
+                ],
+            ),
+        ),
+        (
+            "tip credit",
+            make_state(U256::MAX, U256::ZERO, U256::ZERO),
+            make_block(
+                0,
+                vec![
+                    tx(&keys[0], Address::repeat_byte(0x01), U256::ZERO, 1, 1),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 1, 1),
+                ],
+            ),
+        ),
+        (
+            "cumulative fee credit",
+            make_state(U256::MAX - U256::from(21_000u64), U256::ZERO, U256::ZERO),
+            make_block(
+                1,
+                vec![
+                    tx(&keys[0], Address::repeat_byte(0x01), U256::ZERO, 1, 0),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 1, 0),
+                ],
+            ),
+        ),
+        (
+            "selfdestruct transfer",
+            make_state(U256::MAX, U256::ZERO, U256::from(1)),
+            make_block(
+                0,
+                vec![
+                    tx(&keys[0], destructor, U256::ZERO, 0, 0),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 0, 0),
+                ],
+            ),
+        ),
+    ];
+
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
+    };
+    let blockstm = BlockStm {
+        workers: NonZeroUsize::new(2).expect("workers"),
+        min_txs: 2,
+        min_gas: 0,
+        interpreter: Interpreter::Revm,
+    };
+    let evm2_blockstm = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..blockstm
+    };
+    let engines: [(&str, &dyn Engine); 4] = [
+        ("sequential", &Sequential),
+        ("block-stm", &blockstm),
+        ("evm2", &Evm2Sequential),
+        ("evm2-block-stm", &evm2_blockstm),
+    ];
+
+    for (name, state, block) in cases {
+        for (engine_name, engine) in engines {
+            let mut s = state.clone();
+            let err = execute_block_with(engine, &mut s, &block, &chain)
+                .expect_err(&format!("{name} on {engine_name} must halt"));
+            assert!(
+                matches!(
+                    err,
+                    axion_executor::BlockError::Engine(EngineError::BalanceOverflow)
+                ),
+                "{name} on {engine_name}: expected BalanceOverflow, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn evm2_matches_sequential_refusals_and_halts() {
+    let key = SigningKey::from_slice(&[7u8; 32]).expect("key");
+    let sender = address(&key);
+    let mut state = FlatState::new();
+    let mut writes = account_writes(sender, U256::from(10u64).pow(U256::from(18)), &[]);
+    // Contract that attempts SSTORE with <= 2300 gas left.
+    let sstore = [0x60, 0x01, 0x60, 0x00, 0x55, 0x00];
+    let target = [0xd0; 20];
+    writes.extend(account_writes(target, U256::ZERO, &sstore));
+    state.apply(0, &writes).expect("pre-state");
+
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 1,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xee; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: vec![
+            // 1. Intrinsic gas too low (gas_limit 20_000 < 21_000).
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 20_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+            // 2. CREATE whose init code ends in STOP.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 100_000,
+                    to: TxKind::Create,
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::from_static(&[0x00]),
+                },
+            ),
+            // 3. SSTORE with <= 2300 gas remaining -> ReentrancySentryOOG.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 1,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 22_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+            // 4. Priority fee above the max fee.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 2,
+                    max_priority_fee_per_gas: 8,
+                    max_fee_per_gas: 7,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+        ],
+    };
+    let output = engines_agree(
+        &state,
+        &block,
+        "halt, create stop, intrinsic gas, priority fee",
+    )
+    .expect("engines");
+    let [intrinsic, create, sentry, priority] = output.outcomes.as_slice() else {
+        panic!("4 outcomes: {:?}", output.outcomes);
+    };
+    assert!(
+        matches!(
+            intrinsic,
+            Outcome::Rejected(Refusal::Invalid(
+                InvalidTransaction::CallGasCostMoreThanGasLimit {
+                    initial_gas: 21_000,
+                    gas_limit: 20_000,
+                }
+            ))
+        ),
+        "{intrinsic:?}"
+    );
+    assert!(
+        matches!(
+            create,
+            Outcome::Executed(ExecutionResult::Success {
+                reason: SuccessReason::Return,
+                ..
+            })
+        ),
+        "{create:?}"
+    );
+    assert!(
+        matches!(
+            sentry,
+            Outcome::Executed(ExecutionResult::Halt {
+                reason: HaltReason::OutOfGas(OutOfGasError::ReentrancySentry),
+                ..
+            })
+        ),
+        "{sentry:?}"
+    );
+    assert!(
+        matches!(
+            priority,
+            Outcome::Rejected(Refusal::Invalid(
+                InvalidTransaction::PriorityFeeGreaterThanMaxFee
+            ))
+        ),
+        "{priority:?}"
+    );
+}

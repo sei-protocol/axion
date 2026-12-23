@@ -1,0 +1,22 @@
+[package]
+name = "axion-evm-tx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+pq = ["dep:axion-pq-auth", "dep:once_cell"]
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+once_cell = { version = "1.21", optional = true }
+axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" }
+
+[dev-dependencies]
+k256.workspace = true
+axion-crypto = { path = "../axion-crypto" }
+
+[lints]
+workspace = true

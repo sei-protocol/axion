@@ -398,5 +398,278 @@ fn key_gen_show_pubkey_import_and_cert() {
             "{}",
             String::from_utf8_lossy(&val.stderr)
         );
+
+        // Offline-root certification using --hot-scheme + --hot-pubkey (no hot private key).
+        let hot_pub = axion()
+            .args(["key", "pubkey", hot_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(hot_pub.status.success());
+        let hot_pub_hex = String::from_utf8(hot_pub.stdout).unwrap().trim().to_owned();
+        let offline_cert = axion()
+            .args([
+                "key",
+                "cert",
+                "--root-key",
+                root_path.to_str().unwrap(),
+                "--hot-scheme",
+                "mldsa44",
+                "--hot-pubkey",
+                &hot_pub_hex,
+                "--validator-key",
+                ed_path.to_str().unwrap(),
+                "--serial",
+                "3",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            offline_cert.status.success(),
+            "{}",
+            String::from_utf8_lossy(&offline_cert.stderr)
+        );
+        assert!(String::from_utf8(offline_cert.stdout)
+            .unwrap()
+            .contains("[pq.hot_certs]"));
     }
+}
+
+#[test]
+fn init_generates_valid_home_for_all_roles() {
+    for role in ["validator", "rpc", "archive"] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let init = axion()
+            .args([
+                "--home",
+                home.to_str().unwrap(),
+                "--json",
+                "init",
+                "--role",
+                role,
+                "--chain-id",
+                "axion-test-9",
+                "--evm-chain-id",
+                "9999",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{role}: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+        assert_eq!(doc["role"], role);
+
+        // Generated genesis.json passes `axion genesis validate`.
+        let gen_val = axion()
+            .args([
+                "genesis",
+                "validate",
+                home.join("genesis.json").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            gen_val.status.success(),
+            "{role} genesis: {}",
+            String::from_utf8_lossy(&gen_val.stderr)
+        );
+
+        // Generated axion.toml passes `axion config validate`.
+        let cfg_val = axion()
+            .args(["--home", home.to_str().unwrap(), "config", "validate"])
+            .output()
+            .unwrap();
+        assert!(
+            cfg_val.status.success(),
+            "{role} config: {}",
+            String::from_utf8_lossy(&cfg_val.stderr)
+        );
+
+        // Refuses overwrite without --force; succeeds with --force.
+        let again = axion()
+            .args(["--home", home.to_str().unwrap(), "init", "--role", role])
+            .output()
+            .unwrap();
+        assert_eq!(again.status.code(), Some(3));
+        let forced = axion()
+            .args([
+                "--home",
+                home.to_str().unwrap(),
+                "init",
+                "--role",
+                role,
+                "--force",
+            ])
+            .output()
+            .unwrap();
+        assert!(forced.status.success());
+    }
+}
+
+#[test]
+fn completions_and_man_generate_output() {
+    for shell in ["bash", "zsh", "fish"] {
+        let out = axion().args(["completions", shell]).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("axion"), "{shell} completions missing axion");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let man_dir = dir.path().join("man");
+    let out = axion()
+        .args(["man", "--out-dir", man_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(man_dir.join("axion.1").exists());
+    assert!(man_dir.join("axion-node.1").exists());
+    assert!(man_dir.join("axion-init.1").exists());
+}
+
+#[test]
+fn status_queries_metrics_and_rpc_endpoints() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let metrics_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    let metrics_thread = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = metrics_listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = stream.read(&mut req).unwrap();
+            let head = String::from_utf8_lossy(&req[..n]);
+            let resp = if head.starts_with("GET /healthz ") || head.starts_with("GET /readyz ") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 55\r\n\r\naxion_road 42\naxion_block 128\naxion_peers 4\n"
+            };
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = rpc_listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = stream.read(&mut req).unwrap();
+            let body = String::from_utf8_lossy(&req[..n]);
+            let json = if body.contains("eth_chainId") {
+                r#"{"jsonrpc":"2.0","id":1,"result":"0xae3f3"}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"result":"0x80"}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+                json.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let out = axion()
+        .args([
+            "--json",
+            "status",
+            "--metrics",
+            &metrics_addr.to_string(),
+            "--rpc",
+            &rpc_addr.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["ready"], true);
+    assert_eq!(doc["road"], 42);
+    assert_eq!(doc["block"], 128);
+    assert_eq!(doc["peers"], 4);
+    assert_eq!(doc["rpc_chain_id"], "0xae3f3");
+    assert_eq!(doc["rpc_block_number"], "0x80");
+
+    metrics_thread.join().unwrap();
+    rpc_thread.join().unwrap();
+}
+
+#[test]
+fn dev_produces_blocks_with_builtin_genesis() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = axion()
+        .args([
+            "dev",
+            "--data",
+            dir.path().to_str().unwrap(),
+            "--block-time",
+            "50",
+            "--rpc",
+            "127.0.0.1:0",
+            "--ws",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut saw_block = false;
+    for line in lines.by_ref().take(10) {
+        let line = line.unwrap();
+        if line.starts_with("block 1 ") {
+            saw_block = true;
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(saw_block, "axion dev did not produce block 1");
+}
+
+#[test]
+fn config_validate_rejects_bad_rust_log_and_duplicate_peer_addrs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("axion.toml");
+    write_file(&cfg, "[node]\ngenesis = \"/tmp/genesis.json\"\n");
+    let bad_log = axion()
+        .args(["--config", cfg.to_str().unwrap(), "config", "validate"])
+        .env("RUST_LOG", "axion=notalevel")
+        .output()
+        .unwrap();
+    assert_eq!(bad_log.status.code(), Some(3));
+
+    let dup_cfg = dir.path().join("dup.toml");
+    let k1 = "11".repeat(32);
+    let k2 = "22".repeat(32);
+    write_file(
+        &dup_cfg,
+        &format!(
+            "[node]\ngenesis = \"/tmp/genesis.json\"\n\
+             [[p2p.peers]]\nvalidator_key = \"{k1}\"\nnode_key = \"{k1}\"\naddress = \"127.0.0.1:26656\"\n\
+             [[p2p.peers]]\nvalidator_key = \"{k2}\"\nnode_key = \"{k2}\"\naddress = \"127.0.0.1:26656\"\n"
+        ),
+    );
+    let dup = axion()
+        .args(["--config", dup_cfg.to_str().unwrap(), "config", "validate"])
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(3));
 }

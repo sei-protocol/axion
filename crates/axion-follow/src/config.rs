@@ -1019,6 +1019,7 @@ pub fn resolve(
 
 fn resolve_peers(peers: Vec<PeerConfig>) -> Result<Vec<PeerConfig>, ConfigError> {
     let mut out = Vec::with_capacity(peers.len());
+    let mut seen_addrs = std::collections::HashSet::with_capacity(peers.len());
     for (i, mut p) in peers.into_iter().enumerate() {
         let vk_raw = p
             .validator_key
@@ -1050,6 +1051,12 @@ fn resolve_peers(peers: Vec<PeerConfig>) -> Result<Vec<PeerConfig>, ConfigError>
         if p.address.trim().is_empty() {
             return Err(ConfigError::Validation(format!(
                 "p2p.peers[{i}].address must not be empty"
+            )));
+        }
+        if !seen_addrs.insert(p.address.clone()) {
+            return Err(ConfigError::Validation(format!(
+                "p2p.peers[{i}].address {:?} is duplicated",
+                p.address
             )));
         }
         if let Some(ref tls) = p.tls_rpk {

@@ -24,8 +24,22 @@ use tracing_subscriber::Layer as _;
 pub mod cli;
 pub mod config;
 mod key;
+mod ops;
 mod startup;
 mod validator;
+
+/// Validates `RUST_LOG` (when set and non-empty) using the same `Targets` parser
+/// as [`init_logs_with`].
+pub(crate) fn validate_rust_log() -> std::result::Result<(), String> {
+    match env::var("RUST_LOG") {
+        Ok(spec) if !spec.is_empty() => {
+            spec.parse::<Targets>()
+                .map_err(|e| format!("RUST_LOG={spec}: {e}"))?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Logs to stdout at the levels `RUST_LOG` names, or `default_level` for
 /// Axion's own crates and warn for other crates.

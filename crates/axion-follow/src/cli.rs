@@ -71,6 +71,51 @@ pub struct Cli {
 pub enum Command {
     /// Run a production Axion node (validator, rpc, or archive).
     Node(Box<NodeArgs>),
+    /// Initialize a new Axion home directory (keys, native genesis.json, axion.toml).
+    Init {
+        /// Node role template: validator, rpc, or archive.
+        #[arg(long, default_value = "validator")]
+        role: Role,
+        /// Consensus chain ID for the generated genesis.json.
+        #[arg(long, default_value = "axion-local-1")]
+        chain_id: String,
+        /// Numeric EVM chain ID for the generated genesis.json.
+        #[arg(long, default_value_t = 713715)]
+        evm_chain_id: u64,
+        /// Overwrite existing config, genesis, and key files in the home directory.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run a single-node local devnet without Autobahn consensus.
+    Dev {
+        /// Path to dev genesis JSON or native v1 genesis.json (built-in dev genesis if omitted).
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        /// Directory for the devnet block log.
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Block production interval in milliseconds.
+        #[arg(long, default_value_t = 500)]
+        block_time: u64,
+        /// HTTP JSON-RPC listen address.
+        #[arg(long, default_value = "127.0.0.1:8545")]
+        rpc: SocketAddr,
+        /// WebSocket JSON-RPC listen address.
+        #[arg(long, default_value = "127.0.0.1:8546")]
+        ws: SocketAddr,
+    },
+    /// Query a running Axion node's health, readiness, metrics, and optional RPC head.
+    Status {
+        /// Node metrics/health address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Optional JSON-RPC address (host:port) to query eth_chainId and eth_blockNumber.
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
     /// Inspect or validate effective axion.toml configuration.
     Config {
         #[command(subcommand)]
@@ -85,6 +130,17 @@ pub enum Command {
     Key {
         #[command(subcommand)]
         cmd: KeyCmd,
+    },
+    /// Generate shell completion scripts for bash, zsh, fish, elvish, or powershell.
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+    /// Generate man pages for axion and all subcommands into a directory.
+    Man {
+        /// Output directory for generated .1 man pages.
+        #[arg(long)]
+        out_dir: PathBuf,
     },
 }
 
@@ -306,8 +362,14 @@ pub enum KeyCmd {
         #[arg(long)]
         root_key: PathBuf,
         /// Path to hot private key (ML-DSA-44/65/87 or SLH-DSA-SHAKE-192f PKCS#8 PEM).
-        #[arg(long)]
-        hot_key: PathBuf,
+        #[arg(long, conflicts_with_all = ["hot_scheme", "hot_pubkey"])]
+        hot_key: Option<PathBuf>,
+        /// Hot key PQ scheme for offline-root certification (requires --hot-pubkey).
+        #[arg(long, requires = "hot_pubkey", conflicts_with = "hot_key")]
+        hot_scheme: Option<KeyScheme>,
+        /// Hot public key as hex for offline-root certification (requires --hot-scheme).
+        #[arg(long, requires = "hot_scheme", conflicts_with = "hot_key")]
+        hot_pubkey: Option<String>,
         /// Validator Ed25519 identity: path to PKCS#8 PEM key or 64-char hex public key.
         #[arg(long)]
         validator_key: String,
@@ -317,20 +379,20 @@ pub enum KeyCmd {
     },
 }
 
-struct CliErr {
+pub(crate) struct CliErr {
     code: u8,
     message: String,
 }
 
 impl CliErr {
-    fn config(msg: impl Into<String>) -> Self {
+    pub(crate) fn config(msg: impl Into<String>) -> Self {
         Self {
             code: CONFIG_EXIT_CODE,
             message: msg.into(),
         }
     }
 
-    fn runtime(msg: impl Into<String>) -> Self {
+    pub(crate) fn runtime(msg: impl Into<String>) -> Self {
         Self {
             code: 1,
             message: msg.into(),
@@ -377,6 +439,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                     Ok(ExitCode::SUCCESS)
                 }
                 ConfigCmd::Validate => {
+                    crate::validate_rust_log().map_err(CliErr::config)?;
                     if cli.json {
                         println!("{{\"valid\":true}}");
                     } else {
@@ -386,9 +449,79 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 }
             }
         }
+        Command::Init {
+            role,
+            chain_id,
+            evm_chain_id,
+            force,
+        } => crate::ops::run_init(crate::ops::InitOpts {
+            home: cli.home.unwrap_or_else(|| PathBuf::from("axion-home")),
+            role,
+            chain_id,
+            evm_chain_id,
+            force,
+            json: cli.json,
+        }),
+        Command::Dev {
+            genesis,
+            data,
+            block_time,
+            rpc,
+            ws,
+        } => {
+            let data = data.unwrap_or_else(|| match &cli.home {
+                Some(h) => h.join("dev-data"),
+                None => PathBuf::from("axion-dev-data"),
+            });
+            crate::ops::run_dev(crate::ops::DevOpts {
+                genesis,
+                data,
+                block_time_ms: block_time,
+                rpc,
+                ws,
+            })
+        }
+        Command::Status {
+            metrics,
+            rpc,
+            timeout,
+        } => {
+            let (cfg_metrics, cfg_rpc) =
+                if metrics.is_none() && (cli.config.is_some() || cli.home.is_some()) {
+                    let explicit_config = cli.config.is_some();
+                    match load_and_resolve(
+                        cli.home,
+                        cli.config,
+                        cli.log_level,
+                        cli.log_format,
+                        ConfigFile::default(),
+                    ) {
+                        Ok(resolved) => (
+                            resolved.metrics.listen,
+                            resolved.rpc.listen.map(|a| a.to_string()),
+                        ),
+                        Err(e) if explicit_config => return Err(e),
+                        Err(_) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+            let metrics = metrics
+                .or(cfg_metrics)
+                .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+            let rpc = rpc.or(cfg_rpc);
+            crate::ops::run_status(crate::ops::StatusOpts {
+                metrics,
+                rpc,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
         Command::Genesis { cmd } => run_genesis(cmd, cli.json),
         Command::Key { cmd } => run_key(cmd, cli.json),
         Command::Node(args) => run_node(cli.home, cli.config, cli.log_level, cli.log_format, *args),
+        Command::Completions { shell } => crate::ops::run_completions(shell),
+        Command::Man { out_dir } => crate::ops::run_man(&out_dir),
     }
 }
 
@@ -608,9 +741,19 @@ fn run_key(cmd: KeyCmd, json: bool) -> Result<ExitCode, CliErr> {
         KeyCmd::Cert {
             root_key,
             hot_key,
+            hot_scheme,
+            hot_pubkey,
             validator_key,
             serial,
-        } => run_key_cert(&root_key, &hot_key, &validator_key, serial, json),
+        } => run_key_cert(
+            &root_key,
+            hot_key.as_deref(),
+            hot_scheme,
+            hot_pubkey.as_deref(),
+            &validator_key,
+            serial,
+            json,
+        ),
     }
 }
 
@@ -721,7 +864,9 @@ fn inspect_pem_file(path: &Path) -> Result<(KeyScheme, Vec<u8>), CliErr> {
 #[cfg(not(feature = "pq"))]
 fn run_key_cert(
     _root_key: &Path,
-    _hot_key: &Path,
+    _hot_key: Option<&Path>,
+    _hot_scheme: Option<KeyScheme>,
+    _hot_pubkey: Option<&str>,
     _validator_key: &str,
     _serial: u64,
     _json: bool,
@@ -732,7 +877,9 @@ fn run_key_cert(
 #[cfg(feature = "pq")]
 fn run_key_cert(
     root_key_path: &Path,
-    hot_key_path: &Path,
+    hot_key_path: Option<&Path>,
+    hot_scheme_arg: Option<KeyScheme>,
+    hot_pubkey_arg: Option<&str>,
     validator_key_arg: &str,
     serial: u64,
     json: bool,
@@ -742,7 +889,22 @@ fn run_key_cert(
         .map_err(|e| CliErr::config(format!("{}: {e}", root_key_path.display())))?;
     let root = axion_pq::root::Key::from_bytes(&root_secret).map_err(CliErr::config)?;
 
-    let (hot_scheme, hot_pub) = inspect_pem_file(hot_key_path)?;
+    let (hot_scheme, hot_pub) = match (hot_key_path, hot_scheme_arg, hot_pubkey_arg) {
+        (Some(path), None, None) => inspect_pem_file(path)?,
+        (None, Some(scheme), Some(pub_hex)) => {
+            let bytes = hex::decode(pub_hex.strip_prefix("0x").unwrap_or(pub_hex))
+                .map_err(|e| CliErr::config(format!("hot_pubkey is not valid hex: {e}")))?;
+            if bytes.is_empty() {
+                return Err(CliErr::config("hot_pubkey must not be empty"));
+            }
+            (scheme, bytes)
+        }
+        _ => {
+            return Err(CliErr::config(
+                "pass either --hot-key <pem> or both --hot-scheme and --hot-pubkey",
+            ));
+        }
+    };
     let pq_scheme = match hot_scheme {
         KeyScheme::Mldsa44 => axion_pq::hot::Scheme::MlDsa44,
         KeyScheme::Mldsa65 => axion_pq::hot::Scheme::MlDsa65,
@@ -778,6 +940,15 @@ fn run_key_cert(
             CliErr::config("validator Ed25519 public key hex must be 32 bytes (64 hex chars)")
         })?
     };
+
+    if axion_pq::hot::Public::new(pq_scheme, &hot_pub).is_none() {
+        return Err(CliErr::config(format!(
+            "invalid {} public key (expected {} bytes, got {})",
+            hot_scheme.as_str(),
+            pq_scheme.public_len(),
+            hot_pub.len(),
+        )));
+    }
 
     let cert = axion_p2p::hot::Cert::certify(&root, &validator_pub, pq_scheme, serial, hot_pub);
     let cert_hex = hex::encode(cert.encode());

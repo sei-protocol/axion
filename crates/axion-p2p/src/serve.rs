@@ -9,7 +9,7 @@ use std::io::{Error, Result};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 use crate::autobahn::{
@@ -72,33 +72,35 @@ pub fn is_refused(e: &Error) -> bool {
     e.get_ref().is_some_and(|e| e.is::<Refused>())
 }
 
-/// Offers `rpc` to the client again and again, handling each call on a task
-/// of its own. The tasks are aborted once this returns or is dropped.
+/// Offers up to `rpc.concurrent` streams to the client in parallel, handling
+/// each call on its own worker so high-RTT links are not serialised to one
+/// stream offer per RTT. Workers are aborted once this returns or is dropped.
 async fn each<D, F, Fut>(rpc: &Rpc, mux: &Mux, data: &Arc<D>, handle: F) -> Result<()>
 where
     D: Send + Sync + 'static,
-    F: Fn(Stream, Arc<D>) -> Fut,
+    F: Fn(Stream, Arc<D>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let (refuse, mut refused) = mpsc::channel(1);
-    let accept = async {
-        let mut tasks = JoinSet::new();
-        loop {
-            let stream = rpc.serve(mux).await?;
-            while tasks.try_join_next().is_some() {}
-            let (handled, refuse) = (handle(stream, data.clone()), refuse.clone());
-            tasks.spawn(async move {
-                if let Err(e) = handled.await {
+    let rpc = *rpc;
+    let handle = Arc::new(handle);
+    let mut tasks = JoinSet::new();
+    for _ in 0..rpc.concurrent.max(1) {
+        let (mux, data, handle) = (mux.clone(), data.clone(), handle.clone());
+        tasks.spawn(async move {
+            loop {
+                let stream = rpc.serve(&mux).await?;
+                if let Err(e) = handle(stream, data.clone()).await {
                     if is_refused(&e) {
-                        let _ = refuse.try_send(e);
+                        return Err(e);
                     }
                 }
-            });
-        }
-    };
-    tokio::select! {
-        r = accept => r,
-        Some(e) = refused.recv() => Err(e),
+            }
+        });
+    }
+    match tasks.join_next().await {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => Err(Error::other(e)),
+        None => Ok(()),
     }
 }
 
@@ -184,7 +186,7 @@ pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>)
         each(&PING, mux, &v, ping),
         each(&CONSENSUS, mux, &v, move |s, v| consensus(s, v, from)),
         each(&STREAM_LANE_PROPOSALS, mux, &v, lane_proposals),
-        each(&STREAM_LANE_VOTES, mux, &v, |s, v: Arc<V>| {
+        each(&STREAM_LANE_VOTES, mux, &v, move |s, v: Arc<V>| {
             let votes = v.lane_votes();
             feed(s, votes, move |(v, to)| {
                 to.is_none_or(|to| to == from).then_some(v)
@@ -570,5 +572,34 @@ mod tests {
         let s = PING.call(&client).await.unwrap();
         s.send_msg(&PingReq {}).await.unwrap();
         s.recv_msg::<PingResp>().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offers_concurrent_get_block_streams_in_parallel() {
+        let (server, client) = pair().await;
+        tokio::spawn(async move { serve(&server, Arc::new(Held)).await });
+
+        // Open all GET_BLOCK.concurrent streams concurrently before sending any
+        // request so each stream remains open while the rest are accepted.
+        let mut streams = Vec::new();
+        for _ in 0..GET_BLOCK.concurrent {
+            let s = tokio::time::timeout(Duration::from_secs(2), GET_BLOCK.call(&client))
+                .await
+                .expect("server must pre-offer concurrent GET_BLOCK streams in parallel")
+                .unwrap();
+            streams.push(s);
+        }
+        for s in streams {
+            s.send_msg(&GetBlockReq {
+                pos: Some(LaneBlockPos {
+                    index: Some(1),
+                    offset: Some(0),
+                }),
+            })
+            .await
+            .unwrap();
+            let resp = s.recv_msg::<GetBlockResp>().await.unwrap();
+            assert!(resp.block.is_some());
+        }
     }
 }

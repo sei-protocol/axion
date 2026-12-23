@@ -271,25 +271,6 @@ impl<E: Epochs> Follower<E> {
         let fetch = async move {
             let mut tasks = JoinSet::new();
             for (offset, want) in wants.iter().copied().enumerate() {
-                // Each block is asked of a different answering peer first, so
-                // a road's blocks come from every peer at once, within each
-                // peer's limit of GET_BLOCK calls in flight. `None` is `mux`.
-                let n = others.len();
-                let ready: Vec<_> = (0..n).filter(|&i| others[i].ready()).collect();
-                let first = (offset % (ready.len() + 1))
-                    .checked_sub(1)
-                    .map(|i| ready[i])
-                    .filter(|&i| others[i].go_first());
-                let rest = (0..n)
-                    .map(|k| (k + offset) % n)
-                    .filter(|&i| Some(i) != first && others[i].ready());
-                let order: Vec<_> = match first {
-                    Some(i) => std::iter::once(Some(i))
-                        .chain(rest.map(Some))
-                        .chain(std::iter::once(None))
-                        .collect(),
-                    None => std::iter::once(None).chain(rest.map(Some)).collect(),
-                };
                 let (mux, slots) = (mux.clone(), slots.clone());
                 let (others, held) = (others.clone(), held.clone());
                 tasks.spawn(
@@ -308,13 +289,43 @@ impl<E: Epochs> Follower<E> {
                                 tokio::time::sleep(RETRY).await;
                                 continue;
                             }
+                            // Recompute peer order each round so peers leaving
+                            // cooldown rejoin and newly stalled peers are skipped.
+                            // `None` is `mux`.
+                            let n = others.len();
+                            let ready: Vec<_> = (0..n).filter(|&i| others[i].ready()).collect();
+                            let first = (offset % (ready.len() + 1))
+                                .checked_sub(1)
+                                .map(|i| ready[i])
+                                .filter(|&i| others[i].go_first());
+                            let rest = (0..n)
+                                .map(|k| (k + offset) % n)
+                                .filter(|&i| Some(i) != first && others[i].ready());
+                            let order: Vec<_> = match first {
+                                Some(i) => std::iter::once(Some(i))
+                                    .chain(rest.map(Some))
+                                    .chain(std::iter::once(None))
+                                    .collect(),
+                                None => std::iter::once(None).chain(rest.map(Some)).collect(),
+                            };
                             for peer in &order {
                                 let Some(i) = *peer else {
                                     // Every call waiting for a stream wakes on each frame
                                     // the connection carries, so only as many wait as can
                                     // be served.
-                                    let _slot = slots.acquire().await.map_err(Error::other)?;
-                                    if let Some(b) = get_block(&mux, index, offset as u64).await? {
+                                    let ask_mux = async {
+                                        let _slot = slots.acquire().await.map_err(Error::other)?;
+                                        get_block(&mux, index, offset as u64).await
+                                    };
+                                    let got = if others.is_empty() {
+                                        ask_mux.await?
+                                    } else {
+                                        match tokio::time::timeout(ASK_OTHER, ask_mux).await {
+                                            Ok(r) => r?,
+                                            Err(_) => None,
+                                        }
+                                    };
+                                    if let Some(b) = got {
                                         verify_block(&b, &want).map_err(invalid)?;
                                         return Ok::<_, Error>((offset, b));
                                     }
@@ -731,6 +742,22 @@ mod tests {
         let expected_primary = (0..n).filter(|o| o % 3 == 0).count();
         assert_eq!(primary_asks.load(Relaxed), expected_primary);
         assert_eq!(fast_asks.load(Relaxed), n - expected_primary);
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_others_when_primary_get_block_stalls() {
+        let (primary_srv, client) = pair().await;
+        serve_qc(primary_srv.clone());
+        // Primary hangs on GET_BLOCK far beyond ASK_OTHER.
+        serve_counted(primary_srv, Duration::from_secs(30));
+
+        let (fast_srv, fast_other) = pair().await;
+        serve_counted(fast_srv, Duration::ZERO);
+
+        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = follower.with_others(vec![fast_other]);
+        let b = tokio::time::timeout(ASK_OTHER * 3, follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
     }
 
     #[test]

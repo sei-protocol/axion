@@ -23,10 +23,12 @@ Deprecating an account scheme locks the accounts that use it.
 
 ## Upgrade a committee
 
-Use a fresh data directory and distribute the same `genesis.json` to all validators and followers. Old SHA2 roots and certificates are incompatible. Each validator needs a separate offline SLH-DSA-SHAKE-192f root (`axion key gen --scheme shake192f --out root.pem`), with its 48-byte public key set in `genesis.json`. To issue or rotate a hot-key certificate without changing genesis:
+Use a fresh data directory and distribute the same `genesis.json` to all validators and followers. Old SHA2 roots and certificates are incompatible. Each validator needs a separate offline SLH-DSA-SHAKE-192f root (`axion key gen --scheme shake192f --out root.pem`), with its 48-byte public key set in `genesis.json`. The node derives its PQ hot keys from its validator seed, not from the offline root, and verifies at startup that the certified hot keys match its derived keys.
 
-1. Generate the hot key (`axion key gen --scheme mldsa44 --out hot.pem`).
-2. Certify it with the offline root key (`axion key cert --root-key root.pem --hot-key hot.pem --serial N`, or pass `--hot-scheme` and `--hot-pubkey` on an air-gapped machine).
+To issue or rotate a hot-key certificate without changing genesis:
+
+1. Obtain the validator's 32-byte identity public key (`axion key pubkey validator.pem`) and its seed-derived hot public key for the target scheme (e.g. `mldsa44`).
+2. Certify that hot public key with the offline root key (`axion key cert --root-key root.pem --validator-key <validator-64-hex> --hot-scheme mldsa44 --hot-pubkey <hot-pub-hex> --serial N`, or `--hot-key <hot.pem>` when certifying a PEM directly).
 3. Add the printed `[pq.hot_certs]` snippet to `axion.toml` (or place the cert file in `[pq].hot_certs_dir`) and restart the node.
 
 Certify every scheduled scheme and the SHAKE backup even when no switch is planned. Axion selects the highest valid serial per scheme.

@@ -56,9 +56,9 @@ Common flags:
 | `--rpc host:port` | off | Serves Ethereum JSON-RPC over HTTP and WebSocket. |
 | `--forward URL` | off | Forwards write JSON-RPC methods (`eth_sendRawTransaction`). |
 | `--metrics host:port` | off | Serves Prometheus metrics and health probes. |
-| `--role validator\|rpc\|archive` | `rpc` | Enforces role invariants and sets default history retention. |
-| `--history ROADS\|all\|none` | role default | Block history retention (`all`, `none`, or positive road count). |
-| `--store redb\|changelog` | `changelog` | State storage backend. |
+| `--role validator\|rpc\|archive` | none | Enforces role invariants and sets default history retention (omitting skips role checks). |
+| `--history ROADS\|all\|none` | 4,320,000 roads (1,024 for `validator`, `all` for `archive`) | Block history retention (`all`, `none`, or positive road count). |
+| `--store redb\|changelog` | `redb` | State storage backend. |
 | `--snapshots-dir DIR`, `--state-sync-dir DIR`, `--snapshot-every N` | off | Periodic full or chapter 04 state-sync snapshot production. |
 | `--receipts-mib N` | 256 | Memory budget for cached `eth_getBlockReceipts` answers. |
 | `--max-simulations N` | `runtime.cpus` | Concurrent `eth_call` / `eth_estimateGas` simulations. |

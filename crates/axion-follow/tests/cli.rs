@@ -833,3 +833,55 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
         .unwrap();
     assert_eq!(bad_hash.status.code(), Some(3));
 }
+
+#[test]
+fn genesis_rejects_empty_alloc_and_classical_rejects_pq_genesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let val_key = format!(
+        "0x{}",
+        hex::encode(axion_crypto::ed25519_pubkey_from_seed(&[9u8; 32]))
+    );
+    let empty_alloc = dir.path().join("empty_alloc.json");
+    std::fs::write(
+        &empty_alloc,
+        format!(
+            r#"{{
+  "version": 1,
+  "chain_id": "axion-test-1",
+  "evm_chain_id": 713715,
+  "genesis_time": "2026-01-01T00:00:00Z",
+  "initial_height": 1,
+  "block_gas_limit": 100000000,
+  "epoch": {{ "max_gas": 25000000 }},
+  "validators": [{{ "validator_key": "{val_key}" }}],
+  "evm_alloc": {{}}
+}}"#
+        ),
+    )
+    .unwrap();
+    let out = axion()
+        .args(["genesis", "validate", empty_alloc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+
+    let pq_genesis = dir.path().join("pq_genesis.json");
+    std::fs::write(&pq_genesis, minimal_genesis_json(true)).unwrap();
+    let pq_out = axion()
+        .args(["genesis", "validate", pq_genesis.to_str().unwrap()])
+        .output()
+        .unwrap();
+    #[cfg(not(feature = "pq"))]
+    {
+        assert_eq!(pq_out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&pq_out.stderr).contains(PQ_ERR));
+    }
+    #[cfg(feature = "pq")]
+    {
+        assert!(
+            pq_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pq_out.stderr)
+        );
+    }
+}

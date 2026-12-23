@@ -218,9 +218,14 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
                 killed(child);
             }
 
-            // Re-importing into an already-initialized data dir is refused.
-            let (mut child, _) = follow(&dir, store, Some(6), None);
-            assert!(!child.wait().unwrap().success(), "{store} {step}");
+            // Re-importing into an already-initialized data dir is refused (both same and mismatched hash).
+            for app_hash in [5u8, 6u8] {
+                let (mut child, _) = follow(&dir, store, Some(app_hash), None);
+                assert!(
+                    !child.wait().unwrap().success(),
+                    "{store} {step} hash={app_hash}"
+                );
+            }
             fs::remove_dir_all(&dir).unwrap();
         }
     }

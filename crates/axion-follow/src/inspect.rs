@@ -28,7 +28,6 @@ struct PeerRow {
     connected: bool,
     quiet_seconds: Option<f64>,
     messages: Option<u64>,
-    closed_total: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,7 +73,6 @@ pub(crate) fn run_peers(opts: PeersOpts) -> Result<ExitCode, CliErr> {
                     connected: false,
                     quiet_seconds: None,
                     messages: None,
-                    closed_total: None,
                     address: None,
                     evm_rpc: None,
                 });
@@ -88,7 +86,6 @@ pub(crate) fn run_peers(opts: PeersOpts) -> Result<ExitCode, CliErr> {
                     connected: false,
                     quiet_seconds: None,
                     messages: None,
-                    closed_total: None,
                     address: None,
                     evm_rpc: None,
                 });
@@ -102,28 +99,13 @@ pub(crate) fn run_peers(opts: PeersOpts) -> Result<ExitCode, CliErr> {
                     connected: false,
                     quiet_seconds: None,
                     messages: None,
-                    closed_total: None,
                     address: None,
                     evm_rpc: None,
                 });
                 row.messages = Some(row.messages.unwrap_or(0).saturating_add(s.value as u64));
             }
         }
-        for s in m.samples("axion_validator_peer_closed_total") {
-            if let Some(peer) = s.labels.get("peer") {
-                let row = map.entry(peer.clone()).or_insert_with(|| PeerRow {
-                    peer: peer.clone(),
-                    connected: false,
-                    quiet_seconds: None,
-                    messages: None,
-                    closed_total: None,
-                    address: None,
-                    evm_rpc: None,
-                });
-                row.closed_total =
-                    Some(row.closed_total.unwrap_or(0).saturating_add(s.value as u64));
-            }
-        }
+        let closed_total = m.sum("axion_validator_peer_closed_total").map(|v| v as u64);
 
         // Enrich with configured peer addresses when label prefixes match.
         for row in map.values_mut() {
@@ -141,10 +123,10 @@ pub(crate) fn run_peers(opts: PeersOpts) -> Result<ExitCode, CliErr> {
         let mut wire_tx_bytes: Option<u64> = None;
         for s in m.samples("axion_p2p_message_bytes_total") {
             match s.labels.get("direction").map(String::as_str) {
-                Some("in") | Some("recv") => {
+                Some("received") | Some("in") | Some("recv") => {
                     wire_rx_bytes = Some(wire_rx_bytes.unwrap_or(0).saturating_add(s.value as u64));
                 }
-                Some("out") | Some("send") => {
+                Some("sent") | Some("out") | Some("send") => {
                     wire_tx_bytes = Some(wire_tx_bytes.unwrap_or(0).saturating_add(s.value as u64));
                 }
                 _ => {}
@@ -162,17 +144,22 @@ pub(crate) fn run_peers(opts: PeersOpts) -> Result<ExitCode, CliErr> {
                     "metrics": opts.metrics,
                     "connected": connected,
                     "total": total,
+                    "closed_total": closed_total,
                     "wire_rx_bytes": wire_rx_bytes,
                     "wire_tx_bytes": wire_tx_bytes,
                     "peers": peers,
                 })
             );
         } else {
-            println!("peers: {connected}/{total} connected ({})", opts.metrics);
+            let closed_suffix = closed_total.map_or_else(String::new, |c| format!(" closed={c}"));
+            println!(
+                "peers: {connected}/{total} connected{closed_suffix} ({})",
+                opts.metrics
+            );
             if !peers.is_empty() {
                 println!(
-                    "{:<18} {:<6} {:>9} {:>12} {:>8}  ADDRESS",
-                    "PEER", "STATE", "QUIET", "MESSAGES", "CLOSED"
+                    "{:<18} {:<6} {:>9} {:>12}  ADDRESS",
+                    "PEER", "STATE", "QUIET", "MESSAGES"
                 );
                 for p in &peers {
                     let st = if p.connected { "UP" } else { "DOWN" };
@@ -180,12 +167,8 @@ pub(crate) fn run_peers(opts: PeersOpts) -> Result<ExitCode, CliErr> {
                         .quiet_seconds
                         .map_or_else(|| "-".into(), |q| format!("{q:.1}s"));
                     let msgs = p.messages.map_or_else(|| "-".into(), |n| n.to_string());
-                    let closed = p.closed_total.map_or_else(|| "-".into(), |n| n.to_string());
                     let addr = p.address.as_deref().unwrap_or("-");
-                    println!(
-                        "{:<18} {:<6} {:>9} {:>12} {:>8}  {addr}",
-                        p.peer, st, quiet, msgs, closed
-                    );
+                    println!("{:<18} {:<6} {:>9} {:>12}  {addr}", p.peer, st, quiet, msgs);
                 }
             }
         }
@@ -227,28 +210,54 @@ pub(crate) fn run_road(opts: RoadOpts) -> Result<ExitCode, CliErr> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliErr::runtime(e.to_string()))?;
 
     runtime.block_on(async move {
-        let mut calls: Vec<(&str, Value)> = vec![("eth_getBlockByNumber", json!([tag, false]))];
-        if opts.receipts {
-            calls.push(("eth_getBlockReceipts", json!([tag])));
-        }
-        let results = json_rpc_batch(&opts.rpc, &calls, timeout)
-            .await
-            .map_err(|e| CliErr::runtime(format!("{} RPC: {e}", opts.rpc)))?;
-        let block = results[0]
-            .as_ref()
-            .map_err(|e| CliErr::runtime(format!("eth_getBlockByNumber: {e}")))?
-            .clone();
-        if block.is_null() {
-            return Err(CliErr::runtime(format!("road {} not found", opts.height)));
-        }
-        let receipts = if opts.receipts {
-            results
-                .get(1)
-                .and_then(|r| r.as_ref().ok())
-                .filter(|v| !v.is_null())
-                .cloned()
+        let (block, receipts) = if opts.receipts && parsed_height.is_some() {
+            let calls = [
+                ("eth_getBlockByNumber", json!([tag, false])),
+                ("eth_getBlockReceipts", json!([tag])),
+            ];
+            let results = json_rpc_batch(&opts.rpc, &calls, timeout)
+                .await
+                .map_err(|e| CliErr::runtime(format!("{} RPC: {e}", opts.rpc)))?;
+            let block = results[0]
+                .as_ref()
+                .map_err(|e| CliErr::runtime(format!("eth_getBlockByNumber: {e}")))?
+                .clone();
+            if block.is_null() {
+                return Err(CliErr::runtime(format!("road {} not found", opts.height)));
+            }
+            let r = results[1]
+                .as_ref()
+                .map_err(|e| CliErr::runtime(format!("eth_getBlockReceipts: {e}")))?
+                .clone();
+            (block, (!r.is_null()).then_some(r))
         } else {
-            None
+            let calls = [("eth_getBlockByNumber", json!([tag, false]))];
+            let results = json_rpc_batch(&opts.rpc, &calls, timeout)
+                .await
+                .map_err(|e| CliErr::runtime(format!("{} RPC: {e}", opts.rpc)))?;
+            let block = results[0]
+                .as_ref()
+                .map_err(|e| CliErr::runtime(format!("eth_getBlockByNumber: {e}")))?
+                .clone();
+            if block.is_null() {
+                return Err(CliErr::runtime(format!("road {} not found", opts.height)));
+            }
+            let receipts = if opts.receipts {
+                // Pin receipts to the concrete block number returned for symbolic tags like "latest".
+                let pin = block.get("number").and_then(Value::as_str).unwrap_or(&tag);
+                let r_calls = [("eth_getBlockReceipts", json!([pin]))];
+                let r_res = json_rpc_batch(&opts.rpc, &r_calls, timeout)
+                    .await
+                    .map_err(|e| CliErr::runtime(format!("{} RPC: {e}", opts.rpc)))?;
+                let r = r_res[0]
+                    .as_ref()
+                    .map_err(|e| CliErr::runtime(format!("eth_getBlockReceipts: {e}")))?
+                    .clone();
+                (!r.is_null()).then_some(r)
+            } else {
+                None
+            };
+            (block, receipts)
         };
 
         let resolved_height = parsed_height.or_else(|| {

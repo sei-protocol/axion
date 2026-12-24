@@ -180,6 +180,35 @@ pub enum Command {
         #[arg(long, default_value_t = 5)]
         timeout: u64,
     },
+    /// Show live validator mempool depth, admission/refusal counters, and in-flight lanes.
+    Mempool {
+        /// Metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Dump or diff Prometheus metrics from /metrics with optional substring filtering.
+    Metrics {
+        /// Metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Case-insensitive substring filter applied to metric series names.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Scrape twice separated by this duration (e.g. 5s, 500ms) and print deltas/rates.
+        #[arg(long)]
+        diff: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Live node debugging helpers (CPU profiling).
+    Debug {
+        #[command(subcommand)]
+        cmd: DebugCmd,
+    },
     /// Inspect or validate effective axion.toml configuration.
     Config {
         #[command(subcommand)]
@@ -356,6 +385,25 @@ pub struct NodeArgs {
     /// First road height to execute.
     #[arg(long)]
     pub first_road: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DebugCmd {
+    /// Capture a folded-stack CPU profile (for flamegraph.pl/inferno/speedscope) from /debug/pprof/profile on loopback.
+    Profile {
+        /// Metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Profile capture duration in seconds (1..=60).
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+        /// Output file path (defaults to axion-cpu-<timestamp>.folded; fails if file already exists).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Extra HTTP timeout margin in seconds beyond --seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -836,6 +884,58 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 json: cli.json,
             })
         }
+        Command::Mempool { metrics, timeout } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let metrics = metrics
+                .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+            crate::ops_extra::run_mempool(crate::ops_extra::MempoolOpts {
+                metrics,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Metrics {
+            metrics,
+            filter,
+            diff,
+            timeout,
+        } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let metrics = metrics
+                .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+            crate::ops_extra::run_metrics(crate::ops_extra::MetricsOpts {
+                metrics,
+                filter,
+                diff,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Debug { cmd } => match cmd {
+            DebugCmd::Profile {
+                metrics,
+                seconds,
+                out,
+                timeout,
+            } => {
+                let resolved =
+                    resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+                let metrics = metrics
+                    .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                    .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+                crate::ops_extra::run_debug_profile(crate::ops_extra::DebugProfileOpts {
+                    metrics,
+                    seconds,
+                    out,
+                    timeout_secs: timeout,
+                    json: cli.json,
+                })
+            }
+        },
         Command::Committee {
             genesis,
             metrics,

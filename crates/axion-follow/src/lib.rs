@@ -28,6 +28,7 @@ pub(crate) mod http;
 mod inspect;
 mod key;
 mod ops;
+mod ops_extra;
 mod startup;
 mod state_verify;
 mod status;

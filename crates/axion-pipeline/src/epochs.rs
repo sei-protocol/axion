@@ -43,13 +43,6 @@ impl StoredEpoch {
             && members(&self.committee) == members(&other.committee)
     }
 
-    fn same_genesis(&self, other: &Self) -> bool {
-        self.first_road == other.first_road
-            && self.next_road == other.next_road
-            && self.params == other.params
-            && members(&self.committee) == members(&other.committee)
-    }
-
     fn to_epoch(&self, index: u64) -> Epoch {
         Epoch {
             index,
@@ -85,6 +78,33 @@ impl Registry {
         params: ConsensusParams,
         dir: Option<&Path>,
     ) -> Result<Self> {
+        Self::with_params_inner(
+            genesis,
+            params,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            0,
+            dir,
+        )
+    }
+
+    /// Load saved committees with an explicit genesis `protocol_version` so
+    /// epochs `0` and `1` (and state-sync trust anchors) match a `v >= 1` chain.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn with_params_and_protocol_version(
+        genesis: Genesis,
+        params: ConsensusParams,
+        genesis_protocol_version: u64,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::with_params_inner(genesis, params, genesis_protocol_version, dir)
+    }
+
+    fn with_params_inner(
+        genesis: Genesis,
+        params: ConsensusParams,
+        #[cfg(feature = "zero-downtime-upgrades")] genesis_protocol_version: u64,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
         params.validate()?;
         if genesis.length != params.epoch_length {
             return Err("genesis epoch length mismatch".into());
@@ -105,7 +125,7 @@ impl Registry {
                     params,
                     committee: genesis.committee.clone(),
                     #[cfg(feature = "zero-downtime-upgrades")]
-                    protocol_version: 0,
+                    protocol_version: genesis_protocol_version,
                 },
             ),
             (
@@ -116,7 +136,7 @@ impl Registry {
                     params,
                     committee: genesis.committee,
                     #[cfg(feature = "zero-downtime-upgrades")]
-                    protocol_version: 0,
+                    protocol_version: genesis_protocol_version,
                 },
             ),
         ]);
@@ -129,7 +149,7 @@ impl Registry {
                         epochs
                             .get(&i)
                             .zip(saved.get(&i))
-                            .is_some_and(|(a, b)| a.same_genesis(b))
+                            .is_some_and(|(a, b)| a.same(b))
                     };
                     if first_road != genesis.first_road || !same(0) || !same(1) {
                         return Err("the network's committee or first road differs from \
@@ -331,15 +351,13 @@ impl Registry {
                 .supported_versions
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            for i in first..=latest {
-                if let Some(entry) = epochs.get(&i) {
-                    axion_giga::epochs::check_protocol_version_range(
-                        entry.protocol_version,
-                        min_v,
-                        max_v,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
+            if let Some(entry) = epochs.get(&first) {
+                axion_giga::epochs::check_protocol_version_range(
+                    entry.protocol_version,
+                    min_v,
+                    max_v,
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -839,19 +857,41 @@ mod tests {
         };
         let gen = params.genesis_with_protocol_version(1).unwrap();
         let giga_row = params
-            .after(Some(gen), LENGTH, || Ok(vec![([1; 32], 1)]))
+            .after(Some(gen.clone()), LENGTH, || Ok(vec![([1; 32], 1)]))
             .unwrap()
             .unwrap()
             .with_newest_protocol_version(2)
             .unwrap();
 
-        let r = Registry::open(genesis(1, 1), Some(dir.path())).unwrap();
+        let r = Registry::with_params_and_protocol_version(
+            genesis(1, 1),
+            params.params,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
+        // Before any row is recorded, genesis trust-anchor snapshots already carry v1.
+        assert_eq!(
+            r.snapshot_epochs()
+                .iter()
+                .map(|e| e.protocol_version)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        assert_eq!(r.snapshot_epochs(), gen.epochs());
+
         r.record(&giga_row).unwrap();
         drop(r);
 
         // Reopen across restart: protocol_version MUST survive on disk and in
         // Chapter 04 state-sync trust-anchor snapshots (section 4.5 step A2).
-        let reopened = Registry::open(genesis(1, 1), Some(dir.path())).unwrap();
+        let reopened = Registry::with_params_and_protocol_version(
+            genesis(1, 1),
+            params.params,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
         let snap = reopened.snapshot_epochs();
         assert_eq!(
             snap.iter().map(|e| e.protocol_version).collect::<Vec<_>>(),
@@ -859,10 +899,12 @@ mod tests {
         );
         assert_eq!(snap, giga_row.epochs());
 
-        // Lagging binary (max supported = 1) MUST refuse epoch 2 for consensus voting
-        // and fail restart check, while still serving epoch 1.
+        // Lagging binary (max supported = 1) MUST still pass restart check during epoch 1
+        // (preserving the grace window before epoch 2 starts), refuse epoch 2 for consensus
+        // voting, and fail restart check once resuming at epoch 2.
         reopened.set_supported_protocol_versions(0, 1);
         assert!(reopened.epoch(1 + LENGTH).is_some());
+        assert!(reopened.check(1 + LENGTH).is_ok());
         assert!(reopened.epoch(1 + 2 * LENGTH).is_none());
         assert!(Ahead(&reopened).epoch(1 + 2 * LENGTH).is_none());
         assert!(reopened.check(1 + 2 * LENGTH).is_err());

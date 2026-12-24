@@ -447,24 +447,23 @@ impl EpochParams {
         road: u64,
         genesis_protocol_version: u64,
     ) -> Result<(u64, u64), EpochError> {
-        let Some(index) = self.epoch_of(road) else {
+        let Some(registry) = read(view)? else {
             return Ok((genesis_protocol_version, genesis_protocol_version));
         };
-        let registry = match read(view)? {
-            Some(registry) => registry,
-            None => return Ok((genesis_protocol_version, genesis_protocol_version)),
-        };
-        let active = registry
+        let Some(active_ep) = registry
             .epochs()
             .iter()
-            .find(|e| e.index == index)
-            .map_or(genesis_protocol_version, |e| e.protocol_version);
+            .find(|e| (e.first_road..e.next_road).contains(&road))
+        else {
+            let newest = registry.newest().protocol_version;
+            return Ok((newest, newest));
+        };
         let next = registry
             .epochs()
             .iter()
-            .find(|e| e.index == index.saturating_add(1))
-            .map_or(active, |e| e.protocol_version);
-        Ok((active, next))
+            .find(|e| e.index == active_ep.index.saturating_add(1))
+            .map_or(active_ep.protocol_version, |e| e.protocol_version);
+        Ok((active_ep.protocol_version, next))
     }
 
     /// Returns the committed `protocol_version` of the epoch covering `road`.
@@ -475,17 +474,9 @@ impl EpochParams {
         road: u64,
         genesis_protocol_version: u64,
     ) -> Result<u64, EpochError> {
-        let Some(index) = self.epoch_of(road) else {
-            return Ok(genesis_protocol_version);
-        };
-        let registry = match read(view)? {
-            Some(registry) => registry,
-            None => self.genesis_with_protocol_version(genesis_protocol_version)?,
-        };
-        if let Some(ep) = registry.epochs.iter().find(|e| e.index == index) {
-            return Ok(ep.protocol_version);
-        }
-        Ok(registry.newest().protocol_version)
+        Ok(self
+            .active_and_next_protocol_versions(view, road, genesis_protocol_version)?
+            .0)
     }
 }
 
@@ -1185,5 +1176,64 @@ mod tests {
         assert!(check_protocol_version_range(1, 1, 2).is_ok());
         assert!(check_protocol_version_range(2, 1, 2).is_ok());
         assert!(check_protocol_version_range(3, 1, 2).is_err());
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    #[test]
+    fn active_versions_follow_governance_changed_epoch_length() {
+        let genesis_params = ConsensusParams {
+            epoch_length: 6,
+            ..Default::default()
+        };
+        let ep = EpochParams {
+            first_road: 1,
+            params: genesis_params,
+            weights: vec![([1; 32], 1)],
+        };
+        // Epoch 0: roads 1..7 (v1), Epoch 1: roads 7..13 (v1).
+        let gen = ep.genesis_with_protocol_version(1).unwrap();
+        // Governance extends epoch 2 to 12 roads: roads 13..25 (v1).
+        let extended = ConsensusParams {
+            epoch_length: 12,
+            ..Default::default()
+        };
+        let after_e0 = ep
+            .after_with_params(
+                Some(gen),
+                6,
+                || Ok(vec![([1; 32], 1)]),
+                || Ok(Some(extended)),
+            )
+            .unwrap()
+            .unwrap();
+        // Epoch 3 (roads 25..37) activates v2.
+        let after_e1 = ep
+            .after_with_params(Some(after_e0), 12, || Ok(vec![([1; 32], 1)]), || Ok(None))
+            .unwrap()
+            .unwrap()
+            .with_newest_protocol_version(2)
+            .unwrap();
+
+        let (db, key) = flat::physical_key(EPOCH_STORE, EPOCH_KEY);
+        let mut row = flat::value_header(12).to_vec();
+        row.extend_from_slice(&after_e1.encode());
+        let state = axion_executor::FlatState::from_entries(std::collections::BTreeMap::from([(
+            key,
+            (db, row),
+        )]));
+
+        // Road 19 would be epoch 3 under genesis length 6, but is still in epoch 2 (v1)
+        // under the governance-extended length 12, with next epoch 3 at v2.
+        assert_eq!(
+            ep.active_and_next_protocol_versions(state.view(), 19, 1)
+                .unwrap(),
+            (1, 2)
+        );
+        assert_eq!(ep.active_protocol_version(state.view(), 19, 1).unwrap(), 1);
+        assert_eq!(
+            ep.active_and_next_protocol_versions(state.view(), 25, 1)
+                .unwrap(),
+            (2, 2)
+        );
     }
 }

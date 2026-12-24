@@ -236,6 +236,7 @@ mod tests {
                 nanos: Some(0),
             }),
             txs: vec![vec![1]],
+            reward_evidence: Vec::new(),
             total_gas_wanted: Some(21_000),
             total_gas_estimated: Some(21_000),
         };

@@ -282,6 +282,8 @@ struct RawDistribution {
     settlement_offset: Option<u64>,
     #[serde(default)]
     production_window: Option<u64>,
+    #[serde(default)]
+    participation: Option<distribution::Participation>,
     #[serde(default = "withdraw_enabled")]
     withdraw_addr_enabled: bool,
     #[serde(default)]
@@ -345,6 +347,7 @@ impl RawDistribution {
             track_collected_fees: self.track_collected_fees,
             settlement_offset: self.settlement_offset,
             production_window: self.production_window,
+            participation: self.participation,
             params: params::Distribution {
                 dao_address: parse_address(&self.dao_address)
                     .map_err(|e| format!("dao_address: {e}"))?,
@@ -844,6 +847,13 @@ impl Genesis {
                 put_str(&mut h, "production_window");
                 h.update(window.to_be_bytes());
             }
+            if let Some(p) = d.participation {
+                put_str(&mut h, "participation-v1");
+                for weight in p.activity_weights {
+                    h.update(weight.to_be_bytes());
+                }
+                h.update(p.evidence_grace.to_be_bytes());
+            }
         }
         h.finalize().into()
     }
@@ -1026,6 +1036,9 @@ fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
                     "evm_distribution.{key} must be a nonnegative integer"
                 ));
             }
+        }
+        if d.get("participation").is_some_and(|v| !v.is_object()) {
+            return Err("evm_distribution.participation must be an object".into());
         }
         if let Some(schedule) = d.get("token_release_schedule") {
             let periods = schedule
@@ -1584,6 +1597,53 @@ mod tests {
             .unwrap()
             .remove("production_window");
         assert_ne!(partial.hash(), parse(&doc).unwrap().hash());
+    }
+
+    #[test]
+    fn participation_requires_a_complete_profile_and_binds_the_genesis() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        doc["epoch"]["epoch_length"] = json!(4);
+        doc["evm_distribution"] = json!({
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "track_collected_fees": true, "settlement_offset": 2, "production_window": 2
+        });
+        let parse = |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap());
+        let prior = parse(&doc).unwrap().hash();
+        let profile = json!({"activity_weights":[2,3,4], "evidence_grace":2});
+        doc["evm_distribution"]["participation"] = profile.clone();
+        let active = parse(&doc).unwrap();
+        assert_ne!(prior, active.hash());
+        let gov = active.build_governance("", vec![], false).unwrap().unwrap();
+        let p = gov.distribution.unwrap().participation.unwrap();
+        assert_eq!(p.activity_weights, [2, 3, 4]);
+        assert_eq!(p.evidence_grace, 2);
+        for variant in [
+            json!({"activity_weights":[2,3,4], "evidence_grace":1}),
+            json!({"activity_weights":[2,4,3], "evidence_grace":2}),
+        ] {
+            doc["evm_distribution"]["participation"] = variant;
+            assert_ne!(parse(&doc).unwrap().hash(), active.hash());
+        }
+        for bad in [
+            json!(null),
+            json!({}),
+            json!([[1, 1, 1], 1]),
+            json!({"activity_weights":[0,1,1], "evidence_grace":1}),
+            json!({"activity_weights":[1,1], "evidence_grace":1}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":0}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":3}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":1, "extra":1}),
+        ] {
+            doc["evm_distribution"]["participation"] = bad;
+            assert!(parse(&doc).is_err());
+        }
+        doc["evm_distribution"]["participation"] = profile;
+        doc["evm_distribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("production_window");
+        assert!(parse(&doc).is_err());
     }
 
     #[test]

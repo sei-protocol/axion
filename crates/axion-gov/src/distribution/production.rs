@@ -1,17 +1,18 @@
 //! Production is measured from verified canonical lane advances. The current
 //! epoch and its sealed predecessor are the only counters kept in state.
-//! The snapshot owns the denominator. These observations do not change pay.
+//! The snapshot owns the denominator. Only the V2 profile uses it for pay.
 
 use alloy_primitives::{B256, U256};
 use axion_engine::{Env, HookError, NativeState};
 
-use super::{deferred::source, storage::DistributionStore};
+use super::{deferred::source, storage::DistributionStore, Participation};
 use crate::solstorage::{array_data, map_address, map_u64, map_word, offset, slot};
 
 const WINDOW: u64 = 25;
 const COUNTS: u64 = 26;
 // Spare storage on older chains is not an activation signal.
 const PRODUCTION_V1: U256 = U256::from_be_bytes(*b"axion.production.window1\0\0\0\0\0\0\0\0");
+const PRODUCTION_V2: U256 = U256::from_be_bytes(*b"axion.production.window2\0\0\0\0\0\0\0\0");
 
 // An epoch stores (roads, opportunities, closed). A member stores
 // (completed, last window numbered from one, present) under its consensus key.
@@ -73,20 +74,48 @@ impl Production<'_> {
 }
 
 impl DistributionStore<'_> {
-    pub(super) fn set_production_window(&mut self, window: u64) {
-        self.s
-            .set_u256(slot(WINDOW), PRODUCTION_V1 | U256::from(window));
+    pub(super) fn set_production_window(&mut self, window: u64, params: Option<Participation>) {
+        let tag = if let Some(params) = params {
+            self.set_participation(params);
+            PRODUCTION_V2
+        } else {
+            PRODUCTION_V1
+        };
+        self.s.set_u256(slot(WINDOW), tag | U256::from(window));
     }
 
     pub(crate) fn production_window(&mut self) -> Option<u64> {
         let tag = self.s.u256(slot(WINDOW));
         let n = tag.wrapping_to::<u64>();
-        (n != 0 && tag & !U256::from(u64::MAX) == PRODUCTION_V1).then_some(n)
+        let version = tag & !U256::from(u64::MAX);
+        (n != 0 && (version == PRODUCTION_V1 || version == PRODUCTION_V2)).then_some(n)
+    }
+
+    pub(super) fn uses_participation(&mut self) -> bool {
+        self.s.u256(slot(WINDOW)) & !U256::from(u64::MAX) == PRODUCTION_V2
+    }
+
+    pub(super) fn production_roads(&mut self, epoch: u64) -> u64 {
+        self.s.u64(counts(epoch), 0)
     }
 
     // Check the actual serving committee, including epoch one, before
     // admitting any credit. Bonded staking order need not be key order.
     fn bind_committee(&mut self, epoch: u64, committee: &[[u8; 32]]) -> Result<(), String> {
+        self.check_committee(epoch, committee)?;
+        let root = counts(epoch);
+        for &key in committee {
+            self.s
+                .set_u256(map_word(root, B256::from(key)), U256::ONE << 128);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_committee(
+        &mut self,
+        epoch: u64,
+        committee: &[[u8; 32]],
+    ) -> Result<(), String> {
         let snapshot = source(epoch);
         let len = self.s.u64(snapshot, 0);
         if len == 0 || len != committee.len() as u64 {
@@ -100,11 +129,6 @@ impl DistributionStore<'_> {
         keys.sort_unstable();
         if keys != committee || keys.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("production committee differs from source".into());
-        }
-        let root = counts(epoch);
-        for key in keys {
-            self.s
-                .set_u256(map_word(root, B256::from(key)), U256::ONE << 128);
         }
         Ok(())
     }

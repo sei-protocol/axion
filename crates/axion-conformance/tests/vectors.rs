@@ -905,6 +905,7 @@ fn payload(v: &Value) -> Built<ab::Payload> {
         txs: many(v, "txs", hex_value)?,
         total_gas_wanted: opt(v, "total_gas_wanted", json_u64)?,
         total_gas_estimated: opt(v, "total_gas_estimated", json_u64)?,
+        reward_evidence: many(v, "reward_evidence", hex_value)?,
     })
 }
 

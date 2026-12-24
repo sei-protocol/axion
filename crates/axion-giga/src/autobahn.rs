@@ -158,6 +158,10 @@ pub struct Genesis<'a> {
     pub protocol_accounts: bool,
     /// Enabled throughout the chain's lifetime when tracking lane production.
     pub production: Option<axion_gov::distribution::Production<'a>>,
+    pub participation: Option<(
+        axion_gov::distribution::Participation,
+        axion_gov::distribution::ParticipationRoad,
+    )>,
     pub alloc: Option<&'a Alloc>,
     pub natives: &'a dyn Natives,
 }
@@ -205,6 +209,9 @@ impl Natives for Genesis<'_> {
         self.natives.begin_block(env, state)?;
         if let Some(production) = &self.production {
             production.record(state, env)?;
+        }
+        if let Some((params, road)) = &self.participation {
+            road.record(state, env, *params)?;
         }
         Ok(())
     }

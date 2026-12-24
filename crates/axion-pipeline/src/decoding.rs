@@ -12,6 +12,7 @@ use axion_executor::{Dropped, Rows};
 use axion_giga::block::{prevrandao, unix_nanos, Block, Decoded, Network};
 use axion_p2p::autobahn::{LaneId, LaneRange};
 use axion_p2p::follow::{Epochs, Follower, RoadBlock};
+use axion_p2p::rewards::{Evidence, MAX_LANE_BYTES, MAX_LANE_RECORDS};
 use axion_rpc::Rpc;
 use rayon::ThreadPool;
 use tokio::sync::mpsc;
@@ -55,6 +56,72 @@ pub(super) fn producer_keys(ranges: &[LaneRange]) -> Result<Vec<[u8; 32]>> {
     }
     keys.dedup();
     Ok(keys)
+}
+
+/// Give every advancing lane an independent budget on each road. Lane
+/// blocks arrive in the verified header's lane and prefix order. Multiple
+/// blocks by one producer cannot consume another lane's verification quota.
+pub(super) fn committed_evidence(
+    blocks: &mut [axion_p2p::autobahn::Block],
+    enabled: bool,
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let mut selected = Vec::new();
+    let mut previous = None;
+    let (mut records, mut bytes) = (0, 0);
+    for block in blocks {
+        let Some(payload) = &mut block.payload else {
+            continue;
+        };
+        if payload.reward_evidence.is_empty() {
+            continue;
+        }
+        if !enabled {
+            return Err(invalid("reward evidence on a chain without participation"));
+        }
+        let lane = block
+            .header
+            .as_ref()
+            .and_then(|h| h.lane_id.as_ref())
+            .ok_or_else(|| invalid("reward evidence without a lane"))?;
+        if previous != Some(lane) {
+            previous = Some(lane);
+            records = 0;
+            bytes = 0;
+        }
+        for record in std::mem::take(&mut payload.reward_evidence) {
+            if records == MAX_LANE_RECORDS || bytes + record.len() > MAX_LANE_BYTES {
+                // Stop at the first record that does not fit, including
+                // when this lane advances several blocks in one cut.
+                records = MAX_LANE_RECORDS;
+                break;
+            }
+            records += 1;
+            bytes += record.len();
+            selected.push(record);
+        }
+    }
+    Ok(enabled.then_some(selected))
+}
+
+/// Use the same verified lane data before and after Sedna activation.
+/// Decode individual records on the blocking worker, outside the fetch task.
+fn with_activity(
+    mut decoded: Decoded,
+    producers: Option<Vec<[u8; 32]>>,
+    evidence: Option<Vec<Vec<u8>>>,
+) -> Decoded {
+    if let Some(keys) = producers {
+        decoded = decoded.with_producers(keys);
+    }
+    if let Some(records) = evidence {
+        decoded = decoded.with_reward_evidence(
+            records
+                .iter()
+                .filter_map(|b| Evidence::from_bytes(b))
+                .collect(),
+        );
+    }
+    decoded
 }
 
 /// The block a road orders, its lanes' transactions in order.
@@ -208,6 +275,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
 ) {
     let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
     let track_production = network.production_window().is_some();
+    let score = network.participation().is_some();
     let _fetching = Aborting(tokio::spawn(async move {
         loop {
             let started = Instant::now();
@@ -216,7 +284,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
             Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
             Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
             let block = match fetched {
-                Ok(road) => road.and_then(|road| {
+                Ok(road) => road.and_then(|mut road| {
                     let received = Instant::now();
                     let now = SystemTime::now().duration_since(UNIX_EPOCH);
                     let index = road.road.index();
@@ -233,6 +301,8 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     }
                     let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                     let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
+                    // Keep the proof intact before moving records out of the cut.
+                    let evidence = committed_evidence(&mut road.blocks, score)?;
                     let lanes = lane_txs(&road);
                     let producers = track_production
                         .then(|| producer_keys(&road.road.header.lane_ranges))
@@ -241,6 +311,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                         road_block(road)?,
                         lanes,
                         producers,
+                        evidence,
                         proving,
                         created,
                         received,
@@ -259,7 +330,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     let sedna = Arc::new(Mutex::new(accumulator));
     while let Some(block) = fetched_rx.recv().await {
         let decoded = match block {
-            Ok((block, lanes, producers, proving, created, received, span)) => {
+            Ok((block, lanes, producers, evidence, proving, created, received, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
                 let queue = roads.clone();
@@ -312,7 +383,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                                 let _span = span.entered();
                                 let started = Instant::now();
                                 let take = |hash: &[u8; 32]| senders.take(hash);
-                                let mut decoded = recoverer
+                                let decoded = recoverer
                                     .install(|| {
                                         let mut acc = sedna_acc
                                             .lock()
@@ -329,9 +400,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                                         )
                                     })
                                     .map_err(invalid)?;
-                                if let Some(keys) = producers {
-                                    decoded = decoded.with_producers(keys);
-                                }
+                                let decoded = with_activity(decoded, producers, evidence);
                                 report_dropped(decoded.block().height, decoded.dropped(), &lanes);
                                 let ahead = queue.capacity() < queue.max_capacity();
                                 let saved = saved_rows
@@ -359,10 +428,8 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                         let _span = span.entered();
                         let started = Instant::now();
                         let take = |hash: &[u8; 32]| senders.take(hash);
-                        let mut decoded = decode_apart(&recoverer, &network, block, &take);
-                        if let Some(keys) = producers {
-                            decoded = decoded.with_producers(keys);
-                        }
+                        let decoded = decode_apart(&recoverer, &network, block, &take);
+                        let decoded = with_activity(decoded, producers, evidence);
                         report_dropped(decoded.block().height, decoded.dropped(), &lanes);
                         // With no decoded road queued, execution waits on decoding,
                         // so reading ahead would only take recovering threads from
@@ -392,10 +459,8 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                         let _span = span.entered();
                         let started = Instant::now();
                         let take = |hash: &[u8; 32]| senders.take(hash);
-                        let mut decoded = decode_apart(&recoverer, &network, block, &take);
-                        if let Some(keys) = producers {
-                            decoded = decoded.with_producers(keys);
-                        }
+                        let decoded = decode_apart(&recoverer, &network, block, &take);
+                        let decoded = with_activity(decoded, producers, evidence);
                         report_dropped(decoded.block().height, decoded.dropped(), &lanes);
                         // With no decoded road queued, execution waits on decoding,
                         // so reading ahead would only take recovering threads from

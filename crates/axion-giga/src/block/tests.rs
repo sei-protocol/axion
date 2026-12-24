@@ -937,6 +937,7 @@ fn distribution_network(
             track_collected_fees,
             settlement_offset,
             production_window: None,
+            participation: None,
             params: params::Distribution {
                 dao_address: dao,
                 withdraw_addr_enabled: true,
@@ -1470,4 +1471,154 @@ fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
     };
     let seq = run(&Sequential);
     assert_eq!(seq, run(&BlockStm::default()));
+}
+
+#[test]
+fn signed_participation_pays_once_after_replay_and_pipelining() {
+    use axion_gov::{distribution, staking::POWER_REDUCTION};
+    use axion_p2p::autobahn::{
+        hash, msg_hash, AppProposal, CommitVote, MsgKind, PublicKey, RoadBlockHeader,
+        Signature as VoteSignature, SignedAppVote, SignedCommitVote, Timestamp,
+    };
+    use axion_p2p::hot;
+
+    let (mut network, _, dao) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let settings = Arc::get_mut(network.governance.as_mut().unwrap())
+        .unwrap()
+        .distribution
+        .as_mut()
+        .unwrap();
+    settings.production_window = Some(2);
+    settings.participation = Some(Participation {
+        activity_weights: [2, 3, 5],
+        evidence_grace: 1,
+    });
+    let domain = [90; 32];
+    network.reward_domain = Some(domain);
+    let key = network.epochs.as_ref().unwrap().weights[0].0;
+    let sig = |digest: Hash| VoteSignature {
+        key: Some(PublicKey {
+            ed25519: Some(key.to_vec()),
+        }),
+        sig: Some(hot::sign(0, &[1; 32], &digest)),
+    };
+    let header = |height: u64| RoadBlockHeader {
+        index: Some(height),
+        epoch_index: Some((height - 1) / 3),
+        timestamp: Some(Timestamp {
+            seconds: Some(1_700_000_000 + height as i64),
+            nanos: Some(0),
+        }),
+        ..Default::default()
+    };
+    let consensus = |road, chain| {
+        let msg = CommitVote {
+            header: Some(header(road)),
+            view_number: Some(7),
+        };
+        Evidence::commit(
+            chain,
+            &[1; 32],
+            SignedCommitVote {
+                sig: Some(sig(msg_hash(MsgKind::CommitVote, &msg))),
+                msg: Some(msg),
+            },
+        )
+    };
+    let attestation = |road, app: Hash| {
+        let msg = AppProposal {
+            epoch_index: Some(0),
+            road_index: Some(road),
+            app_hash: Some(app.to_vec()),
+        };
+        Evidence::app(
+            domain,
+            &[1; 32],
+            SignedAppVote {
+                sig: Some(sig(msg_hash(MsgKind::AppVote, &msg))),
+                msg: Some(msg),
+            },
+        )
+    };
+    let decoded = |height, records: Vec<Evidence>| {
+        let mut block = test_block(height, vec![]);
+        block.hash = hash(&header(height));
+        let lanes = if height == 1 { vec![key] } else { vec![] };
+        decode(&network, block)
+            .with_producers(lanes)
+            .with_reward_evidence(records)
+    };
+    let state = FlatState::new();
+    let missing = decode(&network, test_block(1, vec![])).with_producers(vec![key]);
+    assert!(plan(&Sequential, &state, &network, &Tip::default(), missing).is_err());
+
+    // A duplicate, a conflicting app hash, an authentic vote bound to
+    // another genesis and an authentic late vote all earn zero extra credit.
+    let records = |height, parent| match height {
+        2 => vec![
+            consensus(1, domain),
+            consensus(1, domain),
+            attestation(1, [0xee; 32]),
+        ],
+        3 => vec![consensus(2, domain), attestation(2, parent)],
+        4 => vec![
+            consensus(3, [0x55; 32]),
+            attestation(3, parent),
+            attestation(3, parent),
+        ],
+        5 => vec![consensus(3, domain)],
+        _ => vec![],
+    };
+    let check = |state: &FlatState| {
+        // Production 1/2, certified commits 2/3, app votes 2/3.
+        let reward = POWER_REDUCTION * U256::from(19) / U256::from(30);
+        let balance = |a: Address| state.balance(&a.into_array()).unwrap();
+        assert_eq!(balance(distribution::pending_escrow()), U256::ZERO);
+        assert_eq!(balance(distribution::escrow()), reward);
+        assert_eq!(balance(dao), POWER_REDUCTION - reward);
+    };
+    let (mut state, mut tip) = (state, Tip::default());
+    let mut hashes = vec![];
+    for height in 1..=5 {
+        if height == 4 {
+            state = FlatState::from_entries(state.entries());
+        }
+        let road = decoded(height, records(height, tip.app_hash));
+        let p = plan(&Sequential, &state, &network, &tip, road).unwrap();
+        tip = commit(&mut state, &network, &tip, p).unwrap().tip;
+        hashes.push(tip.app_hash);
+    }
+    check(&state);
+
+    let sealer = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let run = |engine: &dyn Engine| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut p = plan(engine, &state, &network, &tip, decoded(1, vec![])).unwrap();
+        assert!(plan_next(engine, &state, &network, &p, decoded(2, vec![])).is_err());
+        for (i, app) in hashes.iter().take(4).enumerate() {
+            let height = i as u64 + 2;
+            let next = decoded(height, records(height, *app));
+            let ((seal, ..), (next, ..)) =
+                seal_and_plan(engine, &sealer, &state, &network, &tip, &p, next);
+            tip = apply(&mut state, p, seal.unwrap()).unwrap().tip;
+            assert_eq!(tip.app_hash, *app);
+            p = next.unwrap();
+        }
+        let last = commit(&mut state, &network, &tip, p).unwrap();
+        assert_eq!(last.tip.app_hash, hashes[4]);
+        check(&state);
+    };
+    run(&Sequential);
+    run(&axion_engine::Evm2Sequential);
+    for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+        run(&BlockStm {
+            interpreter,
+            min_txs: 0,
+            min_gas: 0,
+            ..Default::default()
+        });
+    }
 }

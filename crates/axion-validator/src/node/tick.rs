@@ -83,7 +83,8 @@ pub(super) fn room(st: &State, index: u64) -> bool {
 
 /// Trims or drops lane certificates from `qcs` (and corresponding tip-vote
 /// `cuts` in hot mode) so the locally known gas and transaction bytes of the
-/// proposed road stay within `max_gas` and `max_bytes` (`0` disables either
+/// proposed road, including evidence bytes, stay within
+/// `max_gas` and `max_bytes` (`0` disables either
 /// cap). Iterates lanes in rotating order by road index so deferred lanes
 /// advance on subsequent roads without starving, keeps the longest certified
 /// prefix of each lane whose blocks are held locally, and falls back to a
@@ -174,6 +175,7 @@ pub(super) fn cap_proposal(
             } else {
                 p.txs
                     .iter()
+                    .chain(&p.reward_evidence)
                     .map(|t| t.len() as u64)
                     .fold(0u64, u64::saturating_add)
             };
@@ -361,11 +363,14 @@ impl Node {
         available_since: &mut Option<Instant>,
         blocked_since: &mut Option<Instant>,
     ) -> Result<Option<(BlockHeader, Syncer)>> {
-        let mut guard = self.lock();
-        let st = &mut *guard;
         if !ticked {
             return Ok(None);
         }
+        if let Some(rewards) = &self.rewards {
+            rewards.capture_commits(self);
+        }
+        let mut guard = self.lock();
+        let st = &mut *guard;
         self.send_overdue(st);
         let in_committee = st.epoch.committee.member(&self.key).is_some();
         if !st.lanes.has_capacity() || !in_committee || !has_room(st) {
@@ -388,14 +393,28 @@ impl Node {
         let payload = {
             let mut pool = self.lock_mempool();
             let buffer = st.tally.limits.buffer();
-            if pool.is_empty() && self.idle_due(st) {
+            let next = st.consensus.index();
+            let mut queue = self.rewards.as_ref().map(|r| {
+                (
+                    r.lane_queue(st, self.key),
+                    super::rewards::Budget::available(st, &self.key),
+                )
+            });
+            let evidence = queue
+                .as_ref()
+                .is_some_and(|(q, space)| q.ready(next, *space));
+            let payload = if pool.is_empty() && (evidence || self.idle_due(st)) {
                 pool.seal_idle(buffer)
             } else {
-                pool.seal_ready(since.elapsed() >= st.pace.interval, buffer)
+                pool.seal_ready(evidence || since.elapsed() >= st.pace.interval, buffer)
+            };
+            let Some(mut payload) = payload else {
+                return Ok(None);
+            };
+            if let Some((q, space)) = &mut queue {
+                payload.reward_evidence = q.pack(next, *space);
             }
-        };
-        let Some(payload) = payload else {
-            return Ok(None);
+            payload
         };
         let n_txs = payload.txs.len() as u64;
         *available_since = Some(Instant::now());

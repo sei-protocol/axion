@@ -57,6 +57,9 @@ pub struct Payload {
     pub total_gas_wanted: Option<u64>,
     #[prost(uint64, optional, tag = "8")]
     pub total_gas_estimated: Option<u64>,
+    /// Axion participation records. An empty list adds no bytes to legacy payloads.
+    #[prost(bytes = "vec", repeated, tag = "100")]
+    pub reward_evidence: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, Message)]

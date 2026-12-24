@@ -166,6 +166,8 @@ impl Natives for Governance {
                 || store.settlement_offset() != genesis.settlement_offset
                 || (genesis.settlement_offset.is_some()
                     && store.production_window() != genesis.production_window)
+                || (genesis.production_window.is_some()
+                    && store.participation()? != genesis.participation)
             {
                 return Err("distribution fee tracking differs from genesis".into());
             }

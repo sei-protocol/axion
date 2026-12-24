@@ -208,6 +208,13 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         params,
         lane_votes_to_owner: false,
         production_window: network.production_window(),
+        rewards: network
+            .reward_domain
+            .zip(network.participation())
+            .map(|(domain, p)| axion_validator::node::RewardConfig {
+                domain,
+                grace: p.evidence_grace,
+            }),
         tick: flags.tick,
         mempool: flags.mempool,
         served_mib: flags.served_mib,
@@ -415,10 +422,7 @@ fn open_chain(
             .epochs
             .check(chain.hashes.checked + 1)
             .map_err(|e| at(&e))?;
-        chain
-            .epochs
-            .reach(chain.next - 1, chain.hashes.checked + 1)
-            .map_err(|e| at(&e))?;
+        chain.reach_epochs(chain.next - 1).map_err(|e| at(&e))?;
         if let Some((dir, chain_id)) = flags.snapshots.as_ref().zip(snapshot_chain_id) {
             let producer = snapshot::Producer::new(
                 dir.clone(),

@@ -35,13 +35,13 @@ use rayon::prelude::*;
 use axion_storage::import::{database_of, open_with, Checker};
 use axion_storage::{crash, Backend, Result, Retention, State, Store};
 
+use crate::snapshot::MAX_PROOF as MAX_PROOF_BYTES;
+
 const MANIFEST_ID_FILE: &str = "manifest.id";
 const MAX_MANIFEST_ID_BYTES: u64 = 256;
 const PROOF_FILE: &str = "proof.pb";
 const OBJECTS_DIR: &str = "objects";
 const SNAPSHOTS_DIR: &str = "snapshots";
-/// Maximum serialized `StateSyncProof` size read from disk: 16 MiB.
-const MAX_PROOF_BYTES: u64 = 16 << 20;
 /// Latest periodic snapshots kept by [`Producer`].
 const KEPT: usize = 2;
 /// Zstandard compression level for exported chapter 04 objects.

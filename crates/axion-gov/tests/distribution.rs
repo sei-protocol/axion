@@ -69,6 +69,7 @@ fn contracts() -> Governance {
             track_collected_fees: false,
             settlement_offset: None,
             production_window: None,
+            participation: None,
         })
 }
 

@@ -9,6 +9,7 @@ mod endblock;
 mod f1;
 pub(crate) mod hooks;
 pub mod mint;
+mod participation;
 mod production;
 pub mod storage;
 
@@ -22,6 +23,7 @@ pub use calls::{required_gas, run};
 pub use deferred::pending_escrow;
 pub use endblock::end_block;
 pub(crate) use endblock::end_block_collected;
+pub use participation::{Participation, ParticipationRoad, VerifiedVote};
 pub use production::Production;
 pub use storage::ReleasePeriod;
 
@@ -65,6 +67,8 @@ pub struct Genesis {
     pub settlement_offset: Option<u64>,
     /// Roads per production opportunity. The epoch's last window may be shorter.
     pub production_window: Option<u64>,
+    /// Opt into proof-based settlement from genesis. None retains full credit.
+    pub participation: Option<Participation>,
 }
 
 impl Genesis {
@@ -79,6 +83,12 @@ impl Genesis {
             if self.settlement_offset.is_none() {
                 return Err("production_window requires settlement_offset".into());
             }
+        }
+        if let Some(params) = self.participation {
+            if self.production_window.is_none() {
+                return Err("participation requires production_window".into());
+            }
+            params.validate(self.settlement_offset.unwrap_or_default())?;
         }
         Ok(())
     }
@@ -121,7 +131,7 @@ pub fn write_genesis(
         if let Some(offset) = genesis.settlement_offset {
             store.start_deferred(offset);
             if let Some(window) = genesis.production_window {
-                store.set_production_window(window);
+                store.set_production_window(window, genesis.participation);
             }
         }
     }

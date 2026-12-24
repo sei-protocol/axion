@@ -111,6 +111,7 @@ fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let genesis = first.then_some(Genesis {
         protocol_accounts: true,
         production: None,
+        participation: None,
         alloc,
         natives,
     });

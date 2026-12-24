@@ -380,7 +380,19 @@ impl Chain {
         {
             self.record_epochs()?;
         }
-        self.epochs.reach(road, self.keep_from())
+        self.reach_epochs(road)
+    }
+
+    /// Advance and prune with the same retention rule on resume and live
+    /// handoff. The earliest vote in the next road is for next minus grace.
+    pub fn reach_epochs(&self, road: u64) -> storage::Result<()> {
+        // Even after a checkpoint is checked, the relay must still verify
+        // votes from a retired committee through its last inclusive deadline.
+        let mut keep_from = self.keep_from();
+        if let Some(p) = self.network.participation() {
+            keep_from = keep_from.min(road.saturating_add(1).saturating_sub(p.evidence_grace));
+        }
+        self.epochs.reach(road, keep_from)
     }
 
     /// Takes the committees of the state's epoch registry row into the

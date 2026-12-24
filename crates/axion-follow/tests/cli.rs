@@ -254,6 +254,8 @@ fn legacy_fees_build_accepts_only_compatible_genesis() {
         json!({"track_collected_fees": true}),
         json!({"track_collected_fees": true, "settlement_offset": 0}),
         json!({"track_collected_fees": true, "settlement_offset": 1, "production_window": 2}),
+        json!({"track_collected_fees": true, "settlement_offset": 1, "production_window": 2,
+                "participation":{"activity_weights":[1,2,1],"evidence_grace":1}}),
     ] {
         fees["dao_address"] = json!("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
         doc["evm_distribution"] = fees;

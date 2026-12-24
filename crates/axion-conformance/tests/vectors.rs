@@ -72,6 +72,132 @@ fn check_app_hash(case: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn decode_budlets(value: &Value) -> Result<Vec<axion_bud::OwnedBudlet>, String> {
+    let arr = value.as_array().ok_or("budlets missing")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let key = hex::decode(item["key"].as_str().ok_or("key missing")?)
+            .map_err(|e| format!("key hex: {e}"))?;
+        let val = hex::decode(item["value"].as_str().ok_or("value missing")?)
+            .map_err(|e| format!("value hex: {e}"))?;
+        let previous = hex::decode(item["previous"].as_str().ok_or("previous missing")?)
+            .map_err(|e| format!("previous hex: {e}"))?;
+        let not_modified_since = u64_of(&item["not_modified_since"])?;
+        out.push(axion_bud::OwnedBudlet {
+            key,
+            value: val,
+            previous,
+            not_modified_since,
+        });
+    }
+    Ok(out)
+}
+
+fn check_bud(case: &Value) -> Result<(), String> {
+    let kind = case["computes"].as_str().ok_or("computes missing")?;
+    let input = &case["input"];
+    match kind {
+        "bud_hash" => {
+            let owned = decode_budlets(&input["budlets"])?;
+            let refs: Vec<_> = owned
+                .iter()
+                .map(axion_bud::OwnedBudlet::as_budlet)
+                .collect();
+            let got = axion_bud::bud_hash(&refs).map_err(|e| e.to_owned())?;
+            let tree = axion_bud::BudTree::from_owned(&owned).map_err(|e| e.to_string())?;
+            if got != tree.bud_hash() {
+                return Err("bud_hash and BudTree::bud_hash disagree".to_owned());
+            }
+            if got != fixed_hex::<32>(&case["output"], "output")? {
+                return Err(format!("bud hash {}", hex::encode(got)));
+            }
+            Ok(())
+        }
+        "bud_proof" => {
+            let owned = decode_budlets(&input["budlets"])?;
+            let key = hex::decode(input["key"].as_str().ok_or("key missing")?)
+                .map_err(|e| format!("key hex: {e}"))?;
+            let tree = axion_bud::BudTree::from_owned(&owned).map_err(|e| e.to_string())?;
+            let proof = tree
+                .prove_owned(&owned, &key)
+                .map_err(|e| e.to_string())?
+                .ok_or("key not found in budlets")?;
+            let raw = proof.serialize().map_err(|e| e.to_string())?;
+            let want = hex::decode(case["output"].as_str().ok_or("output missing")?)
+                .map_err(|e| format!("output hex: {e}"))?;
+            if raw != want {
+                return Err(format!("bud proof {}", hex::encode(&raw)));
+            }
+            let decoded = axion_bud::BudProof::deserialize(&raw).map_err(|e| e.to_string())?;
+            if decoded != proof {
+                return Err("bud proof round-trip mismatch".to_owned());
+            }
+            if !decoded
+                .verify(&tree.bud_hash())
+                .map_err(|e| e.to_string())?
+            {
+                return Err("bud proof verification failed".to_owned());
+            }
+            Ok(())
+        }
+        "bud_state_proof" => {
+            let owned = decode_budlets(&input["budlets"])?;
+            let key = hex::decode(input["key"].as_str().ok_or("key missing")?)
+                .map_err(|e| format!("key hex: {e}"))?;
+            let tree = axion_bud::BudTree::from_owned(&owned).map_err(|e| e.to_string())?;
+            let proof = tree
+                .prove_owned(&owned, &key)
+                .map_err(|e| e.to_string())?
+                .ok_or("key not found in budlets")?;
+            let ah = &input["app_hash_data"];
+            let data = axion_bud::AppHashData {
+                chain_id: u64_of(&ah["chain_id"])?,
+                height: u64_of(&ah["height"])?,
+                block_hash: fixed_hex(&ah["block_hash"], "block_hash")?,
+                state_hash: fixed_hex(&ah["state_hash"], "state_hash")?,
+                bud_hash: tree.bud_hash(),
+                receipt_hash: fixed_hex(&ah["receipt_hash"], "receipt_hash")?,
+                previous: fixed_hex(&ah["previous"], "previous")?,
+            };
+            let sp = axion_bud::BudStateProof::new(data, proof).map_err(|e| e.to_string())?;
+            let raw = sp.serialize().map_err(|e| e.to_string())?;
+            let want = hex::decode(case["output"].as_str().ok_or("output missing")?)
+                .map_err(|e| format!("output hex: {e}"))?;
+            if raw != want {
+                return Err(format!("bud state proof {}", hex::encode(&raw)));
+            }
+            let decoded = axion_bud::BudStateProof::deserialize(&raw).map_err(|e| e.to_string())?;
+            if decoded != sp {
+                return Err("bud state proof round-trip mismatch".to_owned());
+            }
+            if !decoded.verify(&data.hash(), data.chain_id) {
+                return Err("bud state proof verification failed".to_owned());
+            }
+            Ok(())
+        }
+        "error" => {
+            let raw = hex::decode(input["bytes"].as_str().ok_or("bytes missing")?)
+                .map_err(|e| format!("bytes hex: {e}"))?;
+            match input["kind"].as_str().ok_or("kind missing")? {
+                "bud_proof" => {
+                    if axion_bud::BudProof::deserialize(&raw).is_ok() {
+                        return Err("accepted invalid bud_proof".to_owned());
+                    }
+                    Ok(())
+                }
+                "bud_state_proof" => {
+                    if axion_bud::BudStateProof::deserialize(&raw).is_ok() {
+                        return Err("accepted invalid bud_state_proof".to_owned());
+                    }
+                    Ok(())
+                }
+                other => Err(format!("unknown bud error kind {other}")),
+            }
+        }
+        other => Err(format!("unknown bud computes {other}")),
+    }
+}
+
 fn check_receipt_hash(case: &Value) -> Result<(), String> {
     let raw_receipts = case["input"]["receipts"]
         .as_array()
@@ -2610,6 +2736,7 @@ fn vectors() {
                     check_lthash_evm_state(case, &mut evm_states)
                 }
                 "02" if stem == "02-app-hash" => check_app_hash(case),
+                "02" if stem == "02-bud" => check_bud(case),
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
                 "02" if stem == "02-messages" => check_message(case),

@@ -20,6 +20,7 @@ axion-types = { path = "../axion-types" }
 [dev-dependencies]
 revm.workspace = true
 axion-blockstm = { path = "../axion-blockstm" }
+axion-bud = { path = "../axion-bud" }
 axion-ordering = { path = "../axion-ordering" }
 axion-crypto = { path = "../axion-crypto" }
 axion-engine = { path = "../axion-engine" }

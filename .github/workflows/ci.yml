@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: 2b7b954e1af92ae58ea16a36012fe95bfe5a612b
+          ref: 9397d4dafe7a511bca61f9e6ab3865586be58195
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
@@ -56,6 +56,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -81,6 +82,10 @@ jobs:
 
       - name: Check the axion CLI binary
         run: cargo check --locked -p axion-follow --bin axion ${{ matrix.features }}
+
+      - name: Check axion-bud no_std build on wasm32
+        if: matrix.name == 'check'
+        run: cargo check --locked -p axion-bud --no-default-features --target wasm32-unknown-unknown
 
       - name: Check classical admission with a PQ decoder
         if: matrix.name == 'check-pq'
@@ -309,7 +314,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: 2b7b954e1af92ae58ea16a36012fe95bfe5a612b
+          ref: 9397d4dafe7a511bca61f9e6ab3865586be58195
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false

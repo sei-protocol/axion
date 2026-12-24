@@ -889,11 +889,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-bud"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rayon",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "axion-conformance"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "axion-blockstm",
+ "axion-bud",
  "axion-crypto",
  "axion-engine",
  "axion-executor",
@@ -1036,6 +1046,7 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "axion-blockstm",
+ "axion-bud",
  "axion-crypto",
  "axion-engine",
  "axion-executor",

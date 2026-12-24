@@ -23,14 +23,14 @@ pub(crate) const ANNOUNCED: usize = 4;
 
 /// Starts the thread that publishes announced heads to `heads`, in order,
 /// until the [`Rpc`] holding the returned sender is dropped.
-pub(crate) fn announcer(heads: broadcast::Sender<Value>) -> SyncSender<Arc<Block>> {
+pub(crate) fn announcer(heads: broadcast::Sender<Arc<Value>>) -> SyncSender<Arc<Block>> {
     let (announced, blocks) = sync_channel::<Arc<Block>>(ANNOUNCED);
     std::thread::Builder::new()
         .name("axion-announcer".into())
         .spawn(move || {
             for block in blocks {
                 if heads.receiver_count() > 0 {
-                    let _ = heads.send(block_json(&block, false));
+                    let _ = heads.send(Arc::new(block_json(&block, false)));
                 }
             }
         })
@@ -82,7 +82,7 @@ pub(crate) fn register<C: Chain>(
                 tokio::select! {
                     () = sink.closed() => return Ok(()),
                     head = heads.recv() => match head {
-                        Ok(head) => sink.send(serde_json::value::to_raw_value(&head)?).await?,
+                        Ok(head) => sink.send(serde_json::value::to_raw_value(head.as_ref())?).await?,
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     },

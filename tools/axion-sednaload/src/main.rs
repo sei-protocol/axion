@@ -87,7 +87,7 @@ struct Args {
     expiry_window: u64,
 
     /// Consecutive misses before the adaptive ratchet excludes a lane.
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 3)]
     max_misses: u32,
 
     /// Seed byte for deterministic sender keys and ratchet sampling.
@@ -102,6 +102,7 @@ struct Args {
 #[derive(Debug, Serialize)]
 struct Summary {
     mode: &'static str,
+    txs_requested: usize,
     txs_attempted: usize,
     txs_submitted: usize,
     bundles_sent: usize,
@@ -111,6 +112,8 @@ struct Summary {
     excluded_lanes: usize,
     elapsed_ms: u128,
     submission_tps: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<String>,
 }
 
 #[tokio::main]
@@ -133,6 +136,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timeout = Duration::from_secs(5);
     let head_url = endpoints[0].rpc_url.clone();
     let mut head = block_number_rpc(&head_url, timeout).await?;
+    let mut last_head_refresh = Instant::now();
+    const HEAD_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
     let mut txs_attempted = 0usize;
     let mut txs_submitted = 0usize;
@@ -141,6 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bundles_failed = 0usize;
     let mut total_wire_bytes = 0usize;
     let mut excluded_lanes = 0usize;
+    let mut stop_reason: Option<String> = None;
 
     let start = match args.mode {
         Mode::Plain => {
@@ -188,9 +194,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let start = Instant::now();
 
             for i in 0..args.count {
-                if i > 0 && i % 32 == 0 {
-                    if let Ok(latest) = block_number_rpc(&head_url, timeout).await {
-                        head = head.max(latest);
+                if i > 0 && last_head_refresh.elapsed() >= HEAD_REFRESH_INTERVAL {
+                    match block_number_rpc(&head_url, timeout).await {
+                        Ok(latest) => {
+                            head = head.max(latest);
+                            last_head_refresh = Instant::now();
+                        }
+                        Err(err) => {
+                            stop_reason = Some(format!("head refresh failed: {err}"));
+                            break;
+                        }
                     }
                 }
                 let expiry = head.saturating_add(args.expiry_window);
@@ -205,6 +218,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let n = client.eligible_count();
                 let byz = args.byzantine.unwrap_or_else(|| n.saturating_sub(1) / 3);
                 let Some(plan) = client.plan_for_payload(raw.len(), byz) else {
+                    stop_reason = Some(format!(
+                        "no certified plan for {n} eligible lanes (byzantine={byz})"
+                    ));
                     break;
                 };
                 txs_attempted += 1;
@@ -235,6 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Mode::Sedna => "sedna",
             Mode::Plain => "plain",
         },
+        txs_requested: args.count,
         txs_attempted,
         txs_submitted,
         bundles_sent,
@@ -244,16 +261,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         excluded_lanes,
         elapsed_ms: elapsed.as_millis(),
         submission_tps: txs_submitted as f64 / secs,
+        stop_reason,
     };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
-        println!(
-            "mode={} txs={}/{} bundles={}/{} (failed={}) wire={} B excluded={} elapsed={}ms submission_tps={:.1}",
+        print!(
+            "mode={} txs={}/{}/{} bundles={}/{} (failed={}) wire={} B excluded={} elapsed={}ms submission_tps={:.1}",
             summary.mode,
             summary.txs_submitted,
             summary.txs_attempted,
+            summary.txs_requested,
             summary.bundles_accepted,
             summary.bundles_sent,
             summary.bundles_failed,
@@ -262,6 +281,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             summary.elapsed_ms,
             summary.submission_tps
         );
+        if let Some(reason) = &summary.stop_reason {
+            print!(" stop_reason=\"{reason}\"");
+        }
+        println!();
     }
     Ok(())
 }

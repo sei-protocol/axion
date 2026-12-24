@@ -33,6 +33,10 @@ pub struct SednaPlanConfig {
     pub expiry_window: u64,
     pub max_misses: u32,
     pub max_repair_rounds: usize,
+    /// When true, `send_with_repairs` feeds RPC-accepted tickets into the
+    /// ratchet as a liveness fallback when on-chain ticket observation is
+    /// unavailable.
+    pub ratchet_on_rpc_ack: bool,
     pub poll_interval: Duration,
     pub rpc_timeout: Duration,
 }
@@ -43,11 +47,12 @@ impl Default for SednaPlanConfig {
             variant: Variant::Rateless,
             epsilon: 1e-4,
             fee_per_byte: 1,
-            gas_limit: 50_000,
+            gas_limit: 21_000,
             bounty: 0,
             expiry_window: 32,
-            max_misses: 1,
+            max_misses: 3,
             max_repair_rounds: 3,
+            ratchet_on_rpc_ack: false,
             poll_interval: Duration::from_millis(500),
             rpc_timeout: Duration::from_secs(5),
         }
@@ -83,6 +88,9 @@ pub struct SendOutcome {
     pub rounds: Vec<RoundReport>,
     pub finalized: bool,
     pub excluded_lanes: Vec<LaneKey>,
+    /// Populated when dissemination or repairs stopped early (e.g. exhausted
+    /// eligible lanes, MDS symbol index cap >255, or a failed repair round).
+    pub stop_reason: Option<String>,
 }
 
 /// Client that plans coded symbols, fans bundles to validator lanes via
@@ -289,11 +297,30 @@ impl SednaClient {
         let mut rounds = Vec::new();
         let mut excluded_lanes = Vec::new();
         let mut finalized = false;
+        let mut stop_reason = None;
 
         let total_attempts = 1 + self.config.max_repair_rounds;
         let mut next_j = 1u32;
         for attempt in 0..total_attempts {
-            if self.eligible_count() == 0 {
+            let eligible = self.eligible_count();
+            if eligible == 0 {
+                stop_reason = Some("no eligible lanes remaining".to_string());
+                break;
+            }
+            let round_symbols = plan
+                .lanes
+                .min(eligible)
+                .saturating_mul(plan.symbols_per_lane);
+            if plan.variant == Variant::Mds
+                && attempt > 0
+                && next_j
+                    .saturating_add(u32::try_from(round_symbols).unwrap_or(u32::MAX))
+                    .saturating_sub(1)
+                    > u32::from(u8::MAX)
+            {
+                stop_reason = Some(format!(
+                    "mds symbol index range exhausted at next_j={next_j} (need {round_symbols}, max 255)"
+                ));
                 break;
             }
             let report = match self
@@ -301,14 +328,19 @@ impl SednaClient {
                 .await
             {
                 Ok(report) => report,
-                Err(_) if attempt > 0 => break,
+                Err(err) if attempt > 0 => {
+                    stop_reason = Some(err);
+                    break;
+                }
                 Err(err) => return Err(err),
             };
             let emitted =
                 u32::try_from(report.contacted.len() * plan.symbols_per_lane).unwrap_or(u32::MAX);
             next_j = next_j.saturating_add(emitted);
-            let newly_excluded = self.observe_report(&report);
-            excluded_lanes.extend(newly_excluded);
+            if self.config.ratchet_on_rpc_ack {
+                let newly_excluded = self.observe_report(&report);
+                excluded_lanes.extend(newly_excluded);
+            }
             rounds.push(report);
 
             if let (Some(url), Some(hash)) = (observer_rpc, evm_tx_hash) {
@@ -328,6 +360,7 @@ impl SednaClient {
             rounds,
             finalized,
             excluded_lanes,
+            stop_reason,
         })
     }
 }
@@ -561,7 +594,9 @@ mod tests {
         ];
 
         let cfg = SednaPlanConfig {
+            max_misses: 1,
             max_repair_rounds: 3,
+            ratchet_on_rpc_ack: true,
             poll_interval: Duration::from_millis(5),
             ..Default::default()
         };
@@ -609,5 +644,48 @@ mod tests {
         assert_eq!(hits1.load(Ordering::SeqCst), 2);
         assert_eq!(hits2.load(Ordering::SeqCst), 2);
         assert_eq!(hits3.load(Ordering::SeqCst), 1);
+        assert!(out.stop_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_with_repairs_reports_mds_index_exhaustion() {
+        let (url, _hits, _idx) = spawn_mock_rpc(true, usize::MAX, 200);
+        let eps: Vec<LaneEndpoint> = (0..130u8)
+            .map(|i| LaneEndpoint {
+                lane: [i; 32],
+                rpc_url: url.clone(),
+            })
+            .collect();
+        let cfg = SednaPlanConfig {
+            variant: Variant::Mds,
+            max_repair_rounds: 2,
+            poll_interval: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(eps, [0x22; 32], cfg).unwrap();
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let payload = vec![0xcd; 256];
+        let plan = RoundPlan {
+            variant: Variant::Mds,
+            lanes: 130,
+            symbols_per_lane: 1,
+            symbol_len: 64,
+            decode_threshold: 5,
+            total_bytes: 0,
+        };
+
+        let out = client
+            .send_with_repairs(&sk, &payload, 1, 50, &plan, Some(&url), Some([0x99; 32]))
+            .await
+            .unwrap();
+        assert!(!out.finalized);
+        assert_eq!(out.rounds.len(), 1);
+        assert!(
+            out.stop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("mds symbol index range exhausted")),
+            "expected MDS exhaustion stop_reason, got {:?}",
+            out.stop_reason
+        );
     }
 }

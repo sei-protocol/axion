@@ -443,6 +443,7 @@ fn open_chain(
     } else {
         false
     };
+    chain.network.check_sedna_state(&chain.state, chain.next)?;
     if resumed {
         check_alloc_resume(&chain.state, &alloc, chain.next)?;
     } else {

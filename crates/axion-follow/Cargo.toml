@@ -24,6 +24,11 @@ pq = [
     "axion-validator/pq",
     "axion-p2p/pq",
 ]
+sedna = [
+    "axion-pipeline/sedna",
+    "axion-rpc/sedna",
+    "axion-validator/sedna",
+]
 
 [dependencies]
 alloy-primitives.workspace = true

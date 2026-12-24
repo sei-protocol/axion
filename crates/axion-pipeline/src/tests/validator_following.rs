@@ -84,6 +84,12 @@ async fn check_decoded_roads(idle: bool) {
     let decoder = tokio::spawn(decode_roads(
         follower,
         chain.network.clone(),
+        #[cfg(feature = "sedna")]
+        axion_sedna::Accumulator::new(axion_sedna::MIN_FEE_PER_BYTE),
+        #[cfg(feature = "sedna")]
+        axion_rpc::Rpc::new(crate::tests::chain()),
+        #[cfg(feature = "sedna")]
+        tokio::sync::watch::channel(1).1,
         Some(2),
         Arc::new(Senders::default()),
         recoverer(false).unwrap(),

@@ -24,6 +24,7 @@ members = [
     "crates/axion-giga",
     "crates/axion-gov",
     "crates/axion-rpc",
+    "crates/axion-sedna",
     "crates/axion-slh",
     "crates/axion-types",
     "crates/axion-validator",

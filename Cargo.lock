@@ -1181,12 +1181,14 @@ dependencies = [
  "axion-pq",
  "axion-pq-auth",
  "axion-rpc",
+ "axion-sedna",
  "axion-state-layout",
  "axion-state-sync",
  "axion-storage",
  "axion-validator",
  "axion-wal",
  "blake3",
+ "ed25519-dalek",
  "hex",
  "jsonrpsee",
  "k256 0.13.4",
@@ -1290,6 +1292,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "axion-sedna"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "rayon",
+ "sha2 0.10.9",
 ]
 
 [[package]]

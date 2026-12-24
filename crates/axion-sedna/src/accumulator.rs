@@ -1,0 +1,709 @@
+//! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
+
+use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
+
+pub(crate) const MAX_REPAIR_ROWS: usize = 16;
+
+/// Phase 1 consensus limits. Closed IDs count until their inclusive expiry
+/// because removing them sooner would allow the same payload to execute twice.
+pub const MAX_RETAINED_IDS: usize = 262_144;
+/// Maximum total bytes of retained symbols and their serialized indices. Per-entry metadata
+/// and the expiry index are bounded separately by `MAX_RETAINED_IDS`.
+pub const MAX_RETAINED_SYMBOL_BYTES: usize = 256 * 1024 * 1024;
+/// Bound the deletion work concentrated at one expiry, including closed IDs.
+/// Each expiry additionally needs at most 512 pages of 16 IDs.
+pub const MAX_EXPIRY_ROWS: usize = 8192;
+
+mod checkpoint;
+pub use checkpoint::Change;
+
+use rayon::prelude::*;
+
+use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
+use crate::codec::{self, CodecError};
+use crate::FeeQuote;
+
+/// Per-road elimination budget in GF(256) elements, including both the
+/// coefficient matrix and symbol bytes. Each admitted solve fits in 1/8.
+pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
+
+/// One transaction payload reconstructed and commitment-verified at `height`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPayload {
+    pub tx_id: [u8; 32],
+    pub height: u64,
+    pub payload: Vec<u8>,
+    pub gas_limit: u64,
+}
+
+/// Summary of ingesting all Sedna bundles from one finalized road block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoadOutcome {
+    /// Payloads decoded at this height, ordered deterministically by `tx_id`.
+    /// Callers may feed these straight into SIP-6 canonical ordering (`Cut::order`).
+    pub decoded: Vec<DecodedPayload>,
+    /// Finalized bundles that failed decoding or `Ver = 1` and were dropped.
+    pub dropped_invalid: usize,
+    /// Per-deposit charges issued by the stateful pipeline in finalized order.
+    pub fees: BTreeMap<[u8; 20], u128>,
+    /// Verified bundles whose new rows did not fit. No partial entry is saved.
+    pub dropped_capacity: usize,
+    /// Verified finalized bundles processed (charged bandwidth fees in full spec).
+    pub verified_bundles: usize,
+    /// Total serialized bytes of verified finalized bundles.
+    pub verified_bytes: usize,
+    /// Pending and closed IDs pruned at the end of their expiry road.
+    pub expired: usize,
+}
+
+enum EntryState {
+    Pending {
+        pre: PreHeader,
+        commitment: [u8; 32],
+        /// First verified symbol per index `j` in `(height, lane, position)` order.
+        symbols: BTreeMap<u32, Vec<u8>>,
+        /// Insertion order of retained symbol indices, addressing `sym/<tx_id>/<slot>`.
+        symbol_order: Vec<u32>,
+        /// Number of `sym/<tx_id>/<slot>` rows already committed in checkpoint state.
+        persisted_slots: u16,
+        // TODO(sedna-phase2-pivot-k): Record the first `κ` distinct bundles
+        // (proposer lane + bundle bytes) that form the decoding prefix so
+        // PIVOT-K can split the pivotal bounty evenly among them
+        // (arXiv:2603.17614v1 §5).
+    },
+    /// Already decoded (or failed commitment check) and kept until `expiry` so
+    /// late/duplicate bundles cannot re-trigger execution.
+    Closed,
+}
+
+// Finalized height, completion number on this lane, original road position.
+type Ready = (u64, u32, u32);
+
+struct Entry {
+    ready_since: Option<Ready>,
+    state: EntryState,
+}
+
+fn max_rows(pre: &PreHeader) -> usize {
+    usize::from(pre.decode_threshold) + MAX_REPAIR_ROWS
+}
+
+fn row_bytes(pre: &PreHeader) -> usize {
+    usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD
+}
+
+impl Entry {
+    fn retained_bytes(&self) -> usize {
+        match &self.state {
+            EntryState::Pending { pre, symbols, .. } => symbols.len() * row_bytes(pre),
+            EntryState::Closed => 0,
+        }
+    }
+}
+
+// Only tests inject smaller limits. Nodes cannot tune these locally.
+#[derive(Clone, Copy)]
+struct Capacity {
+    max_ids: usize,
+    free_symbol_bytes: usize,
+}
+
+impl Capacity {
+    const INITIAL: Self = Self {
+        max_ids: MAX_RETAINED_IDS,
+        free_symbol_bytes: MAX_RETAINED_SYMBOL_BYTES,
+    };
+
+    fn charge(&mut self, bytes: usize) -> bool {
+        let Some(remaining) = self.free_symbol_bytes.checked_sub(bytes) else {
+            return false;
+        };
+        self.free_symbol_bytes = remaining;
+        true
+    }
+}
+
+#[derive(Default)]
+struct ExpiryBucket {
+    ids: Vec<[u8; 32]>,
+    symbols: usize,
+}
+
+impl ExpiryBucket {
+    fn fits(&self, additional_rows: usize) -> bool {
+        self.ids.len() + self.symbols + additional_rows <= MAX_EXPIRY_ROWS
+    }
+}
+
+/// Deterministic Sedna state machine held alongside chain execution state.
+pub struct Accumulator {
+    entries: HashMap<[u8; 32], Entry>,
+    capacity: Capacity,
+    /// Oldest road first, then round-robin by completing lane.
+    deferred: BTreeSet<(Ready, [u8; 32])>,
+    min_fee_per_byte: u64,
+    decode_ops_budget: u64,
+    // Append in consensus order, rewriting only new and expired pages.
+    expiry: BTreeMap<u64, ExpiryBucket>,
+    dirty: BTreeSet<[u8; 32]>,
+    /// Newly appended `(tx_id, start_slot..end_slot)` symbol rows for this road.
+    dirty_symbols: Vec<([u8; 32], std::ops::Range<u16>)>,
+    /// Previously persisted `sym/<tx_id>/0..count` rows to delete when an entry closes or expires.
+    deleted_slots: BTreeMap<[u8; 32], u16>,
+    pages: BTreeSet<(u64, usize)>,
+}
+
+impl Default for Accumulator {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Accumulator {
+    pub fn new(min_fee_per_byte: u64) -> Self {
+        Self::with_decode_budget(min_fee_per_byte, MAX_ROAD_DECODE_OPS)
+    }
+
+    pub fn with_decode_budget(min_fee_per_byte: u64, decode_ops_budget: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity: Capacity::INITIAL,
+            deferred: BTreeSet::new(),
+            expiry: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            dirty_symbols: Vec::new(),
+            deleted_slots: BTreeMap::new(),
+            pages: BTreeSet::new(),
+            min_fee_per_byte,
+            decode_ops_budget,
+        }
+    }
+
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| matches!(e.state, EntryState::Pending { .. }))
+            .count()
+    }
+
+    /// Ingests all Sedna bundles from finalized road `height`.
+    ///
+    /// `bundles` MUST be supplied in deterministic `(lane, intra_block_position)`
+    /// order so per-`(txID, j)` deduplication matches every other validator
+    /// (§4 Deduplication order, §5.1 Lemma 1).
+    ///
+    /// Deliberate Autobahn deviation from §5.1 Lemma 1: bundles with `Ver = 0`
+    /// are deterministically dropped here rather than invalidating the finalized
+    /// road block, matching `sei-chain` / `specs#71` so a single Byzantine lane
+    /// proposer cannot halt finality.
+    pub fn ingest_road(&mut self, height: u64, bundles: &[(LaneKey, &[u8])]) -> RoadOutcome {
+        self.ingest_road_with_gas(height, bundles, u64::MAX)
+    }
+
+    // The codec and replay harnesses have no ledger.
+    fn ingest_road_with_gas(
+        &mut self,
+        height: u64,
+        bundles: &[(LaneKey, &[u8])],
+        after_plain: u64,
+    ) -> RoadOutcome {
+        self.ingest_paid_road(height, bundles, after_plain, |_| {
+            Ok(Some(FeeQuote::default()))
+        })
+        .expect("infallible local fee check")
+    }
+
+    /// Authorize in finalized order before touching the accumulator. A read
+    /// failure aborts the whole transition. Invalid or unpaid bundles have
+    /// no effect on gas, priority, or retained state.
+    pub fn ingest_paid_road(
+        &mut self,
+        height: u64,
+        bundles: &[(LaneKey, &[u8])],
+        mut gas: u64,
+        mut quote: impl FnMut(&Bundle) -> Result<Option<FeeQuote>, String>,
+    ) -> Result<RoadOutcome, String> {
+        // Preserve every finalized position for payment and scheduling, but
+        // parse and verify an exact repeat only once. Include the actual lane
+        // so a misplaced copy cannot borrow another lane's successful check.
+        let mut distinct = Vec::new();
+        let mut seen = HashMap::new();
+        let mut order = Vec::with_capacity(bundles.len());
+        for &input in bundles {
+            let index = seen.entry(input).or_insert_with(|| {
+                distinct.push(input);
+                distinct.len() - 1
+            });
+            order.push(*index);
+        }
+        drop(seen);
+        // Bind the ID to its header before looking up any deposit. Reject
+        // cheap failures before either Ed25519 check. No funds are reserved yet.
+        let min_fee = self.min_fee_per_byte;
+        let mut candidates: Vec<_> = distinct
+            .par_iter()
+            .map(|&(lane, raw)| {
+                let b = Bundle::decode(raw).ok()?;
+                b.check_accounting(Some(lane), height, min_fee).ok()?;
+                b.check_id().ok()?;
+                Some((b, FeeQuote::default()))
+            })
+            .collect();
+
+        for item in &mut candidates {
+            let Some((bundle, payment)) = item else {
+                continue;
+            };
+            match quote(bundle)? {
+                Some(q) if q.amount <= q.balance => *payment = q,
+                _ => *item = None,
+            }
+        }
+        candidates.par_iter_mut().for_each(|item| {
+            if item
+                .as_ref()
+                .is_some_and(|(b, _)| b.verify_signatures().is_err())
+            {
+                *item = None;
+            }
+        });
+        self.dirty.clear();
+        self.dirty_symbols.clear();
+        self.deleted_slots.clear();
+        self.pages.clear();
+        let mut outcome = RoadOutcome::default();
+        let mut turns = BTreeMap::<LaneKey, u32>::new();
+        // When durable storage is full, lend a bounded amount of this road's
+        // already verified input to solves for existing, incomplete IDs.
+        // These rows never enter the checkpoint or its byte accounting.
+        let mut finishing = BTreeMap::new();
+        let mut scratch_left = bundle::MAX_BUNDLE_LEN;
+        for (position, index) in order.into_iter().enumerate() {
+            let Some((b, payment)) = &mut candidates[index] else {
+                outcome.dropped_invalid += 1;
+                continue;
+            };
+
+            // Debit in finalized order, before deduplication or capacity
+            // checks. Invalid signatures never displace a funded inclusion.
+            if payment.amount > 0 {
+                let spent = outcome.fees.entry(payment.payer).or_default();
+                if payment.amount > payment.balance.saturating_sub(*spent) {
+                    outcome.dropped_invalid += 1;
+                    continue;
+                }
+                *spent += payment.amount;
+            }
+            let raw_len = distinct[index].1.len();
+            outcome.verified_bundles += 1;
+            outcome.verified_bytes += raw_len;
+            // Only the first paid copy contributes rows. Capacity cannot
+            // increase during ingestion, so a later copy cannot fit either.
+            if b.symbols.is_empty() {
+                continue;
+            }
+            let mut priority = || {
+                let turn = turns.entry(b.lane).or_default();
+                let key = (height, *turn, position as u32);
+                *turn += 1;
+                key
+            };
+
+            // In finalized order, charge only the distinct rows we will
+            // actually store. A header cannot reserve space for future symbols.
+            // Preflight the entire update before creating an entry or index.
+            let pre = b.header.pre;
+            let mut incoming = std::mem::take(&mut b.symbols);
+            let full = self.entries.len() >= self.capacity.max_ids;
+            let slot = self.entries.entry(b.tx_id);
+            let existing = match &slot {
+                hash_map::Entry::Occupied(slot) => {
+                    let EntryState::Pending { symbols, .. } = &slot.get().state else {
+                        continue;
+                    };
+                    incoming.retain(|(j, _)| !symbols.contains_key(j));
+                    symbols.len()
+                }
+                hash_map::Entry::Vacant(_) if full => {
+                    outcome.dropped_capacity += 1;
+                    continue;
+                }
+                hash_map::Entry::Vacant(_) => 0,
+            };
+            incoming.truncate(max_rows(&pre) - existing);
+            if incoming.is_empty() {
+                continue;
+            }
+            if finishing.contains_key(&b.tx_id) {
+                // Keep only the first finishing bundle in finalized order.
+                outcome.dropped_capacity += 1;
+                continue;
+            }
+            let bucket = self.expiry.entry(pre.expiry).or_default();
+            let new_id = matches!(&slot, hash_map::Entry::Vacant(_));
+            if !bucket.fits(incoming.len() + usize::from(new_id))
+                || !self.capacity.charge(incoming.len() * row_bytes(&pre))
+            {
+                let can_finish = matches!(&slot, hash_map::Entry::Occupied(s)
+                    if s.get().ready_since.is_none())
+                    && existing + incoming.len() >= usize::from(pre.decode_threshold);
+                if can_finish && raw_len <= scratch_left {
+                    scratch_left -= raw_len;
+                    let ready = priority();
+                    finishing.insert(b.tx_id, (ready, incoming));
+                    self.deferred.insert((ready, b.tx_id));
+                } else {
+                    outcome.dropped_capacity += 1;
+                }
+                continue;
+            }
+            bucket.symbols += incoming.len();
+            let entry = slot.or_insert_with(|| {
+                let ids = &mut bucket.ids;
+                self.pages
+                    .insert((pre.expiry, ids.len() / checkpoint::PAGE));
+                ids.push(b.tx_id);
+                Entry {
+                    ready_since: None,
+                    state: EntryState::Pending {
+                        pre,
+                        commitment: b.header.commitment,
+                        symbols: BTreeMap::new(),
+                        symbol_order: Vec::new(),
+                        persisted_slots: 0,
+                    },
+                }
+            });
+            let EntryState::Pending {
+                symbols,
+                symbol_order,
+                ..
+            } = &mut entry.state
+            else {
+                unreachable!("closed entries skipped above");
+            };
+            for (j, y) in incoming {
+                symbol_order.push(j);
+                symbols.insert(j, y);
+            }
+            self.dirty.insert(b.tx_id);
+            if entry.ready_since.is_none() && symbols.len() >= usize::from(pre.decode_threshold) {
+                let ready = priority();
+                entry.ready_since = Some(ready);
+                self.deferred.insert((ready, b.tx_id));
+            }
+        }
+
+        // Count actual candidates, never proposer totals, duplicates, or
+        // incomplete bundles. Repairs do not reset readiness.
+        let mut budgeted = Vec::new();
+        let mut left = self.decode_ops_budget;
+        for &(_, tx_id) in &self.deferred {
+            if gas == 0 || left == 0 {
+                break;
+            }
+            let entry = self.entries.get(&tx_id).expect("ready entry");
+            let EntryState::Pending { pre, symbols, .. } = &entry.state else {
+                unreachable!("only pending entries are queued");
+            };
+            let Some(remaining) = gas.checked_sub(pre.gas_limit) else {
+                continue;
+            };
+            let rows = symbols.len() + finishing.get(&tx_id).map_or(0, |(_, rows)| rows.len());
+            let ops = pre.decode_ops(rows);
+            // Only deliberately tiny test budgets allow an oversized first solve.
+            if ops > left && !budgeted.is_empty() {
+                break;
+            }
+            gas = remaining;
+            left = left.saturating_sub(ops);
+            budgeted.push(tx_id);
+        }
+        for (&tx_id, (ready, _)) in &finishing {
+            self.deferred.remove(&(*ready, tx_id));
+        }
+        for &tx_id in &budgeted {
+            if finishing.contains_key(&tx_id) {
+                continue;
+            }
+            let entry = self.entries.get_mut(&tx_id).expect("ready entry");
+            let since = entry.ready_since.take().expect("queued entry");
+            self.deferred.remove(&(since, tx_id));
+            self.dirty.insert(tx_id);
+        }
+        // The output order remains tx_id order within the chosen set.
+        budgeted.sort_unstable();
+
+        enum DecodeOutcome {
+            Verified(Vec<u8>),
+            BadCommitment,
+            Underdetermined,
+            Fatal,
+        }
+
+        let decoded_results: Vec<([u8; 32], DecodeOutcome)> = budgeted
+            .par_iter()
+            .filter_map(|&tx_id| {
+                let EntryState::Pending {
+                    pre,
+                    commitment,
+                    symbols,
+                    ..
+                } = &self.entries.get(&tx_id)?.state
+                else {
+                    return None;
+                };
+                let msg_len = SIGMA_LEN + pre.payload_len as usize;
+                let mut pairs: Vec<(u32, &[u8])> =
+                    symbols.iter().map(|(&j, y)| (j, y.as_slice())).collect();
+                if let Some((_, extra)) = finishing.get(&tx_id) {
+                    pairs.extend(extra.iter().map(|(j, y)| (*j, y.as_slice())));
+                    pairs.sort_unstable_by_key(|&(j, _)| j);
+                }
+                let res = match codec::decode(
+                    pre.variant,
+                    msg_len,
+                    usize::from(pre.symbol_len),
+                    &pairs,
+                ) {
+                    Ok(msg) => {
+                        let sigma: [u8; SIGMA_LEN] = msg[..SIGMA_LEN].try_into().unwrap();
+                        let payload = msg[SIGMA_LEN..].to_vec();
+                        if bundle::commit(&sigma, &payload) == *commitment {
+                            DecodeOutcome::Verified(payload)
+                        } else {
+                            DecodeOutcome::BadCommitment
+                        }
+                    }
+                    Err(CodecError::Underdetermined) => DecodeOutcome::Underdetermined,
+                    Err(_) => DecodeOutcome::Fatal,
+                };
+                Some((tx_id, res))
+            })
+            .collect();
+
+        for (tx_id, res) in decoded_results {
+            let Some(entry) = self.entries.get_mut(&tx_id) else {
+                continue;
+            };
+            match res {
+                DecodeOutcome::Verified(payload) => {
+                    let EntryState::Pending { pre, .. } = &entry.state else {
+                        unreachable!("only pending entries are decoded");
+                    };
+                    outcome.decoded.push(DecodedPayload {
+                        gas_limit: pre.gas_limit,
+                        tx_id,
+                        height,
+                        payload,
+                    });
+                }
+                DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {}
+                // Keep existing rows charged until the ID closes or expires.
+                DecodeOutcome::Underdetermined => continue,
+            }
+            if finishing.remove(&tx_id).is_some() {
+                self.dirty.insert(tx_id);
+            }
+            self.capacity.free_symbol_bytes += entry.retained_bytes();
+            if let EntryState::Pending {
+                pre,
+                symbols,
+                persisted_slots,
+                ..
+            } = &entry.state
+            {
+                self.expiry
+                    .get_mut(&pre.expiry)
+                    .expect("indexed entry")
+                    .symbols -= symbols.len();
+                if *persisted_slots > 0 {
+                    self.deleted_slots.insert(tx_id, *persisted_slots);
+                }
+            }
+            entry.state = EntryState::Closed;
+        }
+
+        // Unscheduled or rank-deficient attempts leave the original rows intact.
+        outcome.dropped_capacity += finishing.len();
+        // Prune expired entries at the end of `height`.
+        outcome.expired = self.prune_expired(height);
+
+        // Emit only newly appended symbol rows for entries that remain pending.
+        for &id in &self.dirty {
+            if let Some(Entry {
+                state:
+                    EntryState::Pending {
+                        symbol_order,
+                        persisted_slots,
+                        ..
+                    },
+                ..
+            }) = self.entries.get_mut(&id)
+            {
+                let total = symbol_order.len() as u16;
+                if *persisted_slots < total {
+                    self.dirty_symbols.push((id, *persisted_slots..total));
+                    *persisted_slots = total;
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Prune even on roads without bundles, recording deletions for the next save.
+    pub fn prune_expired(&mut self, height: u64) -> usize {
+        let mut expired = 0;
+        while self
+            .expiry
+            .first_key_value()
+            .is_some_and(|(&h, _)| h <= height)
+        {
+            let (expiry, ExpiryBucket { ids, .. }) = self.expiry.pop_first().unwrap();
+            self.pages
+                .extend((0..ids.len().div_ceil(checkpoint::PAGE)).map(|page| (expiry, page)));
+            expired += ids.len();
+            for id in ids {
+                let entry = self.entries.remove(&id).expect("indexed live entry");
+                self.capacity.free_symbol_bytes += entry.retained_bytes();
+                if let EntryState::Pending {
+                    persisted_slots, ..
+                } = entry.state
+                {
+                    if persisted_slots > 0 {
+                        self.deleted_slots.insert(id, persisted_slots);
+                    }
+                }
+                if let Some(since) = entry.ready_since {
+                    self.deferred.remove(&(since, id));
+                }
+                self.dirty.insert(id);
+            }
+        }
+
+        expired
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+    use crate::bundle::{build_bundles, SendParams};
+    use crate::codec::Variant;
+
+    #[test]
+    fn decodes_across_two_heights_and_ignores_duplicates() {
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let payload = b"evm-tx-payload-spanning-two-roads".repeat(16);
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 5,
+            gas_limit: 21_000,
+            symbol_len: 128,
+            decode_threshold: 6,
+            symbols_per_lane: 2,
+            lanes: &[[0; 32], [1; 32], [2; 32], [3; 32], [4; 32]],
+            sigma: [5u8; SIGMA_LEN],
+        };
+        let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        let raw: Vec<(LaneKey, Vec<u8>)> = bundles.iter().map(|b| (b.lane, b.encode())).collect();
+
+        let mut acc = Accumulator::new(1);
+
+        // Height 1: only 2 lanes (4 symbols < 6) + a garbage bundle.
+        let r1 = acc.ingest_road(
+            1,
+            &[
+                (raw[0].0, raw[0].1.as_slice()),
+                (raw[1].0, raw[1].1.as_slice()),
+                ([0; 32], &[bundle::BUNDLE_TYPE_BYTE, 1, 2, 3]),
+            ],
+        );
+        assert!(r1.decoded.is_empty());
+        assert_eq!(r1.verified_bundles, 2);
+        assert_eq!(r1.dropped_invalid, 1);
+        assert_eq!(acc.pending_count(), 1);
+
+        // Height 2: duplicate lane 0 + lane 2 (reaches 6 distinct symbols -> decodes!).
+        let r2 = acc.ingest_road(
+            2,
+            &[
+                (raw[0].0, raw[0].1.as_slice()),
+                (raw[2].0, raw[2].1.as_slice()),
+            ],
+        );
+        assert_eq!(r2.decoded.len(), 1);
+        assert_eq!(r2.decoded[0].tx_id, tx_id);
+        assert_eq!(r2.decoded[0].height, 2);
+        assert_eq!(r2.decoded[0].payload, payload);
+        assert_eq!(acc.pending_count(), 0);
+
+        // Height 3: late bundle from lane 3 must NOT re-emit the decoded tx.
+        let r3 = acc.ingest_road(3, &[(raw[3].0, raw[3].1.as_slice())]);
+        assert!(r3.decoded.is_empty());
+        assert_eq!(r3.verified_bundles, 1);
+    }
+    #[test]
+    fn road_decode_budget_defers_excess_candidates_deterministically() {
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let payload_a = b"budget-test-tx-alpha".repeat(20);
+        let payload_b = b"budget-test-tx-beta!".repeat(20);
+        let make = |nonce: u64, sigma: [u8; SIGMA_LEN], payload: &[u8]| {
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce,
+                expiry: 10,
+                fee_per_byte: 1,
+                gas_limit: 21_000,
+                symbol_len: 128,
+                decode_threshold: 5,
+                symbols_per_lane: 2,
+                lanes: &[[0; 32], [1; 32], [2; 32]],
+                sigma,
+            };
+            build_bundles(&sk, &params, payload).unwrap()
+        };
+        let (id_a, ba) = make(1, [1u8; SIGMA_LEN], &payload_a);
+        let (id_b, bb) = make(2, [2u8; SIGMA_LEN], &payload_b);
+        let raw: Vec<(LaneKey, Vec<u8>)> = ba
+            .iter()
+            .chain(bb.iter())
+            .map(|b| (b.lane, b.encode()))
+            .collect();
+        let refs: Vec<(LaneKey, &[u8])> = raw.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+
+        // Budget of 1 op allows exactly one candidate per road (always makes progress).
+        let mut acc = Accumulator::with_decode_budget(0, 1);
+        let r1 = acc.ingest_road(1, &refs);
+        assert_eq!(r1.decoded.len(), 1);
+        assert_eq!(r1.decoded[0].tx_id, id_a);
+        assert!(acc.has_deferred());
+
+        let rows: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        let mut acc = Accumulator::restore(0, 2, |k| Ok(rows.get(k).cloned())).unwrap();
+        assert!(acc.has_deferred());
+
+        // Next road with zero new bundles decodes the deferred transaction.
+        let r2 = acc.ingest_road(2, &[]);
+        assert_eq!(r2.decoded.len(), 1);
+        assert_eq!(r2.decoded[0].tx_id, id_b);
+        assert!(!acc.has_deferred());
+        let updates = acc.take_changes();
+        assert_eq!(updates.len(), 7); // 1 closed metadata row + 6 deleted symbol rows.
+        assert_eq!(updates[0].value, Some(vec![0]));
+        assert!(updates[1..].iter().all(|c| c.value.is_none()));
+    }
+}

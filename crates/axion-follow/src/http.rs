@@ -112,14 +112,26 @@ impl PrometheusMetrics {
             return None;
         }
         buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let total = buckets.last()?.1;
+        // Sum counts across matching series sharing the same `le` upper bound
+        // so aggregate quantiles across multi-label histograms stay accurate.
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(buckets.len());
+        for (le, count) in buckets {
+            if let Some(last) = merged.last_mut() {
+                if last.0.total_cmp(&le).is_eq() {
+                    last.1 += count;
+                    continue;
+                }
+            }
+            merged.push((le, count));
+        }
+        let total = merged.last()?.1;
         if !total.is_finite() || total <= 0.0 {
             return None;
         }
         let rank = q * total;
         let mut prev_bound = 0.0_f64;
         let mut prev_count = 0.0_f64;
-        for (bound, count) in buckets {
+        for (bound, count) in merged {
             if count >= rank {
                 if !bound.is_finite() {
                     return Some(prev_bound);

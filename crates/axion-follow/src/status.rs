@@ -329,13 +329,15 @@ async fn run_plain_watch(
             _ = &mut shutdown => return Ok(ExitCode::SUCCESS),
             _ = ticker.tick() => {
                 let now = Instant::now();
-                let snap = collect_status_snapshot(
-                    &metrics,
-                    rpc.as_deref(),
-                    timeout,
-                    prev.as_ref().map(|p| (p, now)),
-                )
-                .await;
+                let snap = tokio::select! {
+                    _ = &mut shutdown => return Ok(ExitCode::SUCCESS),
+                    s = collect_status_snapshot(
+                        &metrics,
+                        rpc.as_deref(),
+                        timeout,
+                        prev.as_ref().map(|p| (p, now)),
+                    ) => s,
+                };
                 if json {
                     if let Ok(line) = serde_json::to_string(&snap) {
                         println!("{line}");
@@ -403,10 +405,12 @@ pub(crate) async fn collect_status_snapshot(
             Ok((code, _)) => format!("{metrics_addr} /healthz returned HTTP {code}"),
             Err(e) => format!("{metrics_addr} /healthz: {e}"),
         })
-    } else if let Err(e) = &metrics_res {
-        Some(format!("{metrics_addr} /metrics: {e}"))
     } else {
-        None
+        match &metrics_res {
+            Ok((200, _)) => None,
+            Ok((code, _)) => Some(format!("{metrics_addr} /metrics returned HTTP {code}")),
+            Err(e) => Some(format!("{metrics_addr} /metrics: {e}")),
+        }
     };
 
     let parsed = match metrics_res {
@@ -441,28 +445,33 @@ async fn fetch_rpc_status(addr: &str, timeout: Duration) -> RpcStatus {
         addr: addr.to_owned(),
         ..RpcStatus::default()
     };
-    if let Ok(results) = json_rpc_batch(addr, &calls, timeout).await {
-        out.reachable = true;
-        if let Some(Ok(v)) = results.first() {
-            out.chain_id = v.as_str().map(ToOwned::to_owned);
+    let batch_ok = match json_rpc_batch(addr, &calls, timeout).await {
+        Ok(results) if results.iter().any(Result::is_ok) => {
+            out.reachable = true;
+            if let Some(Ok(v)) = results.first() {
+                out.chain_id = v.as_str().map(ToOwned::to_owned);
+            }
+            if let Some(Ok(v)) = results.get(1) {
+                out.block_number = v.as_str().map(ToOwned::to_owned);
+            }
+            if let Some(Ok(v)) = results.get(2) {
+                out.syncing = match v {
+                    serde_json::Value::Bool(b) => Some(*b),
+                    serde_json::Value::Object(_) => Some(true),
+                    _ => None,
+                };
+            }
+            if let Some(Ok(v)) = results.get(3) {
+                out.peer_count = v.as_str().map(ToOwned::to_owned);
+            }
+            if let Some(Ok(v)) = results.get(4) {
+                out.gas_price = v.as_str().map(ToOwned::to_owned);
+            }
+            true
         }
-        if let Some(Ok(v)) = results.get(1) {
-            out.block_number = v.as_str().map(ToOwned::to_owned);
-        }
-        if let Some(Ok(v)) = results.get(2) {
-            out.syncing = match v {
-                serde_json::Value::Bool(b) => Some(*b),
-                serde_json::Value::Object(_) => Some(true),
-                _ => None,
-            };
-        }
-        if let Some(Ok(v)) = results.get(3) {
-            out.peer_count = v.as_str().map(ToOwned::to_owned);
-        }
-        if let Some(Ok(v)) = results.get(4) {
-            out.gas_price = v.as_str().map(ToOwned::to_owned);
-        }
-    } else {
+        _ => false,
+    };
+    if !batch_ok {
         // Fallback for proxies/gateways that reject JSON-RPC batch arrays.
         let chain_call = [("eth_chainId", serde_json::json!([]))];
         let blk_call = [("eth_blockNumber", serde_json::json!([]))];
@@ -970,12 +979,12 @@ pub(crate) fn render_one_shot_text(s: &StatusSnapshot) -> String {
     }
 
     if let Some(ref rpc) = s.rpc {
-        let _ = writeln!(out, "rpc:          {}", rpc.addr);
+        let _ = writeln!(out, "rpc:          {}", sanitize_text(&rpc.addr));
         if let Some(ref cid) = rpc.chain_id {
-            let _ = writeln!(out, "chain:        {cid}");
+            let _ = writeln!(out, "chain:        {}", sanitize_text(cid));
         }
         if let Some(ref blk) = rpc.block_number {
-            let _ = writeln!(out, "head:         {blk}");
+            let _ = writeln!(out, "head:         {}", sanitize_text(blk));
         }
         if let (Some(conns), Some(lim)) = (rpc.connections, rpc.connections_limit) {
             let inflight = rpc.in_flight.unwrap_or(0);
@@ -1096,8 +1105,12 @@ axion_latency_seconds_bucket{stage="execute",le="+Inf"} 100
 axion_validator_road 10
 axion_validator_admitted_total 42
 axion_refused_total{reason="full"} 3
-axion_validator_commit_interval_seconds_bucket{le="0.2"} 50
-axion_validator_commit_interval_seconds_bucket{le="+Inf"} 100
+axion_validator_commit_interval_seconds_bucket{timed_out="false",le="0.05"} 0
+axion_validator_commit_interval_seconds_bucket{timed_out="false",le="0.1"} 100
+axion_validator_commit_interval_seconds_bucket{timed_out="false",le="+Inf"} 100
+axion_validator_commit_interval_seconds_bucket{timed_out="true",le="0.05"} 0
+axion_validator_commit_interval_seconds_bucket{timed_out="true",le="0.1"} 0
+axion_validator_commit_interval_seconds_bucket{timed_out="true",le="+Inf"} 2
 axion_p2p_message_bytes_total{direction="received",kind="block"} 1024
 axion_p2p_message_bytes_total{direction="sent",kind="vote"} 2048
 "#;
@@ -1109,7 +1122,11 @@ axion_p2p_message_bytes_total{direction="sent",kind="vote"} 2048
             p50 > 20.0 && p50 < 40.0,
             "expected execute p50 ~30ms, got {p50}"
         );
-        assert!(snap.height.commit_p50_ms.is_some());
+        let cp50 = snap.height.commit_p50_ms.unwrap();
+        assert!(
+            cp50 > 50.0 && cp50 < 100.0,
+            "expected aggregated commit p50 ~75ms, got {cp50}"
+        );
         let mp = snap.mempool.as_ref().unwrap();
         assert_eq!(mp.admitted_total, Some(42));
         assert_eq!(mp.refused_total, Some(3));

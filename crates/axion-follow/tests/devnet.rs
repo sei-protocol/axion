@@ -10,9 +10,13 @@ use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Signature, TxKind, U256};
 use k256::ecdsa::SigningKey;
-use serde_json::json;
+use serde_json::{json, Value};
+
+mod support;
 
 const CHAIN_ID: u64 = 713_715;
+const DAO: &str = "0x00000000000000000000000000000000000da0da";
+const FEE_BUILD: bool = cfg!(feature = "legacy-fees") != cfg!(feature = "weighted-fees");
 
 fn port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -82,7 +86,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     let public = |seed| hex::encode(axion_p2p::ed25519::public(seed));
     let val_pub = public(&validator);
     let node_pub = public(&node);
-    let genesis = json!({
+    let mut genesis = json!({
         "version": 1,
         "chain_id": "axion-devnet-test",
         "evm_chain_id": CHAIN_ID,
@@ -93,6 +97,19 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
         "validators": [{"validator_key": format!("0x{val_pub}")}],
         "evm_alloc": {format!("0x{from}"): {"balance": "0x1000000000000000000000000"}},
     });
+    // Exercise the compiled node on a compatible fresh chain in each
+    // restricted build. Keep the ordinary devnet free of distribution.
+    if FEE_BUILD {
+        support::add_staking(&mut genesis);
+        let mut fees = if cfg!(feature = "weighted-fees") {
+            json!({"track_collected_fees":true, "production_window":2, "settlement_offset":12,
+                   "participation":{"activity_weights":[2,3,5],"evidence_grace":12}})
+        } else {
+            json!({})
+        };
+        fees["dao_address"] = json!(DAO);
+        genesis["evm_distribution"] = fees;
+    }
     let axion_toml = format!(
         "[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:{listen}\"\n"
     );
@@ -110,7 +127,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     .unwrap();
     let path = |file: &str| dir.join(file).display().to_string();
     let addr = |port| format!("127.0.0.1:{port}");
-    let _follower = Killed(
+    let validator = Killed(
         Command::new(env!("CARGO_BIN_EXE_axion"))
             .args(["--config", &path("axion.toml")])
             .args([
@@ -141,22 +158,26 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
 
     let count = "axion_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} ";
     let deadline = Instant::now() + Duration::from_secs(60);
-    let (mut nonce, mut scraped) = (0, String::new());
-    while Instant::now() < deadline {
-        let tx = format!("0x{}", hex::encode(transfer(&sender, nonce)));
+    let call = |method: &str, params: Value| -> Option<Value> {
         let body =
-            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [tx]});
-        let body = body.to_string();
-        let sent = http(
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let reply = http(
             rpc,
             &format!(
                 "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
             deadline,
-        );
-        if sent.is_some_and(|s| s.contains("\"result\"")) {
-            nonce += 1;
+        )?;
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        value.get("result").filter(|v| !v.is_null()).cloned()
+    };
+    let mut scraped = String::new();
+    let mut submitted = None;
+    let tx = format!("0x{}", hex::encode(transfer(&sender, 0)));
+    while Instant::now() < deadline {
+        if submitted.is_none() {
+            submitted = call("eth_sendRawTransaction", json!([tx]));
         }
         scraped = http(
             metrics,
@@ -167,11 +188,22 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
         let observed = scraped
             .lines()
             .find_map(|l| l.strip_prefix(count)?.parse::<u64>().ok());
-        if observed.is_some_and(|n| n > 0) && nonce > 0 {
-            let _ = fs::remove_dir_all(&dir);
-            return;
+        if observed.is_some_and(|n| n > 0) {
+            if let Some(receipt) = submitted
+                .as_ref()
+                .and_then(|hash| call("eth_getTransactionReceipt", json!([hash])))
+            {
+                assert_eq!(receipt["status"], "0x1", "{receipt}");
+                if FEE_BUILD {
+                    let balance = call("eth_getBalance", json!([DAO, "latest"])).unwrap();
+                    assert_ne!(balance, "0x0", "missing DAO credit");
+                }
+                drop(validator);
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("no lane block observed after {nonce} transactions:\n{scraped}");
+    panic!("no executed lane transaction for {submitted:?}:\n{scraped}");
 }

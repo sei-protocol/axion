@@ -51,6 +51,10 @@ fn reward_relay_keeps_source_committee_after_a_checked_checkpoint() {
 }
 
 fn production_chain(key: [u8; 32], score: bool) -> Chain {
+    chain_from_genesis(&production_genesis(key, score))
+}
+
+pub(super) fn production_genesis(key: [u8; 32], score: bool) -> Value {
     let operator = "0x1111111111111111111111111111111111111111";
     let stake = "1000000000000000000";
     let mut doc = serde_json::json!({
@@ -86,6 +90,10 @@ fn production_chain(key: [u8; 32], score: bool) -> Chain {
             doc["sedna_height"] = 3.into();
         }
     }
+    doc
+}
+
+pub(super) fn chain_from_genesis(doc: &Value) -> Chain {
     let genesis = axion_giga::genesis::Genesis::from_bytes(doc.to_string().as_bytes()).unwrap();
     let (network, committee, _) =
         crate::genesis::network_from_genesis(&genesis, 1, governance::RELEASE_NAMES, vec![], false)

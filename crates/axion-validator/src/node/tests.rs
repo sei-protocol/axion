@@ -1,5 +1,6 @@
 mod crash_matrix;
 mod crash_one;
+mod reward_delay;
 mod reward_evidence;
 use super::commits::road_of;
 use super::epoch::{held_lanes, restored_lanes};
@@ -345,6 +346,8 @@ async fn start(net: &Net, ids: std::ops::Range<usize>) -> Vec<(Arc<Node>, Vec<Jo
     up
 }
 
+const TEST_APP_HASH: Hash = [5; 32];
+
 /// Votes for each road `n` finalises, as an executor would.
 fn execute(n: Arc<Node>) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -353,7 +356,7 @@ fn execute(n: Arc<Node>) -> JoinHandle<()> {
             let road = road_of(&q).unwrap();
             for r in next..=road {
                 n.executed(r, |_| 1);
-                n.app_vote(r, [5; 32]);
+                n.app_vote(r, TEST_APP_HASH);
             }
             next = road + 1;
         }

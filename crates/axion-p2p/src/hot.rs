@@ -298,6 +298,47 @@ pub fn fingerprint(out: &mut Vec<u8>) {
     }
 }
 
+/// Signs `msg` with the active committee scheme for `epoch` under FIPS 204/205
+/// context `ctx` (or Ed25519ctx when PQ hot keys are not installed).
+pub fn sign_context(epoch: u64, seed: &[u8; 32], ctx: &[u8], msg: &[u8]) -> Vec<u8> {
+    let Some(hot) = HOT.get() else {
+        return ed25519::sign(seed, Some(ctx), msg).to_vec();
+    };
+    let scheme = hot.schedule.at(epoch);
+    let key = {
+        let mut signers = SIGNERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = || Arc::new(hot_key(scheme, seed));
+        signers.entry((scheme, *seed)).or_insert_with(key).clone()
+    };
+    key.sign_with_context(ctx, msg)
+}
+
+/// Verifies `sig` over `msg` under FIPS 204/205 context `ctx` using `validator`'s
+/// active committee key for `epoch` (or Ed25519ctx when PQ hot keys are not installed).
+pub fn verify_context(
+    epoch: u64,
+    validator: &[u8; 32],
+    ctx: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+) -> bool {
+    let Some(hot) = HOT.get() else {
+        let sig: Result<[u8; 64], _> = sig.try_into();
+        return sig.is_ok_and(|sig| ed25519::verify(validator, Some(ctx), msg, &sig));
+    };
+    let scheme = hot.schedule.at(epoch);
+    let Some(key) = hot.keys.get(&(scheme, *validator)) else {
+        return false;
+    };
+    key.verify_with_context(ctx, msg, sig)
+}
+
+/// Expected committee signature length in bytes for `epoch`.
+pub fn signature_len(epoch: u64) -> usize {
+    HOT.get()
+        .map_or(64, |hot| hot.schedule.at(epoch).signature_len())
+}
+
 /// Signs an epochless validator claim with the final scheduled scheme so
 /// the signature does not depend on either peer's current epoch.
 pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {

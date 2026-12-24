@@ -110,10 +110,15 @@ impl Key {
     }
 
     pub fn sign_consensus(&self, msg: &[u8]) -> Vec<u8> {
+        self.sign_with_context(account::CONTEXT, msg)
+    }
+
+    /// Pure ML-DSA / SLH-DSA signature over `msg` using FIPS 204/205 context `ctx`.
+    pub fn sign_with_context(&self, ctx: &[u8], msg: &[u8]) -> Vec<u8> {
         match &self.0 {
-            Signing::Ml(_, _, key) => key.sign(msg),
+            Signing::Ml(_, _, key) => key.sign_with_context(ctx, msg),
             Signing::Slh(key) => key
-                .sign_with_context(msg, account::CONTEXT)
+                .sign_with_context(msg, ctx)
                 .expect("the context is under 256 bytes"),
         }
     }
@@ -171,6 +176,11 @@ impl Public {
                 .try_into()
                 .is_ok_and(|sig| key.try_verify_with_context(&message, &[], &sig).is_ok()),
         }
+    }
+    /// Verifies a pure ML-DSA / SLH-DSA signature over `msg` under FIPS 204/205
+    /// context `ctx`.
+    pub fn verify_with_context(&self, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        account::verify_with_context(self.scheme as u8, &self.bytes, ctx, msg, sig)
     }
 }
 

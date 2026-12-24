@@ -13,7 +13,10 @@ use axion_giga::epochs::ConsensusParams;
 use axion_p2p::autobahn::Timestamp;
 use axion_p2p::follow::Epochs;
 use axion_p2p::giga::{client_config, server_config, BULK_KINDS, SYNC_KINDS};
-use axion_p2p::handshake::{handshake_as_validator_over, node_id, Peer as Remote, Validator};
+use axion_p2p::handshake::{
+    handshake_as_validator_over, handshake_tls, node_id, Peer as Remote, Role, Sip9Params,
+    Sip9Peer, Validator,
+};
 use axion_p2p::mux::Mux;
 use axion_p2p::secret::{Challenge, SecretConnection};
 use axion_p2p::tls::{self, Io, Plane};
@@ -79,6 +82,7 @@ pub async fn start(
     epochs: Arc<dyn Epochs + Send + Sync>,
     start: u64,
     peers: &[Peer],
+    network_id: String,
 ) -> std::result::Result<(Arc<Node>, JoinHandle<String>), String> {
     let key = axion_validator::key::load_pem(&opts.key)
         .map_err(|e| format!("{}: {e}", opts.key.display()))?;
@@ -94,7 +98,7 @@ pub async fn start(
     let node = Node::open(Config {
         seed: key,
         dir: dir.to_owned(),
-        epochs,
+        epochs: epochs.clone(),
         start,
         genesis,
         view_timeout: opts.params.view_timeout,
@@ -119,6 +123,8 @@ pub async fn start(
         .collect();
     let me = Me {
         node: node.clone(),
+        epochs,
+        network_id: network_id.into_bytes(),
         key,
         node_seed,
         tls_id,
@@ -197,6 +203,8 @@ fn advertised(addr: &str, node_seed: &[u8; 32]) -> String {
 
 struct Me {
     node: Arc<Node>,
+    epochs: Arc<dyn Epochs + Send + Sync>,
+    network_id: Vec<u8>,
     key: [u8; 32],
     node_seed: [u8; 32],
     tls_id: tls::Identity,
@@ -222,19 +230,19 @@ type Conn = SecretConnection<Io>;
 /// Bulk and sync auxiliary connections paired with a TLS control connection.
 type AuxPlanes = (Conn, Conn);
 
+/// Admission decision computed once during `take` / `take_tls` so committee
+/// changes between admission and serving cannot bypass outsider limits.
+enum Admitted {
+    Member([u8; 32]),
+    Outsider(tokio::sync::OwnedSemaphorePermit),
+}
+
 /// Who opened a control connection, and where its bulk and sync connections go.
 struct Unpaired {
-    who: Identity,
+    who: Sip9Peer,
     rpk: Vec<u8>,
     bulk: Option<oneshot::Sender<Conn>>,
     sync: Option<oneshot::Sender<Conn>>,
-}
-
-/// The node key and validator key a peer proved in its handshake.
-type Identity = ([u8; 32], Option<[u8; 32]>);
-
-fn identity(remote: &Remote) -> Identity {
-    (remote.node_key, remote.validator.as_ref().map(|v| v.key))
 }
 
 /// Runs `mux` over `conn`, and over `aux` (bulk and sync) too when the peer has them.
@@ -264,12 +272,46 @@ fn timed_out<T>(taken: std::result::Result<Result<T>, tokio::time::error::Elapse
 }
 
 impl Me {
+    fn current_epoch(&self) -> u64 {
+        self.epochs
+            .epoch(self.node.index())
+            .map(|e| e.index)
+            .unwrap_or(0)
+    }
+
     async fn handshake(&self, conn: Conn) -> Result<(Conn, Remote)> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
         };
         handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator).await
+    }
+
+    async fn handshake_tls(
+        &self,
+        conn: Conn,
+        role: Role,
+        plane: Plane,
+        epoch: u64,
+        client_spki: &[u8],
+        server_spki: &[u8],
+    ) -> Result<(Conn, Sip9Peer)> {
+        let params = Sip9Params {
+            role,
+            network_id: &self.network_id,
+            epoch,
+            plane,
+            client_spki,
+            server_spki,
+            node_seed: &self.node_seed,
+            self_addr: Some(&self.addr),
+            validator: Some(Validator {
+                seed: &self.key,
+                evm_rpc: &self.evm_rpc,
+            }),
+            pex_addrs: &[],
+        };
+        handshake_tls(conn, &params).await
     }
 
     /// Opens a connection to `peer`, and over TLS its bulk and sync
@@ -288,39 +330,56 @@ impl Me {
         &self,
         address: &str,
         plane: Plane,
+        epoch: u64,
         pin: Option<&[u8]>,
-    ) -> Result<(Conn, Remote, Vec<u8>)> {
+    ) -> Result<(Conn, Sip9Peer, Vec<u8>)> {
         let (conn, rpk) = tls::connect(tcp::dial(address).await?, plane, &self.tls_id, pin).await?;
-        let (conn, remote) = self.handshake(conn).await?;
+        let (conn, remote) = self
+            .handshake_tls(conn, Role::Client, plane, epoch, self.tls_id.rpk(), &rpk)
+            .await?;
         Ok((conn, remote, rpk))
     }
 
     async fn open_tls(&self, peer: &Peer) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
+        let epoch = self.current_epoch();
         let (mut conn, remote, peer_rpk) = self
-            .open_tls_plane(&peer.address, Plane::Control, peer.tls_rpk.as_deref())
+            .open_tls_plane(
+                &peer.address,
+                Plane::Control,
+                epoch,
+                peer.tls_rpk.as_deref(),
+            )
             .await?;
-        // The peer says when it waits for the bulk and sync connections, which
-        // it would refuse before.
-        conn.reader.read_sized(1).await?;
-        let (mut bulk, same_bulk, _) = self
-            .open_tls_plane(&peer.address, Plane::Bulk, Some(&peer_rpk))
-            .await?;
-        if identity(&remote) != identity(&same_bulk) {
-            return Err(invalid("the bulk connection reached a different peer"));
+        // SIP-9 §5: wait for raw 0x00 before opening Bulk and Sync.
+        let mut phase = [0u8; 1];
+        conn.reader.read_exact(&mut phase).await?;
+        if phase[0] != 0x00 {
+            return Err(invalid("unexpected SIP-9 attach byte"));
         }
-        // Each auxiliary connection names its control connection by that one's
-        // challenge, which only the two ends of it know.
-        bulk.writer.write_sized(&conn.challenge).await?;
-        bulk.writer.flush().await?;
-        let (mut sync, same_sync, _) = self
-            .open_tls_plane(&peer.address, Plane::Sync, Some(&peer_rpk))
-            .await?;
-        if identity(&remote) != identity(&same_sync) {
-            return Err(invalid("the sync connection reached a different peer"));
+        let c0 = conn.challenge;
+        let attach = |plane: Plane| {
+            let peer_rpk = &peer_rpk;
+            let remote = &remote;
+            async move {
+                let (mut aux, aux_remote, _) = self
+                    .open_tls_plane(&peer.address, plane, epoch, Some(peer_rpk))
+                    .await?;
+                if !remote.same_identity(&aux_remote) {
+                    return Err(invalid("auxiliary connection reached a different peer"));
+                }
+                aux.writer.write(&c0).await?;
+                aux.writer.flush().await?;
+                Ok::<_, Error>(aux)
+            }
+        };
+        let (bulk, sync) = tokio::try_join!(attach(Plane::Bulk), attach(Plane::Sync))?;
+        // SIP-9 §5: wait for raw 0x01 Ready on Control before enabling RPC dispatch.
+        let mut ready = [0u8; 1];
+        conn.reader.read_exact(&mut ready).await?;
+        if ready[0] != 0x01 {
+            return Err(invalid("unexpected SIP-9 ready byte"));
         }
-        sync.writer.write_sized(&conn.challenge).await?;
-        sync.writer.flush().await?;
-        Ok((conn, Some((bulk, sync)), remote))
+        Ok((conn, Some((bulk, sync)), remote.to_peer()))
     }
 
     /// Takes an inbound connection. A TLS bulk or sync connection yields `None`:
@@ -336,14 +395,28 @@ impl Me {
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<Option<(Conn, Option<AuxPlanes>, Remote)>> {
+    ) -> Result<Option<(Conn, Option<AuxPlanes>, Admitted)>> {
         if tls::enabled() {
             return self.take_tls(io, from, admitted).await;
         }
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
         let (conn, remote) = self.handshake(conn).await?;
-        Ok(Some((conn, None, remote)))
+        let role = self.admit_role(&remote)?;
+        Ok(Some((conn, None, role)))
+    }
+
+    fn admit_role(&self, remote: &Remote) -> Result<Admitted> {
+        match self.member(remote) {
+            Ok(key) => Ok(Admitted::Member(key)),
+            Err(_) => {
+                let permit =
+                    self.outsiders.clone().try_acquire_owned().map_err(|_| {
+                        invalid("too many nodes outside the committee are connected")
+                    })?;
+                Ok(Admitted::Outsider(permit))
+            }
+        }
     }
 
     async fn take_tls(
@@ -351,15 +424,24 @@ impl Me {
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<Option<(Conn, Option<AuxPlanes>, Remote)>> {
+    ) -> Result<Option<(Conn, Option<AuxPlanes>, Admitted)>> {
+        let epoch = self.current_epoch();
         let (conn, plane, peer_rpk) = tls::accept(io, &self.tls_id, None).await?;
-        let (mut conn, remote) = self.handshake(conn).await?;
+        let (mut conn, remote) = self
+            .handshake_tls(
+                conn,
+                Role::Server,
+                plane,
+                epoch,
+                &peer_rpk,
+                self.tls_id.rpk(),
+            )
+            .await?;
         if let Some(expected) = self.pins.get(&remote.node_key) {
             if peer_rpk != *expected {
                 return Err(invalid("peer TLS key does not match configured pin"));
             }
         }
-        let who = identity(&remote);
         if plane == Plane::Control {
             let place = (self.waiting.admit(from))
                 .ok_or_else(|| invalid("too many of the host's connections wait for pairing"))?;
@@ -367,7 +449,7 @@ impl Me {
             let (bulk_tx, bulk_rx) = oneshot::channel();
             let (sync_tx, sync_rx) = oneshot::channel();
             let waiting = Unpaired {
-                who,
+                who: remote.clone(),
                 rpk: peer_rpk,
                 bulk: Some(bulk_tx),
                 sync: Some(sync_tx),
@@ -380,20 +462,24 @@ impl Me {
                 });
                 unpaired.insert(conn.challenge, waiting);
             }
-            conn.writer.write_sized(&[0]).await?;
+            conn.writer.write(&[0x00]).await?;
             conn.writer.flush().await?;
             let (bulk, sync) = tokio::try_join!(bulk_rx, sync_rx)
                 .map_err(|_| invalid("the control connection did not receive bulk and sync"))?;
-            return Ok(Some((conn, Some((bulk, sync)), remote)));
+            let peer = remote.to_peer();
+            let role = self.admit_role(&peer)?;
+            conn.writer.write(&[0x01]).await?;
+            conn.writer.flush().await?;
+            return Ok(Some((conn, Some((bulk, sync)), role)));
         }
-        let of = conn.reader.read_sized(32).await?;
-        let of: Challenge = of.try_into().map_err(|_| invalid("not a challenge"))?;
+        let mut of: Challenge = [0u8; 32];
+        conn.reader.read_exact(&mut of).await?;
         let tx = {
             let mut unpaired = self.unpaired.lock().unwrap();
             let Some(waiting) = unpaired.get_mut(&of) else {
                 return Err(invalid("an auxiliary connection without its control"));
             };
-            if waiting.who != who || waiting.rpk != peer_rpk {
+            if !waiting.who.same_identity(&remote) || waiting.rpk != peer_rpk {
                 return Err(invalid("an auxiliary connection from a different peer"));
             }
             let tx = match plane {
@@ -436,24 +522,17 @@ impl Me {
                     let mut handshaking = Some(handshaking);
                     let taken = me.take(io, from, &mut handshaking);
                     let taken = tokio::time::timeout(DIAL_TIMEOUT, taken).await;
-                    let Some((conn, bulk, remote)) = timed_out(taken)? else {
+                    let Some((conn, bulk, role)) = timed_out(taken)? else {
                         return Ok(());
                     };
                     drop(handshaking);
-                    let member = me.member(&remote).ok();
-                    let _outsider = match member {
-                        Some(_) => None,
-                        None => Some(me.outsiders.clone().try_acquire_owned().map_err(|_| {
-                            invalid("too many nodes outside the committee are connected")
-                        })?),
-                    };
                     let mux = Mux::new(server_config());
-                    match member {
-                        Some(key) => {
+                    match role {
+                        Admitted::Member(key) => {
                             let transport = drive_mux(&mux, conn, bulk);
                             node::serve_with_transport(&mux, key, me.node.clone(), transport).await
                         }
-                        None => {
+                        Admitted::Outsider(_permit) => {
                             let run = run_mux(&mux, conn, bulk);
                             let r = node::serve_node(&mux, me.node.clone()).await;
                             run.abort();
@@ -551,10 +630,12 @@ mod tests {
             weight: 1,
         };
         let dir = std::env::temp_dir().join(format!("axion-follow-{name}-{}", std::process::id()));
+        let epochs: Arc<dyn Epochs + Send + Sync> =
+            Arc::new(One(Committee::new(vec![member]).unwrap()));
         let node = Node::open(Config {
             seed,
             dir: dir.clone(),
-            epochs: Arc::new(One(Committee::new(vec![member]).unwrap())),
+            epochs: epochs.clone(),
             start: 0,
             genesis: Timestamp {
                 seconds: Some(0),
@@ -579,6 +660,8 @@ mod tests {
         let tls_id = tls::Identity::from_seed(&node_seed, tls::sig_alg()).unwrap();
         let me = Me {
             node,
+            epochs,
+            network_id: b"713715".to_vec(),
             key: seed,
             node_seed,
             tls_id,
@@ -644,14 +727,24 @@ mod tests {
             async move {
                 let local = tls::Identity::from_seed(&tls_seed, tls::sig_alg()).unwrap();
                 let io = TcpStream::connect(addr).await.unwrap();
-                let (conn, _) = tls::connect(io, plane, &local, Some(&server_rpk))
+                let (conn, s_rpk) = tls::connect(io, plane, &local, Some(&server_rpk))
                     .await
                     .unwrap();
-                let (mut conn, _) = axion_p2p::handshake::handshake_over(conn, &node_seed, None)
-                    .await
-                    .unwrap();
+                let params = Sip9Params {
+                    role: Role::Client,
+                    network_id: b"713715",
+                    epoch: 0,
+                    plane,
+                    client_spki: local.rpk(),
+                    server_spki: &s_rpk,
+                    node_seed: &node_seed,
+                    self_addr: None,
+                    validator: None,
+                    pex_addrs: &[],
+                };
+                let (mut conn, _) = handshake_tls(conn, &params).await.unwrap();
                 if let Some(of) = of {
-                    conn.writer.write_sized(&of).await.unwrap();
+                    conn.writer.write(&of).await.unwrap();
                     conn.writer.flush().await.unwrap();
                 }
                 conn
@@ -680,7 +773,9 @@ mod tests {
         let control = tokio::spawn(take());
         let mut conn = dial(Plane::Control, [3; 32], [3; 32], None).await;
         // The peer answers once it waits for the bulk and sync connections.
-        conn.reader.read_sized(1).await.unwrap();
+        let mut phase = [0u8; 1];
+        conn.reader.read_exact(&mut phase).await.unwrap();
+        assert_eq!(phase[0], 0x00);
         assert_eq!(me.unpaired.lock().unwrap().len(), 1);
         assert!(me.handshaking.is_empty() && !me.waiting.is_empty());
         let of = Some(conn.challenge);
@@ -699,9 +794,12 @@ mod tests {
         drop(dup);
         let (_sync, taken) = tokio::join!(dial(Plane::Sync, [3; 32], [3; 32], of), take());
         assert!(matches!(taken, Ok(None)));
-        let (_, aux, remote) = control.await.unwrap().unwrap().unwrap();
+        let (_, aux, role) = control.await.unwrap().unwrap().unwrap();
+        let mut ready = [0u8; 1];
+        conn.reader.read_exact(&mut ready).await.unwrap();
+        assert_eq!(ready[0], 0x01);
         assert!(aux.is_some());
-        assert_eq!(remote.node_key, ed25519::public(&[3; 32]));
+        assert!(matches!(role, Admitted::Outsider(_)));
         assert!(me.unpaired.lock().unwrap().is_empty());
         assert!(me.waiting.is_empty());
 
@@ -710,7 +808,9 @@ mod tests {
         for _ in 0..MAX_HANDSHAKES_PER_HOST {
             let control = tokio::spawn(take());
             let mut conn = dial(Plane::Control, [3; 32], [3; 32], None).await;
-            conn.reader.read_sized(1).await.unwrap();
+            let mut phase = [0u8; 1];
+            conn.reader.read_exact(&mut phase).await.unwrap();
+            assert_eq!(phase[0], 0x00);
             waiting.push((control, conn));
         }
         let (_more, taken) = tokio::join!(dial(Plane::Control, [3; 32], [3; 32], None), take());

@@ -12,7 +12,7 @@ use axion_giga::apphash::Hash;
 use axion_p2p::autobahn::{AppQc, LaneBlockPos};
 use axion_p2p::follow::{skipped_road, Epochs, Follower, Held};
 use axion_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS, SYNC_KINDS};
-use axion_p2p::handshake::{handshake, handshake_over};
+use axion_p2p::handshake::{handshake, handshake_tls, Role, Sip9Params};
 use axion_p2p::hot;
 use axion_p2p::mux::Mux;
 use axion_p2p::serve::Data;
@@ -46,14 +46,20 @@ type Roads = mpsc::Receiver<Result<Fetched>>;
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
 async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
-    let (mux, run) = match connect(peer, seed).await {
+    let (network_id, epoch) = {
+        let chain = rpc.chain();
+        let network_id = chain.network.evm.chain_id.to_string().into_bytes();
+        let epoch = chain.epochs.epoch(chain.next).map(|e| e.index).unwrap_or(0);
+        (network_id, epoch)
+    };
+    let (mux, run) = match connect(peer, seed, &network_id, epoch).await {
         Ok(c) => c,
         Err(e) => return Halt::Unreachable(e),
     };
     let mut dials = JoinSet::new();
     for other in peers.iter().filter(|p| p.address != peer.address) {
-        let (other, seed) = (other.clone(), *seed);
-        dials.spawn(async move { connect(&other, &seed).await });
+        let (other, seed, network_id) = (other.clone(), *seed, network_id.clone());
+        dials.spawn(async move { connect(&other, &seed, &network_id, epoch).await });
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
@@ -460,16 +466,26 @@ fn verify_peer(peer: &Peer, remote: &axion_p2p::handshake::Peer) -> Result<()> {
 }
 
 /// Connects to a peer, returning its mux and the task that drives it.
-async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+async fn connect(
+    peer: &Peer,
+    seed: &[u8; 32],
+    network_id: &[u8],
+    epoch: u64,
+) -> Result<(Mux, JoinHandle<()>)> {
     if tls::enabled() {
-        connect_tls(peer, seed).await
+        connect_tls(peer, seed, network_id, epoch).await
     } else {
         connect_secret(peer, seed).await
     }
 }
 
 #[doc(hidden)]
-pub async fn connect_tls(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+pub async fn connect_tls(
+    peer: &Peer,
+    seed: &[u8; 32],
+    network_id: &[u8],
+    epoch: u64,
+) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let mux = Mux::new(client_config());
     let run = mux.clone();
@@ -480,25 +496,71 @@ pub async fn connect_tls(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandl
         local: &tls::Identity,
         pin: Option<&[u8]>,
         seed: &[u8; 32],
-    ) -> Result<(axion_p2p::secret::SecretConnection<tls::Io>, Vec<u8>)> {
+        network_id: &[u8],
+        epoch: u64,
+    ) -> Result<(
+        axion_p2p::secret::SecretConnection<tls::Io>,
+        axion_p2p::handshake::Sip9Peer,
+        Vec<u8>,
+    )> {
         let (conn, rpk) = tls::connect(tcp::dial(&peer.address).await?, plane, local, pin).await?;
-        let (conn, remote) = handshake_over(conn, seed, None).await?;
-        verify_peer(peer, &remote)?;
-        Ok((conn, rpk))
+        let params = Sip9Params {
+            role: Role::Client,
+            network_id,
+            epoch,
+            plane,
+            client_spki: local.rpk(),
+            server_spki: &rpk,
+            node_seed: seed,
+            self_addr: None,
+            validator: None,
+            pex_addrs: &[],
+        };
+        let (conn, remote) = handshake_tls(conn, &params).await?;
+        verify_peer(peer, &remote.to_peer())?;
+        Ok((conn, remote, rpk))
     }
-    // The bulk and sync connections name their control connection by challenge
-    // and pin the exact ML-DSA raw public key authenticated on control.
+    // SIP-9 §5: open Control, wait for raw 0x00, attach Bulk and Sync
+    // concurrently pinning the Control SPKI and sending raw 32-byte C0,
+    // then wait for raw 0x01 Ready on Control before enabling RPC dispatch.
     let (conn, bulk, sync) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        let (mut conn, peer_rpk) =
-            open_plane(peer, Plane::Control, &local, peer.tls_rpk.as_deref(), seed).await?;
-        // The peer says when it waits for the bulk and sync connections.
-        conn.reader.read_sized(1).await?;
-        let (mut bulk, _) = open_plane(peer, Plane::Bulk, &local, Some(&peer_rpk), seed).await?;
-        bulk.writer.write_sized(&conn.challenge).await?;
-        bulk.writer.flush().await?;
-        let (mut sync, _) = open_plane(peer, Plane::Sync, &local, Some(&peer_rpk), seed).await?;
-        sync.writer.write_sized(&conn.challenge).await?;
-        sync.writer.flush().await?;
+        let (mut conn, remote, peer_rpk) = open_plane(
+            peer,
+            Plane::Control,
+            &local,
+            peer.tls_rpk.as_deref(),
+            seed,
+            network_id,
+            epoch,
+        )
+        .await?;
+        let mut phase = [0u8; 1];
+        conn.reader.read_exact(&mut phase).await?;
+        if phase[0] != 0x00 {
+            return Err(invalid("unexpected SIP-9 attach byte"));
+        }
+        let c0 = conn.challenge;
+        let attach = |plane: Plane| {
+            let local = &local;
+            let peer_rpk = &peer_rpk;
+            let remote = &remote;
+            async move {
+                let (mut aux, aux_remote, _) =
+                    open_plane(peer, plane, local, Some(peer_rpk), seed, network_id, epoch).await?;
+                if !remote.same_identity(&aux_remote) {
+                    return Err(invalid("auxiliary plane reached a different peer identity"));
+                }
+                aux.writer.write(&c0).await?;
+                aux.writer.flush().await?;
+                Ok::<_, Error>(aux)
+            }
+        };
+        let (bulk, sync) = tokio::try_join!(attach(Plane::Bulk), attach(Plane::Sync))?;
+        let mut ready = [0u8; 1];
+        conn.reader.read_exact(&mut ready).await?;
+        if ready[0] != 0x01 {
+            return Err(invalid("unexpected SIP-9 ready byte"));
+        }
         Ok::<_, Error>((conn, bulk, sync))
     })
     .await

@@ -177,8 +177,8 @@ pub fn genesis_fingerprint(genesis: &NativeGenesis) -> [u8; 32] {
     genesis.hash()
 }
 
-/// The genesis committee, first road, EVM chain ID, gas limit, any alloc,
-/// epoch parameters and optional Sedna activation that a state follows.
+/// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
+/// the epoch parameters a state follows, as its store keeps them.
 pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
     out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
@@ -194,15 +194,16 @@ pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) ->
         out.extend_from_slice(b"epoch-params");
         out.extend_from_slice(&epochs.params.encode());
     }
+    // Bind the store to the exact activation road on Sedna networks.
+    if let Some(height) = network.sedna_height {
+        out.extend_from_slice(b"sedna-height-v1");
+        out.extend_from_slice(&height.to_be_bytes());
+    }
     // A state from before app hashes committed to the chain ID chains on
     // hashes no current seid signs.
     out.extend_from_slice(b"app-hash-chain-id");
     #[cfg(feature = "pq")]
     axion_p2p::hot::fingerprint(&mut out);
-    if let Some(height) = network.sedna_height {
-        out.extend_from_slice(b"sedna-height-v1");
-        out.extend_from_slice(&height.to_be_bytes());
-    }
     out
 }
 

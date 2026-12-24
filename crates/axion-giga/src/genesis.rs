@@ -703,6 +703,12 @@ impl Genesis {
             None => h.update([0]),
         }
 
+        // Preserve the exact v1 hash of chains that never enable Sedna.
+        if let Some(height) = self.sedna_height {
+            h.update(b"sedna-height-v1");
+            h.update(height.to_be_bytes());
+        }
+
         // PQ
         match &self.pq {
             Some(pq) => {
@@ -723,11 +729,6 @@ impl Genesis {
             None => h.update([0]),
         }
 
-        // Preserve the exact v1 hash of chains that never enable Sedna.
-        if let Some(height) = self.sedna_height {
-            h.update(b"sedna-height-v1");
-            h.update(height.to_be_bytes());
-        }
         h.finalize().into()
     }
 

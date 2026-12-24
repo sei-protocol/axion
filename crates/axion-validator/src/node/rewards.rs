@@ -282,6 +282,47 @@ struct Published {
     waiting: BTreeMap<(u64, u64), SignedCommitVote>,
 }
 
+impl Published {
+    /// Keep one broadcast backlog while finality is unknown. The three-view
+    /// publication limit applies only after we know which view was certified.
+    fn finalized(
+        &mut self,
+        next: u64,
+        grace: u64,
+        mut lookup: impl FnMut(u64) -> Option<(Hash, u64)>,
+    ) -> Vec<(u64, u64, u64, SignedCommitVote)> {
+        let pending = self.waiting.split_off(&(next, 0));
+        let mut votes = std::mem::replace(&mut self.waiting, pending);
+        while self.waiting.len() > super::OUT_CAPACITY {
+            self.waiting.pop_first();
+        }
+        let mut selected = Vec::new();
+        while let Some((&(road, _), _)) = votes.last_key_value() {
+            if next - road > grace {
+                break;
+            }
+            let mut views = votes.split_off(&(road, 0));
+            let Some((expected, certified)) = lookup(road) else {
+                continue;
+            };
+            let preferred = views.remove_entry(&(road, certified));
+            let matching = preferred
+                .into_iter()
+                .chain(views.into_iter().rev())
+                .filter(|(_, v)| {
+                    v.msg
+                        .as_ref()
+                        .and_then(|m| m.header.as_ref())
+                        .is_some_and(|h| hash(h) == expected)
+                });
+            for ((_, view), vote) in matching.take(MAX_VIEWS) {
+                selected.push((road, view, certified, vote));
+            }
+        }
+        selected
+    }
+}
+
 pub(super) struct Rewards {
     config: RewardConfig,
     published: Mutex<Published>,
@@ -371,32 +412,16 @@ impl Rewards {
             }
         }
         let next = node.index();
-        let pending = published.waiting.split_off(&(next, 0));
-        let finalised = std::mem::replace(&mut published.waiting, pending);
-        // Check the latest view first so a backlog of earlier votes cannot
-        // consume this signer's allowance before the final view arrives.
-        for ((road, view), vote) in finalised.into_iter().rev() {
-            if next - road > self.config.grace {
-                continue;
-            }
-            let Some(header) = vote.msg.as_ref().and_then(|m| m.header.as_ref()) else {
-                continue;
-            };
-            let Some((expected, certified)) = canonical(&node.lock(), road) else {
-                continue;
-            };
-            if expected != hash(header) {
-                continue;
-            }
+        let finalized = published.finalized(next, self.config.grace, |road| {
+            canonical(&node.lock(), road)
+        });
+        for (road, view, certified, vote) in finalized {
             let bytes = Evidence::commit(self.config.domain, &node.seed, vote).to_bytes();
             let mut q = self.queue(next);
             q.own.certified.insert(road, certified);
             let _ = q
                 .own
                 .enqueue((road, node.key, Some(view)), bytes, usize::MAX);
-        }
-        while published.waiting.len() > MAX_VIEWS {
-            published.waiting.pop_first();
         }
     }
 }
@@ -483,6 +508,33 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reward_capture_retains_the_certified_vote_until_finality_across_view_changes() {
+        use axion_p2p::autobahn::{CommitVote, RoadBlockHeader};
+        let header = RoadBlockHeader {
+            index: Some(42),
+            ..Default::default()
+        };
+        let mut published = Published {
+            out: broadcast::channel(1).1,
+            waiting: BTreeMap::new(),
+        };
+        for view in 1..=6 {
+            let vote = SignedCommitVote {
+                msg: Some(CommitVote {
+                    header: Some(header.clone()),
+                    view_number: Some(view),
+                }),
+                sig: None,
+            };
+            published.waiting.insert((42, view), vote);
+            assert!(published.finalized(42, 1, |_| unreachable!()).is_empty());
+        }
+        let selected = published.finalized(43, 1, |_| Some((hash(&header), 2)));
+        assert_eq!(selected.iter().map(|v| v.1).collect::<Vec<_>>(), [2, 6, 5]);
+        assert!(published.waiting.is_empty());
+    }
 
     #[test]
     fn duplicate_and_excess_views_cannot_displace_another_signer() {

@@ -534,10 +534,11 @@ impl serde::Serialize for Written {
 }
 
 pub(crate) fn receipt_json(block: &Block, index: usize) -> Value {
-    let first_log = block.receipts[..index]
-        .iter()
-        .map(|r| r.logs.len())
-        .sum::<usize>();
+    let first_log = if block.receipts[index].logs.is_empty() {
+        0
+    } else {
+        block.receipts[..index].iter().map(|r| r.logs.len()).sum()
+    };
     let mut out = String::new();
     write_receipt(&mut out, block, index, first_log);
     serde_json::from_str(&out).expect("a receipt is JSON")

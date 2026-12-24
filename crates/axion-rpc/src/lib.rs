@@ -1169,7 +1169,9 @@ mod tests {
         let written = serde_json::to_string(&receipts_json(&block)).unwrap();
         assert_eq!(written, serde_json::to_string(&values).unwrap());
         assert!(written.len() <= receipts_len(&block));
-        assert_eq!(receipt_json(&block, 1), values[1]);
+        for (index, value) in values.iter().enumerate() {
+            assert_eq!(&receipt_json(&block, index), value);
+        }
         assert_eq!(values[0]["to"], json!(format!("0x{}", "11".repeat(20))));
         assert_eq!(
             values[0]["effectiveGasPrice"],

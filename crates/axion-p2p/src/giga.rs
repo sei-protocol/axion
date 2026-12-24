@@ -68,7 +68,8 @@ pub const BULK_KINDS: [Kind; 1] = [STREAM_LANE_PROPOSALS.kind];
 
 /// The stream kinds that carry road catch-up for followers and lagging
 /// peers, which travel on the sync connection where a peer has one.
-pub const SYNC_KINDS: [Kind; 2] = [STREAM_FULL_COMMIT_QCS.kind, GET_BLOCK.kind];
+/// Kind 9 (`STREAM_VALIDATOR_ADDRS` in SIP-9) is reserved on Sync.
+pub const SYNC_KINDS: [Kind; 3] = [STREAM_FULL_COMMIT_QCS.kind, GET_BLOCK.kind, 9];
 
 const ALL: [Rpc; 9] = [
     PING,

@@ -509,7 +509,16 @@ async fn start_services(
     if let (Some(opts), Some(dir)) = (&validator, &flags.data) {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
-        let (node, running) = validator::start(opts, &dir, seed, epochs, chain.next, peers).await?;
+        let (node, running) = validator::start(
+            opts,
+            &dir,
+            seed,
+            epochs,
+            chain.next,
+            peers,
+            chain.network.evm.chain_id.to_string(),
+        )
+        .await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
         chain.vote_unchecked();

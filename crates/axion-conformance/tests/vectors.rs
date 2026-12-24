@@ -2527,13 +2527,13 @@ fn check_state_sync(case: &Value) -> Result<(), String> {
                                 })
                             })
                             .collect::<Result<Vec<_>, String>>()?;
-                        Ok(Epoch {
-                            params: consensus_params(&e["params"])?,
-                            index: u64_of(&e["index"])?,
-                            first_road: u64_of(&e["first_road"])?,
-                            next_road: u64_of(&e["next_road"])?,
+                        Ok(Epoch::new(
+                            consensus_params(&e["params"])?,
+                            u64_of(&e["index"])?,
+                            u64_of(&e["first_road"])?,
+                            u64_of(&e["next_road"])?,
                             members,
-                        })
+                        ))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 TrustAnchor::EpochRegistry {

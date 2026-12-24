@@ -58,7 +58,8 @@ address and dates with the network's values.
 
 Use a nonzero DAO address distinct from the fee collector and all protocol
 escrows, including when changing it through governance. The protocol checks
-only for zero. Using the collector leaves base fees in the next tip split.
+only for zero. With default accounting, using the collector leaves base
+fees in the next tip split.
 Using an escrow mixes DAO funds with the balance backing outstanding claims.
 
 Delegators may set a withdrawal address by default. Omit the schedule for
@@ -68,15 +69,42 @@ Periods that ended before the first block are skipped. A period already in
 progress releases its full amount over the remaining time.
 
 Leave room for fees when sizing releases. One epoch close can cross several
-periods. If their combined mint plus the collector balance exceeds
-`2^256 - 1` wei, the closing block fails. The mint cursor rolls back, so
-retrying the same block cannot resolve the overflow.
+periods. If their combined mint plus the epoch tips exceeds
+`2^256 - 1` wei, the closing block fails. With default accounting the
+entire post-base-fee collector balance counts as tips. The mint cursor
+rolls back, so retrying the same block cannot resolve the overflow.
 
-Each block sends base fees to the epoch's DAO. At epoch close the DAO takes
-half the remaining collector balance rounded down. The other half and the
-scheduled release fund validator and delegator rewards by bonded voting power,
-with rounding dust going to the DAO. Direct transfers to the collector count
-toward the split. Distribution runs before pending staking changes take effect.
+Each block credits base fees to the DAO fixed for the epoch. Governance
+changes to the address take effect for the following epoch. The collector
+remains the block coinbase. Neither crediting the DAO nor distributing
+rewards calls the recipient's code.
+
+### Fee accounting
+
+The optional `evm_distribution.track_collected_fees` boolean selects how
+Axion measures tips. Choose it at genesis. Changing it changes the genesis
+hash and is incompatible with stores and distribution snapshots from the
+other mode.
+
+- **Omitted or false** preserves sei-chain behaviour. At epoch close the
+  entire collector balance after base fees counts as tips, including direct
+  transfers. Use this setting for networks shared with sei-chain.
+- **True** enables Axion's receipt-based accounting. Each executed
+  transaction contributes its final gas used after refunds times the
+  difference between its effective gas price and the block base fee.
+  Charged reverts count. Refusals and discarded duplicates contribute
+  nothing. Direct transfers and the opening collector balance remain in
+  the collector, outside the split.
+
+At epoch close, the DAO receives half of the aggregate tips rounded down.
+For example, 41 one-wei tips give the DAO 20 wei and leave 21 wei for
+rewards. The scheduled release joins the reward share once. Both modes
+still allocate by bonded voting power at this close, before pending staking
+changes, with rounding dust going to the DAO.
+
+Tracked mode rejects the block if the collector cannot cover the charges
+or the reward records cannot be settled. The cursor and balances roll
+back together. A failed pool cannot roll into the next epoch.
 
 ## Node roles
 

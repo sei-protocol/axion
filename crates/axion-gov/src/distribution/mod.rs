@@ -15,6 +15,7 @@ use crate::params;
 
 pub use calls::{required_gas, run};
 pub use endblock::end_block;
+pub(crate) use endblock::end_block_collected;
 pub use storage::ReleasePeriod;
 
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001007");
@@ -33,6 +34,8 @@ pub fn escrow() -> Address {
 pub struct Genesis {
     pub params: params::Distribution,
     pub release_schedule: Vec<ReleasePeriod>,
+    /// Account for tips from executed transactions instead of sweeping the collector.
+    pub track_collected_fees: bool,
 }
 
 impl Genesis {
@@ -53,6 +56,11 @@ pub fn write_genesis(
 ) -> Result<(), HookError> {
     genesis.validate()?;
     params::write_distribution(state, &genesis.params)?;
+    if genesis.track_collected_fees {
+        // Freeze the first DAO before any governance changes. Epoch zero
+        // starts with no collected tips, regardless of the initial alloc.
+        storage::DistributionStore::new(state).start_fee_tracking(genesis.params.dao_address);
+    }
     if !genesis.release_schedule.is_empty() {
         mint::write_release_schedule(state, &genesis.release_schedule, now)?;
     }

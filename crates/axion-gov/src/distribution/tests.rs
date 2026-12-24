@@ -1,5 +1,5 @@
 use super::storage::{DistributionStore, HistoricalRewards, MintState, SlashEvent, StartingInfo};
-use super::{end_block, escrow, mint, ReleasePeriod, ADDRESS, FEE_COLLECTOR};
+use super::{end_block, end_block_collected, escrow, mint, ReleasePeriod, ADDRESS, FEE_COLLECTOR};
 use crate::common::MemState;
 use crate::params;
 use crate::solstorage::{array_data, map_address, offset, slot};
@@ -9,7 +9,7 @@ use crate::staking::{
     storage::{Commission, StakingStore, Validator, ValidatorPower, STATUS_BONDED},
 };
 use alloy_primitives::{Address, B256, U256};
-use axion_engine::{Env, NativeState, SpecId};
+use axion_engine::{BlockFees, Env, NativeState, SpecId};
 
 const A: Address = Address::repeat_byte(1);
 const B: Address = Address::repeat_byte(2);
@@ -307,4 +307,140 @@ fn power_split_and_commission_use_wide_intermediates() {
     assert_eq!(store.current_rewards(B).rewards, quarter);
     assert_eq!(state.balance(escrow()), quarter * U256::from(4));
     assert_eq!(state.balance(DAO), U256::MAX >> 1);
+}
+
+fn fees(gas_used: u64, tips: u64) -> BlockFees {
+    BlockFees {
+        gas_used,
+        tips: Some(U256::from(tips)),
+    }
+}
+
+#[test]
+fn collected_tips_split_once_per_epoch_and_follow_the_frozen_dao() {
+    // Both histories pay 100 base + 41 tips and mint 80. The DAO takes
+    // 20 tips and 1 wei of dust. The pool is 101 before rounding.
+    for fragmented in [false, true] {
+        let mut state = committee();
+        DistributionStore::new(&mut state).start_fee_tracking(DAO);
+        state.add_balance(FEE_COLLECTOR, U256::from(17));
+        let mut block = closing(0, 0);
+        block.closing_epoch = None;
+        // A change in the first block takes effect in the next epoch.
+        params::apply(
+            &mut state,
+            &[params::Change {
+                subspace: b"distribution".to_vec(),
+                key: b"daoaddress".to_vec(),
+                value: PAYEE.into_word().to_vec(),
+            }],
+        )
+        .unwrap();
+        let tip = u64::from(fragmented);
+        for i in 1..=40 {
+            state.add_balance(FEE_COLLECTOR, block.base_fee + U256::from(tip));
+            block.number = i;
+            end_block_collected(&mut state, &block, fees(1, tip)).unwrap();
+        }
+        assert_eq!(state.balance(DAO), U256::from(80));
+        assert_eq!(state.balance(escrow()), U256::ZERO);
+        assert_eq!(state.storage(ADDRESS, slot(13)), U256::from(40 * tip));
+        // A further transfer is not part of the closing road's fees.
+        state.add_balance(FEE_COLLECTOR, U256::from(24));
+        let last = 41 - 40 * tip;
+        state.add_balance(FEE_COLLECTOR, U256::from(20 + last));
+        end_block_collected(&mut state, &closing(0, 8), fees(10, last)).unwrap();
+        assert_eq!(state.balance(DAO), U256::from(121));
+        assert_eq!(state.balance(PAYEE), U256::ZERO);
+        assert_eq!(state.balance(FEE_COLLECTOR), U256::from(41));
+        assert_eq!(state.balance(escrow()), U256::from(100));
+        let mut store = DistributionStore::new(&mut state);
+        assert_eq!(store.outstanding_rewards(A), U256::from(75));
+        assert_eq!(store.outstanding_rewards(B), U256::from(25));
+        assert_eq!(store.epoch_tips(), U256::ZERO);
+        assert_eq!(store.epoch_dao(), PAYEE);
+        assert!(store.tracks_collected_fees());
+        assert_eq!(store.next_settlement_epoch(), 1);
+        let before = state.clone();
+        end_block_collected(&mut state, &closing(0, 8), fees(10, last)).unwrap();
+        assert_eq!(state.storage, before.storage);
+        assert_eq!(state.balances, before.balances);
+        state.add_balance(FEE_COLLECTOR, U256::from(6));
+        end_block_collected(&mut state, &closing(1, 10), fees(3, 0)).unwrap();
+        assert_eq!(state.balance(PAYEE), U256::from(6));
+        assert_eq!(state.balance(escrow()), U256::from(120));
+        assert_eq!(state.balance(FEE_COLLECTOR), U256::from(41));
+    }
+}
+
+#[test]
+fn failed_close_preserves_the_epoch_and_rolls_back_base_mint_and_credits() {
+    let mut state = committee();
+    let mut store = DistributionStore::new(&mut state);
+    store.start_fee_tracking(DAO);
+    store.set_epoch_tips(U256::from(11));
+    state.add_balance(FEE_COLLECTOR, U256::from(14));
+    let close = closing(0, 10);
+    // The collector needs 11 held tips + 2 new tips + 2 base.
+    assert!(end_block_collected(&mut state, &close, fees(1, 2)).is_err());
+    state.add_balance(FEE_COLLECTOR, U256::from(1));
+    // The second allocation fails after the first one has already written.
+    DistributionStore::new(&mut state).delete_current_rewards(B);
+    let before = state.clone();
+    assert!(end_block_collected(&mut state, &close, fees(1, 2)).is_err());
+    assert_eq!(state.balances, before.balances);
+    assert_eq!(state.storage, before.storage);
+    assert!(end_block_collected(&mut state, &closing(1, 12), fees(0, 0)).is_err());
+    DistributionStore::new(&mut state).initialize_validator(B);
+    end_block_collected(&mut state, &close, fees(1, 2)).unwrap();
+    assert_eq!(state.balance(escrow()), U256::from(106));
+    assert_eq!(state.balance(DAO), U256::from(9));
+    assert_eq!(state.balance(FEE_COLLECTOR), U256::ZERO);
+}
+
+#[test]
+fn collected_fees_require_canonical_context_and_checked_totals() {
+    let mut state = committee();
+    DistributionStore::new(&mut state).start_fee_tracking(DAO);
+    state.add_balance(FEE_COLLECTOR, U256::MAX);
+    let close = closing(0, 8);
+    let before = state.clone();
+    for invalid in [
+        Env {
+            epoch: None,
+            ..close
+        },
+        Env {
+            closing_epoch: Some(1),
+            ..close
+        },
+        Env {
+            coinbase: PAYEE,
+            ..close
+        },
+    ] {
+        assert!(end_block_collected(&mut state, &invalid, fees(0, 41)).is_err());
+    }
+    assert!(end_block_collected(&mut state, &close, BlockFees::default()).is_err());
+    let excessive = BlockFees {
+        gas_used: 1,
+        tips: Some(U256::MAX),
+    };
+    assert!(end_block_collected(&mut state, &close, excessive).is_err());
+    assert_eq!(state.balances, before.balances);
+    assert_eq!(state.storage, before.storage);
+    // Failure on either the base fee or the final DAO credit is atomic.
+    for gas in [0, 1] {
+        let mut full = state.clone();
+        full.add_balance(DAO, U256::MAX);
+        let before = full.clone();
+        assert!(end_block_collected(&mut full, &close, fees(gas, 41)).is_err());
+        assert_eq!(full.balances, before.balances);
+        assert_eq!(full.storage, before.storage);
+    }
+    // Even a full collector can settle. The mint never passes through it.
+    end_block_collected(&mut state, &close, fees(0, 41)).unwrap();
+    assert_eq!(state.balance(FEE_COLLECTOR), U256::MAX - U256::from(41));
+    assert_eq!(state.balance(escrow()), U256::from(100));
+    assert_eq!(state.balance(DAO), U256::from(21));
 }

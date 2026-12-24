@@ -272,6 +272,8 @@ struct RawStakingParams {
 #[serde(deny_unknown_fields)]
 struct RawDistribution {
     dao_address: String,
+    #[serde(default)]
+    track_collected_fees: bool,
     #[serde(default = "withdraw_enabled")]
     withdraw_addr_enabled: bool,
     #[serde(default)]
@@ -332,6 +334,7 @@ impl RawDistribution {
             });
         }
         let genesis = distribution::Genesis {
+            track_collected_fees: self.track_collected_fees,
             params: params::Distribution {
                 dao_address: parse_address(&self.dao_address)
                     .map_err(|e| format!("dao_address: {e}"))?,
@@ -806,6 +809,9 @@ impl Genesis {
                 h.update(period.start_time.to_be_bytes());
                 h.update(period.end_time.to_be_bytes());
                 h.update(period.amount.to_be_bytes::<32>());
+            }
+            if d.track_collected_fees {
+                put_str(&mut h, "track_collected_fees");
             }
         }
         h.finalize().into()
@@ -1406,6 +1412,8 @@ mod tests {
             json!({}),
             json!({"dao_address": "0x0000000000000000000000000000000000000000"}),
             json!({"dao_address":dao,"extra":true}),
+            json!({"dao_address":dao,"track_collected_fees":null}),
+            json!({"dao_address":dao,"track_collected_fees":"true"}),
             json!({"dao_address":dao,"token_release_schedule":[p,p]}),
             json!({"dao_address":dao,"token_release_schedule":[["2026-01-01T00:00:00Z","2026-02-01T00:00:00Z","1"]]}),
             json!({"dao_address":dao,"token_release_schedule":vec![p.clone();65]}),
@@ -1443,6 +1451,16 @@ mod tests {
         let gov = plain.build_governance("", vec![], false).unwrap().unwrap();
         assert_eq!(gov.distribution, plain.evm_distribution);
         assert!(gov.distribution.unwrap().params.withdraw_addr_enabled);
+        doc["evm_distribution"]["track_collected_fees"] = json!(true);
+        let tracked = parse(&doc);
+        assert_ne!(plain.hash(), tracked.hash());
+        let gov = tracked
+            .build_governance("", vec![], false)
+            .unwrap()
+            .unwrap();
+        assert!(gov.distribution.unwrap().track_collected_fees);
+        doc["evm_distribution"]["track_collected_fees"] = json!(false);
+        assert_eq!(plain.hash(), parse(&doc).hash());
         doc["evm_distribution"]["withdraw_addr_enabled"] = json!(true);
         doc["evm_distribution"]["token_release_schedule"] = json!([]);
         assert_eq!(plain.hash(), parse(&doc).hash());

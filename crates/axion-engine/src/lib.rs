@@ -48,7 +48,7 @@ mod provider;
 pub use evm2::Evm2Sequential;
 pub use hooks::{begin_block, end_block, merge, Overlay};
 pub use natives::{
-    HookError, NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT,
+    BlockFees, HookError, NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT,
 };
 pub use provider::{JournalState, Provider};
 

@@ -16,7 +16,7 @@ pub mod staking;
 pub mod upgrade;
 
 use alloy_primitives::Address;
-use axion_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
+use axion_engine::{BlockFees, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
 
 pub use upgrade::Upgrades;
 
@@ -146,6 +146,13 @@ impl Natives for Governance {
             if !params::has_gov(state) && !params::has_distribution(state) {
                 distribution::write_genesis(state, genesis, env.time_nanos)?;
             }
+            // An imported snapshot may have been produced under different
+            // rules even when the local store was just created.
+            if distribution::storage::DistributionStore::new(state).tracks_collected_fees()
+                != genesis.track_collected_fees
+            {
+                return Err("distribution fee tracking differs from genesis".into());
+            }
         }
         if let Some(genesis) = &self.staking {
             if !params::has_gov(state) && !params::has_staking(state) {
@@ -160,11 +167,17 @@ impl Natives for Governance {
         Ok(())
     }
 
+    fn needs_tip_total(&self) -> bool {
+        self.distribution
+            .as_ref()
+            .is_some_and(|d| d.track_collected_fees)
+    }
+
     fn end_block(
         &self,
         env: &Env,
         state: &mut dyn NativeState,
-        gas_used: u64,
+        fees: BlockFees,
     ) -> Result<(), HookError> {
         gov::write_genesis(state, &self.genesis, env.number)?;
         for failure in gov::end_block(&self.electorate, state, env.number, env.time_nanos) {
@@ -177,8 +190,10 @@ impl Natives for Governance {
         }
         // Settle against the bonded set that served this epoch, before staking
         // applies staged changes and runs the distribution hooks.
-        if self.distribution.is_some() {
-            for failure in distribution::end_block(state, env, gas_used)? {
+        if self.needs_tip_total() {
+            distribution::end_block_collected(state, env, fees)?;
+        } else if self.distribution.is_some() {
+            for failure in distribution::end_block(state, env, fees.gas_used)? {
                 log_failure(env.number, "distribution", "over stored data", failure);
             }
         }

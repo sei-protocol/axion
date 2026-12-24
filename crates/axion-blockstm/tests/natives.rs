@@ -9,8 +9,8 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Log, LogData, Signature, TxKind, U256};
 use axion_blockstm::{BlockStm, Interpreter};
 use axion_engine::{
-    Engine, EngineError, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives,
-    NoNatives, Sequential, MAX_INPUT,
+    BlockFees, Engine, EngineError, Env, HookError, NativeCall, NativeOutcome, NativeState,
+    Natives, NoNatives, Sequential, MAX_INPUT,
 };
 use axion_executor::{
     execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, Row, Rows, SpecId,
@@ -60,7 +60,12 @@ impl Natives for Counter {
         Ok(())
     }
 
-    fn end_block(&self, _: &Env, state: &mut dyn NativeState, _: u64) -> Result<(), HookError> {
+    fn end_block(
+        &self,
+        _: &Env,
+        state: &mut dyn NativeState,
+        _: BlockFees,
+    ) -> Result<(), HookError> {
         let count = state.storage(COUNTER, U256::ZERO);
         state.set_storage(COUNTER, U256::from(1), count);
         Ok(())

@@ -183,8 +183,8 @@ pub fn genesis_fingerprint(genesis: &NativeGenesis) -> [u8; 32] {
     genesis.hash()
 }
 
-/// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
-/// the epoch parameters a state follows, as its store keeps them.
+/// The genesis committee, first road, EVM chain ID, gas limit, any alloc,
+/// epoch parameters and fee tracking rules the store follows.
 pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
     out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
@@ -205,6 +205,25 @@ pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) ->
     out.extend_from_slice(b"app-hash-chain-id");
     #[cfg(feature = "pq")]
     axion_p2p::hot::fingerprint(&mut out);
+    // Resuming with different fee accounting would either sweep unrelated
+    // deposits or forget fees already collected. Preserve old stores' bytes
+    // unless the network tracks fees from genesis.
+    if let Some(d) = network
+        .governance
+        .as_ref()
+        .and_then(|gov| gov.distribution.as_ref())
+        .filter(|d| d.track_collected_fees)
+    {
+        out.extend_from_slice(b"distribution-collected-fees-v1");
+        out.extend_from_slice(d.params.dao_address.as_slice());
+        out.push(u8::from(d.params.withdraw_addr_enabled));
+        out.extend_from_slice(&(d.release_schedule.len() as u64).to_be_bytes());
+        for period in &d.release_schedule {
+            out.extend_from_slice(&period.start_time.to_be_bytes());
+            out.extend_from_slice(&period.end_time.to_be_bytes());
+            out.extend_from_slice(&period.amount.to_be_bytes::<32>());
+        }
+    }
     out
 }
 

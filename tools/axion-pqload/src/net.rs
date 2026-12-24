@@ -82,6 +82,13 @@ fn write_local(flags: &HashMap<&str, &str>) -> Result<(), String> {
         .get("base-port")
         .map_or(Ok(26000), |p| p.parse())
         .map_err(|_| "--base-port is not a port")?;
+    // The follower uses the last three ports. Check the range before writing files.
+    let last_port = u128::from(base) + 10 * u128::from(validators) + 2;
+    if last_port > u128::from(u16::MAX) {
+        return Err(format!(
+            "--base-port {base} leaves too few ports for {validators} validators and a follower"
+        ));
+    }
     let io = |e: std::io::Error| e.to_string();
     let consensus = flags.get("consensus").copied().unwrap_or(match auth {
         Auth::Classical => "classical",
@@ -827,6 +834,29 @@ mod tests {
     use super::*;
     use std::convert::Infallible;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn local_ports_must_fit_before_writing_any_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let max = u64::MAX.to_string();
+        let mut flags = HashMap::from([
+            ("dir", dir.path().to_str().unwrap()),
+            ("validators", "1"),
+            ("accounts", "2"),
+            ("auth", "classical"),
+            ("base-port", "65524"),
+        ]);
+        assert!(write(&flags).unwrap_err().contains("--base-port"));
+        flags.insert("validators", &max);
+        assert!(write(&flags).unwrap_err().contains("--base-port"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        flags.insert("validators", "1");
+        flags.insert("base-port", "65523");
+        write(&flags).unwrap();
+        let nodes = fs::read_to_string(dir.path().join("nodes.tsv")).unwrap();
+        assert!(nodes.ends_with("follower\t65533\t65534\t65535\n"));
+    }
 
     #[test]
     fn seeded_genesis_rejects_unsupported_pq_auth() {

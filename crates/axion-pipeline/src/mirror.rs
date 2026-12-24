@@ -168,8 +168,8 @@ pub async fn fetch_snapshot(
     let timeout = config.request_timeout;
 
     // 1. Agree on manifest_id across mirrors (or use caller-pinned ID).
-    let (manifest_id, preferred_mirrors) = match config.pinned_manifest_id {
-        Some(id) => (id, mirrors.clone()),
+    let (manifest_id, preferred_mirrors, primary_count) = match config.pinned_manifest_id {
+        Some(id) => (id, mirrors.clone(), mirrors.len()),
         None => agree_manifest_id(&client, &mirrors, road, config.min_agreement, timeout).await?,
     };
 
@@ -245,9 +245,10 @@ pub async fn fetch_snapshot(
                 reused.fetch_add(1, Ordering::Relaxed);
                 return Ok::<(), String>(());
             }
-            let wire = fetch_chunk_object(&client, &mirrors, idx, &chunk_ref, timeout)
-                .await
-                .map_err(|e| e.to_string())?;
+            let wire =
+                fetch_chunk_object(&client, &mirrors, primary_count, idx, &chunk_ref, timeout)
+                    .await
+                    .map_err(|e| e.to_string())?;
             let wire_len = wire.len() as u64;
             tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
                 if path.exists() {
@@ -271,14 +272,14 @@ pub async fn fetch_snapshot(
     write_atomic(&object_path(&objects_root, &manifest_id), &manifest_wire)?;
     sync_object_shards(&objects_root, &manifest_id, &manifest)?;
     create_dir(staging_dir)?;
+    let dir = File::open(staging_dir)?;
     let marker_path = staging_dir.join(MANIFEST_ID_FILE);
     match fs::remove_file(&marker_path) {
-        Ok(()) => {}
+        Ok(()) => dir.sync_all()?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
     write_atomic(&staging_dir.join(PROOF_FILE), &proof_bytes)?;
-    let dir = File::open(staging_dir)?;
     dir.sync_all()?;
     write_atomic(&marker_path, hex::encode(manifest_id).as_bytes())?;
     dir.sync_all()?;
@@ -316,7 +317,7 @@ async fn agree_manifest_id(
     road: u64,
     min_agreement: usize,
     timeout: Duration,
-) -> Result<(ObjectId, Vec<String>)> {
+) -> Result<(ObjectId, Vec<String>, usize)> {
     let mut set = JoinSet::new();
     for (idx, mirror) in mirrors.iter().enumerate() {
         let client = client.clone();
@@ -357,13 +358,14 @@ async fn agree_manifest_id(
 
     match winner {
         Some((id, idxs)) => {
+            let primary_count = idxs.len();
             let mut ordered: Vec<String> = idxs.iter().map(|&i| mirrors[i].clone()).collect();
             for (i, m) in mirrors.iter().enumerate() {
                 if !idxs.contains(&i) {
                     ordered.push(m.clone());
                 }
             }
-            Ok((id, ordered))
+            Ok((id, ordered, primary_count))
         }
         None => Err(format!(
             "fewer than {min_agreement} mirror(s) agreed on manifest.id for road {road} (errors: {})",
@@ -409,7 +411,21 @@ fn mirror_dedup_key(url: &str) -> Result<(String, String, u16, String)> {
         .to_ascii_lowercase();
     let default_port = if scheme == "https" { 443 } else { 80 };
     let port = uri.port_u16().unwrap_or(default_port);
-    let path = uri.path().trim_end_matches('/').to_owned();
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in uri.path().split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let path = if segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
     Ok((scheme, host, port, path))
 }
 
@@ -468,6 +484,7 @@ async fn fetch_manifest_object(
 async fn fetch_chunk_object(
     client: &HttpClient,
     mirrors: &[String],
+    primary_count: usize,
     start_idx: usize,
     chunk_ref: &ChunkRef,
     timeout: Duration,
@@ -476,8 +493,12 @@ async fn fetch_chunk_object(
     let rel = format!("{OBJECTS_DIR}/{}/{hex_id}", &hex_id[..2]);
     let max_wire = max_compressed_len(chunk_ref.length as usize);
     let mut last_err = None;
-    for attempt in 0..mirrors.len() {
-        let mirror = &mirrors[(start_idx + attempt) % mirrors.len()];
+    let primary = primary_count.clamp(1, mirrors.len());
+    let attempt_order = (0..primary)
+        .map(|i| (start_idx + i) % primary)
+        .chain(primary..mirrors.len());
+    for idx in attempt_order {
+        let mirror = &mirrors[idx];
         let url = format!("{mirror}/{rel}");
         match get_bounded(client, &url, max_wire, timeout).await {
             Ok(wire) => match decode_chunk(wire.as_slice(), chunk_ref.length as usize) {
@@ -1056,5 +1077,46 @@ mod tests {
         assert!(err.to_string().contains("exceeds"), "{err}");
 
         h1.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_chunked_response_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = build_fixture(tmp.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let chunk = vec![b'a'; MAX_MANIFEST_ID_BYTES + 64];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                    chunk.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&chunk).await;
+                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+            }
+        });
+
+        let staging = tmp.path().join("staging-chunked");
+        let cfg = MirrorConfig::new(vec![format!("http://{addr}")]);
+        let err = fetch_snapshot(
+            &cfg,
+            &staging,
+            fx.road,
+            fx.chain_id,
+            &fx.anchor,
+            1_700_000_100,
+            &Params::PROTOCOL,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        server.abort();
     }
 }

@@ -241,4 +241,92 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
             }
         }
     }
+
+    // A validator proof signed with the earlier epoch-0 scheme (MlDsa65) is
+    // rejected once a later scheme (Shake192f) is scheduled.
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let challenge = [0x33u8; 32];
+    let c_spki = b"client-spki";
+    let s_spki = b"server-spki";
+    let mut c_conn = axion_p2p::secret::SecretConnection::sealed_below(a, challenge);
+    let s_conn = axion_p2p::secret::SecretConnection::sealed_below(b, challenge);
+    let server_task = tokio::spawn(async move {
+        let s_params = Sip9Params {
+            role: Role::Server,
+            network_id: TEST_NETWORK_ID,
+            epoch: 1,
+            plane: Plane::Control,
+            client_spki: c_spki,
+            server_spki: s_spki,
+            node_seed: &node_seed,
+            self_addr: None,
+            validator: Some(Validator {
+                seed: &val_b,
+                evm_rpc: "",
+            }),
+            pex_addrs: &[],
+        };
+        handshake_tls(s_conn, &s_params).await
+    });
+
+    // Build a valid SIP-9 client frame for epoch 0, signing the validator proof
+    // with epoch 0's MlDsa65 scheme instead of the final scheduled scheme.
+    fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn put_lp(out: &mut Vec<u8>, b: &[u8]) {
+        put_uvarint(out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+    fn put_tag_varint(out: &mut Vec<u8>, tag: u64, v: u64) {
+        put_uvarint(out, tag << 3);
+        put_uvarint(out, v);
+    }
+    fn put_tag_bytes(out: &mut Vec<u8>, tag: u64, b: &[u8]) {
+        put_uvarint(out, (tag << 3) | 2);
+        put_lp(out, b);
+    }
+    let c_node_pub = ed25519::public(&follower_seed);
+    let c_val_pub = ed25519::public(&val_a);
+    let mut transcript = Vec::new();
+    transcript.push(Role::Client as u8);
+    put_lp(&mut transcript, TEST_NETWORK_ID);
+    transcript.extend_from_slice(&0u64.to_be_bytes());
+    put_lp(&mut transcript, Plane::Control.alpn());
+    transcript.extend_from_slice(&challenge);
+    put_lp(&mut transcript, c_spki);
+    put_lp(&mut transcript, s_spki);
+    transcript.extend_from_slice(&c_node_pub);
+    put_lp(&mut transcript, &c_val_pub);
+    put_lp(&mut transcript, &[]);
+    put_lp(&mut transcript, &[]);
+    let mut node_input = b"SEI_GIGA_NODE_HANDSHAKE_V2".to_vec();
+    node_input.extend_from_slice(&transcript);
+    let node_sig = ed25519::sign(&follower_seed, None, &node_input);
+    let earlier_val_sig =
+        hot::sign_context(0, &val_a, b"SEI_GIGA_VALIDATOR_HANDSHAKE_V2", &transcript);
+
+    let mut payload = Vec::new();
+    put_tag_varint(&mut payload, 1, 1);
+    put_tag_bytes(&mut payload, 2, TEST_NETWORK_ID);
+    put_tag_varint(&mut payload, 3, 0);
+    put_tag_bytes(&mut payload, 4, &c_node_pub);
+    put_tag_bytes(&mut payload, 5, &node_sig);
+    put_tag_bytes(&mut payload, 8, &c_val_pub);
+    put_tag_bytes(&mut payload, 9, &earlier_val_sig);
+    let mut frame = Vec::new();
+    put_uvarint(&mut frame, payload.len() as u64);
+    frame.extend_from_slice(&payload);
+    c_conn.writer.write(&frame).await.unwrap();
+    c_conn.writer.flush().await.unwrap();
+    drop(c_conn);
+
+    assert!(
+        server_task.await.unwrap().is_err(),
+        "validator proof using earlier scheduled scheme must be rejected"
+    );
 }

@@ -108,7 +108,7 @@ impl Votes {
             .collect()
     }
 
-    fn first(&self, next: u64, space: Budget) -> Option<Id> {
+    fn first(&self, next: u64, space: Budget, local: bool) -> Option<Id> {
         if space.records == 0 || space.bytes == 0 {
             return None;
         }
@@ -117,7 +117,7 @@ impl Votes {
         // ties and skip records too large for the remaining allocation.
         let mut alternate: Option<Id> = None;
         for &id in &self.waiting {
-            let (road, _, view) = id;
+            let (road, key, view) = id;
             if road >= next || alternate.is_some_and(|a| a.0 != road) {
                 break;
             }
@@ -127,21 +127,27 @@ impl Votes {
             if view.is_none() || view == self.certified.get(&road).copied() {
                 return Some(id);
             }
+            // Execution may be behind finality. Local alternate views can
+            // wait until the app vote has been packed. Relayers may only
+            // have a commit, so never require an app vote from them.
+            if local
+                && self.certified.contains_key(&road)
+                && (!self.records.contains_key(&(road, key, None))
+                    || self.waiting.contains(&(road, key, None)))
+            {
+                continue;
+            }
             alternate.get_or_insert(id);
         }
         alternate
     }
 
-    fn ready(&self, next: u64, space: Budget) -> bool {
-        self.first(next, space).is_some()
-    }
-
-    fn take(&mut self, next: u64, retain: bool, output: &mut Vec<Vec<u8>>, mut space: Budget) {
-        while let Some(id) = self.first(next, space) {
+    fn take(&mut self, next: u64, local: bool, output: &mut Vec<Vec<u8>>, mut space: Budget) {
+        while let Some(id) = self.first(next, space, local) {
             let bytes = self.records.get_mut(&id).expect("queued proof");
             space.records -= 1;
             space.bytes -= bytes.len();
-            output.push(if retain {
+            output.push(if local {
                 bytes.clone()
             } else {
                 std::mem::take(bytes)
@@ -291,15 +297,15 @@ impl Queue {
     }
 
     pub(super) fn ready(&self, next: u64, space: Budget) -> bool {
-        self.own.ready(next, self.local_space(space))
-            || self.relay.ready(
-                next,
-                if self.reserve_local {
-                    space.relay()
-                } else {
-                    space
-                },
-            )
+        let public = if self.reserve_local {
+            space.relay()
+        } else {
+            space
+        };
+        self.own
+            .first(next, self.local_space(space), true)
+            .is_some()
+            || self.relay.first(next, public, false).is_some()
     }
 
     pub(super) fn pack(&mut self, next: u64, space: Budget) -> Vec<Vec<u8>> {
@@ -688,6 +694,37 @@ mod tests {
     }
 
     #[test]
+    fn reward_alternates_wait_for_the_local_app_vote() {
+        let key = [1; 32];
+        for bytes in [1, MAX_RECORD_BYTES] {
+            let mut queue = Queue::default();
+            for view in [1, 5, 9] {
+                queue
+                    .enqueue_verified(key, (42, key, Some(view)), vec![view as u8; bytes], Some(5))
+                    .unwrap();
+            }
+            for i in 10..18 {
+                queue
+                    .enqueue_relay((42, [i; 32], None), vec![i; bytes])
+                    .unwrap();
+            }
+            queue.reserve_for(key, 42..43);
+            let first = queue.pack(43, Budget::FULL);
+            assert_eq!(first[0][0], 5);
+            assert!(first[1..].iter().all(|r| r[0] >= 10));
+            let space = Budget::FULL.after(&first);
+            assert!(!queue.ready(43, space));
+            queue
+                .enqueue_verified(key, (42, key, None), vec![0; bytes], None)
+                .unwrap();
+            queue.reserve_for(key, 42..43);
+            let rest = queue.pack(43, space);
+            assert_eq!(rest[0][0], 0);
+            assert!(axion_p2p::rewards::valid_frame(&[first, rest].concat()));
+        }
+    }
+
+    #[test]
     fn reward_certified_vote_has_a_slot_even_when_it_arrives_in_a_later_capture() {
         for signer in [[1; 32], [2; 32]] {
             let mut queue = Queue::default();
@@ -706,6 +743,12 @@ mod tests {
                 records: 1,
                 ..Budget::FULL
             };
+            if signer == [1; 32] {
+                queue
+                    .enqueue_verified(signer, (42, signer, None), vec![0], None)
+                    .unwrap();
+                assert_eq!(queue.pack(43, slot).concat(), [0]);
+            }
             assert_eq!(queue.pack(43, slot).concat(), [8]);
             assert!(enqueue(&mut queue, 6).is_err());
             enqueue(&mut queue, 5).unwrap();

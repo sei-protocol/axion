@@ -4,8 +4,50 @@ use alloy_primitives::{Address, U256};
 use axion_engine::NativeState;
 
 use super::dec::{self, Wide};
-use super::storage::{at, validator_base, StakingStore, V_COMMISSION_RATE};
+use super::storage::{
+    at, validator_base, StakingStore, STATUS_BONDED, V_COMMISSION_RATE, V_DELEGATOR_SHARES,
+    V_STATUS, V_TOKENS,
+};
 use crate::solstorage::member_address;
+
+/// Reports whether staking has bonded a validator set.
+pub fn started(state: &mut dyn NativeState) -> bool {
+    StakingStore::new(state).started()
+}
+
+/// Returns the bonded set the last EndBlock stored, in its stored order, with
+/// each member's tokens and delegator shares. Fails when the stored set is
+/// longer than allowed or names a validator that is not bonded.
+pub fn bonded_stakes(state: &mut dyn NativeState) -> Result<Vec<(Address, U256, U256)>, String> {
+    let mut st = StakingStore::new(state);
+    let last = st.last_validators()?;
+    let mut out = Vec::with_capacity(last.len());
+    for member in last {
+        let base = validator_base(member.operator);
+        let status = st.s.u8(at(base, V_STATUS), V_STATUS.1);
+        if status != STATUS_BONDED {
+            return Err(format!(
+                "bonded set member is not bonded: {} has status {}",
+                member.operator, status
+            ));
+        }
+        let tokens = st.s.u256(at(base, V_TOKENS));
+        let shares = st.s.u256(at(base, V_DELEGATOR_SHARES));
+        out.push((member.operator, tokens, shares));
+    }
+    Ok(out)
+}
+
+/// Returns how many validators `delegator` delegates to.
+pub fn delegation_count(state: &mut dyn NativeState, delegator: Address) -> u64 {
+    let mut st = StakingStore::new(state);
+    StakingStore::delegated_validators(delegator).len(&mut st.s)
+}
+
+/// Returns `delegator`'s shares in `validator`, zero when absent.
+pub fn delegation_shares(state: &mut dyn NativeState, delegator: Address, op: Address) -> U256 {
+    StakingStore::new(state).delegation(delegator, op).0
+}
 
 /// Validator tokens in wei, shares and commission scaled by 1e18.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

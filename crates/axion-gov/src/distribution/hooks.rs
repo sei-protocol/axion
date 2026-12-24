@@ -11,6 +11,7 @@ use crate::params;
 /// failure must survive that rollback and fail the entire block.
 pub(crate) struct Hooks {
     enabled: bool,
+    gov_enabled: bool,
     pub(crate) first_error: Option<String>,
 }
 
@@ -18,8 +19,14 @@ impl Hooks {
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            gov_enabled: false,
             first_error: None,
         }
+    }
+
+    pub(crate) fn with_gov(mut self, gov_enabled: bool) -> Self {
+        self.gov_enabled = gov_enabled;
+        self
     }
 
     fn active(&self, state: &mut dyn NativeState) -> bool {
@@ -47,20 +54,24 @@ impl Hooks {
         delegator: Address,
         op: Address,
     ) -> Result<(), String> {
-        if !self.active(state) {
-            return Ok(());
+        if self.active(state) {
+            let mut s = DistributionStore::new(state);
+            if s.settlement_offset().is_some() {
+                self.record(
+                    "BeforeDelegationCreated",
+                    s.before_change(height, op, delegator, false),
+                )?;
+            } else {
+                let result = s
+                    .validator_stake(op)
+                    .and_then(|v| s.increment_validator_period(op, v.tokens));
+                self.record("BeforeDelegationCreated", result.map(|_| ()))?;
+            }
         }
-        let mut s = DistributionStore::new(state);
-        if s.settlement_offset().is_some() {
-            return self.record(
-                "BeforeDelegationCreated",
-                s.before_change(height, op, delegator, false),
-            );
+        if self.gov_enabled {
+            crate::gov::freeze_delegation(state, delegator, op);
         }
-        let result = s
-            .validator_stake(op)
-            .and_then(|v| s.increment_validator_period(op, v.tokens));
-        self.record("BeforeDelegationCreated", result.map(|_| ()))
+        Ok(())
     }
 
     pub(crate) fn before_delegation_shares_modified(
@@ -70,18 +81,33 @@ impl Hooks {
         delegator: Address,
         op: Address,
     ) -> Result<(), String> {
-        if !self.active(state) {
-            return Ok(());
+        if self.active(state) {
+            let mut s = DistributionStore::new(state);
+            if s.settlement_offset().is_some() {
+                self.record(
+                    "BeforeDelegationSharesModified",
+                    s.before_change(height, op, delegator, true),
+                )?;
+            } else {
+                let result = s.withdraw_delegation_rewards(height, op, delegator);
+                self.record("BeforeDelegationSharesModified", result.map(|_| ()))?;
+            }
         }
-        let mut s = DistributionStore::new(state);
-        if s.settlement_offset().is_some() {
-            return self.record(
-                "BeforeDelegationSharesModified",
-                s.before_change(height, op, delegator, true),
-            );
+        if self.gov_enabled {
+            crate::gov::freeze_delegation(state, delegator, op);
         }
-        let result = s.withdraw_delegation_rewards(height, op, delegator);
-        self.record("BeforeDelegationSharesModified", result.map(|_| ()))
+        Ok(())
+    }
+
+    pub(crate) fn before_delegation_removed(
+        &mut self,
+        state: &mut dyn NativeState,
+        delegator: Address,
+        op: Address,
+    ) {
+        if self.gov_enabled {
+            crate::gov::freeze_delegation(state, delegator, op);
+        }
     }
 
     pub(crate) fn after_delegation_modified(
@@ -165,9 +191,9 @@ mod tests {
             validators,
         };
         let first = block(1, None);
-        staking::write_genesis_with_distribution(first, &mut state, &genesis, true).unwrap();
+        staking::write_genesis_with_hooks(first, &mut state, &genesis, true, false).unwrap();
         assert!(
-            staking::end_block_with_distribution(&mut state, first, true)
+            staking::end_block_with_hooks(&mut state, first, true, false)
                 .unwrap()
                 .is_empty()
         );
@@ -202,7 +228,7 @@ mod tests {
         assert_eq!(before.stake, U256::from(2) * POWER_REDUCTION);
 
         let close = |state: &mut MemState, block| {
-            assert!(staking::end_block_with_distribution(state, block, true)
+            assert!(staking::end_block_with_hooks(state, block, true, false)
                 .unwrap()
                 .is_empty());
         };
@@ -240,10 +266,10 @@ mod tests {
     fn broken_records_fail_the_real_operation_but_never_the_projection() {
         let mut state = staged_exit();
         DistributionStore::new(&mut state).delete_starting_info(A, A);
-        staking::end_block_with_distribution(&mut state, block(2, Some(0)), true).unwrap();
+        staking::end_block_with_hooks(&mut state, block(2, Some(0)), true, false).unwrap();
         assert_eq!(staking::epoch_validators(&mut state).unwrap()[0].power, 4);
         let error =
-            staking::end_block_with_distribution(&mut state, block(3, Some(1)), true).unwrap_err();
+            staking::end_block_with_hooks(&mut state, block(3, Some(1)), true, false).unwrap_err();
         assert!(
             error.starts_with("BeforeDelegationSharesModified hook:"),
             "{error}"

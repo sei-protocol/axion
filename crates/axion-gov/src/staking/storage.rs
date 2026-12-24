@@ -51,10 +51,10 @@ pub struct Member(pub u64, pub usize);
 // Validator.
 const V_CONSENSUS_PUBKEY: Member = Member(0, 0);
 const V_JAILED: Member = Member(1, 0);
-const V_STATUS: Member = Member(1, 1);
+pub(super) const V_STATUS: Member = Member(1, 1);
 const V_UNRANKED: Member = Member(1, 2);
-const V_TOKENS: Member = Member(2, 0);
-const V_DELEGATOR_SHARES: Member = Member(3, 0);
+pub(super) const V_TOKENS: Member = Member(2, 0);
+pub(super) const V_DELEGATOR_SHARES: Member = Member(3, 0);
 pub const V_MONIKER: Member = Member(4, 0);
 pub const V_IDENTITY: Member = Member(5, 0);
 pub const V_WEBSITE: Member = Member(6, 0);
@@ -348,12 +348,16 @@ fn receiving_slot(dst: Address, delegator: Address) -> U256 {
 
 impl<'s> StakingStore<'s> {
     pub fn new(state: &'s mut dyn NativeState) -> Self {
-        Self::with_distribution(state, false)
+        Self::with_hooks(state, false, false)
     }
 
-    pub(super) fn with_distribution(state: &'s mut dyn NativeState, enabled: bool) -> Self {
+    pub(super) fn with_hooks(
+        state: &'s mut dyn NativeState,
+        distribution: bool,
+        gov: bool,
+    ) -> Self {
         Self {
-            hooks: Hooks::new(enabled),
+            hooks: Hooks::new(distribution).with_gov(gov),
             s: Store {
                 state,
                 address: ADDRESS,

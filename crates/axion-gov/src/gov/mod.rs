@@ -56,9 +56,12 @@ pub fn escrow() -> Address {
 }
 
 /// The validators that vote, by `evm_voter`, each at its consensus power.
+/// When `staking` is true, once staking bonds its first set, votes are weighted
+/// by staking's bonded validators and delegations instead of `validators`.
 #[derive(Debug, Clone, Default)]
 pub struct Electorate {
     validators: Vec<(Address, U256)>,
+    staking: bool,
 }
 
 impl Electorate {
@@ -66,17 +69,121 @@ impl Electorate {
         let voters: BTreeMap<_, _> = voters.into_iter().collect();
         Self {
             validators: voters.into_iter().filter(|(_, w)| !w.is_zero()).collect(),
+            staking: false,
         }
     }
 
-    fn contains(&self, voter: Address) -> bool {
-        self.validators
-            .binary_search_by_key(&voter, |(a, _)| *a)
-            .is_ok()
+    /// Switches this electorate to read staking's bonded set once staking starts,
+    /// falling back to the genesis `evm_voter` set before then.
+    pub fn with_staking(mut self) -> Self {
+        self.staking = true;
+        self
     }
 
-    fn total(&self) -> U256 {
-        self.validators.iter().map(|(_, w)| *w).sum()
+    pub(crate) fn may_change(&self, closing_epoch: bool, state: &mut dyn NativeState) -> bool {
+        if !self.staking {
+            return false;
+        }
+        closing_epoch || !crate::staking::started(state)
+    }
+
+    pub(crate) fn bonded_validators(
+        &self,
+        state: &mut dyn NativeState,
+    ) -> Result<Vec<store::ElectorateValidator>, String> {
+        if self.staking && crate::staking::started(state) {
+            let stakes = crate::staking::bonded_stakes(state)?;
+            return Ok(stakes
+                .into_iter()
+                .filter(|(_, tokens, shares)| !tokens.is_zero() && !shares.is_zero())
+                .map(|(operator, tokens, shares)| store::ElectorateValidator {
+                    operator,
+                    tokens,
+                    shares,
+                })
+                .collect());
+        }
+        Ok(self
+            .validators
+            .iter()
+            .map(|&(operator, weight)| store::ElectorateValidator {
+                operator,
+                tokens: weight,
+                shares: weight,
+            })
+            .collect())
+    }
+
+    pub(crate) fn delegation_count(&self, state: &mut dyn NativeState, delegator: Address) -> u64 {
+        if self.staking && crate::staking::started(state) {
+            crate::staking::delegation_count(state, delegator)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn delegation(
+        &self,
+        state: &mut dyn NativeState,
+        delegator: Address,
+        validator: Address,
+    ) -> U256 {
+        if self.staking && crate::staking::started(state) {
+            crate::staking::delegation_shares(state, delegator, validator)
+        } else {
+            U256::ZERO
+        }
+    }
+
+    pub(crate) fn delegations(
+        &self,
+        state: &mut dyn NativeState,
+        delegator: Address,
+    ) -> Vec<(Address, U256)> {
+        if !self.staking || !crate::staking::started(state) {
+            return Vec::new();
+        }
+        let ops = crate::staking::delegator_validators(state, delegator);
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            let shares = crate::staking::delegation_shares(state, delegator, op);
+            if !shares.is_zero() {
+                out.push((op, shares));
+            }
+        }
+        out
+    }
+}
+
+/// Freezes `delegator`'s pre-change shares in `validator` for every held
+/// electorate that includes `validator` and has not already frozen the pair.
+pub fn freeze_delegation(state: &mut dyn NativeState, delegator: Address, validator: Address) {
+    let mut g = GovStore::new(state);
+    let (first, last) = g.held_electorates();
+    if first > last {
+        return;
+    }
+    let mut shares = None;
+    let val_key = address_key(validator);
+    let del_key = address_key(delegator);
+    let mut k = first;
+    while k <= last && k - first < store::MAX_HELD_ELECTORATES {
+        if g.in_electorate(k, validator)
+            && GovStore::frozen_validators(k, delegator)
+                .add(&mut g.s, val_key)
+                .is_some()
+        {
+            let s = *shares.get_or_insert_with(|| {
+                if crate::staking::started(g.state()) {
+                    crate::staking::delegation_shares(g.state(), delegator, validator)
+                } else {
+                    U256::ZERO
+                }
+            });
+            g.set_frozen_shares(k, delegator, validator, s);
+            GovStore::frozen_delegators(k).add(&mut g.s, del_key);
+        }
+        k += 1;
     }
 }
 
@@ -134,6 +241,7 @@ pub fn end_block_with_protocol(
     state: &mut dyn NativeState,
     number: u64,
     now: u64,
+    closing_epoch: bool,
     current_epoch: u64,
     active_version: u64,
 ) -> Vec<Failure> {
@@ -142,6 +250,7 @@ pub fn end_block_with_protocol(
         &mut GovStore::new(state),
         number,
         now,
+        closing_epoch,
         current_epoch,
         active_version,
     )
@@ -649,7 +758,7 @@ fn dispatch(
                 .proposal(id)
                 .ok_or_else(|| halt(format!("unknown proposal: {id}")))?;
             if prop.status == STATUS_VOTING_PERIOD {
-                tally::live(electorate, &mut g, id)
+                tally::live(electorate, &mut g, id, prop.voting_end_time)
                     .map_err(halt)?
                     .record(&mut prop);
             }

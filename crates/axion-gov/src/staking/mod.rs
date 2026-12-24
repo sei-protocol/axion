@@ -20,14 +20,17 @@ use crate::params;
 
 pub use delegation::Block;
 pub use endblock::end_block;
-pub(crate) use endblock::end_block_with_distribution;
-pub(crate) use genesis::write_genesis_with_distribution;
+pub(crate) use endblock::end_block_with_hooks;
+pub(crate) use genesis::write_genesis_with_hooks;
 pub use genesis::{
     add_genesis_validator, default_params, write_genesis, Genesis, GenesisValidator,
 };
 pub(crate) use methods::run_with_creation_policy;
 pub use methods::{required_gas, run};
-pub use reads::{delegation_tokens, delegator_validators, read_validator_stake, ValidatorStake};
+pub use reads::{
+    bonded_stakes, delegation_count, delegation_shares, delegation_tokens, delegator_validators,
+    read_validator_stake, started, ValidatorStake,
+};
 pub use storage::BondedValidator;
 
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001005");

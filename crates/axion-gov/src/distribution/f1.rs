@@ -13,7 +13,21 @@ use crate::staking::{
 const ERR_REFERENCE_COUNT: &str = "historical rewards reference count out of range";
 const ERR_FRACTION: &str = "rate or fraction outside zero to one";
 
-fn reward_ratio(rewards: U256, tokens: U256) -> Wide {
+/// The F1 increment paid separately on the position's source exposure.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Published {
+    pub period: u64,
+    pub delta: U256,
+}
+
+struct Position {
+    owner: Address,
+    info: StartingInfo,
+    tokens: U256,
+    current_stake: U256,
+}
+
+pub(super) fn reward_ratio(rewards: U256, tokens: U256) -> Wide {
     Wide::from(rewards) * Wide::from(ONE) / Wide::from(tokens)
 }
 
@@ -197,16 +211,38 @@ impl DistributionStore<'_> {
     fn delegation_rewards(
         &mut self,
         val: Address,
-        info: StartingInfo,
+        position: &Position,
+        deferred: Option<Published>,
         ending_period: u64,
         ending_ratio: Wide,
         height: u64,
-        current_stake: U256,
     ) -> Result<Wide, String> {
+        let info = position.info;
+        let skip = deferred.unwrap_or_default();
         let mut rewards = Wide::ZERO;
         let (mut period, mut stake) = (info.previous_period, info.stake);
+        // A slash can close a segment between restart and publication.
+        // Only the segment (from, to] containing the increment includes it.
+        let adjusted_start = |start: U256, from, to| {
+            start
+                .checked_add(if from < skip.period && skip.period <= to {
+                    skip.delta
+                } else {
+                    U256::ZERO
+                })
+                .ok_or("starting reward ratio overflow")
+        };
         let count = self.slash_event_count(val)?;
-        for i in self.first_slash_event_at(val, count, info.height)..count {
+        let first = self.first_slash_event_at(val, count, info.height);
+        // A withdrawal between a slash and settlement can restart F1
+        // after the event but before its credit. Only the last preceding
+        // slash can receive a new credit after that restart.
+        let begin = if deferred.is_some() {
+            first.saturating_sub(1)
+        } else {
+            first
+        };
+        for i in begin..count {
             if self.s.state.failed() {
                 break;
             }
@@ -214,14 +250,22 @@ impl DistributionStore<'_> {
             if event.height > height {
                 break;
             }
-            if event.validator_period <= period {
+            if deferred.is_some() {
+                rewards +=
+                    self.slash_rewards(val, position.owner, i, info.previous_period, skip.period)?;
+            }
+            if i < first || event.validator_period <= period {
                 continue;
             }
             let start = self.historical_rewards(val, period).cumulative_reward_ratio;
             let end = self
                 .historical_rewards(val, event.validator_period)
                 .cumulative_reward_ratio;
-            rewards += rewards_between(start, Wide::from(end), stake)?;
+            rewards += rewards_between(
+                adjusted_start(start, period, event.validator_period)?,
+                Wide::from(end),
+                stake,
+            )?;
             let retained = ONE
                 .checked_sub(event.fraction)
                 .ok_or_else(|| format!("{ERR_FRACTION}: -{}", event.fraction - ONE))?;
@@ -235,14 +279,15 @@ impl DistributionStore<'_> {
         }
         // Rounding slashes and converting the current shares can differ.
         let start = self.historical_rewards(val, period).cumulative_reward_ratio;
-        Ok(rewards + rewards_between(start, ending_ratio, stake.min(current_stake))?)
+        Ok(rewards
+            + rewards_between(
+                adjusted_start(start, period, ending_period)?,
+                ending_ratio,
+                stake.min(position.current_stake),
+            )?)
     }
 
-    fn position(
-        &mut self,
-        val: Address,
-        delegator: Address,
-    ) -> Result<(StartingInfo, U256, U256), String> {
+    fn position(&mut self, val: Address, delegator: Address) -> Result<Position, String> {
         let info = self.starting_info(val, delegator);
         if info.previous_period == 0 {
             return Err(format!(
@@ -251,7 +296,12 @@ impl DistributionStore<'_> {
         }
         let tokens = self.validator_stake(val)?.tokens;
         let current_stake = self.delegation_tokens(val, delegator)?;
-        Ok((info, tokens, current_stake))
+        Ok(Position {
+            owner: delegator,
+            info,
+            tokens,
+            current_stake,
+        })
     }
 
     /// Query the open period as if it had been closed, without changing it.
@@ -261,20 +311,35 @@ impl DistributionStore<'_> {
         val: Address,
         delegator: Address,
     ) -> Result<U256, String> {
-        let (info, tokens, current_stake) = self.position(val, delegator)?;
+        if self.settlement_offset().is_some() {
+            return self.claimable(height, val, delegator);
+        }
+        self.live_rewards(height, val, delegator, None)
+    }
+
+    pub(super) fn live_rewards(
+        &mut self,
+        height: u64,
+        val: Address,
+        delegator: Address,
+        skip: Option<Published>,
+    ) -> Result<U256, String> {
+        let position = self.position(val, delegator)?;
         let cur = self.open_period(val)?;
-        let mut ratio = if tokens.is_zero() {
+        let mut ratio = if position.tokens.is_zero() {
             Wide::ZERO
         } else {
-            reward_ratio(cur.rewards, tokens)
+            reward_ratio(cur.rewards, position.tokens)
         };
         ratio += Wide::from(
             self.historical_rewards(val, cur.period - 1)
                 .cumulative_reward_ratio,
         );
-        Ok(self
-            .delegation_rewards(val, info, cur.period, ratio, height, current_stake)?
-            .wrapping_to())
+        let owed = self.delegation_rewards(val, &position, skip, cur.period, ratio, height)?;
+        if skip.is_some() {
+            return self.backed_rewards(val, owed);
+        }
+        Ok(owed.wrapping_to())
     }
 
     /// Pay and forget a delegation's start. A continuing delegation is
@@ -285,20 +350,46 @@ impl DistributionStore<'_> {
         val: Address,
         delegator: Address,
     ) -> Result<U256, String> {
-        let (info, tokens, current_stake) = self.position(val, delegator)?;
-        let period = self.increment_validator_period(val, tokens)?;
+        self.withdraw_live(height, val, delegator, None)
+    }
+
+    pub(super) fn withdraw_live(
+        &mut self,
+        height: u64,
+        val: Address,
+        delegator: Address,
+        skip: Option<Published>,
+    ) -> Result<U256, String> {
+        let position = self.position(val, delegator)?;
+        let period = self.increment_validator_period(val, position.tokens)?;
         let ratio = self.historical_rewards(val, period).cumulative_reward_ratio;
         let owed =
-            self.delegation_rewards(val, info, period, Wide::from(ratio), height, current_stake)?;
-        let paid = owed
-            .min(Wide::from(self.outstanding_rewards(val)))
-            .to::<U256>();
+            self.delegation_rewards(val, &position, skip, period, Wide::from(ratio), height)?;
+        let paid = if skip.is_some() {
+            self.backed_rewards(val, owed)?
+        } else {
+            owed.min(Wide::from(self.outstanding_rewards(val)))
+                .to::<U256>()
+        };
         self.take_outstanding(val, paid)?;
         let payee = self.withdraw_address(delegator);
         self.transfer(escrow(), payee, paid)?;
-        self.decrement_reference_count(val, info.previous_period)?;
+        self.decrement_reference_count(val, position.info.previous_period)?;
         self.delete_starting_info(val, delegator);
         Ok(paid)
+    }
+
+    // Deferred claims have separate backing. A shortfall must never
+    // consume commission, pay a partial claim or discard a checkpoint.
+    fn backed_rewards(&mut self, val: Address, owed: Wide) -> Result<U256, String> {
+        let available = self
+            .outstanding_rewards(val)
+            .checked_sub(self.accumulated_commission(val))
+            .ok_or("commission exceeds outstanding rewards")?;
+        if owed > Wide::from(available) {
+            return Err("unfunded delegation rewards".into());
+        }
+        Ok(owed.to())
     }
 
     pub(super) fn withdraw_validator_commission(&mut self, val: Address) -> Result<U256, String> {
@@ -338,7 +429,7 @@ impl DistributionStore<'_> {
         Ok(())
     }
 
-    fn take_outstanding(&mut self, val: Address, amount: U256) -> Result<(), String> {
+    pub(super) fn take_outstanding(&mut self, val: Address, amount: U256) -> Result<(), String> {
         let held = self.outstanding_rewards(val);
         let left = held.checked_sub(amount).ok_or_else(||
             format!("outstanding rewards are less than what is taken from them: {val} holds {held}, taking {amount}"))?;

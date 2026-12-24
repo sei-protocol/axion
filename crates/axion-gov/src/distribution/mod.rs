@@ -1,7 +1,10 @@
 //! Distribution at 0x1007. The epoch's fees and scheduled release fund
 //! commission and delegation rewards, held in escrow until withdrawal.
 
+mod allocation;
 mod calls;
+mod claims;
+mod deferred;
 mod endblock;
 mod f1;
 pub(crate) mod hooks;
@@ -13,7 +16,9 @@ use axion_engine::{HookError, NativeState};
 
 use crate::params;
 
+pub(crate) use calls::run_with_settlement;
 pub use calls::{required_gas, run};
+pub use deferred::pending_escrow;
 pub use endblock::end_block;
 pub(crate) use endblock::end_block_collected;
 pub use storage::ReleasePeriod;
@@ -21,6 +26,24 @@ pub use storage::ReleasePeriod;
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001007");
 /// Every Giga road pays both base fees and tips to this account.
 pub const FEE_COLLECTOR: Address = address!("27f7b8b8b5a4e71e8e9aa671f4e4031e3773303f");
+
+/// Keep the deferred DAO separate from the funds backing protocol claims.
+pub(crate) fn validate_deferred_dao(dao: Address) -> Result<(), String> {
+    if [
+        FEE_COLLECTOR,
+        pending_escrow(),
+        escrow(),
+        crate::gov::escrow(),
+        crate::staking::bonded_escrow(),
+        crate::staking::not_bonded_escrow(),
+        crate::staking::staged_escrow(),
+    ]
+    .contains(&dao)
+    {
+        return Err("the deferred DAO cannot be the fee collector or an escrow".into());
+    }
+    Ok(())
+}
 
 /// The balance backing all outstanding validator and delegation claims.
 pub fn escrow() -> Address {
@@ -36,11 +59,27 @@ pub struct Genesis {
     pub release_schedule: Vec<ReleasePeriod>,
     /// Account for tips from executed transactions instead of sweeping the collector.
     pub track_collected_fees: bool,
+    /// Road offset in the next epoch, counted from zero. None pays at close.
+    pub settlement_offset: Option<u64>,
 }
 
 impl Genesis {
+    /// Check against the epoch length of the network that will execute the roads.
+    pub fn validate_epoch_length(&self, epoch_length: u64) -> Result<(), String> {
+        if self.settlement_offset.is_some_and(|n| n >= epoch_length) {
+            return Err("settlement_offset must be less than epoch.epoch_length".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if self.settlement_offset.is_some() && !self.track_collected_fees {
+            return Err("settlement_offset requires track_collected_fees".into());
+        }
         self.params.validate()?;
+        if self.settlement_offset.is_some() {
+            validate_deferred_dao(self.params.dao_address)?;
+        }
         if !self.release_schedule.is_empty() {
             mint::check_schedule(&self.release_schedule)?;
         }
@@ -60,6 +99,9 @@ pub fn write_genesis(
         // Freeze the first DAO before any governance changes. Epoch zero
         // starts with no collected tips, regardless of the initial alloc.
         storage::DistributionStore::new(state).start_fee_tracking(genesis.params.dao_address);
+        if let Some(offset) = genesis.settlement_offset {
+            storage::DistributionStore::new(state).start_deferred(offset);
+        }
     }
     if !genesis.release_schedule.is_empty() {
         mint::write_release_schedule(state, &genesis.release_schedule, now)?;

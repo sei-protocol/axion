@@ -448,3 +448,299 @@ fn collected_fees_require_canonical_context_and_checked_totals() {
     assert_eq!(state.balance(escrow()), U256::from(100));
     assert_eq!(state.balance(DAO), U256::from(21));
 }
+
+fn deferred_committee() -> (MemState, staking::Genesis, Env) {
+    let mut state = committee();
+    let validators = [(A, 19), (B, 11)].map(|(operator, tenths)| {
+        let tokens = ONE / U256::from(10) * U256::from(tenths);
+        let mut st = StakingStore::new(&mut state);
+        let mut v = st.validator(operator).unwrap();
+        v.tokens = tokens;
+        v.delegator_shares = tokens * ONE;
+        st.set_validator(operator, &v);
+        staking::GenesisValidator {
+            operator,
+            consensus_pubkey: operator.into_word(),
+            self_delegation: tokens,
+            min_self_delegation: ONE,
+        }
+    });
+    let genesis = staking::Genesis {
+        params: staking::default_params(),
+        validators: validators.into(),
+    };
+    StakingStore::new(&mut state).set_commission(
+        A,
+        &Commission {
+            rate: ONE / U256::from(2),
+            ..Default::default()
+        },
+    );
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(1);
+    let mut env = closing(0, 8);
+    st.begin_deferred(&env, &genesis, 1).unwrap();
+    params::apply(
+        &mut state,
+        &[params::Change {
+            subspace: b"distribution".to_vec(),
+            key: b"daoaddress".to_vec(),
+            value: PAYEE.into_word().to_vec(),
+        }],
+    )
+    .unwrap();
+    state.add_balance(FEE_COLLECTOR, U256::from(139));
+    end_block_collected(&mut state, &env, fees(50, 39)).unwrap();
+    // Scheduled release 80 + 20 tips. At close the DAO has no dust yet.
+    assert_eq!(state.balance(super::pending_escrow()), U256::from(100));
+    assert_eq!(state.balance(DAO), U256::from(119));
+    assert_eq!(state.balance(escrow()), U256::ZERO);
+    let mut staking = StakingStore::new(&mut state);
+    staking.set_commission(A, &Commission::default());
+    let mut v = staking.validator(A).unwrap();
+    v.tokens = ONE * U256::from(5);
+    staking.set_validator(A, &v);
+    env.epoch = Some(1);
+    env.number += 1;
+    env.closing_epoch = None;
+    DistributionStore::new(&mut state)
+        .begin_deferred(&env, &genesis, 1)
+        .unwrap();
+    state.add_balance(FEE_COLLECTOR, U256::from(9));
+    end_block_collected(&mut state, &env, fees(2, 5)).unwrap();
+    env.number += 1;
+    (state, genesis, env)
+}
+
+#[test]
+fn pending_pool_uses_source_wei_commission_and_dao_once() {
+    let (mut state, genesis, env) = deferred_committee();
+    let mut st = DistributionStore::new(&mut state);
+    assert_eq!(st.outstanding_rewards(A), U256::ZERO);
+    assert_eq!(st.outstanding_rewards(B), U256::ZERO);
+    st.begin_deferred(&env, &genesis, 1).unwrap();
+    // 1.9 and 1.1 SEI, not their integer powers or new balances.
+    assert_eq!(st.outstanding_rewards(A), U256::from(63));
+    assert_eq!(st.outstanding_rewards(B), U256::from(36));
+    assert_eq!(st.accumulated_commission(A), U256::from(31));
+    assert_eq!(st.payment_cursor(), 1);
+    assert_eq!(st.epoch_tips(), U256::from(5));
+    assert_eq!(state.balance(super::pending_escrow()), U256::ZERO);
+    assert_eq!(state.balance(escrow()), U256::from(99));
+    assert_eq!(state.balance(DAO), U256::from(120));
+    assert_eq!(state.balance(PAYEE), U256::from(4));
+    assert_eq!(state.balance(FEE_COLLECTOR), U256::from(5));
+    let before = state.clone();
+    DistributionStore::new(&mut state)
+        .begin_deferred(&env, &genesis, 1)
+        .unwrap();
+    assert_eq!(state.storage, before.storage);
+    assert_eq!(state.balances, before.balances);
+}
+
+#[test]
+fn settlement_failure_rolls_back_credits_and_cannot_skip_the_deadline() {
+    let (original, genesis, env) = deferred_committee();
+    for fault in 0..4 {
+        let mut state = original.clone();
+        let mut road = env;
+        match fault {
+            0 => DistributionStore::new(&mut state).delete_current_rewards(B),
+            1 => assert!(state.sub_balance(super::pending_escrow(), U256::ONE)),
+            2 => state.add_balance(escrow(), U256::MAX),
+            _ => road.number += 1,
+        }
+        let before = state.clone();
+        assert!(DistributionStore::new(&mut state)
+            .begin_deferred(&road, &genesis, 1)
+            .is_err());
+        assert_eq!(state.storage, before.storage);
+        assert_eq!(state.balances, before.balances);
+        assert!(end_block_collected(&mut state, &closing(1, 9), fees(0, 0)).is_err());
+        assert_eq!(state.storage, before.storage);
+        assert_eq!(state.balances, before.balances);
+    }
+}
+
+fn seal_for_changes(tips: u64, positions: &[(Address, u64)]) -> (MemState, staking::Genesis) {
+    seal_with_offset(tips, positions, 0)
+}
+
+fn seal_with_offset(
+    tips: u64,
+    positions: &[(Address, u64)],
+    delay: u64,
+) -> (MemState, staking::Genesis) {
+    let mut state = committee();
+    let genesis = staking::Genesis {
+        params: staking::default_params(),
+        validators: [A, B]
+            .map(|op| staking::GenesisValidator {
+                operator: op,
+                consensus_pubkey: op.into_word(),
+                self_delegation: U256::from(100),
+                min_self_delegation: U256::ONE,
+            })
+            .into(),
+    };
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(delay);
+    let env = closing(0, 0);
+    st.begin_deferred(&env, &genesis, delay).unwrap();
+    for &(owner, stake) in positions {
+        st.increment_validator_period(A, U256::from(100)).unwrap();
+        StakingStore::new(st.s.state).set_delegation(owner, A, U256::from(stake) * ONE);
+        st.initialize_delegation(1, A, owner).unwrap();
+    }
+    state.add_balance(FEE_COLLECTOR, U256::from(tips));
+    end_block_collected(&mut state, &env, fees(0, tips)).unwrap();
+    (state, genesis)
+}
+
+fn slash(st: &mut DistributionStore<'_>, height: u64) {
+    let period = st.increment_validator_period(A, U256::from(100)).unwrap();
+    let mut h = st.historical_rewards(A, period);
+    h.reference_count += 1;
+    st.set_historical_rewards(A, period, h);
+    st.append_slash_event(
+        A,
+        SlashEvent {
+            height,
+            validator_period: period,
+            fraction: ONE / U256::from(2),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn slash_segments_exclude_the_increment_only_in_its_publication_period() {
+    for slash_first in [true, false] {
+        let (mut state, genesis) = seal_for_changes(400, &[(B, 60)]);
+        let mut st = DistributionStore::new(&mut state);
+        st.before_change(100, A, B, true).unwrap();
+        StakingStore::new(st.s.state).set_delegation(B, A, U256::from(40) * ONE);
+        st.initialize_delegation(100, A, B).unwrap();
+        if slash_first {
+            slash(&mut st, 100);
+        }
+        st.begin_deferred(&closing(1, 1), &genesis, 0).unwrap();
+        if !slash_first {
+            slash(&mut st, 101);
+        }
+        // The old 60 earned the deferred increment. Only the new 40
+        // are halved by the slash for the following increment.
+        st.s.state.add_balance(escrow(), U256::from(100));
+        st.allocate(A, U256::from(100), U256::ZERO).unwrap();
+        assert_eq!(st.claimable(102, A, B).unwrap(), U256::from(80));
+        assert_eq!(st.withdraw_claim(102, A, B, true).unwrap(), U256::from(80));
+        assert_eq!(st.claimable(102, A, B).unwrap(), U256::ZERO);
+    }
+}
+
+#[test]
+fn entrants_cannot_delay_returning_source_dust() {
+    let (mut state, genesis) = seal_for_changes(200, &[(A, 67), (B, 33)]);
+    let mut st = DistributionStore::new(&mut state);
+    for old in [A, B] {
+        st.before_change(100, A, old, true).unwrap();
+        StakingStore::new(st.s.state).remove_delegation(old, A);
+    }
+    st.before_change(100, A, PAYEE, false).unwrap();
+    StakingStore::new(st.s.state).set_delegation(PAYEE, A, U256::from(100) * ONE);
+    st.initialize_delegation(100, A, PAYEE).unwrap();
+    st.begin_deferred(&closing(1, 1), &genesis, 0).unwrap();
+    assert_eq!(st.withdraw_claim(101, A, A, true).unwrap(), U256::from(33));
+    assert_eq!(st.s.state.balance(DAO), U256::from(100));
+    assert_eq!(st.withdraw_claim(101, A, B, true).unwrap(), U256::from(16));
+    assert_eq!(st.s.state.balance(DAO), U256::from(101));
+    assert_eq!(st.total_outstanding(A).unwrap(), U256::ZERO);
+    // The entrant still skips the published ratio, even after the dust left.
+    assert_eq!(st.claimable(101, A, PAYEE).unwrap(), U256::ZERO);
+    assert_eq!(st.withdraw_claim(101, A, PAYEE, true).unwrap(), U256::ZERO);
+    assert_eq!(st.s.state.balance(DAO), U256::from(101));
+}
+
+#[test]
+fn empty_slashed_source_does_not_value_new_shares_at_the_old_rate() {
+    let (mut state, genesis) = seal_for_changes(0, &[]);
+    let mut st = DistributionStore::new(&mut state);
+    slash(&mut st, 100);
+    st.before_change(100, A, PAYEE, false).unwrap();
+    let mut staking = StakingStore::new(st.s.state);
+    let mut v = staking.validator(A).unwrap();
+    v.tokens = U256::from(150);
+    v.delegator_shares = U256::from(300) * ONE;
+    staking.set_validator(A, &v);
+    staking.set_delegation(PAYEE, A, U256::from(200) * ONE);
+    st.initialize_delegation(100, A, PAYEE).unwrap();
+    st.begin_deferred(&closing(1, 0), &genesis, 0).unwrap();
+    assert_eq!(st.withdraw_claim(101, A, PAYEE, true).unwrap(), U256::ZERO);
+}
+
+#[test]
+fn overlapping_sources_pay_pre_slash_stake_once_even_after_an_interim_withdrawal() {
+    for interim in [false, true] {
+        let (mut state, genesis) = seal_with_offset(400, &[(A, 40), (B, 60)], 2);
+        let mut st = DistributionStore::new(&mut state);
+        let road = |number, epoch, last| Env {
+            number,
+            closing_epoch: if last { Some(epoch) } else { None },
+            ..closing(epoch, 0)
+        };
+        // Both snapshots have 100 tokens. Slash to 50 while both are open.
+        st.begin_deferred(&road(101, 1, false), &genesis, 2)
+            .unwrap();
+        slash(&mut st, 101);
+        let mut staking = StakingStore::new(st.s.state);
+        let mut validator = staking.validator(A).unwrap();
+        validator.tokens = U256::from(50);
+        staking.set_validator(A, &validator);
+        st.begin_deferred(&road(102, 1, false), &genesis, 2)
+            .unwrap();
+        if interim {
+            assert_eq!(st.withdraw_claim(102, A, B, true).unwrap(), U256::ZERO);
+        }
+        let close = road(103, 1, true);
+        st.begin_deferred(&close, &genesis, 2).unwrap();
+        assert_eq!(st.pending_rewards(103, A, B).unwrap(), U256::from(60));
+        st.s.state.add_balance(FEE_COLLECTOR, U256::from(400));
+        end_block_collected(st.s.state, &close, fees(0, 400)).unwrap();
+        // The old owner collects the first credit on exit. The new one
+        // cannot collect either credit, despite holding the shares now.
+        st.before_change(103, A, A, true).unwrap();
+        assert_eq!(st.s.state.balance(A), U256::from(40));
+        StakingStore::new(st.s.state).remove_delegation(A, A);
+        st.before_change(103, A, PAYEE, false).unwrap();
+        StakingStore::new(st.s.state).set_delegation(PAYEE, A, U256::from(40) * ONE);
+        st.initialize_delegation(103, A, PAYEE).unwrap();
+        for n in 104..=106 {
+            st.begin_deferred(&road(n, 2, n == 106), &genesis, 2)
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(st.claimable(106, A, B).unwrap(), U256::from(120));
+            assert_eq!(st.claimable(106, A, A).unwrap(), U256::from(40));
+            assert_eq!(st.claimable(106, A, PAYEE).unwrap(), U256::ZERO);
+        }
+        assert_eq!(st.withdraw_claim(106, A, A, true).unwrap(), U256::from(40));
+        assert_eq!(st.withdraw_claim(106, A, B, true).unwrap(), U256::from(120));
+        assert_eq!(st.withdraw_claim(106, A, B, true).unwrap(), U256::ZERO);
+        assert_eq!(st.total_outstanding(A).unwrap(), U256::ZERO);
+        // The next source started after the slash. Use ordinary F1 again.
+        st.s.state.add_balance(FEE_COLLECTOR, U256::from(600));
+        end_block_collected(st.s.state, &road(106, 2, true), fees(0, 600)).unwrap();
+        for n in 107..=109 {
+            st.begin_deferred(&road(n, 3, n == 109), &genesis, 2)
+                .unwrap();
+        }
+        assert_eq!(st.withdraw_claim(109, A, B, true).unwrap(), U256::from(60));
+        assert_eq!(
+            st.withdraw_claim(109, A, PAYEE, true).unwrap(),
+            U256::from(40)
+        );
+        assert_eq!(st.total_outstanding(A).unwrap(), U256::ZERO);
+    }
+}

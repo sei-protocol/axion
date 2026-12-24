@@ -69,7 +69,8 @@ pub fn delegate(
         st.hooks
             .before_delegation_shares_modified(st.s.state, block.number, delegator, op)?;
     } else {
-        st.hooks.before_delegation_created(st.s.state, op)?;
+        st.hooks
+            .before_delegation_created(st.s.state, block.number, delegator, op)?;
     }
     let dst = escrow_of(v.status)?;
     let from = if from.is_zero() {

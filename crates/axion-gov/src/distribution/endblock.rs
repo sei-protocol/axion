@@ -1,7 +1,7 @@
 //! Giga fee and distribution transitions, run after governance
 //! and before staking applies its changes to the bonded set.
 
-use alloy_primitives::U256;
+use alloy_primitives::{Address, U256};
 use axion_engine::{BlockFees, Env, HookError, NativeState};
 
 use super::{escrow, storage::DistributionStore, FEE_COLLECTOR};
@@ -132,35 +132,34 @@ impl DistributionStore<'_> {
             return Ok(());
         };
         let next = epoch.checked_add(1).ok_or("distribution epoch overflow")?;
-        let allocation =
-            self.allocate_epoch(env.time_nanos, tips)
-                .map_err(|error| match error {
-                    SettlementError::Retry(reason) => reason,
-                    SettlementError::BalanceOverflow => "epoch tips plus mint overflow".into(),
-                })?;
-        // Even a single failed validator allocation is fatal in tracked
-        // mode. Retrying in the next epoch would mix two reward pools.
-        if let Some(reason) = allocation.warnings.into_iter().next() {
-            return Err(format!("epoch {epoch} not settled: {reason}").into());
-        }
+        let (recipient, rewards, dao_share) = if let Some(delay) = self.settlement_offset() {
+            let pool = self.reserve(env, epoch, delay, tips)?;
+            (super::pending_escrow(), pool, tips >> 1)
+        } else {
+            let allocation =
+                self.allocate_epoch(env.time_nanos, tips)
+                    .map_err(|error| match error {
+                        SettlementError::Retry(reason) => reason,
+                        SettlementError::BalanceOverflow => "epoch tips plus mint overflow".into(),
+                    })?;
+            // Retrying a failed allocation later would mix two reward pools.
+            if let Some(reason) = allocation.warnings.into_iter().next() {
+                return Err(format!("epoch {epoch} not settled: {reason}").into());
+            }
+            (
+                escrow(),
+                allocation.credited,
+                tips + allocation.minted - allocation.credited,
+            )
+        };
 
-        // Debit only measured tips. Credit the mint directly with the split
-        // so an unrelated deposit cannot be swept or make a temporary
-        // collector credit overflow. The DAO also receives rounding dust.
+        // Only the measured tips leave the collector. Credit the release
+        // directly to avoid sweeping or overflowing an unrelated deposit.
         if !tips.is_zero() && !self.s.state.sub_balance(FEE_COLLECTOR, tips) {
             return Err("cannot debit collected tips".into());
         }
-        let dao_share = tips + allocation.minted - allocation.credited;
-        for (recipient, amount) in [(escrow(), allocation.credited), (dao, dao_share)] {
-            if !amount.is_zero() {
-                self.s
-                    .state
-                    .balance(recipient)
-                    .checked_add(amount)
-                    .ok_or("distribution balance overflow")?;
-                self.s.state.add_balance(recipient, amount);
-            }
-        }
+        self.credit(recipient, rewards)?;
+        self.credit(dao, dao_share)?;
         self.set_epoch_tips(U256::ZERO);
         self.set_next_settlement_epoch(next);
         let next_dao = self.params().dao_address;
@@ -168,6 +167,18 @@ impl DistributionStore<'_> {
             return Err("missing DAO for next epoch".into());
         }
         self.set_epoch_dao(next_dao);
+        Ok(())
+    }
+
+    pub(super) fn credit(&mut self, recipient: Address, amount: U256) -> Result<(), String> {
+        if !amount.is_zero() {
+            self.s
+                .state
+                .balance(recipient)
+                .checked_add(amount)
+                .ok_or("distribution balance overflow")?;
+            self.s.state.add_balance(recipient, amount);
+        }
         Ok(())
     }
 

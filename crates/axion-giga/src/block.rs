@@ -260,6 +260,17 @@ fn plan_on(
     parent_base_fees: Option<&[U256]>,
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
+    // A programmatically assembled network need not have gone through
+    // genesis validation. Check its actual schedule before executing a road.
+    if let Some(d) = network
+        .governance
+        .as_ref()
+        .and_then(|gov| gov.distribution.as_ref())
+    {
+        let length = network.epochs.as_ref().map_or(0, |e| e.params.epoch_length);
+        d.validate_epoch_length(length)
+            .map_err(|e| ExecuteError::Invalid(BlockError::Internal(e)))?;
+    }
     let scheduled = match parent_base_fees {
         Some(fees) => fees.to_vec(),
         None => scheduled_base_fees(state)?,

@@ -223,6 +223,10 @@ pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) ->
             out.extend_from_slice(&period.end_time.to_be_bytes());
             out.extend_from_slice(&period.amount.to_be_bytes::<32>());
         }
+        if let Some(offset) = d.settlement_offset {
+            out.extend_from_slice(b"settlement-offset");
+            out.extend_from_slice(&offset.to_be_bytes());
+        }
     }
     out
 }

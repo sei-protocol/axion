@@ -354,6 +354,21 @@ pub fn check_changes(changes: &[Change]) -> Result<(), String> {
     resolve(changes).map(drop)
 }
 
+fn check_deferred_dao(updates: &[Update]) -> Result<(), String> {
+    for update in updates {
+        if std::ptr::eq(update.subspace, &DISTRIBUTION)
+            && update.subspace.params[update.index].key == DAO_ADDRESS
+        {
+            crate::distribution::validate_deferred_dao(Address::from_word(update.value.into()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_deferred_changes(changes: &[Change]) -> Result<(), String> {
+    check_deferred_dao(&resolve(changes)?)
+}
+
 /// Checks `changes` against the current values.
 pub fn check(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
     plan(state, changes).map(drop)
@@ -361,6 +376,13 @@ pub fn check(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), Stri
 
 pub fn apply(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
     let updates = plan(state, changes)?;
+    // Recheck at execution even for proposals loaded from a snapshot.
+    if crate::distribution::storage::DistributionStore::new(state)
+        .settlement_offset()
+        .is_some()
+    {
+        check_deferred_dao(&updates)?;
+    }
     let mut store = store(state);
     for update in updates {
         let p = &update.subspace.params[update.index];

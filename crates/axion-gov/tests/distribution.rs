@@ -4,7 +4,7 @@ mod common;
 
 use alloy_primitives::{address, keccak256, Address, B256, U256};
 use alloy_sol_types::SolValue;
-use axion_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives, SpecId};
+use axion_engine::{BlockFees, Env, NativeCall, NativeOutcome, NativeState, Natives, SpecId};
 use axion_gov::distribution::{self, ADDRESS, FEE_COLLECTOR};
 use axion_gov::solstorage::{map_address, slot};
 use axion_gov::staking::{self, storage::StakingStore, POWER_REDUCTION};
@@ -66,7 +66,16 @@ fn contracts() -> Governance {
             },
             release_schedule: Vec::new(),
             track_collected_fees: false,
+            settlement_offset: None,
         })
+}
+
+fn deferred_contracts() -> Governance {
+    let mut gov = contracts();
+    let d = gov.distribution.as_mut().unwrap();
+    d.track_collected_fees = true;
+    d.settlement_offset = Some(1);
+    gov
 }
 
 struct Chain {
@@ -101,8 +110,12 @@ fn output(value: impl SolValue) -> NativeOutcome {
 
 impl Chain {
     fn new() -> Self {
+        Self::start(contracts())
+    }
+
+    fn start(contracts: Governance) -> Self {
         let mut chain = Self {
-            contracts: contracts(),
+            contracts,
             state: MemState::metered(),
             env: Env {
                 chain_id: 713_715,
@@ -131,9 +144,20 @@ impl Chain {
 
     // End the current block, optionally closing the given epoch.
     fn advance(&mut self, closing: Option<u64>) {
+        self.advance_with_tips(closing, U256::ZERO);
+    }
+
+    fn advance_with_tips(&mut self, closing: Option<u64>, tips: U256) {
+        if !tips.is_zero() {
+            self.state.add_balance(FEE_COLLECTOR, tips);
+        }
+        let fees = BlockFees {
+            gas_used: if tips.is_zero() { 0 } else { 21_000 },
+            tips: self.contracts.needs_tip_total().then_some(tips),
+        };
         self.env.closing_epoch = closing;
         self.contracts
-            .end_block(&self.env, &mut self.state, Default::default())
+            .end_block(&self.env, &mut self.state, fees)
             .unwrap();
         self.env.closing_epoch = None;
         if let Some(epoch) = closing {
@@ -164,13 +188,247 @@ impl Chain {
     }
 
     fn delegate(&mut self, validator: Address, amount: u64) {
-        let data = input("delegate(address)", validator);
-        let mut call = request(&self.env, ALICE, &data);
+        self.stage(ALICE, input("delegate(address)", validator), sei(amount));
+    }
+
+    fn stage(&mut self, caller: Address, data: Vec<u8>, value: U256) {
+        let mut call = request(&self.env, caller, &data);
         call.address = staking::ADDRESS;
-        call.value = sei(amount);
-        self.state.add_balance(call.address, call.value);
+        call.value = value;
+        if !value.is_zero() {
+            self.state.add_balance(call.address, value);
+        }
         assert_eq!(self.contracts.run(&call, &mut self.state), output(true));
     }
+
+    // Two roads per epoch. The second road settles the preceding epoch
+    // before transactions and applies this epoch's changes at its end.
+    fn with_alice() -> Self {
+        let mut h = Self::start(deferred_contracts());
+        h.delegate(VAL1, 100);
+        h.advance(Some(0));
+        h.advance(None);
+        h.advance(Some(1));
+        assert_eq!(
+            staking::delegation_tokens(&mut h.state, ALICE, VAL1),
+            Some(sei(100))
+        );
+        h
+    }
+}
+
+#[test]
+fn deferred_dao_is_separate_from_protocol_balances_at_genesis_and_on_rotation() {
+    let mut h = Chain::start(deferred_contracts());
+    for recipient in [
+        FEE_COLLECTOR,
+        distribution::pending_escrow(),
+        distribution::escrow(),
+        staking::bonded_escrow(),
+    ] {
+        let mut config = h.contracts.distribution.clone().unwrap();
+        config.params.dao_address = recipient;
+        assert!(config.validate().is_err());
+        config.settlement_offset = None;
+        config.validate().unwrap();
+
+        let value = recipient.into_word().to_vec();
+        let mut data =
+            abi::selector("submitParamChangeProposal(string,string,bool,(string,string,bytes)[])")
+                .to_vec();
+        data.extend(
+            (
+                "Rotate DAO",
+                "Change the recipient",
+                false,
+                vec![("distribution", "daoaddress", value.clone())],
+            )
+                .abi_encode_params(),
+        );
+        let mut call = request(&h.env, ALICE, &data);
+        call.address = gov::ADDRESS;
+        assert_eq!(
+            h.contracts.run(&call, &mut h.state),
+            Revert(abi::revert("the deferred DAO cannot be the fee collector or an escrow").into())
+        );
+        let change = params::Change {
+            subspace: b"distribution".to_vec(),
+            key: b"daoaddress".to_vec(),
+            value,
+        };
+        assert!(params::apply(&mut h.state, &[change]).is_err());
+        assert_eq!(params::read_distribution(&mut h.state).dao_address, DAO);
+    }
+    assert!(matches!(
+        h.call(ALICE, SET, distribution::pending_escrow()),
+        Halt(_)
+    ));
+    h.contracts.distribution.as_mut().unwrap().settlement_offset = Some(0);
+    assert!(h.contracts.begin_block(&h.env, &mut h.state).is_err());
+}
+
+#[test]
+fn deferred_withdrawal_cannot_spend_commission_or_discard_a_shortfall() {
+    let mut h = Chain::start(deferred_contracts());
+    h.advance_with_tips(Some(0), sei(400));
+    h.advance(None);
+    assert_eq!(h.query(OWED, (VAL1, VAL1)), output(sei(100)));
+    let mut store = distribution::storage::DistributionStore::new(&mut h.state);
+    store.set_accumulated_commission(VAL1, sei(1));
+    let before = h.state.clone();
+    assert!(matches!(h.call(VAL1, WITHDRAW, VAL1), Halt(_)));
+    assert_eq!(h.state.storage, before.storage);
+    assert_eq!(h.state.balances, before.balances);
+    distribution::storage::DistributionStore::new(&mut h.state)
+        .set_accumulated_commission(VAL1, U256::ZERO);
+    assert_eq!(h.call(VAL1, WITHDRAW, VAL1), output(true));
+    assert_eq!(h.state.balance(VAL1), sei(100));
+}
+
+#[test]
+fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
+    let mut h = Chain::with_alice();
+    let payee = Address::repeat_byte(0x77);
+    assert_eq!(h.call(ALICE, SET, payee), output(true));
+    // All four changes take effect after epoch 3. Alice owned the entire
+    // 100 SEI throughout the source epoch. Carol held none.
+    for amount in [40, 60] {
+        h.stage(
+            ALICE,
+            input("undelegate(address,uint256)", (VAL1, sei(amount))),
+            U256::ZERO,
+        );
+        h.stage(CAROL, input("delegate(address)", VAL1), sei(amount));
+    }
+    h.advance(None);
+    h.advance(Some(2));
+    h.advance(None);
+    h.advance_with_tips(Some(3), sei(600));
+    assert_eq!(staking::delegation_tokens(&mut h.state, ALICE, VAL1), None);
+    assert_eq!(
+        staking::delegation_tokens(&mut h.state, CAROL, VAL1),
+        Some(sei(100))
+    );
+    assert_eq!(h.state.balance(distribution::pending_escrow()), sei(300));
+    assert_eq!(h.query(OUTSTANDING, VAL1), output(U256::ZERO));
+    assert_eq!(h.call(CAROL, WITHDRAW, VAL1), output(true));
+    assert_eq!(h.state.balance(CAROL), U256::ZERO);
+    assert_eq!(h.state.balance(payee), U256::ZERO);
+
+    h.advance(None);
+    assert_eq!(h.query(OUTSTANDING, VAL1), output(sei(200)));
+    assert_eq!(h.query(OWED, (CAROL, VAL1)), output(U256::ZERO));
+    assert_eq!(h.query(OWED, (VAL1, VAL1)), output(sei(100)));
+    // Standalone callers have no Governance instance to supply the mode.
+    let mut direct = h.state.clone();
+    for (owner, expected) in [(ALICE, sei(100)), (CAROL, U256::ZERO)] {
+        let query = input(OWED, (owner, VAL1));
+        assert_eq!(
+            distribution::run(&request(&h.env, Address::ZERO, &query), &mut direct),
+            output(expected)
+        );
+    }
+    let withdraw = input(WITHDRAW, VAL1);
+    assert_eq!(
+        distribution::run(&request(&h.env, ALICE, &withdraw), &mut direct),
+        output(true)
+    );
+    assert_eq!(direct.balance(payee), sei(100));
+    for _ in 0..2 {
+        assert_eq!(
+            h.query("rewards(address)", ALICE),
+            output((vec![(VAL1, sei(100))], sei(100)))
+        );
+    }
+    // A failed batch must leave the detached claim intact.
+    assert!(matches!(h.call(ALICE, MULTIPLE, vec![VAL1, VAL2]), Halt(_)));
+    assert_eq!(h.state.balance(payee), U256::ZERO);
+    assert_eq!(h.query(OWED, (ALICE, VAL1)), output(sei(100)));
+    assert_eq!(h.call(ALICE, WITHDRAW, VAL1), output(true));
+    assert_eq!(h.state.balance(payee), sei(100));
+    assert_eq!(h.state.balance(ALICE), U256::ZERO);
+    assert_eq!(h.query(OUTSTANDING, VAL1), output(sei(100)));
+    assert_eq!(
+        h.query("rewards(address)", ALICE),
+        output((Vec::<(Address, U256)>::new(), U256::ZERO))
+    );
+
+    h.advance_with_tips(Some(4), sei(600));
+    h.advance(None);
+    assert_eq!(h.query(OWED, (CAROL, VAL1)), output(sei(100)));
+    assert_eq!(h.call(CAROL, WITHDRAW, VAL1), output(true));
+    assert_eq!(h.state.balance(CAROL), sei(100));
+    assert_eq!(h.state.balance(payee), sei(100));
+}
+
+#[test]
+fn deferred_redelegation_moves_only_future_earnings_to_the_destination() {
+    let mut h = Chain::with_alice();
+    assert_eq!(h.call(ALICE, SET, CAROL), output(true));
+    h.stage(
+        ALICE,
+        input("redelegate(address,address,uint256)", (VAL1, VAL2, sei(60))),
+        U256::ZERO,
+    );
+    h.advance(None);
+    h.advance(Some(2));
+    h.delegate(VAL1, 10); // Due one close after the redelegation.
+    h.advance(None);
+    h.advance_with_tips(Some(3), sei(600));
+    assert_eq!(
+        staking::delegation_tokens(&mut h.state, ALICE, VAL1),
+        Some(sei(40))
+    );
+    assert_eq!(
+        staking::delegation_tokens(&mut h.state, ALICE, VAL2),
+        Some(sei(60))
+    );
+    assert_eq!(h.call(ALICE, WITHDRAW, VAL1), output(true));
+    assert_eq!(h.state.balance(CAROL), U256::ZERO);
+    h.advance(None);
+    assert_eq!(h.query(OWED, (ALICE, VAL1)), output(sei(100)));
+    assert_eq!(h.query(OWED, (ALICE, VAL2)), output(U256::ZERO));
+
+    // Applying the top-up pays the prior matured claim. The new 10 SEI
+    // must not participate in epoch 4, even though Alice still delegates.
+    h.advance_with_tips(Some(4), sei(600));
+    assert_eq!(h.state.balance(CAROL), sei(100));
+    assert_eq!(
+        staking::delegation_tokens(&mut h.state, ALICE, VAL1),
+        Some(sei(50))
+    );
+    h.advance(None);
+    assert_eq!(h.query(OWED, (ALICE, VAL1)), output(sei(40)));
+    assert_eq!(h.query(OWED, (ALICE, VAL2)), output(sei(60)));
+    assert_eq!(h.call(ALICE, MULTIPLE, vec![VAL1, VAL2]), output(true));
+    assert_eq!(h.state.balance(CAROL), sei(200));
+    assert_eq!(h.call(ALICE, MULTIPLE, vec![VAL1, VAL2]), output(true));
+    assert_eq!(h.state.balance(CAROL), sei(200));
+}
+
+#[test]
+fn unclaimed_self_delegation_survives_validator_removal() {
+    let mut gov = deferred_contracts();
+    gov.staking.as_mut().unwrap().params.unbonding_time = SECOND;
+    let mut h = Chain::start(gov);
+    assert_eq!(h.call(VAL1, SET, CAROL), output(true));
+    h.stage(
+        VAL1,
+        input("undelegate(address,uint256)", (VAL1, sei(100))),
+        U256::ZERO,
+    );
+    h.advance(Some(0));
+    h.advance(None);
+    h.advance_with_tips(Some(1), sei(400));
+    h.advance(None);
+    assert_eq!(h.query(OWED, (VAL1, VAL1)), output(sei(100)));
+    h.advance(Some(2));
+    assert!(staking::read_validator_stake(&mut h.state, VAL1).is_none());
+    assert_eq!(h.state.balance(VAL1), sei(100)); // Principal only.
+    assert_eq!(h.state.balance(CAROL), U256::ZERO);
+    assert_eq!(h.call(VAL1, WITHDRAW, VAL1), output(true));
+    assert_eq!(h.state.balance(CAROL), sei(100));
+    assert_eq!(h.state.balance(DAO), sei(200));
 }
 
 #[test]
@@ -196,7 +454,7 @@ fn distribution_snapshot_must_match_fee_accounting_even_with_zero_tips() {
         gov.end_block(
             &env,
             &mut state,
-            axion_engine::BlockFees {
+            BlockFees {
                 gas_used: 0,
                 tips: tracked.then_some(U256::ZERO),
             },
@@ -208,7 +466,11 @@ fn distribution_snapshot_must_match_fee_accounting_even_with_zero_tips() {
         };
         gov.begin_block(&next, &mut state).unwrap();
         assert_eq!(state.storage(ADDRESS, slot(9)) >> 224, U256::from(spare));
-        if !tracked {
+        if tracked {
+            gov.distribution.as_mut().unwrap().settlement_offset = Some(0);
+            assert!(gov.begin_block(&next, &mut state).is_err());
+            gov.distribution.as_mut().unwrap().settlement_offset = None;
+        } else {
             assert_eq!(state.storage(ADDRESS, slot(14)), U256::ONE);
         }
         gov.distribution.as_mut().unwrap().track_collected_fees = !tracked;

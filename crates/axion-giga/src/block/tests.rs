@@ -620,9 +620,13 @@ fn with_name(name: &str) -> String {
 /// A network whose one voter signs [`legacy`]'s transactions, knowing
 /// the upgrades in `release_names`.
 fn governed(release_names: &str) -> Network {
+    governed_with_epoch_length(release_names, 108_000)
+}
+
+fn governed_with_epoch_length(release_names: &str, epoch_length: u64) -> Network {
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
     let doc = format!(
-        r#"{{"version":1,"chain_id":"axion-test-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":1,"block_gas_limit":{GAS_LIMIT},"epoch":{{"max_gas":{GAS_LIMIT}}},
+        r#"{{"version":1,"chain_id":"axion-test-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":1,"block_gas_limit":{GAS_LIMIT},"epoch":{{"epoch_length":{epoch_length},"max_gas":{GAS_LIMIT}}},
         "validators":[{{"validator_key":"0x{}","evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}}],
         "evm_alloc":{{"0x0000000000000000000000000000000000000001":{{"balance":"0x1"}}}},
         "evm_governance":{{"params":{{"voting_period_ns":172800000000000,"expedited_voting_period_ns":86400000000000,
@@ -917,7 +921,7 @@ fn distribution_network(
     let dao = Address::repeat_byte(0xd0);
     let sei = staking::POWER_REDUCTION;
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1; 32]);
-    let mut network = governed(crate::governance::RELEASE_NAMES);
+    let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
     let gov = Arc::try_unwrap(network.governance.take().unwrap()).unwrap();
     let gov = gov
         .with_staking(staking::Genesis {
@@ -1141,4 +1145,125 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
         ),
         expected
     );
+}
+
+/// A passed param-change proposal updating `autobahn` takes effect on epoch
+/// N+2 when epoch N closes, leaving epochs N and N+1 unchanged.
+#[test]
+fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
+    use axion_gov::abi::Token;
+
+    let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
+    let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
+    network.epochs = Some(Arc::new(EpochParams {
+        first_road: 1,
+        params: crate::epochs::ConsensusParams {
+            epoch_length: 3,
+            max_gas: GAS_LIMIT,
+            ..Default::default()
+        },
+        weights: vec![(key, 1)],
+    }));
+
+    let gov = TxKind::Call(axion_gov::gov::ADDRESS);
+    let epoch_len = U256::from(5u64).to_be_bytes::<32>();
+    let lane_range = U256::from(12u64).to_be_bytes::<32>();
+    let max_txs = U256::from(1_500u64).to_be_bytes::<32>();
+    let submit = gov_call(
+        "submitParamChangeProposal(string,string,bool,(string,string,bytes)[])",
+        &[
+            Token::String("autobahn"),
+            Token::String("update"),
+            Token::Uint(U256::ZERO),
+            Token::Array(vec![
+                Token::Tuple(vec![
+                    Token::String("autobahn"),
+                    Token::String("epoch_length"),
+                    Token::Bytes(&epoch_len),
+                ]),
+                Token::Tuple(vec![
+                    Token::String("autobahn"),
+                    Token::String("lane_range_cap"),
+                    Token::Bytes(&lane_range),
+                ]),
+                Token::Tuple(vec![
+                    Token::String("autobahn"),
+                    Token::String("max_txs"),
+                    Token::Bytes(&max_txs),
+                ]),
+            ]),
+        ],
+    );
+    let vote = gov_call(
+        "vote(uint64,int32)",
+        &[Token::Uint(U256::from(1)), Token::Uint(U256::from(1))],
+    );
+
+    let deposit = 10_000_000_000_000_000_000u64;
+    let start = 1_700_000_000u64;
+    let blocks = [
+        // Road 1 (epoch 0): genesis writes initial autobahn params (epoch_length=3) in EndBlock.
+        (1, start, vec![]),
+        // Road 2 (epoch 0): submit param-change proposal and vote yes.
+        (
+            2,
+            start + 1,
+            vec![
+                legacy(0, gov, 10_000_000, deposit, &submit),
+                legacy(1, gov, 10_000_000, 0, &vote),
+            ],
+        ),
+        // Road 3 (closes epoch 0): voting period ends in EndBlock, applies autobahn params,
+        // and epoch 2 is derived from post-block params (epoch_length=5, lane_range_cap=12, max_txs=1500).
+        (3, start + 1 + 48 * 3_600, vec![]),
+    ];
+
+    let run = |engine: &dyn Engine| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut hashes = Vec::new();
+        for (height, timestamp, txs) in blocks.clone() {
+            let block = Block {
+                height,
+                timestamp,
+                time_nanos: timestamp * 1_000_000_000,
+                prevrandao: [0; 32],
+                hash: [height as u8; 32],
+                txs,
+            };
+            let executed = execute(engine, &mut state, &network, &tip, block).expect("executes");
+            assert!(
+                executed.output.receipts.iter().all(|r| r.status),
+                "road {height}"
+            );
+            tip = executed.tip;
+            hashes.push(executed.tip.app_hash);
+        }
+        let registry = crate::epochs::read(state.view())
+            .expect("read registry")
+            .expect("registry written");
+        let epochs = registry.epochs();
+        assert_eq!(epochs.len(), 3);
+        // Epochs 0 and 1 keep genesis params (length 3, roads 1..4 and 4..7).
+        assert_eq!(
+            (epochs[0].index, epochs[0].first_road, epochs[0].next_road),
+            (0, 1, 4)
+        );
+        assert_eq!(epochs[0].params.epoch_length, 3);
+        assert_eq!(
+            (epochs[1].index, epochs[1].first_road, epochs[1].next_road),
+            (1, 4, 7)
+        );
+        assert_eq!(epochs[1].params.epoch_length, 3);
+        // Epoch 2 adopts the governance-updated params (length 5, roads 7..12).
+        assert_eq!(
+            (epochs[2].index, epochs[2].first_road, epochs[2].next_road),
+            (2, 7, 12)
+        );
+        assert_eq!(epochs[2].params.epoch_length, 5);
+        assert_eq!(epochs[2].params.lanes.range(), 12);
+        assert_eq!(epochs[2].params.max_txs, 1_500);
+        hashes
+    };
+    let seq = run(&Sequential);
+    assert_eq!(seq, run(&BlockStm::default()));
 }

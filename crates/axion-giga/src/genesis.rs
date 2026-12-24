@@ -856,6 +856,7 @@ impl Genesis {
                 params: g.params.clone(),
                 starting_proposal_id: g.starting_proposal_id,
                 applied_upgrades: g.applied_upgrades.clone(),
+                autobahn: Some(self.epoch.to_autobahn()),
             },
             Electorate::new(voters),
             governance::upgrades(release_names, skip_heights, test_upgrades),

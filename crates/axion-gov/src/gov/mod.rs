@@ -87,27 +87,35 @@ pub struct Genesis {
     /// The first proposal's id; 0 means 1.
     pub starting_proposal_id: u64,
     pub applied_upgrades: Vec<String>,
+    /// Autobahn epoch consensus parameters written into the params contract.
+    pub autobahn: Option<params::Autobahn>,
 }
 
-/// Writes `genesis` into state unless gov's params are already there.
+/// Writes `genesis` into state unless gov's params are already there, and
+/// writes `genesis.autobahn` when set and not yet written.
 pub fn write_genesis(
     state: &mut dyn NativeState,
     genesis: &Genesis,
     number: u64,
 ) -> Result<(), String> {
-    if params::has_gov(state) {
-        return Ok(());
-    }
-    params::write_gov(state, &genesis.params)?;
-    params::write_evm(state, &params::Evm::genesis())?;
-    if genesis.starting_proposal_id != 0 {
-        let mut g = GovStore::new(state);
-        if g.last_proposal_id() != 0 {
-            return Err("gov already has proposals".into());
+    if !params::has_gov(state) {
+        params::write_gov(state, &genesis.params)?;
+        params::write_evm(state, &params::Evm::genesis())?;
+        if genesis.starting_proposal_id != 0 {
+            let mut g = GovStore::new(state);
+            if g.last_proposal_id() != 0 {
+                return Err("gov already has proposals".into());
+            }
+            g.set_starting_proposal_id(genesis.starting_proposal_id);
         }
-        g.set_starting_proposal_id(genesis.starting_proposal_id);
+        upgrade::write_genesis(state, &genesis.applied_upgrades, number)?;
     }
-    upgrade::write_genesis(state, &genesis.applied_upgrades, number)
+    if !params::has_autobahn(state) {
+        if let Some(autobahn) = &genesis.autobahn {
+            params::write_autobahn(state, autobahn)?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs gov's end block, returning the failures it moved past.

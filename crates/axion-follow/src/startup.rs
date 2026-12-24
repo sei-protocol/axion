@@ -363,6 +363,7 @@ fn open_chain(
         tip: Tip::default(),
         head: None,
         head_gas_limited: std::collections::HashSet::new(),
+        head_epoch_written: false,
         next: first_road,
         started: first_road,
         hashes,

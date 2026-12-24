@@ -30,6 +30,7 @@ pub enum Kind {
     Duration,
     Coins,
     Int,
+    Uint64,
     Uint32,
     Bool,
     Address,
@@ -41,7 +42,7 @@ impl Kind {
             Kind::Bool => "bool",
             Kind::Address => "address",
             Kind::Uint32 => "uint32",
-            Kind::Duration => "uint64",
+            Kind::Duration | Kind::Uint64 => "uint64",
             Kind::Dec | Kind::Coins | Kind::Int => "uint256",
         }
     }
@@ -51,7 +52,7 @@ impl Kind {
             Kind::Bool => 1,
             Kind::Address => 160,
             Kind::Uint32 => 32,
-            Kind::Duration => 64,
+            Kind::Duration | Kind::Uint64 => 64,
             Kind::Dec | Kind::Coins | Kind::Int => 256,
         }
     }
@@ -189,7 +190,37 @@ pub static DISTRIBUTION: Subspace = Subspace {
     check: |v| Distribution::from_values(v).validate(),
 };
 
-static SUBSPACES: [&Subspace; 4] = [&GOV, &STAKING, &EVM, &DISTRIBUTION];
+const AUTOBAHN_EPOCH_LENGTH: &str = "epoch_length";
+const AUTOBAHN_VIEW_TIMEOUT: &str = "view_timeout";
+const AUTOBAHN_ROAD_INTERVAL: &str = "road_interval";
+const AUTOBAHN_LANE_RANGE_CAP: &str = "lane_range_cap";
+const AUTOBAHN_LANE_BUFFER_CAP: &str = "lane_buffer_cap";
+const AUTOBAHN_MAX_GAS: &str = "max_gas";
+const AUTOBAHN_MAX_GAS_WANTED: &str = "max_gas_wanted";
+const AUTOBAHN_MAX_TXS: &str = "max_txs";
+
+/// The maximum `epoch_length` governance may set. Genesis may set a longer one.
+pub const MAX_AUTOBAHN_EPOCH_LENGTH: u64 = 1_080_000;
+const MAX_LANE_RANGE_CAP: u64 = 20;
+const MAX_TXS_PER_LANE_BLOCK: u64 = 2_000;
+
+pub static AUTOBAHN: Subspace = Subspace {
+    name: "autobahn",
+    slot: 46,
+    params: &[
+        param(AUTOBAHN_EPOCH_LENGTH, Kind::Uint64, 0, 0),
+        param(AUTOBAHN_VIEW_TIMEOUT, Kind::Duration, 0, 8),
+        param(AUTOBAHN_ROAD_INTERVAL, Kind::Duration, 0, 16),
+        param(AUTOBAHN_LANE_RANGE_CAP, Kind::Uint64, 0, 24),
+        param(AUTOBAHN_LANE_BUFFER_CAP, Kind::Uint64, 1, 0),
+        param(AUTOBAHN_MAX_GAS, Kind::Uint64, 1, 8),
+        param(AUTOBAHN_MAX_GAS_WANTED, Kind::Uint64, 1, 16),
+        param(AUTOBAHN_MAX_TXS, Kind::Uint64, 1, 24),
+    ],
+    check: check_autobahn,
+};
+
+static SUBSPACES: [&Subspace; 5] = [&GOV, &STAKING, &EVM, &DISTRIBUTION, &AUTOBAHN];
 
 /// The number of params across every subspace.
 pub fn key_count() -> usize {
@@ -763,6 +794,164 @@ pub fn write_evm(state: &mut dyn NativeState, evm: &Evm) -> Result<(), String> {
     EVM.validate(&values)?;
     for (p, value) in EVM.params.iter().zip(values) {
         EVM.set(&mut store, p, value);
+    }
+    Ok(())
+}
+
+/// Autobahn epoch consensus parameters, durations in nanoseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Autobahn {
+    pub epoch_length: u64,
+    pub view_timeout: u64,
+    pub road_interval: u64,
+    pub lane_range_cap: u64,
+    pub lane_buffer_cap: u64,
+    pub max_gas: u64,
+    pub max_gas_wanted: u64,
+    pub max_txs: u64,
+}
+
+impl Autobahn {
+    /// Default Autobahn epoch consensus parameters.
+    pub fn genesis() -> Self {
+        Self {
+            epoch_length: 108_000,
+            view_timeout: 1_500_000_000,
+            road_interval: 150_000_000,
+            lane_range_cap: 10,
+            lane_buffer_cap: 40,
+            max_gas: 100_000_000,
+            max_gas_wanted: 50_000_000,
+            max_txs: MAX_TXS_PER_LANE_BLOCK,
+        }
+    }
+
+    fn from_values(v: &Values) -> Self {
+        let get = |key: &str| v[AUTOBAHN.index(key.as_bytes()).expect("declared")].saturating_to();
+        Self {
+            epoch_length: get(AUTOBAHN_EPOCH_LENGTH),
+            view_timeout: get(AUTOBAHN_VIEW_TIMEOUT),
+            road_interval: get(AUTOBAHN_ROAD_INTERVAL),
+            lane_range_cap: get(AUTOBAHN_LANE_RANGE_CAP),
+            lane_buffer_cap: get(AUTOBAHN_LANE_BUFFER_CAP),
+            max_gas: get(AUTOBAHN_MAX_GAS),
+            max_gas_wanted: get(AUTOBAHN_MAX_GAS_WANTED),
+            max_txs: get(AUTOBAHN_MAX_TXS),
+        }
+    }
+
+    fn values(&self) -> Values {
+        AUTOBAHN
+            .params
+            .iter()
+            .map(|p| match p.key {
+                AUTOBAHN_EPOCH_LENGTH => U256::from(self.epoch_length),
+                AUTOBAHN_VIEW_TIMEOUT => U256::from(self.view_timeout),
+                AUTOBAHN_ROAD_INTERVAL => U256::from(self.road_interval),
+                AUTOBAHN_LANE_RANGE_CAP => U256::from(self.lane_range_cap),
+                AUTOBAHN_LANE_BUFFER_CAP => U256::from(self.lane_buffer_cap),
+                AUTOBAHN_MAX_GAS => U256::from(self.max_gas),
+                AUTOBAHN_MAX_GAS_WANTED => U256::from(self.max_gas_wanted),
+                _ => U256::from(self.max_txs),
+            })
+            .collect()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.view_timeout > i64::MAX as u64 {
+            return Err("view_timeout overflows int64".into());
+        }
+        if self.road_interval > i64::MAX as u64 {
+            return Err("road_interval overflows int64".into());
+        }
+        if self.epoch_length == 0 {
+            return Err("epoch_length must be positive".into());
+        }
+        if self.view_timeout == 0 {
+            return Err("view_timeout must be positive".into());
+        }
+        if self.road_interval >= self.view_timeout {
+            return Err("road_interval must be shorter than view_timeout".into());
+        }
+        if self.road_interval == 0 {
+            return Err("road_interval must be positive".into());
+        }
+        if self.lane_range_cap == 0 || self.lane_range_cap > MAX_LANE_RANGE_CAP {
+            return Err(format!("lane_range_cap must be in 1..{MAX_LANE_RANGE_CAP}"));
+        }
+        if self.lane_buffer_cap < self.lane_range_cap
+            || self.lane_buffer_cap > u64::MAX / MAX_BONDED_VALIDATORS as u64
+        {
+            return Err(
+                "lane_buffer_cap must be at least lane_range_cap and fit the aggregate lane capacity"
+                    .into(),
+            );
+        }
+        if self.max_gas == 0 {
+            return Err("max_gas must be positive".into());
+        }
+        if self.max_gas_wanted == 0 {
+            return Err("max_gas_wanted must be positive".into());
+        }
+        if self.max_txs == 0 || self.max_txs > MAX_TXS_PER_LANE_BLOCK {
+            return Err(format!("max_txs must be in 1..{MAX_TXS_PER_LANE_BLOCK}"));
+        }
+        Ok(())
+    }
+}
+
+fn check_autobahn(v: &Values) -> Result<(), String> {
+    let a = Autobahn::from_values(v);
+    if a.epoch_length > MAX_AUTOBAHN_EPOCH_LENGTH {
+        return Err(format!(
+            "epoch_length {} exceeds max {MAX_AUTOBAHN_EPOCH_LENGTH}",
+            a.epoch_length
+        ));
+    }
+    a.validate()
+}
+
+pub fn read_autobahn(state: &mut dyn NativeState) -> Autobahn {
+    Autobahn::from_values(&AUTOBAHN.read(&mut store(state)))
+}
+
+/// The autobahn params in the storage words `word` reads, or `None` before
+/// they are written.
+pub fn read_autobahn_with<E>(
+    mut word: impl FnMut(U256) -> Result<[u8; 32], E>,
+) -> Result<Option<Autobahn>, E> {
+    let first = word(AUTOBAHN.slot_of(&AUTOBAHN.params[0]))?;
+    if AUTOBAHN.params[0].value_in(&first).is_zero() {
+        return Ok(None);
+    }
+    let second = word(AUTOBAHN.slot_of(&AUTOBAHN.params[4]))?;
+    let values: Values = AUTOBAHN
+        .params
+        .iter()
+        .map(|p| {
+            let w = if p.slot == 0 { &first } else { &second };
+            p.value_in(w)
+        })
+        .collect();
+    Ok(Some(Autobahn::from_values(&values)))
+}
+
+pub fn has_autobahn(state: &mut dyn NativeState) -> bool {
+    let p = &AUTOBAHN.params[AUTOBAHN
+        .index(AUTOBAHN_EPOCH_LENGTH.as_bytes())
+        .expect("declared")];
+    !AUTOBAHN.get(&mut store(state), p).is_zero()
+}
+
+pub fn write_autobahn(state: &mut dyn NativeState, a: &Autobahn) -> Result<(), String> {
+    if has_autobahn(state) {
+        return Err("autobahn's params are already written".into());
+    }
+    a.validate()?;
+    let values = a.values();
+    let mut store = store(state);
+    for (p, value) in AUTOBAHN.params.iter().zip(values) {
+        AUTOBAHN.set(&mut store, p, value);
     }
     Ok(())
 }

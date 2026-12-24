@@ -27,7 +27,8 @@ const COLLECTED_FEES_V1: U256 = U256::from_be_bytes(*b"axion.distribution.track_
 // The low eight bytes encode the zero-based settlement offset.
 const DEFERRED_V1: U256 = U256::from_be_bytes(*b"axion.deferred.rewards.1\0\0\0\0\0\0\0\0");
 
-// A slash event has eight reserved slots following its two data slots.
+// Deferred mode uses the eight reserved slots after a slash for up to
+// two source epochs whose settlement windows include the event.
 const SLASH_EVENT_SLOTS: u64 = 10;
 const MAX_SLASH_EVENTS: u64 = 1 << 32;
 const ERR_SLASH_EVENTS: &str = "invalid stored slash events";
@@ -90,6 +91,12 @@ fn slash_base(val: Address, index: u64) -> U256 {
         array_data(map_address(slot(SLASH_EVENTS), val)),
         index * SLASH_EVENT_SLOTS,
     )
+}
+
+/// A slash can fall between freeze and settlement for both the open
+/// and pending epochs. They are consecutive, so parity separates them.
+pub(super) fn slash_credit(val: Address, index: u64, epoch: u64) -> U256 {
+    offset(slash_base(val, index), 2 + 4 * (epoch % 2))
 }
 
 impl<'s> DistributionStore<'s> {
@@ -287,6 +294,9 @@ impl<'s> DistributionStore<'s> {
             return Err(ERR_SLASH_EVENTS.into());
         }
         let base = slash_base(val, n);
+        if self.settlement_offset().is_some() {
+            self.clear(offset(base, 2), SLASH_EVENT_SLOTS - 2);
+        }
         self.s.set_u64(base, 0, event.height);
         self.s.set_u64(base, 8, event.validator_period);
         self.s.set_u256(offset(base, 1), event.fraction);

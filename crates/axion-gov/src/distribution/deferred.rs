@@ -29,6 +29,10 @@ fn source(epoch: u64) -> U256 {
     map_u64(slot(SOURCES), epoch)
 }
 
+pub(super) fn source_validator(epoch: u64, op: Address) -> U256 {
+    map_address(source(epoch), op)
+}
+
 impl DistributionStore<'_> {
     pub(super) fn start_deferred(&mut self, delay: u64) {
         self.set_settlement_offset(delay);
@@ -60,7 +64,11 @@ impl DistributionStore<'_> {
         let mut total = U256::ZERO;
         for (i, (op, key)) in members.iter().enumerate() {
             let stake = self.validator_stake(*op)?;
-            if stake.tokens.is_zero() || stake.commission_rate > ONE || key.is_zero() {
+            if stake.tokens.is_zero()
+                || stake.delegator_shares.is_zero()
+                || stake.commission_rate > ONE
+                || key.is_zero()
+            {
                 return Err(format!("invalid source validator {op}"));
             }
             total = total
@@ -72,6 +80,9 @@ impl DistributionStore<'_> {
             self.s.set_u256(base, stake.tokens);
             self.s.set_u256(offset(base, 1), stake.commission_rate);
             self.s.set_word(offset(base, 2), key.0);
+            self.s.set_u256(offset(base, 3), stake.delegator_shares);
+            let slashes = self.slash_event_count(*op)?;
+            self.s.set_u64(offset(base, 4), 0, slashes);
         }
         self.s.set_u64(root, 0, members.len() as u64);
         self.s.set_u256(offset(root, 1), total);
@@ -88,7 +99,7 @@ impl DistributionStore<'_> {
             return None;
         }
         let epoch = self.payment_cursor();
-        (!self.s.u256(map_address(source(epoch), op)).is_zero()).then_some(epoch)
+        (!self.s.u256(source_validator(epoch, op)).is_zero()).then_some(epoch)
     }
 
     pub(super) fn reserve(
@@ -195,7 +206,7 @@ impl DistributionStore<'_> {
             remainder = remainder.checked_sub(amount).ok_or("pool overspent")?;
             self.publish_rewards(epoch, op, stake, rate, amount, dao)?;
             self.s.set_u256(entry, U256::ZERO);
-            for j in 0..3 {
+            for j in 0..5 {
                 self.s.set_u256(offset(base, j), U256::ZERO);
             }
         }

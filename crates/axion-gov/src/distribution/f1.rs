@@ -20,6 +20,13 @@ pub(super) struct Published {
     pub delta: U256,
 }
 
+struct Position {
+    owner: Address,
+    info: StartingInfo,
+    tokens: U256,
+    current_stake: U256,
+}
+
 pub(super) fn reward_ratio(rewards: U256, tokens: U256) -> Wide {
     Wide::from(rewards) * Wide::from(ONE) / Wide::from(tokens)
 }
@@ -204,12 +211,14 @@ impl DistributionStore<'_> {
     fn delegation_rewards(
         &mut self,
         val: Address,
-        (info, skip): (StartingInfo, Published),
+        position: &Position,
+        deferred: Option<Published>,
         ending_period: u64,
         ending_ratio: Wide,
         height: u64,
-        current_stake: U256,
     ) -> Result<Wide, String> {
+        let info = position.info;
+        let skip = deferred.unwrap_or_default();
         let mut rewards = Wide::ZERO;
         let (mut period, mut stake) = (info.previous_period, info.stake);
         // A slash can close a segment between restart and publication.
@@ -224,7 +233,16 @@ impl DistributionStore<'_> {
                 .ok_or("starting reward ratio overflow")
         };
         let count = self.slash_event_count(val)?;
-        for i in self.first_slash_event_at(val, count, info.height)..count {
+        let first = self.first_slash_event_at(val, count, info.height);
+        // A withdrawal between a slash and settlement can restart F1
+        // after the event but before its credit. Only the last preceding
+        // slash can receive a new credit after that restart.
+        let begin = if deferred.is_some() {
+            first.saturating_sub(1)
+        } else {
+            first
+        };
+        for i in begin..count {
             if self.s.state.failed() {
                 break;
             }
@@ -232,7 +250,11 @@ impl DistributionStore<'_> {
             if event.height > height {
                 break;
             }
-            if event.validator_period <= period {
+            if deferred.is_some() {
+                rewards +=
+                    self.slash_rewards(val, position.owner, i, info.previous_period, skip.period)?;
+            }
+            if i < first || event.validator_period <= period {
                 continue;
             }
             let start = self.historical_rewards(val, period).cumulative_reward_ratio;
@@ -261,15 +283,11 @@ impl DistributionStore<'_> {
             + rewards_between(
                 adjusted_start(start, period, ending_period)?,
                 ending_ratio,
-                stake.min(current_stake),
+                stake.min(position.current_stake),
             )?)
     }
 
-    fn position(
-        &mut self,
-        val: Address,
-        delegator: Address,
-    ) -> Result<(StartingInfo, U256, U256), String> {
+    fn position(&mut self, val: Address, delegator: Address) -> Result<Position, String> {
         let info = self.starting_info(val, delegator);
         if info.previous_period == 0 {
             return Err(format!(
@@ -278,7 +296,12 @@ impl DistributionStore<'_> {
         }
         let tokens = self.validator_stake(val)?.tokens;
         let current_stake = self.delegation_tokens(val, delegator)?;
-        Ok((info, tokens, current_stake))
+        Ok(Position {
+            owner: delegator,
+            info,
+            tokens,
+            current_stake,
+        })
     }
 
     /// Query the open period as if it had been closed, without changing it.
@@ -288,6 +311,9 @@ impl DistributionStore<'_> {
         val: Address,
         delegator: Address,
     ) -> Result<U256, String> {
+        if self.settlement_offset().is_some() {
+            return self.claimable(height, val, delegator);
+        }
         self.live_rewards(height, val, delegator, None)
     }
 
@@ -298,25 +324,18 @@ impl DistributionStore<'_> {
         delegator: Address,
         skip: Option<Published>,
     ) -> Result<U256, String> {
-        let (info, tokens, current_stake) = self.position(val, delegator)?;
+        let position = self.position(val, delegator)?;
         let cur = self.open_period(val)?;
-        let mut ratio = if tokens.is_zero() {
+        let mut ratio = if position.tokens.is_zero() {
             Wide::ZERO
         } else {
-            reward_ratio(cur.rewards, tokens)
+            reward_ratio(cur.rewards, position.tokens)
         };
         ratio += Wide::from(
             self.historical_rewards(val, cur.period - 1)
                 .cumulative_reward_ratio,
         );
-        let owed = self.delegation_rewards(
-            val,
-            (info, skip.unwrap_or_default()),
-            cur.period,
-            ratio,
-            height,
-            current_stake,
-        )?;
+        let owed = self.delegation_rewards(val, &position, skip, cur.period, ratio, height)?;
         if skip.is_some() {
             return self.backed_rewards(val, owed);
         }
@@ -341,17 +360,11 @@ impl DistributionStore<'_> {
         delegator: Address,
         skip: Option<Published>,
     ) -> Result<U256, String> {
-        let (info, tokens, current_stake) = self.position(val, delegator)?;
-        let period = self.increment_validator_period(val, tokens)?;
+        let position = self.position(val, delegator)?;
+        let period = self.increment_validator_period(val, position.tokens)?;
         let ratio = self.historical_rewards(val, period).cumulative_reward_ratio;
-        let owed = self.delegation_rewards(
-            val,
-            (info, skip.unwrap_or_default()),
-            period,
-            Wide::from(ratio),
-            height,
-            current_stake,
-        )?;
+        let owed =
+            self.delegation_rewards(val, &position, skip, period, Wide::from(ratio), height)?;
         let paid = if skip.is_some() {
             self.backed_rewards(val, owed)?
         } else {
@@ -361,7 +374,7 @@ impl DistributionStore<'_> {
         self.take_outstanding(val, paid)?;
         let payee = self.withdraw_address(delegator);
         self.transfer(escrow(), payee, paid)?;
-        self.decrement_reference_count(val, info.previous_period)?;
+        self.decrement_reference_count(val, position.info.previous_period)?;
         self.delete_starting_info(val, delegator);
         Ok(paid)
     }

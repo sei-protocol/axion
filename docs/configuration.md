@@ -126,8 +126,9 @@ changes the genesis hash and invalidates stores and snapshots from the old
 configuration.
 
 Each epoch starts with a snapshot of the bonded operators, exact stake in
-wei and commission rates. Epoch zero uses the genesis validators because
-staking installs its first bonded set at the end of the first road.
+wei, total delegation shares and commission rates. Epoch zero uses the
+genesis validators because staking installs its first bonded set at the
+end of the first road.
 All validators receive full participation credit in this mode. There is
 no evidence scoring yet.
 
@@ -143,8 +144,11 @@ divided by total source stake, rounded down once. Remainders go to the
 source DAO. The existing F1 commission and delegation rules then apply.
 Only settled funds can be withdrawn. A change at the boundary preserves
 the first pre-change stake, including zero for a new position. Unchanged
-positions use the cumulative F1 ratio. A withdrawal while payment is
-pending leaves the source entitlement intact.
+positions use the cumulative F1 ratio. If a slash intervenes, the source
+increment is recorded separately and uses the frozen share exchange rate.
+This accounting is tested with synthetic events. Axion does not yet produce
+slash events. A withdrawal while payment is pending leaves the source
+entitlement intact.
 
 An exited owner can still use `rewards(address)` and
 `withdrawDelegationRewards(address)` with the original operator, even

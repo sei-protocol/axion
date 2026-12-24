@@ -6,21 +6,22 @@
 use alloy_primitives::{Address, U256};
 
 use super::{
+    deferred::source_validator,
     escrow,
     f1::{reward_ratio, Published},
-    storage::DistributionStore,
+    storage::{slash_credit, DistributionStore},
 };
 use crate::{
     solstorage::{address_key, map_address, map_u64, member_address, offset, slot, Set},
     staking::{
-        self,
         dec::{Wide, ONE},
+        storage::{StakingStore, Validator},
     },
 };
 
 // Per (operator, owner): source epoch + 1 (zero means absent), old stake.
 const EXPOSURE: u64 = 20;
-// Per (operator, epoch): references and publication period, unclaimed source stake, ratio,
+// Per (operator, epoch): references, publication period and slash flag, unclaimed source stake, ratio,
 // remaining wei reserved for these claims and the source DAO.
 const INCREMENT: u64 = 21;
 // Per owner: operators with checkpoints, including exited delegations.
@@ -51,6 +52,27 @@ fn earned(stake: U256, delta: U256) -> Result<U256, String> {
 }
 
 impl DistributionStore<'_> {
+    // Slashing changes tokens but leaves shares intact. Until the first
+    // share mutation we can recover the position at the frozen exchange rate.
+    fn source_stake(
+        &mut self,
+        op: Address,
+        owner: Address,
+        tokens: U256,
+        delegator_shares: U256,
+    ) -> Result<U256, String> {
+        let (shares, found) = StakingStore::new(self.s.state).delegation(owner, op);
+        if !found || delegator_shares.is_zero() || shares > delegator_shares {
+            return Err("invalid source delegation".into());
+        }
+        let source = Validator {
+            tokens,
+            delegator_shares,
+            ..Default::default()
+        };
+        Ok((source.tokens_from_shares(shares) / Wide::from(ONE)).to())
+    }
+
     /// A staking hook runs before the writes, and only on the real state.
     /// Multiple changes at one close all refer to the first exposure.
     pub(super) fn before_change(
@@ -62,11 +84,8 @@ impl DistributionStore<'_> {
     ) -> Result<(), String> {
         let key = exposure(op, owner);
         let id = self.s.u64(key, 0);
-        let old_stake = if existing {
-            let stake = staking::delegation_tokens(self.s.state, owner, op)
-                .ok_or("missing old delegation")?;
+        if existing {
             self.withdraw_claim(height, op, owner, false)?;
-            stake
         } else {
             // A former delegator can come back before collecting the exit.
             if id != 0 && id <= self.payment_cursor() {
@@ -74,14 +93,21 @@ impl DistributionStore<'_> {
             }
             let tokens = self.validator_stake(op)?.tokens;
             self.increment_validator_period(op, tokens)?;
-            U256::ZERO
-        };
+        }
         let Some(epoch) = self.pending_source(op) else {
             return Ok(());
         };
         if id == epoch + 1 {
             return Ok(());
         }
+        let old_stake = if existing {
+            let base = source_validator(epoch, op);
+            let tokens = self.s.u256(base);
+            let shares = self.s.u256(offset(base, 3));
+            self.source_stake(op, owner, tokens, shares)?
+        } else {
+            U256::ZERO
+        };
         let record = increment(op, epoch);
         let refs = self
             .s
@@ -123,11 +149,36 @@ impl DistributionStore<'_> {
         self.allocate(op, amount, rate)?;
         let rewards = self.current_rewards(op).rewards;
         let delta = reward_ratio(rewards, tokens);
+        let base = source_validator(epoch, op);
+        let shares = self.s.u256(offset(base, 3));
+        let initial = self.s.u64(offset(base, 4), 0);
+        let count = self.slash_event_count(op)?;
+        if count < initial || shares.is_zero() {
+            return Err("invalid source share or slash snapshot".into());
+        }
+        // Empty pools create no checkpoints. Never look up an entrant's
+        // shares against a past denominator for a zero-valued credit.
+        let slashed = count != initial && !delta.is_zero();
         let start = self
             .historical_rewards(op, cur.period - 1)
             .cumulative_reward_ratio;
-        if delta + Wide::from(start) > Wide::from(U256::MAX) {
+        if delta > Wide::from(U256::MAX)
+            || (!slashed && delta + Wide::from(start) > Wide::from(U256::MAX))
+        {
             return Err("deferred F1 ratio overflow".into());
+        }
+        if slashed {
+            // A normal F1 increase here would pay the reduced stake. Keep
+            // the source increment on the last intervening slash instead.
+            let credit = slash_credit(op, count - 1, epoch);
+            if self.s.u64(credit, 0) != 0 {
+                return Err("duplicate slash credit".into());
+            }
+            self.s.set_u64(credit, 0, cur.period);
+            self.s.set_u256(offset(credit, 1), delta.to());
+            self.s.set_u256(offset(credit, 2), tokens);
+            self.s.set_u256(offset(credit, 3), shares);
+            self.set_current_rewards(op, cur);
         }
         let published = self.increment_validator_period(op, tokens)?;
         let record = increment(op, epoch);
@@ -148,11 +199,38 @@ impl DistributionStore<'_> {
                 .ok_or("deferred claim overflow")?;
             self.s.set_u256(key, total);
             self.s.set_u64(record, 8, published);
+            self.s.set_bool(record, 16, slashed);
             self.s.set_u256(offset(record, 2), delta.to());
             self.s.set_u256(offset(record, 3), reserved);
             self.s.set_address_at(offset(record, 4), 0, dao);
         }
         Ok(())
+    }
+
+    /// Only unchanged positions collect this credit. A changed position
+    /// has a reserved claim for the same publication period.
+    pub(super) fn slash_rewards(
+        &mut self,
+        op: Address,
+        owner: Address,
+        index: u64,
+        previous: u64,
+        skip: u64,
+    ) -> Result<Wide, String> {
+        let mut owed = Wide::ZERO;
+        for parity in 0..2 {
+            let credit = slash_credit(op, index, parity);
+            let period = self.s.u64(credit, 0);
+            if period <= previous || period == skip {
+                continue;
+            }
+            let delta = self.s.u256(offset(credit, 1));
+            let tokens = self.s.u256(offset(credit, 2));
+            let shares = self.s.u256(offset(credit, 3));
+            let stake = self.source_stake(op, owner, tokens, shares)?;
+            owed += Wide::from(earned(stake, delta)?);
+        }
+        Ok(owed)
     }
 
     pub(super) fn total_outstanding(&mut self, op: Address) -> Result<U256, String> {
@@ -195,6 +273,10 @@ impl DistributionStore<'_> {
             };
             claim.stake = self.s.u256(offset(key, 1));
             claim.paid = earned(claim.stake, claim.skip.delta)?;
+            if self.s.bool(record, 16) {
+                // The publication was separate from the cumulative ratio.
+                claim.skip.delta = U256::ZERO;
+            }
             if self.s.u64(record, 0) == 0
                 || claim.skip.period == 0
                 || claim.paid > self.s.u256(offset(record, 3))

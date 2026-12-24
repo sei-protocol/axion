@@ -319,6 +319,21 @@ fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
     assert_eq!(h.query(OUTSTANDING, VAL1), output(sei(200)));
     assert_eq!(h.query(OWED, (CAROL, VAL1)), output(U256::ZERO));
     assert_eq!(h.query(OWED, (VAL1, VAL1)), output(sei(100)));
+    // Standalone callers have no Governance instance to supply the mode.
+    let mut direct = h.state.clone();
+    for (owner, expected) in [(ALICE, sei(100)), (CAROL, U256::ZERO)] {
+        let query = input(OWED, (owner, VAL1));
+        assert_eq!(
+            distribution::run(&request(&h.env, Address::ZERO, &query), &mut direct),
+            output(expected)
+        );
+    }
+    let withdraw = input(WITHDRAW, VAL1);
+    assert_eq!(
+        distribution::run(&request(&h.env, ALICE, &withdraw), &mut direct),
+        output(true)
+    );
+    assert_eq!(direct.balance(payee), sei(100));
     for _ in 0..2 {
         assert_eq!(
             h.query("rewards(address)", ALICE),

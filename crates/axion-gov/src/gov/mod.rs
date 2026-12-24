@@ -239,7 +239,10 @@ pub fn run(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
 ) -> NativeOutcome {
-    run_with_settlement(electorate, call, state, false)
+    let deferred = crate::distribution::storage::DistributionStore::new(state)
+        .settlement_offset()
+        .is_some();
+    run_with_settlement(electorate, call, state, deferred)
 }
 
 pub(crate) fn run_with_settlement(

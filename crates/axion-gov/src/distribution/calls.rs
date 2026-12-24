@@ -158,7 +158,8 @@ pub fn required_gas(input: &[u8]) -> u64 {
 
 /// Runs a distribution call in the caller's normal EVM snapshot.
 pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-    run_with_settlement(call, state, false)
+    let deferred = DistributionStore::new(state).settlement_offset().is_some();
+    run_with_settlement(call, state, deferred)
 }
 
 pub(crate) fn run_with_settlement(
@@ -216,7 +217,7 @@ fn dispatch(
         }
         Method::DelegationRewards => {
             return Ok(st
-                .pending_rewards(height, args[1], args[0])?
+                .live_rewards(height, args[1], args[0], None)?
                 .to_be_bytes_vec());
         }
         Method::Outstanding if deferred => {
@@ -308,7 +309,7 @@ fn rewards(
         let owed = if deferred {
             st.claimable(height, validator, delegator)?
         } else {
-            st.pending_rewards(height, validator, delegator)?
+            st.live_rewards(height, validator, delegator, None)?
         };
         entries.push(Token::Tuple(vec![
             Token::Uint(validator.into_word().into()),

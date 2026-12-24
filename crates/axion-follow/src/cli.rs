@@ -112,12 +112,24 @@ pub enum Command {
         /// Node metrics/health address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
         #[arg(long)]
         metrics: Option<String>,
-        /// Optional JSON-RPC address (host:port) to query eth_chainId and eth_blockNumber.
+        /// Optional JSON-RPC address (host:port) to query eth_chainId, eth_blockNumber, and syncing state.
         #[arg(long)]
         rpc: Option<String>,
+        /// Stream live status in an interactive TUI dashboard (or plain lines/NDJSON when piped).
+        #[arg(short, long)]
+        watch: bool,
+        /// Refresh interval for --watch (e.g. 500ms, 1s, 2s; minimum 250ms).
+        #[arg(long, default_value = "1s")]
+        interval: String,
         /// Per-request timeout in seconds.
         #[arg(long, default_value_t = 5)]
         timeout: u64,
+        /// Inspect a stopped node's local data directory read-only instead of querying HTTP.
+        #[arg(long)]
+        offline: bool,
+        /// Data directory for --offline inspection (defaults to <home>/data).
+        #[arg(long)]
+        data: Option<PathBuf>,
     },
     /// Inspect or validate effective axion.toml configuration.
     Config {
@@ -503,6 +515,7 @@ pub enum KeyCmd {
     },
 }
 
+#[derive(Debug)]
 pub(crate) struct CliErr {
     code: u8,
     message: String,
@@ -610,10 +623,26 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
         Command::Status {
             metrics,
             rpc,
+            watch,
+            interval,
             timeout,
+            offline,
+            data,
         } => {
-            let need_cfg = cli.config.is_some()
-                || (cli.home.is_some() && (metrics.is_none() || rpc.is_none()));
+            let interval_ms = crate::status::parse_interval_ms(&interval)?;
+            let offline_data = if offline {
+                Some(
+                    data.or_else(|| cli.home.as_ref().map(|h| h.join("data")))
+                        .ok_or_else(|| {
+                            CliErr::config("--offline requires --data <dir> or --home <dir>")
+                        })?,
+                )
+            } else {
+                None
+            };
+            let need_cfg = !offline
+                && (cli.config.is_some()
+                    || (cli.home.is_some() && (metrics.is_none() || rpc.is_none())));
             let (cfg_metrics, cfg_rpc) = if need_cfg {
                 let has_file = cli.config.is_some()
                     || cli
@@ -645,11 +674,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 .or(cfg_metrics)
                 .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
             let rpc = rpc.or(cfg_rpc);
-            crate::ops::run_status(crate::ops::StatusOpts {
+            crate::status::run_status(crate::status::StatusOpts {
                 metrics,
                 rpc,
+                watch,
+                interval_ms,
                 timeout_secs: timeout,
                 json: cli.json,
+                offline_data,
             })
         }
         Command::Genesis { cmd } => run_genesis(cmd, cli.json),

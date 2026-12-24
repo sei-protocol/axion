@@ -48,6 +48,7 @@ bytes = "=1.12.1"
 clap = { version = "=4.6.10", features = ["derive", "env", "wrap_help"] }
 clap_complete = "=4.6.12"
 clap_mangen = "=0.3.4"
+crossterm = "=0.29.0"
 ed25519-dalek = { version = "=3.0.0", features = ["default"] }
 evm2 = { version = "=1.0.0", default-features = false, features = ["std", "map-foldhash", "secp256k1", "blst", "asm-keccak", "portable"] }
 fips204 = { version = "=0.5.2", default-features = false }
@@ -58,6 +59,7 @@ http-body-util = "=0.1.5"
 jsonrpsee = "=0.25.1"
 k256 = { version = "=0.13.4", features = ["ecdsa"] }
 proptest = "=1.10.0"
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 rayon = "=1.11.0"
 revm = { version = "=43.0.3", default-features = false, features = ["std", "secp256k1"] }
 serde = { version = "=1.0.229", features = ["derive"] }

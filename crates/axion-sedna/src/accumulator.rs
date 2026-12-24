@@ -187,18 +187,35 @@ impl ExpiryBucket {
     }
 }
 
-/// Visit each position once. Invalid signatures leave the same balance for
-/// the next position. An unaffordable bundle may precede a cheaper one.
-/// The caller caches the signature result of each distinct bundle.
-fn verify_payer<'a>(
-    positions: impl IntoIterator<Item = (usize, &'a FeeQuote)>,
-    mut verify: impl FnMut(usize) -> bool,
+// Bound parallel work for a single deposit independently of the road size.
+const VERIFY_WINDOW: usize = 16;
+
+/// Check a contiguous window only when the payer can afford every position
+/// in it, including repeats. Settle the window before deciding whether the
+/// next position fits. Failed checks release their reservation. A position
+/// that still cannot fit is skipped, since a cheaper one may follow it.
+fn verify_payer(
+    mut positions: &[(usize, &FeeQuote)],
+    mut verify_window: impl FnMut(&[(usize, &FeeQuote)]) -> u128,
 ) {
     let mut spent = 0u128;
-    for (index, payment) in positions {
-        if payment.amount <= payment.balance.saturating_sub(spent) && verify(index) {
-            spent += payment.amount;
+    while !positions.is_empty() {
+        let mut reserved = spent;
+        let mut len = 0;
+        for (_, payment) in positions.iter().take(VERIFY_WINDOW) {
+            if payment.amount > payment.balance.saturating_sub(reserved) {
+                break;
+            }
+            reserved += payment.amount;
+            len += 1;
         }
+        if len == 0 {
+            positions = &positions[1..];
+            continue;
+        }
+        let (window, rest) = positions.split_at(len);
+        spent += verify_window(window);
+        positions = rest;
     }
 }
 
@@ -358,7 +375,20 @@ impl Accumulator {
             }
         });
         by_payer.into_par_iter().for_each(|(_, positions)| {
-            verify_payer(positions, verify);
+            verify_payer(&positions, |window| {
+                let charge = |&(index, payment): &(usize, &FeeQuote)| {
+                    if verify(index) {
+                        payment.amount
+                    } else {
+                        0
+                    }
+                };
+                if let [one] = window {
+                    charge(one)
+                } else {
+                    window.par_iter().map(charge).sum()
+                }
+            });
         });
         for (item, result) in candidates.iter_mut().zip(verified) {
             if result.into_inner() != Some(true) {
@@ -918,19 +948,47 @@ mod tests {
             amount: 10,
             balance: 10,
         };
-        let mut visits = 0;
+        let positions: Vec<_> = (0..2048).map(|index| (index, &quote)).collect();
         let mut checks = 0;
-        let positions = (0..2048).map(|index| {
-            visits += 1;
-            (index, &quote)
-        });
-        verify_payer(positions, |index| {
-            assert_eq!(index, checks);
+        verify_payer(&positions, |window| {
+            assert_eq!(window.len(), 1);
+            assert_eq!(window[0].0, checks);
             checks += 1;
-            index == 1023
+            if checks == 1024 {
+                quote.amount
+            } else {
+                0
+            }
         });
-        assert_eq!(visits, 2048);
         assert_eq!(checks, 1024);
+    }
+
+    #[test]
+    fn failed_windows_preserve_the_first_funded_position() {
+        let quote = FeeQuote {
+            payer: [1; 20],
+            amount: 1,
+            balance: VERIFY_WINDOW as u128 + 2,
+        };
+        let positions: Vec<_> = (0..4 * VERIFY_WINDOW).map(|i| (i, &quote)).collect();
+        let mut windows = Vec::new();
+        verify_payer(&positions, |window| {
+            windows.push((window[0].0, window.len()));
+            // The first window fails. Every later position is valid.
+            if window[0].0 == 0 {
+                0
+            } else {
+                window.len() as u128
+            }
+        });
+        assert_eq!(
+            windows,
+            [
+                (0, VERIFY_WINDOW),
+                (VERIFY_WINDOW, VERIFY_WINDOW),
+                (2 * VERIFY_WINDOW, 2)
+            ]
+        );
     }
 
     #[test]
@@ -943,10 +1001,10 @@ mod tests {
         let large = FeeQuote { amount: 5, ..small };
         let mut funded = Vec::new();
         verify_payer(
-            [(0, &small), (0, &small), (1, &large), (2, &small)],
-            |index| {
-                funded.push(index);
-                true
+            &[(0, &small), (0, &small), (1, &large), (2, &small)],
+            |window| {
+                funded.extend(window.iter().map(|&(index, _)| index));
+                window.iter().map(|(_, p)| p.amount).sum()
             },
         );
         assert_eq!(funded, [0, 0, 2]);

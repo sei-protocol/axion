@@ -878,6 +878,9 @@ mod tests {
             let decoded = BudProof::deserialize(&raw).unwrap();
             assert_eq!(decoded, proof);
             assert_eq!(decoded.verify(&tree.bud_hash()), Ok(true));
+            let mut wrong_bud_hash = tree.bud_hash();
+            wrong_bud_hash[0] ^= 1;
+            assert_eq!(decoded.verify(&wrong_bud_hash), Ok(false));
         }
         assert_eq!(tree.prove(&budlets, b"evm/missing").unwrap(), None);
     }
@@ -907,6 +910,9 @@ mod tests {
         assert_eq!(dec, sp);
         assert!(dec.verify(&ah.hash(), 713715));
         assert!(!dec.verify(&ah.hash(), 1));
+        let mut wrong_app_hash = ah.hash();
+        wrong_app_hash[0] ^= 1;
+        assert!(!dec.verify(&wrong_app_hash, 713715));
         assert_eq!(dec.value_at(4), None);
         assert_eq!(dec.value_at(5), Some(&[0, 0x01][..]));
         assert_eq!(dec.value_at(9), Some(&[0, 0x01][..]));

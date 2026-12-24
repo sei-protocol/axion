@@ -50,6 +50,6 @@ fi
 	echo "staking calls and EndBlock"
 	STAKING_CALLS=$out/staking-calls.json cargo test -q --release -p axion-gov --test staking calls_match_sei_chain 2>&1 || status=1
 	echo "BUD hashes, proofs, and state proofs"
-	BUD_PARITY=$out/bud-parity.json cargo test -q --release -p axion-bud --test parity bud_matches_sei_chain 2>&1 || status=1
+	BUD_PARITY=$out/bud-parity.json cargo test -q --release -p axion-bud --test parity bud_matches_sei_chain -- --ignored 2>&1 || status=1
 	exit $status
 } | tee "$out/report.txt"

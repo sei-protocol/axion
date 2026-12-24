@@ -32,6 +32,7 @@ pub mod priority;
 #[cfg(target_os = "linux")]
 pub mod profile;
 pub mod recorder;
+pub mod road_buffer;
 pub mod rpc_chain;
 pub mod saves;
 pub mod snapshot;

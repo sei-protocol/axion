@@ -1,0 +1,236 @@
+//! Drive the real CLI against a local RPC and settle its captured bundles.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
+use alloy_eips::eip2718::Decodable2718;
+use alloy_primitives::{keccak256, Address, B256};
+use axion_sedna::{fee_address, Accumulator, Bundle, FeeQuote, LaneKey, MIN_FEE_PER_BYTE};
+use k256::ecdsa::SigningKey;
+use serde_json::{json, Value};
+
+const CHAIN: u64 = 1328;
+const QUOTE: u128 = 1_100_000_000;
+
+fn account(seed: u8) -> Address {
+    Address::from_private_key(&SigningKey::from_slice(&[seed; 32]).unwrap())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    Sedna,
+    RevertedDeposit,
+    PlainRevert,
+    PlainPending,
+    PlainWrongHash,
+}
+
+impl Case {
+    fn sedna(self) -> bool {
+        matches!(self, Self::Sedna | Self::RevertedDeposit)
+    }
+}
+
+#[derive(Default)]
+struct Mock {
+    sent: Option<TxEnvelope>,
+    receipts: Vec<B256>,
+    bundles: Vec<(LaneKey, Vec<u8>)>,
+}
+
+impl Mock {
+    fn reply(&mut self, req: &Value, case: Case) -> Value {
+        let first = || req["params"][0].as_str().unwrap();
+        let raw = || hex::decode(first().strip_prefix("0x").unwrap()).unwrap();
+        match req["method"].as_str().unwrap() {
+            "eth_chainId" => json!(format!("{CHAIN:#x}")),
+            "eth_gasPrice" => json!(format!("{QUOTE:#x}")),
+            "eth_blockNumber" => json!("0x10"),
+            "eth_getTransactionCount" => {
+                assert_eq!(req["params"][1], "pending");
+                if first().parse::<Address>().unwrap() == account(2) {
+                    json!("0x7")
+                } else {
+                    json!("0x0")
+                }
+            }
+            "eth_getBalance" => {
+                let addr = first().parse::<Address>().unwrap();
+                if [account(1), account(2)].contains(&addr) {
+                    return json!("0x56bc75e2d63100000");
+                }
+                if case == Case::Sedna && !self.receipts.is_empty() {
+                    let tx = self.sent.as_ref().unwrap();
+                    assert_eq!(tx.to(), Some(addr));
+                    return json!(format!("{:#x}", tx.value()));
+                }
+                json!("0x0")
+            }
+            "eth_sendRawTransaction" => {
+                let tx = TxEnvelope::decode_2718_exact(&raw()).unwrap();
+                let (seed, nonce) = if case.sedna() { (2, 7) } else { (1, 0) };
+                assert_eq!(tx.recover_signer().unwrap(), account(seed));
+                assert_eq!(tx.chain_id(), Some(CHAIN));
+                assert_eq!(tx.nonce(), nonce);
+                assert_eq!(tx.input().is_empty(), case.sedna());
+                let hash = *tx.tx_hash();
+                assert!(self.sent.replace(tx).is_none());
+                json!(format!("{hash:#x}"))
+            }
+            "eth_getTransactionReceipt" => {
+                self.receipts.push(first().parse().unwrap());
+                match case {
+                    Case::PlainPending => Value::Null,
+                    Case::PlainWrongHash => {
+                        json!({"transactionHash": format!("{:#x}", B256::ZERO), "status": "0x1"})
+                    }
+                    Case::PlainRevert | Case::RevertedDeposit => {
+                        json!({"transactionHash": first(), "status": "0x0"})
+                    }
+                    Case::Sedna => json!({"transactionHash": first(), "status": "0x1"}),
+                }
+            }
+            "sedna_sendBundle" => {
+                assert_eq!(case, Case::Sedna);
+                assert_eq!(self.receipts, [*self.sent.as_ref().unwrap().tx_hash()]);
+                let bytes = raw();
+                let bundle = Bundle::decode(&bytes).unwrap();
+                self.bundles.push((bundle.lane, bytes));
+                json!(format!("0x{}", hex::encode(bundle.tx_id)))
+            }
+            method => panic!("unexpected RPC {method}"),
+        }
+    }
+
+    fn serve(&mut self, mut stream: TcpStream, case: Case) {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut length = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = len.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        let req: Value = serde_json::from_slice(&bytes).unwrap();
+        let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": self.reply(&req, case)})
+            .to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
+}
+
+fn run(case: Case) -> (Mock, Output) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axion-sednaload"));
+    cmd.args(["--seed", "1", "--count", "1", "--json"]);
+    let lanes = if case.sedna() {
+        cmd.args(["--funding-seed", "2"]);
+        4
+    } else {
+        cmd.args(["--mode", "plain", "--receipt-timeout-ms", "200"]);
+        1
+    };
+    for i in 1..=lanes {
+        cmd.arg("--lane")
+            .arg(format!("{}=http://{addr}", hex::encode([i; 32])));
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mock = Mock::default();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("CLI timed out: {:?}", child.wait_with_output().unwrap());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => mock.serve(stream, case),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    (mock, child.wait_with_output().unwrap())
+}
+
+#[test]
+fn pays_for_all_lanes_and_observes_the_reconstructed_transaction() {
+    let (mock, output) = run(Case::Sedna);
+    assert!(output.status.success(), "{output:?}");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["txs_submitted"], 1);
+    assert_eq!(summary["txs_executed"], 1);
+    assert_eq!(summary["funding_txs"], 1);
+
+    let funding = mock.sent.unwrap();
+    let bundles: Vec<_> = mock
+        .bundles
+        .iter()
+        .map(|(lane, bytes)| (*lane, bytes.as_slice()))
+        .collect();
+    assert!(bundles.len() > 1);
+    let balance = funding.value().to::<u128>();
+    let road = Accumulator::new(MIN_FEE_PER_BYTE)
+        .ingest_paid_road(17, &bundles, u64::MAX, |bundle| {
+            let payer = fee_address(CHAIN, &bundle.tx_id);
+            assert_eq!(funding.to(), Some(Address::from(payer)));
+            Ok(Some(FeeQuote {
+                payer,
+                amount: bundle.fee(QUOTE).unwrap(),
+                balance,
+            }))
+        })
+        .unwrap();
+    assert_eq!(road.verified_bundles, bundles.len());
+    assert_eq!(road.fees.values().sum::<u128>(), balance);
+    assert_eq!(road.decoded.len(), 1);
+    assert_eq!(
+        mock.receipts,
+        [*funding.tx_hash(), keccak256(&road.decoded[0].payload)]
+    );
+}
+
+#[test]
+fn reverted_deposit_stops_before_fanout() {
+    let (mock, output) = run(Case::RevertedDeposit);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(mock.receipts, [*mock.sent.unwrap().tx_hash()]);
+    assert!(mock.bundles.is_empty());
+}
+
+#[test]
+fn plain_acknowledgement_does_not_count_as_execution() {
+    for (case, counter) in [
+        (Case::PlainRevert, "txs_reverted"),
+        (Case::PlainPending, "txs_timed_out"),
+        (Case::PlainWrongHash, "receipt_errors"),
+    ] {
+        let (mock, output) = run(case);
+        assert!(!output.status.success(), "{case:?}: {output:?}");
+        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(summary["txs_submitted"], 1, "{summary}");
+        assert_eq!(summary["txs_executed"], 0, "{summary}");
+        assert_eq!(summary["funding_txs"], 0, "{summary}");
+        assert_eq!(summary[counter], 1, "{summary}");
+        let sent = *mock.sent.unwrap().tx_hash();
+        assert!(!mock.receipts.is_empty());
+        assert!(mock.receipts.iter().all(|hash| *hash == sent));
+    }
+}

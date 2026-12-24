@@ -325,10 +325,13 @@ fn bundle_signing_digest(tx_id: &[u8; 32], lane: LaneKey, symbols: &[(u32, Vec<u
     h.finalize().into()
 }
 
+pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
+    BUNDLE_HEADER_OVERHEAD + rows * (SYMBOL_META_OVERHEAD + usize::from(symbol_len))
+}
+
 impl Bundle {
-    pub(crate) fn encoded_len(&self) -> usize {
-        BUNDLE_HEADER_OVERHEAD
-            + self.symbols.len() * (SYMBOL_META_OVERHEAD + usize::from(self.header.pre.symbol_len))
+    fn encoded_len(&self) -> usize {
+        bundle_len(self.header.pre.symbol_len, self.symbols.len())
     }
 
     /// Serializes the bundle into wire bytes prefixed by [`BUNDLE_TYPE_BYTE`].
@@ -509,6 +512,45 @@ pub fn build_bundles(
     build_bundles_from(sk, params, payload, 1)
 }
 
+pub(crate) fn checked_pre_header(
+    params: &SendParams<'_>,
+    sender: [u8; 32],
+    payload_len: usize,
+) -> Result<PreHeader, BundleError> {
+    let payload_len =
+        u32::try_from(payload_len).map_err(|_| BundleError::InvalidPayloadLen(u32::MAX))?;
+    if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
+        return Err(BundleError::InvalidPayloadLen(payload_len));
+    }
+    if params.symbol_len < MIN_SYMBOL_LEN {
+        return Err(BundleError::InvalidSymbolLen);
+    }
+    if params.symbols_per_lane == 0 || params.symbols_per_lane > MAX_SYMBOLS_PER_BUNDLE {
+        return Err(BundleError::TooManySymbols(params.symbols_per_lane));
+    }
+
+    let encoded_len = bundle_len(params.symbol_len, params.symbols_per_lane);
+    if encoded_len > MAX_BUNDLE_LEN {
+        return Err(BundleError::OversizedBundle);
+    }
+    check_reservation(params.gas_limit, encoded_len)?;
+
+    let pre = PreHeader {
+        variant: params.variant,
+        sender,
+        nonce: params.nonce,
+        expiry: params.expiry,
+        fee_per_byte: params.fee_per_byte,
+        gas_limit: params.gas_limit,
+        bounty: params.bounty,
+        payload_len,
+        symbol_len: params.symbol_len,
+        decode_threshold: params.decode_threshold,
+    };
+    // Keep sender and receiver acceptance criteria identical.
+    PreHeader::decode(&pre.encode())
+}
+
 /// Encodes `payload` into one addressed [`Bundle`] per lane in `params.lanes`
 /// with disjoint symbol indices starting at `first_symbol_index` (>= 1). Used
 /// by multi-slot repair rounds (e.g. the adaptive sender ratchet) so later
@@ -522,42 +564,10 @@ pub fn build_bundles_from(
     if first_symbol_index == 0 {
         return Err(BundleError::Codec(CodecError::InvalidSymbolIndex(0)));
     }
-    let payload_len =
-        u32::try_from(payload.len()).map_err(|_| BundleError::InvalidPayloadLen(u32::MAX))?;
-    if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
-        return Err(BundleError::InvalidPayloadLen(payload_len));
-    }
-    if params.symbol_len < MIN_SYMBOL_LEN {
-        return Err(BundleError::InvalidSymbolLen);
-    }
-    if params.symbols_per_lane == 0 || params.symbols_per_lane > MAX_SYMBOLS_PER_BUNDLE {
-        return Err(BundleError::TooManySymbols(params.symbols_per_lane));
-    }
-
-    let width = SYMBOL_META_OVERHEAD + usize::from(params.symbol_len);
-    let encoded_len = BUNDLE_HEADER_OVERHEAD + params.symbols_per_lane * width;
-    if encoded_len > MAX_BUNDLE_LEN {
-        return Err(BundleError::OversizedBundle);
-    }
-    check_reservation(params.gas_limit, encoded_len)?;
+    let pre = checked_pre_header(params, sk.verifying_key().to_bytes(), payload.len())?;
     let mut msg = Vec::with_capacity(SIGMA_LEN + payload.len());
     msg.extend_from_slice(&params.sigma);
     msg.extend_from_slice(payload);
-
-    let pre = PreHeader {
-        variant: params.variant,
-        sender: sk.verifying_key().to_bytes(),
-        nonce: params.nonce,
-        expiry: params.expiry,
-        fee_per_byte: params.fee_per_byte,
-        gas_limit: params.gas_limit,
-        bounty: params.bounty,
-        payload_len,
-        symbol_len: params.symbol_len,
-        decode_threshold: params.decode_threshold,
-    };
-    // Keep sender and receiver acceptance criteria identical.
-    PreHeader::decode(&pre.encode())?;
     let commitment = commit(&params.sigma, payload);
     let tx_id = compute_tx_id(&pre, &commitment);
     let header_sig = sk.sign(&tx_id).to_bytes();

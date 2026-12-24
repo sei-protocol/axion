@@ -1,6 +1,10 @@
 //! CLI load generator for Sedna vs plain Giga A/B benchmarks.
 
+mod rpc;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use alloy_consensus::{SignableTransaction, TxEip1559};
@@ -8,11 +12,12 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, U256};
 use axion_sedna::{LaneKey, Variant, MAX_EXPIRY_WINDOW};
 use axion_sednaload::client::{
-    block_number_rpc, build_rpc_client, derive_sigma, send_plain_tx_pooled, LaneEndpoint,
-    SednaClient, SednaPlanConfig,
+    build_rpc_client, derive_sigma, gas_price_rpc, LaneEndpoint, PreparedRound, SednaClient,
+    SednaPlanConfig,
 };
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::SigningKey as EdSigningKey;
+use jsonrpsee::http_client::HttpClient;
 use k256::ecdsa::SigningKey as SecpSigningKey;
 use serde::Serialize;
 
@@ -70,9 +75,21 @@ struct Args {
     #[arg(long, default_value_t = 1328)]
     chain_id: u64,
 
-    /// Starting EVM nonce for the generated sender key.
+    /// Require this starting nonce. Defaults to the pending nonce on the first endpoint.
+    #[arg(long)]
+    start_nonce: Option<u64>,
+
+    /// Pay Sedna deposit shortfalls from a separate devnet key. Surplus is unrecoverable.
+    #[arg(long)]
+    funding_seed: Option<u8>,
+
+    /// Fixed Sedna bid (wei per wire byte). Zero quotes from eth_gasPrice.
     #[arg(long, default_value_t = 0)]
-    start_nonce: u64,
+    fee_per_byte: u64,
+
+    /// Maximum wait for each batch of funding or payload receipts.
+    #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..))]
+    receipt_timeout_ms: u64,
 
     /// Gas limit per EVM transaction (and Sedna reservation).
     #[arg(long, default_value_t = 100_000)]
@@ -86,214 +103,43 @@ struct Args {
     #[arg(long, default_value_t = 32)]
     expiry_window: u64,
 
-    /// Consecutive misses before the adaptive ratchet excludes a lane.
-    #[arg(long, default_value_t = 3)]
-    max_misses: u32,
+    /// Optionally exclude lanes after this many consecutive RPC failures.
+    #[arg(long)]
+    max_misses: Option<u32>,
 
-    /// Seed byte for deterministic sender keys and ratchet sampling.
-    #[arg(long, default_value_t = 1)]
-    seed: u8,
+    /// Devnet sender seed bytes. Use distinct funded senders for parallel payloads.
+    #[arg(long = "seed", default_value = "1", value_delimiter = ',')]
+    seeds: Vec<u8>,
 
     /// Emit JSON summary instead of human-readable text.
     #[arg(long)]
     json: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct Summary {
     mode: &'static str,
     txs_requested: usize,
     txs_attempted: usize,
     txs_submitted: usize,
+    txs_executed: usize,
+    txs_reverted: usize,
+    txs_timed_out: usize,
+    receipt_errors: usize,
+    funding_txs: usize,
+    funding_wei: u128,
+    funding_wire_bytes: usize,
     bundles_sent: usize,
     bundles_accepted: usize,
     bundles_failed: usize,
     total_wire_bytes: usize,
     excluded_lanes: usize,
     elapsed_ms: u128,
+    submission_ms: u128,
     submission_tps: f64,
+    execution_tps: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_reason: Option<String>,
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
-    let endpoints = load_endpoints(&args)?;
-    if endpoints.is_empty() {
-        return Err("at least one --lane or --lanes-file endpoint is required".into());
-    }
-    if args.expiry_window == 0 || args.expiry_window > MAX_EXPIRY_WINDOW {
-        return Err(format!(
-            "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}, got {}",
-            args.expiry_window
-        )
-        .into());
-    }
-
-    let evm_sk = SecpSigningKey::from_slice(&[args.seed.max(1); 32])?;
-    let sedna_sk = EdSigningKey::from_bytes(&[args.seed.max(1); 32]);
-    let timeout = Duration::from_secs(5);
-
-    let mut txs_attempted = 0usize;
-    let mut txs_submitted = 0usize;
-    let mut bundles_sent = 0usize;
-    let mut bundles_accepted = 0usize;
-    let mut bundles_failed = 0usize;
-    let mut total_wire_bytes = 0usize;
-    let mut excluded_lanes = 0usize;
-    let mut stop_reason: Option<String> = None;
-
-    let start = match args.mode {
-        Mode::Plain => {
-            let clients: Vec<_> = endpoints
-                .iter()
-                .map(|ep| build_rpc_client(&ep.rpc_url, timeout))
-                .collect::<Result<_, _>>()?;
-            let start = Instant::now();
-            for i in 0..args.count {
-                txs_attempted += 1;
-                let raw = sign_eip1559(
-                    &evm_sk,
-                    args.chain_id,
-                    args.start_nonce + i as u64,
-                    args.gas_limit,
-                    args.payload_bytes,
-                );
-                total_wire_bytes = total_wire_bytes.saturating_add(raw.len());
-                bundles_sent += 1;
-                match send_plain_tx_pooled(&clients[i % clients.len()], &raw).await {
-                    Ok(_) => {
-                        txs_submitted += 1;
-                        bundles_accepted += 1;
-                    }
-                    Err(_) => bundles_failed += 1,
-                }
-            }
-            start
-        }
-        Mode::Sedna => {
-            let head_url = endpoints[0].rpc_url.clone();
-            let mut head = block_number_rpc(&head_url, timeout).await?;
-            let mut last_head_refresh = Instant::now();
-            let head_refresh_interval = if args.expiry_window <= 4 {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(2)
-            };
-            let variant = match args.variant {
-                CodecChoice::Rateless => Variant::Rateless,
-                CodecChoice::Mds => Variant::Mds,
-            };
-            let cfg = SednaPlanConfig {
-                variant,
-                epsilon: args.epsilon,
-                gas_limit: args.gas_limit,
-                bounty: args.bounty,
-                expiry_window: args.expiry_window,
-                max_misses: args.max_misses,
-                ..Default::default()
-            };
-            let mut client = SednaClient::new(endpoints, [args.seed; 32], cfg)?;
-            let initial_committee = client.eligible_count();
-            let byz = args
-                .byzantine
-                .unwrap_or_else(|| initial_committee.saturating_sub(1) / 3);
-            let start = Instant::now();
-
-            for i in 0..args.count {
-                if i > 0 && last_head_refresh.elapsed() >= head_refresh_interval {
-                    match block_number_rpc(&head_url, timeout).await {
-                        Ok(latest) => {
-                            head = head.max(latest);
-                            last_head_refresh = Instant::now();
-                        }
-                        Err(err) => {
-                            stop_reason = Some(format!("head refresh failed: {err}"));
-                            break;
-                        }
-                    }
-                }
-                let expiry = head.saturating_add(args.expiry_window);
-                let nonce = args.start_nonce + i as u64;
-                let raw = sign_eip1559(
-                    &evm_sk,
-                    args.chain_id,
-                    nonce,
-                    args.gas_limit,
-                    args.payload_bytes,
-                );
-                let n = client.eligible_count();
-                let Some(plan) = client.plan_for_payload(raw.len(), byz) else {
-                    stop_reason = Some(format!(
-                        "no certified plan for {n} eligible lanes (byzantine={byz})"
-                    ));
-                    break;
-                };
-                txs_attempted += 1;
-                let sigma = derive_sigma(&sedna_sk, nonce, &raw);
-                let report = client
-                    .disseminate_round(&sedna_sk, &raw, nonce, expiry, sigma, &plan, 1)
-                    .await?;
-                bundles_sent += report.contacted.len();
-                bundles_accepted += report.accepted.len();
-                bundles_failed += report.failed.len();
-                total_wire_bytes = total_wire_bytes.saturating_add(report.total_wire_bytes);
-                if report.accepted.len() * plan.symbols_per_lane
-                    >= usize::from(plan.decode_threshold)
-                {
-                    txs_submitted += 1;
-                }
-                let newly = client.observe_report(&report);
-                excluded_lanes += newly.len();
-            }
-            start
-        }
-    };
-
-    let elapsed = start.elapsed();
-    let secs = elapsed.as_secs_f64().max(1e-9);
-    let summary = Summary {
-        mode: match args.mode {
-            Mode::Sedna => "sedna",
-            Mode::Plain => "plain",
-        },
-        txs_requested: args.count,
-        txs_attempted,
-        txs_submitted,
-        bundles_sent,
-        bundles_accepted,
-        bundles_failed,
-        total_wire_bytes,
-        excluded_lanes,
-        elapsed_ms: elapsed.as_millis(),
-        submission_tps: txs_submitted as f64 / secs,
-        stop_reason,
-    };
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        print!(
-            "mode={} txs={}/{}/{} bundles={}/{} (failed={}) wire={} B excluded={} elapsed={}ms submission_tps={:.1}",
-            summary.mode,
-            summary.txs_submitted,
-            summary.txs_attempted,
-            summary.txs_requested,
-            summary.bundles_accepted,
-            summary.bundles_sent,
-            summary.bundles_failed,
-            summary.total_wire_bytes,
-            summary.excluded_lanes,
-            summary.elapsed_ms,
-            summary.submission_tps
-        );
-        if let Some(reason) = &summary.stop_reason {
-            print!(" stop_reason=\"{reason}\"");
-        }
-        println!();
-    }
-    Ok(())
 }
 
 fn load_endpoints(args: &Args) -> Result<Vec<LaneEndpoint>, String> {
@@ -321,26 +167,389 @@ fn load_endpoints(args: &Args) -> Result<Vec<LaneEndpoint>, String> {
     Ok(out)
 }
 
-fn sign_eip1559(
-    sk: &SecpSigningKey,
+struct Account {
     chain_id: u64,
-    nonce: u64,
-    gas_limit: u64,
-    calldata_len: usize,
-) -> Vec<u8> {
-    let tx = TxEip1559 {
-        chain_id,
-        nonce,
-        gas_limit,
-        max_fee_per_gas: 2_000_000_000,
-        max_priority_fee_per_gas: 1_000_000_000,
-        to: TxKind::Call(Address::repeat_byte(0xab)),
-        value: U256::from(1),
-        input: Bytes::from(vec![0x42u8; calldata_len]),
-        ..Default::default()
+    key: SecpSigningKey,
+    address: Address,
+}
+
+impl Account {
+    fn new(seed: u8, chain_id: u64) -> Result<Self, String> {
+        let key = SecpSigningKey::from_slice(&[seed.max(1); 32]).map_err(|e| e.to_string())?;
+        Ok(Self {
+            chain_id,
+            address: Address::from_private_key(&key),
+            key,
+        })
+    }
+
+    fn sign(
+        &self,
+        nonce: u64,
+        price: u128,
+        gas_limit: u64,
+        to: Address,
+        value: u128,
+        input: Bytes,
+    ) -> Vec<u8> {
+        let tx = TxEip1559 {
+            chain_id: self.chain_id,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: price,
+            max_priority_fee_per_gas: 1_000_000_000.min(price),
+            to: TxKind::Call(to),
+            value: U256::from(value),
+            input,
+            ..Default::default()
+        };
+        let hash = keccak256(tx.encoded_for_signing());
+        let (sig, rec) = self.key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+        tx.into_signed(Signature::from_signature_and_parity(sig, rec.is_y_odd()))
+            .encoded_2718()
+    }
+}
+
+struct Payload {
+    raw: Vec<u8>,
+    round: Option<PreparedRound>,
+}
+
+struct Benchmark<'a> {
+    args: &'a Args,
+    lanes: BTreeMap<LaneKey, HttpClient>,
+    observer: HttpClient,
+    sponsor: Option<Account>,
+    receipt_timeout: Duration,
+    submission_time: Duration,
+    summary: Summary,
+}
+
+impl Benchmark<'_> {
+    async fn fund(&mut self, batch: &[Payload], expiry: u64, price: u128) -> Result<(), String> {
+        let mut transfers = Vec::new();
+        let mut total = U256::ZERO;
+        for round in batch.iter().filter_map(|tx| tx.round.as_ref()) {
+            let (payer, amount) = round.deposit(self.args.chain_id);
+            let payer = Address::from(payer);
+            let balance = rpc::balance(&self.observer, payer)
+                .await?
+                .saturating_to::<u128>();
+            if balance < amount {
+                let shortfall = amount - balance;
+                if self.args.expiry_window < 2 {
+                    return Err("funding and inclusion need at least two roads".into());
+                }
+                if self.sponsor.is_none() {
+                    return Err(format!("Sedna deposit {payer:#x} needs {shortfall} more wei. Supply --funding-seed for a separate funded devnet account"));
+                }
+                transfers.push((payer, shortfall));
+                total += U256::from(shortfall) + U256::from(price) * U256::from(21_000);
+            }
+        }
+        if let Some(sponsor) = self.sponsor.as_ref().filter(|_| !transfers.is_empty()) {
+            if rpc::balance(&self.observer, sponsor.address).await? < total {
+                return Err(format!(
+                    "funding account {:#x} needs {total} wei for this batch",
+                    sponsor.address
+                ));
+            }
+            let start = rpc::nonce(&self.observer, sponsor.address).await?;
+            let mut hashes = Vec::new();
+            for (i, (payer, amount)) in transfers.into_iter().enumerate() {
+                let nonce = start
+                    .checked_add(i as u64)
+                    .ok_or("funding nonce overflow")?;
+                let raw = sponsor.sign(nonce, price, 21_000, payer, amount, Bytes::new());
+                hashes.push(
+                    rpc::send(&self.observer, &raw)
+                        .await
+                        .map_err(|e| format!("deposit rejected ({e})"))?,
+                );
+                self.summary.funding_txs += 1;
+                self.summary.funding_wei += amount;
+                self.summary.funding_wire_bytes += raw.len();
+            }
+            if let Some(err) = rpc::receipts(&self.observer, hashes, self.receipt_timeout)
+                .await
+                .failure
+            {
+                return Err(format!("deposit failed ({err})"));
+            }
+        }
+
+        // Admission reads the applied parent separately at every validator.
+        tokio::time::timeout(self.receipt_timeout, async {
+            for round in batch.iter().filter_map(|tx| tx.round.as_ref()) {
+                let (payer, amount) = round.deposit(self.args.chain_id);
+                for lane in round.lanes() {
+                    while rpc::balance(&self.lanes[&lane], Address::from(payer)).await?
+                        < U256::from(amount)
+                    {
+                        tokio::time::sleep(rpc::POLL).await;
+                    }
+                }
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|_| "deposit visibility timeout")??;
+        if rpc::number(&self.observer, "eth_blockNumber").await? >= expiry {
+            return Err(
+                "bundle expired during funding. Increase --expiry-window or use fewer senders"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn run(&mut self, endpoints: Vec<LaneEndpoint>) -> Result<(), String> {
+        let args = self.args;
+        if matches!(args.mode, Mode::Plain) && self.sponsor.is_some() {
+            return Err("--funding-seed only applies to Sedna".into());
+        }
+        if args.count == 0 || args.payload_bytes > axion_sedna::MAX_PAYLOAD_LEN as usize {
+            return Err("invalid transaction count or payload size".into());
+        }
+        let floor = 21_000 + 40 * args.payload_bytes as u64;
+        if args.gas_limit < floor {
+            return Err(format!(
+                "--gas-limit must be at least {floor} for this nonzero calldata"
+            ));
+        }
+        if matches!(args.mode, Mode::Sedna)
+            && !(1..=MAX_EXPIRY_WINDOW).contains(&args.expiry_window)
+        {
+            return Err(format!(
+                "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}"
+            ));
+        }
+        for rpc in self.lanes.values() {
+            if rpc::number(rpc, "eth_chainId").await? != args.chain_id {
+                return Err("lane chain ID does not match --chain-id".into());
+            }
+        }
+        // Independent Sedna IDs can complete out of order. Keep at most one
+        // outstanding nonce per sender, including in the plain control.
+        let mut senders = Vec::new();
+        let mut addresses = BTreeSet::new();
+        for &seed in &args.seeds {
+            let sender = Account::new(seed, args.chain_id)?;
+            if !addresses.insert(sender.address) {
+                return Err("duplicate payload sender".into());
+            }
+            if self
+                .sponsor
+                .as_ref()
+                .is_some_and(|s| s.address == sender.address)
+            {
+                return Err("use a different --funding-seed from --seed".into());
+            }
+            let start = rpc::nonce(&self.observer, sender.address).await?;
+            if args.start_nonce.is_some_and(|requested| requested != start) {
+                return Err(format!(
+                    "expected pending nonce {start} for {:#x}",
+                    sender.address
+                ));
+            }
+            let sk = EdSigningKey::from_bytes(&[seed.max(1); 32]);
+            senders.push((sender, sk, start));
+        }
+        let cfg = SednaPlanConfig {
+            variant: match args.variant {
+                CodecChoice::Rateless => Variant::Rateless,
+                CodecChoice::Mds => Variant::Mds,
+            },
+            epsilon: args.epsilon,
+            gas_limit: args.gas_limit,
+            bounty: args.bounty,
+            fee_per_byte: args.fee_per_byte,
+            expiry_window: args.expiry_window,
+            max_misses: args.max_misses.unwrap_or(3),
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(endpoints, [args.seeds[0]; 32], cfg)?;
+        let byz = args.byzantine.unwrap_or((client.eligible_count() - 1) / 3);
+        let calldata = Bytes::from(vec![0x42; args.payload_bytes]);
+        let batch_size = senders.len();
+        for offset in (0..args.count).step_by(batch_size) {
+            let len = (args.count - offset).min(batch_size);
+            let quote = gas_price_rpc(&self.observer).await?;
+            let price = quote.max(2_000_000_000);
+            let cost = U256::from(price) * U256::from(args.gas_limit) + U256::from(1);
+            for (sender, _, _) in &senders[..len] {
+                if rpc::balance(&self.observer, sender.address).await? < cost {
+                    return Err(format!(
+                        "sender {:#x} needs {cost} wei for this batch",
+                        sender.address
+                    ));
+                }
+            }
+            let expiry = rpc::number(&self.observer, "eth_blockNumber")
+                .await?
+                .saturating_add(args.expiry_window);
+            let mut batch = Vec::with_capacity(len);
+            for (sender, sk, next) in &mut senders[..len] {
+                let nonce = *next;
+                *next = nonce.checked_add(1).ok_or("payload nonce overflow")?;
+                let raw = sender.sign(
+                    nonce,
+                    price,
+                    args.gas_limit,
+                    Address::repeat_byte(0xab),
+                    1,
+                    calldata.clone(),
+                );
+                let round = match args.mode {
+                    Mode::Plain => None,
+                    Mode::Sedna => {
+                        let plan = client.plan_for_payload(raw.len(), byz).ok_or_else(|| {
+                            format!(
+                                "no certified plan for {} eligible lanes (byzantine={byz})",
+                                client.eligible_count()
+                            )
+                        })?;
+                        let sigma = derive_sigma(sk, nonce, &raw);
+                        Some(
+                            client
+                                .prepare_round(sk, &raw, nonce, expiry, sigma, &plan, 1, quote)?,
+                        )
+                    }
+                };
+                batch.push(Payload { raw, round });
+            }
+            if matches!(args.mode, Mode::Sedna) {
+                self.fund(&batch, expiry, price).await?;
+            }
+            self.submit(&mut client, batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn submit(
+        &mut self,
+        client: &mut SednaClient,
+        batch: Vec<Payload>,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+        let mut hashes = Vec::with_capacity(batch.len());
+        let mut failure = None;
+        let stats = &mut self.summary;
+        for Payload { raw, round } in batch {
+            stats.txs_attempted += 1;
+            // A response can be lost after acceptance. Observe the local hash
+            // even when an RPC acknowledgement is missing or malformed.
+            hashes.push(keccak256(&raw));
+            if let Some(round) = round {
+                let report = client.submit_round(round).await?;
+                stats.bundles_sent += report.contacted.len();
+                stats.bundles_accepted += report.accepted.len();
+                stats.bundles_failed += report.failed.len();
+                stats.total_wire_bytes += report.total_wire_bytes;
+                if self.args.max_misses.is_some() {
+                    stats.excluded_lanes += client.observe_report(&report).len();
+                }
+                let offered = &report.issued[0];
+                if report.accepted.len() * offered.symbols.len()
+                    < usize::from(offered.header.pre.decode_threshold)
+                {
+                    let cause = report
+                        .failed
+                        .first()
+                        .map(|(_, e)| e.as_str())
+                        .unwrap_or("too few symbols");
+                    failure = Some(format!("below Sedna submission threshold ({cause})"));
+                    break;
+                }
+            } else {
+                // Keep consecutive nonces in a single validator's local mempool.
+                stats.total_wire_bytes += raw.len();
+                stats.bundles_sent += 1;
+                match rpc::send(&self.observer, &raw).await {
+                    Ok(_) => stats.bundles_accepted += 1,
+                    Err(err) => {
+                        stats.bundles_failed += 1;
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            stats.txs_submitted += 1;
+        }
+        self.submission_time += start.elapsed();
+        let receipts = rpc::receipts(&self.observer, hashes, self.receipt_timeout).await;
+        stats.txs_executed += receipts.succeeded;
+        stats.txs_reverted += receipts.reverted;
+        stats.txs_timed_out += receipts.timed_out;
+        stats.receipt_errors += receipts.errors;
+        if let Some(err) = failure.or(receipts.failure) {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let endpoints = load_endpoints(&args)?;
+    let mut lanes = BTreeMap::new();
+    for ep in &endpoints {
+        let rpc = build_rpc_client(&ep.rpc_url, Duration::from_secs(5))?;
+        if lanes.insert(ep.lane, rpc).is_some() {
+            return Err("duplicate lane key".into());
+        }
+    }
+    let first = endpoints
+        .first()
+        .ok_or("at least one --lane or --lanes-file endpoint is required")?;
+    let mut benchmark = Benchmark {
+        args: &args,
+        observer: lanes[&first.lane].clone(),
+        lanes,
+        sponsor: args
+            .funding_seed
+            .map(|seed| Account::new(seed, args.chain_id))
+            .transpose()?,
+        receipt_timeout: Duration::from_millis(args.receipt_timeout_ms),
+        submission_time: Duration::ZERO,
+        summary: Summary {
+            mode: match args.mode {
+                Mode::Sedna => "sedna",
+                Mode::Plain => "plain",
+            },
+            txs_requested: args.count,
+            ..Default::default()
+        },
     };
-    let hash = keccak256(tx.encoded_for_signing());
-    let (sig, rec) = sk.sign_prehash_recoverable(hash.as_slice()).unwrap();
-    let alloy_sig = Signature::from_signature_and_parity(sig, rec.is_y_odd());
-    tx.into_signed(alloy_sig).encoded_2718()
+    let start = Instant::now();
+    let result = benchmark.run(endpoints).await;
+    let elapsed = start.elapsed();
+    let mut summary = benchmark.summary;
+    summary.stop_reason = result.err();
+    summary.elapsed_ms = elapsed.as_millis();
+    summary.submission_ms = benchmark.submission_time.as_millis();
+    summary.submission_tps =
+        summary.txs_submitted as f64 / benchmark.submission_time.as_secs_f64().max(1e-9);
+    summary.execution_tps = summary.txs_executed as f64 / elapsed.as_secs_f64().max(1e-9);
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("mode={} executed={}/{} submitted={} attempted={} reverted={} timed_out={} receipt_errors={} bundles={}/{} wire={}B funding_txs={} funding_wei={} elapsed={}ms submission_tps={:.1} execution_tps={:.1}",
+            summary.mode, summary.txs_executed, summary.txs_requested, summary.txs_submitted, summary.txs_attempted,
+            summary.txs_reverted, summary.txs_timed_out, summary.receipt_errors, summary.bundles_accepted, summary.bundles_sent,
+            summary.total_wire_bytes, summary.funding_txs, summary.funding_wei, summary.elapsed_ms,
+            summary.submission_tps, summary.execution_tps);
+        if let Some(reason) = &summary.stop_reason {
+            eprintln!("stopped: {reason}");
+        }
+    }
+    Ok(
+        if summary.stop_reason.is_none() && summary.txs_executed == summary.txs_requested {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
+    )
 }

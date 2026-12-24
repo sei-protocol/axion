@@ -1,7 +1,8 @@
 //! Fee quotes for canonical Sedna bundles. Only verified bundles can be charged.
 use sha2::{Digest, Sha256};
 
-use crate::Bundle;
+use crate::bundle::{bundle_len, checked_pre_header};
+use crate::{Bundle, PreHeader, SendParams};
 
 /// Minimum bid in wei per wire byte. The road's base fee also prices the
 /// reservation, bandwidth and elimination work, even for an incomplete ID.
@@ -30,17 +31,33 @@ pub fn fee_address(chain_id: u64, tx_id: &[u8; 32]) -> [u8; 20] {
     hash[12..].try_into().unwrap()
 }
 
+/// Wire bytes and minimum total charge for one addressed bundle.
+fn fee_floor(pre: &PreHeader, rows: usize, base_fee: u128) -> Option<(u128, u128)> {
+    let bytes = bundle_len(pre.symbol_len, rows) as u128;
+    let ops = u128::from(pre.decode_ops(rows));
+    let units = bytes * WIRE_GAS_PER_BYTE + ops.div_ceil(OPS_PER_GAS) + u128::from(pre.gas_limit);
+    Some((bytes, base_fee.max(1).checked_mul(units)?))
+}
+
+impl SendParams<'_> {
+    /// Least whole wei per byte covering one bundle at `base_fee`, before signing.
+    /// Returns None for invalid dimensions or a bid that cannot fit on the wire.
+    pub fn minimum_fee_per_byte(&self, payload_len: usize, base_fee: u128) -> Option<u64> {
+        // Only the dimensions and gas reservation affect the price.
+        let pre = checked_pre_header(self, [0; 32], payload_len).ok()?;
+        let (bytes, floor) = fee_floor(&pre, self.symbols_per_lane, base_fee)?;
+        let bid = u64::try_from(floor.div_ceil(bytes)).ok()?;
+        Some(bid.max(MIN_FEE_PER_BYTE))
+    }
+}
+
 impl Bundle {
     /// Charge in wei, or None if the bid does not cover these resources.
     /// This is separate from EVM execution. Call after wire validation.
     pub fn fee(&self, base_fee: u128) -> Option<u128> {
-        let bytes = self.encoded_len() as u128;
         let pre = &self.header.pre;
+        let (bytes, floor) = fee_floor(pre, self.symbols.len(), base_fee)?;
         let bid = u128::from(pre.fee_per_byte) * bytes;
-        let ops = u128::from(pre.decode_ops(self.symbols.len()));
-        let units =
-            bytes * WIRE_GAS_PER_BYTE + ops.div_ceil(OPS_PER_GAS) + u128::from(pre.gas_limit);
-        let floor = base_fee.max(1).checked_mul(units)?;
         (pre.fee_per_byte >= MIN_FEE_PER_BYTE && bid >= floor).then_some(bid)
     }
 }
@@ -48,12 +65,12 @@ impl Bundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build_bundles, SendParams, Variant};
+    use crate::{build_bundles, Variant};
     use ed25519_dalek::SigningKey;
 
     #[test]
     fn deposit_and_bid_are_specific_to_work_and_network() {
-        let params = SendParams {
+        let mut params = SendParams {
             variant: Variant::Mds,
             nonce: 1,
             expiry: 10,
@@ -74,5 +91,16 @@ mod tests {
         assert_eq!(bundle.fee(1), Some(bundle.encode().len() as u128 * 100));
         assert_eq!(bundle.fee(2), None);
         assert_eq!(bundle.fee(u128::MAX), None);
+
+        let base = 1_100_000_000;
+        let minimum = params.minimum_fee_per_byte(1, base).unwrap();
+        for bid in [minimum, minimum - 1] {
+            params.fee_per_byte = bid;
+            let (_, signed) =
+                build_bundles(&SigningKey::from_bytes(&[1; 32]), &params, &[2]).unwrap();
+            assert_eq!(signed[0].fee(base).is_some(), bid == minimum);
+        }
+        assert_eq!(params.minimum_fee_per_byte(1, u128::from(u64::MAX)), None);
+        assert_eq!(params.minimum_fee_per_byte(1, u128::MAX), None);
     }
 }

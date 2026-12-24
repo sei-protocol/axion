@@ -27,6 +27,7 @@ pub struct LaneEndpoint {
 pub struct SednaPlanConfig {
     pub variant: Variant,
     pub epsilon: f64,
+    /// Fixed bid in wei per wire byte, or zero to quote at the observer gas price.
     pub fee_per_byte: u64,
     pub gas_limit: u64,
     pub bounty: u64,
@@ -46,7 +47,7 @@ impl Default for SednaPlanConfig {
         Self {
             variant: Variant::Rateless,
             epsilon: 1e-4,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             expiry_window: 32,
@@ -68,6 +69,27 @@ pub struct RoundPlan {
     pub symbol_len: u16,
     pub decode_threshold: u16,
     pub total_bytes: usize,
+}
+
+/// The bid, expiry and signed payload fix the deposit address. Keep these
+/// exact bundles intact while the funding transaction executes.
+pub struct PreparedRound {
+    tx_id: [u8; 32],
+    bundles: Vec<Bundle>,
+    deposit: u128,
+}
+
+impl PreparedRound {
+    pub fn deposit(&self, chain_id: u64) -> ([u8; 20], u128) {
+        (
+            axion_sedna::fee_address(chain_id, &self.tx_id),
+            self.deposit,
+        )
+    }
+
+    pub fn lanes(&self) -> impl Iterator<Item = LaneKey> + '_ {
+        self.bundles.iter().map(|bundle| bundle.lane)
+    }
 }
 
 /// Result of fanning out one round of Sedna bundles to `m` validator lanes.
@@ -192,8 +214,42 @@ impl SednaClient {
         plan: &RoundPlan,
         first_symbol_index: u32,
     ) -> Result<RoundReport, String> {
+        let gas_price = self.gas_price().await?;
+        let prepared = self.prepare_round(
+            sk,
+            payload,
+            nonce,
+            expiry,
+            sigma,
+            plan,
+            first_symbol_index,
+            gas_price,
+        )?;
+        self.submit_round(prepared).await
+    }
+
+    async fn gas_price(&self) -> Result<u128, String> {
+        gas_price_rpc(self.endpoints.values().next().ok_or("no lane endpoints")?).await
+    }
+
+    /// Sample, quote and sign exactly once, before transferring any funds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_round(
+        &mut self,
+        sk: &SigningKey,
+        payload: &[u8],
+        nonce: u64,
+        expiry: u64,
+        sigma: [u8; SIGMA_LEN],
+        plan: &RoundPlan,
+        first_symbol_index: u32,
+        gas_price: u128,
+    ) -> Result<PreparedRound, String> {
         let lanes = self.ratchet.sample_lanes(plan.lanes);
-        let params = SendParams {
+        if lanes.is_empty() {
+            return Err("no eligible lanes".into());
+        }
+        let mut params = SendParams {
             variant: plan.variant,
             nonce,
             expiry,
@@ -206,9 +262,33 @@ impl SednaClient {
             lanes: &lanes,
             sigma,
         };
+        let minimum = params
+            .minimum_fee_per_byte(payload.len(), gas_price)
+            .ok_or("Sedna bid does not fit in u64")?;
+        if params.fee_per_byte == 0 {
+            params.fee_per_byte = minimum;
+        } else if params.fee_per_byte < minimum {
+            return Err(format!(
+                "Sedna bid below quoted minimum of {minimum} wei per byte"
+            ));
+        }
         let (tx_id, bundles) = build_bundles_from(sk, &params, payload, first_symbol_index)
             .map_err(|e| format!("build_bundles_from failed: {e}"))?;
 
+        let deposit = bundles
+            .iter()
+            .try_fold(0u128, |sum, b| sum.checked_add(b.fee(gas_price)?))
+            .ok_or("invalid or overflowing Sedna deposit")?;
+        Ok(PreparedRound {
+            tx_id,
+            bundles,
+            deposit,
+        })
+    }
+
+    /// Submit a previously funded round without sampling or signing again.
+    pub async fn submit_round(&self, prepared: PreparedRound) -> Result<RoundReport, String> {
+        let PreparedRound { tx_id, bundles, .. } = prepared;
         let contacted: Vec<LaneKey> = bundles.iter().map(|b| b.lane).collect();
         let mut total_wire_bytes = 0usize;
         let mut tasks = JoinSet::new();
@@ -235,7 +315,8 @@ impl SednaClient {
         let mut failed = Vec::new();
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok((lane, Ok(_))) => accepted.push(lane),
+                Ok((lane, Ok(id))) if matches_hash(&id, &tx_id) => accepted.push(lane),
+                Ok((lane, Ok(_))) => failed.push((lane, "unexpected Sedna tx_id".into())),
                 Ok((lane, Err(err))) => failed.push((lane, err)),
                 Err(join_err) => return Err(format!("fanout task panicked: {join_err}")),
             }
@@ -299,6 +380,8 @@ impl SednaClient {
         let mut finalized = false;
         let mut stop_reason = None;
 
+        // A new bid would change the tx_id and strand the first deposit.
+        let gas_price = self.gas_price().await?;
         let total_attempts = 1 + self.config.max_repair_rounds;
         let mut next_j = 1u32;
         for attempt in 0..total_attempts {
@@ -323,10 +406,13 @@ impl SednaClient {
                 ));
                 break;
             }
-            let report = match self
-                .disseminate_round(sk, payload, nonce, expiry, sigma, plan, next_j)
-                .await
-            {
+            let round =
+                self.prepare_round(sk, payload, nonce, expiry, sigma, plan, next_j, gas_price);
+            let result = match round {
+                Ok(prepared) => self.submit_round(prepared).await,
+                Err(err) => Err(err),
+            };
+            let report = match result {
                 Ok(report) => report,
                 Err(err) if attempt > 0 => {
                     stop_reason = Some(err);
@@ -346,8 +432,11 @@ impl SednaClient {
             if let (Some(url), Some(hash)) = (observer_rpc, evm_tx_hash) {
                 tokio::time::sleep(self.config.poll_interval).await;
                 match tx_receipt_status(url, hash, self.config.rpc_timeout).await {
-                    Ok(Some(_)) => {
+                    Ok(Some(success)) => {
                         finalized = true;
+                        if !success {
+                            stop_reason = Some("EVM transaction reverted".into());
+                        }
                         break;
                     }
                     Ok(None) => {}
@@ -437,6 +526,29 @@ pub async fn tx_receipt_status(
     timeout: Duration,
 ) -> Result<Option<bool>, String> {
     let client = build_http(url, timeout)?;
+    receipt_status_pooled(&client, tx_hash).await
+}
+
+fn matches_hash(encoded: &str, hash: &[u8; 32]) -> bool {
+    encoded
+        .strip_prefix("0x")
+        .is_some_and(|s| s.eq_ignore_ascii_case(&hex::encode(hash)))
+}
+
+/// Axion quotes the scheduled admission price with headroom.
+pub async fn gas_price_rpc(client: &HttpClient) -> Result<u128, String> {
+    let price: String = client
+        .request("eth_gasPrice", jsonrpsee::rpc_params![])
+        .await
+        .map_err(|err| err.to_string())?;
+    u128::from_str_radix(price.trim_start_matches("0x"), 16).map_err(|err| err.to_string())
+}
+
+/// A pending receipt is distinct from a revert or a malformed RPC response.
+pub async fn receipt_status_pooled(
+    client: &HttpClient,
+    tx_hash: [u8; 32],
+) -> Result<Option<bool>, String> {
     let hash_hex = format!("0x{}", hex::encode(tx_hash));
     let receipt: Value = client
         .request("eth_getTransactionReceipt", [hash_hex])
@@ -445,11 +557,17 @@ pub async fn tx_receipt_status(
     if receipt.is_null() {
         return Ok(None);
     }
-    let ok = receipt
-        .get("status")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s == "0x1");
-    Ok(Some(ok))
+    if !receipt["transactionHash"]
+        .as_str()
+        .is_some_and(|s| matches_hash(s, &tx_hash))
+    {
+        return Err("receipt transaction hash mismatch".into());
+    }
+    match receipt["status"].as_str() {
+        Some("0x1") => Ok(Some(true)),
+        Some("0x0") => Ok(Some(false)),
+        _ => Err("missing or invalid receipt status".into()),
+    }
 }
 
 fn build_http(url: &str, timeout: Duration) -> Result<HttpClient, String> {
@@ -509,15 +627,17 @@ mod tests {
                 let id = req.get("id").cloned().unwrap_or(Value::from(1));
                 let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                 let reply = match method {
+                    "eth_gasPrice" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}),
                     "eth_getTransactionReceipt" => {
                         if hits_bg.load(Ordering::SeqCst) >= receipt_after_hits {
-                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"status": "0x1"}})
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"transactionHash": req["params"][0], "status": "0x1"}})
                         } else {
                             serde_json::json!({"jsonrpc": "2.0", "id": id, "result": null})
                         }
                     }
                     _ => {
                         hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let mut tx_id = String::new();
                         if let Some(hex_str) = req
                             .get("params")
                             .and_then(|p| p.get(0))
@@ -525,11 +645,12 @@ mod tests {
                         {
                             let raw = hex::decode(hex_str.trim_start_matches("0x")).unwrap();
                             let bundle = Bundle::decode(&raw).unwrap();
+                            tx_id = format!("0x{}", hex::encode(bundle.tx_id));
                             let idxs: Vec<u32> = bundle.symbols.iter().map(|s| s.0).collect();
                             seen_bg.lock().unwrap().push(idxs);
                         }
                         if accept {
-                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x01"})
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": tx_id})
                         } else {
                             serde_json::json!({
                                 "jsonrpc": "2.0",

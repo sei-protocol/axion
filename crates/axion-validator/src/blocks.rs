@@ -148,6 +148,10 @@ impl Blocks {
     /// once [`Blocks::sync`] returns.
     pub fn append(&mut self, key: &[u8; 32], number: u64, block: &SignedBlock) -> Result<()> {
         let log = &mut self.lane(key)?.log;
+        // The WAL needs a successor. Check before a gap clears the lane.
+        if number == u64::MAX {
+            return Err(invalid_data("record index has no successor"));
+        }
         match log.next() {
             Some(n) if number < n => {
                 return Err(Error::new(
@@ -313,6 +317,23 @@ mod tests {
         let (_, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert_eq!(held[0].1.parent(7).unwrap(), Some([7; 32]));
         assert_eq!(held[0].1.parent(8).unwrap(), None);
+    }
+
+    #[test]
+    fn a_block_without_a_successor_leaves_the_lane_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [3; 32];
+        let block = SignedBlock::default();
+        let (mut store, _) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
+        store.append(&key, 0, &block).unwrap();
+        store.sync(&key).unwrap();
+
+        let err = store.append(&key, u64::MAX, &block).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        drop(store);
+
+        let (_, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
+        assert_eq!(held[0].1.blocks, [block]);
     }
 
     #[test]

@@ -434,6 +434,197 @@ fn key_gen_show_pubkey_import_and_cert() {
     }
 }
 
+const REQUEST: &[&str] = &[
+    "key",
+    "cert-request",
+    "--validator-key",
+    "validator.pem",
+    "--genesis",
+    "genesis.json",
+    "--out",
+    "request.json",
+];
+const CERTIFY: &[&str] = &[
+    "key",
+    "cert",
+    "--root-key",
+    "root.pem",
+    "--request",
+    "request.json",
+    "--serial",
+    "2",
+    "--out",
+    "certs.hex",
+];
+const CHECK_SIGNER: &[&str] = &["--home", ".", "config", "validate", "--check-signer"];
+
+#[test]
+fn cert_request_and_single_key_flags_are_exclusive() {
+    for args in [
+        &CERTIFY[..6], // --request without --out
+        &[
+            "key",
+            "cert",
+            "--root-key",
+            "root.pem",
+            "--validator-key",
+            "validator.pem",
+            "--hot-key",
+            "hot.pem",
+            "--out",
+            "certs.hex",
+        ],
+    ] {
+        let out = axion().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+#[cfg(not(feature = "pq"))]
+#[test]
+fn classical_build_refuses_pq_signer_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [REQUEST, CERTIFY, CHECK_SIGNER] {
+        let out = axion().current_dir(dir.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(PQ_ERR));
+    }
+}
+
+#[cfg(feature = "pq")]
+#[test]
+fn offline_hot_certificates_match_the_validator_signer() {
+    use axion_crypto::pem;
+    use axion_p2p::hot::{hot_key, Cert};
+    use axion_pq::{hot::Scheme, root};
+    use serde_json::{json, Value};
+
+    let run = |cwd: &Path, args: &[&str], code: i32| {
+        let out = axion().current_dir(cwd).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+        err
+    };
+    let online = tempfile::tempdir().unwrap();
+    let offline = tempfile::tempdir().unwrap();
+    let home = online.path();
+    let seed = [7; 32];
+    let validator = axion_crypto::ed25519_pubkey_from_seed(&seed);
+    let root = root::Key::from_seed(&[8; 32]);
+    let mut genesis: Value = serde_json::from_str(&minimal_genesis_json(true)).unwrap();
+    genesis["validators"][0]["pq_root_key"] = json!(format!("0x{}", hex::encode(root.public())));
+    genesis["pq"]["consensus_schedule"] = json!([[0, "mldsa44"], [5, "mldsa65"]]);
+    write_file(&home.join("genesis.json"), &genesis.to_string());
+    write_file(&home.join("validator.pem"), &pem::encode_ed25519(&[9; 32]));
+    assert!(run(home, REQUEST, 3).contains("genesis committee"));
+    assert!(!home.join("request.json").exists());
+    write_file(&home.join("validator.pem"), &pem::encode_ed25519(&seed));
+    run(home, REQUEST, 0);
+    run(home, REQUEST, 1); // Refuse to overwrite a previous request.
+
+    // Only the public request crosses to the offline machine.
+    let request = fs::read(home.join("request.json")).unwrap();
+    let doc: Value = serde_json::from_slice(&request).unwrap();
+    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["chain_id"], 713715);
+    assert_eq!(doc["validator"], genesis["validators"][0]["validator_key"]);
+    assert_eq!(
+        doc["root_public_key"],
+        genesis["validators"][0]["pq_root_key"]
+    );
+    let schemes = [Scheme::MlDsa44, Scheme::MlDsa65, Scheme::Shake192f];
+    assert_eq!(doc["keys"].as_array().unwrap().len(), schemes.len());
+    for (i, scheme) in schemes.iter().enumerate() {
+        let pk = hot_key(*scheme, &seed).public();
+        assert_eq!(
+            doc["keys"][i]["public_key"],
+            format!("0x{}", hex::encode(pk))
+        );
+    }
+    let signer = offline.path();
+    let request_path = signer.join("request.json");
+    fs::write(&request_path, &request).unwrap();
+    let install_root = |key: &root::Key| {
+        write_file(
+            &signer.join("root.pem"),
+            &pem::encode_slh_dsa_shake_192f(&key.secret_bytes()),
+        );
+    };
+    install_root(&root::Key::from_seed(&[10; 32]));
+    run(signer, CERTIFY, 3);
+    assert!(!signer.join("certs.hex").exists());
+    install_root(&root);
+
+    for (field, value) in [
+        ("/version", json!(2)),
+        ("/validator", json!("0x01")),
+        ("/keys/0/scheme", json!("unknown")),
+        ("/keys/1/scheme", json!("mldsa44")),
+        ("/keys/1/public_key", json!("0xff")),
+        ("/keys", json!([doc["keys"][0]])),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        write_file(&request_path, &invalid.to_string());
+        run(signer, CERTIFY, 3);
+        assert!(!signer.join("certs.hex").exists());
+    }
+    fs::write(&request_path, request).unwrap();
+    run(signer, CERTIFY, 0);
+    let certs = fs::read_to_string(signer.join("certs.hex")).unwrap();
+    assert_eq!(certs.lines().count(), schemes.len());
+    for (line, scheme) in certs.lines().zip(schemes) {
+        let cert = Cert::decode(&hex::decode(line).unwrap()).unwrap();
+        assert_eq!((cert.scheme, cert.serial), (scheme, 2));
+        assert!(cert.verify(&root.public(), &validator).is_some());
+    }
+
+    write_file(
+        &home.join("axion.toml"),
+        r#"[node]
+role = "validator"
+[validator]
+key = "validator.pem"
+listen = "127.0.0.1:26656"
+addr = "127.0.0.1:26656"
+evm_rpc = "ws://127.0.0.1:8545"
+[pq]
+hot_certs_dir = "certs"
+"#,
+    );
+    fs::create_dir(home.join("certs")).unwrap();
+    let bundle = home.join("certs/validator.hex");
+    // A valid template still needs the mandatory backup before the signer can start.
+    write_file(
+        &bundle,
+        &certs.lines().take(2).collect::<Vec<_>>().join("\n"),
+    );
+    run(home, &["--home", ".", "config", "validate"], 0);
+    assert!(run(home, CHECK_SIGNER, 3).contains("no valid pq_hot_cert"));
+    write_file(&bundle, &certs);
+    let out = axion()
+        .current_dir(home)
+        .arg("--json")
+        .args(CHECK_SIGNER)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["valid"], true);
+    assert_eq!(
+        result["schemes"],
+        json!(["mldsa44", "mldsa65", "shake192f"])
+    );
+
+    // A newer certificate can be authentic but name a key this validator cannot use.
+    let scheme = Scheme::MlDsa65;
+    let other = hot_key(scheme, &[9; 32]).public();
+    let cert = Cert::certify(&root, &validator, scheme, 3, other);
+    write_file(&home.join("certs/new.hex"), &hex::encode(cert.encode()));
+    assert!(run(home, CHECK_SIGNER, 3).contains("does not match certified PQ hot key"));
+    assert!(!home.join("data").exists());
+}
+
 #[test]
 fn init_generates_valid_home_for_all_roles() {
     for role in ["validator", "rpc", "archive"] {

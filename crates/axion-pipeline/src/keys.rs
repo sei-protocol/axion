@@ -11,7 +11,7 @@ use std::path::Path;
 #[cfg(feature = "pq")]
 use axion_giga::genesis::Genesis as NativeGenesis;
 #[cfg(feature = "pq")]
-use axion_p2p::hot::{Cert, Schedule};
+use axion_p2p::hot::{Cert, HotKeys, Schedule};
 use axion_p2p::verify::{Committee, Member};
 #[cfg(feature = "pq")]
 use axion_pq::hot::Scheme;
@@ -158,15 +158,14 @@ pub fn load_hot_certs_dir(dir: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(out)
 }
 
-/// Installs PQ consensus hot keys from a validated native [`NativeGenesis`]
-/// and node-local hot-key certificates (loaded from `axion.toml` / `hot_certs_dir`).
+/// The consensus schedule used for both certificate requests and startup.
 #[cfg(feature = "pq")]
-pub fn install_hot_keys_from_genesis(genesis: &NativeGenesis, hot_certs: &[Vec<u8>]) -> Result<()> {
+pub fn hot_schedule(genesis: &NativeGenesis) -> Result<Option<Schedule>> {
     let Some(pq) = genesis.pq.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     if pq.consensus_schedule.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut entries = Vec::with_capacity(pq.consensus_schedule.len());
     for (epoch, name) in &pq.consensus_schedule {
@@ -181,6 +180,15 @@ pub fn install_hot_keys_from_genesis(genesis: &NativeGenesis, hot_certs: &[Vec<u
             "SHAKE committee messages support at most {limit} validators"
         )));
     }
+    Ok(Some(schedule))
+}
+
+/// Select and validate every member's certified keys without installing them.
+#[cfg(feature = "pq")]
+pub fn resolve_hot_keys(genesis: &NativeGenesis, hot_certs: &[Vec<u8>]) -> Result<Option<HotKeys>> {
+    let Some(schedule) = hot_schedule(genesis)? else {
+        return Ok(None);
+    };
     let certs: Vec<Cert> = hot_certs
         .iter()
         .filter_map(|raw| Cert::decode(raw))
@@ -203,7 +211,17 @@ pub fn install_hot_keys_from_genesis(genesis: &NativeGenesis, hot_certs: &[Vec<u
             keys.push((v.validator_key, hot));
         }
     }
-    axion_p2p::hot::install(genesis.evm_chain_id, schedule, keys).map_err(invalid)
+    let hot = axion_p2p::hot::prepare(genesis.evm_chain_id, schedule, keys).map_err(invalid)?;
+    Ok(Some(hot))
+}
+
+/// Install certified PQ consensus keys for a native genesis.
+#[cfg(feature = "pq")]
+pub fn install_hot_keys_from_genesis(genesis: &NativeGenesis, hot_certs: &[Vec<u8>]) -> Result<()> {
+    if let Some(hot) = resolve_hot_keys(genesis, hot_certs)? {
+        hot.install().map_err(invalid)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "pq")]

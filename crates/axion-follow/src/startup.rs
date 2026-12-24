@@ -127,6 +127,56 @@ struct ChainConfig {
     genesis_time_secs: Option<u64>,
 }
 
+#[cfg(feature = "pq")]
+fn hot_certificates(
+    cfg: &crate::config::ResolvedConfig,
+) -> std::result::Result<Vec<Vec<u8>>, String> {
+    let mut certs = Vec::new();
+    if let Some(pq) = &cfg.pq {
+        for cert in pq.hot_certs.values().flatten() {
+            certs.push(hex::decode(cert).map_err(|e| format!("pq.hot_certs hex decode: {e}"))?);
+        }
+        if let Some(dir) = &pq.hot_certs_dir {
+            let from_dir = axion_pipeline::keys::load_hot_certs_dir(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            certs.extend(from_dir);
+        }
+    }
+    Ok(certs)
+}
+
+/// Check the local signer against genesis without installing keys or opening a store.
+#[cfg(feature = "pq")]
+pub(crate) fn check_signer(
+    cfg: &crate::config::ResolvedConfig,
+) -> std::result::Result<Vec<axion_pq::hot::Scheme>, String> {
+    let validator = cfg
+        .validator
+        .as_ref()
+        .ok_or("--check-signer requires [validator] configuration")?;
+    let genesis = axion_giga::genesis::Genesis::from_path(&cfg.node.genesis)?;
+    let seed = axion_validator::key::load_pem(&validator.key)
+        .map_err(|e| format!("{}: {e}", validator.key.display()))?;
+    let identity = axion_p2p::ed25519::public(&seed);
+    if !genesis
+        .validators
+        .iter()
+        .any(|v| v.validator_key == identity)
+    {
+        return Err(format!(
+            "validator {} is not in the genesis committee",
+            hex::encode(identity)
+        ));
+    }
+    let hot = axion_pipeline::keys::resolve_hot_keys(&genesis, &hot_certificates(cfg)?)
+        .map_err(|e| format!("{}: {e}", cfg.node.genesis.display()))?
+        .ok_or("--check-signer requires PQ consensus in genesis")?;
+    hot.check_signer(&seed).map_err(|scheme| {
+        format!("validator key does not match certified PQ hot key for {scheme:?}")
+    })?;
+    Ok(hot.schedule().required().collect())
+}
+
 fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Result<Config, String> {
     let mut flags = Flags::from_resolved(cfg);
     let genesis_path = &flags.genesis;
@@ -152,25 +202,8 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
 
     let native = axion_giga::genesis::Genesis::from_path(genesis_path)?;
     #[cfg(feature = "pq")]
-    {
-        let mut hot_certs = Vec::new();
-        if let Some(pq) = &cfg.pq {
-            for certs in pq.hot_certs.values() {
-                for cert_hex in certs {
-                    let bytes = hex::decode(cert_hex)
-                        .map_err(|e| format!("pq.hot_certs hex decode: {e}"))?;
-                    hot_certs.push(bytes);
-                }
-            }
-            if let Some(dir) = &pq.hot_certs_dir {
-                let mut from_dir = axion_pipeline::keys::load_hot_certs_dir(dir)
-                    .map_err(|e| format!("{}: {e}", dir.display()))?;
-                hot_certs.append(&mut from_dir);
-            }
-        }
-        axion_pipeline::keys::install_hot_keys_from_genesis(&native, &hot_certs)
-            .map_err(|e| format!("{}: {e}", genesis_path.display()))?;
-    }
+    axion_pipeline::keys::install_hot_keys_from_genesis(&native, &hot_certificates(cfg)?)
+        .map_err(|e| format!("{}: {e}", genesis_path.display()))?;
 
     let names = flags
         .release_names

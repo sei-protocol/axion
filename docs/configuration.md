@@ -21,9 +21,9 @@ Key subcommands:
 
 - `axion node --role validator|rpc|archive` — run the Axion node.
 - `axion dev` — run a single-node devnet without consensus.
-- `axion config show|validate` — inspect or validate effective configuration.
+- `axion config show|validate` — inspect or validate effective configuration. On a PQ validator, `axion config validate --check-signer` also reads native genesis, the validator PEM and the committee certificates to check the local signer before startup. Plain `validate` skips this check.
 - `axion genesis validate|hash` — validate or hash a native `genesis.json`.
-- `axion key gen|show|pubkey|import-seid|cert` — manage PKCS#8 PEM keys (and PQ hot-key certs when built with `--features pq`).
+- `axion key gen|show|pubkey|import-seid|cert-request|cert` — manage PKCS#8 PEM keys and [certify validator hot keys offline](pq-operations.md#certify-the-validators-hot-keys) with `--features pq`.
 - `axion db inspect|prune` — inspect tip/history/disk usage or prune offline history.
 - `axion snapshot inspect|restore|import` — inspect chapter 04 state-sync manifests, restore snapshots, or import FlatKV dumps.
 - `axion status` — probe `/healthz`, `/readyz`, `/metrics`, and optional JSON-RPC.

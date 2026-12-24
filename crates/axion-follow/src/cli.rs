@@ -18,6 +18,9 @@ use crate::config::{
 };
 use crate::key::{import_seid_json, write_pem_0600};
 
+#[cfg(feature = "pq")]
+mod certs;
+
 /// Version string printed by `axion --version`.
 pub fn version_string() -> &'static str {
     const SHA: &str = match option_env!("GIT_SHA") {
@@ -371,7 +374,11 @@ pub enum ConfigCmd {
     /// Print the effective merged configuration (TOML by default, or JSON with --json).
     Show,
     /// Validate axion.toml, environment overrides, and role invariants (exit 3 on error).
-    Validate,
+    Validate {
+        /// Also verify the PQ committee certificates and the local validator signer.
+        #[arg(long)]
+        check_signer: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -443,27 +450,48 @@ pub enum KeyCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Sign a PQ hot-key certificate with the SLH-DSA root key and emit the [pq] TOML snippet.
-    Cert {
-        /// Path to SLH-DSA-SHAKE-192f root private key (PKCS#8 PEM).
+    /// Export the validator's public hot keys for offline certification.
+    CertRequest {
+        /// Ed25519 validator identity PEM on the validator host.
         #[arg(long)]
-        root_key: PathBuf,
-        /// Path to hot private key (ML-DSA-44/65/87 or SLH-DSA-SHAKE-192f PKCS#8 PEM).
-        #[arg(long, conflicts_with_all = ["hot_scheme", "hot_pubkey"])]
-        hot_key: Option<PathBuf>,
-        /// Hot key PQ scheme for offline-root certification (requires --hot-pubkey).
-        #[arg(long, requires = "hot_pubkey", conflicts_with = "hot_key")]
-        hot_scheme: Option<KeyScheme>,
-        /// Hot public key as hex for offline-root certification (requires --hot-scheme).
-        #[arg(long, requires = "hot_scheme", conflicts_with = "hot_key")]
-        hot_pubkey: Option<String>,
-        /// Validator Ed25519 identity: path to PKCS#8 PEM key or 64-char hex public key.
+        validator_key: PathBuf,
+        /// Native genesis.json defining the committee, roots and scheme schedule.
         #[arg(long)]
-        validator_key: String,
-        /// Monotonically increasing certificate serial number.
-        #[arg(long, default_value_t = 1)]
-        serial: u64,
+        genesis: PathBuf,
+        /// New public JSON request file.
+        #[arg(long)]
+        out: PathBuf,
     },
+    /// Certify all keys in a request, or issue one certificate for a supplied key.
+    Cert(CertArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CertArgs {
+    /// Path to SLH-DSA-SHAKE-192f root private key (PKCS#8 PEM).
+    #[arg(long)]
+    root_key: PathBuf,
+    /// Unsigned JSON from key cert-request. Verify it independently before signing. Requires --out.
+    #[arg(long, requires = "out", conflicts_with_all = ["hot_key", "hot_scheme", "hot_pubkey", "validator_key"])]
+    request: Option<PathBuf>,
+    /// With --request, write one hex certificate per line to a new file for hot_certs_dir.
+    #[arg(long, requires = "request", conflicts_with_all = ["hot_key", "hot_scheme", "hot_pubkey", "validator_key"])]
+    out: Option<PathBuf>,
+    /// Single-key mode only. A generated PEM does not replace the validator's derived signer.
+    #[arg(long, conflicts_with_all = ["hot_scheme", "hot_pubkey"])]
+    hot_key: Option<PathBuf>,
+    /// Hot key PQ scheme for offline-root certification (requires --hot-pubkey).
+    #[arg(long, requires = "hot_pubkey", conflicts_with = "hot_key")]
+    hot_scheme: Option<KeyScheme>,
+    /// Hot public key as hex for offline-root certification (requires --hot-scheme).
+    #[arg(long, requires = "hot_scheme", conflicts_with = "hot_key")]
+    hot_pubkey: Option<String>,
+    /// Validator Ed25519 identity: path to PKCS#8 PEM key or 64-char hex public key.
+    #[arg(long, required_unless_present = "request")]
+    validator_key: Option<String>,
+    /// Monotonically increasing certificate serial number.
+    #[arg(long, default_value_t = 1)]
+    serial: u64,
 }
 
 pub(crate) struct CliErr {
@@ -525,8 +553,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                     println!("{rendered}");
                     Ok(ExitCode::SUCCESS)
                 }
-                ConfigCmd::Validate => {
+                ConfigCmd::Validate { check_signer } => {
                     crate::validate_rust_log().map_err(CliErr::config)?;
+                    if check_signer {
+                        #[cfg(not(feature = "pq"))]
+                        return Err(CliErr::pq_unsupported());
+                        #[cfg(feature = "pq")]
+                        return certs::check_signer(&resolved, cli.json);
+                    }
                     if cli.json {
                         println!("{{\"valid\":true}}");
                     } else {
@@ -936,22 +970,16 @@ fn run_key(cmd: KeyCmd, json: bool) -> Result<ExitCode, CliErr> {
             write_pem_or_stdout(out.as_deref(), &pem)?;
             Ok(ExitCode::SUCCESS)
         }
-        KeyCmd::Cert {
-            root_key,
-            hot_key,
-            hot_scheme,
-            hot_pubkey,
+        #[cfg(not(feature = "pq"))]
+        KeyCmd::CertRequest { .. } | KeyCmd::Cert(_) => Err(CliErr::pq_unsupported()),
+        #[cfg(feature = "pq")]
+        KeyCmd::CertRequest {
             validator_key,
-            serial,
-        } => run_key_cert(
-            &root_key,
-            hot_key.as_deref(),
-            hot_scheme,
-            hot_pubkey.as_deref(),
-            &validator_key,
-            serial,
-            json,
-        ),
+            genesis,
+            out,
+        } => certs::export(&validator_key, &genesis, &out, json),
+        #[cfg(feature = "pq")]
+        KeyCmd::Cert(args) => run_key_cert(args, json),
     }
 }
 
@@ -1059,35 +1087,27 @@ fn inspect_pem_file(path: &Path) -> Result<(KeyScheme, Vec<u8>), CliErr> {
     }
 }
 
-#[cfg(not(feature = "pq"))]
-fn run_key_cert(
-    _root_key: &Path,
-    _hot_key: Option<&Path>,
-    _hot_scheme: Option<KeyScheme>,
-    _hot_pubkey: Option<&str>,
-    _validator_key: &str,
-    _serial: u64,
-    _json: bool,
-) -> Result<ExitCode, CliErr> {
-    Err(CliErr::pq_unsupported())
-}
-
 #[cfg(feature = "pq")]
-fn run_key_cert(
-    root_key_path: &Path,
-    hot_key_path: Option<&Path>,
-    hot_scheme_arg: Option<KeyScheme>,
-    hot_pubkey_arg: Option<&str>,
-    validator_key_arg: &str,
-    serial: u64,
-    json: bool,
-) -> Result<ExitCode, CliErr> {
+fn run_key_cert(args: CertArgs, json: bool) -> Result<ExitCode, CliErr> {
+    let root_key_path = &args.root_key;
     let root_raw = read_bounded_utf8(root_key_path, MAX_KEY_FILE_BYTES)?;
     let root_secret = pem::decode_slh_dsa_shake_192f(&root_raw)
         .map_err(|e| CliErr::config(format!("{}: {e}", root_key_path.display())))?;
     let root = axion_pq::root::Key::from_bytes(&root_secret).map_err(CliErr::config)?;
 
-    let (hot_scheme, hot_pub) = match (hot_key_path, hot_scheme_arg, hot_pubkey_arg) {
+    let serial = args.serial;
+    if let (Some(request), Some(out)) = (&args.request, &args.out) {
+        return certs::issue(&root, request, serial, out, json);
+    }
+    let validator_key_arg = args
+        .validator_key
+        .as_deref()
+        .ok_or_else(|| CliErr::config("missing --validator-key"))?;
+    let (hot_scheme, hot_pub) = match (
+        args.hot_key.as_deref(),
+        args.hot_scheme,
+        args.hot_pubkey.as_deref(),
+    ) {
         (Some(path), None, None) => inspect_pem_file(path)?,
         (None, Some(scheme), Some(pub_hex)) => {
             let bytes = hex::decode(pub_hex.strip_prefix("0x").unwrap_or(pub_hex))

@@ -63,13 +63,14 @@ impl Schedule {
 
 type KeyId = (Scheme, [u8; 32]);
 
-struct Hot {
+/// A complete committee that can be checked before process-wide installation.
+pub struct HotKeys {
     chain_id: u64,
     schedule: Schedule,
     keys: HashMap<KeyId, Public>,
 }
 
-static HOT: OnceLock<Hot> = OnceLock::new();
+static HOT: OnceLock<HotKeys> = OnceLock::new();
 static SIGNERS: LazyLock<Mutex<HashMap<KeyId, Arc<Key>>>> = LazyLock::new(Mutex::default);
 static VERIFIED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
@@ -198,6 +199,15 @@ pub fn install(
     schedule: Schedule,
     keys: impl IntoIterator<Item = ([u8; 32], Public)>,
 ) -> Result<(), &'static str> {
+    prepare(chain_id, schedule, keys)?.install()
+}
+
+/// Check the complete set of certified keys without changing the running committee.
+pub fn prepare(
+    chain_id: u64,
+    schedule: Schedule,
+    keys: impl IntoIterator<Item = ([u8; 32], Public)>,
+) -> Result<HotKeys, &'static str> {
     let mut registered = HashMap::new();
     let mut public_keys = HashSet::new();
     for (validator, key) in keys {
@@ -217,12 +227,11 @@ pub fn install(
     {
         return Err("incomplete PQ committee");
     }
-    HOT.set(Hot {
+    Ok(HotKeys {
         chain_id,
         schedule,
         keys: registered,
     })
-    .map_err(|_| "PQ committee already installed")
 }
 
 pub(crate) fn chain_id() -> Option<u64> {
@@ -250,19 +259,36 @@ pub(crate) fn shake_scheduled() -> bool {
 /// the active one, before joining consensus.
 pub fn check_signer(seed: &[u8; 32]) -> Result<(), &'static str> {
     if let Some(hot) = HOT.get() {
+        hot.check_signer(seed)
+            .map_err(|_| "validator key does not match certified PQ hot keys")?;
+    }
+    Ok(())
+}
+
+impl HotKeys {
+    pub fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
+    pub fn install(self) -> Result<(), &'static str> {
+        HOT.set(self).map_err(|_| "PQ committee already installed")
+    }
+
+    /// Return the first required scheme whose certified key the signer cannot use.
+    pub fn check_signer(&self, seed: &[u8; 32]) -> Result<(), Scheme> {
         let validator = ed25519::public(seed);
-        for scheme in hot.schedule.required() {
+        for scheme in self.schedule.required() {
             let key = hot_key(scheme, seed);
-            if hot
+            if self
                 .keys
                 .get(&(scheme, validator))
                 .is_none_or(|k| k.bytes() != key.public())
             {
-                return Err("validator key does not match certified PQ hot keys");
+                return Err(scheme);
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Binds the store to the complete scheme schedule, not to hot keys or serials.
@@ -361,6 +387,26 @@ pub fn verify(epoch: u64, validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_committee_checks_the_unscheduled_shake_backup() {
+        let seed = [7; 32];
+        let validator = ed25519::public(&seed);
+        let key = |scheme, seed| {
+            let bytes = hot_key(scheme, seed).public();
+            (validator, Public::new(scheme, &bytes).unwrap())
+        };
+        let committee = |backup| {
+            let schedule = Schedule::new(vec![(0, Scheme::MlDsa65)]).unwrap();
+            let keys = [key(Scheme::MlDsa65, &seed), key(Scheme::Shake192f, backup)];
+            prepare(1, schedule, keys).unwrap()
+        };
+        assert_eq!(committee(&seed).check_signer(&seed), Ok(()));
+        assert_eq!(
+            committee(&[9; 32]).check_signer(&seed),
+            Err(Scheme::Shake192f)
+        );
+    }
 
     #[test]
     fn a_certificate_binds_one_hot_key_to_one_validator() {

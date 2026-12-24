@@ -166,8 +166,9 @@ pub struct AlpnVersions(Vec<u32>);
 #[cfg(feature = "axion-multi-alpn")]
 impl AlpnVersions {
     /// Validates a non-empty, duplicate-free list of positive wire versions
-    /// (at most [`MAX_ALPN_VERSIONS`]).
-    pub fn new(versions: Vec<u32>) -> Result<Self> {
+    /// (at most [`MAX_ALPN_VERSIONS`]) and stores them highest-version-first so
+    /// ALPN negotiation always selects the highest mutually supported version.
+    pub fn new(mut versions: Vec<u32>) -> Result<Self> {
         if versions.is_empty() || versions.len() > MAX_ALPN_VERSIONS {
             return Err(other(format!(
                 "ALPN version list must contain 1..={MAX_ALPN_VERSIONS} entries"
@@ -179,6 +180,7 @@ impl AlpnVersions {
                 return Err(other("ALPN wire versions must be non-zero and unique"));
             }
         }
+        versions.sort_unstable_by(|a, b| b.cmp(a));
         Ok(Self(versions))
     }
 
@@ -1596,10 +1598,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let v3_v2 = AlpnVersions::new(vec![3, 2]).unwrap();
+        let v2_v3_reversed = AlpnVersions::new(vec![2, 3]).unwrap();
+        assert_eq!(v2_v3_reversed.versions(), &[3, 2]);
         let v2_only = AlpnVersions::sip9_default();
         let v3_only = AlpnVersions::new(vec![3]).unwrap();
 
-        // 1. Both support [3, 2] -> negotiates 3 on Control plane.
+        // 1. Both support [3, 2] (even when server was given [2, 3]) -> negotiates 3 on Control plane.
         let (dialled, accepted) = tokio::join!(
             async {
                 connect_with_versions(
@@ -1612,8 +1616,13 @@ mod tests {
                 .await
             },
             async {
-                accept_with_versions(listener.accept().await.unwrap().0, &server_id, None, &v3_v2)
-                    .await
+                accept_with_versions(
+                    listener.accept().await.unwrap().0,
+                    &server_id,
+                    None,
+                    &v2_v3_reversed,
+                )
+                .await
             }
         );
         let (_, client_v, _) = dialled.unwrap();
@@ -1683,36 +1692,48 @@ mod tests {
         assert!(dialled.is_err());
         assert!(accepted.is_err());
 
-        // 5. Cross-plane offer (Control/3 + Bulk/2) is rejected before TLS handshake completes.
-        let accepted = tokio::spawn({
-            let server_id = server_id.clone();
-            let v3_v2 = v3_v2.clone();
-            let listener = Arc::new(listener);
-            let l = listener.clone();
-            async move {
-                let (io, _) = l.accept().await.unwrap();
-                let res = accept_with_versions(io, &server_id, None, &v3_v2).await;
-                (res.is_err(), listener)
-            }
-        });
-        let cross_plane_cfg = build_client_config_with_alpns(
-            &client_id.provider,
-            client_id.alg,
-            &client_id.certified,
+        // 5. Malformed multi-ALPN ClientHellos (cross-plane, duplicate, oversized) are rejected.
+        let listener = Arc::new(listener);
+        let malformed_offers: Vec<Vec<Vec<u8>>> = vec![
             vec![b"sei-giga-control/3".to_vec(), b"sei-giga-bulk/2".to_vec()],
-            None,
-        )
-        .unwrap();
-        let io = TcpStream::connect(addr).await.unwrap();
-        let dialled = TlsConnector::from(cross_plane_cfg)
-            .connect(
-                ServerName::try_from(SERVER_NAME).unwrap(),
-                PrefixedTcp::new(io, Vec::new()),
+            vec![
+                b"sei-giga-control/3".to_vec(),
+                b"sei-giga-control/3".to_vec(),
+            ],
+            (1..=MAX_ALPN_VERSIONS as u32 + 1)
+                .map(|v| Plane::Control.alpn_for_version(v).unwrap())
+                .collect(),
+        ];
+        for offer in malformed_offers {
+            let accepted = tokio::spawn({
+                let server_id = server_id.clone();
+                let v3_v2 = v3_v2.clone();
+                let l = listener.clone();
+                async move {
+                    let (io, _) = l.accept().await.unwrap();
+                    accept_with_versions(io, &server_id, None, &v3_v2)
+                        .await
+                        .is_err()
+                }
+            });
+            let bad_cfg = build_client_config_with_alpns(
+                &client_id.provider,
+                client_id.alg,
+                &client_id.certified,
+                offer,
+                None,
             )
-            .await;
-        assert!(dialled.is_err());
-        let (rejected, listener) = accepted.await.unwrap();
-        assert!(rejected);
+            .unwrap();
+            let io = TcpStream::connect(addr).await.unwrap();
+            let dialled = TlsConnector::from(bad_cfg)
+                .connect(
+                    ServerName::try_from(SERVER_NAME).unwrap(),
+                    PrefixedTcp::new(io, Vec::new()),
+                )
+                .await;
+            assert!(dialled.is_err());
+            assert!(accepted.await.unwrap());
+        }
 
         // 6. Disjoint version sets ([3] vs [2]) fail cleanly.
         let (dialled, accepted) = tokio::join!(

@@ -39,9 +39,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::secret::{Challenge, SecretConnection};
 
-// The labels, ALPN names and server name keep the client's former name, Seth:
-// they are on the wire and under node identities, so renaming them is a
-// protocol change.
+// The labels and server name keep the client's former name, Seth: they are on
+// the wire and under node identities, so renaming them is a protocol change.
 const CHALLENGE_LABEL: &[u8] = b"SETH_GIGA_TLS_CHALLENGE_V1";
 const IDENTITY_DOMAIN: &[u8] = b"SETH_GIGA_TLS_IDENTITY_V1";
 
@@ -59,9 +58,9 @@ pub enum Plane {
 impl Plane {
     fn alpn(self) -> &'static [u8] {
         match self {
-            Self::Control => b"seth-giga-control/2",
-            Self::Bulk => b"seth-giga-bulk/2",
-            Self::Sync => b"seth-giga-sync/2",
+            Self::Control => b"sei-giga-control/2",
+            Self::Bulk => b"sei-giga-bulk/2",
+            Self::Sync => b"sei-giga-sync/2",
         }
     }
 }
@@ -532,6 +531,13 @@ mod tests {
     use super::*;
     use rustls::{CipherSuite, NamedGroup};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn plane_alpns_match_sip9() {
+        assert_eq!(Plane::Control.alpn(), b"sei-giga-control/2");
+        assert_eq!(Plane::Bulk.alpn(), b"sei-giga-bulk/2");
+        assert_eq!(Plane::Sync.alpn(), b"sei-giga-sync/2");
+    }
 
     #[test]
     fn identity_from_seed_is_persistent_and_algorithm_separated() {

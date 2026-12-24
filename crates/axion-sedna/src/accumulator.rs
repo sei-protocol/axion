@@ -9,7 +9,7 @@ pub use checkpoint::Change;
 
 use rayon::prelude::*;
 
-use crate::bundle::{self, Bundle, PreHeader, SIGMA_LEN};
+use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
 
 /// Per-road elimination budget in GF(256) elements, including both the
@@ -120,7 +120,7 @@ impl Accumulator {
     /// are deterministically dropped here rather than invalidating the finalized
     /// road block, matching `sei-chain` / `specs#71` so a single Byzantine lane
     /// proposer cannot halt finality.
-    pub fn ingest_road(&mut self, height: u64, bundles: &[(u32, &[u8])]) -> RoadOutcome {
+    pub fn ingest_road(&mut self, height: u64, bundles: &[(LaneKey, &[u8])]) -> RoadOutcome {
         self.dirty.clear();
         self.pages.clear();
         let mut outcome = RoadOutcome::default();
@@ -338,11 +338,11 @@ mod tests {
             symbol_len: 128,
             decode_threshold: 6,
             symbols_per_lane: 2,
-            lanes: &[0, 1, 2, 3, 4],
+            lanes: &[[0; 32], [1; 32], [2; 32], [3; 32], [4; 32]],
             sigma: [5u8; SIGMA_LEN],
         };
         let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
-        let raw: Vec<(u32, Vec<u8>)> = bundles.iter().map(|b| (b.lane, b.encode())).collect();
+        let raw: Vec<(LaneKey, Vec<u8>)> = bundles.iter().map(|b| (b.lane, b.encode())).collect();
 
         let mut acc = Accumulator::new(1);
 
@@ -352,7 +352,7 @@ mod tests {
             &[
                 (raw[0].0, raw[0].1.as_slice()),
                 (raw[1].0, raw[1].1.as_slice()),
-                (0, &[bundle::BUNDLE_TYPE_BYTE, 1, 2, 3]),
+                ([0; 32], &[bundle::BUNDLE_TYPE_BYTE, 1, 2, 3]),
             ],
         );
         assert!(r1.decoded.is_empty());
@@ -394,19 +394,19 @@ mod tests {
                 symbol_len: 128,
                 decode_threshold: 5,
                 symbols_per_lane: 2,
-                lanes: &[0, 1, 2],
+                lanes: &[[0; 32], [1; 32], [2; 32]],
                 sigma,
             };
             build_bundles(&sk, &params, payload).unwrap()
         };
         let (id_a, ba) = make(1, [1u8; SIGMA_LEN], &payload_a);
         let (id_b, bb) = make(2, [2u8; SIGMA_LEN], &payload_b);
-        let raw: Vec<(u32, Vec<u8>)> = ba
+        let raw: Vec<(LaneKey, Vec<u8>)> = ba
             .iter()
             .chain(bb.iter())
             .map(|b| (b.lane, b.encode()))
             .collect();
-        let refs: Vec<(u32, &[u8])> = raw.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+        let refs: Vec<(LaneKey, &[u8])> = raw.iter().map(|(l, r)| (*l, r.as_slice())).collect();
 
         // Budget of 1 op allows exactly one candidate per road (always makes progress).
         let mut acc = Accumulator::with_decode_budget(0, 1);

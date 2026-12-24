@@ -172,7 +172,7 @@ impl Accumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build_bundles, SendParams, Variant};
+    use crate::{build_bundles, LaneKey, SendParams, Variant};
     use ed25519_dalek::SigningKey;
 
     fn pair(nonce: u64, expiry: u64) -> ([u8; 32], [Vec<u8>; 2]) {
@@ -185,7 +185,7 @@ mod tests {
             symbol_len: 128,
             decode_threshold: 2,
             symbols_per_lane: 1,
-            lanes: &[0, 1],
+            lanes: &[[0; 32], [1; 32]],
             sigma: [4; 32],
         };
         let (id, bundles) =
@@ -204,7 +204,7 @@ mod tests {
         let mut stored = BTreeMap::new();
         let mut live = Accumulator::with_decode_budget(0, 1);
         let mut replay = Accumulator::with_decode_budget(0, 1);
-        live.ingest_road(1, &[(0, &a[0])]);
+        live.ingest_road(1, &[([0; 32], &a[0])]);
         for row in live.take_changes() {
             stored.insert(row.key, row.value.unwrap());
         }
@@ -212,7 +212,7 @@ mod tests {
             live.ingest_road(road, &[]);
             replay.ingest_road(road, &[]);
         }
-        let last: &[(u32, &[u8])] = &[(0, &b[0]), (1, &a[1]), (1, &b[1])];
+        let last: &[(LaneKey, &[u8])] = &[([0; 32], &b[0]), ([1; 32], &a[1]), ([1; 32], &b[1])];
         let full = live.ingest_road(end, last);
         assert_eq!(full.decoded[0].tx_id, id_a);
         assert_eq!(full.expired, 1);
@@ -242,7 +242,15 @@ mod tests {
         let [(low, c), (mid, a), (high, b)] = pairs;
         // A solve costs 2 * 2 * (2 + 128) = 520 including the symbols.
         let mut acc = Accumulator::with_decode_budget(0, 520);
-        let first = acc.ingest_road(1, &[(0, &a[0]), (0, &b[0]), (1, &a[1]), (1, &b[1])]);
+        let first = acc.ingest_road(
+            1,
+            &[
+                ([0; 32], &a[0]),
+                ([0; 32], &b[0]),
+                ([1; 32], &a[1]),
+                ([1; 32], &b[1]),
+            ],
+        );
         assert_eq!(first.decoded.len(), 1);
         assert_eq!(first.decoded[0].tx_id, mid);
         let saved: BTreeMap<_, _> = acc
@@ -252,7 +260,7 @@ mod tests {
             .collect();
         let mut acc = Accumulator::restore(0, 2, |k| Ok(saved.get(k).cloned())).unwrap();
         acc.decode_ops_budget = 520;
-        let second = acc.ingest_road(2, &[(0, &c[0]), (1, &c[1])]);
+        let second = acc.ingest_road(2, &[([0; 32], &c[0]), ([1; 32], &c[1])]);
         assert_eq!(second.decoded.len(), 1);
         assert_eq!(second.decoded[0].tx_id, high);
         assert_eq!(acc.ingest_road(3, &[]).decoded[0].tx_id, low);
@@ -270,7 +278,7 @@ mod tests {
             symbol_len: 64,
             decode_threshold: 6,
             symbols_per_lane: 2,
-            lanes: &[1, 2, 3],
+            lanes: &[[1; 32], [2; 32], [3; 32]],
             sigma: [7; 32],
         };
         let (id, bundles) =
@@ -279,7 +287,7 @@ mod tests {
         let input: Vec<_> = raw
             .iter()
             .enumerate()
-            .map(|(i, b)| (i as u32 + 1, b.as_slice()))
+            .map(|(i, b)| (params.lanes[i], b.as_slice()))
             .collect();
         let mut acc = Accumulator::new(0);
         acc.ingest_road(1, &input[..2]);

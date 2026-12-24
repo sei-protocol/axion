@@ -262,7 +262,7 @@ pub fn plan_rateless(
 
 #[cfg(test)]
 mod tests {
-    use crate::bundle::{build_bundles, Bundle, SendParams};
+    use crate::bundle::{build_bundles, Bundle, LaneKey, SendParams};
     use ed25519_dalek::SigningKey;
 
     use super::*;
@@ -282,7 +282,7 @@ mod tests {
             (19, 1, 1024, 13)
         );
         assert_eq!(plan.failure_prob, 0.0);
-        assert_eq!(plan.total_bytes, 19 * (272 + 4 + 1024));
+        assert_eq!(plan.total_bytes, 19 * (300 + 4 + 1024));
         // These 13 rows had rank 11 for 12 source blocks before the MDS prefix.
         let indices = [1, 2, 3, 6, 9, 10, 11, 12, 13, 14, 16, 17, 18];
         let msg: Vec<u8> = (0..12_000 + SIGMA_LEN).map(|i| (i % 251) as u8).collect();
@@ -328,7 +328,7 @@ mod tests {
         let plan = plan_rateless(100, 33, 1e-6, 1e-7, 0.05, payload.len(), SYMBOL_LENS).unwrap();
         // The old 128-byte choice requires 513 source blocks including sigma.
         assert!(plan.symbol_len > 128);
-        let lanes: Vec<_> = (0..plan.lanes as u32).collect();
+        let lanes: Vec<LaneKey> = (0..plan.lanes).map(|i| [i as u8; 32]).collect();
         let params = SendParams {
             variant: Variant::Rateless,
             nonce: 0,

@@ -14,6 +14,11 @@ use crate::codec::{self, CodecError, Variant};
 /// transactions inside `autobahn::Payload.txs`.
 pub const BUNDLE_TYPE_BYTE: u8 = 0x7e;
 
+/// Full Ed25519 public key of the validator whose lane carries the bundle.
+pub type LaneKey = [u8; 32];
+
+const LANE_KEY_LEN: usize = std::mem::size_of::<LaneKey>();
+
 /// Commitment randomness length (`|σ|`, §3).
 pub const SIGMA_LEN: usize = 32;
 
@@ -41,7 +46,7 @@ pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2 + 8;
 
 /// Fixed byte overhead of a serialized bundle excluding symbol payloads
 /// (`M_h`: type byte + txID + lane + pre-header + commitment + 2 sigs + count).
-pub const BUNDLE_HEADER_OVERHEAD: usize = 1 + 32 + 4 + PRE_HEADER_LEN + 32 + 64 + 64 + 2;
+pub const BUNDLE_HEADER_OVERHEAD: usize = 1 + 32 + LANE_KEY_LEN + PRE_HEADER_LEN + 32 + 64 + 64 + 2;
 
 /// Per-symbol metadata overhead (`M_s`: 4-byte symbol index `j`).
 pub const SYMBOL_META_OVERHEAD: usize = 4;
@@ -144,7 +149,7 @@ pub struct PubHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bundle {
     pub tx_id: [u8; 32],
-    pub lane: u32,
+    pub lane: LaneKey,
     pub header: PubHeader,
     pub bundle_sig: [u8; 64],
     pub symbols: Vec<(u32, Vec<u8>)>,
@@ -170,7 +175,7 @@ pub enum BundleError {
     BundleSignatureInvalid,
     FeeBelowFloor { got: u64, min: u64 },
     Expired { expiry: u64, height: u64 },
-    WrongLane { expected: u32, actual: u32 },
+    WrongLane { expected: LaneKey, actual: LaneKey },
     Codec(CodecError),
 }
 
@@ -208,7 +213,10 @@ impl fmt::Display for BundleError {
                 write!(f, "bundle expired at height {expiry} (current {height})")
             }
             Self::WrongLane { expected, actual } => {
-                write!(f, "bundle addressed to lane {actual}, expected {expected}")
+                write!(
+                    f,
+                    "bundle addressed to lane {actual:02x?}, expected {expected:02x?}"
+                )
             }
             Self::Codec(e) => write!(f, "codec error: {e}"),
         }
@@ -242,11 +250,11 @@ pub fn compute_tx_id(pre: &PreHeader, commitment: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Digest signed by `Σ_i = Sig(txID || i || ⟨j, y_j⟩)` (§4).
-fn bundle_signing_digest(tx_id: &[u8; 32], lane: u32, symbols: &[(u32, Vec<u8>)]) -> [u8; 32] {
+fn bundle_signing_digest(tx_id: &[u8; 32], lane: LaneKey, symbols: &[(u32, Vec<u8>)]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"sedna/v1/bundle");
     h.update(tx_id);
-    h.update(lane.to_be_bytes());
+    h.update(lane);
     for (j, y) in symbols {
         h.update(j.to_be_bytes());
         h.update(y);
@@ -262,7 +270,7 @@ impl Bundle {
         let mut out = Vec::with_capacity(cap);
         out.push(BUNDLE_TYPE_BYTE);
         out.extend_from_slice(&self.tx_id);
-        out.extend_from_slice(&self.lane.to_be_bytes());
+        out.extend_from_slice(&self.lane);
         out.extend_from_slice(&self.header.pre.encode());
         out.extend_from_slice(&self.header.commitment);
         out.extend_from_slice(&self.header.header_sig);
@@ -289,8 +297,8 @@ impl Bundle {
         let mut at = 1;
         let tx_id: [u8; 32] = raw[at..at + 32].try_into().unwrap();
         at += 32;
-        let lane = u32::from_be_bytes(raw[at..at + 4].try_into().unwrap());
-        at += 4;
+        let lane: LaneKey = raw[at..at + LANE_KEY_LEN].try_into().unwrap();
+        at += LANE_KEY_LEN;
         let pre = PreHeader::decode(&raw[at..at + PRE_HEADER_LEN])?;
         at += PRE_HEADER_LEN;
         let commitment: [u8; 32] = raw[at..at + 32].try_into().unwrap();
@@ -369,7 +377,7 @@ impl Bundle {
     /// duplicate or undecodable bundles per paper §4–5).
     pub fn check_accounting(
         &self,
-        expected_lane: Option<u32>,
+        expected_lane: Option<LaneKey>,
         current_height: u64,
         min_fee_per_byte: u64,
     ) -> Result<(), BundleError> {
@@ -410,7 +418,7 @@ pub struct SendParams<'a> {
     pub symbol_len: u16,
     pub decode_threshold: u16,
     pub symbols_per_lane: usize,
-    pub lanes: &'a [u32],
+    pub lanes: &'a [LaneKey],
     pub sigma: [u8; SIGMA_LEN],
 }
 
@@ -511,7 +519,7 @@ mod tests {
             symbol_len: 128,
             decode_threshold: 6,
             symbols_per_lane: 2,
-            lanes: &[0, 1, 2, 3, 4],
+            lanes: &[[0; 32], [1; 32], [2; 32], [3; 32], [4; 32]],
             sigma: [9u8; SIGMA_LEN],
         };
         let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
@@ -533,6 +541,48 @@ mod tests {
     }
 
     #[test]
+    fn lane_address_and_signature_bind_the_entire_validator_key() {
+        let sk = SigningKey::from_bytes(&[3; 32]);
+        let recipient = [0x42; 32];
+        let mut other = recipient;
+        other[31] ^= 1;
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: 64,
+            decode_threshold: 2,
+            symbols_per_lane: 2,
+            lanes: &[recipient],
+            sigma: [1; SIGMA_LEN],
+        };
+        let (_, bundles) = build_bundles(&sk, &params, &[0xab; 96]).unwrap();
+        let mut raw = bundles[0].encode();
+        let bundle = Bundle::decode(&raw).unwrap();
+        assert_eq!(bundle.lane, recipient);
+        bundle.verify_crypto().unwrap();
+        bundle.check_accounting(Some(recipient), 1, 1).unwrap();
+        assert_eq!(
+            bundle.check_accounting(Some(other), 1, 1),
+            Err(BundleError::WrongLane {
+                expected: other,
+                actual: recipient
+            })
+        );
+
+        // Alter only the final byte of the signed lane key on the wire.
+        raw[1 + 32 + LANE_KEY_LEN - 1] ^= 1;
+        let changed = Bundle::decode(&raw).unwrap();
+        assert_eq!(changed.lane, other);
+        assert_eq!(
+            changed.verify_crypto(),
+            Err(BundleError::BundleSignatureInvalid)
+        );
+    }
+
+    #[test]
     fn tampered_symbol_fails_bundle_signature() {
         let sk = SigningKey::from_bytes(&[3u8; 32]);
         let payload = vec![0xab; 300];
@@ -545,7 +595,7 @@ mod tests {
             symbol_len: 64,
             decode_threshold: 6,
             symbols_per_lane: 2,
-            lanes: &[0],
+            lanes: &[[0; 32]],
             sigma: [1u8; SIGMA_LEN],
         };
         let (_, mut bundles) = build_bundles(&sk, &params, &payload).unwrap();

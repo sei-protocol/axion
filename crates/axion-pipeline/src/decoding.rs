@@ -356,55 +356,50 @@ pub fn resolve_sedna_road(
         };
     }
 
-    let mut plain = Vec::with_capacity(block.txs.len());
-    let mut bundles: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut plain_counts = vec![0usize; lanes.len()];
-
-    let mut lane_cursor = 0usize;
-    let mut lane_remaining = lanes.first().map_or(0, |(_, n)| *n);
-
-    for raw in std::mem::take(&mut block.txs) {
-        while lane_remaining == 0 && lane_cursor + 1 < lanes.len() {
-            lane_cursor += 1;
-            lane_remaining = lanes[lane_cursor].1;
-        }
-        let lane_id = lanes
-            .get(lane_cursor)
-            .and_then(|(l, _)| l.validator.as_ref())
-            .and_then(|k| k.ed25519.as_deref())
-            .filter(|k| k.len() >= 4)
-            .map_or(lane_cursor as u32, |k| {
-                u32::from_be_bytes([k[0], k[1], k[2], k[3]])
-            });
-        lane_remaining = lane_remaining.saturating_sub(1);
-
-        if axion_sedna::is_sedna_bundle(&raw) {
-            bundles.push((lane_id, raw));
-        } else {
-            if let Some(slot) = plain_counts.get_mut(lane_cursor) {
-                *slot += 1;
+    // Each verified lane header owns exactly its original range. A missing
+    // header or a short range must never transfer a bundle to another lane.
+    let mut txs = block.txs.iter();
+    let mut bundles = Vec::new();
+    let mut invalid = 0;
+    for (lane, count) in lanes.iter_mut() {
+        let key = sedna_lane_key(lane);
+        for raw in txs.by_ref().take(std::mem::take(count)) {
+            if !axion_sedna::is_sedna_bundle(raw) {
+                *count += 1;
+            } else if let Some(key) = key {
+                bundles.push((key, raw.as_slice()));
+            } else {
+                invalid += 1;
             }
-            plain.push(raw);
         }
     }
-
-    for (entry, count) in lanes.iter_mut().zip(plain_counts) {
-        entry.1 = count;
+    let mut unmapped_plain = 0;
+    for raw in txs {
+        if axion_sedna::is_sedna_bundle(raw) {
+            invalid += 1;
+        } else {
+            unmapped_plain += 1;
+        }
     }
-
-    let refs: Vec<(u32, &[u8])> = bundles
-        .iter()
-        .map(|(lane, raw)| (*lane, raw.as_slice()))
-        .collect();
-    let outcome = acc.ingest_road(block.height, &refs);
-    for decoded in &outcome.decoded {
-        plain.push(decoded.payload.clone());
+    if unmapped_plain > 0 {
+        lanes.push((LaneId::default(), unmapped_plain));
     }
+    let mut outcome = acc.ingest_road(block.height, &bundles);
+    outcome.dropped_invalid += invalid;
+    block.txs.retain(|raw| !axion_sedna::is_sedna_bundle(raw));
+    block
+        .txs
+        .extend(outcome.decoded.iter().map(|tx| tx.payload.clone()));
     if !outcome.decoded.is_empty() {
         lanes.push((LaneId::default(), outcome.decoded.len()));
     }
-    block.txs = plain;
     outcome
+}
+
+#[cfg(feature = "sedna")]
+fn sedna_lane_key(lane: &LaneId) -> Option<axion_sedna::LaneKey> {
+    lane.joined?;
+    lane.validator.as_ref()?.ed25519.as_deref()?.try_into().ok()
 }
 
 /// Aborts a task when dropped.

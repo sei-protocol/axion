@@ -500,11 +500,10 @@ impl Node {
         mempool.insert_batch(txs, executed, balance)
     }
 
-    /// Deterministic 32-bit Sedna lane identifier derived from this validator's
-    /// Ed25519 public key.
+    /// Sedna addresses the full validator key carried in the lane header.
     #[cfg(feature = "sedna")]
-    pub fn sedna_lane_id(&self) -> u32 {
-        u32::from_be_bytes([self.key[0], self.key[1], self.key[2], self.key[3]])
+    pub fn sedna_lane_id(&self) -> [u8; 32] {
+        self.key
     }
 
     /// Queues a verified Sedna bundle directly on this validator's lane.

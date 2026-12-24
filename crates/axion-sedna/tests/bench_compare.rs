@@ -7,11 +7,21 @@ use std::time::Instant;
 
 use axion_sedna::bundle::{build_bundles, SendParams};
 use axion_sedna::planner::{plan_mds, plan_naive, plan_rateless};
-use axion_sedna::{Accumulator, Variant};
+use axion_sedna::{Accumulator, LaneKey, Variant};
 use ed25519_dalek::SigningKey;
 
 const TX_COUNT: usize = 250;
 const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024];
+
+fn lane_keys(count: usize) -> Vec<LaneKey> {
+    (0..count)
+        .map(|i| {
+            SigningKey::from_bytes(&[i as u8; 32])
+                .verifying_key()
+                .to_bytes()
+        })
+        .collect()
+}
 
 #[test]
 #[ignore = "comparative benchmark; run with --release -- --ignored --nocapture"]
@@ -64,9 +74,10 @@ fn compare_naive_mds_rateless() {
 
             // 2. Sedna MDS baseline
             if let Some(mds) = plan_mds(n, c_e, delta, payload_len) {
-                let lanes: Vec<u32> = (0..mds.lanes as u32).collect();
+                let lanes = lane_keys(mds.lanes);
                 let t_enc = Instant::now();
-                let mut all_bundles: Vec<(u32, Vec<u8>)> = Vec::with_capacity(TX_COUNT * mds.lanes);
+                let mut all_bundles: Vec<(LaneKey, Vec<u8>)> =
+                    Vec::with_capacity(TX_COUNT * mds.lanes);
                 for nonce in 0..TX_COUNT as u64 {
                     let params = SendParams {
                         variant: Variant::Mds,
@@ -87,7 +98,7 @@ fn compare_naive_mds_rateless() {
                 }
                 let enc_tps = TX_COUNT as f64 / t_enc.elapsed().as_secs_f64();
 
-                let refs: Vec<(u32, &[u8])> = all_bundles
+                let refs: Vec<(LaneKey, &[u8])> = all_bundles
                     .iter()
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
@@ -118,9 +129,10 @@ fn compare_naive_mds_rateless() {
 
             // 3. Rateless first round (the certified Vandermonde prefix).
             if let Some(rtl) = plan_rateless(n, c_e, delta, 1e-7, 0.05, payload_len, SYMBOL_LENS) {
-                let lanes: Vec<u32> = (0..rtl.lanes as u32).collect();
+                let lanes = lane_keys(rtl.lanes);
                 let t_enc = Instant::now();
-                let mut all_bundles: Vec<(u32, Vec<u8>)> = Vec::with_capacity(TX_COUNT * rtl.lanes);
+                let mut all_bundles: Vec<(LaneKey, Vec<u8>)> =
+                    Vec::with_capacity(TX_COUNT * rtl.lanes);
                 for nonce in 0..TX_COUNT as u64 {
                     let params = SendParams {
                         variant: Variant::Rateless,
@@ -141,7 +153,7 @@ fn compare_naive_mds_rateless() {
                 }
                 let enc_tps = TX_COUNT as f64 / t_enc.elapsed().as_secs_f64();
 
-                let refs: Vec<(u32, &[u8])> = all_bundles
+                let refs: Vec<(LaneKey, &[u8])> = all_bundles
                     .iter()
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
@@ -181,7 +193,7 @@ fn bench_poa_verify_cost() {
 
     let sk = SigningKey::from_bytes(&[7u8; 32]);
     let payload = vec![0xabu8; 1024];
-    let lanes: Vec<u32> = (0..20).collect();
+    let lanes = lane_keys(20);
     let params = SendParams {
         variant: Variant::Rateless,
         nonce: 1,

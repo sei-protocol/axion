@@ -10,7 +10,7 @@ use axion_giga::block::{Block, Network};
 use axion_p2p::autobahn::{LaneId, PublicKey};
 use axion_pipeline::decoding::resolve_sedna_road;
 use axion_sedna::bundle::{build_bundles, SendParams, BUNDLE_TYPE_BYTE};
-use axion_sedna::{Accumulator, Variant};
+use axion_sedna::{Accumulator, LaneKey, Variant};
 use ed25519_dalek::SigningKey;
 use k256::ecdsa::SigningKey as SecpSigningKey;
 
@@ -34,11 +34,18 @@ fn sign_eip1559(sk: &SecpSigningKey, chain_id: u64, nonce: u64, priority_fee: u1
     out
 }
 
-fn lane_id_for(lane: u32) -> LaneId {
-    let mut key = vec![0u8; 32];
-    key[..4].copy_from_slice(&lane.to_be_bytes());
+// All fixture keys share their first 31 bytes.
+const fn lane_key(suffix: u8) -> LaneKey {
+    let mut key = [0x42; 32];
+    key[31] = suffix;
+    key
+}
+
+fn lane_id_for(key: LaneKey) -> LaneId {
     LaneId {
-        validator: Some(PublicKey { ed25519: Some(key) }),
+        validator: Some(PublicKey {
+            ed25519: Some(key.to_vec()),
+        }),
         joined: Some(0),
     }
 }
@@ -57,7 +64,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
     let raw_plain = sign_eip1559(&evm_plain, cid, 0, 5_000_000_000);
 
     let sedna_sk = SigningKey::from_bytes(&[9u8; 32]);
-    let lanes: Vec<u32> = (100..108).collect();
+    let lanes: Vec<_> = (100..108).map(lane_key).collect();
     let params = SendParams {
         variant: Variant::Rateless,
         nonce: 1,
@@ -200,7 +207,7 @@ fn fixture(network: &Network, gas_limit: u64) -> Vec<Vec<u8>> {
         symbol_len: 64,
         decode_threshold: 6,
         symbols_per_lane: 2,
-        lanes: &[1, 2, 3],
+        lanes: &[lane_key(1), lane_key(2), lane_key(3)],
         sigma: [9; 32],
     };
     build_bundles(&SigningKey::from_bytes(&[8; 32]), &params, &tx)
@@ -209,6 +216,66 @@ fn fixture(network: &Network, gas_limit: u64) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|b| b.encode())
         .collect()
+}
+
+#[test]
+fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
+    let network = Network::giga_testnet_0(30_000_000);
+    let bundles = fixture(&network, 21_000);
+    let addressed = lane_id_for(lane_key(1));
+    let wrong_suffix = lane_id_for(lane_key(2));
+    let bad_key = |ed25519| LaneId {
+        validator: Some(PublicKey { ed25519 }),
+        joined: Some(0),
+    };
+    let mut no_epoch = addressed.clone();
+    no_epoch.joined = None;
+
+    for mut lanes in [
+        vec![(wrong_suffix, 1)],
+        vec![(LaneId::default(), 1)],
+        vec![(bad_key(None), 1)],
+        vec![(bad_key(Some(vec![0x42; 31])), 1)],
+        vec![(bad_key(Some(vec![0x42; 33])), 1)],
+        vec![(no_epoch, 1)],
+        vec![(addressed.clone(), 0)],
+        vec![],
+    ] {
+        let mut acc = Accumulator::new(0);
+        let mut block = road(1, vec![bundles[0].clone()]);
+        let out = resolve_sedna_road(&mut acc, &mut block, &mut lanes);
+        assert_eq!(out.dropped_invalid, 1);
+        assert_eq!(out.verified_bundles, 0);
+        assert_eq!(acc.pending_count(), 0);
+        assert!(block.txs.is_empty());
+    }
+
+    // The last bundle is outside the lane's count, despite addressing it.
+    let mut acc = Accumulator::new(0);
+    let mut block = road(
+        1,
+        vec![
+            vec![1],
+            bundles[0].clone(),
+            vec![2],
+            bundles[0].clone(),
+            vec![3],
+        ],
+    );
+    let mut lanes = vec![(lane_id_for(lane_key(2)), 1), (addressed, 2)];
+    let out = resolve_sedna_road(&mut acc, &mut block, &mut lanes);
+    assert_eq!(out.verified_bundles, 1);
+    assert_eq!(out.dropped_invalid, 1);
+    assert_eq!(acc.pending_count(), 1);
+    assert_eq!(block.txs, vec![vec![1], vec![2], vec![3]]);
+    assert_eq!(
+        lanes,
+        vec![
+            (lane_id_for(lane_key(2)), 1),
+            (lane_id_for(lane_key(1)), 1),
+            (LaneId::default(), 1),
+        ]
+    );
 }
 
 #[test]
@@ -227,7 +294,7 @@ fn sedna_recovery_uses_applied_rows_even_with_read_ahead() {
     let first = decode_sedna(
         &network,
         road(1, bundles[..2].to_vec()),
-        &mut vec![(lane_id_for(1), 1), (lane_id_for(2), 1)],
+        &mut vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 1)],
         &mut live,
         &|_| None,
     );
@@ -241,7 +308,7 @@ fn sedna_recovery_uses_applied_rows_even_with_read_ahead() {
         decode_sedna(
             &network,
             road(2, bundles[2..].to_vec()),
-            &mut vec![(lane_id_for(3), 1)],
+            &mut vec![(lane_id_for(lane_key(3)), 1)],
             acc,
             &|_| None,
         )
@@ -273,9 +340,9 @@ fn sedna_recovery_uses_applied_rows_even_with_read_ahead() {
         &network,
         road(3, bundles),
         &mut vec![
-            (lane_id_for(1), 1),
-            (lane_id_for(2), 1),
-            (lane_id_for(3), 1),
+            (lane_id_for(lane_key(1)), 1),
+            (lane_id_for(lane_key(2)), 1),
+            (lane_id_for(lane_key(3)), 1),
         ],
         &mut closed,
         &|_| None,
@@ -294,9 +361,9 @@ fn sedna_requires_activation_and_a_sufficient_gas_reservation() {
     network.sedna_height = Some(2);
     let mut acc = Accumulator::new(0);
     let mut lanes = vec![
-        (lane_id_for(1), 1),
-        (lane_id_for(2), 1),
-        (lane_id_for(3), 1),
+        (lane_id_for(lane_key(1)), 1),
+        (lane_id_for(lane_key(2)), 1),
+        (lane_id_for(lane_key(3)), 1),
     ];
     let early = decode_sedna(
         &network,

@@ -1085,7 +1085,7 @@ async fn step(
         .map(|(kind, now)| {
             let was = before.wire.get(kind).copied().unwrap_or_default();
             let (msgs, bytes) = (now[0] - was[0], now[1] - was[1]);
-            let per_tx = (in_window > 0).then(|| bytes as f64 / in_window as f64);
+            let per_tx = (in_window > 0).then_some(bytes as f64 / in_window as f64);
             (
                 kind.to_string(),
                 json!({ "msgs": msgs, "bytes": bytes, "bytes_per_tx": per_tx }),
@@ -1106,7 +1106,7 @@ async fn step(
         "finality_p50_ms": percentile(&latencies, 0.50),
         "finality_p99_ms": percentile(&latencies, 0.99),
         "validator_cores": cores,
-        "validator_cores_per_10k_tps": (per_sec > 0.0).then(|| cores / per_sec * 1e4),
+        "validator_cores_per_10k_tps": (per_sec > 0.0).then_some(cores / per_sec * 1e4),
         "follower_cores": (after.cpu.1 - before.cpu.1) / took,
         "verify_cores": verify_cores,
         "verify_wall_cores": (after.verify[0] - before.verify[0]) / took,

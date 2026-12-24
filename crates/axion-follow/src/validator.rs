@@ -55,6 +55,8 @@ const MAX_HANDSHAKES_PER_HOST: usize = 8;
 /// What `--validator-*` options configure.
 pub struct Options {
     pub key: PathBuf,
+    #[cfg(feature = "pq")]
+    pub hot_keys: std::collections::BTreeMap<String, PathBuf>,
     /// Where other members connect to this one.
     pub listen: String,
     /// The address this member advertises in its handshake.
@@ -93,7 +95,7 @@ pub async fn start(
         return Err(format!("{} is not in the committee", opts.key.display()));
     }
     #[cfg(feature = "pq")]
-    axion_p2p::hot::check_signer(&key)?;
+    axion_p2p::hot::install_signer(&key, crate::key::load_hot_keys(&opts.hot_keys)?)?;
     let genesis = opts.genesis_time.clone();
     let node = Node::open(Config {
         seed: key,

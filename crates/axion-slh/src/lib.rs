@@ -454,6 +454,13 @@ enum Inner {
 }
 
 impl Signer {
+    /// Load a SHAKE-192f private key, checking the stored root against its seeds.
+    pub fn from_bytes(secret: &[u8; 96]) -> Option<Self> {
+        let (parts, _) = secret.as_chunks::<24>();
+        let signer = Self::new(&parts[0], &parts[1], &parts[2]);
+        (signer.public() == secret[48..]).then_some(signer)
+    }
+
     /// The key of the three 24-byte seeds, signing as [`sign_threads`] says.
     pub fn new(sk_seed: &[u8; 24], sk_prf: &[u8; 24], pk_seed: &[u8; 24]) -> Self {
         Self::on(sk_seed, sk_prf, pk_seed, sign_threads())

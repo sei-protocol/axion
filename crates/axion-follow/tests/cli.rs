@@ -320,6 +320,20 @@ fn key_gen_show_pubkey_import_and_cert() {
             .unwrap();
         assert_eq!(cert_out.status.code(), Some(3));
         assert!(String::from_utf8_lossy(&cert_out.stderr).contains(PQ_ERR));
+        for scheme in ["mldsa44", "mldsa65", "mldsa87", "shake192f"] {
+            let hp = axion()
+                .args([
+                    "key",
+                    "hot-pubkey",
+                    ed_path.to_str().unwrap(),
+                    "--scheme",
+                    scheme,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(hp.status.code(), Some(3));
+            assert!(String::from_utf8_lossy(&hp.stderr).contains(PQ_ERR));
+        }
     }
 
     #[cfg(feature = "pq")]
@@ -431,6 +445,106 @@ fn key_gen_show_pubkey_import_and_cert() {
         assert!(String::from_utf8(offline_cert.stdout)
             .unwrap()
             .contains("[pq.hot_certs]"));
+
+        // Seed-derived PQ hot public key for every PQ scheme, wired into `axion key cert`.
+        let ed_raw = fs::read_to_string(&ed_path).unwrap();
+        let ed_seed = axion_crypto::pem::decode_ed25519(&ed_raw).unwrap();
+        for (scheme_str, scheme_enum) in [
+            ("mldsa44", axion_pq::hot::Scheme::MlDsa44),
+            ("mldsa65", axion_pq::hot::Scheme::MlDsa65),
+            ("mldsa87", axion_pq::hot::Scheme::MlDsa87),
+            ("shake192f", axion_pq::hot::Scheme::Shake192f),
+        ] {
+            let expected = hex::encode(axion_p2p::hot::hot_key(scheme_enum, &ed_seed).public());
+            let hp = axion()
+                .args([
+                    "key",
+                    "hot-pubkey",
+                    ed_path.to_str().unwrap(),
+                    "--scheme",
+                    scheme_str,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                hp.status.success(),
+                "{scheme_str}: {}",
+                String::from_utf8_lossy(&hp.stderr)
+            );
+            let got = String::from_utf8(hp.stdout).unwrap().trim().to_owned();
+            assert_eq!(got, expected);
+
+            let hp_json = axion()
+                .args([
+                    "--json",
+                    "key",
+                    "hot-pubkey",
+                    ed_path.to_str().unwrap(),
+                    "--scheme",
+                    scheme_str,
+                ])
+                .output()
+                .unwrap();
+            assert!(hp_json.status.success());
+            let doc: serde_json::Value = serde_json::from_slice(&hp_json.stdout).unwrap();
+            assert_eq!(doc["validator_key"], pk_hex);
+            assert_eq!(doc["scheme"], scheme_str);
+            assert_eq!(doc["hot_pubkey"], expected);
+        }
+
+        // Certify the seed-derived mldsa65 hot public key using the offline root key.
+        let derived_mldsa65 = axion()
+            .args([
+                "key",
+                "hot-pubkey",
+                ed_path.to_str().unwrap(),
+                "--scheme",
+                "mldsa65",
+            ])
+            .output()
+            .unwrap();
+        let derived_hex = String::from_utf8(derived_mldsa65.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let derived_cert = axion()
+            .args([
+                "key",
+                "cert",
+                "--root-key",
+                root_path.to_str().unwrap(),
+                "--hot-scheme",
+                "mldsa65",
+                "--hot-pubkey",
+                &derived_hex,
+                "--validator-key",
+                &pk_hex,
+                "--serial",
+                "4",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            derived_cert.status.success(),
+            "{}",
+            String::from_utf8_lossy(&derived_cert.stderr)
+        );
+        assert!(String::from_utf8(derived_cert.stdout)
+            .unwrap()
+            .contains("[pq.hot_certs]"));
+
+        // Reject non-Ed25519 PEM passed to `axion key hot-pubkey`.
+        let bad_pem = axion()
+            .args([
+                "key",
+                "hot-pubkey",
+                root_path.to_str().unwrap(),
+                "--scheme",
+                "mldsa65",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad_pem.status.code(), Some(3));
     }
 }
 

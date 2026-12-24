@@ -27,7 +27,7 @@ Use a fresh data directory and distribute the same `genesis.json` to all validat
 
 To issue or rotate a hot-key certificate without changing genesis:
 
-1. Obtain the validator's 32-byte identity public key (`axion key pubkey validator.pem`) and its seed-derived hot public key for the target scheme (e.g. `mldsa44`).
+1. Obtain the validator's 32-byte identity public key (`axion key pubkey validator.pem`) and its seed-derived hot public key for the target scheme (`axion key hot-pubkey validator.pem --scheme mldsa44`).
 2. Certify that hot public key with the offline root key (`axion key cert --root-key root.pem --validator-key <validator-64-hex> --hot-scheme mldsa44 --hot-pubkey <hot-pub-hex> --serial N`, or `--hot-key <hot.pem>` when certifying a PEM directly).
 3. Add the printed `[pq.hot_certs]` snippet to `axion.toml` (or place the cert file in `[pq].hot_certs_dir`) and restart the node.
 

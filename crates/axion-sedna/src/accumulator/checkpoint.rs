@@ -7,7 +7,8 @@ use crate::bundle::{compute_tx_id, PreHeader, MAX_EXPIRY_WINDOW, PRE_HEADER_LEN}
 use crate::codec::{Variant, MDS_SYMBOLS};
 use std::collections::BTreeMap;
 
-pub(super) const PAGE: usize = 1024;
+// Bound a one-ID append to a 512-byte expiry-index rewrite.
+pub(super) const PAGE: usize = 16;
 
 /// A logical Sedna row, or a deletion when the value is absent.
 #[derive(Debug, PartialEq, Eq)]
@@ -452,6 +453,97 @@ mod tests {
         assert_eq!(second.decoded.len(), 1);
         assert!(first.decoded[0].tx_id < second.decoded[0].tx_id);
         assert!(!acc.has_deferred());
+    }
+
+    #[test]
+    fn append_after_restore_and_close_on_expiry_delete_every_slot() {
+        let lanes: Vec<_> = (0..65).map(|i| [i; 32]).collect();
+        let params = SendParams {
+            variant: Variant::Mds,
+            nonce: 11,
+            expiry: 4,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: 64,
+            decode_threshold: 65,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [3; 32],
+        };
+        let payload = [7; 4096];
+        let (id, bundles) =
+            build_bundles(&SigningKey::from_bytes(&[1; 32]), &params, &payload).unwrap();
+        let raw: Vec<_> = bundles.iter().map(|b| b.encode()).collect();
+        let refs: Vec<_> = lanes
+            .iter()
+            .copied()
+            .zip(raw.iter().map(Vec::as_slice))
+            .collect();
+        let mut acc = Accumulator::default();
+        acc.ingest_road(1, &refs[..62]);
+        let mut saved: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        assert_eq!(saved.len(), 62 + 2);
+        for n in 1..=2u16 {
+            acc.ingest_road(u64::from(n) + 1, &[refs[0], refs[61 + usize::from(n)]]);
+            let writes = acc.take_changes();
+            assert_eq!(writes.len(), 2);
+            let bytes: usize = writes
+                .iter()
+                .map(|c| c.key.len() + c.value.as_ref().unwrap().len())
+                .sum();
+            assert_eq!(bytes, 249); // Includes both keys and both values.
+            assert!(bytes < raw[0].len());
+            for c in writes {
+                assert!(c.key == entry_key(&id) || c.key == symbol_key(&id, 61 + n));
+                saved.insert(c.key, c.value.unwrap());
+            }
+            assert_eq!(saved[&symbol_key(&id, 61 + n)].len(), 68);
+            acc = Accumulator::restore(0, u64::from(n) + 2, |k| Ok(saved.get(k).cloned())).unwrap();
+        }
+        let mut incomplete = saved.clone();
+        incomplete.insert(symbol_key(&id, 1), saved[&symbol_key(&id, 2)].clone());
+        assert!(Accumulator::restore(0, 4, |k| Ok(incomplete.get(k).cloned())).is_err());
+        // Close and expire in the same road. No intermediate append survives.
+        let last = acc.ingest_road(4, &refs[64..]);
+        assert_eq!(last.decoded[0].payload, payload);
+        assert_eq!(last.expired, 1);
+        for c in acc.take_changes() {
+            assert!(c.value.is_none());
+            assert!(saved.remove(&c.key).is_some());
+        }
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn appending_an_id_rewrites_only_the_last_small_index_page() {
+        let mut acc = Accumulator::new(0);
+        let mut saved = BTreeMap::new();
+        for i in 0..=PAGE {
+            let (_, pair) = pair(i as u64, 80);
+            acc.ingest_road(i as u64 + 1, &[([0; 32], &pair[0])]);
+            let writes = acc.take_changes();
+            assert_eq!(writes.len(), 3);
+            for c in writes {
+                let bytes = c.value.unwrap();
+                if c.key.starts_with(b"index/") {
+                    assert_eq!(c.key, index_key(80, i / PAGE));
+                    assert!(bytes.len() <= 512);
+                }
+                saved.insert(c.key, bytes);
+            }
+        }
+        let mut restored =
+            Accumulator::restore(0, PAGE as u64 + 2, |k| Ok(saved.get(k).cloned())).unwrap();
+        assert_eq!(restored.prune_expired(80), PAGE + 1);
+        for c in restored.take_changes() {
+            assert!(c.value.is_none());
+            assert!(saved.remove(&c.key).is_some());
+        }
+        assert!(saved.is_empty());
     }
 
     #[test]

@@ -74,9 +74,9 @@ pub(super) fn lane_txs(road: &RoadBlock) -> Vec<(LaneId, usize)> {
     road.blocks.iter().map(lane).collect()
 }
 
-/// Gas left for older reconstructions after accounting for this road's
-/// finalized lane reservations. Both totals are committed by the payload
-/// hash and required by verify_block. Missing data leaves no headroom.
+/// Upper bound on deferred gas from declared lane totals. The payload hash
+/// commits to them but does not certify their accuracy. Missing totals leave
+/// no headroom.
 #[cfg(feature = "sedna")]
 pub fn sedna_headroom(limit: u64, blocks: &[axion_p2p::autobahn::Block]) -> u64 {
     let reserved = blocks.iter().try_fold(0u64, |sum, block| {
@@ -84,6 +84,45 @@ pub fn sedna_headroom(limit: u64, blocks: &[axion_p2p::autobahn::Block]) -> u64 
         Some(sum.saturating_add(p.total_gas_wanted?.max(p.total_gas_estimated?)))
     });
     limit.saturating_sub(reserved.unwrap_or(u64::MAX))
+}
+
+/// Bound headroom independently of lane estimates. Use the same EIP-2718
+/// parser as axion-evm-tx without recovering senders. Unsupported encodings
+/// (including wide fees) defer older work without changing normal execution.
+#[cfg(feature = "sedna")]
+fn content_headroom(mut gas: u64, block: &Block, lanes: &[(LaneId, usize)]) -> Option<u64> {
+    use alloy_consensus::{Transaction, TxEnvelope};
+    use alloy_eips::eip2718::Decodable2718;
+
+    let mut txs = block.txs.as_slice();
+    for (lane, count) in lanes {
+        let key = sedna_lane_key(lane)?;
+        let (current, rest) = txs.split_at_checked(*count)?;
+        txs = rest;
+        for raw in current {
+            let limit = if axion_sedna::is_sedna_bundle(raw) {
+                // Count every reservation. The accumulator verifies signatures
+                // and with_sedna checks the reconstructed transaction's limit.
+                let bundle = axion_sedna::Bundle::decode(raw).ok()?;
+                if bundle.lane != key {
+                    return None;
+                }
+                bundle.header.pre.gas_limit
+            } else {
+                let mut bytes = raw.as_slice();
+                let tx = TxEnvelope::decode_2718(&mut bytes).ok()?;
+                if !bytes.is_empty() || matches!(tx, TxEnvelope::Eip4844(_)) {
+                    return None;
+                }
+                tx.gas_limit()
+            };
+            gas = gas.checked_sub(limit)?;
+            if gas == 0 {
+                return Some(0);
+            }
+        }
+    }
+    txs.is_empty().then_some(gas)
 }
 
 /// The lane that committed transaction `index` of a road whose [`lane_txs`] are
@@ -347,6 +386,11 @@ pub fn decode_sedna(
     if !network.sedna_active(block.height) {
         return axion_giga::block::decode_with(network, block, known);
     }
+    let headroom = if headroom > 0 && acc.has_deferred() {
+        headroom.min(content_headroom(network.gas_limit, &block, lanes).unwrap_or(0))
+    } else {
+        headroom
+    };
     let outcome = resolve_sedna_road(acc, &mut block, lanes, headroom);
     let changes = acc
         .take_changes()

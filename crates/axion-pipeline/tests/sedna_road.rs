@@ -267,13 +267,32 @@ fn deferred_payload_waits_for_room_after_finalized_lane_reservations() {
         0
     );
 
+    let signer = SecpSigningKey::from_slice(&[3; 32]).unwrap();
+    let transfer = |nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 1_000_000_000);
+    // Replay the pending head with understated lane totals. Both a sixth
+    // ordinary transfer and an incomplete bundle reserve the final 21k.
+    let claimed = sedna_headroom(limit, &[lane(Some(0), Some(0))]);
+    let partial = fixture_for(&network, 21_000, 4).remove(0);
+    for (last, plain_count) in [(transfer(5), 6), (partial, 5), (vec![0x02], 5)] {
+        let mut replay = restore_sedna(&network, &state, 2).unwrap();
+        let mut raw: Vec<_> = (0..5).map(transfer).collect();
+        raw.push(last);
+        let decoded = decode_sedna(
+            &network,
+            road(2, raw),
+            &mut vec![(lane_id_for(lane_key(1)), 6)],
+            &mut replay,
+            claimed,
+            &|_| None,
+        );
+        assert!(replay.has_deferred());
+        assert_eq!(decoded.txs().len(), plain_count);
+    }
+
     // The deferred high-tip transaction cannot take a slot from ordinary
     // transfers on road 2. Road 3 has exactly one transfer's worth of gas left.
-    let signer = SecpSigningKey::from_slice(&[3; 32]).unwrap();
     for (height, start, count, expected_room) in [(2, 0, 6, 0), (3, 6, 5, 21_000)] {
-        let plain: Vec<_> = (start..start + count)
-            .map(|nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 1_000_000_000))
-            .collect();
+        let plain: Vec<_> = (start..start + count).map(transfer).collect();
         let rest = (count - 1) * 21_000;
         let blocks = [
             lane(Some(21_000), Some(20_000)),

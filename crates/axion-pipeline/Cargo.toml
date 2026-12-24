@@ -17,6 +17,8 @@ pq = [
     "axion-p2p/pq",
 ]
 sedna = [
+    "dep:alloy-consensus",
+    "dep:alloy-eips",
     "axion-giga/sedna",
     "dep:axion-sedna",
     "axion-rpc/sedna",
@@ -25,6 +27,8 @@ sedna = [
 fuzzing = ["axion-storage/fuzzing"]
 
 [dependencies]
+alloy-consensus = { workspace = true, optional = true }
+alloy-eips = { workspace = true, optional = true }
 alloy-primitives.workspace = true
 blake3.workspace = true
 hex.workspace = true

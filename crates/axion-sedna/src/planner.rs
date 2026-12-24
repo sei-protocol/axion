@@ -152,7 +152,7 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
     let mut best: Option<MdsPlan> = None;
     for k in 1..=honest.min(MDS_SYMBOLS) {
         let share_bytes = msg_len.div_ceil(k).max(usize::from(MIN_SYMBOL_LEN));
-        // Rounding can make several candidate k values describe the same
+        // Padding can make several candidate k values describe the same
         // symbol size. Use the source count the wire codec will actually see.
         if share_bytes > u16::MAX as usize || msg_len.div_ceil(share_bytes) != k {
             continue;
@@ -265,6 +265,33 @@ mod tests {
     use super::*;
 
     const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024];
+
+    #[test]
+    fn tiny_mds_payload_round_trips_with_minimum_symbol_padding() {
+        let payload = [0xab];
+        let plan = plan_mds(4, 1, 1e-6, payload.len()).unwrap();
+        assert_eq!(plan.share_bytes, usize::from(MIN_SYMBOL_LEN));
+        assert_eq!((plan.threshold, plan.lanes), (1, 2));
+        let params = SendParams {
+            variant: Variant::Mds,
+            nonce: 0,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: plan.share_bytes.try_into().unwrap(),
+            decode_threshold: plan.threshold.try_into().unwrap(),
+            symbols_per_lane: 1,
+            lanes: &[[1; 32], [2; 32]],
+            sigma: [3; SIGMA_LEN],
+        };
+        let (_, bundles) =
+            build_bundles(&SigningKey::from_bytes(&[4; 32]), &params, &payload).unwrap();
+        let raw = bundles[1].encode();
+        assert_eq!(plan.total_bytes, raw.len() * plan.lanes);
+        let outcome = crate::Accumulator::new(0).ingest_road(1, &[(bundles[1].lane, &raw)]);
+        assert_eq!(outcome.decoded.len(), 1);
+        assert_eq!(outcome.decoded[0].payload, payload);
+    }
 
     #[test]
     fn first_round_decodes_previously_rank_deficient_subset() {

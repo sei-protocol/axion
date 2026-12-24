@@ -1749,6 +1749,218 @@ pub(crate) mod tests {
         assert!(app_vote_signer(&other, &c).unwrap_err().is_bad_signature());
     }
 
+    /// Each message is accepted when it names the committee's chain. Another
+    /// chain ID or none is refused as such even when its signature is bad.
+    #[test]
+    fn checks_the_chain_id_before_signatures() {
+        use crate::autobahn::{LaneId, SignedProposal, TimeoutVote};
+        const CHAIN: u64 = 713_715;
+        let seed = [7; 32];
+        let me = ed25519::public(&seed);
+        let pk = || {
+            Some(PublicKey {
+                ed25519: Some(me.to_vec()),
+            })
+        };
+        let member = Member {
+            key: me,
+            joined: 0,
+            weight: 1,
+        };
+        let ep = Epoch {
+            index: 0,
+            first_road: 0,
+            next_road: 10,
+            committee: Committee::new(CHAIN, vec![member]).unwrap(),
+        };
+        let sign = |valid: bool, hash: Hash| {
+            let mut sig = ed25519::sign(&seed, Some(TAG), &hash);
+            sig[0] ^= u8::from(!valid);
+            Signature {
+                key: pk(),
+                sig: Some(sig.to_vec()),
+            }
+        };
+        let road = |chain_id| {
+            Some(RoadBlockHeader {
+                chain_id,
+                index: Some(0),
+                epoch_index: Some(0),
+                timestamp: Some(Timestamp {
+                    seconds: Some(0),
+                    nanos: Some(0),
+                }),
+                ..RoadBlockHeader::default()
+            })
+        };
+        let lane = |chain_id| LaneVote {
+            epoch_index: Some(0),
+            header: Some(BlockHeader {
+                chain_id,
+                lane_id: Some(LaneId {
+                    validator: pk(),
+                    joined: Some(0),
+                }),
+                block_number: Some(0),
+                parent_hash: Some(vec![0; 32]),
+                payload_hash: Some(vec![0; 32]),
+            }),
+        };
+        let app = |chain_id| AppProposal {
+            chain_id,
+            road_index: Some(0),
+            app_hash: Some(vec![1; 32]),
+            epoch_index: Some(0),
+        };
+        let prepare = |chain_id| PrepareVote {
+            header: road(chain_id),
+            view_number: Some(0),
+        };
+        let commit = |chain_id| CommitVote {
+            header: road(chain_id),
+            view_number: Some(0),
+        };
+        let timeout = |chain_id| {
+            let msg = TimeoutVote {
+                chain_id,
+                view: Some(crate::autobahn::View {
+                    epoch_index: Some(0),
+                    index: Some(0),
+                    number: Some(0),
+                }),
+                latest_prepare_qc_view_number: None,
+            };
+            (msg_hash(MsgKind::TimeoutVote, &msg), msg)
+        };
+
+        type Check<'a> = (&'a str, &'a dyn Fn(Option<u64>, bool) -> Result<()>);
+        let checks: [Check<'_>; 11] = [
+            ("lane vote", &|id, valid| {
+                let vote = SignedLaneVote {
+                    sig: Some(sign(valid, lane_vote_hash(&lane(id)))),
+                    msg: Some(lane(id)),
+                };
+                verify_lane_vote(&vote, &ep)?;
+                lane_vote_signer(&vote, &ep.committee).map(drop)
+            }),
+            ("LaneQC", &|id, valid| {
+                let qc = LaneQc {
+                    sigs: vec![sign(valid, lane_vote_hash(&lane(id)))],
+                    vote: Some(lane(id)),
+                };
+                verify_lane_qc(&qc, &ep).map(drop)
+            }),
+            ("proposal", &|id, valid| {
+                let msg = Proposal {
+                    header: road(id),
+                    view_number: Some(0),
+                };
+                let proposal = FullProposal {
+                    proposal: Some(SignedProposal {
+                        sig: Some(sign(valid, msg_hash(MsgKind::Proposal, &msg))),
+                        msg: Some(msg),
+                    }),
+                    ..FullProposal::default()
+                };
+                let spec = ViewSpec {
+                    epoch: &ep,
+                    view: View {
+                        epoch: 0,
+                        index: 0,
+                        number: 0,
+                    },
+                    committed: None,
+                    genesis: &Timestamp {
+                        seconds: Some(0),
+                        nanos: Some(0),
+                    },
+                    timeout: None,
+                    view_timeout: std::time::Duration::ZERO,
+                };
+                verify_full_proposal(&proposal, &spec).map(drop)
+            }),
+            ("prepare vote", &|id, valid| {
+                let vote = SignedPrepareVote {
+                    sig: Some(sign(valid, msg_hash(MsgKind::PrepareVote, &prepare(id)))),
+                    msg: Some(prepare(id)),
+                };
+                verify_prepare_vote(&vote, &ep).map(drop)
+            }),
+            ("PrepareQC", &|id, valid| {
+                let qc = PrepareQc {
+                    sigs: vec![sign(valid, msg_hash(MsgKind::PrepareVote, &prepare(id)))],
+                    vote: Some(prepare(id)),
+                };
+                verify_prepare_qc(&qc, &ep).map(drop)
+            }),
+            ("commit vote", &|id, valid| {
+                let vote = SignedCommitVote {
+                    sig: Some(sign(valid, msg_hash(MsgKind::CommitVote, &commit(id)))),
+                    msg: Some(commit(id)),
+                };
+                verify_commit_vote(&vote, &ep).map(drop)
+            }),
+            ("CommitQC", &|id, valid| {
+                let qc = CommitQc {
+                    sigs: vec![sign(valid, msg_hash(MsgKind::CommitVote, &commit(id)))],
+                    vote: Some(commit(id)),
+                };
+                verify_commit_qc(&qc, &ep).map(drop)
+            }),
+            ("timeout vote", &|id, valid| {
+                let (hash, msg) = timeout(id);
+                let vote = FullTimeoutVote {
+                    vote: Some(SignedTimeoutVote {
+                        msg: Some(msg),
+                        sig: Some(sign(valid, hash)),
+                    }),
+                    latest_prepare_qc: None,
+                };
+                verify_full_timeout_vote(&vote, &ep).map(drop)
+            }),
+            ("TimeoutQC", &|id, valid| {
+                let (hash, msg) = timeout(id);
+                let qc = TimeoutQc {
+                    votes: vec![SignedTimeoutVote {
+                        msg: Some(msg),
+                        sig: Some(sign(valid, hash)),
+                    }],
+                    latest_prepare_qc: None,
+                };
+                verify_timeout_qc(&qc, &ep, None).map(drop)
+            }),
+            ("app vote", &|id, valid| {
+                let vote = SignedAppVote {
+                    sig: Some(sign(valid, msg_hash(MsgKind::AppVote, &app(id)))),
+                    msg: Some(app(id)),
+                };
+                verify_app_vote(&vote, &ep)?;
+                app_vote_signer(&vote, &ep.committee).map(drop)
+            }),
+            ("AppQC", &|id, valid| {
+                let qc = AppQc {
+                    sigs: vec![sign(valid, msg_hash(MsgKind::AppVote, &app(id)))],
+                    vote: Some(app(id)),
+                };
+                verify_app_qc(&qc, &ep).map(drop)
+            }),
+        ];
+        for (name, check) in checks {
+            check(Some(CHAIN), true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(check(Some(CHAIN), false).is_err(), "{name}");
+            for valid in [true, false] {
+                for (id, want) in [
+                    (Some(CHAIN + 1), "wrong chain ID: got 713716, want 713715"),
+                    (Some(0), "wrong chain ID: got 0, want 713715"),
+                    (None, "chain_id"),
+                ] {
+                    let error = check(id, valid).unwrap_err().to_string();
+                    assert!(error.contains(want), "{name}: {error}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn checks_a_lane_range_before_its_lane_qc_signatures() {
         const FIRST: u64 = 27;

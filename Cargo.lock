@@ -1350,7 +1350,6 @@ dependencies = [
  "axion-p2p",
  "axion-pq",
  "axion-wal",
- "base64",
  "hex",
  "prost",
  "serde_json",

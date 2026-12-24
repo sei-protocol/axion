@@ -105,18 +105,40 @@ fn follows_a_road_calling_the_inactive_staking_address() {
     use alloy_primitives::{hex, TxKind, U256};
     use axion_gov::{abi, staking};
 
-    let autobahn = br#"{
-            "validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
-            "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
-                "min_deposit":10000000000000000000,"max_deposit_period":"48h",
-                "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
-                "threshold":500000000000000000,"veto_threshold":334000000000000000,
-                "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}
+    let doc = br#"{
+            "version": 1,
+            "chain_id": "axion-test-1",
+            "evm_chain_id": 1328,
+            "genesis_time": "2026-01-01T00:00:00Z",
+            "initial_height": 1,
+            "block_gas_limit": 30000000,
+            "epoch": { "max_gas": 30000000 },
+            "validators": [{
+                "validator_key": "0x0101010101010101010101010101010101010101010101010101010101010101",
+                "evm_voter": "0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"
+            }],
+            "evm_alloc": {
+                "0x0000000000000000000000000000000000000001": { "balance": "0x1" }
+            },
+            "evm_governance": { "params": {
+                "voting_period_ns": 172800000000000,
+                "expedited_voting_period_ns": 86400000000000,
+                "min_deposit": "10000000000000000000",
+                "max_deposit_period_ns": 172800000000000,
+                "min_expedited_deposit": "20000000000000000000",
+                "quorum": 334000000000000000,
+                "threshold": 500000000000000000,
+                "veto_threshold": 334000000000000000,
+                "expedited_quorum": 667000000000000000,
+                "expedited_threshold": 667000000000000000
+            }}
         }"#;
     let mut chain = chain();
     chain.network.gas_limit = 30_000_000;
     chain.network.governance = Some(Arc::new(
-        governance::from_autobahn(autobahn, governance::RELEASE_NAMES, vec![], false)
+        axion_giga::genesis::Genesis::from_bytes(doc)
+            .unwrap()
+            .build_governance(governance::RELEASE_NAMES, vec![], false)
             .unwrap()
             .expect("governance enabled"),
     ));

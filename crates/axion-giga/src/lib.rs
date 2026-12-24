@@ -24,8 +24,6 @@
 
 pub mod apphash;
 pub mod autobahn;
-pub mod autobahn_json;
-pub mod autobahn_params;
 pub mod base_fee;
 pub mod block;
 pub mod cursor;

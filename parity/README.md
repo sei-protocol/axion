@@ -13,18 +13,16 @@ other blocks are given already ordered. Random blocks also hold transactions tha
 do not decode, which both must drop, and transactions with a fee above 128 bits.
 The `g2` profile leaves both kinds out, since that release rejects the whole block.
 
-The runner also generates chains that run EVM-only staking from an
-autobahn.json with `evm_governance` and `evm_staking`. Each block of a chain
-is a case whose pre-state is the post-state of the block before it, and whose
-context gives the consensus epoch the block is in and the one it closes. The
-runner builds the custom precompiles from the autobahn.json, so
-the chains cover staking's genesis at the first block, its place in the
-begin- and end-block order, and its epoch snapshots. It also writes
-autobahn.json files that change one part of a valid one, each with whether a
-node starts from it, and Axion reads each and compares whether it accepts it.
-The runner is built under `sei-tendermint/internal` for that, since the node's
-registry is internal to sei-tendermint. The fixture uses equal voter weights;
-it does not test stake-weighted governance or full application hashes.
+The runner also generates chains that run EVM-only staking with
+`evm_governance` and `evm_staking`. Each block of a chain is a case whose
+pre-state is the post-state of the block before it, and whose context gives the
+consensus epoch the block is in and the one it closes. The runner builds the
+custom precompiles from its sei-chain fixture and emits an equivalent
+Axion-native `genesis.json` alongside it, so the chains cover staking's genesis
+at the first block, its place in the begin- and end-block order, and its epoch
+snapshots. The runner is built under `sei-tendermint/internal` for that, since
+the node's registry is internal to sei-tendermint. The fixture uses equal voter
+weights; it does not test stake-weighted governance or full application hashes.
 
 Every case runs under Sei Amsterdam (`sei-amsterdam`). Axion fixes that fork at
 genesis, so it has no counterpart of the `osaka_time` and `sei_amsterdam_time`

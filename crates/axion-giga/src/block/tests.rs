@@ -252,14 +252,31 @@ fn matches_sei_chain_with_a_zero_balance_in_the_alloc() {
 /// balance, as sei-chain's genesis `SetState` does.
 #[test]
 fn alloc_storage_gives_no_nonce() {
-    let autobahn = br#"{"evm_alloc":{
-        "0x0000000000000000000000000000000000005701":{"balance":"0x1","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000009"}},
-        "0x0000000000000000000000000000000000005702":{"storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x000000000000000000000000000000000000000000000000000000000000000b","0x0000000000000000000000000000000000000000000000000000000000000003":"0x0000000000000000000000000000000000000000000000000000000000000000"}}}}"#;
+    let mut accounts = std::collections::BTreeMap::new();
+    accounts.insert(
+        alloy_primitives::Address::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x57, 0x01,
+        ]),
+        crate::autobahn::Account {
+            balance: Some(U256::from(1)),
+            storage: vec![(U256::ZERO, U256::from(9))],
+            ..Default::default()
+        },
+    );
+    accounts.insert(
+        alloy_primitives::Address::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x57, 0x02,
+        ]),
+        crate::autobahn::Account {
+            storage: vec![(U256::ZERO, U256::from(11)), (U256::from(3), U256::ZERO)],
+            ..Default::default()
+        },
+    );
     let mut network = Network::giga_testnet_0(GAS_LIMIT);
     network.initial_height = Some(1);
-    network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn, 1)
-        .expect("alloc")
-        .map(Arc::new);
+    network.alloc = Some(Arc::new(
+        crate::autobahn::Alloc::from_accounts(1, accounts).expect("alloc"),
+    ));
     network.missing_account_balance = None;
     let mut state = FlatState::new();
     execute(
@@ -312,39 +329,38 @@ fn the_initial_height_stores_its_parent_hash() {
 /// committee, as sei-chain's node does.
 #[test]
 fn staking_gives_epoch_2_its_committee() {
-    let keys = [[1u8; 32], [2u8; 32]];
+    let mut keys = [
+        axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]),
+        axion_crypto::ed25519_pubkey_from_seed(&[2u8; 32]),
+    ];
+    keys.sort();
     let validator = |i: usize, stake: &str| {
         format!(
-            r#"{{"validator_key":"validator:ed25519:public:{}","evm_voter":"0x00000000000000000000000000000000000000a{i}","evm_stake":{{"operator":"0x00000000000000000000000000000000000000b{i}","self_delegation":"{stake}","min_self_delegation":"0xde0b6b3a7640000"}}}}"#,
+            r#"{{"validator_key":"0x{}","evm_voter":"0x00000000000000000000000000000000000000a{i}","evm_stake":{{"operator":"0x00000000000000000000000000000000000000b{i}","self_delegation":"{stake}","min_self_delegation":"0xde0b6b3a7640000"}}}}"#,
             hex::encode(keys[i])
         )
     };
-    let autobahn = format!(
-        r#"{{"validators":[{},{}],"evm_staking":{{}},
-        "evm_alloc":{{"0x00000000000000000000000000000000000000b0":"0x1a055690d9db80000",
-        "0x00000000000000000000000000000000000000b1":"0x1158e460913d00000"}},
-        "evm_governance":{{"params":{{"voting_period":"48h","expedited_voting_period":"24h",
-        "min_deposit":10000000000000000000,"max_deposit_period":"48h",
-        "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+    let doc = format!(
+        r#"{{"version":1,"chain_id":"axion-test-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":1,"block_gas_limit":{GAS_LIMIT},"epoch":{{"max_gas":{GAS_LIMIT}}},"validators":[{},{}],"evm_staking":{{}},
+        "evm_alloc":{{"0x00000000000000000000000000000000000000b0":{{"balance":"0x1a055690d9db80000"}},
+        "0x00000000000000000000000000000000000000b1":{{"balance":"0x1158e460913d00000"}}}},
+        "evm_governance":{{"params":{{"voting_period_ns":172800000000000,"expedited_voting_period_ns":86400000000000,
+        "min_deposit":"10000000000000000000","max_deposit_period_ns":172800000000000,
+        "min_expedited_deposit":"20000000000000000000","quorum":334000000000000000,
         "threshold":500000000000000000,"veto_threshold":334000000000000000,
         "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}}}}"#,
         validator(0, "0x1a055690d9db80000"),
         validator(1, "0x1158e460913d00000"),
     );
-    let governance = crate::governance::from_autobahn(
-        autobahn.as_bytes(),
-        crate::governance::RELEASE_NAMES,
-        vec![],
-        false,
-    )
-    .expect("config")
-    .expect("governed");
+    let native = crate::genesis::Genesis::from_bytes(doc.as_bytes()).expect("genesis");
+    let governance = native
+        .build_governance(crate::governance::RELEASE_NAMES, vec![], false)
+        .expect("config")
+        .expect("governed");
     let mut network = Network::giga_testnet_0(GAS_LIMIT);
     network.initial_height = Some(1);
     network.governance = Some(Arc::new(governance));
-    network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn.as_bytes(), 1)
-        .expect("alloc")
-        .map(Arc::new);
+    network.alloc = Some(Arc::new(native.evm_alloc));
     network.missing_account_balance = None;
     network.epochs = Some(Arc::new(EpochParams {
         first_road: 1,
@@ -604,16 +620,23 @@ fn with_name(name: &str) -> String {
 /// A network whose one voter signs [`legacy`]'s transactions, knowing
 /// the upgrades in `release_names`.
 fn governed(release_names: &str) -> Network {
-    let autobahn = r#"{"validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
-        "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
-        "min_deposit":10000000000000000000,"max_deposit_period":"48h",
-        "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+    let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
+    let doc = format!(
+        r#"{{"version":1,"chain_id":"axion-test-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":1,"block_gas_limit":{GAS_LIMIT},"epoch":{{"max_gas":{GAS_LIMIT}}},
+        "validators":[{{"validator_key":"0x{}","evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}}],
+        "evm_alloc":{{"0x0000000000000000000000000000000000000001":{{"balance":"0x1"}}}},
+        "evm_governance":{{"params":{{"voting_period_ns":172800000000000,"expedited_voting_period_ns":86400000000000,
+        "min_deposit":"10000000000000000000","max_deposit_period_ns":172800000000000,
+        "min_expedited_deposit":"20000000000000000000","quorum":334000000000000000,
         "threshold":500000000000000000,"veto_threshold":334000000000000000,
-        "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}"#;
-    let governance =
-        crate::governance::from_autobahn(autobahn.as_bytes(), release_names, vec![], false)
-            .expect("config")
-            .expect("governed");
+        "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}}}}"#,
+        hex::encode(key)
+    );
+    let governance = crate::genesis::Genesis::from_bytes(doc.as_bytes())
+        .expect("genesis")
+        .build_governance(release_names, vec![], false)
+        .expect("config")
+        .expect("governed");
     let mut network = Network::giga_testnet_0(GAS_LIMIT);
     network.governance = Some(Arc::new(governance));
     network

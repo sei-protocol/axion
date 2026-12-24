@@ -327,15 +327,27 @@ pub(crate) fn log_json(block: &Block, tx_index: usize, log_index: usize, log: &L
     })
 }
 
-fn root(block: &Block, item: impl Fn(&Receipt) -> Vec<u8>) -> B256 {
-    if block.receipts.is_empty() {
-        EMPTY_ROOT
-    } else {
-        keccak256(block.receipts.iter().flat_map(item).collect::<Vec<_>>())
+fn block_roots(receipts: &[Receipt]) -> (B256, B256) {
+    if receipts.is_empty() {
+        return (EMPTY_ROOT, EMPTY_ROOT);
     }
+    // Reuse one buffer sized for the larger input: hash, status and cumulative gas.
+    let mut bytes = Vec::with_capacity(receipts.len() * (32 + 1 + 8));
+    for receipt in receipts {
+        bytes.extend_from_slice(&receipt.tx_hash);
+    }
+    let transactions = keccak256(&bytes);
+    bytes.clear();
+    for receipt in receipts {
+        bytes.extend_from_slice(&receipt.tx_hash);
+        bytes.push(u8::from(receipt.status));
+        bytes.extend_from_slice(&receipt.cumulative_gas_used.to_be_bytes());
+    }
+    (transactions, keccak256(bytes))
 }
 
 pub(crate) fn block_json(block: &Block, full: bool) -> Value {
+    let (transactions_root, receipts_root) = block_roots(&block.receipts);
     let mut bloom = [0u8; 256];
     for receipt in &block.receipts {
         for (out, bits) in bloom.iter_mut().zip(receipt.bloom) {
@@ -349,10 +361,8 @@ pub(crate) fn block_json(block: &Block, full: bool) -> Value {
         "nonce": "0x0000000000000000",
         "sha3Uncles": data(EMPTY_UNCLES.as_slice()),
         "logsBloom": data(&bloom),
-        "transactionsRoot": data(root(block, |r| r.tx_hash.to_vec()).as_slice()),
-        "receiptsRoot": data(root(block, |r| {
-            [&r.tx_hash[..], &[u8::from(r.status)], &r.cumulative_gas_used.to_be_bytes()].concat()
-        }).as_slice()),
+        "transactionsRoot": data(transactions_root.as_slice()),
+        "receiptsRoot": data(receipts_root.as_slice()),
         "stateRoot": data(&block.state_root),
         "miner": data(&[0; 20]),
         "difficulty": "0x0",
@@ -683,4 +693,45 @@ pub(crate) fn tx_json(
         "blockNumber": included.map_or(Value::Null, |(block, _)| quantity(block.number)),
         "transactionIndex": included.map_or(Value::Null, |(_, index)| quantity(index)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_roots_keep_receipt_order_and_layout() {
+        assert_eq!(block_roots(&[]), (EMPTY_ROOT, EMPTY_ROOT));
+
+        let receipt = |hash, status, cumulative_gas_used| Receipt {
+            tx_type: 2,
+            status,
+            gas_used: 0,
+            cumulative_gas_used,
+            effective_gas_price: U256::ZERO,
+            logs: Vec::new(),
+            bloom: [0; 256],
+            tx_hash: [hash; 32],
+            tx_index: 0,
+            sender: [0; 20],
+            to: None,
+            contract_address: None,
+        };
+        let receipts = [
+            receipt(1, true, 0x0102_0304_0506_0708),
+            receipt(2, false, 0x1112_1314_1516_1718),
+        ];
+        let transactions = [[1; 32], [2; 32]].concat();
+        let packed = [
+            &[1; 32][..],
+            &[1, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[2; 32],
+            &[0, 17, 18, 19, 20, 21, 22, 23, 24],
+        ]
+        .concat();
+        assert_eq!(
+            block_roots(&receipts),
+            (keccak256(transactions), keccak256(packed))
+        );
+    }
 }

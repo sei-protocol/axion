@@ -2,6 +2,8 @@
 //! their key. A save appends its changes to each shard's log and syncs them
 //! in parallel, then appends the tip to a log of its own, which commits it:
 //! on reopening, a shard's frames after the last committed tip are dropped.
+//! Only the save after it can have been interrupted, so a log holding a later
+//! one means that tips were lost, and is refused with every file as it was.
 //! Every row is held in memory, and a shard whose log outgrows its snapshot
 //! writes a new snapshot and empties the log.
 
@@ -109,23 +111,27 @@ impl ChangelogState {
         let lock = File::create(dir.join(LOCK))?;
         lock.try_lock()
             .map_err(|e| format!("{}: in use by another follower: {e}", dir.display()))?;
-        let (tips, last) = open_tips(dir)?;
+        let (last, tips) = read_tips(dir)?;
         let committed = last.as_ref().map_or(0, |(seq, _)| *seq);
-        let opened = thread::scope(|s| {
+        let read = thread::scope(|s| {
             let shards = (0..SHARDS).map(|i| {
                 let dir = dir.join(format!("s{i}"));
-                s.spawn(move || open_shard(&dir, committed))
+                s.spawn(move || read_shard(&dir, committed))
             });
             let shards: Vec<_> = shards.collect();
             shards
                 .into_iter()
-                .map(|h| h.join().expect("opening a shard panicked"))
+                .map(|h| h.join().expect("reading a shard panicked"))
                 .collect::<Result<Vec<_>>>()
         })?;
-        let (logs, maps) = opened
-            .into_iter()
-            .map(|(log, map)| (Mutex::new(log), RwLock::new(map)))
-            .unzip();
+        // Every file is sound, so the tails can go.
+        let tips = Log::open(dir, TIPS, tips, 0)?;
+        let (mut logs, mut maps) = (Vec::new(), Vec::new());
+        for (i, (map, extent, snapshot)) in read.into_iter().enumerate() {
+            let log = Log::open(&dir.join(format!("s{i}")), LOG, extent, snapshot)?;
+            logs.push(Mutex::new(log));
+            maps.push(RwLock::new(map));
+        }
         File::open(dir)?.sync_all()?;
         Ok(Self {
             dir: dir.into(),
@@ -310,6 +316,32 @@ impl Rows for Shards {
 }
 
 impl Log {
+    /// Opens the log `name` in `dir` at the end of what it keeps, dropping
+    /// an unfinished or damaged tail.
+    fn open(dir: &Path, name: &str, extent: Extent, snapshot: u64) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(name);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let Extent { kept, len } = extent;
+        if kept != len {
+            tracing::warn!(
+                path = %path.display(),
+                kept,
+                dropped = len - kept,
+                "dropping the unfinished or damaged end of a log"
+            );
+            file.set_len(kept)?;
+            file.sync_all()?;
+        }
+        File::open(dir)?.sync_all()?;
+        Ok(Self {
+            dir: dir.into(),
+            file,
+            bytes: kept,
+            snapshot,
+        })
+    }
+
     /// Appends `rows` as frames of save `seq`.
     fn append(&mut self, seq: u64, rows: &[(&[u8], Option<&Row>)], sync: bool) -> Result<()> {
         if rows.is_empty() {
@@ -375,33 +407,35 @@ impl Log {
 /// A committed save and its tip.
 type Committed = (u64, Vec<u8>);
 
-/// Opens the log of tips in `dir`, with its last whole frame.
-fn open_tips(dir: &Path) -> Result<(Log, Option<Committed>)> {
+/// How many of a log's `len` bytes to keep.
+struct Extent {
+    kept: u64,
+    len: u64,
+}
+
+/// Reads the last whole tip in `dir`, and how much of the log to keep.
+fn read_tips(dir: &Path) -> Result<(Option<Committed>, Extent)> {
     let path = dir.join(TIPS);
     let bytes = read(&path)?;
     let (found, end) = frames(&bytes);
     // A later whole tip proves this isn't a torn tail. Rolling back here
     // would also truncate the shards to an earlier save.
-    if is_corrupt(&bytes, end) {
+    if following(&bytes, end).is_some() {
         return Err(format!("{}: corrupt frame at byte {end}", path.display()).into());
     }
     let last = found
         .last()
         .map(|(seq, payload, _)| (*seq, payload.to_vec()));
-    let file = OpenOptions::new().create(true).append(true).open(&path)?;
-    truncate(&file, end, bytes.len())?;
-    let log = Log {
-        dir: dir.into(),
-        file,
-        bytes: end as u64,
-        snapshot: 0,
+    let extent = Extent {
+        kept: end as u64,
+        len: bytes.len() as u64,
     };
-    Ok((log, last))
+    Ok((last, extent))
 }
 
-/// Opens the shard in `dir` with its rows as of save `committed`.
-fn open_shard(dir: &Path, committed: u64) -> Result<(Log, Map)> {
-    fs::create_dir_all(dir)?;
+/// Reads the rows of the shard in `dir` as of save `committed`, how much of
+/// its log to keep and the size of its snapshot.
+fn read_shard(dir: &Path, committed: u64) -> Result<(Map, Extent, u64)> {
     let mut rows = Map::new();
     let snapshot = read(&dir.join(SNAPSHOT))?;
     let (found, end) = frames(&snapshot);
@@ -416,9 +450,17 @@ fn open_shard(dir: &Path, committed: u64) -> Result<(Log, Map)> {
     if base > committed {
         return Err(format!("{}: snapshot of an uncommitted save", dir.display()).into());
     }
-    let path = dir.join(LOG);
-    let bytes = read(&path)?;
+    let bytes = read(&dir.join(LOG))?;
     let (found, end) = frames(&bytes);
+    let next = following(&bytes, end);
+    let newest = next.max(found.last().map(|(seq, ..)| *seq));
+    if let Some(seq) = newest.filter(|&seq| seq > committed + 1) {
+        return Err(format!(
+            "{}: holds save {seq}, but the last whole tip is of save {committed}",
+            dir.display()
+        )
+        .into());
+    }
     let mut kept = 0;
     for (seq, payload, end) in found {
         if seq > committed {
@@ -429,28 +471,16 @@ fn open_shard(dir: &Path, committed: u64) -> Result<(Log, Map)> {
         }
         kept = end;
     }
-    if kept == end && is_corrupt(&bytes, end) {
+    // Damage is safe to drop only in the save after `committed`.
+    let committed_after = next.is_some_and(|seq| seq <= committed);
+    if kept == end && (committed_after || !interrupted(&bytes, end, committed + 1)) {
         return Err(format!("{}: corrupt frame at byte {end}", dir.display()).into());
     }
-    let file = OpenOptions::new().create(true).append(true).open(&path)?;
-    truncate(&file, kept, bytes.len())?;
-    File::open(dir)?.sync_all()?;
-    let log = Log {
-        dir: dir.into(),
-        file,
-        bytes: kept as u64,
-        snapshot: snapshot.len() as u64,
+    let extent = Extent {
+        kept: kept as u64,
+        len: bytes.len() as u64,
     };
-    Ok((log, rows))
-}
-
-/// Cuts `file` from `len` to `to` bytes, dropping a torn or uncommitted tail.
-fn truncate(file: &File, to: usize, len: usize) -> Result<()> {
-    if to != len {
-        file.set_len(to as u64)?;
-        file.sync_all()?;
-    }
-    Ok(())
+    Ok((rows, extent, snapshot.len() as u64))
 }
 
 fn frame(seq: u64, payload: &[u8]) -> Vec<u8> {
@@ -464,6 +494,8 @@ fn frame(seq: u64, payload: &[u8]) -> Vec<u8> {
 }
 
 fn check(seq: u64, payload: &[u8]) -> [u8; 8] {
+    #[cfg(test)]
+    tests::CHECKS.set(tests::CHECKS.get() + 1);
     let mut hasher = blake3::Hasher::new();
     hasher.update(&seq.to_le_bytes());
     hasher.update(payload);
@@ -473,35 +505,41 @@ fn check(seq: u64, payload: &[u8]) -> [u8; 8] {
 /// A frame's save, its payload and where it ends.
 type Frame<'a> = (u64, &'a [u8], usize);
 
+/// The frame at `at`, if it is whole.
+fn frame_at(bytes: &[u8], at: usize) -> Option<Frame<'_>> {
+    let header = bytes.get(at..at + HEADER)?;
+    let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    let seq = u64::from_le_bytes(header[4..12].try_into().unwrap());
+    let end = at + HEADER + len;
+    let payload = bytes.get(at + HEADER..end)?;
+    (header[12..] == check(seq, payload)).then_some((seq, payload, end))
+}
+
 /// The whole frames at the start of `bytes`, each with its save and where
 /// it ends, and where the last of them ends.
 fn frames(bytes: &[u8]) -> (Vec<Frame<'_>>, usize) {
     let (mut found, mut at) = (Vec::new(), 0);
-    while let Some(header) = bytes.get(at..at + HEADER) {
-        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        let seq = u64::from_le_bytes(header[4..12].try_into().unwrap());
-        let Some(payload) = bytes.get(at + HEADER..at + HEADER + len) else {
-            break;
-        };
-        if header[12..] != check(seq, payload) {
-            break;
-        }
-        at += HEADER + len;
-        found.push((seq, payload, at));
+    while let Some(frame) = frame_at(bytes, at) {
+        at = frame.2;
+        found.push(frame);
     }
     (found, at)
 }
 
-/// Whether the frame at `at`, which failed its check, is followed by a valid
-/// one. A torn write leaves only a partial tail, so that is corruption.
-fn is_corrupt(bytes: &[u8], at: usize) -> bool {
-    let Some(len) = bytes.get(at..at + 4) else {
-        return false;
-    };
-    let next = at + HEADER + u32::from_le_bytes(len.try_into().unwrap()) as usize;
-    bytes
-        .get(next..)
-        .is_some_and(|rest| !frames(rest).0.is_empty())
+/// The save of the whole frame right after the damaged one at `at`, if any.
+fn following(bytes: &[u8], at: usize) -> Option<u64> {
+    let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().unwrap()) as usize;
+    frame_at(bytes, at + HEADER + len).map(|(seq, ..)| seq)
+}
+
+/// Whether the damaged frame at `at` may be one that save `seq` was
+/// interrupted writing: it names `seq`, less any bytes that never reached
+/// the disk and so read as zero.
+fn interrupted(bytes: &[u8], at: usize, seq: u64) -> bool {
+    bytes.get(at + 4..at + 12).is_none_or(|named| {
+        let mut both = named.iter().zip(seq.to_le_bytes());
+        both.all(|(named, byte)| *named == 0 || *named == byte)
+    })
 }
 
 /// Appends a row, or its deletion for `None`.
@@ -646,9 +684,16 @@ fn remove_dir(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use axion_state_layout::flat::Database;
 
     use super::*;
+
+    thread_local! {
+        /// Frames this thread has checked.
+        pub(super) static CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn dir(name: &str) -> PathBuf {
         let dir =
@@ -817,6 +862,200 @@ mod tests {
         fs::write(&log, bytes).unwrap();
         let opened = ChangelogState::open(&dir).err().unwrap().to_string();
         assert!(opened.contains("corrupt frame at byte 0"), "{opened}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every log in `dir`, with its bytes.
+    fn logs(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let shards = (0..SHARDS).map(|i| dir.join(format!("s{i}")).join(LOG));
+        shards
+            .chain([dir.join(TIPS)])
+            .map(|path| (path.clone(), fs::read(path).ok()))
+            .collect()
+    }
+
+    #[test]
+    fn refuses_a_shard_two_saves_ahead_of_the_tips() {
+        type Damage = fn(&Path, Vec<u8>, &[usize]);
+        let cases: [(&str, Damage); 5] = [
+            ("length", |path, mut tips, starts| {
+                tips[starts[1]] ^= 1;
+                fs::write(path, tips).unwrap();
+            }),
+            ("adjacent", |path, mut tips, starts| {
+                tips[starts[1] + HEADER] ^= 1;
+                tips[starts[2] + HEADER] ^= 1;
+                fs::write(path, tips).unwrap();
+            }),
+            ("zeroed", |path, mut tips, starts| {
+                tips[starts[1]..starts[2] + HEADER].fill(0);
+                fs::write(path, tips).unwrap();
+            }),
+            ("only", |path, mut tips, starts| {
+                tips.drain(..starts[2]);
+                tips[HEADER] ^= 1;
+                fs::write(path, tips).unwrap();
+            }),
+            ("missing", |path, _, _| fs::remove_file(path).unwrap()),
+        ];
+        for (name, damage) in cases {
+            let dir = dir(&format!("ahead-{name}"));
+            save_twice(&dir);
+            let path = dir.join(TIPS);
+            let tips = fs::read(&path).unwrap();
+            let ends: Vec<_> = frames(&tips).0.iter().map(|(.., end)| *end).collect();
+            damage(&path, tips, &[0, ends[0], ends[1]]);
+            let before = logs(&dir);
+
+            let opened = ChangelogState::open(&dir).err().expect(name).to_string();
+            assert!(opened.contains("holds save 3"), "{name}: {opened}");
+            assert!(logs(&dir) == before, "{name}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Appends to the shard of `key` two frames of the save after the last
+    /// tip, and returns the log's path, its bytes and where the frames start.
+    fn interrupt(dir: &Path, key: &[u8]) -> (PathBuf, Vec<u8>, usize) {
+        let state = ChangelogState::open(dir).unwrap();
+        let mut log = state.logs[shard(key)].lock().unwrap();
+        let (seq, at) = (state.pending.load(SeqCst), log.bytes as usize);
+        for byte in [8, 9] {
+            log.append(seq, &[(key, Some(&row(byte)))], true).unwrap();
+        }
+        let path = log.dir.join(LOG);
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes, at)
+    }
+
+    #[test]
+    fn drops_an_interrupted_save_that_lost_an_earlier_frame() {
+        let dir = dir("lost-frame");
+        let key = save_twice(&dir);
+        let (path, mut bytes, at) = interrupt(&dir, &key);
+        bytes[at + HEADER] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+
+        let state = ChangelogState::open(&dir).unwrap();
+        assert_eq!(state.load().unwrap().unwrap().0, 8);
+        assert_eq!(state.rows.get(&key).unwrap(), Some(row(2)));
+        assert_eq!(fs::read(&path).unwrap(), bytes[..at]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_corrupt_last_committed_frame() {
+        for interrupted in [false, true] {
+            let dir = dir(&format!("corrupt-last-{interrupted}"));
+            let key = save_twice(&dir);
+            let (path, mut bytes, at) = interrupt(&dir, &key);
+            if !interrupted {
+                bytes.truncate(at);
+            }
+            let last = frames(&bytes).0[0].2;
+            bytes[last + HEADER] ^= 1;
+            fs::write(&path, &bytes).unwrap();
+
+            let opened = ChangelogState::open(&dir).err().unwrap().to_string();
+            assert!(
+                opened.contains(&format!("corrupt frame at byte {last}")),
+                "{opened}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn tells_an_interrupted_frame_by_the_save_it_names() {
+        let whole = frame(0x0102, b"rows");
+        let zeroed = |range: std::ops::Range<usize>| {
+            let mut bytes = whole.clone();
+            bytes[range].fill(0);
+            bytes
+        };
+        for bytes in [&whole, &zeroed(0..5), &zeroed(5..24), &whole[..11].to_vec()] {
+            assert!(interrupted(bytes, 0, 0x0102), "{bytes:?}");
+        }
+        assert!(!interrupted(&frame(0x0101, b"rows"), 0, 0x0102));
+        assert!(!interrupted(&frame(0x0103, b"rows"), 0, 0x0102));
+    }
+
+    #[test]
+    fn cuts_no_log_unless_every_one_is_sound() {
+        let dir = dir("cut");
+        let key = save_twice(&dir);
+        let other = keys(16)
+            .into_iter()
+            .find(|k| shard(k) != shard(&key))
+            .unwrap();
+        interrupt(&dir, &other);
+        let path = dir.join(format!("s{}", shard(&key))).join(LOG);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[HEADER] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let mut tips = OpenOptions::new()
+            .append(true)
+            .open(dir.join(TIPS))
+            .unwrap();
+        tips.write_all(b"torn").unwrap();
+        let before = logs(&dir);
+
+        assert!(ChangelogState::open(&dir).is_err());
+        assert!(logs(&dir) == before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn checks_one_frame_after_a_damaged_tip() {
+        let dir = dir("one-check");
+        fs::create_dir_all(&dir).unwrap();
+        let mut tips = frame(1, b"tip");
+        tips[HEADER] ^= 1;
+        for seq in 2..100 {
+            tips.extend(frame(seq, b"tip"));
+        }
+        fs::write(dir.join(TIPS), tips).unwrap();
+
+        CHECKS.set(0);
+        assert!(ChangelogState::open(&dir).is_err());
+        assert_eq!(CHECKS.get(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn warns_of_a_dropped_tail() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = dir("warns");
+        save_twice(&dir);
+        let mut tips = OpenOptions::new()
+            .append(true)
+            .open(dir.join(TIPS))
+            .unwrap();
+        tips.write_all(b"torn").unwrap();
+
+        let lines = Lines::default();
+        let out = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || out.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            ChangelogState::open(&dir).unwrap();
+            ChangelogState::open(&dir).unwrap();
+        });
+        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("dropped=4").count(), 1, "{logged}");
+        assert_eq!(logged.matches("WARN").count(), 1, "{logged}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

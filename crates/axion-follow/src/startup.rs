@@ -348,6 +348,7 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
             alloc,
             genesis_time_secs: Some(native.genesis_time.seconds.max(0) as u64),
             expected: import::ChainParams {
+                chain_id: native.evm_chain_id,
                 gas_limit: native.block_gas_limit,
                 first_road,
                 params,

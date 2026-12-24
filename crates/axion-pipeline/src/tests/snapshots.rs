@@ -41,6 +41,7 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
     let run = |c: &mut Chain, height: u64, records| {
         let timestamp = 1_767_225_600 + height;
         let header = RoadBlockHeader {
+            chain_id: Some(713715),
             index: Some(height),
             epoch_index: Some((height - 1) / 4),
             timestamp: Some(Timestamp {

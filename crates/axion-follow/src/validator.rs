@@ -19,7 +19,7 @@ use axion_p2p::autobahn::Timestamp;
 use axion_p2p::follow::Epochs;
 use axion_p2p::giga::{client_config, server_config, BULK_KINDS, SYNC_KINDS};
 use axion_p2p::handshake::{
-    handshake_as_validator_over, handshake_tls, node_id, Peer as Remote, Role, Sip9Params,
+    handshake_as_validator_over, handshake_tls, node_id, Giga, Peer as Remote, Role, Sip9Params,
     Sip9Peer, Validator,
 };
 use axion_p2p::mux::Mux;
@@ -136,7 +136,7 @@ pub async fn start(
         .iter()
         .filter_map(|p| p.tls_rpk.as_ref().map(|rpk| (p.node_key, rpk.clone())))
         .collect();
-    let chain_id = network_id.parse::<u64>().unwrap_or(0);
+    let chain_id = epoch.committee.chain_id();
     let anchor = anchor_from_epochs(chain_id, epochs.as_ref(), start)
         .ok_or_else(|| format!("no committee for road {start}"))?;
     let allow_local = parse_host_port(&opts.addr)
@@ -316,12 +316,12 @@ impl Me {
             .unwrap_or(0)
     }
 
-    async fn handshake(&self, conn: Conn) -> Result<(Conn, Remote)> {
+    async fn handshake(&self, conn: Conn, giga: &Giga) -> Result<(Conn, Remote)> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
         };
-        handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator).await
+        handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator, giga).await
     }
 
     async fn handshake_tls(
@@ -380,7 +380,8 @@ impl Me {
         }
         let io = Io::Tcp(self.dial_tcp(&peer.address, filter_routable).await?);
         let conn = SecretConnection::new(io).await?;
-        let (conn, remote) = self.handshake(conn).await?;
+        let giga = Giga::dial(self.chain_id, peer.node_key, Some(peer.validator_key));
+        let (conn, remote) = self.handshake(conn, &giga).await?;
         Ok((conn, None, remote))
     }
 
@@ -471,7 +472,7 @@ impl Me {
         }
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
-        let (conn, remote) = self.handshake(conn).await?;
+        let (conn, remote) = self.handshake(conn, &Giga::accept(self.chain_id)).await?;
         let role = self.admit_role(&remote)?;
         Ok(Some((conn, None, role)))
     }
@@ -812,7 +813,7 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("axion-follow-{name}-{}", std::process::id()));
         let epochs: Arc<dyn Epochs + Send + Sync> =
-            Arc::new(One(Committee::new(vec![member]).unwrap()));
+            Arc::new(One(Committee::new(713715, vec![member]).unwrap()));
         let node = Node::open(Config {
             seed,
             dir: dir.clone(),

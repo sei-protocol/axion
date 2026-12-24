@@ -1,476 +1,472 @@
 {
-  "description": "Autobahn messages: the canonical bytes and hash of each hashed message (2.1, 2.2), the signing digest of each kind of signed message (2.2), and the encoding of the wire messages (2.7). `canonical` is the canonical bytes; `output` is the SHA-256 hash or signing digest, or for `encoding` the encoded bytes. Keys and signatures are placeholder bytes, not real Ed25519 values.",
-  "source": "sei-chain@f8da19f2b sei-tendermint/internal/hashable (MarshalCanonical, ToHash) for `hash` and `signing_digest`, and protobuf-go deterministic Marshal for `encoding`, over the messages of sei-tendermint/internal/autobahn/autobahn.proto and sei-tendermint/internal/p2p/giga/api.proto, generated with a throwaway Go test",
-  "proves": "02 \u00a72.1, \u00a72.2, \u00a72.7",
-  "sip": "Giga",
   "cases": [
     {
-      "name": "payload",
+      "canonical": "0a080880e2cfaa061005320402f86b073201013890c8024088a401",
       "computes": "hash",
       "input": {
         "message": "autobahn.Payload",
         "value": {
           "created_at": {
-            "seconds": 1700000000,
-            "nanos": 5
+            "nanos": 5,
+            "seconds": 1700000000
           },
+          "total_gas_estimated": 21000,
+          "total_gas_wanted": 42000,
           "txs": [
             "02f86b07",
             "01"
-          ],
-          "total_gas_wanted": 42000,
-          "total_gas_estimated": 21000
+          ]
         }
       },
-      "canonical": "0a080880e2cfaa061005320402f86b073201013890c8024088a401",
+      "name": "payload",
       "output": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
     },
     {
-      "name": "payload zero and no transactions",
+      "canonical": "0a040800100038004000",
       "computes": "hash",
       "input": {
         "message": "autobahn.Payload",
         "value": {
           "created_at": {
-            "seconds": 0,
-            "nanos": 0
+            "nanos": 0,
+            "seconds": 0
           },
-          "total_gas_wanted": 0,
-          "total_gas_estimated": 0
+          "total_gas_estimated": 0,
+          "total_gas_wanted": 0
         }
       },
-      "canonical": "0a040800100038004000",
+      "name": "payload zero and no transactions",
       "output": "dea6252eb36c773710f8a6d018aad270bc0810a35fd956cdd6ef1b627cf81aff"
     },
     {
-      "name": "lane block header",
+      "canonical": "0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b",
       "computes": "hash",
       "input": {
         "message": "autobahn.LaneBlockHeader",
         "value": {
+          "chain_id": 713715,
+          "height": 7,
           "lane_id": {
+            "joined": 0,
             "validator": {
               "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-            },
-            "joined": 0
+            }
           },
-          "height": 7,
-          "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
+          "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
           "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
         }
       },
-      "canonical": "0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d",
-      "output": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
+      "name": "lane block header",
+      "output": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2"
     },
     {
-      "name": "lane block header at height zero",
+      "canonical": "0a260a220a202222222222222222222222222222222222222222222222222222222222222222100310001a2000000000000000000000000000000000000000000000000000000000000000002220c3e20f5daafb7bd4dcb8dda8f98c3cf648dff361fdacfdd13e10610f78ffa61828f3c72b",
       "computes": "hash",
       "input": {
         "message": "autobahn.LaneBlockHeader",
         "value": {
+          "chain_id": 713715,
+          "height": 0,
           "lane_id": {
+            "joined": 3,
             "validator": {
               "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-            },
-            "joined": 3
+            }
           },
-          "height": 0,
           "parent_hash": "0000000000000000000000000000000000000000000000000000000000000000",
           "payload_hash": "c3e20f5daafb7bd4dcb8dda8f98c3cf648dff361fdacfdd13e10610f78ffa618"
         }
       },
-      "canonical": "0a260a220a202222222222222222222222222222222222222222222222222222222222222222100310001a2000000000000000000000000000000000000000000000000000000000000000002220c3e20f5daafb7bd4dcb8dda8f98c3cf648dff361fdacfdd13e10610f78ffa618",
-      "output": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
+      "name": "lane block header at height zero",
+      "output": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883"
     },
     {
-      "name": "lane vote",
+      "canonical": "080312720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b",
       "computes": "hash",
       "input": {
         "message": "autobahn.LaneVote",
         "value": {
           "epoch_index": 3,
           "header": {
+            "chain_id": 713715,
+            "height": 7,
             "lane_id": {
+              "joined": 0,
               "validator": {
                 "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-              },
-              "joined": 0
+              }
             },
-            "height": 7,
-            "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
+            "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
             "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
           }
         }
       },
-      "canonical": "0803126e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d",
-      "output": "95352aeee64d476c81307d1818099824043a74021e1b7c345a718f3ec8f8531b"
+      "name": "lane vote",
+      "output": "52039b679cb1b9bdcb4c2f486466f3ca15d41b210ce8aed81f8abf30e7fc9467"
     },
     {
-      "name": "view",
+      "canonical": "10011803200c",
       "computes": "hash",
       "input": {
         "message": "autobahn.View",
         "value": {
+          "epoch_index": 3,
           "height": 12,
-          "number": 1,
-          "epoch_index": 3
+          "number": 1
         }
       },
-      "canonical": "10011803200c",
+      "name": "view",
       "output": "d510657ca636f248283cb083d129b4873b0769ed989ecbb054b05034f19e277c"
     },
     {
-      "name": "road block header",
+      "canonical": "0a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b",
       "computes": "hash",
       "input": {
         "message": "autobahn.RoadBlockHeader",
         "value": {
-          "timestamp": {
-            "seconds": 1700000000,
-            "nanos": 5
-          },
+          "chain_id": 713715,
+          "epoch_index": 3,
+          "height": 12,
           "lane_ranges": [
             {
+              "first": 5,
               "lane_id": {
+                "joined": 0,
                 "validator": {
                   "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                },
-                "joined": 0
+                }
               },
-              "first": 5,
-              "next": 8,
-              "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
+              "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+              "next": 8
             },
             {
+              "first": 0,
               "lane_id": {
+                "joined": 3,
                 "validator": {
                   "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                },
-                "joined": 3
+                }
               },
-              "first": 0,
-              "next": 1,
-              "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
+              "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+              "next": 1
             }
           ],
-          "epoch_index": 3,
-          "height": 12
-        }
-      },
-      "canonical": "0a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c",
-      "output": "555b8e89125d787686648847ac81d65fc0460409e0464f67ec4f6e39cca19d08"
-    },
-    {
-      "name": "road block header without lane ranges",
-      "computes": "hash",
-      "input": {
-        "message": "autobahn.RoadBlockHeader",
-        "value": {
           "timestamp": {
-            "seconds": 1700000000,
-            "nanos": 5
-          },
-          "epoch_index": 2,
-          "height": 300
-        }
-      },
-      "canonical": "0a080880e2cfaa061005180228ac02",
-      "output": "989db060c09bf493e5db9001c5fdeeb8c69f8f6963a267c7c45523233a51ec4f"
-    },
-    {
-      "name": "timeout vote with view number zero",
-      "computes": "hash",
-      "input": {
-        "message": "autobahn.TimeoutVote",
-        "value": {
-          "view": {
-            "height": 12,
-            "number": 1,
-            "epoch_index": 3
-          },
-          "latest_prepare_qc_view_number": 0
-        }
-      },
-      "canonical": "0a0610011803200c1000",
-      "output": "5f3ebafdd6b8f8e9e4e28675d69811a58fe7dce226d0c96892279ee40a42a0d6"
-    },
-    {
-      "name": "timeout vote without view number",
-      "computes": "hash",
-      "input": {
-        "message": "autobahn.TimeoutVote",
-        "value": {
-          "view": {
-            "height": 12,
-            "number": 1,
-            "epoch_index": 3
+            "nanos": 5,
+            "seconds": 1700000000
           }
         }
       },
-      "canonical": "0a0610011803200c",
-      "output": "7052d30276e60a305d66094de49f7e9804f7716b6f3e1953ddcd181810ee13e8"
+      "name": "road block header",
+      "output": "9d49fa29b1b7ed763b7c03cfd31f0f6c92fee7a8650d6eadd6faa9ffe1569f73"
     },
     {
-      "name": "app proposal",
+      "canonical": "0a080880e2cfaa061005180228ac0238f3c72b",
+      "computes": "hash",
+      "input": {
+        "message": "autobahn.RoadBlockHeader",
+        "value": {
+          "chain_id": 713715,
+          "epoch_index": 2,
+          "height": 300,
+          "timestamp": {
+            "nanos": 5,
+            "seconds": 1700000000
+          }
+        }
+      },
+      "name": "road block header without lane ranges",
+      "output": "c7a9a3f1814b151f035007c198a1667bafc28eee54237b5ab429ce021456e3d3"
+    },
+    {
+      "canonical": "0a0610011803200c100018f3c72b",
+      "computes": "hash",
+      "input": {
+        "message": "autobahn.TimeoutVote",
+        "value": {
+          "chain_id": 713715,
+          "latest_prepare_qc_view_number": 0,
+          "view": {
+            "epoch_index": 3,
+            "height": 12,
+            "number": 1
+          }
+        }
+      },
+      "name": "timeout vote with view number zero",
+      "output": "eb45fd8d6a9ef972361a08cc046eb40284deb42fe008cced2371299e3acdf4af"
+    },
+    {
+      "canonical": "0a0610011803200c18f3c72b",
+      "computes": "hash",
+      "input": {
+        "message": "autobahn.TimeoutVote",
+        "value": {
+          "chain_id": 713715,
+          "view": {
+            "epoch_index": 3,
+            "height": 12,
+            "number": 1
+          }
+        }
+      },
+      "name": "timeout vote without view number",
+      "output": "1b11790b94daf000c33f14ee9253b334955fece0274f0028214d7aafbb22e9ad"
+    },
+    {
+      "canonical": "1a2066666666666666666666666666666666666666666666666666666666666666662003380c40f3c72b",
       "computes": "hash",
       "input": {
         "message": "autobahn.AppProposal",
         "value": {
-          "height": 12,
           "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
-          "epoch_index": 3
+          "chain_id": 713715,
+          "epoch_index": 3,
+          "height": 12
         }
       },
-      "canonical": "1a2066666666666666666666666666666666666666666666666666666666666666662003380c",
-      "output": "9b02303a4dd61e940d0716fa0726be0c55e8a73ef637448722c71a266775c8b2"
+      "name": "app proposal",
+      "output": "dcd31d93b1887ccac3867955dcfbae982225888386f19f14b6f215551610106d"
     },
     {
-      "name": "sign lane proposal",
+      "canonical": "5291010a720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b121b0a080880e2cfaa061005320402f86b073201013890c8024088a401",
       "computes": "signing_digest",
       "input": {
-        "message": "autobahn.Msg",
         "field": "lane_proposal_v2",
+        "message": "autobahn.Msg",
         "value": {
           "header": {
+            "chain_id": 713715,
+            "height": 7,
             "lane_id": {
+              "joined": 0,
               "validator": {
                 "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-              },
-              "joined": 0
+              }
             },
-            "height": 7,
-            "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
+            "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
             "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
           },
           "payload": {
             "created_at": {
-              "seconds": 1700000000,
-              "nanos": 5
+              "nanos": 5,
+              "seconds": 1700000000
             },
+            "total_gas_estimated": 21000,
+            "total_gas_wanted": 42000,
             "txs": [
               "02f86b07",
               "01"
-            ],
-            "total_gas_wanted": 42000,
-            "total_gas_estimated": 21000
+            ]
           }
         }
       },
-      "canonical": "528d010a6e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d121b0a080880e2cfaa061005320402f86b073201013890c8024088a401",
-      "output": "acb70958ca8394dc7f0466c8f6e094faedd567ece35b7b0f03ffff03ad9ec5b2"
+      "name": "sign lane proposal",
+      "output": "66f0cc7469d49cc117c7695b3faf2ca394e3164a932fc6ac71c6d8f740e7851d"
     },
     {
-      "name": "sign lane vote",
+      "canonical": "6276080312720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b",
       "computes": "signing_digest",
       "input": {
-        "message": "autobahn.Msg",
         "field": "lane_vote_v3",
+        "message": "autobahn.Msg",
         "value": {
           "epoch_index": 3,
           "header": {
+            "chain_id": 713715,
+            "height": 7,
             "lane_id": {
+              "joined": 0,
               "validator": {
                 "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-              },
-              "joined": 0
+              }
             },
-            "height": 7,
-            "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
+            "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
             "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
           }
         }
       },
-      "canonical": "62720803126e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d",
-      "output": "6c779378ddba67d786937fbda854f63048f0956cc2b32706f73e572d308f370e"
+      "name": "sign lane vote",
+      "output": "3cf9392949b467431453274f71e76df37d79daa94f461893e156d1e5f6957004"
     },
     {
-      "name": "sign proposal",
+      "canonical": "1ab7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b4001",
       "computes": "signing_digest",
       "input": {
-        "message": "autobahn.Msg",
         "field": "proposal",
+        "message": "autobahn.Msg",
         "value": {
           "header": {
-            "timestamp": {
-              "seconds": 1700000000,
-              "nanos": 5
-            },
-            "lane_ranges": [
-              {
-                "lane_id": {
-                  "validator": {
-                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "joined": 0
-                },
-                "first": 5,
-                "next": 8,
-                "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-              },
-              {
-                "lane_id": {
-                  "validator": {
-                    "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                  },
-                  "joined": 3
-                },
-                "first": 0,
-                "next": 1,
-                "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-              }
-            ],
+            "chain_id": 713715,
             "epoch_index": 3,
-            "height": 12
-          },
-          "view_number": 1
-        }
-      },
-      "canonical": "1ab3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c4001",
-      "output": "4caab26a39007561e71c2025752e8371759b7f0abf5524c1a92e6aaa9ae5b8d9"
-    },
-    {
-      "name": "sign prepare vote",
-      "computes": "signing_digest",
-      "input": {
-        "message": "autobahn.Msg",
-        "field": "prepare_vote_v2",
-        "value": {
-          "header": {
-            "timestamp": {
-              "seconds": 1700000000,
-              "nanos": 5
-            },
-            "lane_ranges": [
-              {
-                "lane_id": {
-                  "validator": {
-                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "joined": 0
-                },
-                "first": 5,
-                "next": 8,
-                "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-              },
-              {
-                "lane_id": {
-                  "validator": {
-                    "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                  },
-                  "joined": 3
-                },
-                "first": 0,
-                "next": 1,
-                "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-              }
-            ],
-            "epoch_index": 3,
-            "height": 12
-          },
-          "view_number": 1
-        }
-      },
-      "canonical": "42b3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c4001",
-      "output": "8e27df534aac304df81222635db2ff1806344fa49cc2e82be7dd76c89cc03036"
-    },
-    {
-      "name": "sign commit vote",
-      "computes": "signing_digest",
-      "input": {
-        "message": "autobahn.Msg",
-        "field": "commit_vote_v2",
-        "value": {
-          "header": {
-            "timestamp": {
-              "seconds": 1700000000,
-              "nanos": 5
-            },
-            "lane_ranges": [
-              {
-                "lane_id": {
-                  "validator": {
-                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "joined": 0
-                },
-                "first": 5,
-                "next": 8,
-                "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-              },
-              {
-                "lane_id": {
-                  "validator": {
-                    "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                  },
-                  "joined": 3
-                },
-                "first": 0,
-                "next": 1,
-                "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-              }
-            ],
-            "epoch_index": 3,
-            "height": 12
-          },
-          "view_number": 1
-        }
-      },
-      "canonical": "4ab3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c4001",
-      "output": "b17233a36fdd04eaa8e697fac8b7224c7608311996f77ab33b57a37e662be849"
-    },
-    {
-      "name": "sign timeout vote",
-      "computes": "signing_digest",
-      "input": {
-        "message": "autobahn.Msg",
-        "field": "timeout_vote",
-        "value": {
-          "view": {
             "height": 12,
-            "number": 1,
-            "epoch_index": 3
+            "lane_ranges": [
+              {
+                "first": 5,
+                "lane_id": {
+                  "joined": 0,
+                  "validator": {
+                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                  }
+                },
+                "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                "next": 8
+              },
+              {
+                "first": 0,
+                "lane_id": {
+                  "joined": 3,
+                  "validator": {
+                    "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                  }
+                },
+                "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                "next": 1
+              }
+            ],
+            "timestamp": {
+              "nanos": 5,
+              "seconds": 1700000000
+            }
           },
-          "latest_prepare_qc_view_number": 0
+          "view_number": 1
         }
       },
-      "canonical": "320a0a0610011803200c1000",
-      "output": "7ff06c4269160c377cc526f8b414ca39532aa3d4276fd66542c4baa29e9031cc"
+      "name": "sign proposal",
+      "output": "a0d3d9e497dcc7c78fc9789d935cb4e44422dfdb2a26a9fa6e272bfc78d2297b"
     },
     {
-      "name": "sign app vote",
+      "canonical": "42b7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b4001",
       "computes": "signing_digest",
       "input": {
+        "field": "prepare_vote_v2",
         "message": "autobahn.Msg",
-        "field": "app_vote",
         "value": {
-          "height": 12,
-          "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
-          "epoch_index": 3
+          "header": {
+            "chain_id": 713715,
+            "epoch_index": 3,
+            "height": 12,
+            "lane_ranges": [
+              {
+                "first": 5,
+                "lane_id": {
+                  "joined": 0,
+                  "validator": {
+                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                  }
+                },
+                "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                "next": 8
+              },
+              {
+                "first": 0,
+                "lane_id": {
+                  "joined": 3,
+                  "validator": {
+                    "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                  }
+                },
+                "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                "next": 1
+              }
+            ],
+            "timestamp": {
+              "nanos": 5,
+              "seconds": 1700000000
+            }
+          },
+          "view_number": 1
         }
       },
-      "canonical": "3a261a2066666666666666666666666666666666666666666666666666666666666666662003380c",
-      "output": "4c66ddf5bbeeb66d4702eac6be4b05f909fd1aad7c1e57ff850d5ed1ea8eb6a3"
+      "name": "sign prepare vote",
+      "output": "d4a5173c7228e517cba20afee6fb5ad44cc9900b909348104dc670f0cd91c2fb"
     },
     {
-      "name": "lane QC",
+      "canonical": "4ab7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b4001",
+      "computes": "signing_digest",
+      "input": {
+        "field": "commit_vote_v2",
+        "message": "autobahn.Msg",
+        "value": {
+          "header": {
+            "chain_id": 713715,
+            "epoch_index": 3,
+            "height": 12,
+            "lane_ranges": [
+              {
+                "first": 5,
+                "lane_id": {
+                  "joined": 0,
+                  "validator": {
+                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                  }
+                },
+                "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                "next": 8
+              },
+              {
+                "first": 0,
+                "lane_id": {
+                  "joined": 3,
+                  "validator": {
+                    "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                  }
+                },
+                "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                "next": 1
+              }
+            ],
+            "timestamp": {
+              "nanos": 5,
+              "seconds": 1700000000
+            }
+          },
+          "view_number": 1
+        }
+      },
+      "name": "sign commit vote",
+      "output": "adec72c1b12aa34002170143d2c6196a745c5ad6bd118d2b7a379940ffcae074"
+    },
+    {
+      "canonical": "320e0a0610011803200c100018f3c72b",
+      "computes": "signing_digest",
+      "input": {
+        "field": "timeout_vote",
+        "message": "autobahn.Msg",
+        "value": {
+          "chain_id": 713715,
+          "latest_prepare_qc_view_number": 0,
+          "view": {
+            "epoch_index": 3,
+            "height": 12,
+            "number": 1
+          }
+        }
+      },
+      "name": "sign timeout vote",
+      "output": "07ca3bd3a22d56e9f2e32ca6f0616842a75f7d2080633c9b12db8e386cb35328"
+    },
+    {
+      "canonical": "3a2a1a2066666666666666666666666666666666666666666666666666666666666666662003380c40f3c72b",
+      "computes": "signing_digest",
+      "input": {
+        "field": "app_vote",
+        "message": "autobahn.Msg",
+        "value": {
+          "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
+          "chain_id": 713715,
+          "epoch_index": 3,
+          "height": 12
+        }
+      },
+      "name": "sign app vote",
+      "output": "0548ba8f4e295d4c4a0a24cf06dba3b0d474c93ea958af6302a2c1fbc83c85f7"
+    },
+    {
       "computes": "encoding",
       "input": {
         "message": "autobahn.LaneQC",
         "value": {
-          "vote_v3": {
-            "epoch_index": 3,
-            "header": {
-              "lane_id": {
-                "validator": {
-                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                },
-                "joined": 0
-              },
-              "height": 7,
-              "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
-              "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
-            }
-          },
           "sigs": [
             {
               "key": {
@@ -478,53 +474,83 @@
               },
               "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
             }
-          ]
+          ],
+          "vote_v3": {
+            "epoch_index": 3,
+            "header": {
+              "chain_id": 713715,
+              "height": 7,
+              "lane_id": {
+                "joined": 0,
+                "validator": {
+                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                }
+              },
+              "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
+              "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
+            }
+          }
         }
       },
-      "output": "12660a220a20111111111111111111111111111111111111111111111111111111111111111112407777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777722720803126e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
+      "name": "lane QC",
+      "output": "12660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777772276080312720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b"
     },
     {
-      "name": "full commit QC",
       "computes": "encoding",
       "input": {
         "message": "autobahn.FullCommitQC",
         "value": {
-          "qc": {
-            "vote_v2": {
-              "header": {
-                "timestamp": {
-                  "seconds": 1700000000,
-                  "nanos": 5
-                },
-                "lane_ranges": [
-                  {
-                    "lane_id": {
-                      "validator": {
-                        "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                      },
-                      "joined": 0
-                    },
-                    "first": 5,
-                    "next": 8,
-                    "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-                  },
-                  {
-                    "lane_id": {
-                      "validator": {
-                        "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                      },
-                      "joined": 3
-                    },
-                    "first": 0,
-                    "next": 1,
-                    "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-                  }
-                ],
-                "epoch_index": 3,
-                "height": 12
+          "headers_v2": [
+            {
+              "chain_id": 713715,
+              "height": 5,
+              "lane_id": {
+                "joined": 0,
+                "validator": {
+                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                }
               },
-              "view_number": 1
+              "parent_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+              "payload_hash": "f2e32dc2854cd2c3ea50bf6af95dde2efb1469ac8ca9a3f828aaab30dbd88e32"
             },
+            {
+              "chain_id": 713715,
+              "height": 6,
+              "lane_id": {
+                "joined": 0,
+                "validator": {
+                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                }
+              },
+              "parent_hash": "3a6ad7c1e86be0e58e640c8e56e7798ced0ba49a5a38882299b5053ceb8ad0a8",
+              "payload_hash": "1677e5f0b19a11e803c30a70346407102e9717a9d70488e08b78f7dec760dfe5"
+            },
+            {
+              "chain_id": 713715,
+              "height": 7,
+              "lane_id": {
+                "joined": 0,
+                "validator": {
+                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                }
+              },
+              "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
+              "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
+            },
+            {
+              "chain_id": 713715,
+              "height": 0,
+              "lane_id": {
+                "joined": 3,
+                "validator": {
+                  "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                }
+              },
+              "parent_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+              "payload_hash": "c3e20f5daafb7bd4dcb8dda8f98c3cf648dff361fdacfdd13e10610f78ffa618"
+            }
+          ],
+          "qc": {
             "sigs": [
               {
                 "key": {
@@ -532,69 +558,54 @@
                 },
                 "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
               }
-            ]
-          },
-          "headers_v2": [
-            {
-              "lane_id": {
-                "validator": {
-                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                },
-                "joined": 0
+            ],
+            "vote_v2": {
+              "header": {
+                "chain_id": 713715,
+                "epoch_index": 3,
+                "height": 12,
+                "lane_ranges": [
+                  {
+                    "first": 5,
+                    "lane_id": {
+                      "joined": 0,
+                      "validator": {
+                        "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                      }
+                    },
+                    "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                    "next": 8
+                  },
+                  {
+                    "first": 0,
+                    "lane_id": {
+                      "joined": 3,
+                      "validator": {
+                        "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                      }
+                    },
+                    "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                    "next": 1
+                  }
+                ],
+                "timestamp": {
+                  "nanos": 5,
+                  "seconds": 1700000000
+                }
               },
-              "height": 5,
-              "parent_hash": "3333333333333333333333333333333333333333333333333333333333333333",
-              "payload_hash": "f2e32dc2854cd2c3ea50bf6af95dde2efb1469ac8ca9a3f828aaab30dbd88e32"
-            },
-            {
-              "lane_id": {
-                "validator": {
-                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                },
-                "joined": 0
-              },
-              "height": 6,
-              "parent_hash": "7202e835188f274e9c1d34bf267d64e0f541aca4011f7e5ac51b9b1e94167bcb",
-              "payload_hash": "1677e5f0b19a11e803c30a70346407102e9717a9d70488e08b78f7dec760dfe5"
-            },
-            {
-              "lane_id": {
-                "validator": {
-                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                },
-                "joined": 0
-              },
-              "height": 7,
-              "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
-              "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
-            },
-            {
-              "lane_id": {
-                "validator": {
-                  "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                },
-                "joined": 3
-              },
-              "height": 0,
-              "parent_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-              "payload_hash": "c3e20f5daafb7bd4dcb8dda8f98c3cf648dff361fdacfdd13e10610f78ffa618"
+              "view_number": 1
             }
-          ]
+          }
         }
       },
-      "output": "0a9e021a660a220a20111111111111111111111111111111111111111111111111111111111111111112407777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777722b3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c40011a6e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010051a2033333333333333333333333333333333333333333333333333333333333333332220f2e32dc2854cd2c3ea50bf6af95dde2efb1469ac8ca9a3f828aaab30dbd88e321a6e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010061a207202e835188f274e9c1d34bf267d64e0f541aca4011f7e5ac51b9b1e94167bcb22201677e5f0b19a11e803c30a70346407102e9717a9d70488e08b78f7dec760dfe51a6e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d1a6e0a260a220a202222222222222222222222222222222222222222222222222222222222222222100310001a2000000000000000000000000000000000000000000000000000000000000000002220c3e20f5daafb7bd4dcb8dda8f98c3cf648dff361fdacfdd13e10610f78ffa618"
+      "name": "full commit QC",
+      "output": "0aa2021a660a220a20111111111111111111111111111111111111111111111111111111111111111112407777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777722b7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b40011a720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010051a2033333333333333333333333333333333333333333333333333333333333333332220f2e32dc2854cd2c3ea50bf6af95dde2efb1469ac8ca9a3f828aaab30dbd88e3228f3c72b1a720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010061a203a6ad7c1e86be0e58e640c8e56e7798ced0ba49a5a38882299b5053ceb8ad0a822201677e5f0b19a11e803c30a70346407102e9717a9d70488e08b78f7dec760dfe528f3c72b1a720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b1a720a260a220a202222222222222222222222222222222222222222222222222222222222222222100310001a2000000000000000000000000000000000000000000000000000000000000000002220c3e20f5daafb7bd4dcb8dda8f98c3cf648dff361fdacfdd13e10610f78ffa61828f3c72b"
     },
     {
-      "name": "AppQC",
       "computes": "encoding",
       "input": {
         "message": "autobahn.AppQC",
         "value": {
-          "vote": {
-            "height": 12,
-            "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
-            "epoch_index": 3
-          },
           "sigs": [
             {
               "key": {
@@ -602,23 +613,24 @@
               },
               "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
             }
-          ]
+          ],
+          "vote": {
+            "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
+            "chain_id": 713715,
+            "epoch_index": 3,
+            "height": 12
+          }
         }
       },
-      "output": "0a261a2066666666666666666666666666666666666666666666666666666666666666662003380c12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "AppQC",
+      "output": "0a2a1a2066666666666666666666666666666666666666666666666666666666666666662003380c40f3c72b12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "state sync proof",
       "computes": "encoding",
       "input": {
         "message": "autobahn.StateSyncProof",
         "value": {
           "app_qc": {
-            "vote": {
-              "height": 12,
-              "app_hash": "8fa7cde2ed10b283b91ee5b6df93c122bf945e94de6454617fdfe9b50a237f11",
-              "epoch_index": 3
-            },
             "sigs": [
               {
                 "key": {
@@ -626,44 +638,15 @@
                 },
                 "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
               }
-            ]
+            ],
+            "vote": {
+              "app_hash": "5c556b2476318497b9f804071881a163ddde4a125e8d1e5a2450bb7aed7b6b0f",
+              "chain_id": 713715,
+              "epoch_index": 3,
+              "height": 12
+            }
           },
           "commit_qc_v2": {
-            "vote_v2": {
-              "header": {
-                "timestamp": {
-                  "seconds": 1700000000,
-                  "nanos": 5
-                },
-                "lane_ranges": [
-                  {
-                    "lane_id": {
-                      "validator": {
-                        "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                      },
-                      "joined": 0
-                    },
-                    "first": 5,
-                    "next": 8,
-                    "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-                  },
-                  {
-                    "lane_id": {
-                      "validator": {
-                        "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                      },
-                      "joined": 3
-                    },
-                    "first": 0,
-                    "next": 1,
-                    "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-                  }
-                ],
-                "epoch_index": 3,
-                "height": 12
-              },
-              "view_number": 1
-            },
             "sigs": [
               {
                 "key": {
@@ -671,15 +654,51 @@
                 },
                 "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
               }
-            ]
+            ],
+            "vote_v2": {
+              "header": {
+                "chain_id": 713715,
+                "epoch_index": 3,
+                "height": 12,
+                "lane_ranges": [
+                  {
+                    "first": 5,
+                    "lane_id": {
+                      "joined": 0,
+                      "validator": {
+                        "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                      }
+                    },
+                    "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                    "next": 8
+                  },
+                  {
+                    "first": 0,
+                    "lane_id": {
+                      "joined": 3,
+                      "validator": {
+                        "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                      }
+                    },
+                    "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                    "next": 1
+                  }
+                ],
+                "timestamp": {
+                  "nanos": 5,
+                  "seconds": 1700000000
+                }
+              },
+              "view_number": 1
+            }
           },
-          "app_hash_data": "020000000000000530000000000000000c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+          "app_hash_data": "0200000000000ae3f3000000000000000c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         }
       },
-      "output": "1a90010a261a208fa7cde2ed10b283b91ee5b6df93c122bf945e94de6454617fdfe9b50a237f112003380c12660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777772ab101020000000000000530000000000000000c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000329e021a660a220a20111111111111111111111111111111111111111111111111111111111111111112407777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777722b3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c4001"
+      "name": "state sync proof",
+      "output": "1a94010a2a1a205c556b2476318497b9f804071881a163ddde4a125e8d1e5a2450bb7aed7b6b0f2003380c40f3c72b12660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777772ab1010200000000000ae3f3000000000000000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000032a2021a660a220a20111111111111111111111111111111111111111111111111111111111111111112407777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777722b7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b4001"
     },
     {
-      "name": "lane block position",
       "computes": "encoding",
       "input": {
         "message": "autobahn.LaneBlockPos",
@@ -688,36 +707,37 @@
           "offset": 2
         }
       },
+      "name": "lane block position",
       "output": "1002180c"
     },
     {
-      "name": "epoch",
       "computes": "encoding",
       "input": {
         "message": "autobahn.Epoch",
         "value": {
-          "index": 1,
           "committee": {
+            "chain_id": 713715,
             "members": [
               {
                 "lane_id": {
+                  "joined": 0,
                   "validator": {
                     "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "joined": 0
+                  }
                 },
                 "weight": 1
               }
             ]
           },
           "first_road": 100,
+          "index": 1,
           "next_road": 200
         }
       },
-      "output": "0801122c0a2a0a260a220a20111111111111111111111111111111111111111111111111111111111111111110001001186420c801"
+      "name": "epoch",
+      "output": "080112300a2a0a260a220a2011111111111111111111111111111111111111111111111111111111111111111000100110f3c72b186420c801"
     },
     {
-      "name": "consensus prepare vote",
       "computes": "encoding",
       "input": {
         "message": "autobahn.ConsensusMsg",
@@ -725,36 +745,37 @@
           "prepare_vote_v3": {
             "msg": {
               "header": {
-                "timestamp": {
-                  "seconds": 1700000000,
-                  "nanos": 5
-                },
+                "chain_id": 713715,
+                "epoch_index": 3,
+                "height": 12,
                 "lane_ranges": [
                   {
+                    "first": 5,
                     "lane_id": {
+                      "joined": 0,
                       "validator": {
                         "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                      },
-                      "joined": 0
+                      }
                     },
-                    "first": 5,
-                    "next": 8,
-                    "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
+                    "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                    "next": 8
                   },
                   {
+                    "first": 0,
                     "lane_id": {
+                      "joined": 3,
                       "validator": {
                         "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                      },
-                      "joined": 3
+                      }
                     },
-                    "first": 0,
-                    "next": 1,
-                    "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
+                    "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                    "next": 1
                   }
                 ],
-                "epoch_index": 3,
-                "height": 12
+                "timestamp": {
+                  "nanos": 5,
+                  "seconds": 1700000000
+                }
               },
               "view_number": 1
             },
@@ -767,10 +788,10 @@
           }
         }
       },
-      "output": "429e020ab3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c400112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "consensus prepare vote",
+      "output": "42a2020ab7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b400112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "consensus commit vote",
       "computes": "encoding",
       "input": {
         "message": "autobahn.ConsensusMsg",
@@ -778,36 +799,37 @@
           "commit_vote_v3": {
             "msg": {
               "header": {
-                "timestamp": {
-                  "seconds": 1700000000,
-                  "nanos": 5
-                },
+                "chain_id": 713715,
+                "epoch_index": 3,
+                "height": 12,
                 "lane_ranges": [
                   {
+                    "first": 5,
                     "lane_id": {
+                      "joined": 0,
                       "validator": {
                         "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                      },
-                      "joined": 0
+                      }
                     },
-                    "first": 5,
-                    "next": 8,
-                    "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
+                    "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                    "next": 8
                   },
                   {
+                    "first": 0,
                     "lane_id": {
+                      "joined": 3,
                       "validator": {
                         "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                      },
-                      "joined": 3
+                      }
                     },
-                    "first": 0,
-                    "next": 1,
-                    "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
+                    "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                    "next": 1
                   }
                 ],
-                "epoch_index": 3,
-                "height": 12
+                "timestamp": {
+                  "nanos": 5,
+                  "seconds": 1700000000
+                }
               },
               "view_number": 1
             },
@@ -820,74 +842,33 @@
           }
         }
       },
-      "output": "4a9e020ab3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c400112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "consensus commit vote",
+      "output": "4aa2020ab7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b400112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "consensus full proposal",
       "computes": "encoding",
       "input": {
         "message": "autobahn.ConsensusMsg",
         "value": {
           "proposal": {
-            "proposal_v2": {
-              "msg": {
-                "header": {
-                  "timestamp": {
-                    "seconds": 1700000000,
-                    "nanos": 5
+            "app_qc": {
+              "sigs": [
+                {
+                  "key": {
+                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
                   },
-                  "lane_ranges": [
-                    {
-                      "lane_id": {
-                        "validator": {
-                          "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                        },
-                        "joined": 0
-                      },
-                      "first": 5,
-                      "next": 8,
-                      "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-                    },
-                    {
-                      "lane_id": {
-                        "validator": {
-                          "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                        },
-                        "joined": 3
-                      },
-                      "first": 0,
-                      "next": 1,
-                      "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-                    }
-                  ],
-                  "epoch_index": 3,
-                  "height": 12
-                },
-                "view_number": 1
-              },
-              "sig": {
-                "key": {
-                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                },
-                "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+                  "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+                }
+              ],
+              "vote": {
+                "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
+                "chain_id": 713715,
+                "epoch_index": 3,
+                "height": 12
               }
             },
             "lane_qcs": [
               {
-                "vote_v3": {
-                  "epoch_index": 3,
-                  "header": {
-                    "lane_id": {
-                      "validator": {
-                        "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                      },
-                      "joined": 0
-                    },
-                    "height": 7,
-                    "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
-                    "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
-                  }
-                },
                 "sigs": [
                   {
                     "key": {
@@ -895,44 +876,60 @@
                     },
                     "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
                   }
-                ]
+                ],
+                "vote_v3": {
+                  "epoch_index": 3,
+                  "header": {
+                    "chain_id": 713715,
+                    "height": 7,
+                    "lane_id": {
+                      "joined": 0,
+                      "validator": {
+                        "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                      }
+                    },
+                    "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
+                    "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
+                  }
+                }
               }
             ],
-            "app_qc": {
-              "vote": {
-                "height": 12,
-                "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
-                "epoch_index": 3
-              },
-              "sigs": [
-                {
-                  "key": {
-                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
-                }
-              ]
-            }
-          }
-        }
-      },
-      "output": "0a930512dc0112660a220a20111111111111111111111111111111111111111111111111111111111111111112407777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777722720803126e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d1a90010a261a2066666666666666666666666666666666666666666666666666666666666666662003380c12660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777772a9e020ab3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c400112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
-    },
-    {
-      "name": "consensus timeout vote",
-      "computes": "encoding",
-      "input": {
-        "message": "autobahn.ConsensusMsg",
-        "value": {
-          "timeout_vote": {
-            "vote_v2": {
+            "proposal_v2": {
               "msg": {
-                "view": {
+                "header": {
+                  "chain_id": 713715,
+                  "epoch_index": 3,
                   "height": 12,
-                  "number": 1,
-                  "epoch_index": 3
+                  "lane_ranges": [
+                    {
+                      "first": 5,
+                      "lane_id": {
+                        "joined": 0,
+                        "validator": {
+                          "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                        }
+                      },
+                      "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                      "next": 8
+                    },
+                    {
+                      "first": 0,
+                      "lane_id": {
+                        "joined": 3,
+                        "validator": {
+                          "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                        }
+                      },
+                      "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                      "next": 1
+                    }
+                  ],
+                  "timestamp": {
+                    "nanos": 5,
+                    "seconds": 1700000000
+                  }
                 },
-                "latest_prepare_qc_view_number": 0
+                "view_number": 1
               },
               "sig": {
                 "key": {
@@ -940,43 +937,20 @@
                 },
                 "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
               }
-            },
+            }
+          }
+        }
+      },
+      "name": "consensus full proposal",
+      "output": "0a9f0512e00112660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777772276080312720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b1a94010a2a1a2066666666666666666666666666666666666666666666666666666666666666662003380c40f3c72b12660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777772aa2020ab7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b400112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+    },
+    {
+      "computes": "encoding",
+      "input": {
+        "message": "autobahn.ConsensusMsg",
+        "value": {
+          "timeout_vote": {
             "latest_prepare_qc": {
-              "vote_v2": {
-                "header": {
-                  "timestamp": {
-                    "seconds": 1700000000,
-                    "nanos": 5
-                  },
-                  "lane_ranges": [
-                    {
-                      "lane_id": {
-                        "validator": {
-                          "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                        },
-                        "joined": 0
-                      },
-                      "first": 5,
-                      "next": 8,
-                      "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-                    },
-                    {
-                      "lane_id": {
-                        "validator": {
-                          "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                        },
-                        "joined": 3
-                      },
-                      "first": 0,
-                      "next": 1,
-                      "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-                    }
-                  ],
-                  "epoch_index": 3,
-                  "height": 12
-                },
-                "view_number": 1
-              },
               "sigs": [
                 {
                   "key": {
@@ -984,29 +958,129 @@
                   },
                   "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
                 }
-              ]
+              ],
+              "vote_v2": {
+                "header": {
+                  "chain_id": 713715,
+                  "epoch_index": 3,
+                  "height": 12,
+                  "lane_ranges": [
+                    {
+                      "first": 5,
+                      "lane_id": {
+                        "joined": 0,
+                        "validator": {
+                          "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                        }
+                      },
+                      "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                      "next": 8
+                    },
+                    {
+                      "first": 0,
+                      "lane_id": {
+                        "joined": 3,
+                        "validator": {
+                          "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                        }
+                      },
+                      "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                      "next": 1
+                    }
+                  ],
+                  "timestamp": {
+                    "nanos": 5,
+                    "seconds": 1700000000
+                  }
+                },
+                "view_number": 1
+              }
+            },
+            "vote_v2": {
+              "msg": {
+                "chain_id": 713715,
+                "latest_prepare_qc_view_number": 0,
+                "view": {
+                  "epoch_index": 3,
+                  "height": 12,
+                  "number": 1
+                }
+              },
+              "sig": {
+                "key": {
+                  "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                },
+                "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+              }
             }
           }
         }
       },
-      "output": "229703129e0212660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777771ab3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c40011a740a0a0a0610011803200c100012660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "consensus timeout vote",
+      "output": "229f0312a20212660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777771ab7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b40011a780a0e0a0610011803200c100018f3c72b12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "consensus timeout QC",
       "computes": "encoding",
       "input": {
         "message": "autobahn.ConsensusMsg",
         "value": {
           "timeout_qc": {
+            "latest_prepare_qc": {
+              "sigs": [
+                {
+                  "key": {
+                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                  },
+                  "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+                }
+              ],
+              "vote_v2": {
+                "header": {
+                  "chain_id": 713715,
+                  "epoch_index": 3,
+                  "height": 12,
+                  "lane_ranges": [
+                    {
+                      "first": 5,
+                      "lane_id": {
+                        "joined": 0,
+                        "validator": {
+                          "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
+                        }
+                      },
+                      "last_hash": "fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad2",
+                      "next": 8
+                    },
+                    {
+                      "first": 0,
+                      "lane_id": {
+                        "joined": 3,
+                        "validator": {
+                          "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
+                        }
+                      },
+                      "last_hash": "8477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f883",
+                      "next": 1
+                    }
+                  ],
+                  "timestamp": {
+                    "nanos": 5,
+                    "seconds": 1700000000
+                  }
+                },
+                "view_number": 1
+              }
+            },
             "votes_v2": [
               {
                 "msg": {
+                  "chain_id": 713715,
+                  "latest_prepare_qc_view_number": 0,
                   "view": {
+                    "epoch_index": 3,
                     "height": 12,
-                    "number": 1,
-                    "epoch_index": 3
-                  },
-                  "latest_prepare_qc_view_number": 0
+                    "number": 1
+                  }
                 },
                 "sig": {
                   "key": {
@@ -1015,59 +1089,14 @@
                   "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
                 }
               }
-            ],
-            "latest_prepare_qc": {
-              "vote_v2": {
-                "header": {
-                  "timestamp": {
-                    "seconds": 1700000000,
-                    "nanos": 5
-                  },
-                  "lane_ranges": [
-                    {
-                      "lane_id": {
-                        "validator": {
-                          "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                        },
-                        "joined": 0
-                      },
-                      "first": 5,
-                      "next": 8,
-                      "last_hash": "fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c50"
-                    },
-                    {
-                      "lane_id": {
-                        "validator": {
-                          "ed25519": "2222222222222222222222222222222222222222222222222222222222222222"
-                        },
-                        "joined": 3
-                      },
-                      "first": 0,
-                      "next": 1,
-                      "last_hash": "83fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d82"
-                    }
-                  ],
-                  "epoch_index": 3,
-                  "height": 12
-                },
-                "view_number": 1
-              },
-              "sigs": [
-                {
-                  "key": {
-                    "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "sig": "77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
-                }
-              ]
-            }
+            ]
           }
         }
       },
-      "output": "2a9703129e0212660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777771ab3013aae010a080880e2cfaa061005124e100518082220fe5b7c24429df38ef17ed1c8375b56278b370df79b1b957db3f9a5677f0d2c502a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e10001801222083fefda5f14c93895eed6430b24c540c945770039b448cc9ec4b0439ae496d822a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c40011a740a0a0a0610011803200c100012660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "consensus timeout QC",
+      "output": "2a9f0312a20212660a220a2011111111111111111111111111111111111111111111111111111111111111111240777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777771ab7013ab2010a080880e2cfaa061005124e100518082220fc1e1830c84cd5349d15f3b651ef8da67748f77a40aa429f45c6634811122ad22a260a220a2011111111111111111111111111111111111111111111111111111111111111111000124e1000180122208477b5a8f27301b62231cbc46766de22c840f29165365f48ee8eb8d39179f8832a260a220a20222222222222222222222222222222222222222222222222222222222222222210031803280c38f3c72b40011a780a0e0a0610011803200c100018f3c72b12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "p2p lane vote",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.LaneVote",
@@ -1076,14 +1105,15 @@
             "msg": {
               "epoch_index": 3,
               "header": {
+                "chain_id": 713715,
+                "height": 7,
                 "lane_id": {
+                  "joined": 0,
                   "validator": {
                     "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "joined": 0
+                  }
                 },
-                "height": 7,
-                "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
+                "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
                 "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
               }
             },
@@ -1096,10 +1126,10 @@
           }
         }
       },
-      "output": "22dc010a720803126e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "p2p lane vote",
+      "output": "22e0010a76080312720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "p2p lane proposal",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.LaneProposal",
@@ -1107,27 +1137,28 @@
           "lane_proposal_v3": {
             "msg": {
               "header": {
+                "chain_id": 713715,
+                "height": 7,
                 "lane_id": {
+                  "joined": 0,
                   "validator": {
                     "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                  },
-                  "joined": 0
+                  }
                 },
-                "height": 7,
-                "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
+                "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
                 "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
               },
               "payload": {
                 "created_at": {
-                  "seconds": 1700000000,
-                  "nanos": 5
+                  "nanos": 5,
+                  "seconds": 1700000000
                 },
+                "total_gas_estimated": 21000,
+                "total_gas_wanted": 42000,
                 "txs": [
                   "02f86b07",
                   "01"
-                ],
-                "total_gas_wanted": 42000,
-                "total_gas_estimated": 21000
+                ]
               }
             },
             "sig": {
@@ -1139,19 +1170,20 @@
           }
         }
       },
-      "output": "1af8010a8d010a6e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d121b0a080880e2cfaa061005320402f86b073201013890c8024088a40112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "p2p lane proposal",
+      "output": "1afc010a91010a720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b121b0a080880e2cfaa061005320402f86b073201013890c8024088a40112660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "p2p app vote",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.AppVote",
         "value": {
           "app_vote_v2": {
             "msg": {
-              "height": 12,
               "app_hash": "6666666666666666666666666666666666666666666666666666666666666666",
-              "epoch_index": 3
+              "chain_id": 713715,
+              "epoch_index": 3,
+              "height": 12
             },
             "sig": {
               "key": {
@@ -1162,27 +1194,27 @@
           }
         }
       },
-      "output": "1290010a261a2066666666666666666666666666666666666666666666666666666666666666662003380c12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
+      "name": "p2p app vote",
+      "output": "1294010a2a1a2066666666666666666666666666666666666666666666666666666666666666662003380c40f3c72b12660a220a201111111111111111111111111111111111111111111111111111111111111111124077777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777"
     },
     {
-      "name": "p2p stream lane proposals request",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.StreamLaneProposalsReq",
         "value": {
           "first_height": 7,
           "lane_id": {
+            "joined": 0,
             "validator": {
               "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-            },
-            "joined": 0
+            }
           }
         }
       },
+      "name": "p2p stream lane proposals request",
       "output": "12260a220a20111111111111111111111111111111111111111111111111111111111111111110001807"
     },
     {
-      "name": "p2p get block request",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.GetBlockReq",
@@ -1193,45 +1225,46 @@
           }
         }
       },
+      "name": "p2p get block request",
       "output": "12041002180c"
     },
     {
-      "name": "p2p get block response",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.GetBlockResp",
         "value": {
           "block_v2": {
             "header": {
+              "chain_id": 713715,
+              "height": 7,
               "lane_id": {
+                "joined": 0,
                 "validator": {
                   "ed25519": "1111111111111111111111111111111111111111111111111111111111111111"
-                },
-                "joined": 0
+                }
               },
-              "height": 7,
-              "parent_hash": "3100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704",
+              "parent_hash": "31505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b",
               "payload_hash": "29b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d"
             },
             "payload": {
               "created_at": {
-                "seconds": 1700000000,
-                "nanos": 5
+                "nanos": 5,
+                "seconds": 1700000000
               },
+              "total_gas_estimated": 21000,
+              "total_gas_wanted": 42000,
               "txs": [
                 "02f86b07",
                 "01"
-              ],
-              "total_gas_wanted": 42000,
-              "total_gas_estimated": 21000
+              ]
             }
           }
         }
       },
-      "output": "128d010a6e0a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a203100f54aa9162d047b9861f2fc792e89cdd6ebe499669380182cc13b1f7de704222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d121b0a080880e2cfaa061005320402f86b073201013890c8024088a401"
+      "name": "p2p get block response",
+      "output": "1291010a720a260a220a201111111111111111111111111111111111111111111111111111111111111111100010071a2031505c5e1834bf4fbcd38bee31509a04d12118d0af37125bc790b70d551bf05b222029b295c94bf52e80a5c0b0132cad1491a6ea36827d86e62170eb0b723962ce6d28f3c72b121b0a080880e2cfaa061005320402f86b073201013890c8024088a401"
     },
     {
-      "name": "p2p stream full commit QCs request",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.StreamFullCommitQCsReq",
@@ -1239,10 +1272,10 @@
           "next_block": 12
         }
       },
+      "name": "p2p stream full commit QCs request",
       "output": "080c"
     },
     {
-      "name": "p2p stream AppQCs request",
       "computes": "encoding",
       "input": {
         "message": "p2p.giga.StreamAppQCsReq",
@@ -1250,7 +1283,12 @@
           "next_block": 12
         }
       },
+      "name": "p2p stream AppQCs request",
       "output": "080c"
     }
-  ]
+  ],
+  "description": "Autobahn messages: the canonical bytes and hash of each hashed message (2.1, 2.2), the signing digest of each kind of signed message (2.2), and the encoding of the wire messages (2.7). `canonical` is the canonical bytes; `output` is the SHA-256 hash or signing digest, or for `encoding` the encoded bytes. Keys and signatures are placeholder bytes, not real Ed25519 values.",
+  "proves": "02 §2.1, §2.2, §2.7",
+  "sip": "Giga",
+  "source": "sei-chain@b14f92339 sei-tendermint/internal/hashable (MarshalCanonical, ToHash) for `hash` and `signing_digest`, and protobuf-go deterministic Marshal for `encoding`, over the messages of sei-tendermint/internal/autobahn/autobahn.proto and sei-tendermint/internal/p2p/giga/api.proto, generated with a throwaway Go test"
 }

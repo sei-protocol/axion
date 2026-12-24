@@ -750,7 +750,7 @@ fn verify_evidence(
                 weight: m.weight,
             })
             .collect();
-        let committee = Committee::new(members)
+        let committee = Committee::new(epoch.chain_id, members)
             .map_err(|e| internal(e.to_string()))?
             .with_lane_limits(epoch.params.lanes);
         sources.insert(

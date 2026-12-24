@@ -1824,6 +1824,7 @@ fn reward_signature(epoch: u64, digest: Hash) -> axion_p2p::autobahn::Signature 
 fn app_evidence(domain: Hash, epoch: u64, road: u64, app: Hash) -> Evidence {
     use axion_p2p::autobahn::{msg_hash, AppProposal, MsgKind, SignedAppVote};
     let msg = AppProposal {
+        chain_id: Some(713715),
         epoch_index: Some(epoch),
         road_index: Some(road),
         app_hash: Some(app.to_vec()),
@@ -1916,6 +1917,7 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
     let domain = network.reward_domain.unwrap();
     let key = network.epochs.as_ref().unwrap().weights[0].0;
     let header = |height: u64| RoadBlockHeader {
+        chain_id: Some(713715),
         index: Some(height),
         epoch_index: Some((height - 1) / 3),
         timestamp: Some(Timestamp {

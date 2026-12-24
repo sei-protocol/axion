@@ -7,11 +7,14 @@ const REWARDS: RewardConfig = RewardConfig {
 };
 
 fn committee(seed: &[u8; 32], joined: u64) -> Committee {
-    Committee::new(vec![Member {
-        key: ed25519::public(seed),
-        joined,
-        weight: 1,
-    }])
+    Committee::new(
+        713715,
+        vec![Member {
+            key: ed25519::public(seed),
+            joined,
+            weight: 1,
+        }],
+    )
     .unwrap()
 }
 

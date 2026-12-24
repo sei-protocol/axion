@@ -45,6 +45,8 @@ pub struct BlockHeader {
     pub parent_hash: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "4")]
     pub payload_hash: Option<Vec<u8>>,
+    #[prost(uint64, optional, tag = "5")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -95,6 +97,8 @@ pub struct RoadBlockHeader {
     /// The hash of the previous road's header; absent on the first road.
     #[prost(bytes = "vec", optional, tag = "6")]
     pub parent_hash: Option<Vec<u8>>,
+    #[prost(uint64, optional, tag = "7")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -129,6 +133,8 @@ pub struct AppProposal {
     pub epoch_index: Option<u64>,
     #[prost(uint64, optional, tag = "7")]
     pub road_index: Option<u64>,
+    #[prost(uint64, optional, tag = "8")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -182,6 +188,8 @@ pub struct TimeoutVote {
     pub view: Option<View>,
     #[prost(uint64, optional, tag = "2")]
     pub latest_prepare_qc_view_number: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub chain_id: Option<u64>,
 }
 
 macro_rules! signed {
@@ -472,6 +480,7 @@ pub enum MsgKind {
     /// Not a sei-tendermint kind: the tip vote of a post-quantum committee.
     TipVote,
     LaneProposalV3,
+    Challenge,
     ValidatorAddrAnnouncement,
 }
 
@@ -486,6 +495,7 @@ impl MsgKind {
             Self::LaneProposal => 10,
             Self::LaneVote => 12,
             Self::TipVote => 13,
+            Self::Challenge => 13,
             Self::LaneProposalV3 => 14,
             Self::ValidatorAddrAnnouncement => 14,
         }

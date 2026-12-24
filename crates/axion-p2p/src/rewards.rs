@@ -206,11 +206,14 @@ mod tests {
             index: EPOCH,
             first_road: 10,
             next_road: 20,
-            committee: Committee::new(vec![Member {
-                key: ed25519::public(seed),
-                joined: 0,
-                weight: 1,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: ed25519::public(seed),
+                    joined: 0,
+                    weight: 1,
+                }],
+            )
             .unwrap(),
         }
     }
@@ -226,6 +229,7 @@ mod tests {
 
     fn app_vote() -> SignedAppVote {
         let msg = AppProposal {
+            chain_id: Some(713715),
             app_hash: Some(vec![4; 32]),
             epoch_index: Some(EPOCH),
             road_index: Some(11),
@@ -276,6 +280,7 @@ mod tests {
     #[test]
     fn commit_evidence_authenticates_the_header_and_view() {
         let header = RoadBlockHeader {
+            chain_id: Some(713715),
             timestamp: Some(Timestamp {
                 seconds: Some(2),
                 nanos: Some(1),
@@ -334,6 +339,7 @@ mod tests {
             ..Default::default()
         };
         let header = BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(LaneId {
                 validator: signature([0; 32]).key,
                 joined: Some(0),

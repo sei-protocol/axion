@@ -539,6 +539,7 @@ pub(crate) mod tests {
         let (server, client) = pair().await;
         let qc = |index| AppQc {
             vote: Some(AppProposal {
+                chain_id: Some(713715),
                 road_index: Some(index),
                 ..Default::default()
             }),

@@ -98,6 +98,7 @@ impl Lane {
 }
 
 pub struct Lanes {
+    chain_id: u64,
     buffer: u64,
     signer: Signer,
     lanes: HashMap<[u8; 32], Lane>,
@@ -112,6 +113,10 @@ fn lane_key(id: &LaneId) -> Result<[u8; 32]> {
 }
 
 impl Lanes {
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
     pub(crate) fn set_buffer(&mut self, buffer: u64) {
         self.buffer = if hot::enabled() {
             buffer.min(TIP_WINDOW)
@@ -121,7 +126,11 @@ impl Lanes {
     }
 
     /// The committee's lanes, each starting empty at block `first`.
-    pub fn new(seed: [u8; 32], lanes: impl IntoIterator<Item = (LaneId, u64)>) -> Result<Self> {
+    pub fn new(
+        chain_id: u64,
+        seed: [u8; 32],
+        lanes: impl IntoIterator<Item = (LaneId, u64)>,
+    ) -> Result<Self> {
         let mut map = HashMap::new();
         for (id, first) in lanes {
             let lane = Lane {
@@ -133,6 +142,7 @@ impl Lanes {
             map.insert(lane_key(&lane.id)?, lane);
         }
         Ok(Self {
+            chain_id,
             buffer: axion_p2p::verify::LaneLimits::default().buffer(),
             signer: Signer::new(seed),
             lanes: map,
@@ -223,6 +233,7 @@ impl Lanes {
             parent_hash: Some(parent.to_vec()),
             payload_hash: Some(axion_p2p::autobahn::hash(&payload).to_vec()),
             lane_id: Some(lane.id.clone()),
+            chain_id: Some(self.chain_id),
         };
         let hash = block_header_hash(&header).map_err(|e| Error::new(e.to_string()))?;
         let block = Block {
@@ -246,18 +257,24 @@ impl Lanes {
     /// Takes a block a lane's validator sent. An invalid block, or one signed by
     /// anyone but its lane's validator, is an error and its sender misbehaved.
     pub fn push(&mut self, signed: SignedBlock) -> Result<Pushed> {
-        self.push_checked(&Self::check(signed)?)
+        self.push_checked(&Self::check(self.chain_id, signed)?)
     }
 
     /// Checks a block a lane's validator sent, as `push` does, for
     /// `push_checked`.
-    pub fn check(signed: SignedBlock) -> Result<Checked> {
+    pub fn check(chain_id: u64, signed: SignedBlock) -> Result<Checked> {
         let (Some(block), Some(sig)) = (&signed.msg, &signed.sig) else {
             return err("lane proposal without a block or signature");
         };
         let Some(header) = &block.header else {
             return err("block without a header");
         };
+        if header.chain_id != Some(chain_id) {
+            return err(format!(
+                "lane block of chain ID {:?}, want {chain_id}",
+                header.chain_id
+            ));
+        }
         let id = header
             .lane_id
             .as_ref()

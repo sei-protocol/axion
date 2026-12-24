@@ -825,6 +825,7 @@ mod tests {
         let gas_limit = 10_000_000u64;
 
         let header = RoadBlockHeader {
+            chain_id: Some(713715),
             index: Some(road),
             epoch_index: Some(0),
             timestamp: Some(Timestamp {
@@ -890,6 +891,7 @@ mod tests {
         )
         .to_vec();
         let app_vote = AppProposal {
+            chain_id: Some(713715),
             road_index: Some(road),
             epoch_index: Some(0),
             app_hash: Some(app_hash.to_vec()),

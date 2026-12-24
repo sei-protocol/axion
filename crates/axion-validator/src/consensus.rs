@@ -668,6 +668,7 @@ impl Consensus {
             latest_prepare_qc_view_number: latest
                 .as_ref()
                 .and_then(|q| q.vote.as_ref()?.view_number),
+            chain_id: Some(self.epoch.committee.chain_id()),
         };
         let full = FullTimeoutVote {
             latest_prepare_qc: latest,
@@ -809,6 +810,7 @@ impl Consensus {
             epoch_index: Some(self.epoch.index),
             index: Some(self.index()),
             parent_hash: spec.committed.map(|h| hash(h).to_vec()),
+            chain_id: Some(self.epoch.committee.chain_id()),
         })?;
         Ok((header, qcs))
     }
@@ -845,7 +847,7 @@ mod tests {
             index: 3,
             first_road: 10,
             next_road: 1_000,
-            committee: Committee::new(members.collect()).unwrap(),
+            committee: Committee::new(713715, members.collect()).unwrap(),
         }
     }
 
@@ -1146,6 +1148,7 @@ mod tests {
     /// The timeout vote `seed` signs for `view` naming the stale PrepareQC `qc`.
     fn legacy_timeout_vote(seed: &[u8; 32], view: View, qc: PrepareQc) -> FullTimeoutVote {
         let vote = TimeoutVote {
+            chain_id: Some(713715),
             view: Some(wire_view(view)),
             latest_prepare_qc_view_number: qc.vote.as_ref().unwrap().view_number,
         };

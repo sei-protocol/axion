@@ -67,6 +67,7 @@ pub fn epoch_params(
         .map(|m| (m.key, m.weight))
         .collect();
     EpochParams {
+        chain_id: committee.chain_id(),
         first_road,
         params,
         weights,
@@ -85,7 +86,7 @@ pub fn committee(genesis: &NativeGenesis) -> Result<Committee> {
             weight: 1,
         })
         .collect();
-    Committee::new(members).map_err(invalid)
+    Committee::new(genesis.evm_chain_id, members).map_err(invalid)
 }
 
 fn registry_slot(alloc: &Alloc) -> impl Fn(U256) -> U256 + '_ {

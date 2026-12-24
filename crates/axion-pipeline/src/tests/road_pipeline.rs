@@ -41,6 +41,7 @@ fn names_an_out_of_range_road_timestamp() {
     let road = |seconds, nanos| RoadBlock {
         road: axion_p2p::verify::Road {
             header: axion_p2p::autobahn::RoadBlockHeader {
+                chain_id: Some(713715),
                 timestamp: Some(axion_p2p::autobahn::Timestamp {
                     seconds: Some(seconds),
                     nanos: Some(nanos),
@@ -73,6 +74,7 @@ fn times_each_lane_block_from_its_creation_and_names_its_lane() {
     };
     let block = |created_at, key, txs| axion_p2p::autobahn::Block {
         header: Some(BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(LaneId {
                 validator: Some(PublicKey {
                     ed25519: Some(vec![key; 2]),
@@ -90,6 +92,7 @@ fn times_each_lane_block_from_its_creation_and_names_its_lane() {
     let road = RoadBlock {
         road: axion_p2p::verify::Road {
             header: axion_p2p::autobahn::RoadBlockHeader {
+                chain_id: Some(713715),
                 timestamp: Some(at(9, 0)),
                 ..Default::default()
             },
@@ -381,6 +384,7 @@ fn reward_evidence_is_bounded_by_lane_and_separate_from_transactions() {
     use axion_p2p::rewards::{MAX_LANE_RECORDS, MAX_RECORD_BYTES};
     let block = |key, reward_evidence| Block {
         header: Some(BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(LaneId {
                 validator: Some(PublicKey {
                     ed25519: Some(vec![key; 32]),

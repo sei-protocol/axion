@@ -35,7 +35,7 @@ fn epoch() -> Epoch {
         index: 7,
         first_road: 0,
         next_road: 100,
-        committee: Committee::new(SEEDS.map(member).to_vec()).unwrap(),
+        committee: Committee::new(713715, SEEDS.map(member).to_vec()).unwrap(),
     }
 }
 
@@ -48,6 +48,7 @@ fn chain(lane: &[u8; 32], n: u64, fork: u8) -> Vec<BlockHeader> {
             .last()
             .map(|h| block_header_hash(h).unwrap().to_vec());
         headers.push(BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(LaneId {
                 validator: Some(PublicKey {
                     ed25519: Some(lane.to_vec()),

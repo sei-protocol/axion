@@ -18,7 +18,7 @@ static EPOCH: LazyLock<Epoch> = LazyLock::new(|| Epoch {
     first_road: 100,
     next_road: 200,
     committee: Committee::new(
-        SEEDS
+        713715, SEEDS
             .iter()
             .zip(1..)
             .map(|(seed, weight)| Member {

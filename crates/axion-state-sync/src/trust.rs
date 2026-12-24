@@ -84,7 +84,7 @@ fn to_p2p_epoch(e: &epochs::Epoch) -> Result<P2pEpoch, String> {
             weight: m.weight,
         })
         .collect();
-    let committee = Committee::new(members).map_err(|err| err.to_string())?;
+    let committee = Committee::new(e.chain_id, members).map_err(|err| err.to_string())?;
     Ok(P2pEpoch {
         index: e.index,
         first_road: e.first_road,

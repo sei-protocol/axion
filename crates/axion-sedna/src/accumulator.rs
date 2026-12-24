@@ -7,6 +7,12 @@ use rayon::prelude::*;
 use crate::bundle::{self, Bundle, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
 
+/// Deterministic per-road GF(256) elimination work cap (`sum(k_src^2 * rows)`),
+/// bounding worst-case execution-time decode CPU even under adversarial floods.
+/// Excess ready transactions are deferred deterministically (by `tx_id`) to the
+/// next finalized road.
+pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
+
 /// One transaction payload reconstructed and commitment-verified at `height`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedPayload {
@@ -53,18 +59,36 @@ struct Entry {
 }
 
 /// Deterministic Sedna state machine held alongside chain execution state.
-#[derive(Default)]
 pub struct Accumulator {
     entries: HashMap<[u8; 32], Entry>,
+    /// Ready `tx_id`s deferred from a previous road that hit `decode_ops_budget`.
+    deferred: Vec<[u8; 32]>,
     min_fee_per_byte: u64,
+    decode_ops_budget: u64,
+}
+
+impl Default for Accumulator {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl Accumulator {
     pub fn new(min_fee_per_byte: u64) -> Self {
+        Self::with_decode_budget(min_fee_per_byte, MAX_ROAD_DECODE_OPS)
+    }
+
+    pub fn with_decode_budget(min_fee_per_byte: u64, decode_ops_budget: u64) -> Self {
         Self {
             entries: HashMap::new(),
+            deferred: Vec::new(),
             min_fee_per_byte,
+            decode_ops_budget,
         }
+    }
+
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -81,6 +105,7 @@ impl Accumulator {
     pub fn prune_expired(&mut self, height: u64) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, e| e.expiry > height);
+        self.deferred.retain(|id| self.entries.contains_key(id));
         before - self.entries.len()
     }
 
@@ -96,7 +121,7 @@ impl Accumulator {
     /// proposer cannot halt finality.
     pub fn ingest_road(&mut self, height: u64, bundles: &[(u32, &[u8])]) -> RoadOutcome {
         let mut outcome = RoadOutcome::default();
-        let mut ready_candidates: Vec<[u8; 32]> = Vec::new();
+        let mut ready_candidates: Vec<[u8; 32]> = std::mem::take(&mut self.deferred);
 
         // Verify bundles in parallel while preserving exact `(lane, position)`
         // order for deterministic per-`(txID, j)` deduplication below.
@@ -152,9 +177,33 @@ impl Accumulator {
             }
         }
 
-        // Deduplicate candidates in deterministic `tx_id` order and decode in parallel.
+        // Deduplicate candidates in deterministic `tx_id` order and enforce the
+        // per-road decode-work budget before dispatching parallel GF(256) solves.
         ready_candidates.sort_unstable();
         ready_candidates.dedup();
+
+        let mut budgeted = Vec::with_capacity(ready_candidates.len());
+        let mut ops_used = 0u64;
+        for tx_id in ready_candidates {
+            let Some(Entry {
+                state: EntryState::Pending { pre, symbols, .. },
+                ..
+            }) = self.entries.get(&tx_id)
+            else {
+                continue;
+            };
+            let msg_len = SIGMA_LEN + pre.payload_len as usize;
+            let k_src = msg_len.div_ceil(usize::from(pre.symbol_len)) as u64;
+            let ops = k_src
+                .saturating_mul(k_src)
+                .saturating_mul(symbols.len() as u64);
+            if ops_used > 0 && ops_used.saturating_add(ops) > self.decode_ops_budget {
+                self.deferred.push(tx_id);
+                continue;
+            }
+            ops_used = ops_used.saturating_add(ops);
+            budgeted.push(tx_id);
+        }
 
         enum DecodeOutcome {
             Verified(Vec<u8>),
@@ -163,7 +212,7 @@ impl Accumulator {
             Fatal,
         }
 
-        let decoded_results: Vec<([u8; 32], DecodeOutcome)> = ready_candidates
+        let decoded_results: Vec<([u8; 32], DecodeOutcome)> = budgeted
             .par_iter()
             .filter_map(|&tx_id| {
                 let EntryState::Pending {
@@ -290,5 +339,47 @@ mod tests {
         let r3 = acc.ingest_road(3, &[(raw[3].0, raw[3].1.as_slice())]);
         assert!(r3.decoded.is_empty());
         assert_eq!(r3.verified_bundles, 1);
+    }
+
+    #[test]
+    fn road_decode_budget_defers_excess_candidates_deterministically() {
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let payload_a = b"budget-test-tx-alpha".repeat(20);
+        let payload_b = b"budget-test-tx-beta!".repeat(20);
+        let make = |nonce: u64, sigma: [u8; SIGMA_LEN], payload: &[u8]| {
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce,
+                expiry: 10,
+                fee_per_byte: 1,
+                symbol_len: 128,
+                decode_threshold: 5,
+                symbols_per_lane: 2,
+                lanes: &[0, 1, 2],
+                sigma,
+            };
+            build_bundles(&sk, &params, payload).unwrap()
+        };
+        let (id_a, ba) = make(1, [1u8; SIGMA_LEN], &payload_a);
+        let (id_b, bb) = make(2, [2u8; SIGMA_LEN], &payload_b);
+        let raw: Vec<(u32, Vec<u8>)> = ba
+            .iter()
+            .chain(bb.iter())
+            .map(|b| (b.lane, b.encode()))
+            .collect();
+        let refs: Vec<(u32, &[u8])> = raw.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+
+        // Budget of 1 op allows exactly one candidate per road (always makes progress).
+        let mut acc = Accumulator::with_decode_budget(0, 1);
+        let r1 = acc.ingest_road(1, &refs);
+        assert_eq!(r1.decoded.len(), 1);
+        assert_eq!(r1.decoded[0].tx_id, id_a.min(id_b));
+        assert!(acc.has_deferred());
+
+        // Next road with zero new bundles decodes the deferred transaction.
+        let r2 = acc.ingest_road(2, &[]);
+        assert_eq!(r2.decoded.len(), 1);
+        assert_eq!(r2.decoded[0].tx_id, id_a.max(id_b));
+        assert!(!acc.has_deferred());
     }
 }

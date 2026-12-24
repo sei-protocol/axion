@@ -1,7 +1,10 @@
 //! Hypergeometric submission planner from arXiv:2512.17045v2 §6.2
 //! (Theorems 3–5) and adversarial early-decode probability (Lemma 7).
 
-use crate::bundle::{BUNDLE_HEADER_OVERHEAD, SIGMA_LEN, SYMBOL_META_OVERHEAD};
+use crate::bundle::{
+    BUNDLE_HEADER_OVERHEAD, MAX_DECODE_OVERHEAD, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+};
+use crate::codec::MAX_SOURCE_BLOCKS;
 
 /// Optimal naive-replication plan (Theorem 3).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,6 +137,9 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
     let mut best: Option<MdsPlan> = None;
     for k in 1..=honest.min(255) {
         let share_bytes = msg_len.div_ceil(k);
+        if share_bytes < usize::from(MIN_SYMBOL_LEN) {
+            continue;
+        }
         let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + share_bytes;
         for m in k..=n.min(255) {
             let p_fail = hypergeom_lt(n, honest, m, k);
@@ -175,11 +181,17 @@ pub fn plan_rateless(
     let mut best: Option<RatelessPlan> = None;
 
     for &sym_len in symbol_lens {
-        if sym_len == 0 {
+        if sym_len < usize::from(MIN_SYMBOL_LEN) {
             continue;
         }
         let k_src = msg_len.div_ceil(sym_len);
+        if k_src > MAX_SOURCE_BLOCKS {
+            continue;
+        }
         let k_req = (((1.0 + epsilon) * (k_src as f64)).ceil() as usize).max(k_src);
+        if k_req > k_src.saturating_add(MAX_DECODE_OVERHEAD) {
+            continue;
+        }
         for s in 1..=k_req {
             let lanes_needed = k_req.div_ceil(s);
             if lanes_needed > honest {

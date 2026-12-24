@@ -77,10 +77,14 @@ async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 
         })
     });
     #[cfg(feature = "sedna")]
-    let fetch_from = if next <= 1 {
-        next
-    } else {
-        next.saturating_sub(axion_sedna::MAX_EXPIRY_WINDOW).max(1)
+    let fetch_from = {
+        let floor = epochs.first_road();
+        if next <= floor {
+            next
+        } else {
+            next.saturating_sub(axion_sedna::MAX_EXPIRY_WINDOW)
+                .max(floor)
+        }
     };
     #[cfg(not(feature = "sedna"))]
     let fetch_from = next;

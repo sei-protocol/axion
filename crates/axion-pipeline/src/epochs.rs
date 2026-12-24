@@ -96,6 +96,12 @@ impl Registry {
         Ok(registry)
     }
 
+    /// The first road index covered by this registry's genesis committee.
+    #[cfg(feature = "sedna")]
+    pub(crate) fn first_road(&self) -> u64 {
+        self.0.first_road
+    }
+
     /// Returns the known epochs in ascending index order for chapter 04
     /// state-sync trust-anchor verification.
     pub fn snapshot_epochs(&self) -> Vec<axion_giga::epochs::Epoch> {

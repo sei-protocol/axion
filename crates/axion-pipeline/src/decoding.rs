@@ -302,10 +302,11 @@ pub fn resolve_sedna_road(
     block: &mut Block,
     lanes: &mut Vec<(LaneId, usize)>,
 ) -> axion_sedna::RoadOutcome {
-    if !block
-        .txs
-        .iter()
-        .any(|raw| axion_sedna::is_sedna_bundle(raw))
+    if !acc.has_deferred()
+        && !block
+            .txs
+            .iter()
+            .any(|raw| axion_sedna::is_sedna_bundle(raw))
     {
         return axion_sedna::RoadOutcome {
             expired: acc.prune_expired(block.height),

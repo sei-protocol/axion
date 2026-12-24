@@ -23,6 +23,10 @@ pub const MAX_PAYLOAD_LEN: u32 = 128 * 1024;
 /// Maximum symbols allowed in a single addressed bundle.
 pub const MAX_SYMBOLS_PER_BUNDLE: usize = 512;
 
+/// Minimum symbol size in bytes, preventing tiny-symbol `O(k^3)` amplification
+/// per finalized wire byte.
+pub const MIN_SYMBOL_LEN: u16 = 64;
+
 /// Maximum road horizon a bundle's `expiry` may sit ahead of the current
 /// height, bounding pending accumulator memory against far-future expiries.
 pub const MAX_EXPIRY_WINDOW: u64 = 1_000;
@@ -84,7 +88,7 @@ impl PreHeader {
         if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
             return Err(BundleError::InvalidPayloadLen(payload_len));
         }
-        if symbol_len == 0 {
+        if symbol_len < MIN_SYMBOL_LEN {
             return Err(BundleError::InvalidSymbolLen);
         }
         let msg_len = SIGMA_LEN + payload_len as usize;
@@ -400,7 +404,7 @@ pub fn build_bundles(
     if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
         return Err(BundleError::InvalidPayloadLen(payload_len));
     }
-    if params.symbol_len == 0 {
+    if params.symbol_len < MIN_SYMBOL_LEN {
         return Err(BundleError::InvalidSymbolLen);
     }
     if params.symbols_per_lane == 0 || params.symbols_per_lane > MAX_SYMBOLS_PER_BUNDLE {
@@ -417,6 +421,13 @@ pub fn build_bundles(
         return Err(BundleError::ThresholdBelowSourceBlocks {
             threshold: params.decode_threshold,
             k_src,
+        });
+    }
+    let max_threshold = k_src.saturating_add(MAX_DECODE_OVERHEAD);
+    if usize::from(params.decode_threshold) > max_threshold {
+        return Err(BundleError::ThresholdAboveLimit {
+            threshold: params.decode_threshold,
+            max: max_threshold,
         });
     }
 
@@ -529,7 +540,7 @@ mod tests {
             expiry: 100,
             fee_per_byte: 1,
             payload_len: 100,
-            symbol_len: 32,
+            symbol_len: 64,
             decode_threshold: 4000,
         };
         let encoded = pre.encode();

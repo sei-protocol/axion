@@ -63,7 +63,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
         nonce: 1,
         expiry: 50,
         fee_per_byte: 1,
-        symbol_len: 32,
+        symbol_len: 64,
         decode_threshold: 6,
         symbols_per_lane: 2,
         lanes: &lanes,

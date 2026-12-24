@@ -71,7 +71,10 @@ pub(crate) fn fits_decode_budget(k: usize, width: usize, threshold: usize) -> bo
         && cost * (threshold + MAX_REPAIR_ROWS) as u64 <= MAX_ENTRY_DECODE_OPS
 }
 
-fn check_reservation(gas: u64, bytes: usize) -> Result<(), BundleError> {
+pub(crate) fn check_reservation(gas: u64, bytes: usize) -> Result<(), BundleError> {
+    if gas == 0 {
+        return Err(BundleError::InvalidGasLimit);
+    }
     let max = (MAX_GAS_PER_BYTE * bytes as u64).max(21_000);
     if gas > max {
         return Err(BundleError::ExcessiveGasReservation { gas, max });

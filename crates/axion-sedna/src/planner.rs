@@ -2,8 +2,9 @@
 //! (Theorems 3–5) and adversarial early-decode probability (Lemma 7).
 
 use crate::bundle::{
-    fits_decode_budget, BUNDLE_HEADER_OVERHEAD, MAX_BUNDLE_LEN, MAX_DECODE_OVERHEAD,
-    MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+    check_reservation, fits_decode_budget, BUNDLE_HEADER_OVERHEAD, MAX_BUNDLE_LEN,
+    MAX_DECODE_OVERHEAD, MAX_GAS_PER_BYTE, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN,
+    SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
 use crate::codec::{self, Variant, MDS_SYMBOLS};
 
@@ -139,8 +140,22 @@ pub fn plan_naive(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Optio
     None
 }
 
-/// Minimum-bandwidth fixed-rate MDS plan (Theorem 4).
+/// Fixed-rate MDS plan for a 21,000-gas transfer. For other transactions
+/// use [`plan_mds_with_gas`] with the full signed gas limit.
 pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<MdsPlan> {
+    plan_mds_with_gas(n, c_e, delta, payload_len, 21_000)
+}
+
+/// Minimum-bandwidth fixed-rate MDS plan (Theorem 4) subject to the
+/// reservation limit on each addressed bundle.
+pub fn plan_mds_with_gas(
+    n: usize,
+    c_e: usize,
+    delta: f64,
+    payload_len: usize,
+    gas_limit: u64,
+) -> Option<MdsPlan> {
+    check_reservation(gas_limit, MAX_BUNDLE_LEN).ok()?;
     if c_e >= n
         || !(0.0..1.0).contains(&delta)
         || !(1..=MAX_PAYLOAD_LEN as usize).contains(&payload_len)
@@ -150,8 +165,12 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
     let honest = n - c_e;
     let msg_len = SIGMA_LEN + payload_len;
     let mut best: Option<MdsPlan> = None;
+    // A fixed-rate bundle has one share, so widen that share if needed.
+    let min_share = (gas_limit.div_ceil(MAX_GAS_PER_BYTE) as usize)
+        .saturating_sub(BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD)
+        .max(usize::from(MIN_SYMBOL_LEN));
     for k in 1..=honest.min(MDS_SYMBOLS) {
-        let share_bytes = msg_len.div_ceil(k).max(usize::from(MIN_SYMBOL_LEN));
+        let share_bytes = msg_len.div_ceil(k).max(min_share);
         // Padding can make several candidate k values describe the same
         // symbol size. Use the source count the wire codec will actually see.
         if share_bytes > u16::MAX as usize
@@ -161,7 +180,7 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
             continue;
         }
         let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + share_bytes;
-        if per_lane > MAX_BUNDLE_LEN {
+        if per_lane > MAX_BUNDLE_LEN || check_reservation(gas_limit, per_lane).is_err() {
             continue;
         }
         for m in k..=n.min(MDS_SYMBOLS) {
@@ -185,14 +204,8 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
     best
 }
 
-/// Plan the first submission to distinct, uniformly sampled lanes (Theorem 5).
-///
-/// Only sequential indices 1 through `m * s` within the Vandermonde prefix
-/// are certified. Any `k_src` such rows suffice for reconstruction, although
-/// the accumulator waits for `K`. We reserve `delta_code` of the caller's
-/// budget but the actual residual coding failure in this prefix is zero.
-/// Returns `None` if no supported configuration fits. Further repair symbols
-/// are available to the sender without any claimed random-matrix guarantee.
+/// Rateless plan for a 21,000-gas transfer. For other transactions use
+/// [`plan_rateless_with_gas`] with the full signed gas limit.
 pub fn plan_rateless(
     n: usize,
     c_e: usize,
@@ -202,6 +215,38 @@ pub fn plan_rateless(
     payload_len: usize,
     symbol_lens: &[usize],
 ) -> Option<RatelessPlan> {
+    plan_rateless_with_gas(
+        n,
+        c_e,
+        delta,
+        delta_code,
+        epsilon,
+        payload_len,
+        21_000,
+        symbol_lens,
+    )
+}
+
+/// Plan the first submission to distinct, uniformly sampled lanes (Theorem 5).
+///
+/// Only sequential indices 1 through `m * s` within the Vandermonde prefix
+/// are certified. Any `k_src` such rows suffice for reconstruction, although
+/// the accumulator waits for `K`. We reserve `delta_code` of the caller's
+/// budget but the actual residual coding failure in this prefix is zero.
+/// Returns `None` if no supported configuration fits. Further repair symbols
+/// are available to the sender without any claimed random-matrix guarantee.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_rateless_with_gas(
+    n: usize,
+    c_e: usize,
+    delta: f64,
+    delta_code: f64,
+    epsilon: f64,
+    payload_len: usize,
+    gas_limit: u64,
+    symbol_lens: &[usize],
+) -> Option<RatelessPlan> {
+    check_reservation(gas_limit, MAX_BUNDLE_LEN).ok()?;
     let budget = delta - delta_code;
     if c_e >= n
         || !(0.0..1.0).contains(&delta)
@@ -240,6 +285,9 @@ pub fn plan_rateless(
             if per_lane > MAX_BUNDLE_LEN {
                 break;
             }
+            if check_reservation(gas_limit, per_lane).is_err() {
+                continue;
+            }
             for m in lanes_needed..=n.min(MDS_SYMBOLS / s) {
                 let p_fail = hypergeom_lt(n, honest, m, lanes_needed);
                 if p_fail <= budget {
@@ -271,6 +319,61 @@ mod tests {
     use super::*;
 
     const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
+
+    #[test]
+    fn planners_find_encodable_alternatives_for_larger_reservations() {
+        let payload = [0xab; 224];
+        let gas_limit = 70_000;
+        let mds = |gas| plan_mds_with_gas(16, 5, 1e-6, payload.len(), gas);
+        let rtl = |gas| plan_rateless_with_gas(16, 5, 1e-6, 1e-7, 0.05, payload.len(), gas, &[128]);
+        for gas in [0, 50_000_000, u64::MAX] {
+            assert!(mds(gas).is_none());
+            assert!(rtl(gas).is_none());
+        }
+        let fixed = mds(gas_limit).unwrap();
+        let coded = rtl(gas_limit).unwrap();
+        assert!(fixed.share_bytes > mds(21_000).unwrap().share_bytes);
+        assert!(coded.symbols_per_lane > rtl(21_000).unwrap().symbols_per_lane);
+        for (variant, count, width, rows, threshold, bytes) in [
+            (
+                Variant::Mds,
+                fixed.lanes,
+                fixed.share_bytes,
+                1,
+                fixed.threshold,
+                fixed.total_bytes,
+            ),
+            (
+                Variant::Rateless,
+                coded.lanes,
+                coded.symbol_len,
+                coded.symbols_per_lane,
+                coded.decode_threshold,
+                coded.total_bytes,
+            ),
+        ] {
+            let lanes: Vec<_> = (0..count).map(|i| [i as u8; 32]).collect();
+            let params = SendParams {
+                variant,
+                nonce: 0,
+                expiry: 1,
+                fee_per_byte: 1,
+                gas_limit,
+                symbol_len: width.try_into().unwrap(),
+                decode_threshold: threshold.try_into().unwrap(),
+                symbols_per_lane: rows,
+                lanes: &lanes,
+                sigma: [1; SIGMA_LEN],
+            };
+            let (_, bundles) =
+                build_bundles(&SigningKey::from_bytes(&[2; 32]), &params, &payload).unwrap();
+            assert_eq!(bundles.len(), count);
+            for b in bundles {
+                assert_eq!(b.encode().len() * count, bytes);
+                b.check_accounting(Some(b.lane), 1, 1).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn tiny_mds_payload_round_trips_with_minimum_symbol_padding() {

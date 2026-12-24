@@ -4,6 +4,8 @@ This describes the feature-gated implementation of [Sedna](https://arxiv.org/abs
 
 ## Submission and payment
 
+Pass the EVM transaction's full gas limit to `plan_mds_with_gas` or `plan_rateless_with_gas` and use the same limit in `SendParams`. The convenience functions `plan_mds` and `plan_rateless` assume a 21,000-gas transfer. An unsupported reservation returns `None`. Lane admission also applies the network's gas and queue limits.
+
 A bundle names the full 32-byte validator key. Both Ed25519 signatures use strict verification and weak sender keys are rejected. The signed header binds the sender, nonce, inclusive expiry, bid, payload and coding parameters, and gas reservation. The transaction ID also commits to the hidden payload commitment.
 
 Before submitting, fund `fee_address(evm_chain_id, &tx_id)` with a normal EVM transfer and wait for it to apply. The address is the last 20 bytes of SHA-256 over the concatenation of ASCII `axion/sedna/fees/v1`, the eight-byte big-endian EVM chain ID and the 32-byte transaction ID. This is a dedicated deposit for that ID, independent of the EVM sender's spending key. The synthetic balance of a missing testnet account cannot pay. **Only deposit what you intend to spend.** A replay may consume the remaining deposit before expiry. There is no withdrawal or automatic refund of excess funding.

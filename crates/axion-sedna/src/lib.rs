@@ -22,6 +22,6 @@ pub use bundle::{
 };
 pub use codec::{CodecError, Variant};
 pub use planner::{
-    early_decode_prob, hypergeom_lt, plan_mds, plan_naive, plan_rateless, MdsPlan, NaivePlan,
-    RatelessPlan,
+    early_decode_prob, hypergeom_lt, plan_mds, plan_mds_with_gas, plan_naive, plan_rateless,
+    plan_rateless_with_gas, MdsPlan, NaivePlan, RatelessPlan,
 };

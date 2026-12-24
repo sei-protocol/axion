@@ -1539,7 +1539,7 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
          # TYPE axion_validator_peer_quiet_seconds gauge\n",
     );
     for (key, h) in heard {
-        let peer: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let peer = hex::encode(key);
         for (kind, n) in KINDS.iter().zip(h.messages) {
             messages += &format!(
                 "axion_validator_peer_messages_total{{peer=\"{peer}\",kind=\"{kind}\"}} {n}\n"

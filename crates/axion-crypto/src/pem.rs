@@ -3,8 +3,8 @@
 //! Uses standard `-----BEGIN PRIVATE KEY-----` (RFC 5958 `OneAsymmetricKey`):
 //! - Ed25519: RFC 8410 OID `1.3.101.112`, 32-byte seed wrapped in an inner OCTET STRING.
 //! - ML-DSA-44/65/87: NIST CSOR OIDs `2.16.840.1.101.3.4.3.{17,18,19}`, 32-byte seed
-//!   tagged `[0] IMPLICIT OCTET STRING` (`0x80 0x20 <seed>`) per
-//!   draft-ietf-lamps-dilithium-certificates.
+//!   tagged `[0] IMPLICIT OCTET STRING` (`0x80 0x20 <seed>`) per RFC 9881.
+//!   Axion accepts the seed-only form.
 //! - SLH-DSA-SHAKE-192f: NIST CSOR OID `2.16.840.1.101.3.4.3.29`, 96-byte secret key
 //!   stored directly in `privateKey` OCTET STRING per draft-ietf-lamps-cms-sphincs-plus.
 
@@ -221,6 +221,13 @@ pub fn decode(pem: &str) -> Result<(KeyKind, Vec<u8>), String> {
             if pub_key_bytes.is_some() {
                 return Err("ML-DSA PKCS#8 embedded publicKey is not supported".into());
             }
+            // RFC 9881 also allows an expanded key alone or alongside the seed.
+            if matches!(priv_octets.first(), Some(0x04 | 0x30)) {
+                return Err(
+                    "ML-DSA expanded keys are unsupported. Use a seed-only PKCS#8 file (32-byte seed)"
+                        .into(),
+                );
+            }
             let (seed, inner_rest) = read_tlv(priv_octets, 0x80)?;
             if !inner_rest.is_empty() || seed.len() != 32 {
                 return Err("ML-DSA PKCS#8 privateKey must wrap a 32-byte [0] seed".into());
@@ -373,6 +380,28 @@ MC4CAQAwBQYDK2VwBCIEINTuctv5EsenhAenePCznrmsPUetPgtuQ3GNwkPyQrAA
         let pem = encode_slh_dsa_shake_192f(&slh_secret);
         assert_eq!(decode_slh_dsa_shake_192f(&pem).unwrap(), slh_secret);
         assert!(decode_ed25519(&pem).is_err());
+    }
+
+    #[test]
+    fn mldsa_explains_the_seed_only_requirement() {
+        for (kind, len) in [
+            (KeyKind::MlDsa44, 2560),
+            (KeyKind::MlDsa65, 4032),
+            (KeyKind::MlDsa87, 4896),
+        ] {
+            // RFC 9881 expandedKey and both (the OpenSSL 3.5 default).
+            let expanded = der_tlv(0x04, &vec![0; len]);
+            let mut both = der_tlv(0x04, &[0x42; 32]);
+            both.extend_from_slice(&expanded);
+            for private in [expanded, der_tlv(0x30, &both)] {
+                let mut body = vec![0x02, 0x01, 0x00];
+                body.extend(der_tlv(0x30, kind.oid()));
+                body.extend(der_tlv(0x04, &private));
+                let pem = wrap_pem(&der_tlv(0x30, &body));
+                let err = decode_mldsa(&pem).unwrap_err();
+                assert!(err.contains("seed-only"), "{err}");
+            }
+        }
     }
 
     #[test]

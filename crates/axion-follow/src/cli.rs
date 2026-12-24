@@ -468,12 +468,12 @@ pub enum KeyCmd {
     },
     /// Display scheme and public key metadata for a PKCS#8 PEM key file.
     Show {
-        /// Path to PKCS#8 PEM key file.
+        /// Path to a PKCS#8 PEM key file. For ML-DSA, use the seed-only format.
         path: PathBuf,
     },
     /// Print the raw hex public key for a PKCS#8 PEM key file.
     Pubkey {
-        /// Path to PKCS#8 PEM key file.
+        /// Path to a PKCS#8 PEM key file. For ML-DSA, use the seed-only format.
         path: PathBuf,
     },
     /// Print a validator's seed-derived PQ hot public key for `axion key cert` (requires --features pq).
@@ -497,7 +497,7 @@ pub enum KeyCmd {
         /// Path to SLH-DSA-SHAKE-192f root private key (PKCS#8 PEM).
         #[arg(long)]
         root_key: PathBuf,
-        /// Path to hot private key (ML-DSA-44/65/87 or SLH-DSA-SHAKE-192f PKCS#8 PEM).
+        /// Path to a PKCS#8 PEM hot key (seed-only ML-DSA-44/65/87 or SLH-DSA-SHAKE-192f).
         #[arg(long, conflicts_with_all = ["hot_scheme", "hot_pubkey"])]
         hot_key: Option<PathBuf>,
         /// Hot key PQ scheme for offline-root certification (requires --hot-pubkey).

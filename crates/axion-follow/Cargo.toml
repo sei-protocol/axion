@@ -31,7 +31,7 @@ sedna = [
 ]
 zero-downtime-upgrades = [
     "axion-giga/zero-downtime-upgrades",
-    "axion-p2p/zero-downtime-upgrades",
+    "axion-pipeline/zero-downtime-upgrades",
 ]
 
 [dependencies]

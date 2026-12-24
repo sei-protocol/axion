@@ -23,6 +23,7 @@ sedna = [
     "axion-validator/sedna",
 ]
 fuzzing = ["axion-storage/fuzzing"]
+zero-downtime-upgrades = ["axion-giga/zero-downtime-upgrades"]
 
 [dependencies]
 alloy-primitives.workspace = true

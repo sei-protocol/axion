@@ -149,8 +149,14 @@ impl Epoch {
     }
 }
 
+/// Supported Chapter 06 protocol version bounds for this binary.
+#[cfg(feature = "zero-downtime-upgrades")]
+pub const SUPPORTED_PROTOCOL_VERSION_MIN: u64 = 0;
+#[cfg(feature = "zero-downtime-upgrades")]
+pub const SUPPORTED_PROTOCOL_VERSION_MAX: u64 = 2;
+
 /// Checks Chapter 06 §6.4 dual-path version range: halts when the active epoch's
-/// `protocol_version` exceeds `max`, and never halts solely because `max > active`.
+/// `protocol_version` is outside `min..=max`, and never halts solely because `max > active`.
 #[cfg(feature = "zero-downtime-upgrades")]
 pub fn check_protocol_version_range(active: u64, min: u64, max: u64) -> Result<(), EpochError> {
     if active < min || active > max {
@@ -203,6 +209,39 @@ impl EpochParams {
     /// The registry of a state that holds no row: epochs 0 and 1, both run
     /// by the genesis committee.
     pub fn genesis(&self) -> Result<Registry, EpochError> {
+        #[cfg(feature = "zero-downtime-upgrades")]
+        {
+            self.genesis_with_protocol_version(0)
+        }
+        #[cfg(not(feature = "zero-downtime-upgrades"))]
+        {
+            self.params.validate()?;
+            let members = committee(&[], &self.weights, 0)?;
+            let first = self.first_road;
+            let second = first
+                .checked_add(self.params.epoch_length)
+                .ok_or(error("road out of range"))?;
+            let third = second
+                .checked_add(self.params.epoch_length)
+                .ok_or(error("road out of range"))?;
+            Registry::new(vec![
+                Epoch::new(self.params, 0, first, second, members.clone()),
+                Epoch::new(self.params, 1, second, third, members),
+            ])
+        }
+    }
+
+    /// Genesis epoch registry with Chapter 06 opt-in `protocol_version` (`0` or `1`).
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn genesis_with_protocol_version(
+        &self,
+        protocol_version: u64,
+    ) -> Result<Registry, EpochError> {
+        if protocol_version > 1 {
+            return Err(error(format!(
+                "genesis protocol_version must be 0 or 1, got {protocol_version}"
+            )));
+        }
         self.params.validate()?;
         let members = committee(&[], &self.weights, 0)?;
         let first = self.first_road;
@@ -212,10 +251,11 @@ impl EpochParams {
         let third = second
             .checked_add(self.params.epoch_length)
             .ok_or(error("road out of range"))?;
-        Registry::new(vec![
-            Epoch::new(self.params, 0, first, second, members.clone()),
-            Epoch::new(self.params, 1, second, third, members),
-        ])
+        let mut e0 = Epoch::new(self.params, 0, first, second, members.clone());
+        let mut e1 = Epoch::new(self.params, 1, second, third, members);
+        e0.protocol_version = protocol_version;
+        e1.protocol_version = protocol_version;
+        Registry::new(vec![e0, e1])
     }
 
     /// The epoch `road` is in, or `None` before epoch 0.
@@ -327,13 +367,38 @@ impl EpochParams {
         &self,
         view: View<'_>,
         road: u64,
+        genesis_protocol_version: u64,
         storage: impl FnMut(U256) -> Result<U256, EpochError>,
     ) -> Result<Option<Registry>, EpochError> {
         if !self.may_write(road) {
             return Ok(None);
         }
-        let before = read(view)?;
+        let before = match read(view)? {
+            Some(registry) => Some(registry),
+            None => Some(self.genesis_with_protocol_version(genesis_protocol_version)?),
+        };
         self.after(before, road, || staking_weights(storage))
+    }
+
+    /// Returns the committed `protocol_version` of the epoch covering `road`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn active_protocol_version(
+        &self,
+        view: View<'_>,
+        road: u64,
+        genesis_protocol_version: u64,
+    ) -> Result<u64, EpochError> {
+        let Some(index) = self.epoch_of(road) else {
+            return Ok(genesis_protocol_version);
+        };
+        let registry = match read(view)? {
+            Some(registry) => registry,
+            None => self.genesis_with_protocol_version(genesis_protocol_version)?,
+        };
+        if let Some(ep) = registry.epochs.iter().find(|e| e.index == index) {
+            return Ok(ep.protocol_version);
+        }
+        Ok(registry.newest().protocol_version)
     }
 }
 

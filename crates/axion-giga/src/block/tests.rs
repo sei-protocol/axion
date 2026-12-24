@@ -1346,3 +1346,294 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
         expected
     );
 }
+
+#[cfg(feature = "zero-downtime-upgrades")]
+#[test]
+fn zero_downtime_v1_to_v2_end_to_end() {
+    use axion_gov::abi::Token;
+
+    let sender = |k: u8| -> Address {
+        let sk = k256::ecdsa::SigningKey::from_bytes(&[k; 32].into()).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(false);
+        Address::from_slice(&keccak256(&pk.as_bytes()[1..])[12..])
+    };
+    let ops: [Address; 4] = [sender(1), sender(2), sender(3), sender(4)];
+    let pubkeys: [[u8; 32]; 4] = [
+        axion_crypto::ed25519_pubkey_from_seed(&[11u8; 32]),
+        axion_crypto::ed25519_pubkey_from_seed(&[22u8; 32]),
+        axion_crypto::ed25519_pubkey_from_seed(&[33u8; 32]),
+        axion_crypto::ed25519_pubkey_from_seed(&[44u8; 32]),
+    ];
+
+    let validators_json: Vec<String> = (0..4)
+        .map(|i| {
+            format!(
+                r#"{{"validator_key":"0x{}","evm_voter":"{:?}","evm_stake":{{"operator":"{:?}","self_delegation":"1000000000000000000","min_self_delegation":"1"}}}}"#,
+                hex::encode(pubkeys[i]),
+                ops[i],
+                ops[i],
+            )
+        })
+        .collect();
+    let alloc_json: Vec<String> = ops
+        .iter()
+        .map(|a| format!(r#""{a:?}":{{"balance":"0xde0b6b3a7640000000"}}"#))
+        .collect();
+    let doc = format!(
+        r#"{{"version":1,"chain_id":"axion-zdu-1","evm_chain_id":713715,"genesis_time":"2026-01-01T00:00:00Z","initial_height":1,"block_gas_limit":{GAS_LIMIT},"epoch":{{"epoch_length":6,"max_gas":{GAS_LIMIT},"protocol_version":1}},
+        "validators":[{}],
+        "evm_alloc":{{{}}},
+        "evm_governance":{{"params":{{"voting_period_ns":15000000000,"expedited_voting_period_ns":1000000000,
+        "min_deposit":"1000000000000","max_deposit_period_ns":1000000000,
+        "min_expedited_deposit":"2000000000000","quorum":1,
+        "threshold":500000000000000000,"veto_threshold":334000000000000000,
+        "expedited_quorum":2,"expedited_threshold":667000000000000000}}}},
+        "evm_staking":{{"params":{{"unbonding_time_ns":1000000000,"max_validators":35,"max_entries":7,"max_voting_power_ratio":"1000000000000000000","max_voting_power_enforcement_threshold":"0"}}}}}}"#,
+        validators_json.join(","),
+        alloc_json.join(","),
+    );
+    let genesis = crate::genesis::Genesis::from_bytes(doc.as_bytes()).expect("genesis");
+    assert_eq!(genesis.protocol_version, 1);
+
+    let governance = genesis
+        .build_governance("", vec![], false)
+        .expect("config")
+        .expect("governed");
+    let mut network = Network::giga_testnet_0(GAS_LIMIT);
+    network.missing_account_balance = None;
+    network.governance = Some(Arc::new(governance));
+    network.initial_height = Some(1);
+    network.alloc = Some(Arc::new(genesis.evm_alloc.clone()));
+    network.genesis_protocol_version = genesis.protocol_version;
+    network.epochs = Some(Arc::new(EpochParams {
+        first_road: 1,
+        params: genesis.epoch,
+        weights: pubkeys.iter().map(|k| (*k, 1)).collect(),
+    }));
+
+    let mut state = FlatState::new();
+    let mut tip = Tip::default();
+    let mut nonces = [0u64; 4];
+    let mut next_tx_val = |idx: usize, to: Address, value: u64, input_hex: &str| -> Vec<u8> {
+        let n = nonces[idx];
+        nonces[idx] += 1;
+        legacy_from(
+            (idx + 1) as u8,
+            n,
+            TxKind::Call(to),
+            10_000_000,
+            value,
+            input_hex,
+        )
+    };
+    let deposit = 1_000_000_000_000u64;
+    let run_road = |net: &Network,
+                    st: &mut FlatState,
+                    t: &mut Tip,
+                    height: u64,
+                    txs: Vec<Vec<u8>>|
+     -> Result<Executed, ExecuteError> {
+        let ts = 1_700_000_000 + height * 10;
+        let blk = Block {
+            height,
+            timestamp: ts,
+            time_nanos: unix_nanos(ts, 0),
+            prevrandao: prevrandao(ts, 0),
+            hash: [height as u8; 32],
+            txs,
+        };
+        let out = execute(&Sequential, st, net, t, blk)?;
+        for (i, r) in out.output.receipts.iter().enumerate() {
+            assert!(
+                r.status,
+                "tx {i} failed at height {height} (gas_used={})",
+                r.gas_used
+            );
+        }
+        *t = out.tip;
+        Ok(out)
+    };
+
+    let epoch_version = |st: &FlatState, epoch_idx: u64| -> u64 {
+        let reg = crate::epochs::read(st.view())
+            .expect("read registry")
+            .expect("registry row");
+        reg.epochs()
+            .iter()
+            .find(|e| e.index == epoch_idx)
+            .unwrap_or_else(|| panic!("epoch {epoch_idx} missing"))
+            .protocol_version
+    };
+
+    // Road 1 (epoch 0: heights 1..=6): empty genesis block initializes gov & staking state.
+    run_road(&network, &mut state, &mut tip, 1, vec![]).expect("road 1");
+    assert_eq!(epoch_version(&state, 0), 1);
+    assert_eq!(epoch_version(&state, 1), 1);
+
+    // Road 2: submit plan 1 for v2 (earliest=2, expiry=6, 80%).
+    let submit1 = gov_call(
+        "submitProtocolUpgradeProposal(string,string,bool,uint64,uint64,uint64,uint64)",
+        &[
+            Token::String("v2"),
+            Token::String("upgrade to v2"),
+            Token::Uint(U256::ZERO),
+            Token::Uint(U256::from(2)),
+            Token::Uint(U256::from(2)),
+            Token::Uint(U256::from(6)),
+            Token::Uint(U256::from(8000)),
+        ],
+    );
+    let vote1 = gov_call(
+        "vote(uint64,int32)",
+        &[Token::Uint(U256::from(1)), Token::Uint(U256::from(1))],
+    );
+    run_road(
+        &network,
+        &mut state,
+        &mut tip,
+        2,
+        vec![next_tx_val(0, axion_gov::gov::ADDRESS, deposit, &submit1)],
+    )
+    .expect("road 2");
+    // Road 3: all 4 vote YES (within 15s voting period).
+    let votes1: Vec<Vec<u8>> = (0..4)
+        .map(|i| next_tx_val(i, axion_gov::gov::ADDRESS, 0, &vote1))
+        .collect();
+    run_road(&network, &mut state, &mut tip, 3, votes1).expect("road 3");
+    // Road 4: voting period ends at EndBlock(4) -> schedules plan_id = 1.
+    run_road(&network, &mut state, &mut tip, 4, vec![]).expect("road 4");
+    let slot15 = state
+        .view()
+        .storage(
+            &axion_gov::upgrade::ADDRESS.into_array(),
+            &U256::from(axion_gov::upgrade::SLOT_PENDING_PLAN_ID).to_be_bytes::<32>(),
+        )
+        .expect("read slot15");
+    assert_eq!(U256::from_be_bytes(slot15), U256::from(1));
+
+    // Road 5..6 (closing road of epoch 0): 3/4 validators (75% < 80%) signal plan 1 -> defers!
+    let sig_p1 = gov_call(
+        "signalSupport(uint64,uint64)",
+        &[Token::Uint(U256::from(1)), Token::Uint(U256::from(2))],
+    );
+    let txs = vec![
+        next_tx_val(0, axion_gov::upgrade::ADDRESS, 0, &sig_p1),
+        next_tx_val(1, axion_gov::upgrade::ADDRESS, 0, &sig_p1),
+        next_tx_val(2, axion_gov::upgrade::ADDRESS, 0, &sig_p1),
+    ];
+    run_road(&network, &mut state, &mut tip, 5, txs).expect("road 5");
+    run_road(&network, &mut state, &mut tip, 6, vec![]).expect("road 6");
+    assert_eq!(epoch_version(&state, 2), 1);
+
+    // Epoch 1 (heights 7..=12): cancel plan 1 (roads 7..9), then schedule plan 2 (roads 10..12).
+    let cancel1 = gov_call(
+        "submitCancelProtocolUpgradeProposal(string,string,bool,uint64)",
+        &[
+            Token::String("cancel"),
+            Token::String("bad build"),
+            Token::Uint(U256::ZERO),
+            Token::Uint(U256::from(1)),
+        ],
+    );
+    let vote2 = gov_call(
+        "vote(uint64,int32)",
+        &[Token::Uint(U256::from(2)), Token::Uint(U256::from(1))],
+    );
+    run_road(
+        &network,
+        &mut state,
+        &mut tip,
+        7,
+        vec![next_tx_val(0, axion_gov::gov::ADDRESS, deposit, &cancel1)],
+    )
+    .expect("road 7");
+    let votes2: Vec<Vec<u8>> = (0..4)
+        .map(|i| next_tx_val(i, axion_gov::gov::ADDRESS, 0, &vote2))
+        .collect();
+    run_road(&network, &mut state, &mut tip, 8, votes2).expect("road 8");
+    run_road(&network, &mut state, &mut tip, 9, vec![]).expect("road 9");
+
+    // Roads 10..12: schedule replacement plan 2.
+    let submit2 = gov_call(
+        "submitProtocolUpgradeProposal(string,string,bool,uint64,uint64,uint64,uint64)",
+        &[
+            Token::String("v2-fix"),
+            Token::String("replacement"),
+            Token::Uint(U256::ZERO),
+            Token::Uint(U256::from(2)),
+            Token::Uint(U256::from(3)),
+            Token::Uint(U256::from(6)),
+            Token::Uint(U256::from(8000)),
+        ],
+    );
+    let vote3 = gov_call(
+        "vote(uint64,int32)",
+        &[Token::Uint(U256::from(3)), Token::Uint(U256::from(1))],
+    );
+    run_road(
+        &network,
+        &mut state,
+        &mut tip,
+        10,
+        vec![next_tx_val(0, axion_gov::gov::ADDRESS, deposit, &submit2)],
+    )
+    .expect("road 10");
+    let votes3: Vec<Vec<u8>> = (0..4)
+        .map(|i| next_tx_val(i, axion_gov::gov::ADDRESS, 0, &vote3))
+        .collect();
+    run_road(&network, &mut state, &mut tip, 11, votes3).expect("road 11");
+    // Road 12 (closing road of epoch 1): proposal 3 passes -> schedules plan_id = 2.
+    // Stale plan_id = 1 signals MUST NOT activate plan_id = 2!
+    run_road(&network, &mut state, &mut tip, 12, vec![]).expect("road 12");
+    assert_eq!(epoch_version(&state, 3), 1);
+
+    // Epoch 2 (heights 13..=18): all 4 signal plan 2, then validator 4 withdraws -> 75% < 80%.
+    let sig_p2 = gov_call(
+        "signalSupport(uint64,uint64)",
+        &[Token::Uint(U256::from(2)), Token::Uint(U256::from(2))],
+    );
+    let all_sig: Vec<Vec<u8>> = (0..4)
+        .map(|i| next_tx_val(i, axion_gov::upgrade::ADDRESS, 0, &sig_p2))
+        .collect();
+    run_road(&network, &mut state, &mut tip, 13, all_sig).expect("road 13");
+    let withdraw = gov_call("withdrawSignal(uint64)", &[Token::Uint(U256::from(2))]);
+    run_road(
+        &network,
+        &mut state,
+        &mut tip,
+        14,
+        vec![next_tx_val(3, axion_gov::upgrade::ADDRESS, 0, &withdraw)],
+    )
+    .expect("road 14");
+    for h in 15..=18 {
+        run_road(&network, &mut state, &mut tip, h, vec![]).expect("epoch 2");
+    }
+    assert_eq!(epoch_version(&state, 4), 1);
+
+    // Epoch 3 (heights 19..=24): validator 4 re-signals plan 2 -> 100% >= 80% -> locks v2 on epoch 5!
+    run_road(
+        &network,
+        &mut state,
+        &mut tip,
+        19,
+        vec![next_tx_val(3, axion_gov::upgrade::ADDRESS, 0, &sig_p2)],
+    )
+    .expect("road 19");
+    for h in 20..=24 {
+        run_road(&network, &mut state, &mut tip, h, vec![]).expect("epoch 3");
+    }
+    assert_eq!(epoch_version(&state, 5), 2);
+
+    // Epoch 4 (heights 25..=30) is still v1: an un-upgraded binary (max=1) still executes cleanly!
+    let mut lagging_binary = network.clone();
+    lagging_binary.supported_protocol_versions = (0, 1);
+    for h in 25..=30 {
+        run_road(&lagging_binary, &mut state, &mut tip, h, vec![]).expect("epoch 4 on lagging");
+    }
+
+    // Road 31 (first road of epoch 5, v2): lagging binary HALTS; upgraded binary (0..=2) succeeds!
+    let err = run_road(&lagging_binary, &mut state, &mut tip, 31, vec![])
+        .expect_err("lagging binary must halt at v2 activation");
+    assert!(format!("{err:?}").contains("unsupported protocol version 2"));
+    run_road(&network, &mut state, &mut tip, 31, vec![]).expect("upgraded binary runs epoch 5");
+}

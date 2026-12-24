@@ -47,6 +47,9 @@ pub struct Genesis {
     pub sedna_height: Option<u64>,
     pub block_gas_limit: u64,
     pub epoch: ConsensusParams,
+    /// Chapter 06 genesis protocol version (`0` = legacy, `1` = zero-downtime upgrades enabled).
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub protocol_version: u64,
     pub validators: Vec<GenesisValidator>,
     pub evm_alloc: Alloc,
     pub evm_governance: Option<EvmGovernance>,
@@ -140,6 +143,8 @@ struct RawEpoch {
     max_gas_wanted: u64,
     #[serde(default = "default_max_txs")]
     max_txs: u64,
+    #[serde(default)]
+    protocol_version: u64,
 }
 
 // Frozen v1 genesis defaults. Changing live protocol defaults must never
@@ -424,6 +429,19 @@ impl Genesis {
         epoch
             .validate()
             .map_err(|e| format!("invalid epoch params: {e}"))?;
+        #[cfg(not(feature = "zero-downtime-upgrades"))]
+        if raw.epoch.protocol_version != 0 {
+            return Err(
+                "epoch.protocol_version > 0 requires the zero-downtime-upgrades feature".into(),
+            );
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if raw.epoch.protocol_version > 1 {
+            return Err(format!(
+                "epoch.protocol_version at genesis must be 0 or 1, got {}",
+                raw.epoch.protocol_version
+            ));
+        }
 
         if raw.validators.is_empty() || raw.validators.len() > MAX_COMMITTEE_SIZE {
             return Err(format!(
@@ -691,6 +709,8 @@ impl Genesis {
             sedna_height: raw.sedna_height,
             block_gas_limit: raw.block_gas_limit,
             epoch,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            protocol_version: raw.epoch.protocol_version,
             validators,
             evm_alloc,
             evm_governance,
@@ -722,6 +742,11 @@ impl Genesis {
         h.update(self.epoch.max_gas.to_be_bytes());
         h.update(self.epoch.max_gas_wanted.to_be_bytes());
         h.update(self.epoch.max_txs.to_be_bytes());
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if self.protocol_version != 0 {
+            put_str(&mut h, "protocol_version");
+            h.update(self.protocol_version.to_be_bytes());
+        }
 
         // Validators (in genesis order)
         h.update((self.validators.len() as u64).to_be_bytes());

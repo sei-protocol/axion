@@ -68,6 +68,12 @@ pub struct Network {
     /// The epochs of an Autobahn network, whose registry row its roads
     /// write, or `None` for a chain that writes none.
     pub epochs: Option<Arc<EpochParams>>,
+    /// Genesis `protocol_version` (`0` = legacy, `1` = zero-downtime upgrades opt-in).
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub genesis_protocol_version: u64,
+    /// Inclusive `[V_min, V_max]` protocol version range supported by this binary.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub supported_protocol_versions: (u64, u64),
 }
 
 impl Network {
@@ -126,6 +132,13 @@ impl Network {
             sedna_height: None,
             alloc: None,
             epochs: None,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            genesis_protocol_version: 0,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            supported_protocol_versions: (
+                crate::epochs::SUPPORTED_PROTOCOL_VERSION_MIN,
+                crate::epochs::SUPPORTED_PROTOCOL_VERSION_MAX,
+            ),
         }
     }
 }
@@ -430,6 +443,31 @@ fn plan_on(
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let active_protocol_version = match &network.epochs {
+        Some(params) => {
+            let v = params
+                .active_protocol_version(state, block.height, network.genesis_protocol_version)
+                .map_err(|e| internal(e.to_string()))?;
+            let (min_v, max_v) = network.supported_protocol_versions;
+            crate::epochs::check_protocol_version_range(v, min_v, max_v)
+                .map_err(|e| internal(e.to_string()))?;
+            v
+        }
+        None => 0,
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let block_gov = network
+        .governance
+        .as_deref()
+        .map(|g| g.for_protocol_version(active_protocol_version));
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let base_natives: &dyn Natives = match &block_gov {
+        Some(g) => g,
+        None => &NoNatives,
+    };
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let base_natives: &dyn Natives = network.natives();
     let genesis = Genesis {
         protocol_accounts: network.initial_height == Some(block.height),
         production: production_on(network, state, block.height, producers.as_deref())?,
@@ -437,13 +475,13 @@ fn plan_on(
             .alloc
             .as_deref()
             .filter(|a| a.height == block.height),
-        natives: network.natives(),
+        natives: base_natives,
     };
     let natives =
         if genesis.protocol_accounts || genesis.alloc.is_some() || genesis.production.is_some() {
             &genesis as &dyn Natives
         } else {
-            network.natives()
+            base_natives
         };
     #[cfg(feature = "sedna")]
     let charged = sedna::Charge::new(natives, state, &sedna.fees)?;
@@ -637,7 +675,7 @@ fn epoch_writes(
         return Ok((Vec::new(), Vec::new()));
     };
     let Some(registry) = params
-        .registry_on(state, height, |slot| {
+        .registry_on(state, height, network.genesis_protocol_version, |slot| {
             contract_storage_after(
                 state,
                 writes,
@@ -658,6 +696,7 @@ fn epoch_writes(
                 .map_err(|e| internal(e.to_string()))
         };
         let pending = axion_gov::upgrade::PendingProtocolUpgrade {
+            plan_id: read_u64(U256::from(axion_gov::upgrade::SLOT_PENDING_PLAN_ID))?,
             version: read_u64(U256::from(axion_gov::upgrade::SLOT_PENDING_VERSION))?,
             earliest_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EARLIEST_EPOCH))?,
             expiry_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EXPIRY_EPOCH))?,
@@ -671,13 +710,14 @@ fn epoch_writes(
         let target_epoch = newest.index;
         let weights: Vec<([u8; 32], u64)> =
             newest.members.iter().map(|m| (m.key, m.weight)).collect();
+        let plan_id = pending.plan_id;
         let mut signal_err: Option<ExecuteError> = None;
         let outcome = axion_gov::upgrade::evaluate_readiness_pure(
             current_version,
             target_epoch,
             pending,
             &weights,
-            |key| match read_u64(axion_gov::upgrade::validator_signal_slot(key)) {
+            |key| match read_u64(axion_gov::upgrade::validator_signal_slot(plan_id, key)) {
                 Ok(v) => v,
                 Err(e) => {
                     if signal_err.is_none() {
@@ -696,6 +736,7 @@ fn epoch_writes(
                 axion_gov::upgrade::SLOT_EARLIEST_EPOCH,
                 axion_gov::upgrade::SLOT_EXPIRY_EPOCH,
                 axion_gov::upgrade::SLOT_MIN_READINESS_BPS,
+                axion_gov::upgrade::SLOT_PENDING_PLAN_ID,
             ] {
                 let slot = U256::from(slot_num).to_be_bytes::<32>();
                 evm_clears.push(Write {

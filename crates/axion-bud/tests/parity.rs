@@ -60,10 +60,9 @@ fn hex32(s: &str) -> [u8; 32] {
 }
 
 #[test]
+#[ignore = "requires BUD_PARITY from parity/run.sh"]
 fn bud_matches_sei_chain() {
-    let Ok(path) = std::env::var("BUD_PARITY") else {
-        return;
-    };
+    let path = std::env::var("BUD_PARITY").expect("BUD_PARITY env var must be set");
     let raw = std::fs::read_to_string(&path).expect("read BUD_PARITY file");
     let data: ParityOutput = serde_json::from_str(&raw).expect("parse BUD_PARITY json");
     assert!(!data.blocks.is_empty(), "expected non-empty parity blocks");
@@ -126,6 +125,9 @@ fn bud_matches_sei_chain() {
             let dec_proof = BudProof::deserialize(&got_proof).expect("deserialize bud proof");
             assert_eq!(dec_proof, proof, "block {i} bud proof round-trip");
             assert_eq!(dec_proof.verify(&want_bud_hash), Ok(true));
+            let mut wrong_bud_hash = want_bud_hash;
+            wrong_bud_hash[0] ^= 1;
+            assert_eq!(dec_proof.verify(&wrong_bud_hash), Ok(false));
 
             let sp = BudStateProof::new(ah, proof).expect("BudStateProof::new");
             let got_sp = sp.serialize().expect("serialize bud state proof");
@@ -138,6 +140,10 @@ fn bud_matches_sei_chain() {
             let dec_sp = BudStateProof::deserialize(&got_sp).expect("deserialize bud state proof");
             assert_eq!(dec_sp, sp, "block {i} bud state proof round-trip");
             assert!(dec_sp.verify(&want_app_hash, ah.chain_id));
+            let mut wrong_app_hash = want_app_hash;
+            wrong_app_hash[0] ^= 1;
+            assert!(!dec_sp.verify(&wrong_app_hash, ah.chain_id));
+            assert!(!dec_sp.verify(&want_app_hash, ah.chain_id ^ 1));
         }
     }
 

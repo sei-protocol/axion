@@ -99,6 +99,7 @@ func main() {
 		Invalid: []invalidCaseJSON{},
 	}
 	var sampleProofBytes, sampleStateProofBytes []byte
+	var multiProofBytes, multiStateProofBytes []byte
 
 	for i := 0; i < *count; i++ {
 		var n int
@@ -213,6 +214,10 @@ func main() {
 					sampleProofBytes = pBytes
 					sampleStateProofBytes = spBytes
 				}
+				if n >= 2 && multiProofBytes == nil {
+					multiProofBytes = pBytes
+					multiStateProofBytes = spBytes
+				}
 				bc.Proofs = append(bc.Proofs, proofCaseJSON{
 					Key:           hex.EncodeToString(keys[idx]),
 					BudProof:      hex.EncodeToString(pBytes),
@@ -268,6 +273,22 @@ func main() {
 		h := sha256.Sum256(corrupt)
 		corrupt[1+4+81] ^= h[0] | 1
 		addInvalid("bud_state_proof", corrupt)
+	}
+
+	if multiProofBytes != nil {
+		// Truncate inside a sibling hash, drop a full 32-byte sibling, and append an extra 32-byte sibling.
+		addInvalid("bud_proof", multiProofBytes[:len(multiProofBytes)-1])
+		addInvalid("bud_proof", multiProofBytes[:len(multiProofBytes)-32])
+		addInvalid("bud_proof", append(slices.Clone(multiProofBytes), make([]byte, 32)...))
+	}
+	if multiStateProofBytes != nil {
+		addInvalid("bud_state_proof", multiStateProofBytes[:len(multiStateProofBytes)-1])
+		addInvalid("bud_state_proof", multiStateProofBytes[:len(multiStateProofBytes)-32])
+		addInvalid("bud_state_proof", append(slices.Clone(multiStateProofBytes), make([]byte, 32)...))
+		// Corrupt a sibling hash byte so the recomputed BUD hash mismatches AppHashData.bud_hash.
+		corruptSibling := slices.Clone(multiStateProofBytes)
+		corruptSibling[len(corruptSibling)-1] ^= 0x01
+		addInvalid("bud_state_proof", corruptSibling)
 	}
 
 	enc := json.NewEncoder(os.Stdout)

@@ -348,21 +348,34 @@ impl Me {
         handshake_tls(conn, &params).await
     }
 
-    async fn dial_tcp(&self, address: &str) -> Result<TcpStream> {
-        let mut resolved = tokio::net::lookup_host(address).await?;
-        let target = resolved
-            .find(|addr| routable_ip(addr.ip(), self.allow_local))
-            .ok_or_else(|| invalid(format!("no routable address for {address}")))?;
-        tcp::dial(&target.to_string()).await
+    async fn dial_tcp(&self, address: &str, filter_routable: bool) -> Result<TcpStream> {
+        if !filter_routable {
+            return tcp::dial(address).await;
+        }
+        let mut last_err = None;
+        for addr in tokio::net::lookup_host(address).await? {
+            if !routable_ip(addr.ip(), self.allow_local) {
+                continue;
+            }
+            match tcp::dial(&addr.to_string()).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| invalid(format!("no routable address for {address}"))))
     }
 
     /// Opens a connection to `peer`, and over TLS its bulk and sync
     /// connections too.
-    async fn open(&self, peer: &Peer) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
+    async fn open(
+        &self,
+        peer: &Peer,
+        filter_routable: bool,
+    ) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
         if tls::enabled() {
-            return self.open_tls(peer).await;
+            return self.open_tls(peer, filter_routable).await;
         }
-        let io = Io::Tcp(self.dial_tcp(&peer.address).await?);
+        let io = Io::Tcp(self.dial_tcp(&peer.address, filter_routable).await?);
         let conn = SecretConnection::new(io).await?;
         let (conn, remote) = self.handshake(conn).await?;
         Ok((conn, None, remote))
@@ -374,16 +387,26 @@ impl Me {
         plane: Plane,
         epoch: u64,
         pin: Option<&[u8]>,
+        filter_routable: bool,
     ) -> Result<(Conn, Sip9Peer, Vec<u8>)> {
-        let (conn, rpk) =
-            tls::connect(self.dial_tcp(address).await?, plane, &self.tls_id, pin).await?;
+        let (conn, rpk) = tls::connect(
+            self.dial_tcp(address, filter_routable).await?,
+            plane,
+            &self.tls_id,
+            pin,
+        )
+        .await?;
         let (conn, remote) = self
             .handshake_tls(conn, Role::Client, plane, epoch, self.tls_id.rpk(), &rpk)
             .await?;
         Ok((conn, remote, rpk))
     }
 
-    async fn open_tls(&self, peer: &Peer) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
+    async fn open_tls(
+        &self,
+        peer: &Peer,
+        filter_routable: bool,
+    ) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
         let epoch = self.current_epoch();
         let (mut conn, remote, peer_rpk) = self
             .open_tls_plane(
@@ -391,6 +414,7 @@ impl Me {
                 Plane::Control,
                 epoch,
                 peer.tls_rpk.as_deref(),
+                filter_routable,
             )
             .await?;
         // SIP-9 §5: wait for raw 0x00 before opening Bulk and Sync.
@@ -405,7 +429,7 @@ impl Me {
             let remote = &remote;
             async move {
                 let (mut aux, aux_remote, _) = self
-                    .open_tls_plane(&peer.address, plane, epoch, Some(peer_rpk))
+                    .open_tls_plane(&peer.address, plane, epoch, Some(peer_rpk), filter_routable)
                     .await?;
                 if !remote.same_identity(&aux_remote) {
                     return Err(invalid("auxiliary connection reached a different peer"));
@@ -639,9 +663,7 @@ impl Me {
         if let Some(anchor) =
             anchor_from_epochs(self.chain_id, self.epochs.as_ref(), self.node.index())
         {
-            if anchor != self.validator_addrs.anchor() {
-                self.validator_addrs.set_anchor(anchor);
-            }
+            self.validator_addrs.set_anchor(anchor);
             self.publish_self_addr();
         }
     }
@@ -672,7 +694,8 @@ impl Me {
             };
             let used_gossip = effective.address != peer.address;
             let dialled = async {
-                let opened = tokio::time::timeout(DIAL_TIMEOUT, self.open(&effective)).await;
+                let opened =
+                    tokio::time::timeout(DIAL_TIMEOUT, self.open(&effective, used_gossip)).await;
                 let (conn, aux, remote) = timed_out(opened)?;
                 let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());

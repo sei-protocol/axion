@@ -432,10 +432,18 @@ impl ValidatorAddrs {
         self.changed_rx.clone()
     }
 
-    /// Updates the Anchor and drops any entries for validators no longer in the
-    /// Anchor epochs.
+    /// Updates the Anchor atomically if it advances past the current Anchor,
+    /// and drops any entries for validators no longer in the Anchor epochs.
     pub fn set_anchor(&self, anchor: Anchor) {
         let mut held = self.held.write().unwrap_or_else(|e| e.into_inner());
+        let current = self.anchor_rx.borrow().clone();
+        if anchor == current
+            || anchor.min_epoch() < current.min_epoch()
+            || (anchor.min_epoch() == current.min_epoch()
+                && anchor.epochs.len() < current.epochs.len())
+        {
+            return;
+        }
         let _ = self.anchor_tx.send(anchor.clone());
         let before = held.len();
         held.retain(|key, _| anchor.contains_member(key));

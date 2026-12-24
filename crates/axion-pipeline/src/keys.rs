@@ -14,7 +14,7 @@ use axion_giga::genesis::Genesis as NativeGenesis;
 use axion_p2p::hot::{Cert, Schedule};
 use axion_p2p::verify::{Committee, Member};
 #[cfg(feature = "pq")]
-use axion_pq::hot::Scheme;
+use axion_pq::hot::{Public, Scheme};
 use serde_json::Value;
 
 use crate::failure::invalid;
@@ -119,9 +119,15 @@ pub(super) fn schedule(initial: &Value, changes: &Value) -> Result<Schedule> {
 /// per non-empty line (optional `0x` prefix).
 #[cfg(feature = "pq")]
 pub fn load_hot_certs_dir(dir: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    read_hot_certs_dir(dir, |_, raw| out.push(raw))?;
+    Ok(out)
+}
+
+#[cfg(feature = "pq")]
+fn read_hot_certs_dir(dir: &Path, mut add: impl FnMut(Option<[u8; 32]>, Vec<u8>)) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_>>()?;
     entries.sort_by_key(|e| e.file_name());
-    let mut out = Vec::new();
     for entry in entries {
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
@@ -131,6 +137,11 @@ pub fn load_hot_certs_dir(dir: &Path) -> Result<Vec<Vec<u8>>> {
         if !fs::metadata(&path)?.is_file() {
             continue;
         }
+        // A validator ID before the first dot is only a lookup hint.
+        let owner = name
+            .to_str()
+            .and_then(|s| s.split('.').next())
+            .and_then(|id| <[u8; 32] as hex::FromHex>::from_hex(id).ok());
         let raw = fs::read(&path)?;
         if let Ok(text) = std::str::from_utf8(&raw) {
             for (line_no, raw_line) in text.lines().enumerate() {
@@ -146,22 +157,108 @@ pub fn load_hot_certs_dir(dir: &Path) -> Result<Vec<Vec<u8>>> {
                         line_no + 1
                     )));
                 }
-                out.push(
+                add(
+                    owner,
                     hex::decode(h)
                         .map_err(|e| invalid(format!("{}:{}: {e}", path.display(), line_no + 1)))?,
                 );
             }
             continue;
         }
-        out.push(raw);
+        add(owner, raw);
     }
-    Ok(out)
+    Ok(())
+}
+
+#[cfg(feature = "pq")]
+#[derive(Default)]
+pub struct HotCerts {
+    certs: Vec<Cert>,
+    hints: Vec<Option<[u8; 32]>>,
+}
+
+#[cfg(feature = "pq")]
+impl HotCerts {
+    /// A hint never substitutes for checking a certificate against genesis.
+    pub fn add(&mut self, owner: Option<[u8; 32]>, raw: &[u8]) {
+        if let Some(cert) = Cert::decode(raw) {
+            self.certs.push(cert);
+            self.hints.push(owner);
+        }
+    }
+
+    pub fn load_dir(&mut self, dir: &Path) -> Result<()> {
+        read_hot_certs_dir(dir, |owner, raw| self.add(owner, &raw))
+    }
+
+    /// Resolve each labelled certificate once. Unlabelled or misplaced entries
+    /// still compete at their actual owner's serial, even if a hint already
+    /// supplied that member's key. Delegate ambiguous or incomplete sets to
+    /// the general selector so they receive exactly the same diagnostics.
+    fn indexed_keys(
+        &self,
+        validators: &[axion_giga::genesis::GenesisValidator],
+        schedule: &Schedule,
+    ) -> Option<Vec<([u8; 32], Public)>> {
+        if self.hints.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut roots = HashMap::with_capacity(validators.len());
+        for member in validators {
+            roots.insert(member.validator_key, member.pq_root_key?);
+        }
+        let mut best: HashMap<_, (u64, Public)> = HashMap::new();
+        for (cert, hint) in self.certs.iter().zip(&self.hints) {
+            if !schedule.required().any(|scheme| scheme == cert.scheme) {
+                continue;
+            }
+            let verify = |id: &[u8; 32]| cert.verify(roots.get(id)?, id).map(|key| (*id, key));
+            let matched = hint.as_ref().and_then(verify).or_else(|| {
+                validators
+                    .iter()
+                    .map(|v| &v.validator_key)
+                    .filter(|id| Some(*id) != hint.as_ref())
+                    .find_map(verify)
+            });
+            let Some((id, key)) = matched else {
+                continue;
+            };
+            let slot = (id, cert.scheme);
+            if let Some((serial, previous)) = best.get(&slot) {
+                if *serial == cert.serial && previous.bytes() != key.bytes() {
+                    return None;
+                }
+                if *serial >= cert.serial {
+                    continue;
+                }
+            }
+            best.insert(slot, (cert.serial, key));
+        }
+        let mut keys = Vec::with_capacity(best.len());
+        for v in validators {
+            for scheme in schedule.required() {
+                let (_, key) = best.remove(&(v.validator_key, scheme))?;
+                keys.push((v.validator_key, key));
+            }
+        }
+        Some(keys)
+    }
 }
 
 /// Installs PQ consensus hot keys from a validated native [`NativeGenesis`]
 /// and node-local hot-key certificates (loaded from `axion.toml` / `hot_certs_dir`).
 #[cfg(feature = "pq")]
 pub fn install_hot_keys_from_genesis(genesis: &NativeGenesis, hot_certs: &[Vec<u8>]) -> Result<()> {
+    let mut input = HotCerts::default();
+    for raw in hot_certs {
+        input.add(None, raw);
+    }
+    install_configured_hot_keys(genesis, input)
+}
+
+/// Install certificates loaded from the TOML map and optional directory.
+#[cfg(feature = "pq")]
+pub fn install_configured_hot_keys(genesis: &NativeGenesis, input: HotCerts) -> Result<()> {
     let Some(pq) = genesis.pq.as_ref() else {
         return Ok(());
     };
@@ -181,10 +278,10 @@ pub fn install_hot_keys_from_genesis(genesis: &NativeGenesis, hot_certs: &[Vec<u
             "SHAKE committee messages support at most {limit} validators"
         )));
     }
-    let certs: Vec<Cert> = hot_certs
-        .iter()
-        .filter_map(|raw| Cert::decode(raw))
-        .collect();
+    if let Some(keys) = input.indexed_keys(&genesis.validators, &schedule) {
+        return axion_p2p::hot::install(genesis.evm_chain_id, schedule, keys).map_err(invalid);
+    }
+    let certs = input.certs;
     let mut keys = Vec::new();
     for v in &genesis.validators {
         let root = v.pq_root_key.ok_or_else(|| {
@@ -325,5 +422,70 @@ mod tests {
         fs::write(&bad, "0102\nnot-hex\n").unwrap();
         let err = load_hot_certs_dir(dir.path()).unwrap_err().to_string();
         assert!(err.contains("03-bad.cert"), "expected path in error: {err}");
+    }
+
+    #[test]
+    fn certificate_hints_preserve_selection_across_files_and_inline_entries() {
+        use axion_giga::genesis::GenesisValidator;
+        use axion_p2p::{ed25519, hot::hot_key};
+        use axion_pq::root;
+
+        let scheme = Scheme::Shake192f;
+        let schedule = Schedule::new(vec![(0, scheme)]).unwrap();
+        let root = root::Key::from_seed(&[1; 32]);
+        let other = root::Key::from_seed(&[2; 32]);
+        let a = ed25519::public(&[3; 32]);
+        let b = ed25519::public(&[4; 32]);
+        let member = |id, pk| GenesisValidator {
+            validator_key: id,
+            pq_root_key: Some(pk),
+            evm_voter: None,
+            evm_stake: None,
+        };
+        let validators = [member(a, root.public()), member(b, other.public())];
+        let mut input = HotCerts::default();
+        let old = Cert::issue(&root, &[3; 32], scheme, 1);
+        let current = Cert::issue(&other, &[4; 32], scheme, 1);
+        let mut raw = HotCerts::default();
+        raw.add(None, &old.encode());
+        assert!(raw.indexed_keys(&validators, &schedule).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("{}.hex", hex::encode(a)));
+        fs::write(file, hex::encode(old.encode())).unwrap();
+        input.load_dir(dir.path()).unwrap();
+        assert_eq!(input.hints, [Some(a)]);
+        assert!(input.indexed_keys(&validators, &schedule).is_none());
+        input.add(Some(b), &current.encode());
+        let check = |input: &HotCerts, expected: &[u8]| {
+            let keys = input.indexed_keys(&validators, &schedule).unwrap();
+            assert_eq!(keys.len(), 2);
+            assert_eq!((keys[0].0, keys[0].1.bytes()), (a, expected));
+            assert_eq!((keys[1].0, keys[1].1.bytes()), (b, current.hot.as_slice()));
+        };
+        check(&input, &old.hot);
+
+        // A misplaced or unlabelled newer key must still win. An invalid
+        // higher serial must never supersede a valid one.
+        let rotated = Cert::certify(&root, &a, scheme, 2, hot_key(scheme, &[5; 32]).public());
+        input.add(Some(b), &rotated.encode());
+        check(&input, &rotated.hot);
+        let latest = Cert::certify(&root, &a, scheme, 3, hot_key(scheme, &[6; 32]).public());
+        input.add(None, &latest.encode());
+        input.add(
+            Some(a),
+            &Cert {
+                serial: 4,
+                ..old.clone()
+            }
+            .encode(),
+        );
+        input.add(Some(a), &latest.encode());
+        check(&input, &latest.hot);
+
+        // Delegate a real tie to the same selector as unlabelled input.
+        let conflict = Cert::certify(&root, &a, scheme, 3, old.hot);
+        input.add(Some(a), &conflict.encode());
+        assert!(input.indexed_keys(&validators, &schedule).is_none());
     }
 }

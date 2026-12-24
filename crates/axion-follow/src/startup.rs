@@ -153,22 +153,25 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
     let native = axion_giga::genesis::Genesis::from_path(genesis_path)?;
     #[cfg(feature = "pq")]
     {
-        let mut hot_certs = Vec::new();
+        let mut hot_certs = axion_pipeline::keys::HotCerts::default();
         if let Some(pq) = &cfg.pq {
-            for certs in pq.hot_certs.values() {
+            for (validator, certs) in &pq.hot_certs {
+                let mut owner = [0; 32];
+                hex::decode_to_slice(validator, &mut owner)
+                    .map_err(|e| format!("pq.hot_certs validator: {e}"))?;
                 for cert_hex in certs {
                     let bytes = hex::decode(cert_hex)
                         .map_err(|e| format!("pq.hot_certs hex decode: {e}"))?;
-                    hot_certs.push(bytes);
+                    hot_certs.add(Some(owner), &bytes);
                 }
             }
             if let Some(dir) = &pq.hot_certs_dir {
-                let mut from_dir = axion_pipeline::keys::load_hot_certs_dir(dir)
+                hot_certs
+                    .load_dir(dir)
                     .map_err(|e| format!("{}: {e}", dir.display()))?;
-                hot_certs.append(&mut from_dir);
             }
         }
-        axion_pipeline::keys::install_hot_keys_from_genesis(&native, &hot_certs)
+        axion_pipeline::keys::install_configured_hot_keys(&native, hot_certs)
             .map_err(|e| format!("{}: {e}", genesis_path.display()))?;
     }
 

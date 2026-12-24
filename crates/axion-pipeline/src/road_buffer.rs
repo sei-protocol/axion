@@ -27,6 +27,9 @@ pub const DEFAULT_MAX_ROADS: usize = 10_000;
 pub const DEFAULT_MAX_APP_QCS: usize = 10_000;
 
 /// Bounds for [`RoadBuffer`].
+///
+/// `max_bytes` caps the estimated retained heap footprint (wire bytes plus
+/// `Vec`/struct overhead) across buffered roads and AppQCs combined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoadBufferConfig {
     pub max_bytes: usize,
@@ -201,15 +204,15 @@ pub async fn buffer_during_import<T, E, F>(
     start_road: u64,
     config: RoadBufferConfig,
     import_fut: F,
-    mut road_rx: mpsc::Receiver<io::Result<RoadBlock>>,
-    mut qc_rx: mpsc::Receiver<io::Result<BufferedAppQc>>,
+    road_rx: mpsc::Receiver<io::Result<RoadBlock>>,
+    qc_rx: mpsc::Receiver<io::Result<BufferedAppQc>>,
 ) -> Result<(T, RoadBuffer), E>
 where
     F: Future<Output = Result<T, E>>,
 {
     let mut buffer = RoadBuffer::new(start_road, config);
-    let mut roads_open = true;
-    let mut qcs_open = true;
+    let mut road_rx = Some(road_rx);
+    let mut qc_rx = Some(qc_rx);
 
     tokio::pin!(import_fut);
 
@@ -219,58 +222,81 @@ where
             res = &mut import_fut => {
                 return res.map(|val| (val, buffer));
             }
-            maybe_road = road_rx.recv(), if roads_open => {
-                match maybe_road {
-                    Some(Ok(road)) => {
-                        if matches!(
-                            buffer.push_road(road),
-                            PushStatus::Capped | PushStatus::OutOfOrder
-                        ) {
-                            roads_open = false;
+            () = async {
+                tokio::select! {
+                    maybe_road = async { road_rx.as_mut().expect("guarded by is_some").recv().await }, if road_rx.is_some() => {
+                        match maybe_road {
+                            Some(Ok(road)) => {
+                                if matches!(
+                                    buffer.push_road(road),
+                                    PushStatus::Capped | PushStatus::OutOfOrder
+                                ) {
+                                    road_rx = None;
+                                }
+                            }
+                            Some(Err(e)) => {
+                                buffer.road_stream_error = Some(e.to_string());
+                                road_rx = None;
+                            }
+                            None => {
+                                road_rx = None;
+                            }
                         }
                     }
-                    Some(Err(e)) => {
-                        buffer.road_stream_error = Some(e.to_string());
-                        roads_open = false;
-                    }
-                    None => {
-                        roads_open = false;
-                    }
-                }
-            }
-            maybe_qc = qc_rx.recv(), if qcs_open => {
-                match maybe_qc {
-                    Some(Ok(cert)) => {
-                        if buffer.push_app_qc(cert) == PushStatus::Capped {
-                            qcs_open = false;
+                    maybe_qc = async { qc_rx.as_mut().expect("guarded by is_some").recv().await }, if qc_rx.is_some() => {
+                        match maybe_qc {
+                            Some(Ok(cert)) => {
+                                if buffer.push_app_qc(cert) == PushStatus::Capped {
+                                    qc_rx = None;
+                                }
+                            }
+                            Some(Err(e)) => {
+                                buffer.qc_stream_error = Some(e.to_string());
+                                qc_rx = None;
+                            }
+                            None => {
+                                qc_rx = None;
+                            }
                         }
                     }
-                    Some(Err(e)) => {
-                        buffer.qc_stream_error = Some(e.to_string());
-                        qcs_open = false;
-                    }
-                    None => {
-                        qcs_open = false;
-                    }
                 }
-            }
+            }, if road_rx.is_some() || qc_rx.is_some() => {}
         }
     }
 }
 
 fn road_block_bytes(road: &RoadBlock) -> usize {
-    let mut total = std::mem::size_of::<RoadBlock>()
+    let mut total = std::mem::size_of::<(RoadBlock, usize)>()
         .saturating_add(road.road.header.encoded_len())
-        .saturating_add(road.road.header_hashes.len().saturating_mul(32))
-        .saturating_add(road.qc.encoded_len());
+        .saturating_add(road.road.header_hashes.capacity().saturating_mul(32))
+        .saturating_add(road.qc.encoded_len())
+        .saturating_add(
+            road.blocks
+                .capacity()
+                .saturating_mul(std::mem::size_of::<axion_p2p::autobahn::Block>()),
+        );
     for block in &road.blocks {
         total = total.saturating_add(block.encoded_len());
+        if let Some(payload) = &block.payload {
+            total = total.saturating_add(
+                payload
+                    .txs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            );
+            for tx in &payload.txs {
+                total = total.saturating_add(tx.capacity().saturating_sub(tx.len()));
+            }
+        }
     }
     total
 }
 
 fn app_qc_bytes(cert: &BufferedAppQc) -> usize {
-    std::mem::size_of::<BufferedAppQc>().saturating_add(cert.qc.encoded_len())
+    // Include BTreeMap entry and approximate node overhead.
+    std::mem::size_of::<(u64, BufferedAppQc, usize)>()
+        .saturating_add(64)
+        .saturating_add(cert.qc.encoded_len())
 }
 
 #[cfg(test)]
@@ -278,7 +304,6 @@ mod tests {
     use super::*;
     use axion_p2p::autobahn::{Block, FullCommitQc, Payload, RoadBlockHeader};
     use axion_p2p::verify::Road;
-    use std::time::Duration;
 
     fn fake_road(index: u64, payload_bytes: usize) -> RoadBlock {
         let block = Block {
@@ -352,17 +377,24 @@ mod tests {
     async fn buffers_live_roads_and_app_qcs_concurrently_with_import() {
         let (road_tx, road_rx) = mpsc::channel(16);
         let (qc_tx, qc_rx) = mpsc::channel(16);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
         let producer = tokio::spawn(async move {
             for r in 101..=105 {
                 road_tx.send(Ok(fake_road(r, 128))).await.unwrap();
                 qc_tx.send(Ok(fake_app_qc(r))).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            drop(road_tx);
+            drop(qc_tx);
+            // Yield until buffer_during_import drains both closed channels.
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            let _ = done_tx.send(());
         });
 
         let import_fut = async {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            done_rx.await.unwrap();
             Ok::<&str, &str>("imported")
         };
 
@@ -392,20 +424,26 @@ mod tests {
     async fn peer_disconnect_during_import_preserves_prefix_and_succeeds() {
         let (road_tx, road_rx) = mpsc::channel(16);
         let (qc_tx, qc_rx) = mpsc::channel(16);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-        road_tx.send(Ok(fake_road(51, 64))).await.unwrap();
-        road_tx.send(Ok(fake_road(52, 64))).await.unwrap();
-        road_tx
-            .send(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "peer reset",
-            )))
-            .await
-            .unwrap();
-        drop(qc_tx);
+        let producer = tokio::spawn(async move {
+            road_tx.send(Ok(fake_road(51, 64))).await.unwrap();
+            road_tx.send(Ok(fake_road(52, 64))).await.unwrap();
+            road_tx
+                .send(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "peer reset",
+                )))
+                .await
+                .unwrap();
+            drop(qc_tx);
+            // Wait until the receiver is dropped upon observing the error.
+            road_tx.closed().await;
+            let _ = done_tx.send(());
+        });
 
         let import_fut = async {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            done_rx.await.unwrap();
             Ok::<u64, &str>(50)
         };
 
@@ -414,6 +452,7 @@ mod tests {
                 .await
                 .expect("peer error must not fail snapshot import");
 
+        producer.await.unwrap();
         assert_eq!(snapshot_road, 50);
         assert_eq!(buffer.roads_len(), 2);
         assert_eq!(buffer.next_road(), 53);
@@ -421,6 +460,44 @@ mod tests {
             .road_stream_error()
             .unwrap_or_default()
             .contains("peer reset"));
+    }
+
+    #[tokio::test]
+    async fn drops_road_receiver_when_capped_so_producer_unblocks() {
+        let (road_tx, road_rx) = mpsc::channel(2);
+        let (_qc_tx, qc_rx) = mpsc::channel(2);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let config = RoadBufferConfig {
+            max_bytes: DEFAULT_MAX_BYTES,
+            max_roads: 1,
+            max_app_qcs: 10,
+        };
+
+        let producer = tokio::spawn(async move {
+            road_tx.send(Ok(fake_road(1, 64))).await.unwrap();
+            road_tx.send(Ok(fake_road(2, 64))).await.unwrap();
+            road_tx.closed().await;
+            let closed = road_tx.send(Ok(fake_road(3, 64))).await.is_err();
+            let _ = done_tx.send(());
+            closed
+        });
+
+        let import_fut = async {
+            done_rx.await.unwrap();
+            Ok::<(), &str>(())
+        };
+
+        let ((), buffer) = buffer_during_import(1, config, import_fut, road_rx, qc_rx)
+            .await
+            .unwrap();
+
+        assert!(
+            producer.await.unwrap(),
+            "road_tx should observe closed receiver once capped"
+        );
+        assert!(buffer.is_capped());
+        assert_eq!(buffer.roads_len(), 1);
     }
 
     #[tokio::test]

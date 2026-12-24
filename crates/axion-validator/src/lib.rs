@@ -17,12 +17,31 @@ pub mod tips;
 use axion_p2p::autobahn::{Hash, PublicKey, Signature};
 use axion_p2p::{ed25519, hot};
 
+/// The validator's identity stays the same when the signing scheme changes.
+struct Signer {
+    seed: [u8; 32],
+    key: [u8; 32],
+}
+
+impl Signer {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            key: ed25519::public(&seed),
+        }
+    }
+
+    fn signature(&self, epoch: u64, hash: &Hash) -> Option<Signature> {
+        Some(Signature {
+            key: Some(PublicKey {
+                ed25519: Some(self.key.to_vec()),
+            }),
+            sig: Some(hot::sign(epoch, &self.seed, hash)),
+        })
+    }
+}
+
 /// The signature of the validator with `seed` over a message hash.
 fn signature(epoch: u64, seed: &[u8; 32], hash: &Hash) -> Option<Signature> {
-    Some(Signature {
-        key: Some(PublicKey {
-            ed25519: Some(ed25519::public(seed).to_vec()),
-        }),
-        sig: Some(hot::sign(epoch, seed, hash)),
-    })
+    Signer::new(*seed).signature(epoch, hash)
 }

@@ -79,9 +79,12 @@ fn stat(task: &Path, leader: bool) -> Option<(u64, usize, u64)> {
     let end = stat.windows(2).rposition(|w| w == b") ")?;
     let name = String::from_utf8_lossy(stat.get(start..end)?);
     let rest = std::str::from_utf8(&stat[end + 2..]).ok()?;
-    let fields: Vec<&str> = rest.split_whitespace().take(20).collect();
-    let field = |i: usize| fields.get(i)?.parse::<u64>().ok();
-    Some((field(19)?, pool(&name, leader), field(11)? + field(12)?))
+    // The suffix starts at field 3. Read utime (14), stime (15) and starttime (22).
+    let mut fields = rest.split_whitespace();
+    let user = fields.nth(11)?.parse::<u64>().ok()?;
+    let system = fields.next()?.parse::<u64>().ok()?;
+    let start_time = fields.nth(6)?.parse::<u64>().ok()?;
+    Some((start_time, pool(&name, leader), user + system))
 }
 
 /// CPU seconds the process's threads have run, by pool, counting each thread

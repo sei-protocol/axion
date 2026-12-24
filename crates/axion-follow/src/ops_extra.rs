@@ -61,8 +61,12 @@ pub(crate) fn run_mempool(opts: MempoolOpts) -> Result<ExitCode, CliErr> {
             let entry = rejected_by_reason.entry(reason).or_insert(0);
             *entry = entry.saturating_add(s.value as u64);
         }
-        let rejected_total: Option<u64> =
-            (!rejected_by_reason.is_empty()).then(|| rejected_by_reason.values().copied().sum());
+        let rejected_total: Option<u64> = (!rejected_by_reason.is_empty()).then(|| {
+            rejected_by_reason
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add)
+        });
 
         let mut in_flight_by_stage: BTreeMap<String, u64> = BTreeMap::new();
         for s in m.samples("axion_validator_lane_blocks_in_flight") {
@@ -397,7 +401,7 @@ pub(crate) fn run_debug_profile(opts: DebugProfileOpts) -> Result<ExitCode, CliE
                     "metrics": opts.metrics,
                     "seconds": opts.seconds,
                     "format": "folded",
-                    "output": out_path,
+                    "output": out_path.display().to_string(),
                     "bytes": bytes.len(),
                 })
             );

@@ -1173,6 +1173,27 @@ fn production_windows_follow_canonical_roads_across_restart_without_changing_rew
     }
 }
 
+fn tipped(nonce: u64, tip: u128, to: TxKind, input: alloy_primitives::Bytes) -> Vec<u8> {
+    let tx = TxLegacy {
+        chain_id: Some(713_715),
+        nonce,
+        gas_price: 1_000_000_000 + tip,
+        gas_limit: 1_000_000,
+        to,
+        value: U256::ZERO,
+        input,
+    };
+    let signature = sign(&tx, 1);
+    let mut raw = Vec::new();
+    TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+fn tipped_revert(nonce: u64, tip: u128) -> Vec<u8> {
+    // JUMPDEST makes the charged gas odd.
+    tipped(nonce, tip, TxKind::Create, hex!("5b60006000fd").into())
+}
+
 fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>) {
     use axion_gov::{abi::Token, distribution, staking};
 
@@ -1187,25 +1208,8 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
         opening,
         reserve_deposit,
     );
-    let tipped = |nonce, tip: u128, to, input| {
-        let tx = TxLegacy {
-            chain_id: Some(713_715),
-            nonce,
-            gas_price: 1_000_000_000 + tip,
-            gas_limit: 1_000_000,
-            to,
-            value: U256::ZERO,
-            input,
-        };
-        let signature = sign(&tx, 1);
-        let mut raw = Vec::new();
-        TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
-        raw
-    };
-    // The JUMPDEST makes both reverting creations pay odd tips. Splitting
-    // each road separately would give the DAO one wei too little.
-    let revert = |nonce, tip| tipped(nonce, tip, TxKind::Create, hex!("5b60006000fd").into());
-    let first = revert(1, 1);
+    // Splitting each road separately would give the DAO one wei too little.
+    let first = tipped_revert(1, 1);
     let transfer = legacy(
         0,
         TxKind::Call(distribution::FEE_COLLECTOR),
@@ -1231,7 +1235,7 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
     let mut blocks = vec![
         test_block(1, vec![transfer, legacy_transfer_from(2, 0)]),
         test_block(2, vec![first.clone(), first]),
-        test_block(3, vec![revert(2, 3)]),
+        test_block(3, vec![tipped_revert(2, 3)]),
         withdraw(4),
     ];
     if settlement_offset.is_some() {
@@ -1475,14 +1479,14 @@ fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
 
 #[test]
 fn signed_participation_pays_once_after_replay_and_pipelining() {
-    use axion_gov::{distribution, staking::POWER_REDUCTION};
+    use axion_gov::{abi::Token, distribution, staking::POWER_REDUCTION};
     use axion_p2p::autobahn::{
         hash, msg_hash, AppProposal, CommitVote, MsgKind, PublicKey, RoadBlockHeader,
         Signature as VoteSignature, SignedAppVote, SignedCommitVote, Timestamp,
     };
     use axion_p2p::hot;
 
-    let (mut network, _, dao) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let (mut network, operator, dao) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
     let settings = Arc::get_mut(network.governance.as_mut().unwrap())
         .unwrap()
         .distribution
@@ -1540,8 +1544,30 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
             },
         )
     };
-    let decoded = |height, records: Vec<Evidence>| {
-        let mut block = test_block(height, vec![]);
+    let claim = gov_call(
+        "withdrawDelegationRewards(address)",
+        &[Token::Uint(operator.into_word().into())],
+    );
+    let withdraw = |nonce| {
+        legacy(
+            nonce,
+            TxKind::Call(distribution::ADDRESS),
+            1_000_000,
+            0,
+            &claim,
+        )
+    };
+    let txs = [
+        vec![tipped_revert(0, 1)],
+        vec![tipped_revert(1, 3)],
+        vec![tipped_revert(2, 5)],
+        vec![withdraw(3)], // Still in the evidence grace period.
+        vec![],            // Settlement publishes the F1 credit.
+        vec![withdraw(4)],
+        vec![withdraw(5)], // Replay cannot pay the same credit again.
+    ];
+    let decoded = |height: u64, records: Vec<Evidence>| {
+        let mut block = test_block(height, txs[height as usize - 1].clone());
         block.hash = hash(&header(height));
         let lanes = if height == 1 { vec![key] } else { vec![] };
         decode(&network, block)
@@ -1569,27 +1595,67 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
         5 => vec![consensus(3, domain)],
         _ => vec![],
     };
-    let check = |state: &FlatState| {
-        // Production 1/2, certified commits 2/3, app votes 2/3.
-        let reward = POWER_REDUCTION * U256::from(19) / U256::from(30);
-        let balance = |a: Address| state.balance(&a.into_array()).unwrap();
-        assert_eq!(balance(distribution::pending_escrow()), U256::ZERO);
-        assert_eq!(balance(distribution::escrow()), reward);
-        assert_eq!(balance(dao), POWER_REDUCTION - reward);
-    };
     let (mut state, mut tip) = (state, Tip::default());
     let mut hashes = vec![];
-    for height in 1..=5 {
-        if height == 4 {
+    let base_fee = U256::from(1_000_000_000);
+    let mut tips = U256::ZERO;
+    let mut dao_due = U256::ZERO;
+    let mut pending = U256::ZERO;
+    let mut claimable = U256::ZERO;
+    // The operator starts with 3 SEI and self-delegates one at genesis.
+    let mut liquid = POWER_REDUCTION * U256::from(2);
+    for height in 1..=txs.len() as u64 {
+        if matches!(height, 4 | 6 | 7) {
             state = FlatState::from_entries(state.entries());
         }
         let road = decoded(height, records(height, tip.app_hash));
         let p = plan(&Sequential, &state, &network, &tip, road).unwrap();
-        tip = commit(&mut state, &network, &tip, p).unwrap().tip;
+        let result = commit(&mut state, &network, &tip, p).unwrap();
+        tip = result.tip;
         hashes.push(tip.app_hash);
+        let receipts = &result.output.receipts;
+        assert_eq!(receipts.len(), usize::from(height != 5));
+        if let Some(receipt) = receipts.first() {
+            let gas = U256::from(receipt.gas_used);
+            dao_due += gas * base_fee;
+            assert_eq!(receipt.status, height > 3);
+            if height <= 3 {
+                let price = U256::from(2 * height - 1);
+                assert_eq!(receipt.effective_gas_price, base_fee + price);
+                assert_eq!(receipt.gas_used % 2, 1);
+                tips += gas * price;
+            } else {
+                assert_eq!(receipt.effective_gas_price, base_fee);
+                assert_eq!(receipt.logs.len(), 1);
+                assert_eq!(receipt.logs[0].data, claimable.to_be_bytes::<32>());
+                claimable = U256::ZERO;
+            }
+        }
+        if height == 3 {
+            // Split once over three odd tips. The pool gets the spare wei.
+            dao_due += tips >> 1;
+            pending = POWER_REDUCTION + tips - (tips >> 1);
+            liquid += POWER_REDUCTION;
+            tips = U256::ZERO;
+        }
+        if height == 5 {
+            // Production 1/2, certified commits 2/3, app votes 2/3.
+            claimable = pending * U256::from(19) / U256::from(30);
+            dao_due += pending - claimable;
+            pending = U256::ZERO;
+        }
+        let balance = |a: Address| state.balance(&a.into_array()).unwrap();
+        assert_eq!(balance(distribution::FEE_COLLECTOR), tips);
+        assert_eq!(balance(distribution::pending_escrow()), pending);
+        assert_eq!(balance(distribution::escrow()), claimable);
+        assert_eq!(balance(dao), dao_due);
+        assert_eq!(
+            balance(operator) + tips + pending + claimable + dao_due,
+            liquid
+        );
     }
-    check(&state);
 
+    let expected = state.entries();
     let sealer = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
@@ -1598,7 +1664,7 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
         let (mut state, mut tip) = (FlatState::new(), Tip::default());
         let mut p = plan(engine, &state, &network, &tip, decoded(1, vec![])).unwrap();
         assert!(plan_next(engine, &state, &network, &p, decoded(2, vec![])).is_err());
-        for (i, app) in hashes.iter().take(4).enumerate() {
+        for (i, app) in hashes.iter().take(hashes.len() - 1).enumerate() {
             let height = i as u64 + 2;
             let next = decoded(height, records(height, *app));
             let ((seal, ..), (next, ..)) =
@@ -1608,8 +1674,8 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
             p = next.unwrap();
         }
         let last = commit(&mut state, &network, &tip, p).unwrap();
-        assert_eq!(last.tip.app_hash, hashes[4]);
-        check(&state);
+        assert_eq!(last.tip.app_hash, *hashes.last().unwrap());
+        assert_eq!(state.entries(), expected);
     };
     run(&Sequential);
     run(&axion_engine::Evm2Sequential);

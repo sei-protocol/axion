@@ -26,13 +26,21 @@ pub fn version_string() -> &'static str {
     };
     static ONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
-        let fees = if cfg!(feature = "legacy-fees") {
+        let legacy = if cfg!(feature = "legacy-fees") {
             ", legacy-fees"
         } else {
             ""
         };
+        let weighted = if cfg!(feature = "weighted-fees") {
+            ", weighted-fees"
+        } else {
+            ""
+        };
         let pq = if cfg!(feature = "pq") { ", pq" } else { "" };
-        format!("{} ({SHA}{fees}{pq})", env!("CARGO_PKG_VERSION"))
+        format!(
+            "{} ({SHA}{legacy}{weighted}{pq})",
+            env!("CARGO_PKG_VERSION")
+        )
     })
 }
 
@@ -1291,12 +1299,27 @@ fn run_snapshot(
 /// and the devnet translator. Never rewrite the network's consensus rules.
 pub(crate) fn parse_genesis(bytes: &[u8]) -> Result<Genesis, String> {
     let genesis = Genesis::from_bytes(bytes)?;
-    if cfg!(feature = "legacy-fees")
-        && genesis.evm_distribution.as_ref().is_some_and(|d| {
-            d.track_collected_fees || d.settlement_offset.is_some() || d.production_window.is_some()
-        })
-    {
-        return Err("this genesis requires tracked fees. Rebuild axion without legacy-fees".into());
+    if let Some(d) = &genesis.evm_distribution {
+        // Networks without distribution have no fee split to select. Keep
+        // both feature flags visible in --version even for a conflicting build.
+        if cfg!(all(feature = "legacy-fees", feature = "weighted-fees")) {
+            return Err(
+                "legacy-fees and weighted-fees conflict. Rebuild with only one fee feature".into(),
+            );
+        }
+        if cfg!(feature = "legacy-fees")
+            && (d.track_collected_fees
+                || d.settlement_offset.is_some()
+                || d.production_window.is_some())
+        {
+            return Err(
+                "this genesis requires tracked fees. Rebuild axion without legacy-fees".into(),
+            );
+        }
+        // Genesis validation already checks the full profile and deadlines.
+        if cfg!(feature = "weighted-fees") && d.participation.is_none() {
+            return Err("weighted-fees requires evm_distribution.participation. Rebuild axion without weighted-fees for this genesis".into());
+        }
     }
     Ok(genesis)
 }

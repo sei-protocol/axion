@@ -9,9 +9,15 @@ use alloy_primitives::{Address, Bytes, Log, TxKind, B256, KECCAK256_EMPTY, U256}
 use evm2::{
     bytecode::Bytecode as Evm2Bytecode,
     constants::{MAX_CODE_SIZE_AMSTERDAM, MAX_INITCODE_SIZE_AMSTERDAM},
-    env::BlockEnv as Evm2BlockEnv,
+    env::{BlockEnv as Evm2BlockEnv, TxEnvExt},
     ethereum::{
-        eip1559, eip2930, eip4844, eip7702, finalize_gas, legacy, LazyTxEip7702, TxEnvelope,
+        access_list_counts, effective_gas_price as evm2_effective_gas_price, eip1559, eip2930,
+        eip4844, eip7702, execute_initial_frame, finalize_gas, halted_initial_frame,
+        initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
+        validate_block_gas_limit, validate_chain_id, validate_create_initcode,
+        validate_execution_gas_limit_cap, validate_gas_price, validate_priority_fee,
+        validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
+        warm_base_accounts, LazyTxEip7702, PreparedTx, TxEnvelope,
     },
     evm::{
         handler::{GasSettlement, TxHandlerHooks},
@@ -21,10 +27,10 @@ use evm2::{
     },
     interpreter::{
         gas::VERYLOW, instructions as evm2_instr, op, GasTracker, InstrStop, Message, MessageKind,
-        Word,
+        MessageResult, Word,
     },
     precompiles::{MovePrecompileError, PrecompileId, Precompiles},
-    registry::{handler, HandlerError, HandlerResult, TxRegistry},
+    registry::{handler, HandlerError, HandlerResult, TxRegistry, TxRequest},
     version::GasId,
     BaseEvmConfig, BaseEvmTypes, DatabaseError, Evm, EvmConfig, EvmFeatures, ExecutionConfig,
     OpcodeConfig, PrecompileError, PrecompileHalt, SpecId as Evm2SpecId, TxResult, Version,
@@ -942,16 +948,21 @@ thread_local! {
     ///
     /// [`DecodedTx::surcharge`]: axion_evm_tx::DecodedTx::surcharge
     static SURCHARGE: Cell<u64> = const { Cell::new(0) };
+    /// The 256-bit `(fee_cap, tip_cap)` of a transaction whose fee exceeds 128
+    /// bits, carried past `TxEnvelope`'s 128-bit fields while [`transact`] runs.
+    static WIDE_FEES: Cell<Option<(U256, Option<U256>)>> = const { Cell::new(None) };
 }
 
 /// Runs `tx` on `evm`, whose registry is [`tx_registry`]'s, with its SIP-5
-/// surcharge on its intrinsic gas.
+/// surcharge on its intrinsic gas and its 256-bit fees when wide.
 pub fn transact<'evm, 'host>(
     evm: &'evm mut Evm<'host, BaseEvmTypes>,
     tx: &axion_evm_tx::DecodedTx,
 ) -> HandlerResult<evm2::evm::ExecutedTx<'evm, 'host>> {
     SURCHARGE.set(tx.surcharge());
+    WIDE_FEES.set(tx.wide.as_deref().map(|w| (w.fee_cap, w.tip_cap)));
     let executed = evm.transact(&to_envelope(tx));
+    WIDE_FEES.set(None);
     SURCHARGE.set(0);
     executed
 }
@@ -1012,7 +1023,477 @@ impl TxHandlerHooks<BaseEvmTypes> for DeferredFee {
     }
 }
 
-/// `ethereum_tx_registry` with the hooks `H`.
+/// Prepared state for `tx_registry`: `evm2`'s own `PreparedTx` on the fast
+/// path, or our wide-fee equivalent when a fee exceeds 128 bits.
+enum Prepared {
+    Standard(PreparedTx),
+    Wide(WidePrepared),
+}
+
+#[derive(Clone, Copy)]
+struct WidePrepared {
+    caller: Address,
+    gas_price: U256,
+    intrinsic: u64,
+    initial_state_gas: u64,
+    floor_gas: u64,
+    sender_nonce: u64,
+}
+
+struct WideTx<'a> {
+    caller: Address,
+    chain_id: Option<u64>,
+    allow_missing_chain_id: bool,
+    nonce: u64,
+    gas_limit: u64,
+    to: TxKind,
+    value: U256,
+    input: &'a Bytes,
+    access_list: Option<&'a revm::context_interface::transaction::AccessList>,
+    auth_count: usize,
+}
+
+fn prepare_wide<H: TxHandlerHooks<BaseEvmTypes>>(
+    host: &mut Evm<'_, BaseEvmTypes>,
+    envelope: &TxEnvelope,
+    tx: WideTx<'_>,
+    fee_cap: U256,
+    tip_cap: Option<U256>,
+) -> HandlerResult<WidePrepared> {
+    let version = host.version();
+    validate_chain_id(version, tx.chain_id, tx.allow_missing_chain_id)?;
+    let gas_price = match tip_cap {
+        Some(tip) => {
+            validate_priority_fee(version, fee_cap, tip)?;
+            evm2_effective_gas_price(fee_cap, tip, host.block().basefee)
+        }
+        None => fee_cap,
+    };
+    validate_gas_price(version, gas_price, host.block().basefee)?;
+    validate_tx_gas_limit_cap(version, tx.gas_limit)?;
+    validate_block_gas_limit(version, tx.gas_limit, host.block().gas_limit)?;
+    validate_create_initcode(version, tx.to, tx.input)?;
+    if tx.nonce == u64::MAX {
+        return Err(HandlerError::NonceOverflow);
+    }
+    let (al_accounts, al_slots) = tx.access_list.map_or((0, 0), access_list_counts);
+    let (mut intrinsic, mut floor_gas) = intrinsic_and_floor_gas(
+        version,
+        tx.caller,
+        tx.to,
+        tx.input,
+        al_accounts,
+        al_slots,
+        tx.value,
+    );
+    if tx.auth_count > 0 {
+        let per_auth = version.gas_params.get(GasId::TxEip7702PerEmptyAccountCost);
+        intrinsic = intrinsic.saturating_add((tx.auth_count as u64).saturating_mul(per_auth));
+    }
+    let mut initial_state_gas = 0;
+    H::adjust_intrinsic_gas(
+        host,
+        envelope,
+        &mut intrinsic,
+        &mut initial_state_gas,
+        &mut floor_gas,
+    )?;
+    let required = intrinsic.saturating_add(initial_state_gas);
+    if tx.gas_limit < required {
+        return Err(HandlerError::IntrinsicGasTooLow {
+            required,
+            got: tx.gas_limit,
+        });
+    }
+    if tx.gas_limit < floor_gas {
+        return Err(HandlerError::GasLimitBelowFloor {
+            required: floor_gas,
+            got: tx.gas_limit,
+        });
+    }
+    validate_execution_gas_limit_cap(host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+    let max_upfront = U256::from(tx.gas_limit)
+        .checked_mul(fee_cap)
+        .and_then(|gas_cost| gas_cost.checked_add(tx.value))
+        .ok_or(HandlerError::InsufficientFunds {
+            fee: U256::MAX,
+            balance: U256::ZERO,
+        })?;
+    let sender_nonce = validate_sender_and_bump_nonce(host, tx.caller, tx.nonce, max_upfront)?;
+    warm_base_accounts(host, tx.to);
+    if let Some(access_list) = tx.access_list {
+        warm_access_list(host, access_list);
+    }
+    let effective_gas_cost = U256::from(tx.gas_limit) * gas_price;
+    H::before_execution(host, envelope, tx.caller, effective_gas_cost)?;
+    Ok(WidePrepared {
+        caller: tx.caller,
+        gas_price,
+        intrinsic,
+        initial_state_gas,
+        floor_gas,
+        sender_nonce,
+    })
+}
+
+fn execute_wide<H: TxHandlerHooks<BaseEvmTypes>>(
+    host: &mut Evm<'_, BaseEvmTypes>,
+    envelope: &TxEnvelope,
+    tx: WideTx<'_>,
+    prepared: WidePrepared,
+) -> HandlerResult<TxResult<BaseEvmTypes>> {
+    let WidePrepared {
+        caller,
+        gas_price,
+        intrinsic,
+        initial_state_gas,
+        floor_gas,
+        sender_nonce,
+    } = prepared;
+    let (execution_gas_limit, reservoir) =
+        initial_gas_and_reservoir(host.version(), tx.gas_limit, intrinsic, initial_state_gas);
+    *host.tx_env_mut() = TxEnvExt {
+        origin: caller,
+        gas_price,
+        chain_id: U256::from(host.version().chain_id),
+        ..TxEnvExt::default()
+    };
+    let mut tx_gas =
+        GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
+    let frame = prepare_initial_frame(
+        host,
+        caller,
+        sender_nonce,
+        tx.to,
+        tx.input,
+        tx.value,
+        &mut tx_gas,
+    )?;
+    let result = execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
+    H::settle_transaction(
+        host,
+        envelope,
+        GasSettlement {
+            caller,
+            gas_price,
+            gas_limit: tx.gas_limit,
+            floor_gas,
+            initial_state_gas,
+            result,
+        },
+    )
+}
+
+fn prepare_legacy<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: &mut TxRequest<'_, '_, BaseEvmTypes, TxLegacy>,
+) -> HandlerResult<Prepared> {
+    let Some((fee_cap, tip_cap)) = WIDE_FEES.get() else {
+        return legacy::prepare_with_hooks::<BaseEvmTypes, H>(req).map(Prepared::Standard);
+    };
+    let caller = req.tx.signer();
+    let tx = req.tx.inner();
+    prepare_wide::<H>(
+        req.host,
+        req.envelope,
+        WideTx {
+            caller,
+            chain_id: tx.chain_id,
+            allow_missing_chain_id: true,
+            nonce: tx.nonce,
+            gas_limit: tx.gas_limit,
+            to: tx.to,
+            value: tx.value,
+            input: &tx.input,
+            access_list: None,
+            auth_count: 0,
+        },
+        fee_cap,
+        tip_cap,
+    )
+    .map(Prepared::Wide)
+}
+
+fn execute_legacy<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>,
+    prepared: Prepared,
+) -> HandlerResult<TxResult<BaseEvmTypes>> {
+    match prepared {
+        Prepared::Standard(p) => legacy::execute_prepared::<BaseEvmTypes, H>(req, p),
+        Prepared::Wide(p) => {
+            let caller = req.tx.signer();
+            let tx = req.tx.inner();
+            execute_wide::<H>(
+                req.host,
+                req.envelope,
+                WideTx {
+                    caller,
+                    chain_id: tx.chain_id,
+                    allow_missing_chain_id: true,
+                    nonce: tx.nonce,
+                    gas_limit: tx.gas_limit,
+                    to: tx.to,
+                    value: tx.value,
+                    input: &tx.input,
+                    access_list: None,
+                    auth_count: 0,
+                },
+                p,
+            )
+        }
+    }
+}
+
+fn prepare_eip2930<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: &mut TxRequest<'_, '_, BaseEvmTypes, TxEip2930>,
+) -> HandlerResult<Prepared> {
+    let Some((fee_cap, tip_cap)) = WIDE_FEES.get() else {
+        return eip2930::prepare_with_hooks::<BaseEvmTypes, H>(req).map(Prepared::Standard);
+    };
+    let caller = req.tx.signer();
+    let tx = req.tx.inner();
+    prepare_wide::<H>(
+        req.host,
+        req.envelope,
+        WideTx {
+            caller,
+            chain_id: Some(tx.chain_id),
+            allow_missing_chain_id: false,
+            nonce: tx.nonce,
+            gas_limit: tx.gas_limit,
+            to: tx.to,
+            value: tx.value,
+            input: &tx.input,
+            access_list: Some(&tx.access_list),
+            auth_count: 0,
+        },
+        fee_cap,
+        tip_cap,
+    )
+    .map(Prepared::Wide)
+}
+
+fn execute_eip2930<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: TxRequest<'_, '_, BaseEvmTypes, TxEip2930>,
+    prepared: Prepared,
+) -> HandlerResult<TxResult<BaseEvmTypes>> {
+    match prepared {
+        Prepared::Standard(p) => eip2930::execute_prepared::<BaseEvmTypes, H>(req, p),
+        Prepared::Wide(p) => {
+            let caller = req.tx.signer();
+            let tx = req.tx.inner();
+            execute_wide::<H>(
+                req.host,
+                req.envelope,
+                WideTx {
+                    caller,
+                    chain_id: Some(tx.chain_id),
+                    allow_missing_chain_id: false,
+                    nonce: tx.nonce,
+                    gas_limit: tx.gas_limit,
+                    to: tx.to,
+                    value: tx.value,
+                    input: &tx.input,
+                    access_list: Some(&tx.access_list),
+                    auth_count: 0,
+                },
+                p,
+            )
+        }
+    }
+}
+
+fn prepare_eip1559<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: &mut TxRequest<'_, '_, BaseEvmTypes, TxEip1559>,
+) -> HandlerResult<Prepared> {
+    let Some((fee_cap, tip_cap)) = WIDE_FEES.get() else {
+        return eip1559::prepare_with_hooks::<BaseEvmTypes, H>(req).map(Prepared::Standard);
+    };
+    let caller = req.tx.signer();
+    let tx = req.tx.inner();
+    prepare_wide::<H>(
+        req.host,
+        req.envelope,
+        WideTx {
+            caller,
+            chain_id: Some(tx.chain_id),
+            allow_missing_chain_id: false,
+            nonce: tx.nonce,
+            gas_limit: tx.gas_limit,
+            to: tx.to,
+            value: tx.value,
+            input: &tx.input,
+            access_list: Some(&tx.access_list),
+            auth_count: 0,
+        },
+        fee_cap,
+        tip_cap,
+    )
+    .map(Prepared::Wide)
+}
+
+fn execute_eip1559<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: TxRequest<'_, '_, BaseEvmTypes, TxEip1559>,
+    prepared: Prepared,
+) -> HandlerResult<TxResult<BaseEvmTypes>> {
+    match prepared {
+        Prepared::Standard(p) => eip1559::execute_prepared::<BaseEvmTypes, H>(req, p),
+        Prepared::Wide(p) => {
+            let caller = req.tx.signer();
+            let tx = req.tx.inner();
+            execute_wide::<H>(
+                req.host,
+                req.envelope,
+                WideTx {
+                    caller,
+                    chain_id: Some(tx.chain_id),
+                    allow_missing_chain_id: false,
+                    nonce: tx.nonce,
+                    gas_limit: tx.gas_limit,
+                    to: tx.to,
+                    value: tx.value,
+                    input: &tx.input,
+                    access_list: Some(&tx.access_list),
+                    auth_count: 0,
+                },
+                p,
+            )
+        }
+    }
+}
+
+fn prepare_eip7702<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: &mut TxRequest<'_, '_, BaseEvmTypes, LazyTxEip7702>,
+) -> HandlerResult<Prepared> {
+    let Some((fee_cap, tip_cap)) = WIDE_FEES.get() else {
+        return eip7702::prepare_with_hooks::<BaseEvmTypes, H>(req).map(Prepared::Standard);
+    };
+    let caller = req.tx.signer();
+    let tx = req.tx.inner();
+    let auth_count = tx.authorizations().len();
+    if auth_count == 0 {
+        return Err(HandlerError::EmptyAuthorizationList);
+    }
+    prepare_wide::<H>(
+        req.host,
+        req.envelope,
+        WideTx {
+            caller,
+            chain_id: Some(tx.chain_id),
+            allow_missing_chain_id: false,
+            nonce: tx.nonce,
+            gas_limit: tx.gas_limit,
+            to: tx.to.into(),
+            value: tx.value,
+            input: &tx.input,
+            access_list: Some(&tx.access_list),
+            auth_count,
+        },
+        fee_cap,
+        tip_cap,
+    )
+    .map(Prepared::Wide)
+}
+
+fn execute_eip7702<H: TxHandlerHooks<BaseEvmTypes>>(
+    req: TxRequest<'_, '_, BaseEvmTypes, LazyTxEip7702>,
+    prepared: Prepared,
+) -> HandlerResult<TxResult<BaseEvmTypes>> {
+    let Prepared::Wide(WidePrepared {
+        caller,
+        gas_price,
+        intrinsic,
+        initial_state_gas,
+        floor_gas,
+        sender_nonce,
+    }) = prepared
+    else {
+        let Prepared::Standard(p) = prepared else {
+            unreachable!()
+        };
+        return eip7702::execute_prepared::<BaseEvmTypes, H>(req, p);
+    };
+    let tx = req.tx.inner();
+    let envelope = req.envelope;
+    let chain_id = req.host.version().chain_id;
+    *req.host.tx_env_mut() = TxEnvExt {
+        origin: caller,
+        gas_price,
+        chain_id: U256::from(chain_id),
+        ..TxEnvExt::default()
+    };
+    let (execution_gas_limit, reservoir) = initial_gas_and_reservoir(
+        req.host.version(),
+        tx.gas_limit,
+        intrinsic,
+        initial_state_gas,
+    );
+    let mut tx_gas =
+        GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
+    let runtime_checkpoint = req.host.state_mut().checkpoint();
+    let (auth_oog, execution_refund) = if req.host.feature(EvmFeatures::EIP2780) {
+        let mut auth_charges = eip7702::RuntimeAuthCharges::new(
+            req.host.version(),
+            &mut tx_gas,
+            caller,
+            tx.to,
+            tx.value,
+        );
+        let oog =
+            eip7702::apply_auth_list(req.host, chain_id, tx.authorizations(), &mut auth_charges)?;
+        (oog, 0)
+    } else {
+        let mut auth_refunds = eip7702::AuthRefunds::new(req.host.version());
+        eip7702::apply_auth_list(req.host, chain_id, tx.authorizations(), &mut auth_refunds)?;
+        (false, auth_refunds.execution_refund)
+    };
+    let frame = if auth_oog {
+        halted_initial_frame(
+            req.host,
+            caller,
+            tx.nonce,
+            tx.to.into(),
+            &tx.input,
+            tx.value,
+            &GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir),
+        )
+    } else {
+        prepare_initial_frame(
+            req.host,
+            caller,
+            sender_nonce,
+            tx.to.into(),
+            &tx.input,
+            tx.value,
+            &mut tx_gas,
+        )?
+    };
+    if frame.runtime_oog {
+        let features = req.host.version().features;
+        req.host.state_mut().rollback(runtime_checkpoint, features);
+    }
+    let mut result: MessageResult<BaseEvmTypes> =
+        execute_initial_frame(req.host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
+    result.gas.set_refunded(
+        result
+            .gas
+            .refunded()
+            .saturating_add(i64::try_from(execution_refund).unwrap_or(i64::MAX)),
+    );
+    H::settle_transaction(
+        req.host,
+        envelope,
+        GasSettlement {
+            caller,
+            gas_price,
+            gas_limit: tx.gas_limit,
+            floor_gas,
+            initial_state_gas,
+            result,
+        },
+    )
+}
+
+/// `ethereum_tx_registry` with the hooks `H` and 256-bit fee support.
 fn tx_registry<H: TxHandlerHooks<BaseEvmTypes> + 'static>(
     spec_id: Evm2SpecId,
 ) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
@@ -1020,29 +1501,20 @@ fn tx_registry<H: TxHandlerHooks<BaseEvmTypes> + 'static>(
     let mut registry = TxRegistry::new().with_handler(
         0,
         TxEnvelope::as_legacy,
-        handler(
-            legacy::prepare_with_hooks::<T, H>,
-            legacy::execute_prepared::<T, H>,
-        ),
+        handler(prepare_legacy::<H>, execute_legacy::<H>),
     );
     if spec_id.enables(Evm2SpecId::BERLIN) {
         registry.register(
             1,
             TxEnvelope::as_eip2930,
-            handler(
-                eip2930::prepare_with_hooks::<T, H>,
-                eip2930::execute_prepared::<T, H>,
-            ),
+            handler(prepare_eip2930::<H>, execute_eip2930::<H>),
         );
     }
     if spec_id.enables(Evm2SpecId::LONDON) {
         registry.register(
             2,
             TxEnvelope::as_eip1559,
-            handler(
-                eip1559::prepare_with_hooks::<T, H>,
-                eip1559::execute_prepared::<T, H>,
-            ),
+            handler(prepare_eip1559::<H>, execute_eip1559::<H>),
         );
     }
     if spec_id.enables(Evm2SpecId::CANCUN) {
@@ -1059,10 +1531,7 @@ fn tx_registry<H: TxHandlerHooks<BaseEvmTypes> + 'static>(
         registry.register(
             4,
             TxEnvelope::as_eip7702,
-            handler(
-                eip7702::prepare_with_hooks::<T, H>,
-                eip7702::execute_prepared::<T, H>,
-            ),
+            handler(prepare_eip7702::<H>, execute_eip7702::<H>),
         );
     }
     registry

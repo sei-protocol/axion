@@ -912,9 +912,9 @@ impl Gate {
 /// The fee caps a replacement of `tx` must outbid.
 #[cfg(feature = "pq")]
 fn fees(tx: &DecodedTx) -> Fees {
-    let cap = tx.max_fee_per_gas();
+    let cap = tx.fee_cap();
     Fees {
-        tip: tx.max_priority_fee_per_gas().unwrap_or(cap),
+        tip: tx.tip_cap().unwrap_or(cap),
         cap,
     }
 }
@@ -979,8 +979,7 @@ fn check_tx(tx: &DecodedTx, env: &Env) -> Result<(), String> {
 
 /// The most `tx` can spend: its gas limit times its fee cap, plus its value.
 fn cost(tx: &DecodedTx) -> Result<U256, String> {
-    (U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas()))
-        .checked_add(tx.value())
+    tx.cost()
         .ok_or_else(|| "ethereum transaction cost exceeds 256 bits".into())
 }
 
@@ -1339,18 +1338,57 @@ mod tests {
     #[test]
     fn legacy_gas_price_counts_as_both_replacement_caps() {
         let mut signed = tx(21_000, 11, U256::ZERO);
-        assert_eq!(fees(&signed), Fees { tip: 0, cap: 11 });
+        assert_eq!(
+            fees(&signed),
+            Fees {
+                tip: U256::ZERO,
+                cap: U256::from(11),
+            }
+        );
         let legacy = alloy_consensus::TxLegacy {
             gas_price: 11,
             ..Default::default()
         };
         signed.tx = TxEnvelope::Legacy(legacy.into_signed(Signature::test_signature()));
         let want = fees(&signed);
-        assert_eq!(want, Fees { tip: 11, cap: 11 });
+        assert_eq!(
+            want,
+            Fees {
+                tip: U256::from(11),
+                cap: U256::from(11),
+            }
+        );
         assert_eq!(
             replacement_refusal(Refused::Underpriced { want }),
             "replacement transaction underpriced: every transaction needs maxPriorityFeePerGas 11 and maxFeePerGas 11"
         );
+    }
+
+    #[test]
+    fn wide_fee_cost_uses_256_bit_fee_cap() {
+        let mut wide = tx(21_000, u128::MAX, U256::from(7));
+        wide.wide = Some(Box::new(axion_evm_tx::WideFees {
+            fee_cap: U256::ONE << 128,
+            tip_cap: Some(U256::ONE),
+        }));
+        assert_eq!(
+            cost(&wide).unwrap(),
+            U256::from(21_000u64) * (U256::ONE << 128) + U256::from(7)
+        );
+        #[cfg(feature = "pq")]
+        assert_eq!(
+            fees(&wide),
+            Fees {
+                tip: U256::ONE,
+                cap: U256::ONE << 128,
+            }
+        );
+
+        wide.wide = Some(Box::new(axion_evm_tx::WideFees {
+            fee_cap: U256::MAX,
+            tip_cap: Some(U256::ONE),
+        }));
+        assert!(cost(&wide).is_err());
     }
 
     #[test]

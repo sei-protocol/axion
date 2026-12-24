@@ -43,18 +43,15 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
     let mut writes = Vec::new();
     for account in input["pre_state"].as_array().ok_or("pre_state missing")? {
         let address = fixed_hex(&account["address"], "address")?;
-        let balance = account["balance"]
-            .as_str()
-            .ok_or("balance missing")?
-            .parse::<u128>()
-            .map_err(|e| e.to_string())?
-            .to_be_bytes();
-        if balance != [0; 16] {
-            let mut value = vec![0; 32];
-            value[16..].copy_from_slice(&balance);
+        let balance = alloy_primitives::U256::from_str_radix(
+            account["balance"].as_str().ok_or("balance missing")?,
+            10,
+        )
+        .map_err(|e| e.to_string())?;
+        if !balance.is_zero() {
             writes.push(axion_state_layout::flat::Write {
                 key: axion_state_layout::balance_key(&address).to_vec(),
-                value: Some(value),
+                value: Some(balance.to_be_bytes::<32>().to_vec()),
             });
         }
         let nonce = account["nonce"].as_u64().ok_or("nonce missing")?;

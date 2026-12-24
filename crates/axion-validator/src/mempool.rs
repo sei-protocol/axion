@@ -48,15 +48,16 @@ pub struct Tx {
 /// `max_fee_per_gas`, both the gas price of a legacy transaction.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Fees {
-    pub tip: u128,
-    pub cap: u128,
+    pub tip: U256,
+    pub cap: U256,
 }
 
 #[cfg(feature = "pq")]
 impl Fees {
     /// Ten percent more, rounded up, and at least one more per cap.
     fn bumped(self) -> Option<Self> {
-        let bump = |fee: u128| fee.checked_add(fee.div_ceil(10).max(1));
+        let ten = U256::from(10);
+        let bump = |fee: U256| fee.checked_add(fee.div_ceil(ten).max(U256::ONE));
         Some(Self {
             tip: bump(self.tip)?,
             cap: bump(self.cap)?,
@@ -1103,7 +1104,10 @@ mod tests {
                         before: i,
                         after: count - 1 - i,
                     },
-                    fees: Fees { tip: fee, cap: fee },
+                    fees: Fees {
+                        tip: U256::from(fee),
+                        cap: U256::from(fee),
+                    },
                     ..from(sender, first + u64::from(i))
                 })
                 .collect()
@@ -1127,8 +1131,15 @@ mod tests {
         fn nonces(pool: &Mempool) -> Vec<(u64, u128)> {
             pool.queue
                 .iter()
-                .map(|tx| (tx.nonce, tx.fees.tip))
+                .map(|tx| (tx.nonce, tx.fees.tip.to::<u128>()))
                 .collect()
+        }
+
+        fn fees(fee: u128) -> Fees {
+            Fees {
+                tip: U256::from(fee),
+                cap: U256::from(fee),
+            }
         }
 
         #[test]
@@ -1136,10 +1147,10 @@ mod tests {
             let mut pool = roomy();
             let rich = U256::from(100);
             assert!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich).is_ok());
-            let want = Fees { tip: 110, cap: 110 };
+            let want = fees(110);
             // One member short of the bump refuses the whole replacement.
             let mut short = priced(1, 0, 4, 110);
-            short[2].fees.tip = 109;
+            short[2].fees.tip = U256::from(109);
             assert_eq!(
                 pool.insert_batch(short, 0, rich),
                 Err(Refused::Underpriced { want })
@@ -1174,7 +1185,7 @@ mod tests {
             );
             // A shorter batch cancels the batch's tail and what follows it, and
             // outbids the highest of all that goes.
-            let want = Fees { tip: 220, cap: 220 };
+            let want = fees(220);
             assert_eq!(
                 pool.insert_batch(priced(1, 1, 2, 219), 0, rich),
                 Err(Refused::Underpriced { want })
@@ -1204,7 +1215,7 @@ mod tests {
             let rich = U256::from(100);
             assert!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich).is_ok());
             assert!(pool.insert(single(1, 0, 110), 0, rich).is_ok());
-            let want = Fees { tip: 110, cap: 110 };
+            let want = fees(110);
             let underpriced = Err(Refused::Underpriced { want });
             assert_eq!(pool.insert(single(1, 1, 109), 0, rich), underpriced);
             // Nor is one held past a gap for less.
@@ -1218,7 +1229,7 @@ mod tests {
         #[test]
         fn the_price_of_an_emptied_nonce_outlives_the_record_it_was_set_on() {
             let rich = U256::from(100);
-            let want = Fees { tip: 110, cap: 110 };
+            let want = fees(110);
             let underpriced = Err(Refused::Underpriced { want });
             // Nonces 1 to 3 are emptied, and nonce 0 executes.
             let emptied = || {
@@ -1278,9 +1289,7 @@ mod tests {
             pool.insert(single(1, 0, 134), 0, rich).unwrap();
             assert_eq!(
                 pool.insert(single(1, 1, 110), 0, rich),
-                Err(Refused::Underpriced {
-                    want: Fees { tip: 134, cap: 134 }
-                })
+                Err(Refused::Underpriced { want: fees(134) })
             );
             pool.insert(single(1, 1, 134), 0, rich).unwrap();
             pool.insert(single(1, 2, 110), 0, rich).unwrap();
@@ -1373,22 +1382,28 @@ mod tests {
 
         #[test]
         fn both_replacement_caps_must_allow_the_full_bump() {
-            let cap = u128::MAX / 2;
+            let cap = U256::from(u128::MAX);
             assert_eq!(
-                Fees { tip: 1, cap }.bumped(),
+                Fees {
+                    tip: U256::ONE,
+                    cap
+                }
+                .bumped(),
                 Some(Fees {
-                    tip: 2,
-                    cap: cap + cap.div_ceil(10)
+                    tip: U256::from(2),
+                    cap: cap + cap.div_ceil(U256::from(10))
                 })
             );
             let mut pool = roomy();
             let mut tx = single(1, 0, 1);
-            tx.fees.cap = u128::MAX;
+            tx.fees.cap = U256::MAX;
             pool.insert(tx, 0, U256::MAX).unwrap();
-            assert_eq!(
-                pool.insert(single(1, 0, u128::MAX), 0, U256::MAX),
-                Err(Refused::FeeLimit)
-            );
+            let mut repl = single(1, 0, 2);
+            repl.fees = Fees {
+                tip: U256::MAX,
+                cap: U256::MAX,
+            };
+            assert_eq!(pool.insert(repl, 0, U256::MAX), Err(Refused::FeeLimit));
         }
 
         #[test]

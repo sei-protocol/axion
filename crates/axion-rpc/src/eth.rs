@@ -524,7 +524,7 @@ pub(crate) fn register<C: Chain>(
         if relayed.is_null() {
             let pending = pending_member(&rpc, &args).await?;
             if let Some(tx) = pending.and_then(|raw| served(&raw).ok()) {
-                return Ok(tx_json(&tx, quantity(tx.max_fee_per_gas()), None));
+                return Ok(tx_json(&tx, quantity(tx.fee_cap()), None));
             }
         }
         Ok::<_, ErrorObjectOwned>(relayed)
@@ -959,9 +959,7 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
         return Ok(transaction_json(&block, index));
     }
     Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
-        served(&raw).map_or(Value::Null, |tx| {
-            tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
-        })
+        served(&raw).map_or(Value::Null, |tx| tx_json(&tx, quantity(tx.fee_cap()), None))
     }))
 }
 

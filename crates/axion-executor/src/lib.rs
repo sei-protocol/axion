@@ -638,7 +638,7 @@ fn decode_tx(
 }
 
 fn check_fee_cap(tx: &DecodedTx, base_fee: U256) -> Result<(), BlockError> {
-    let fee_cap = U256::from(tx.max_fee_per_gas());
+    let fee_cap = tx.fee_cap();
     if fee_cap < base_fee {
         return Err(invalid(
             0,

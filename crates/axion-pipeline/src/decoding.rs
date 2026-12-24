@@ -280,13 +280,33 @@ pub type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
 pub(super) fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded) {
     use axion_state_layout::flat::{account_row_key, code_row_key};
     use rayon::prelude::*;
+    let txs = road.txs();
+    if txs.is_empty() {
+        return;
+    }
     recoverer.install(|| {
-        road.txs().par_iter().for_each(|tx| {
-            for address in std::iter::once(tx.sender).chain(tx.to()) {
-                // A row that fails to read here fails again when execution reads it.
-                let _ = rows.get(&account_row_key(&address));
-                let _ = rows.get(&code_row_key(&address));
+        let prefetch = |address: &[u8; 20]| {
+            // A row that fails to read here fails again when execution reads it.
+            let _ = rows.get(&account_row_key(address));
+            let _ = rows.get(&code_row_key(address));
+        };
+        if let [tx] = txs {
+            prefetch(&tx.sender);
+            if let Some(to) = tx.to().filter(|to| *to != tx.sender) {
+                prefetch(&to);
             }
-        })
+            return;
+        }
+
+        // Group across senders and recipients, including repeated calls to
+        // one contract. No shared set or lock on the recovery workers.
+        let mut addresses: Vec<_> = txs
+            .par_iter()
+            .flat_map_iter(|tx| std::iter::once(tx.sender).chain(tx.to()))
+            .collect();
+        addresses.par_sort_unstable();
+        addresses
+            .par_chunk_by(|a, b| a == b)
+            .for_each(|group| prefetch(&group[0]));
     });
 }

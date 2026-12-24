@@ -230,34 +230,76 @@ impl Rows for ReadKeys {
 }
 
 #[test]
-fn reads_ahead_the_rows_of_senders_and_recipients() {
-    let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-    let block = Block {
-        height: 1,
-        timestamp: 1_700_000_000,
-        time_nanos: 1_700_000_000_000_000_000,
-        prevrandao: [0; 32],
-        hash: [9; 32],
-        txs: vec![transfer(&key, 0)],
-    };
-    let road = decode(&Network::giga_testnet_0(1), block);
-    let rows = ReadKeys::default();
-    read_ahead(&recoverer(false).unwrap(), &rows, &road);
+fn reads_ahead_each_sender_and_recipient_once_per_road() {
+    use alloy_primitives::TxKind;
 
-    let mut read = rows.0.into_inner().unwrap();
-    read.sort();
-    let sender = road.txs()[0].sender;
-    let mut want = [sender, [0; 20]]
-        .iter()
-        .flat_map(|a| {
-            [
-                flat::account_row_key(a).to_vec(),
-                flat::code_row_key(a).to_vec(),
-            ]
-        })
-        .collect::<Vec<_>>();
-    want.sort();
-    assert_eq!(read, want);
+    let network = Network::giga_testnet_0(1);
+    let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let road = |txs| {
+        decode(
+            &network,
+            Block {
+                height: 1,
+                timestamp: 1_700_000_000,
+                time_nanos: 1_700_000_000_000_000_000,
+                prevrandao: [0; 32],
+                hash: [9; 32],
+                txs,
+            },
+        )
+    };
+    let check = |txs, addresses: &[[u8; 20]]| {
+        let decoded = road(txs);
+        assert!(decoded.dropped().is_empty());
+        let rows = ReadKeys::default();
+        read_ahead(&pool, &rows, &decoded);
+        let mut read = rows.0.into_inner().unwrap();
+        read.sort();
+        let mut want: Vec<_> = addresses
+            .iter()
+            .flat_map(|a| {
+                [
+                    flat::account_row_key(a).to_vec(),
+                    flat::code_row_key(a).to_vec(),
+                ]
+            })
+            .collect();
+        want.sort();
+        assert_eq!(read, want);
+    };
+
+    let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let other = k256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap();
+    let first = transfer(&key, 0);
+    let second = transfer(&other, 0);
+    let pair = road(vec![first.clone(), second.clone()]);
+    let sender = pair.txs()[0].sender;
+    let peer = pair.txs()[1].sender;
+    let signed = |nonce, to| {
+        sign_eip1559(
+            &key,
+            alloy_consensus::TxEip1559 {
+                chain_id: network.evm.chain_id,
+                nonce,
+                to,
+                gas_limit: 60_000,
+                ..Default::default()
+            },
+        )
+    };
+    check(vec![], &[]);
+    check(vec![first.clone()], &[sender, [0; 20]]);
+    check(
+        vec![signed(0, TxKind::Call(Address::from(sender)))],
+        &[sender],
+    );
+    check(vec![signed(0, TxKind::Create)], &[sender]);
+
+    // Two senders share a recipient, and one sender also appears as a recipient.
+    let mut txs = vec![first; 64];
+    txs.push(second);
+    txs.push(signed(1, TxKind::Call(Address::from(peer))));
+    check(txs, &[sender, peer, [0; 20]]);
 }
 
 /// Planning a road while the next road's senders are recovered beside it,

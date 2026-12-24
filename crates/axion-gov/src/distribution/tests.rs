@@ -362,7 +362,11 @@ fn collected_tips_split_once_per_epoch_and_follow_the_frozen_dao() {
         assert!(store.tracks_collected_fees());
         assert_eq!(store.next_settlement_epoch(), 1);
         let before = state.clone();
-        end_block_collected(&mut state, &closing(0, 8), fees(10, last)).unwrap();
+        let closed = closing(0, 8);
+        for stale in [fees(10, last), fees(1, 0), fees(0, 1), BlockFees::default()] {
+            assert!(end_block_collected(&mut state, &closed, stale).is_err());
+        }
+        end_block_collected(&mut state, &closed, fees(0, 0)).unwrap();
         assert_eq!(state.storage, before.storage);
         assert_eq!(state.balances, before.balances);
         state.add_balance(FEE_COLLECTOR, U256::from(6));

@@ -83,9 +83,12 @@ pub(crate) fn end_block_collected(
     if env.coinbase != FEE_COLLECTOR || env.closing_epoch.is_some_and(|e| e != epoch) {
         return Err("invalid fee collector or closing epoch".into());
     }
+    let block_tips = fees.tips.ok_or("missing block tip total")?;
     let mut store = DistributionStore::new(state);
     let open = store.next_settlement_epoch();
-    if epoch < open && env.closing_epoch.is_some() {
+    // Only an empty close may repeat. Silently accepting new charges
+    // against a settled epoch would strand them in the collector.
+    if epoch < open && env.closing_epoch.is_some() && fees.gas_used == 0 && block_tips.is_zero() {
         return Ok(());
     }
     if epoch != open || store.epoch_dao().is_zero() {
@@ -93,7 +96,7 @@ pub(crate) fn end_block_collected(
     }
     let tips = store
         .epoch_tips()
-        .checked_add(fees.tips.ok_or("missing block tip total")?)
+        .checked_add(block_tips)
         .ok_or("epoch tip total overflow")?;
     let base = env
         .base_fee
@@ -135,6 +138,8 @@ impl DistributionStore<'_> {
                     SettlementError::Retry(reason) => reason,
                     SettlementError::BalanceOverflow => "epoch tips plus mint overflow".into(),
                 })?;
+        // Even a single failed validator allocation is fatal in tracked
+        // mode. Retrying in the next epoch would mix two reward pools.
         if let Some(reason) = allocation.warnings.into_iter().next() {
             return Err(format!("epoch {epoch} not settled: {reason}").into());
         }

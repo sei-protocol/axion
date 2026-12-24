@@ -102,9 +102,12 @@ rewards. The scheduled release joins the reward share once. Both modes
 still allocate by bonded voting power at this close, before pending staking
 changes, with rounding dust going to the DAO.
 
-Tracked mode rejects the block if the collector cannot cover the charges
-or the reward records cannot be settled. The cursor and balances roll
-back together. A failed pool cannot roll into the next epoch.
+**Tracked mode halts the node on a settlement error.** Insufficient
+collector funds or a missing reward record for even one bonded validator
+will stop execution. The balances, reward records and mint cursor roll
+back together so two epochs cannot share a pool. Restarting from the same
+state repeats the failure. A fault in committed state requires a coordinated
+fix before the chain can advance.
 
 ## Node roles
 

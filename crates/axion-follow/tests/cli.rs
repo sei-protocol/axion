@@ -687,22 +687,21 @@ fn status_queries_metrics_and_rpc_endpoints() {
     let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let rpc_addr = rpc_listener.local_addr().unwrap();
     let rpc_thread = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut stream, _) = rpc_listener.accept().unwrap();
-            let mut req = [0u8; 1024];
-            let n = stream.read(&mut req).unwrap();
-            let body = String::from_utf8_lossy(&req[..n]);
-            let json = if body.contains("eth_chainId") {
-                r#"{"jsonrpc":"2.0","id":1,"result":"0xae3f3"}"#
-            } else {
-                r#"{"jsonrpc":"2.0","id":1,"result":"0x80"}"#
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
-                json.len()
-            );
-            stream.write_all(resp.as_bytes()).unwrap();
-        }
+        let (mut stream, _) = rpc_listener.accept().unwrap();
+        let mut req = [0u8; 4096];
+        let _ = stream.read(&mut req).unwrap();
+        let json = r#"[
+            {"jsonrpc":"2.0","id":1,"result":"0xae3f3"},
+            {"jsonrpc":"2.0","id":2,"result":"0x80"},
+            {"jsonrpc":"2.0","id":3,"result":false},
+            {"jsonrpc":"2.0","id":4,"result":"0x3"},
+            {"jsonrpc":"2.0","id":5,"result":"0x3b9aca00"}
+        ]"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+            json.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
     });
 
     let out = axion()
@@ -724,15 +723,115 @@ fn status_queries_metrics_and_rpc_endpoints() {
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["healthy"], true);
     assert_eq!(doc["ready"], true);
-    assert_eq!(doc["next_road"], 42);
-    assert_eq!(doc["checked_road"], 41);
-    assert_eq!(doc["roads_total"], 40);
-    assert_eq!(doc["txs_total"], 99);
-    assert_eq!(doc["rpc_chain_id"], "0xae3f3");
-    assert_eq!(doc["rpc_block_number"], "0x80");
+    assert_eq!(doc["height"]["next_road"], 42);
+    assert_eq!(doc["height"]["checked_road"], 41);
+    assert_eq!(doc["height"]["lag"], 1);
+    assert_eq!(doc["throughput"]["roads_total"], 40);
+    assert_eq!(doc["throughput"]["txs_total"], 99);
+    assert_eq!(doc["rpc"]["chain_id"], "0xae3f3");
+    assert_eq!(doc["rpc"]["block_number"], "0x80");
+    assert_eq!(doc["rpc"]["syncing"], false);
 
     metrics_thread.join().unwrap();
     rpc_thread.join().unwrap();
+}
+
+#[test]
+fn status_watch_degrades_cleanly_when_piped() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        let resp = if head.starts_with("GET /healthz ")
+                            || head.starts_with("GET /readyz ")
+                        {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n".to_owned()
+                        } else {
+                            let body =
+                                "axion_next_road 7\naxion_checked_road 7\naxion_txs_total 50\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Piped plain watch must emit clean non-ANSI lines.
+    let mut child = axion()
+        .args([
+            "status",
+            "--metrics",
+            &addr.to_string(),
+            "--watch",
+            "--interval",
+            "250ms",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(line.contains("state=READY"), "line={line:?}");
+    assert!(line.contains("road=7"), "line={line:?}");
+    assert!(
+        !line.contains('\x1b'),
+        "unexpected ANSI escape in piped watch: {line:?}"
+    );
+
+    // Piped --json --watch must emit valid NDJSON.
+    let mut child = axion()
+        .args([
+            "--json",
+            "status",
+            "--metrics",
+            &addr.to_string(),
+            "--watch",
+            "--interval",
+            "250ms",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut json_line = String::new();
+    reader.read_line(&mut json_line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let doc: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["height"]["next_road"], 7);
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
 }
 
 #[test]

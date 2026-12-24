@@ -215,6 +215,7 @@ struct Payload {
     raw: Vec<u8>,
     round: Option<PreparedRound>,
     visible: BTreeSet<LaneKey>,
+    failed_reads: BTreeSet<LaneKey>,
 }
 
 struct Benchmark<'a> {
@@ -326,30 +327,28 @@ impl Benchmark<'_> {
                 tasks.spawn(async move {
                     loop {
                         match rpc::balance(&client, Address::from(payer)).await {
-                            Ok(balance) if balance >= U256::from(amount) => return Some((i, lane)),
+                            Ok(balance) if balance >= U256::from(amount) => return (i, lane, true),
                             Ok(_) => tokio::time::sleep(rpc::POLL).await,
-                            Err(_) => return None,
+                            Err(_) => return (i, lane, false),
                         }
                     }
                 });
             }
         }
         while let Ok(Some(result)) = timeout_at(deadline, tasks.join_next()).await {
-            if let Some((i, lane)) = result.map_err(|e| e.to_string())? {
-                let tx = &mut batch[i];
-                tx.visible.insert(lane);
-                if tx.visible.len() == tx.round.as_ref().unwrap().required_lanes() {
-                    remaining -= 1;
-                    if remaining == 0 {
-                        deadline = deadline.min(Instant::now() + rpc::POLL);
-                    }
+            let (i, lane, visible) = result.map_err(|e| e.to_string())?;
+            let tx = &mut batch[i];
+            if !visible {
+                tx.failed_reads.insert(lane);
+                continue;
+            }
+            tx.visible.insert(lane);
+            if tx.visible.len() == tx.round.as_ref().unwrap().required_lanes() {
+                remaining -= 1;
+                if remaining == 0 {
+                    deadline = deadline.min(Instant::now() + rpc::POLL);
                 }
             }
-        }
-        if remaining > 0 {
-            return Err(
-                "too few lanes observed the deposit to reach the decoding threshold".into(),
-            );
         }
         Ok(())
     }
@@ -481,6 +480,7 @@ impl Benchmark<'_> {
                     raw,
                     round,
                     visible: BTreeSet::new(),
+                    failed_reads: BTreeSet::new(),
                 });
             }
             if matches!(args.mode, Mode::Sedna) {
@@ -504,35 +504,58 @@ impl Benchmark<'_> {
             raw,
             round,
             visible,
+            failed_reads,
         } in batch
         {
+            // These independent senders have already paid for the whole batch.
+            // Process the remaining payloads before stopping on the first error.
+            if let Some(round) = &round {
+                if visible.len() < round.required_lanes() {
+                    stats.bundles_skipped += round.lanes().count();
+                    failure.get_or_insert_with(|| {
+                        "too few lanes observed the deposit to reach the decoding threshold".into()
+                    });
+                    continue;
+                }
+            }
             stats.txs_attempted += 1;
             // A response can be lost after acceptance. Observe the local hash
             // even when an RPC acknowledgement is missing or malformed.
             hashes.push(keccak256(&raw));
             if let Some(round) = round {
-                let report = client
+                let needed = round.required_lanes();
+                let mut report = match client
                     .submit_where(round, |lane| visible.contains(lane))
-                    .await?;
+                    .await
+                {
+                    Ok(report) => report,
+                    Err(err) => {
+                        failure.get_or_insert(err);
+                        continue;
+                    }
+                };
                 stats.bundles_skipped += report.issued.len() - report.contacted.len();
                 stats.bundles_sent += report.contacted.len();
                 stats.bundles_accepted += report.accepted.len();
                 stats.bundles_failed += report.contacted.len() - report.accepted.len();
                 stats.total_wire_bytes += report.total_wire_bytes;
                 if self.args.max_misses.is_some() {
+                    // A lagging balance or cancelled poll gives no evidence of an RPC failure.
+                    report
+                        .issued
+                        .retain(|b| visible.contains(&b.lane) || failed_reads.contains(&b.lane));
                     stats.excluded_lanes += client.observe_report(&report).len();
                 }
-                let offered = &report.issued[0];
-                if report.accepted.len() * offered.symbols.len()
-                    < usize::from(offered.header.pre.decode_threshold)
-                {
+                if report.accepted.len() < needed {
                     let cause = report
                         .failed
                         .first()
                         .map(|(_, e)| e.as_str())
                         .unwrap_or("too few symbols");
-                    failure = Some(format!("below Sedna submission threshold ({cause})"));
-                    break;
+                    failure.get_or_insert_with(|| {
+                        format!("below Sedna submission threshold ({cause})")
+                    });
+                    continue;
                 }
             } else {
                 // Keep consecutive nonces in a single validator's local mempool.
@@ -542,8 +565,8 @@ impl Benchmark<'_> {
                     Ok(_) => stats.bundles_accepted += 1,
                     Err(err) => {
                         stats.bundles_failed += 1;
-                        failure = Some(err);
-                        break;
+                        failure.get_or_insert(err);
+                        continue;
                     }
                 }
             }

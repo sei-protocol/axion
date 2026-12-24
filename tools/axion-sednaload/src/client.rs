@@ -209,6 +209,10 @@ impl SednaClient {
     /// `first_symbol_index` (1 for initial round; incremented by symbols sent
     /// on repair rounds for the same `tx_id`), and submits each bundle
     /// concurrently via its pooled `HttpClient`.
+    ///
+    /// A new quote can change the signed bid and deposit address. For manual
+    /// repairs, use a fixed bid or pass the original gas price to
+    /// [`Self::prepare_round`] and then call [`Self::submit_round`].
     #[allow(clippy::too_many_arguments)]
     pub async fn disseminate_round(
         &mut self,
@@ -220,6 +224,12 @@ impl SednaClient {
         plan: &RoundPlan,
         first_symbol_index: u32,
     ) -> Result<RoundReport, String> {
+        if first_symbol_index > 1 && self.config.fee_per_byte == 0 {
+            return Err(
+                "for repairs use prepare_round with the original gas price, then submit_round"
+                    .into(),
+            );
+        }
         let gas_price = self.gas_price().await?;
         let prepared = self.prepare_round(
             sk,
@@ -808,6 +818,14 @@ mod tests {
         assert_eq!(out.excluded_lanes, vec![lanes[3]]);
         assert_eq!(out.rounds[1].contacted.len(), 3);
         assert!(out.rounds[1].failed.is_empty());
+
+        // A manual continuation must not obtain a fresh bid for this ID.
+        let sigma = derive_sigma(&sk, 1, &payload);
+        let err = client
+            .disseminate_round(&sk, &payload, 1, 50, sigma, &plan, 15)
+            .await
+            .unwrap_err();
+        assert!(err.contains("original gas price"));
 
         // Every honest lane received 2 bundles with strictly disjoint symbol indices.
         for seen in [&idx0, &idx1, &idx2] {

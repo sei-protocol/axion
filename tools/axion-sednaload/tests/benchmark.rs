@@ -23,6 +23,8 @@ fn account(seed: u8) -> Address {
 enum Case {
     Sedna,
     UnavailableLane,
+    SlowLane,
+    FirstRoundFails,
     RevertedDeposit,
     PendingSponsor,
     NearExpiry,
@@ -37,6 +39,8 @@ impl Case {
             self,
             Self::Sedna
                 | Self::UnavailableLane
+                | Self::SlowLane
+                | Self::FirstRoundFails
                 | Self::RevertedDeposit
                 | Self::PendingSponsor
                 | Self::NearExpiry
@@ -47,6 +51,7 @@ impl Case {
 #[derive(Default)]
 struct Mock {
     head_reads: usize,
+    first_id: Option<[u8; 32]>,
     visibility_reads: usize,
     sponsor_tags: Vec<String>,
     sent: Option<TxEnvelope>,
@@ -84,7 +89,7 @@ impl Mock {
             }
             "eth_getBalance" => {
                 let addr = first().parse::<Address>().unwrap();
-                if [account(1), account(2)].contains(&addr) {
+                if case == Case::FirstRoundFails || [account(1), account(2)].contains(&addr) {
                     return json!("0x56bc75e2d63100000");
                 }
                 assert_ne!(
@@ -92,9 +97,15 @@ impl Mock {
                     Case::PendingSponsor,
                     "read deposit with a pending sponsor"
                 );
-                if matches!(case, Case::Sedna | Case::UnavailableLane) && !self.receipts.is_empty()
+                if matches!(
+                    case,
+                    Case::Sedna | Case::UnavailableLane | Case::SlowLane | Case::FirstRoundFails
+                ) && !self.receipts.is_empty()
                 {
                     self.visibility_reads += 1;
+                    if case == Case::SlowLane && self.visibility_reads > 2 {
+                        return json!("0x0");
+                    }
                     if case == Case::UnavailableLane && self.visibility_reads == 1 {
                         return Value::Null;
                     }
@@ -125,18 +136,31 @@ impl Mock {
                     Case::PlainRevert | Case::RevertedDeposit => {
                         json!({"transactionHash": first(), "status": "0x0"})
                     }
-                    Case::Sedna | Case::UnavailableLane => {
+                    Case::Sedna
+                    | Case::UnavailableLane
+                    | Case::SlowLane
+                    | Case::FirstRoundFails => {
                         json!({"transactionHash": first(), "status": "0x1"})
                     }
                     Case::PendingSponsor | Case::NearExpiry => panic!("unexpected deposit"),
                 }
             }
             "sedna_sendBundle" => {
-                assert!(matches!(case, Case::Sedna | Case::UnavailableLane));
-                assert_eq!(self.receipts, [*self.sent.as_ref().unwrap().tx_hash()]);
+                assert!(matches!(
+                    case,
+                    Case::Sedna | Case::UnavailableLane | Case::SlowLane | Case::FirstRoundFails
+                ));
+                if case != Case::FirstRoundFails {
+                    assert_eq!(self.receipts, [*self.sent.as_ref().unwrap().tx_hash()]);
+                }
                 let bytes = raw();
                 let bundle = Bundle::decode(&bytes).unwrap();
                 self.bundles.push((bundle.lane, bytes));
+                if case == Case::FirstRoundFails
+                    && *self.first_id.get_or_insert(bundle.tx_id) == bundle.tx_id
+                {
+                    return json!("0x00");
+                }
                 json!(format!("0x{}", hex::encode(bundle.tx_id)))
             }
             method => panic!("unexpected RPC {method}"),
@@ -177,7 +201,11 @@ fn run(case: Case) -> (Mock, Output) {
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_axion-sednaload"));
-    cmd.args(["--seed", "1", "--count", "1", "--json"]);
+    if case == Case::FirstRoundFails {
+        cmd.args(["--seed", "1,3", "--count", "4", "--json"]);
+    } else {
+        cmd.args(["--seed", "1", "--count", "1", "--json"]);
+    }
     let lanes = if case.sedna() {
         cmd.args(["--funding-seed", "2", "--max-misses", "1"]);
         4
@@ -275,6 +303,30 @@ fn a_failed_balance_read_does_not_block_a_decodable_round() {
     assert_eq!(summary["txs_executed"], 1);
     let b = Bundle::decode(&mock.bundles[0].1).unwrap();
     assert!(mock.bundles.len() * b.symbols.len() >= usize::from(b.header.pre.decode_threshold));
+}
+
+#[test]
+fn a_lagging_lane_is_skipped_without_an_rpc_miss() {
+    let (_, output) = run(Case::SlowLane);
+    assert!(output.status.success(), "{output:?}");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["bundles_skipped"], 1);
+    assert_eq!(summary["excluded_lanes"], 0);
+}
+
+#[test]
+fn finishes_funded_batch_and_stops_before_the_next() {
+    let (mock, output) = run(Case::FirstRoundFails);
+    assert!(!output.status.success(), "{output:?}");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["txs_attempted"], 2);
+    assert_eq!(summary["txs_submitted"], 1);
+    assert_eq!(summary["txs_executed"], 2);
+    assert_eq!(mock.receipts.len(), 2);
+    assert!(summary["stop_reason"]
+        .as_str()
+        .unwrap()
+        .contains("threshold"));
 }
 
 #[test]

@@ -292,6 +292,17 @@ pub(crate) fn restore_or_import_native(
     })
 }
 
+/// Backend checks may already have included the data directory.
+fn store_error(dir: &Path, error: impl std::fmt::Display) -> String {
+    let prefix = format!("{}: ", dir.display());
+    let message = error.to_string();
+    if message.starts_with(&prefix) {
+        message
+    } else {
+        prefix + &message
+    }
+}
+
 fn store_has_existing_tip(
     dir: &Path,
     backend: axion_storage::Backend,
@@ -302,7 +313,7 @@ fn store_has_existing_tip(
     }
     let store = backend
         .open(dir, axion_storage::Retention::ALL)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+        .map_err(|e| store_error(dir, e))?;
     store
         .has_tip()
         .map_err(|e| format!("{}: {e}", dir.display()))
@@ -379,7 +390,7 @@ fn open_chain(
                 .saturating_mul(1 << 30),
         );
         let (store, fresh) = open_store(&chain, flags, dir, expected, &followed, genesis_time_secs)
-            .map_err(|e| at(&e))?;
+            .map_err(|e| store_error(dir, e))?;
         store
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
@@ -614,6 +625,34 @@ pub(super) async fn ended(name: &str, task: JoinHandle<()>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_errors_name_the_data_directory_once() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let path = dir.display().to_string();
+        let check = |backend, hint: &str| {
+            let err = store_has_existing_tip(dir, backend).unwrap_err();
+            assert_eq!(err.matches(&path).count(), 1, "{err}");
+            assert!(err.contains(hint), "{err}");
+        };
+
+        let redb = dir.join("state.redb");
+        fs::write(&redb, b"saved").unwrap();
+        check(storage::Backend::Changelog, "pass --store redb");
+
+        fs::create_dir(dir.join("state")).unwrap();
+        for backend in [storage::Backend::Redb, storage::Backend::Changelog] {
+            check(backend, "Both state.redb and state/");
+        }
+
+        fs::remove_file(redb).unwrap();
+        check(storage::Backend::Redb, "pass --store changelog");
+        assert_eq!(
+            store_error(dir, "read failed"),
+            format!("{path}: read failed")
+        );
+    }
 
     #[tokio::test]
     async fn an_ended_task_says_why() {

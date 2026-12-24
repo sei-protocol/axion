@@ -298,15 +298,22 @@ impl Backend {
 
     /// Refuses `dir` if it holds the state of another backend.
     fn check(self, dir: &Path) -> Result<()> {
-        let (other, name) = match self {
-            Self::Redb => (changelog::DIR, "changelog"),
-            Self::Changelog => (store::FILE, "redb"),
+        let (selected, other, name) = match self {
+            Self::Redb => (store::FILE, changelog::DIR, "changelog"),
+            Self::Changelog => (changelog::DIR, store::FILE, "redb"),
             #[cfg(feature = "fuzzing")]
             Self::Memory => return Ok(()),
         };
         if dir.join(other).exists() {
+            if dir.join(selected).exists() {
+                return Err(format!(
+                    "{}: Both state.redb and state/ exist. Use --data to select a directory with one store.",
+                    dir.display()
+                )
+                .into());
+            }
             return Err(format!(
-                "{} holds a {name} state; pass --store {name}",
+                "{}: To open the {name} state, pass --store {name}",
                 dir.display()
             )
             .into());
@@ -352,5 +359,38 @@ pub mod crash {
                 std::thread::park();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn suggests_switching_backends_only_for_a_single_store() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let redb = dir.join(store::FILE);
+        fs::write(&redb, b"saved").unwrap();
+        Backend::Redb.check(dir).unwrap();
+        let err = Backend::Changelog.check(dir).unwrap_err();
+        assert!(err.to_string().contains("pass --store redb"));
+
+        fs::create_dir(dir.join(changelog::DIR)).unwrap();
+        for backend in [Backend::Redb, Backend::Changelog] {
+            let err = backend.check(dir).unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("{}: Both state.redb and state/", dir.display())),
+                "{err}"
+            );
+            assert!(err.contains("Use --data"), "{err}");
+            assert!(!err.contains("--store"), "{err}");
+        }
+
+        fs::remove_file(redb).unwrap();
+        Backend::Changelog.check(dir).unwrap();
+        let err = Backend::Redb.check(dir).unwrap_err();
+        assert!(err.to_string().contains("pass --store changelog"));
     }
 }

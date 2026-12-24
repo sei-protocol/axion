@@ -2,6 +2,7 @@
 //! Tendermint SecretConnection, the giga handshake, the stream multiplexer
 //! and the typed Giga RPCs on top of it.
 
+pub mod addrs;
 pub mod autobahn;
 pub mod ed25519;
 pub mod follow;

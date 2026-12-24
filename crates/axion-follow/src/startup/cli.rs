@@ -157,3 +157,22 @@ pub(super) fn check_restore_pin(
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn app_hash_is_refused_for_a_restore_that_does_not_check_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("snapshot.tar");
+        fs::write(&archive, b"").unwrap();
+        assert!(check_restore_pin(Some(&archive), true).is_err());
+        assert!(check_restore_pin(Some(Path::new("-")), true).is_err());
+        assert!(check_restore_pin(Some(&archive), false).is_ok());
+        fs::write(dir.path().join("manifest.id"), b"").unwrap();
+        assert!(check_restore_pin(Some(dir.path()), true).is_ok());
+        assert!(check_restore_pin(None, true).is_ok());
+    }
+}

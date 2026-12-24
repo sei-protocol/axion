@@ -82,9 +82,15 @@ fn main() -> ExitCode {
 
 fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let (mut state, block, chain) = evm_only_input(input)?;
-    let native = match input["genesis"].as_str() {
-        Some(genesis) => Some(NativeGenesis::from_bytes(genesis.as_bytes())?),
-        None => None,
+    let native = match input.get("genesis") {
+        Some(Value::String(genesis)) => Some(NativeGenesis::from_bytes(genesis.as_bytes())?),
+        Some(Value::Null) | None => {
+            if input.get("autobahn").is_some_and(|v| !v.is_null()) {
+                return Err("case sets autobahn without native genesis".into());
+            }
+            None
+        }
+        Some(_) => return Err("genesis must be a JSON string".into()),
     };
     let governance = match &native {
         Some(native) => Some(

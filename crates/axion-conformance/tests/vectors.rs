@@ -1394,16 +1394,31 @@ fn check_genesis_history(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("accounts {want:?}"))
 }
 
+fn native_genesis_doc(height: u64, alloc_json: Option<&str>) -> String {
+    match alloc_json {
+        Some(alloc_json) => format!(
+            r#"{{"version":1,"chain_id":"axion-conformance-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":{height},"block_gas_limit":50000000,"epoch":{{"max_gas":50000000}},"validators":[{{"validator_key":"0x0101010101010101010101010101010101010101010101010101010101010101"}}],"evm_alloc":{alloc_json}}}"#
+        ),
+        None => format!(
+            r#"{{"version":1,"chain_id":"axion-conformance-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":{height},"block_gas_limit":50000000,"epoch":{{"max_gas":50000000}},"validators":[{{"validator_key":"0x0101010101010101010101010101010101010101010101010101010101010101"}}]}}"#
+        ),
+    }
+}
+
 fn check_genesis_alloc(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let height = json_u64(&input["initial_height"])?;
     let output = &case["output"];
     let valid = output["valid"].as_bool().ok_or("valid missing")?;
+    let name = case["name"].as_str().unwrap_or("");
+    let text = match input.get("evm_alloc") {
+        Some(text) => Some(text.as_str().ok_or("evm_alloc")?.trim()),
+        None => None,
+    };
     if !valid {
         // Skip Go-JSON syntax rejections that are intentionally accepted by
         // Axion's native genesis format (JSON-number nonce, null optional code,
         // short/unprefixed storage hex).
-        let name = case["name"].as_str().unwrap_or("");
         if matches!(
             name,
             "nonce as a JSON number"
@@ -1414,83 +1429,100 @@ fn check_genesis_alloc(case: &Value) -> Result<(), String> {
         ) {
             return Ok(());
         }
-        let text = match input.get("evm_alloc") {
-            Some(text) => Some(text.as_str().ok_or("evm_alloc")?.trim()),
-            None => None,
-        };
-        let doc = match text {
-            Some(alloc_json) => format!(
-                r#"{{"version":1,"chain_id":"axion-conformance-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":{height},"block_gas_limit":50000000,"epoch":{{"max_gas":50000000}},"validators":[{{"validator_key":"0x0101010101010101010101010101010101010101010101010101010101010101"}}],"evm_alloc":{alloc_json}}}"#
-            ),
-            None => format!(
-                r#"{{"version":1,"chain_id":"axion-conformance-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":{height},"block_gas_limit":50000000,"epoch":{{"max_gas":50000000}},"validators":[{{"validator_key":"0x0101010101010101010101010101010101010101010101010101010101010101"}}]}}"#
-            ),
-        };
+        // Verify the wrapper itself is valid so a wrapper regression cannot
+        // make every invalid case pass vacuously.
+        let baseline = native_genesis_doc(
+            height,
+            Some(r#"{"0x0000000000000000000000000000000000000001":{"balance":"1"}}"#),
+        );
+        axion_giga::genesis::Genesis::from_bytes(baseline.as_bytes())
+            .map_err(|e| format!("wrapper doc invalid: {e}"))?;
+        let doc = native_genesis_doc(height, text);
         return match axion_giga::genesis::Genesis::from_bytes(doc.as_bytes()) {
             Err(_) => Ok(()),
             Ok(g) => Err(format!("expected error, got {:?}", g.evm_alloc)),
         };
     }
-    // Prefer parsing the input directly through native Genesis; fall back to
-    // reconstructing from output["accounts"] only for Go-JSON syntax cases
-    // (balance-string shorthand, hex-string nonces, case-folded or duplicate
-    // keys) so semantic Alloc validation and digest are still verified.
-    let text = match input.get("evm_alloc") {
-        Some(text) => Some(text.as_str().ok_or("evm_alloc")?.trim()),
-        None => None,
-    };
-    let alloc = if let Some(alloc_json) = text {
-        let doc = format!(
-            r#"{{"version":1,"chain_id":"axion-conformance-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":{height},"block_gas_limit":50000000,"epoch":{{"max_gas":50000000}},"validators":[{{"validator_key":"0x0101010101010101010101010101010101010101010101010101010101010101"}}],"evm_alloc":{alloc_json}}}"#
-        );
-        match axion_giga::genesis::Genesis::from_bytes(doc.as_bytes()) {
-            Ok(g) => g.evm_alloc,
-            Err(_) => {
-                let mut accounts = std::collections::BTreeMap::new();
-                for a in output["accounts"].as_array().ok_or("accounts missing")? {
-                    let addr: alloy_primitives::Address = a["address"]
-                        .as_str()
-                        .ok_or("address missing")?
-                        .parse()
-                        .map_err(|e| format!("address: {e}"))?;
-                    if addr == axion_engine::HISTORY_STORAGE_ADDRESS {
-                        continue;
-                    }
-                    let balance_str = a["balance"].as_str().ok_or("balance missing")?;
-                    let balance = U256::from_str_radix(balance_str, 10)
-                        .map_err(|_| format!("balance {balance_str}"))?;
-                    let nonce = json_u64(&a["nonce"])?;
-                    let code = hex_value(&a["code"])?.into();
-                    let mut storage = Vec::new();
-                    if let Some(slots) = a.get("storage").and_then(Value::as_object) {
-                        for (slot, word) in slots {
-                            let s =
-                                U256::from_str_radix(slot.strip_prefix("0x").unwrap_or(slot), 16)
-                                    .map_err(|_| format!("slot {slot}"))?;
-                            let w_str = word.as_str().ok_or("word missing")?;
-                            let w =
-                                U256::from_str_radix(w_str.strip_prefix("0x").unwrap_or(w_str), 16)
-                                    .map_err(|_| format!("word {w_str}"))?;
-                            storage.push((s, w));
-                        }
-                    }
-                    storage.sort_by_key(|(s, _)| *s);
-                    accounts.insert(
-                        addr,
-                        axion_giga::autobahn::Account {
-                            balance: (!balance.is_zero()).then_some(balance),
-                            nonce,
-                            code,
-                            storage,
-                        },
-                    );
-                }
-                axion_giga::autobahn::Alloc::from_accounts(height, accounts)
-                    .map_err(|e| format!("from_accounts: {e}"))?
-            }
-        }
+    // Go-JSON-only valid fixtures (balance-string shorthand, hex-string nonces,
+    // case-folded or duplicate keys, null account/balance/storage) are verified
+    // via Alloc::from_accounts on output["accounts"]; every other valid case
+    // MUST parse natively through Genesis::from_bytes.
+    let go_json_only = matches!(
+        name,
+        "balance strings"
+            | "account object with every field"
+            | "account without a balance beside a funded one"
+            | "field names in another case"
+            | "field names folded through the long s sign"
+            | "repeated field, last wins"
+            | "repeated field in another case, last wins"
+            | "null balance"
+            | "null account"
+            | "empty account object"
+            | "null storage and empty code"
+            | "uppercase hex"
+            | "largest nonce"
+            | "repeated address, last wins"
+            | "addresses differing in case are one account"
+            | "initial height 7"
+            | "balance strings at initial height 7"
+            | "nonce with 0X and uppercase digits"
+            | "nonce 0x0"
+            | "repeated storage key, last wins"
+            | "storage keys differing in case are one slot"
+            | "account string with surrounding whitespace"
+            | "repeated storage member adds to the first"
+            | "null storage member drops the slots before it"
+            | "null balance after a balance"
+            | "balance zero-padded past 64 digits"
+            | "balances sum to 2^256 - 1"
+    );
+    let alloc = if !go_json_only {
+        let alloc_json = text.ok_or("valid case without evm_alloc")?;
+        let doc = native_genesis_doc(height, Some(alloc_json));
+        axion_giga::genesis::Genesis::from_bytes(doc.as_bytes())
+            .map_err(|e| format!("native parse failed on {name:?}: {e}"))?
+            .evm_alloc
     } else {
-        return Err("valid case without evm_alloc".into());
+        let mut accounts = std::collections::BTreeMap::new();
+        for a in output["accounts"].as_array().ok_or("accounts missing")? {
+            let addr: alloy_primitives::Address = a["address"]
+                .as_str()
+                .ok_or("address missing")?
+                .parse()
+                .map_err(|e| format!("address: {e}"))?;
+            if addr == axion_engine::HISTORY_STORAGE_ADDRESS {
+                continue;
+            }
+            let balance_str = a["balance"].as_str().ok_or("balance missing")?;
+            let balance = U256::from_str_radix(balance_str, 10)
+                .map_err(|_| format!("balance {balance_str}"))?;
+            let nonce = json_u64(&a["nonce"])?;
+            let code = hex_value(&a["code"])?.into();
+            let mut storage = Vec::new();
+            if let Some(slots) = a.get("storage").and_then(Value::as_object) {
+                for (slot, word) in slots {
+                    let s = U256::from_str_radix(slot.strip_prefix("0x").unwrap_or(slot), 16)
+                        .map_err(|_| format!("slot {slot}"))?;
+                    let w_str = word.as_str().ok_or("word missing")?;
+                    let w = U256::from_str_radix(w_str.strip_prefix("0x").unwrap_or(w_str), 16)
+                        .map_err(|_| format!("word {w_str}"))?;
+                    storage.push((s, w));
+                }
+            }
+            storage.sort_by_key(|(s, _)| *s);
+            accounts.insert(
+                addr,
+                axion_giga::autobahn::Account {
+                    balance: (!balance.is_zero()).then_some(balance),
+                    nonce,
+                    code,
+                    storage,
+                },
+            );
+        }
+        axion_giga::autobahn::Alloc::from_accounts(height, accounts)
+            .map_err(|e| format!("from_accounts: {e}"))?
     };
     let digest = format!("0x{}", hex::encode(alloc.digest()));
     if output["digest"] != digest.as_str() {

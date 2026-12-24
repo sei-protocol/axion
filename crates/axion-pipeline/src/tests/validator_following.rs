@@ -163,7 +163,9 @@ async fn check_decoded_roads(idle: bool, score: bool) {
     v.tasks.push(tokio::spawn(async move {
         drop(axion_validator::node::serve(&server, key, node).await)
     }));
-    let follower = Follower::new(client, v.epochs.clone(), 1).await.unwrap();
+    let follower = Follower::new(client, v.epochs.clone(), 1, true)
+        .await
+        .unwrap();
     let (roads_tx, mut roads_rx) = mpsc::channel(1);
     let saved_rows: SavedRows = Arc::new(Mutex::new(None));
     let decoder = tokio::spawn(decode_roads(

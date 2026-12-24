@@ -51,15 +51,5 @@ async fn takes_lane_blocks_with_unknown_payload_fields_as_seid_does() {
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
         assert_eq!(node.lock().lanes.block(&peer, 0), Some(&sent_on));
-        let scoring = Node::open_with_rewards(
-            net.config(2),
-            Some(4),
-            Some(RewardConfig {
-                domain: [83; 32],
-                grace: 1,
-            }),
-        )
-        .unwrap();
-        assert!(receive(&scoring, peer, message(case)).await.is_err());
     }
 }

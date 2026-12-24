@@ -86,10 +86,9 @@ async fn measure(net: &Net) {
         nodes.push(node);
     }
     let (mux, connection) = outsider(nodes[0].clone()).await;
-    let mut follower = Follower::new(mux, (*net.epochs).clone(), 0)
+    let mut follower = Follower::new(mux, (*net.epochs).clone(), 0, true)
         .await
-        .unwrap()
-        .with_participation(true);
+        .unwrap();
     let mut headers = Vec::new();
     let mut commits = Deliveries::default();
     let mut apps = Deliveries::default();

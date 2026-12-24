@@ -498,6 +498,10 @@ pub(crate) mod tests {
         }
         let block = get_block(&client, 1, 0, true).await.unwrap().unwrap();
         assert_eq!(block.payload.unwrap().reward_evidence, [[8, 1, 1]]);
+        for offset in 1..cases.len() as u64 {
+            let refused = get_block(&client, 1, offset, true).await.unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

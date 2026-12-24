@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256};
-use axion_engine::{tx_gas_cap, EngineError, Env, Natives, PreState, StateReadError};
+use axion_engine::{EngineError, Env, Natives, PreState, StateReadError};
 use axion_evm_tx::{decode, Signed};
 use axion_flat_state::FlatState;
 #[cfg(feature = "pq")]
@@ -170,7 +170,7 @@ fn head_env(chain: &dyn Chain) -> Env {
         });
     Env {
         chain_id: chain.chain_id(),
-        spec: chain.spec(),
+        spec: chain.forks().spec_at(head.timestamp),
         number: head.number,
         timestamp: head.timestamp,
         time_nanos: head.time_nanos,
@@ -1024,8 +1024,9 @@ pub(crate) fn estimate_gas<C: Chain>(
         let chain = rpc.chain();
         head_state(&*chain, args.get(1))?;
         let mut base = call_tx(&*chain, arg(args, 0)?)?;
-        // Like go-ethereum under Osaka, estimate only gas a transaction may declare.
-        base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.spec()));
+        // Like sei-chain, cap estimation at the EIP-7825 tx gas cap once Osaka
+        // is scheduled, and DEFAULT_CALL_GAS_CAP before.
+        base.gas_limit = base.gas_limit.min(chain.forks().call_gas_cap());
         let balance = match balances.get(&base.caller) {
             Some(&balance) => balance,
             None => balance(&*chain, base.caller).map_err(state_failed)?,

@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
+use axion_engine::ForkSchedule;
 use axion_gov::gov::{Electorate, Genesis as GovGenesis};
 use axion_gov::params::{self, Gov};
 use axion_gov::staking::{self, GenesisValidator as StakingValidator};
@@ -50,6 +51,7 @@ pub struct Genesis {
     pub evm_governance: Option<EvmGovernance>,
     pub evm_staking: Option<EvmStaking>,
     pub evm_distribution: Option<distribution::Genesis>,
+    pub forks: ForkSchedule,
     pub pq: Option<PqGenesis>,
 }
 
@@ -110,12 +112,20 @@ struct RawGenesis {
     evm_staking: Option<RawStaking>,
     #[serde(default)]
     evm_distribution: Option<RawDistribution>,
+    #[serde(default = "default_fork_time")]
+    osaka_time: Option<i64>,
+    #[serde(default = "default_fork_time")]
+    sei_amsterdam_time: Option<i64>,
     #[serde(default)]
     pq: Option<RawPq>,
 }
 
 fn default_initial_height() -> u64 {
     1
+}
+
+fn default_fork_time() -> Option<i64> {
+    Some(0)
 }
 
 #[derive(Deserialize)]
@@ -624,6 +634,17 @@ impl Genesis {
             .transpose()
             .map_err(|e| format!("evm_distribution: {e}"))?;
 
+        let fork_time = |raw: Option<i64>| match raw {
+            None => None,
+            Some(t) if t < 0 => None,
+            Some(t) => Some(t as u64),
+        };
+        let forks = ForkSchedule {
+            osaka_time: fork_time(raw.osaka_time),
+            sei_amsterdam_time: fork_time(raw.sei_amsterdam_time),
+        };
+        forks.validate().map_err(|e| format!("evm forks: {e}"))?;
+
         let pq = match raw.pq {
             Some(rpq) => {
                 #[cfg(not(feature = "pq"))]
@@ -682,6 +703,7 @@ impl Genesis {
             evm_governance,
             evm_staking,
             evm_distribution,
+            forks,
             pq,
         })
     }
@@ -820,6 +842,18 @@ impl Genesis {
             if let Some(offset) = d.settlement_offset {
                 put_str(&mut h, "settlement_offset");
                 h.update(offset.to_be_bytes());
+            }
+        }
+        if self.forks != ForkSchedule::AMSTERDAM_AT_GENESIS {
+            put_str(&mut h, "evm_forks");
+            for time in [self.forks.osaka_time, self.forks.sei_amsterdam_time] {
+                match time {
+                    Some(t) => {
+                        h.update([1]);
+                        h.update(t.to_be_bytes());
+                    }
+                    None => h.update([0]),
+                }
             }
         }
         h.finalize().into()
@@ -1957,6 +1991,13 @@ mod tests {
             }),
             ("evm_staking.create_validator_enabled", |v| {
                 v["evm_staking"]["params"]["create_validator_enabled"] = serde_json::json!(true);
+            }),
+            ("osaka_time", |v| {
+                v["osaka_time"] = serde_json::json!(1_000);
+                v["sei_amsterdam_time"] = serde_json::json!(2_000);
+            }),
+            ("sei_amsterdam_time_null", |v| {
+                v["sei_amsterdam_time"] = serde_json::Value::Null;
             }),
         ];
         #[cfg(feature = "pq")]

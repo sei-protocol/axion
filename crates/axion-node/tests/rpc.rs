@@ -629,8 +629,8 @@ impl axion_rpc::Chain for Routed {
     fn chain_id(&self) -> u64 {
         self.node.chain_id()
     }
-    fn spec(&self) -> axion_executor::SpecId {
-        self.node.spec()
+    fn forks(&self) -> axion_executor::ForkSchedule {
+        self.node.forks()
     }
     fn gas_limit(&self) -> u64 {
         self.node.gas_limit()

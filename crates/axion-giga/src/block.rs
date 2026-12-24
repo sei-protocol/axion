@@ -5,7 +5,7 @@ use alloy_primitives::{hex, keccak256, U256};
 use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
     decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    DecodedTxs, Dropped, FlatState, Path, Pending, Planned, RowChange, SpecId, View,
+    DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned, RowChange, View,
 };
 use axion_gov::Governance;
 use axion_ordering::Removed;
@@ -69,7 +69,7 @@ impl Network {
         Self {
             evm: ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::AMSTERDAM,
+                forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
                 h_batch: None,
             },
             missing_account_balance: Some(missing_account_balance()),

@@ -150,6 +150,7 @@ pub fn network_from_genesis(
     let committee = committee(genesis)?;
     let mut network = Network::giga_testnet_0(genesis.block_gas_limit);
     network.evm.chain_id = genesis.evm_chain_id;
+    network.evm.forks = genesis.forks;
     #[cfg(feature = "pq")]
     {
         network.evm.h_batch = genesis.pq.as_ref().and_then(|pq| pq.h_batch);

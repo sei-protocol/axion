@@ -205,6 +205,8 @@ impl Chain {
         (self.hashes.computed, self.state, self.saves.saved) = (computed, state, next - 1);
         self.published.reset(&self.state, next);
         self.head = store.road(next - 1)?.map(Arc::new);
+        self.published
+            .set_timestamp(self.head.as_ref().map_or(0, |road| road.timestamp));
         self.head_gas_limited.clear();
         Ok(true)
     }
@@ -318,6 +320,7 @@ impl Chain {
         self.published.road(accounts, self.next);
         self.published
             .set_base_fee(admission_base_fee(&executed.base_fees));
+        self.published.set_timestamp(timestamp);
         METRICS.next_road.store(self.next, Relaxed);
         METRICS.head_time.store(timestamp, Relaxed);
         Ok(())

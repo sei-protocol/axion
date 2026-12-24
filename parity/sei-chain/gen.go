@@ -96,6 +96,112 @@ func generate(seed int64, count int) []tcase {
 	return append(cases, wideCases()...)
 }
 
+// forkScheduleCases exercises timestamp-gated Osaka (CLZ + EIP-7825 gas cap)
+// and Sei Amsterdam (EIP-8024 DUPN) activation across Prague, Osaka, and Sei
+// Amsterdam timestamps.
+func forkScheduleCases() []tcase {
+	signer := ethtypes.LatestSignerForChainID(big.NewInt(chainID))
+	key, err := crypto.ToECDSA(crypto.Keccak256([]byte("parity/fork-schedule/sender")))
+	if err != nil {
+		panic(err)
+	}
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	clzAddr := common.HexToAddress("0x00000000000000000000000000000000000000f1")
+	dupnAddr := common.HexToAddress("0x00000000000000000000000000000000000000f2")
+	// PUSH1 1, CLZ (0x1e), PUSH1 0, SSTORE, STOP
+	clzCode := hexutil.MustDecode("0x60011e60005500")
+	// EIP-8024 DUPN immediate 0x80 duplicates the 17th stack item:
+	// PUSH1 0x2a, then 16x PUSH1 0x01, then DUPN 0x80 (0xe6 0x80), PUSH1 0x00, SSTORE, STOP
+	dupnCode := make([]byte, 0, 40)
+	dupnCode = append(dupnCode, 0x60, 0x2a)
+	for range 16 {
+		dupnCode = append(dupnCode, 0x60, 0x01)
+	}
+	dupnCode = append(dupnCode, 0xe6, 0x80, 0x60, 0x00, 0x55, 0x00)
+
+	sign := func(nonce, gas uint64, to common.Address) string {
+		raw, err := ethtypes.MustSignNewTx(key, signer, &ethtypes.DynamicFeeTx{
+			ChainID:   big.NewInt(chainID),
+			Nonce:     nonce,
+			GasTipCap: big.NewInt(1),
+			GasFeeCap: big.NewInt(10),
+			Gas:       gas,
+			To:        &to,
+		}).MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		return hexutil.Encode(raw)
+	}
+
+	osakaTime := uint64(1000)
+	amsterdamTime := uint64(2000)
+	timestamps := []struct {
+		name string
+		ts   uint64
+	}{
+		{"prague_before_osaka", 999},
+		{"osaka_at_activation", 1000},
+		{"sei_amsterdam_at_activation", 2000},
+	}
+
+	var cases []tcase
+	for idx, tc := range timestamps {
+		cases = append(cases, tcase{
+			Name: "fork_schedule/" + tc.name + "_opcodes",
+			Input: input{
+				ChainID:          chainID,
+				Fork:             "sei-amsterdam",
+				OsakaTime:        &osakaTime,
+				SeiAmsterdamTime: &amsterdamTime,
+				Context: blockCtx{
+					Number:     uint64(10 + idx*2),
+					Timestamp:  tc.ts,
+					GasLimit:   30_000_000,
+					Coinbase:   common.HexToAddress("0x00000000000000000000000000000000000000fe").Hex(),
+					BaseFee:    common.BigToHash(big.NewInt(1)).Hex(),
+					Prevrandao: common.BigToHash(big.NewInt(int64(10 + idx*2))).Hex(),
+					ParentHash: common.BigToHash(big.NewInt(int64(9 + idx*2))).Hex(),
+				},
+				PreState: []account{
+					{Address: strings.ToLower(addr.Hex()), Balance: "1000000000000000000", Nonce: 0, Code: "0x"},
+					{Address: strings.ToLower(clzAddr.Hex()), Balance: "0", Nonce: 1, Code: hexutil.Encode(clzCode)},
+					{Address: strings.ToLower(dupnAddr.Hex()), Balance: "0", Nonce: 1, Code: hexutil.Encode(dupnCode)},
+				},
+				Txs: []string{
+					sign(0, 100_000, clzAddr),
+					sign(1, 100_000, dupnAddr),
+				},
+			},
+		})
+		cases = append(cases, tcase{
+			Name: "fork_schedule/" + tc.name + "_gas_cap",
+			Input: input{
+				ChainID:          chainID,
+				Fork:             "sei-amsterdam",
+				OsakaTime:        &osakaTime,
+				SeiAmsterdamTime: &amsterdamTime,
+				Context: blockCtx{
+					Number:     uint64(11 + idx*2),
+					Timestamp:  tc.ts,
+					GasLimit:   30_000_000,
+					Coinbase:   common.HexToAddress("0x00000000000000000000000000000000000000fe").Hex(),
+					BaseFee:    common.BigToHash(big.NewInt(1)).Hex(),
+					Prevrandao: common.BigToHash(big.NewInt(int64(11 + idx*2))).Hex(),
+					ParentHash: common.BigToHash(big.NewInt(int64(10 + idx*2))).Hex(),
+				},
+				PreState: []account{
+					{Address: strings.ToLower(addr.Hex()), Balance: "1000000000000000000", Nonce: 0, Code: "0x"},
+				},
+				Txs: []string{
+					sign(0, 20_000_000, common.HexToAddress("0x00000000000000000000000000000000000000a9")),
+				},
+			},
+		})
+	}
+	return cases
+}
+
 // wideCases returns deterministic blocks with balances, gas*fee products, and
 // transaction costs above 2^128 wei. Effective gas prices stay below 2^96 so
 // receipt_hash and AppHash are compared alongside post-state and receipts.

@@ -268,6 +268,8 @@ impl Registry {
 
     /// Both snapshot formats skip closing roads. Check only recorded bounds,
     /// without cloning a committee or extrapolating across a governance change.
+    /// Final bounds must be registered before decoding the road so its proof,
+    /// execution and save all make the same choice.
     pub(crate) fn wants_snapshot(&self, road: u64, every: u64) -> bool {
         if !road.is_multiple_of(every) {
             return false;

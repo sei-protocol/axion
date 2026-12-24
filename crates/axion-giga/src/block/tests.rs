@@ -970,30 +970,24 @@ fn distribution_network(
     (network, operator, dao)
 }
 
-#[test]
-fn production_keeps_the_retiring_committee_until_its_settlement() {
+/// Fund a single seat and prepare a second, higher-staked validator.
+fn replacement_validator(
+    network: &mut Network,
+    incumbent: Address,
+    funds: U256,
+) -> ([u8; 32], Vec<u8>) {
     use axion_gov::{
         abi::Token,
-        distribution,
-        solstorage::{map_u64, map_word, slot},
         staking::{self, POWER_REDUCTION},
     };
-
-    // One seat, initially backed by 1 SEI. A second operator creates a
-    // validator with 2 SEI in epoch 0. Its staged delegation takes effect
-    // at the end of epoch 1, as projected by the registry at road 3.
-    let (mut network, incumbent, _) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
     let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
-    gov.distribution.as_mut().unwrap().production_window = Some(2);
     let params = &mut gov.staking.as_mut().unwrap().params;
     params.max_validators = 1;
     params.create_validator_enabled = true;
-    let old = network.epochs.as_ref().unwrap().weights[0].0;
     let new = axion_crypto::ed25519_pubkey_from_seed(&[2; 32]);
     let signer = SigningKey::from_slice(&[2; 32]).unwrap();
     let point = signer.verifying_key().to_encoded_point(false);
     let entrant = Address::from_word(keccak256(&point.as_bytes()[1..]));
-    let funds = POWER_REDUCTION * U256::from(3);
     network.alloc = Some(Arc::new(Alloc::from_balances(
         1,
         [(incumbent, funds), (entrant, funds)],
@@ -1009,20 +1003,42 @@ fn production_keeps_the_retiring_committee_until_its_settlement() {
             Token::Uint(POWER_REDUCTION),
         ],
     );
+    let tx = legacy_from(
+        2,
+        0,
+        TxKind::Call(staking::ADDRESS),
+        5_000_000,
+        2_000_000_000_000_000_000,
+        &create,
+    );
+    (new, tx)
+}
+
+#[test]
+fn production_keeps_the_retiring_committee_until_its_settlement() {
+    use axion_gov::{
+        distribution,
+        solstorage::{map_u64, map_word, slot},
+        staking::POWER_REDUCTION,
+    };
+
+    // One seat, initially backed by 1 SEI. A second operator creates a
+    // validator with 2 SEI in epoch 0. Its staged delegation takes effect
+    // at the end of epoch 1, as projected by the registry at road 3.
+    let (mut network, incumbent, _) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
+    gov.distribution.as_mut().unwrap().production_window = Some(2);
+    let old = network.epochs.as_ref().unwrap().weights[0].0;
+    let (new, create) =
+        replacement_validator(&mut network, incumbent, POWER_REDUCTION * U256::from(3));
     let mut state = FlatState::new();
     let mut tip = Tip::default();
     for height in 1..=8 {
-        let mut txs = Vec::new();
-        if height == 2 {
-            txs.push(legacy_from(
-                2,
-                0,
-                TxKind::Call(staking::ADDRESS),
-                5_000_000,
-                2_000_000_000_000_000_000,
-                &create,
-            ));
-        }
+        let txs = if height == 2 {
+            vec![create.clone()]
+        } else {
+            vec![]
+        };
         if height == 7 {
             state = FlatState::from_entries(state.entries());
             let stale = decode(&network, test_block(height, vec![])).with_producers(vec![old]);
@@ -1532,7 +1548,7 @@ fn weighted_rewards_follow_changed_epoch_lengths() {
         let key = network.epochs.as_ref().unwrap().weights[0].0;
         let domain = network.reward_domain.unwrap();
         let funds = POWER_REDUCTION * U256::from(20);
-        network.alloc = Some(Arc::new(Alloc::from_balances(1, [(operator, funds)])));
+        let (incoming, create) = replacement_validator(&mut network, operator, funds);
         let timestamp = |h: u64| 1_700_000_000 + h + if h >= 3 { 48 * 3_600 } else { 0 };
         let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
         gov.distribution.as_mut().unwrap().release_schedule[0] = distribution::ReleasePeriod {
@@ -1543,10 +1559,11 @@ fn weighted_rewards_follow_changed_epoch_lengths() {
         let (mut state, mut tip) = (FlatState::new(), Tip::default());
         let close = 6 + length;
         for height in 1..=close + 2 {
-            let txs = if height == 2 {
-                autobahn_param_change(length)
-            } else {
-                vec![]
+            let txs = match height {
+                2 => autobahn_param_change(length),
+                // Apply in epoch 1 so the incoming validator serves epoch 3.
+                5 => vec![create.clone()],
+                _ => vec![],
             };
             let mut block = test_block(height, txs);
             block.timestamp = timestamp(height);
@@ -1554,6 +1571,9 @@ fn weighted_rewards_follow_changed_epoch_lengths() {
             let lanes = if height == close { vec![key] } else { vec![] };
             let votes = if height == close + 1 {
                 state = FlatState::from_entries(state.entries());
+                let registry = crate::epochs::read(state.view()).unwrap().unwrap();
+                assert_eq!(registry.epoch_at(close).unwrap().members[0].key, key);
+                assert_eq!(registry.epoch_at(height).unwrap().members[0].key, incoming);
                 vec![app_evidence(domain, 2, close, tip.app_hash)]
             } else {
                 vec![]

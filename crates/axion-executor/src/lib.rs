@@ -482,23 +482,25 @@ fn plan_input(
             "engine returned the wrong number of outcomes".to_owned(),
         ));
     }
-    let ended = axion_engine::end_block(&env, &over, natives, &[]).map_err(BlockError::Engine)?;
+    // Reuse the final receipt scan for fee settlement. Rejected transactions
+    // leave the cumulative gas unchanged, while EVM reverts still pay gas.
+    let cumulative_gas = output
+        .outcomes
+        .iter()
+        .scan(0u64, |cumulative, outcome| {
+            if let Outcome::Executed(result) = outcome {
+                *cumulative = cumulative.saturating_add(result.tx_gas_used());
+            }
+            Some(*cumulative)
+        })
+        .collect::<Vec<_>>();
+    let cumulative = cumulative_gas.last().copied().unwrap_or(0);
+    let ended = axion_engine::end_block(&env, &over, natives, &[], cumulative)
+        .map_err(BlockError::Engine)?;
     output.changes = axion_engine::merge(changes, ended);
 
-    let ((receipts, txs, cumulative, mut rejected), writes) = rayon::join(
+    let ((receipts, txs, mut rejected), writes) = rayon::join(
         || {
-            // Positions count refusals too. Receipt indices count only executed transactions.
-            let cumulative_gas = output
-                .outcomes
-                .iter()
-                .scan(0u64, |cumulative, outcome| {
-                    if let Outcome::Executed(result) = outcome {
-                        *cumulative = cumulative.saturating_add(result.tx_gas_used());
-                    }
-                    Some(*cumulative)
-                })
-                .collect::<Vec<_>>();
-            let cumulative = cumulative_gas.last().copied().unwrap_or(0);
             let executed: Vec<_> = output
                 .outcomes
                 .iter()
@@ -526,7 +528,7 @@ fn plan_input(
             };
             let txs = executed.iter().map(|&(position, _)| position).collect();
             let rejected = rejected(decoded, &output.outcomes);
-            (receipts, txs, cumulative, rejected)
+            (receipts, txs, rejected)
         },
         || diff_writes(state, absent, &output.changes),
     );

@@ -1,8 +1,13 @@
 //! sei-chain's governance contracts for Giga networks that set
 //! `evm_governance`: gov, params and upgrade, and staking on networks that
-//! also set `evm_staking`.
+//! also set `evm_staking`. Distribution is opt-in via `evm_distribution`.
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 pub mod abi;
+pub mod distribution;
 mod goprint;
 pub mod gov;
 pub mod params;
@@ -23,6 +28,7 @@ pub struct Governance {
     pub upgrades: Upgrades,
     /// The genesis staking writes at the chain's first block, when staking runs.
     pub staking: Option<staking::Genesis>,
+    pub distribution: Option<distribution::Genesis>,
     validator_creation_disabled: bool,
     addresses: Vec<Address>,
 }
@@ -37,6 +43,7 @@ impl Governance {
             electorate,
             upgrades,
             staking: None,
+            distribution: None,
             validator_creation_disabled: false,
             addresses: vec![gov::ADDRESS, params::ADDRESS, upgrade::ADDRESS],
         }
@@ -46,6 +53,14 @@ impl Governance {
     pub fn with_staking(mut self, genesis: staking::Genesis) -> Self {
         self.staking = Some(genesis);
         self.addresses.push(staking::ADDRESS);
+        self.addresses.sort_unstable();
+        self
+    }
+
+    /// Enable staking rewards from the first block of a staking network.
+    pub fn with_distribution(mut self, genesis: distribution::Genesis) -> Self {
+        self.distribution = Some(genesis);
+        self.addresses.push(distribution::ADDRESS);
         self.addresses.sort_unstable();
         self
     }
@@ -91,6 +106,9 @@ impl Natives for Governance {
             params::ADDRESS => params::required_gas(input),
             upgrade::ADDRESS => upgrade::required_gas(input),
             staking::ADDRESS if self.staking.is_some() => staking::required_gas(input),
+            distribution::ADDRESS if self.distribution.is_some() => {
+                distribution::required_gas(input)
+            }
             _ => 0,
         }
     }
@@ -103,9 +121,13 @@ impl Natives for Governance {
             }
             params::ADDRESS => params::run(call, state),
             upgrade::ADDRESS => upgrade::run(call, state),
-            staking::ADDRESS if self.staking.is_some() => {
-                staking::run_with_creation_policy(call, state, self.validator_creation_disabled)
-            }
+            staking::ADDRESS if self.staking.is_some() => staking::run_with_creation_policy(
+                call,
+                state,
+                self.validator_creation_disabled,
+                self.distribution.is_some(),
+            ),
+            distribution::ADDRESS if self.distribution.is_some() => distribution::run(call, state),
             _ => NativeOutcome::Halt("unknown governance contract".into()),
         }
     }
@@ -117,15 +139,33 @@ impl Natives for Governance {
         }
         // Gov writes its genesis at the end of the chain's first block, so a
         // block that begins before gov has params is the first.
+        if let Some(genesis) = &self.distribution {
+            if self.staking.is_none() {
+                return Err("evm_distribution requires evm_staking".into());
+            }
+            if !params::has_gov(state) && !params::has_distribution(state) {
+                distribution::write_genesis(state, genesis, env.time_nanos)?;
+            }
+        }
         if let Some(genesis) = &self.staking {
             if !params::has_gov(state) && !params::has_staking(state) {
-                staking::write_genesis(staking_block(env), state, genesis)?;
+                staking::write_genesis_with_distribution(
+                    staking_block(env),
+                    state,
+                    genesis,
+                    self.distribution.is_some(),
+                )?;
             }
         }
         Ok(())
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+    fn end_block(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        gas_used: u64,
+    ) -> Result<(), HookError> {
         gov::write_genesis(state, &self.genesis, env.number)?;
         for failure in gov::end_block(&self.electorate, state, env.number, env.time_nanos) {
             let kind = if failure.degraded {
@@ -135,8 +175,19 @@ impl Natives for Governance {
             };
             log_failure(env.number, "gov", kind, failure.message);
         }
+        // Settle against the bonded set that served this epoch, before staking
+        // applies staged changes and runs the distribution hooks.
+        if self.distribution.is_some() {
+            for failure in distribution::end_block(state, env, gas_used)? {
+                log_failure(env.number, "distribution", "over stored data", failure);
+            }
+        }
         if self.staking.is_some() {
-            for failure in staking::end_block(state, staking_block(env)) {
+            for failure in staking::end_block_with_distribution(
+                state,
+                staking_block(env),
+                self.distribution.is_some(),
+            )? {
                 log_failure(env.number, "staking", "", failure);
             }
         }

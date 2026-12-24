@@ -94,9 +94,19 @@ pub fn write_genesis(
     state: &mut dyn NativeState,
     genesis: &Genesis,
 ) -> Result<(), String> {
+    write_genesis_with_distribution(block, state, genesis, false)
+}
+
+pub(crate) fn write_genesis_with_distribution(
+    block: Block,
+    state: &mut dyn NativeState,
+    genesis: &Genesis,
+    distribution: bool,
+) -> Result<(), String> {
     set_params(state, &genesis.params)?;
+    let mut st = StakingStore::with_distribution(state, distribution);
     for v in &genesis.validators {
-        add_genesis_validator(block, state, v)
+        add_validator(block, &mut st, v)
             .map_err(|e| format!("genesis validator {}: {e}", v.operator))?;
     }
     Ok(())
@@ -112,16 +122,23 @@ pub fn add_genesis_validator(
     state: &mut dyn NativeState,
     g: &GenesisValidator,
 ) -> Result<(), String> {
-    if !params::has_staking(state) {
+    add_validator(block, &mut StakingStore::new(state), g)
+}
+
+fn add_validator(
+    block: Block,
+    st: &mut StakingStore<'_>,
+    g: &GenesisValidator,
+) -> Result<(), String> {
+    if !params::has_staking(st.s.state) {
         return Err(ERR_STAKING_NOT_WRITTEN.into());
     }
     g.check()?;
-    let mut st = StakingStore::new(state);
     if st.started() {
         return Err(ERR_STAKING_STARTED.into());
     }
     let mut v = create_validator(
-        &mut st,
+        st,
         g.operator,
         g.consensus_pubkey,
         g.min_self_delegation,
@@ -132,7 +149,7 @@ pub fn add_genesis_validator(
     let bonded = I256::from_raw(st.last_total_power());
     delegation::delegate(
         block,
-        &mut st,
+        st,
         &params,
         bonded,
         g.operator,

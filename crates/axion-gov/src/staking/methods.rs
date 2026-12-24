@@ -221,15 +221,16 @@ pub(super) fn halt(reason: impl Into<String>) -> Stop {
 
 /// Runs a call to the staking contract.
 pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-    run_with_creation_policy(call, state, false)
+    run_with_creation_policy(call, state, false, false)
 }
 
 pub(crate) fn run_with_creation_policy(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
     validator_creation_disabled: bool,
+    distribution: bool,
 ) -> NativeOutcome {
-    match dispatch(call, state, validator_creation_disabled) {
+    match dispatch(call, state, validator_creation_disabled, distribution) {
         Ok(output) => NativeOutcome::Return(Bytes::from(output)),
         Err(Stop::Halt(reason)) => NativeOutcome::Halt(reason),
         Err(Stop::Revert(reason)) => NativeOutcome::Revert(abi::revert(&reason).into()),
@@ -240,6 +241,7 @@ fn dispatch(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
     validator_creation_disabled: bool,
+    distribution: bool,
 ) -> Result<Vec<u8>, Stop> {
     if call.delegate_call || call.call_code {
         return Err(halt(ERR_DELEGATE_CALL));
@@ -269,7 +271,7 @@ fn dispatch(
     if !params::has_staking(state) {
         return Err(halt(ERR_NOT_STARTED));
     }
-    let mut st = StakingStore::new(state);
+    let mut st = StakingStore::with_distribution(state, distribution);
     if !st.started() {
         return Err(halt(ERR_NOT_STARTED));
     }

@@ -60,7 +60,7 @@ impl Natives for Counter {
         Ok(())
     }
 
-    fn end_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+    fn end_block(&self, _: &Env, state: &mut dyn NativeState, _: u64) -> Result<(), HookError> {
         let count = state.storage(COUNTER, U256::ZERO);
         state.set_storage(COUNTER, U256::from(1), count);
         Ok(())

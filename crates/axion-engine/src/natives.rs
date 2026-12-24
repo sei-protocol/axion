@@ -86,8 +86,14 @@ pub trait Natives: Sync {
     fn begin_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {
         Ok(())
     }
-    /// Runs after the block's transactions, free of gas.
-    fn end_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {
+    /// Runs after the block's transactions, free of gas. `gas_used` is the
+    /// final cumulative receipt gas after refunds, including charged reverts.
+    fn end_block(
+        &self,
+        _env: &Env,
+        _state: &mut dyn NativeState,
+        _gas_used: u64,
+    ) -> Result<(), HookError> {
         Ok(())
     }
 }

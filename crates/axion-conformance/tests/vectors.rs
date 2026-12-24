@@ -1765,7 +1765,7 @@ impl Natives for StakingOnly {
         }
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+    fn end_block(&self, env: &Env, state: &mut dyn NativeState, _: u64) -> Result<(), HookError> {
         let block = staking::Block {
             number: env.number,
             now: env.time_nanos,

@@ -84,10 +84,15 @@ func genesisAlloc(fc *autobahnFile) map[common.Address]evmonly.GenesisAccount {
 	return fc.EVMGenesisAlloc().Or(nil)
 }
 
-func newGovRegistry(params gov.Params, startingID uint64, electorate gov.GenesisElectorate,
+func newGovRegistry(_ *autobahnFile, params gov.Params, startingID uint64, electorate gov.GenesisElectorate,
 	upgrades evmonlyapp.GovUpgrades, genesis utils.Option[staking.Genesis],
-) precompiles.Registry {
-	return evmonlyapp.NewGovRegistry(params, startingID, electorate, upgrades, genesis)
+) (precompiles.Registry, error) {
+	return evmonlyapp.NewGovRegistry(params, startingID, electorate, upgrades, genesis), nil
+}
+
+// g2 has no distribution precompile.
+func configureDistribution(*autobahnFile, int, uint64, []stakingAccount, common.Address) *distributionCase {
+	return nil
 }
 
 func loadReceipt(receipts *evmonly.MemoryReceiptStore, hash common.Hash) (storedReceipt, error) {

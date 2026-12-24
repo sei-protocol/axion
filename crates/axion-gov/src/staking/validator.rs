@@ -217,6 +217,7 @@ pub fn create_validator(
     st.set_commission(op, c);
     StakingStore::validator_set().add(&mut st.s, address_key(op));
     st.set_validator_by_pubkey(pubkey, op);
+    st.hooks.after_validator_created(st.s.state, op);
     Ok(v)
 }
 

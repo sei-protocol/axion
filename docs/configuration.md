@@ -29,6 +29,45 @@ Key subcommands:
 - `axion status` — probe `/healthz`, `/readyz`, `/metrics`, and optional JSON-RPC.
 - `axion completions <shell>` and `axion man --out-dir <dir>` — generate shell completions and man pages.
 
+## Staking rewards at genesis
+
+On a new Giga chain with `evm_governance` and `evm_staking`, add
+`evm_distribution` to the top level of `genesis.json` to enable the
+distribution precompile at `0x1007`. Omit the field to leave distribution
+disabled. Adding it changes the genesis hash. This setting cannot migrate a
+running staking chain or initialise rewards through a governance proposal.
+
+The following fragment releases one SEI over a day. Replace the example DAO
+address and dates with the network's values.
+
+```json
+{
+  "evm_distribution": {
+    "dao_address": "0x00000000000000000000000000000000000da0da",
+    "withdraw_addr_enabled": true,
+    "token_release_schedule": [
+      {
+        "start_time": "2027-01-01T00:00:00Z",
+        "end_time": "2027-01-02T00:00:00Z",
+        "amount": "0xde0b6b3a7640000"
+      }
+    ]
+  }
+}
+```
+
+The DAO address must be nonzero. Delegators may set a withdrawal address by
+default. Omit the schedule for fee-only rewards. A schedule holds at most 64
+ordered, non-overlapping periods with RFC 3339 timestamps and hex amounts in wei.
+Periods that ended before the first block are skipped. A period already in
+progress releases its full amount over the remaining time.
+
+Each block sends base fees to the epoch's DAO. At epoch close the DAO takes
+half the remaining collector balance rounded down. The other half and the
+scheduled release fund validator and delegator rewards by bonded voting power,
+with rounding dust going to the DAO. Direct transfers to the collector count
+toward the split. Distribution runs before pending staking changes take effect.
+
 ## Node roles
 
 `--role` (or `[node].role` in `axion.toml`) checks a node's configuration and sets how much block history it keeps:

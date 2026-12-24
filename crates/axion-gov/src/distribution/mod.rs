@@ -1,0 +1,63 @@
+//! Distribution at 0x1007. The epoch's fees and scheduled release fund
+//! commission and delegation rewards, held in escrow until withdrawal.
+
+mod calls;
+mod endblock;
+mod f1;
+pub(crate) mod hooks;
+pub mod mint;
+pub mod storage;
+
+use alloy_primitives::{address, keccak256, Address};
+use axion_engine::{HookError, NativeState};
+
+use crate::params;
+
+pub use calls::{required_gas, run};
+pub use endblock::end_block;
+pub use storage::ReleasePeriod;
+
+pub const ADDRESS: Address = address!("0000000000000000000000000000000000001007");
+/// Every Giga road pays both base fees and tips to this account.
+pub const FEE_COLLECTOR: Address = address!("27f7b8b8b5a4e71e8e9aa671f4e4031e3773303f");
+
+/// The balance backing all outstanding validator and delegation claims.
+pub fn escrow() -> Address {
+    let mut preimage = b"sei.evmonly.escrow".to_vec();
+    preimage.extend_from_slice(ADDRESS.as_slice());
+    preimage.extend_from_slice(b"distribution");
+    Address::from_slice(&keccak256(preimage)[12..])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Genesis {
+    pub params: params::Distribution,
+    pub release_schedule: Vec<ReleasePeriod>,
+}
+
+impl Genesis {
+    pub fn validate(&self) -> Result<(), String> {
+        self.params.validate()?;
+        if !self.release_schedule.is_empty() {
+            mint::check_schedule(&self.release_schedule)?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs before staking initialises the validators and self-delegations.
+pub fn write_genesis(
+    state: &mut dyn NativeState,
+    genesis: &Genesis,
+    now: u64,
+) -> Result<(), HookError> {
+    genesis.validate()?;
+    params::write_distribution(state, &genesis.params)?;
+    if !genesis.release_schedule.is_empty() {
+        mint::write_release_schedule(state, &genesis.release_schedule, now)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

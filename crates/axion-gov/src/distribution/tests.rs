@@ -1,0 +1,310 @@
+use super::storage::{DistributionStore, HistoricalRewards, MintState, SlashEvent, StartingInfo};
+use super::{end_block, escrow, mint, ReleasePeriod, ADDRESS, FEE_COLLECTOR};
+use crate::common::MemState;
+use crate::params;
+use crate::solstorage::{array_data, map_address, offset, slot};
+use crate::staking::{
+    self,
+    dec::ONE,
+    storage::{Commission, StakingStore, Validator, ValidatorPower, STATUS_BONDED},
+};
+use alloy_primitives::{Address, B256, U256};
+use axion_engine::{Env, NativeState, SpecId};
+
+const A: Address = Address::repeat_byte(1);
+const B: Address = Address::repeat_byte(2);
+const DAO: Address = Address::repeat_byte(3);
+const PAYEE: Address = Address::repeat_byte(4);
+
+fn closing(epoch: u64, time: u64) -> Env {
+    Env {
+        chain_id: 1330,
+        spec: SpecId::AMSTERDAM,
+        number: 100 + epoch,
+        timestamp: 0,
+        time_nanos: time,
+        gas_limit: 30_000_000,
+        coinbase: FEE_COLLECTOR,
+        base_fee: U256::from(2),
+        prevrandao: B256::ZERO,
+        parent_hash: B256::ZERO,
+        epoch: Some(epoch),
+        closing_epoch: Some(epoch),
+    }
+}
+
+fn committee() -> MemState {
+    let mut state = MemState::default();
+    params::write_distribution(
+        &mut state,
+        &params::Distribution {
+            withdraw_addr_enabled: true,
+            dao_address: DAO,
+        },
+    )
+    .unwrap();
+    mint::write_release_schedule(
+        &mut state,
+        &[ReleasePeriod {
+            start_time: 0,
+            end_time: 10,
+            amount: U256::from(100),
+        }],
+        0,
+    )
+    .unwrap();
+    for operator in [A, B] {
+        StakingStore::new(&mut state).set_validator(
+            operator,
+            &Validator {
+                status: STATUS_BONDED,
+                consensus_pubkey: operator.into_word(),
+                tokens: U256::from(100),
+                delegator_shares: U256::from(100) * ONE,
+                ..Default::default()
+            },
+        );
+        DistributionStore::new(&mut state).initialize_validator(operator);
+    }
+    StakingStore::new(&mut state).set_last_validators(&[
+        ValidatorPower {
+            operator: A,
+            power: 3,
+        },
+        ValidatorPower {
+            operator: B,
+            power: 1,
+        },
+    ]);
+    state
+}
+
+#[test]
+fn base_fees_odd_tips_commission_and_dust_settle_once() {
+    let mut state = committee();
+    StakingStore::new(&mut state).set_commission(
+        A,
+        &Commission {
+            rate: ONE / U256::from(2),
+            ..Default::default()
+        },
+    );
+    state.add_balance(FEE_COLLECTOR, U256::from(141));
+    let env = closing(0, 8);
+    assert!(end_block(&mut state, &env, 50).unwrap().is_empty());
+    // 100 base + 20 of 41 tips + 1 wei of rounding. Minted 80.
+    assert_eq!(state.balance(DAO), U256::from(121));
+    assert_eq!(state.balance(FEE_COLLECTOR), U256::ZERO);
+    assert_eq!(state.balance(escrow()), U256::from(100));
+    let mut store = DistributionStore::new(&mut state);
+    assert_eq!(store.next_settlement_epoch(), 1);
+    assert_eq!(store.outstanding_rewards(A), U256::from(75));
+    assert_eq!(store.outstanding_rewards(B), U256::from(25));
+    assert_eq!(store.current_rewards(A).rewards, U256::from(38));
+    assert_eq!(
+        store.withdraw_validator_commission(A).unwrap(),
+        U256::from(37)
+    );
+    assert!(store.withdraw_validator_commission(A).is_err());
+    assert_eq!(state.balance(A), U256::from(37));
+    state.add_balance(FEE_COLLECTOR, U256::from(11));
+    assert!(end_block(&mut state, &env, 0).unwrap().is_empty());
+    assert_eq!(state.balance(FEE_COLLECTOR), U256::from(11));
+    assert_eq!(state.balance(escrow()), U256::from(63));
+}
+
+#[test]
+fn overflowing_a_mint_or_the_collector_fails_the_block() {
+    for tips in [U256::ZERO, U256::from(1)] {
+        let mut state = committee();
+        let mut schedule = vec![ReleasePeriod {
+            start_time: 0,
+            end_time: 1,
+            amount: U256::MAX,
+        }];
+        if tips.is_zero() {
+            schedule.push(ReleasePeriod {
+                start_time: 1,
+                end_time: 2,
+                amount: U256::from(1),
+            });
+        }
+        DistributionStore::new(&mut state).set_release_schedule(&schedule);
+        state.add_balance(FEE_COLLECTOR, tips);
+        let err = end_block(&mut state, &closing(0, 2), 0).unwrap_err();
+        assert!(err.to_string().contains("overflow"));
+        assert_eq!(state.balance(FEE_COLLECTOR), tips);
+        assert_eq!(state.balance(escrow()), U256::ZERO);
+        let mut store = DistributionStore::new(&mut state);
+        assert_eq!(store.mint_state(), MintState::default());
+        assert_eq!(store.next_settlement_epoch(), 0);
+    }
+}
+
+#[test]
+fn malformed_committee_rolls_back_mint_and_keeps_tips_but_pays_the_base_fee() {
+    let mut state = committee();
+    state.add_balance(FEE_COLLECTOR, U256::from(30));
+    state.set_storage(staking::ADDRESS, slot(0), U256::from(1_000));
+    let failures = end_block(&mut state, &closing(3, 4), 5).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("epoch 3 not settled"));
+    assert_eq!(state.balance(DAO), U256::from(10));
+    assert_eq!(state.balance(FEE_COLLECTOR), U256::from(20));
+    let mut store = DistributionStore::new(&mut state);
+    assert_eq!(store.mint_state(), MintState::default());
+    assert_eq!(store.next_settlement_epoch(), 3);
+    state.set_storage(staking::ADDRESS, slot(0), U256::from(2));
+    assert!(end_block(&mut state, &closing(4, 10), 0)
+        .unwrap()
+        .is_empty());
+    assert_eq!(state.balance(escrow()), U256::from(109));
+    assert_eq!(state.balance(DAO), U256::from(21));
+    assert_eq!(
+        DistributionStore::new(&mut state).next_settlement_epoch(),
+        5
+    );
+}
+
+#[test]
+fn corrupt_schedule_and_missing_records_degrade_independently() {
+    let mut state = committee();
+    state.add_balance(FEE_COLLECTOR, U256::from(80));
+    state.set_storage(ADDRESS, slot(10), (U256::from(1) << 200) + U256::from(1));
+    DistributionStore::new(&mut state).delete_current_rewards(B);
+    let failures = end_block(&mut state, &closing(0, 5), 0).unwrap();
+    assert_eq!(failures.len(), 2);
+    assert!(failures[0].contains("nothing minted"));
+    assert!(failures[1].contains("validator has no distribution records"));
+    assert_eq!(state.balance(escrow()), U256::from(30));
+    assert_eq!(state.balance(DAO), U256::from(50));
+    assert_eq!(
+        DistributionStore::new(&mut state).mint_state(),
+        MintState::default()
+    );
+}
+
+#[test]
+fn slash_lowers_only_later_rewards_and_withdrawal_releases_the_old_reference() {
+    let mut state = committee();
+    StakingStore::new(&mut state).set_delegation(B, A, U256::from(60) * ONE);
+    state.add_balance(escrow(), U256::from(100));
+    let mut store = DistributionStore::new(&mut state);
+    store
+        .increment_validator_period(A, U256::from(100))
+        .unwrap();
+    store.initialize_delegation(1, A, B).unwrap();
+    store.allocate(A, U256::from(50), U256::ZERO).unwrap();
+    let period = store
+        .increment_validator_period(A, U256::from(100))
+        .unwrap();
+    // The slash event retains a reference to this period.
+    let mut rewards = store.historical_rewards(A, period);
+    rewards.reference_count += 1;
+    store.set_historical_rewards(A, period, rewards);
+    store
+        .append_slash_event(
+            A,
+            SlashEvent {
+                height: 2,
+                validator_period: period,
+                fraction: ONE / U256::from(2),
+            },
+        )
+        .unwrap();
+    store.allocate(A, U256::from(50), U256::ZERO).unwrap();
+    let before = state.storage.clone();
+    let mut store = DistributionStore::new(&mut state);
+    assert_eq!(store.pending_rewards(3, A, B).unwrap(), U256::from(45));
+    assert_eq!(state.storage, before);
+    let mut store = DistributionStore::new(&mut state);
+    store.set_withdraw_address(B, PAYEE);
+    assert_eq!(
+        store.withdraw_delegation_rewards(3, A, B).unwrap(),
+        U256::from(45)
+    );
+    assert_eq!(store.historical_rewards(A, 1), HistoricalRewards::default());
+    assert_eq!(store.historical_rewards(A, period).reference_count, 1);
+    assert_eq!(store.starting_info(A, B), StartingInfo::default());
+    assert_eq!(store.outstanding_rewards(A), U256::from(55));
+    assert_eq!(state.balance(PAYEE), U256::from(45));
+}
+
+#[test]
+fn packed_epoch_and_slash_stride_match_the_solidity_layout() {
+    let mut state = MemState::default();
+    let mut store = DistributionStore::new(&mut state);
+    store.set_next_settlement_epoch(7);
+    store.set_epoch_dao(DAO);
+    let slash = SlashEvent {
+        height: 9,
+        validator_period: 10,
+        fraction: ONE,
+    };
+    store.append_slash_event(A, SlashEvent::default()).unwrap();
+    store.append_slash_event(A, slash).unwrap();
+    let base = array_data(map_address(slot(8), A));
+    assert_eq!(
+        state.storage(ADDRESS, slot(9)),
+        U256::from_be_slice(DAO.as_slice()) + (U256::from(7) << 160)
+    );
+    assert_eq!(
+        state.storage(ADDRESS, offset(base, 10)),
+        U256::from(9) + (U256::from(10) << 64)
+    );
+    assert_eq!(state.storage(ADDRESS, offset(base, 11)), ONE);
+    let mut store = DistributionStore::new(&mut state);
+    assert_eq!(store.slash_event(A, 1), slash);
+    store.delete_slash_events(A).unwrap();
+    assert_eq!(state.storage(ADDRESS, offset(base, 11)), U256::ZERO);
+}
+
+#[test]
+fn distribution_waits_for_genesis_and_snapshots_dao_through_close() {
+    let mut empty = MemState::default();
+    empty.add_balance(FEE_COLLECTOR, U256::from(10));
+    assert!(end_block(&mut empty, &closing(0, 0), 5).unwrap().is_empty());
+    assert!(empty.storage.is_empty());
+    assert_eq!(empty.balance(FEE_COLLECTOR), U256::from(10));
+
+    let mut state = committee();
+    let mut block = closing(0, 0);
+    block.closing_epoch = None;
+    assert!(end_block(&mut state, &block, 0).unwrap().is_empty());
+    params::apply(
+        &mut state,
+        &[params::Change {
+            subspace: b"distribution".to_vec(),
+            key: b"daoaddress".to_vec(),
+            value: PAYEE.into_word().to_vec(),
+        }],
+    )
+    .unwrap();
+    state.add_balance(FEE_COLLECTOR, U256::from(10));
+    assert!(end_block(&mut state, &closing(0, 0), 1).unwrap().is_empty());
+    assert_eq!(state.balance(DAO), U256::from(6));
+    assert_eq!(state.balance(PAYEE), U256::ZERO);
+    state.add_balance(FEE_COLLECTOR, U256::from(8));
+    assert!(end_block(&mut state, &closing(1, 0), 4).unwrap().is_empty());
+    assert_eq!(state.balance(PAYEE), U256::from(8));
+}
+
+#[test]
+fn power_split_and_commission_use_wide_intermediates() {
+    let mut state = committee();
+    StakingStore::new(&mut state).set_commission(
+        A,
+        &Commission {
+            rate: ONE,
+            ..Default::default()
+        },
+    );
+    state.add_balance(FEE_COLLECTOR, U256::MAX);
+    assert!(end_block(&mut state, &closing(0, 0), 0).unwrap().is_empty());
+    let quarter = U256::from(1) << 253;
+    let mut store = DistributionStore::new(&mut state);
+    assert_eq!(store.accumulated_commission(A), quarter * U256::from(3));
+    assert_eq!(store.current_rewards(B).rewards, quarter);
+    assert_eq!(state.balance(escrow()), quarter * U256::from(4));
+    assert_eq!(state.balance(DAO), U256::MAX >> 1);
+}

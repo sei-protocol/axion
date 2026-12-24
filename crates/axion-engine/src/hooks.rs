@@ -41,6 +41,7 @@ pub fn end_block(
     state: &dyn PreState,
     natives: &dyn Natives,
     charges: &[(Address, U256)],
+    gas_used: u64,
 ) -> Result<Changes, EngineError> {
     hook(env, state, natives, false, |natives, state| {
         for &(payer, charge) in charges {
@@ -49,7 +50,7 @@ pub fn end_block(
                 state.add_balance(env.coinbase, paid);
             }
         }
-        natives.end_block(env, state)
+        natives.end_block(env, state, gas_used)
     })
 }
 

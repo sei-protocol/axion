@@ -153,7 +153,7 @@ impl Method {
 pub fn required_gas(input: &[u8]) -> u64 {
     let bytes = input.len().saturating_sub(4) as u64;
     match method(input) {
-        // The deferred-only selector keeps its legacy unknown-method price.
+        // The opt-in selector keeps its legacy unknown-method price.
         // Storage reads are metered separately.
         None | Some(Method::ExitedRewardValidators) => 3_000,
         Some(m) if m.constant() => 1_000 + 3 * bytes,
@@ -163,14 +163,19 @@ pub fn required_gas(input: &[u8]) -> u64 {
 
 /// Runs a distribution call in the caller's normal EVM snapshot.
 pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-    let deferred = DistributionStore::new(state).settlement_offset().is_some();
-    run_with_settlement(call, state, deferred)
+    let mut store = DistributionStore::new(state);
+    let deferred = store.settlement_offset().is_some();
+    let paged_exits = deferred
+        && matches!(method(call.input), Some(Method::ExitedRewardValidators))
+        && store.production_window().is_some();
+    run_with_settlement(call, state, deferred, paged_exits)
 }
 
 pub(crate) fn run_with_settlement(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
     deferred: bool,
+    paged_exits: bool,
 ) -> NativeOutcome {
     use NativeOutcome::{Halt, Return, Revert};
     if call.delegate_call || call.call_code {
@@ -180,7 +185,7 @@ pub(crate) fn run_with_settlement(
         return Halt("distribution's params are not written".into());
     }
     let Some(m) =
-        method(call.input).filter(|m| deferred || !matches!(m, Method::ExitedRewardValidators))
+        method(call.input).filter(|m| paged_exits || !matches!(m, Method::ExitedRewardValidators))
     else {
         return Halt("unknown distribution method".into());
     };

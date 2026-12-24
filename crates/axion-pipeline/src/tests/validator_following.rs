@@ -7,10 +7,15 @@ use axion_storage::history::tests::road;
 
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
+    check_decoded_roads(false).await;
+    check_decoded_roads(true).await;
+}
+
+async fn check_decoded_roads(idle: bool) {
     use axion_gov::{distribution, params, Governance};
     use axion_p2p::secret::SecretConnection;
     let mut v = Validators::new(1);
-    v.start(0).await;
+    v.start_member_nodes(0, Some(1), !idle).await;
     let key = axion_p2p::ed25519::public(&v.seeds[0]);
     let (x, y) = tokio::io::duplex(1 << 20);
     let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
@@ -41,7 +46,7 @@ async fn decodes_roads_while_fetching_ahead() {
             release_schedule: vec![],
             track_collected_fees: true,
             settlement_offset: Some(0),
-            production_window: Some(2),
+            production_window: Some(1),
         });
     network.governance = Some(Arc::new(gov));
     let decoder = tokio::spawn(decode_roads(
@@ -53,24 +58,35 @@ async fn decodes_roads_while_fetching_ahead() {
         saved_rows,
         roads_tx,
     ));
+    let mut ordinary_advance = false;
     for want in 1..=4 {
-        let (decoded, proof, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let (decoded, proof, created, _) =
+            tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         assert_eq!(decoded.block().height, want);
-        // Even roads carry snapshot proofs. The same producer metadata
-        // must reach execution on ordinary roads, even if decoding drops
-        // every transaction in the synthetic validator's payload.
+        // This validator timestamps every sealed block, including idle
+        // blocks. Count those independently of the decoded transactions
+        // and the producer list, even on roads without a snapshot proof.
+        assert_eq!(proof.is_some(), want % 2 == 0);
+        if idle {
+            assert!(decoded.block().txs.is_empty());
+        }
         let producers = decoded.producers().unwrap();
         if let Some((_, blocks)) = proof {
-            assert_eq!(producers.len(), usize::from(!blocks.is_empty()));
+            assert_eq!(created.len(), blocks.len());
+        } else if !created.is_empty() {
+            ordinary_advance = true;
         }
-        if !decoded.block().txs.is_empty() || !producers.is_empty() {
+        if created.is_empty() {
+            assert!(producers.is_empty());
+        } else {
             assert_eq!(producers, [key]);
         }
     }
+    assert!(ordinary_advance);
     drop(roads_rx);
     tokio::time::timeout(Duration::from_secs(5), decoder)
         .await
@@ -377,10 +393,15 @@ impl Validators {
     /// from what it saved, votes again for the roads that needs, and
     /// runs them under load.
     async fn start(&mut self, run: usize) {
+        self.start_member_nodes(run, None, true).await;
+    }
+
+    async fn start_member_nodes(&mut self, run: usize, window: Option<u64>, load: bool) {
         for (i, seed) in self.seeds.iter().enumerate() {
             let dir = self.dir(i).join(format!("validator-{run}"));
             let config = member_config(*seed, dir, &self.epochs, self.genesis);
-            let node = axion_validator::node::Node::open(config).unwrap();
+            let node =
+                axion_validator::node::Node::open_with_production_window(config, window).unwrap();
             let store = RedbStore::open(&self.dir(i), Retention::ALL).unwrap();
             let mut chain = chain();
             chain.epochs = self.epochs.clone();
@@ -406,7 +427,9 @@ impl Validators {
                 .push(tokio::spawn(async move { drop(n.run().await) }));
             self.tasks.push(execute(node.clone(), chain.clone()));
         }
-        self.tasks.push(feed(self.nodes[0].clone()));
+        if load {
+            self.tasks.push(feed(self.nodes[0].clone()));
+        }
     }
 
     /// Kills every validator, leaving on disk what its log thread wrote,

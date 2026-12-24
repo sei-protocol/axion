@@ -80,10 +80,17 @@ fn deferred_contracts() -> Governance {
     gov
 }
 
+fn production_contracts() -> Governance {
+    let mut gov = deferred_contracts();
+    gov.distribution.as_mut().unwrap().production_window = Some(2);
+    gov
+}
+
 struct Chain {
     contracts: Governance,
     state: MemState,
     env: Env,
+    road_in_epoch: u64,
 }
 
 fn request<'a>(env: &'a Env, caller: Address, input: &'a [u8]) -> NativeCall<'a> {
@@ -119,6 +126,7 @@ impl Chain {
         let mut chain = Self {
             contracts,
             state: MemState::metered(),
+            road_in_epoch: 0,
             env: Env {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
@@ -158,6 +166,28 @@ impl Chain {
             tips: self.contracts.needs_tip_total().then_some(tips),
         };
         self.env.closing_epoch = closing;
+        if self
+            .contracts
+            .distribution
+            .as_ref()
+            .unwrap()
+            .production_window
+            .is_some()
+        {
+            distribution::Production {
+                road_in_epoch: self.road_in_epoch,
+                committee: (self.road_in_epoch == 0)
+                    .then(|| vec![VAL1.into_word().0, VAL2.into_word().0]),
+                producers: &[],
+            }
+            .record(&mut self.state, &self.env)
+            .unwrap();
+            self.road_in_epoch = if closing.is_some() {
+                0
+            } else {
+                self.road_in_epoch + 1
+            };
+        }
         self.contracts
             .end_block(&self.env, &mut self.state, fees)
             .unwrap();
@@ -194,7 +224,9 @@ impl Chain {
         data.extend((ALICE, Bytes::copy_from_slice(key)).abi_encode_params());
         let mut call = request(&self.env, Address::ZERO, &data);
         call.read_only = true;
-        self.contracts.run(&call, &mut self.state)
+        let result = self.contracts.run(&call, &mut self.state);
+        assert_eq!(distribution::run(&call, &mut self.state.clone()), result);
+        result
     }
 
     fn delegate(&mut self, validator: Address, amount: u64) {
@@ -213,8 +245,8 @@ impl Chain {
 
     // Two roads per epoch. The second road settles the preceding epoch
     // before transactions and applies this epoch's changes at its end.
-    fn with_alice() -> Self {
-        let mut h = Self::start(deferred_contracts());
+    fn with_alice(contracts: Governance) -> Self {
+        let mut h = Self::start(contracts);
         h.delegate(VAL1, 100);
         h.advance(Some(0));
         h.advance(None);
@@ -299,7 +331,11 @@ fn deferred_withdrawal_cannot_spend_commission_or_discard_a_shortfall() {
 
 #[test]
 fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
-    let mut h = Chain::with_alice();
+    check_exiting_owner(Chain::with_alice(deferred_contracts()), false);
+    check_exiting_owner(Chain::with_alice(production_contracts()), true);
+}
+
+fn check_exiting_owner(mut h: Chain, paged_exits: bool) {
     let payee = Address::repeat_byte(0x77);
     assert_eq!(h.call(ALICE, SET, payee), output(true));
     // All four changes take effect after epoch 3. Alice owned the entire
@@ -346,10 +382,14 @@ fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
         output(true)
     );
     assert_eq!(direct.balance(payee), sei(100));
-    assert_eq!(
-        h.exits(&[]),
-        Return((vec![VAL1], Bytes::new()).abi_encode_params().into())
-    );
+    let exits = |operators: Vec<Address>| {
+        if paged_exits {
+            Return((operators, Bytes::new()).abi_encode_params().into())
+        } else {
+            Halt("unknown distribution method".into())
+        }
+    };
+    assert_eq!(h.exits(&[]), exits(vec![VAL1]));
     for _ in 0..2 {
         assert_eq!(
             h.query("rewards(address)", ALICE),
@@ -364,14 +404,7 @@ fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
     assert_eq!(h.state.balance(payee), sei(100));
     assert_eq!(h.state.balance(ALICE), U256::ZERO);
     assert_eq!(h.query(OUTSTANDING, VAL1), output(sei(100)));
-    assert_eq!(
-        h.exits(&[]),
-        Return(
-            (Vec::<Address>::new(), Bytes::new())
-                .abi_encode_params()
-                .into()
-        )
-    );
+    assert_eq!(h.exits(&[]), exits(vec![]));
     assert_eq!(
         h.query("rewards(address)", ALICE),
         output((Vec::<(Address, U256)>::new(), U256::ZERO))
@@ -400,7 +433,7 @@ fn exited_operators_page_over_checkpoints_even_when_a_whole_page_is_live() {
         legacy.exits(&[]),
         Halt("unknown distribution method".into())
     );
-    let mut h = Chain::start(deferred_contracts());
+    let mut h = Chain::start(production_contracts());
     let set = Set {
         base: map_address(slot(22), ALICE),
     };
@@ -438,7 +471,7 @@ fn exited_operators_page_over_checkpoints_even_when_a_whole_page_is_live() {
 
 #[test]
 fn deferred_redelegation_moves_only_future_earnings_to_the_destination() {
-    let mut h = Chain::with_alice();
+    let mut h = Chain::with_alice(deferred_contracts());
     assert_eq!(h.call(ALICE, SET, CAROL), output(true));
     h.stage(
         ALICE,

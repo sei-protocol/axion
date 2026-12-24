@@ -172,8 +172,10 @@ is collected, any dust from rounding those individual F1 claims goes to
 that epoch's DAO. New entrants cannot delay the transfer. Staking's
 projected committee updates never pay rewards.
 
-For large exit histories, the deferred distribution precompile exposes
-`exitedRewardValidators(address,bytes)`, returning `(address[],bytes)`.
+On networks with `production_window` set at genesis, the distribution
+precompile exposes `exitedRewardValidators(address,bytes)`, returning
+`(address[],bytes)`. Older deferred networks still treat this selector
+as unknown so replay preserves their original behaviour.
 Start with an empty key. Each page scans at most 100 checkpoints, omitting
 live delegations. Pass the returned key back unchanged until it is empty,
 even if a page contains no operators. As with staking, mutations can reorder

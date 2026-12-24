@@ -132,7 +132,14 @@ impl Natives for Governance {
                 self.distribution.is_some(),
             ),
             distribution::ADDRESS if self.distribution.is_some() => {
-                distribution::run_with_settlement(call, state, deferred)
+                // Older deferred chains must still halt on the new selector.
+                // Read the genesis flag without adding a metered storage read.
+                let paged_exits = deferred
+                    && self
+                        .distribution
+                        .as_ref()
+                        .is_some_and(|d| d.production_window.is_some());
+                distribution::run_with_settlement(call, state, deferred, paged_exits)
             }
             _ => NativeOutcome::Halt("unknown governance contract".into()),
         }

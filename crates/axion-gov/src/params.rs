@@ -1,4 +1,4 @@
-//! sei-chain's params contract at `0x1013`: gov's, staking's and the EVM's parameters,
+//! sei-chain's params contract at `0x1013`: governance, staking, EVM and distribution parameters,
 //! read by flat key and changed only by passed proposals.
 
 use alloy_primitives::{address, Address, U256};
@@ -32,12 +32,14 @@ pub enum Kind {
     Int,
     Uint32,
     Bool,
+    Address,
 }
 
 impl Kind {
     pub fn sol_type(self) -> &'static str {
         match self {
             Kind::Bool => "bool",
+            Kind::Address => "address",
             Kind::Uint32 => "uint32",
             Kind::Duration => "uint64",
             Kind::Dec | Kind::Coins | Kind::Int => "uint256",
@@ -47,6 +49,7 @@ impl Kind {
     fn bits(self) -> usize {
         match self {
             Kind::Bool => 1,
+            Kind::Address => 160,
             Kind::Uint32 => 32,
             Kind::Duration => 64,
             Kind::Dec | Kind::Coins | Kind::Int => 256,
@@ -173,7 +176,20 @@ pub static EVM: Subspace = Subspace {
     check: |v| Evm::from_values(v).validate(),
 };
 
-static SUBSPACES: [&Subspace; 3] = [&GOV, &STAKING, &EVM];
+const WITHDRAW_ADDR_ENABLED: &str = "withdrawaddrenabled";
+const DAO_ADDRESS: &str = "daoaddress";
+
+pub static DISTRIBUTION: Subspace = Subspace {
+    name: "distribution",
+    slot: 37,
+    params: &[
+        param(WITHDRAW_ADDR_ENABLED, Kind::Bool, 0, 0),
+        param(DAO_ADDRESS, Kind::Address, 0, 1),
+    ],
+    check: |v| Distribution::from_values(v).validate(),
+};
+
+static SUBSPACES: [&Subspace; 4] = [&GOV, &STAKING, &EVM, &DISTRIBUTION];
 
 /// The number of params across every subspace.
 pub fn key_count() -> usize {
@@ -315,6 +331,10 @@ fn plan(state: &mut dyn NativeState, changes: &[Change]) -> Result<Vec<Update>, 
         {
             Some(at) => at,
             None => {
+                // Only genesis may start distribution, never a governance change.
+                if std::ptr::eq(update.subspace, &DISTRIBUTION) && !has_distribution(store.state) {
+                    return Err("param subspace's params are not written: distribution".into());
+                }
                 working.push((update.subspace, update.subspace.read(&mut store)));
                 working.len() - 1
             }
@@ -563,6 +583,56 @@ pub fn write_staking(state: &mut dyn NativeState, staking: &Staking) -> Result<(
     let mut store = store(state);
     for (p, value) in STAKING.params.iter().zip(values) {
         STAKING.set(&mut store, p, value);
+    }
+    Ok(())
+}
+
+/// Distribution's two parameters are packed in the same Solidity slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Distribution {
+    pub withdraw_addr_enabled: bool,
+    pub dao_address: Address,
+}
+
+impl Distribution {
+    fn from_values(values: &Values) -> Self {
+        Self {
+            withdraw_addr_enabled: !values[0].is_zero(),
+            dao_address: Address::from_word(values[1].into()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.dao_address.is_zero() {
+            return Err(format!("{DAO_ADDRESS} must not be the zero address"));
+        }
+        Ok(())
+    }
+}
+
+pub fn read_distribution(state: &mut dyn NativeState) -> Distribution {
+    Distribution::from_values(&DISTRIBUTION.read(&mut store(state)))
+}
+
+pub fn has_distribution(state: &mut dyn NativeState) -> bool {
+    let p = &DISTRIBUTION.params[DISTRIBUTION
+        .index(DAO_ADDRESS.as_bytes())
+        .expect("declared")];
+    !DISTRIBUTION.get(&mut store(state), p).is_zero()
+}
+
+pub fn write_distribution(state: &mut dyn NativeState, d: &Distribution) -> Result<(), String> {
+    if has_distribution(state) {
+        return Err("distribution's params are already written".into());
+    }
+    d.validate()?;
+    let mut store = store(state);
+    let values = [
+        U256::from(u8::from(d.withdraw_addr_enabled)),
+        U256::from_be_slice(d.dao_address.as_slice()),
+    ];
+    for (p, value) in DISTRIBUTION.params.iter().zip(values) {
+        DISTRIBUTION.set(&mut store, p, value);
     }
     Ok(())
 }

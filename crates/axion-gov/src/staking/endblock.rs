@@ -38,10 +38,19 @@ const ERR_REDELEGATION_COUNTED: &str = "redelegation entry was not counted";
 /// unbonding and redelegation entries whose time has come, and returns what
 /// failed. Before staking's params are written it does nothing.
 pub fn end_block(state: &mut dyn NativeState, block: Block) -> Vec<String> {
+    end_block_with_distribution(state, block, false).expect("no staking hooks installed")
+}
+
+/// Preserve any hook failure even if the staking operation itself is dropped.
+pub(crate) fn end_block_with_distribution(
+    state: &mut dyn NativeState,
+    block: Block,
+    distribution: bool,
+) -> Result<Vec<String>, String> {
     if !params::has_staking(state) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut st = StakingStore::new(state);
+    let mut st = StakingStore::with_distribution(state, distribution);
     let mut failures = Vec::new();
     if let Some(epoch) = block.closing_epoch {
         close_epoch(block, &mut st, epoch, &mut failures);
@@ -73,7 +82,10 @@ pub fn end_block(state: &mut dyn NativeState, block: Block) -> Vec<String> {
         |st, e, _| complete_redelegation(st, e),
         None::<Fail>,
     );
-    failures
+    match st.hooks.first_error {
+        Some(err) => Err(err),
+        None => Ok(failures),
+    }
 }
 
 /// Applies the operations staged for the epoch that ends, updates the bonded
@@ -301,9 +313,12 @@ fn projected_bonded_set(
     params: &params::Staking,
 ) -> Result<Vec<BondedValidator>, String> {
     let snap = st.s.state.snapshot();
-    apply_staged(block, st, params, u64::MAX, &mut Vec::new());
-    let _ = update_bonded_set(block, st, params);
-    let set = bonded_validators(st);
+    // The projection does not change real delegations. Never pay rewards
+    // or record hook failures while previewing the next committee.
+    let mut projection = StakingStore::new(st.s.state);
+    apply_staged(block, &mut projection, params, u64::MAX, &mut Vec::new());
+    let _ = update_bonded_set(block, &mut projection, params);
+    let set = bonded_validators(&mut projection);
     st.s.state.revert_to(snap);
     set
 }

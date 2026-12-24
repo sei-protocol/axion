@@ -60,7 +60,7 @@ impl Natives for Counter {
         Ok(())
     }
 
-    fn end_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+    fn end_block(&self, _: &Env, state: &mut dyn NativeState, _: u64) -> Result<(), HookError> {
         let count = state.storage(COUNTER, U256::ZERO);
         state.set_storage(COUNTER, U256::from(1), count);
         Ok(())
@@ -389,6 +389,79 @@ fn block_hooks_run_without_native_addresses() {
         U256::from_be_slice(&row.1[row.1.len() - 32..]),
         U256::from(5)
     );
+}
+
+#[test]
+fn repeated_native_payouts_preserve_the_cold_escrows_starting_balance() {
+    const ESCROW: Address = Address::repeat_byte(0xe5);
+    struct Pay;
+    impl Natives for Pay {
+        fn addresses(&self) -> &[Address] {
+            &[COUNTER]
+        }
+        fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+            REQUIRED
+        }
+        fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+            // The caller is warm. Each distribution withdrawal reads and
+            // debits the same cold escrow, even when batched in one call.
+            for amount in [U256::from(3), U256::from(5)] {
+                assert!(state.balance(ESCROW) >= amount);
+                assert!(state.sub_balance(ESCROW, amount));
+                state.add_balance(call.caller, amount);
+            }
+            if call.input == [0xff] {
+                return NativeOutcome::Revert(Bytes::new());
+            }
+            NativeOutcome::Return(Bytes::new())
+        }
+    }
+
+    let (mut initial, mut block) = case();
+    // Sender 2 makes three calls, reverting the middle one.
+    block.txs = block.txs[3..6].to_vec();
+    initial
+        .apply(
+            0,
+            &[flat::Write {
+                key: balance_key(ESCROW.as_ref()).to_vec(),
+                value: Some(U256::from(20).to_be_bytes::<32>().to_vec()),
+            }],
+        )
+        .unwrap();
+    let sender = address(&SigningKey::from_slice(&[2; 32]).unwrap());
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
+    };
+    let run = |engine: &dyn Engine| {
+        let mut state = initial.clone();
+        let out = execute_block_over(engine, &Pay, &mut state, &|_| None, &block, &chain).unwrap();
+        assert_eq!(
+            out.receipts.iter().map(|r| r.status).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert_eq!(state.balance(ESCROW.as_ref()).unwrap(), U256::from(4));
+        assert_eq!(
+            state.balance(&sender).unwrap(),
+            initial.balance(&sender).unwrap() + U256::from(16) - U256::from(7 * out.gas_used)
+        );
+        out
+    };
+    let expected = run(&Sequential);
+    assert_eq!(run(&axion_engine::Evm2Sequential), expected);
+    for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+        assert_eq!(
+            run(&BlockStm {
+                workers: NonZeroUsize::new(2).unwrap(),
+                min_txs: 2,
+                min_gas: 0,
+                interpreter
+            }),
+            expected
+        );
+    }
 }
 
 #[test]

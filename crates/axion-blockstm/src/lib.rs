@@ -454,7 +454,8 @@ impl Block<'_> {
             false,
         );
         let result = handler.run(evm);
-        let state = evm.finalize();
+        let mut state = evm.finalize();
+        evm.precompiles.restore_originals(&mut state);
         let reads = std::mem::take(&mut evm.ctx.journaled_state.db_mut().reads);
         match result {
             Ok(result) => {

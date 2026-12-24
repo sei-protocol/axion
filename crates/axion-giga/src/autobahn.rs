@@ -203,8 +203,13 @@ impl Natives for Genesis<'_> {
         self.natives.begin_block(env, state)
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.natives.end_block(env, state)
+    fn end_block(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        gas_used: u64,
+    ) -> Result<(), HookError> {
+        self.natives.end_block(env, state, gas_used)
     }
 }
 

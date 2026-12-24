@@ -157,8 +157,13 @@ impl Natives for Registry<'_> {
         self.inner.begin_block(env, state)
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.inner.end_block(env, state)
+    fn end_block(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        gas_used: u64,
+    ) -> Result<(), HookError> {
+        self.inner.end_block(env, state, gas_used)
     }
 }
 

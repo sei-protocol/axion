@@ -6,6 +6,7 @@ use axion_engine::NativeState;
 
 use super::dec::{self, Wide};
 use super::{consensus_power, ADDRESS};
+use crate::distribution::hooks::Hooks;
 use crate::params::{self, MAX_BONDED_VALIDATORS};
 use crate::solstorage::{
     address_key, array_data, map_address, map_u64, map_word, offset, slot, InvalidString, Set,
@@ -307,6 +308,7 @@ pub struct UnbondingEntry {
 /// The staking contract's storage.
 pub struct StakingStore<'s> {
     pub s: Store<'s>,
+    pub(super) hooks: Hooks,
 }
 
 pub(super) fn validator_base(op: Address) -> U256 {
@@ -346,7 +348,12 @@ fn receiving_slot(dst: Address, delegator: Address) -> U256 {
 
 impl<'s> StakingStore<'s> {
     pub fn new(state: &'s mut dyn NativeState) -> Self {
+        Self::with_distribution(state, false)
+    }
+
+    pub(super) fn with_distribution(state: &'s mut dyn NativeState, enabled: bool) -> Self {
         Self {
+            hooks: Hooks::new(enabled),
             s: Store {
                 state,
                 address: ADDRESS,

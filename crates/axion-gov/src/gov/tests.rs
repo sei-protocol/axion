@@ -1,10 +1,7 @@
-#[path = "../../tests/common/mod.rs"]
-mod common;
-
+use crate::common::MemState;
 use alloy_primitives::{hex, Address, B256, U256};
 use alloy_sol_types::SolValue;
 use axion_engine::{Env, NativeCall, NativeOutcome, NativeState, SpecId};
-use common::MemState;
 use revm::{
     context::{Context, TxEnv},
     database::{CacheDB, EmptyDB},
@@ -432,9 +429,11 @@ fn a_proposal_holds_one_change_per_declared_param() {
             (b"t".to_vec(), b"d".to_vec(), false, vec![change; n]).abi_encode_params(),
         )
     };
-    let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains("too many param changes: max 20"));
-    assert!(!too_many(chain.call(voter(0), E18, &submit(20))));
-    assert!(too_many(chain.call(voter(0), E18, &submit(21))));
+    let max = params::key_count();
+    assert_eq!(max, 22);
+    let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains(&format!("too many param changes: max {max}")));
+    assert!(!too_many(chain.call(voter(0), E18, &submit(max))));
+    assert!(too_many(chain.call(voter(0), E18, &submit(max + 1))));
 }
 
 #[test]

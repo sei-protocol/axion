@@ -861,3 +861,150 @@ fn needs_the_upgrade_it_has_no_handler_for() {
     let upgraded = governed(&with_name("v9.9"));
     execute(&Sequential, &mut state, &upgraded, &tip, halted).expect("upgraded");
 }
+
+/// A signed, reverting creation still pays fees. An unfunded sender pays
+/// nothing. The self-delegator can withdraw the pot on the next road.
+#[test]
+fn distribution_across_an_epoch_matches_on_all_engines() {
+    use alloy_primitives::{Address, B256};
+    use axion_gov::{abi::Token, distribution, params, staking};
+
+    let operator = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
+    let dao = Address::repeat_byte(0xd0);
+    let sei = staking::POWER_REDUCTION;
+    let key = axion_crypto::ed25519_pubkey_from_seed(&[1; 32]);
+    let mut network = governed(crate::governance::RELEASE_NAMES);
+    let gov = Arc::try_unwrap(network.governance.take().unwrap()).unwrap();
+    let gov = gov
+        .with_staking(staking::Genesis {
+            params: staking::default_params(),
+            validators: vec![staking::GenesisValidator {
+                operator,
+                consensus_pubkey: B256::from(key),
+                self_delegation: sei,
+                min_self_delegation: sei,
+            }],
+        })
+        .with_distribution(distribution::Genesis {
+            params: params::Distribution {
+                dao_address: dao,
+                withdraw_addr_enabled: true,
+            },
+            release_schedule: vec![distribution::ReleasePeriod {
+                start_time: test_block(1, vec![]).time_nanos,
+                end_time: test_block(3, vec![]).time_nanos,
+                amount: sei,
+            }],
+        });
+    network.governance = Some(Arc::new(gov));
+    network.initial_height = Some(1);
+    network.missing_account_balance = None;
+    network.alloc = Some(Arc::new(Alloc::from_balances(
+        1,
+        [(operator, sei * U256::from(3))],
+    )));
+    network.epochs = Some(Arc::new(EpochParams {
+        first_road: 1,
+        params: crate::epochs::ConsensusParams {
+            epoch_length: 3,
+            ..Default::default()
+        },
+        weights: vec![(key, 1)],
+    }));
+    let reverting = TxLegacy {
+        chain_id: Some(713_715),
+        nonce: 1,
+        gas_price: 1_000_000_001,
+        gas_limit: 100_000,
+        to: TxKind::Create,
+        value: U256::ZERO,
+        input: hex!("60006000fd").into(),
+    };
+    let signature = sign(&reverting, 1);
+    let mut raw = Vec::new();
+    TxEnvelope::Legacy(reverting.into_signed(signature)).encode_2718(&mut raw);
+    let claim = gov_call(
+        "withdrawDelegationRewards(address)",
+        &[Token::Uint(operator.into_word().into())],
+    );
+    let blocks = [
+        test_block(1, vec![legacy_transfer(0), legacy_transfer_from(2, 0)]),
+        test_block(2, vec![raw]),
+        test_block(3, vec![]),
+        test_block(
+            4,
+            vec![legacy(
+                2,
+                TxKind::Call(distribution::ADDRESS),
+                1_000_000,
+                0,
+                &claim,
+            )],
+        ),
+    ];
+    let run = |engine: &dyn Engine| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut hashes = Vec::new();
+        let mut tips = U256::ZERO;
+        let mut base = U256::ZERO;
+        let mut before_claim = U256::ZERO;
+        for block in blocks.clone() {
+            let height = block.height;
+            let result = execute(engine, &mut state, &network, &tip, block).unwrap();
+            tip = result.tip;
+            hashes.push(tip);
+            let used = U256::from(result.output.gas_used);
+            base += used * U256::from(1_000_000_000);
+            let balance = |a: Address| state.balance(&a.into_array()).unwrap();
+            let escrow = balance(distribution::escrow());
+            let collector = balance(distribution::FEE_COLLECTOR);
+            match height {
+                1 => {
+                    assert_eq!(used, U256::from(21000));
+                    assert_eq!(collector, U256::ZERO);
+                    assert_eq!(balance(dao), base);
+                }
+                2 => {
+                    assert!(!result.output.receipts[0].status);
+                    assert!(used > U256::ZERO);
+                    tips = used;
+                    assert_eq!(collector, tips);
+                    assert_eq!(balance(dao), base);
+                    assert_eq!(escrow, U256::ZERO);
+                }
+                3 => {
+                    assert_eq!(collector, U256::ZERO);
+                    assert_eq!(balance(dao), base + (tips >> 1));
+                    assert_eq!(escrow, sei + tips - (tips >> 1));
+                    before_claim = balance(operator);
+                }
+                4 => {
+                    assert!(result.output.receipts[0].status);
+                    assert_eq!(balance(dao), base + (tips >> 1));
+                    assert_eq!(
+                        balance(operator),
+                        before_claim + sei + tips - (tips >> 1) - used * U256::from(1_000_000_000)
+                    );
+                    assert_eq!(escrow, U256::ZERO);
+                }
+                _ => unreachable!(),
+            }
+        }
+        hashes
+    };
+    let expected = run(&Sequential);
+    assert_eq!(run(&axion_engine::Evm2Sequential), expected);
+    let stm = BlockStm {
+        min_txs: 0,
+        min_gas: 0,
+        ..BlockStm::default()
+    };
+    assert_eq!(run(&stm), expected);
+    assert_eq!(
+        run(&BlockStm {
+            interpreter: Interpreter::Evm2,
+            ..stm
+        }),
+        expected
+    );
+}

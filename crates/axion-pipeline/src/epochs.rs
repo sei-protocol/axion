@@ -316,6 +316,30 @@ impl Registry {
         Ok(())
     }
 
+    /// Both snapshot formats skip closing roads. Check only recorded bounds,
+    /// without cloning a committee or extrapolating across a governance change.
+    /// Final bounds must be registered before decoding the road so its proof,
+    /// execution and save all make the same choice.
+    pub(crate) fn wants_snapshot(&self, road: u64, every: u64) -> bool {
+        if !road.is_multiple_of(every) {
+            return false;
+        }
+        let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        epochs
+            .values()
+            .any(|e| e.first_road <= road && road < e.next_road - 1)
+    }
+
+    /// Keep the startup diagnostic for an interval that can only hit closing
+    /// roads under every known schedule. A new length can break that alignment.
+    pub(crate) fn only_closing_roads(&self, every: u64) -> bool {
+        let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        epochs.values().all(|e| {
+            let length = e.params.epoch_length;
+            every.is_multiple_of(length) && e.first_road % length == 1 % length
+        })
+    }
+
     /// Whether `road` is the genesis road or closes an epoch this registry knows.
     pub fn may_write(&self, road: u64) -> bool {
         road == self.0.first_road || self.epoch(road).is_some_and(|e| road + 1 == e.next_road)
@@ -800,6 +824,78 @@ mod tests {
             assert!(Registry::open(other, Some(&dir)).is_err());
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_producers_follow_epoch_changes_and_restart() {
+        use crate::{snapshot, state_sync};
+
+        for length in [5, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || {
+                Registry::open(
+                    Genesis {
+                        length: 3,
+                        ..genesis(1, 1)
+                    },
+                    Some(dir.path()),
+                )
+                .unwrap()
+            };
+            let producers = |r: &Registry, every| {
+                let archive = snapshot::Producer::new(
+                    dir.path().join("archive"),
+                    "test".into(),
+                    every,
+                    r.clone(),
+                )
+                .unwrap();
+                let sync =
+                    state_sync::Producer::new(dir.path().join("sync"), every, r.clone()).unwrap();
+                (archive, sync)
+            };
+
+            // Start both writers before governance sets the length of epoch 2.
+            let r = open();
+            let (archive, sync) = producers(&r, 1);
+            let params = axion_giga::epochs::EpochParams {
+                first_road: 1,
+                params: r.0.params,
+                weights: vec![([1; 32], 1)],
+            };
+            let changed = ConsensusParams {
+                epoch_length: length,
+                ..params.params
+            };
+            let row = params
+                .after_with_params(None, 3, || Ok(vec![]), || Ok(Some(changed)))
+                .unwrap()
+                .unwrap();
+            r.record(&row).unwrap();
+            let row = params.after(Some(row), 6, || Ok(vec![])).unwrap().unwrap();
+            r.record(&row).unwrap();
+            let close = 6 + length;
+            for road in 1..=close + 1 {
+                let wanted = ![3, 6, close].contains(&road);
+                assert_eq!(
+                    archive.wants(road),
+                    wanted,
+                    "archive road {road}, length {length}"
+                );
+                assert_eq!(
+                    sync.wants(road),
+                    wanted,
+                    "sync road {road}, length {length}"
+                );
+            }
+            drop((archive, sync, r));
+
+            // A cadence of three only hit closing roads at genesis. Road 9
+            // is now inside epoch 2 for length five, or starts epoch 3 for two.
+            let (archive, sync) = producers(&open(), 3);
+            assert!(archive.wants(9) && sync.wants(9));
+            assert!(!archive.wants(6) && !sync.wants(6));
+        }
     }
 
     #[test]

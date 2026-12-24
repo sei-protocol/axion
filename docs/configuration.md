@@ -201,6 +201,9 @@ track production on a deferred network. Omit the field to keep production
 tracking and idle sealing disabled. The setting is part of the genesis
 hash and store identity. For example, with an epoch of five roads and a
 window of two, the opportunities cover roads 1–2, 3–4 and 5 of each epoch.
+If governance changes the epoch length, windows start at the first road
+of each registered epoch. A vote delivered after a boundary still uses
+the committee that served its source road.
 
 At the start of the epoch, the serving committee must match the frozen
 staking keys. The verified road header supplies the canonical lane ranges.
@@ -322,6 +325,12 @@ Common flags:
 Validator flags (for `--role validator`): `--validator-key`, `--validator-listen`, `--validator-addr`, `--evm-rpc`, `--tick-ms` (default 50), `--mempool-txs` (default 10,000), `--served-mib` (4096), `--served-roads` (65,536), and `--served-disk-gib` (32).
 
 With `--features pq`, the optional [validator hot key settings](pq-operations.md#choose-the-validators-signing-keys) in `[validator.hot_keys]` map scheme names to local PKCS#8 PEM paths. Public certificates remain in `[pq.hot_certs]` or `[pq].hot_certs_dir`.
+
+Both snapshot formats select multiples of `--snapshot-every` and skip the
+last road of each registered epoch. Check the interval when changing the
+epoch length. For example, if two-road epochs start at road 7, an interval
+of two selects only closing roads and produces no new snapshots while
+that schedule holds.
 
 Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex>`.
 

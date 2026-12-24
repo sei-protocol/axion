@@ -250,8 +250,7 @@ fn queues_a_snapshot_save_behind_a_running_one() {
     chain.recorder = Some(recorder.clone());
     let snapshots = dir.join("snapshots");
     let every = 10;
-    let producer =
-        snapshot::Producer::new(snapshots, "test".into(), every, (1, DEFAULT_EPOCH_LENGTH));
+    let producer = snapshot::Producer::new(snapshots, "test".into(), every, chain.epochs.clone());
     chain.snapshots = Some(producer.unwrap());
     recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
     chain.start_save();

@@ -830,6 +830,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-bud"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "axion-crypto"
 version = "0.1.0"
 dependencies = [
@@ -919,6 +927,7 @@ name = "axion-giga"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "axion-bud",
  "axion-crypto",
  "axion-engine",
  "axion-executor",

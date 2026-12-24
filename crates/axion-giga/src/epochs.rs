@@ -642,12 +642,16 @@ impl Registry {
         &self.epochs
     }
 
-    /// The epoch `road` is in, when the retained window holds it.
-    pub fn epoch_of(&self, road: u64) -> Option<u64> {
+    /// Look up the recorded bounds and committee, including governed epochs.
+    pub(crate) fn epoch_at(&self, road: u64) -> Option<&Epoch> {
         self.epochs
             .iter()
             .find(|e| (e.first_road..e.next_road).contains(&road))
-            .map(|e| e.index)
+    }
+
+    /// The epoch `road` is in, when the retained window holds it.
+    pub fn epoch_of(&self, road: u64) -> Option<u64> {
+        self.epoch_at(road).map(|e| e.index)
     }
 
     /// The epoch `road` is the last road of, when the retained window holds it.

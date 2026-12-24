@@ -498,7 +498,7 @@ impl Iterator for ChunkRows<'_> {
 pub struct Producer {
     root: PathBuf,
     every: u64,
-    epochs: (u64, u64),
+    epochs: crate::epochs::Registry,
     pending: BTreeMap<u64, Pending>,
     writing: Option<thread::JoinHandle<()>>,
 }
@@ -511,12 +511,8 @@ struct Pending {
 }
 
 impl Producer {
-    pub fn new(root: PathBuf, every: u64, epochs: (u64, u64)) -> Result<Self> {
-        // Every multiple of an `every` that the epoch length divides falls on
-        // the same offset in its epoch; when that is the closing road, none
-        // is wanted.
-        let (first, length) = epochs;
-        if every.is_multiple_of(length) && first % length == 1 % length {
+    pub fn new(root: PathBuf, every: u64, epochs: crate::epochs::Registry) -> Result<Self> {
+        if epochs.only_closing_roads(every) {
             return Err(format!(
                 "every multiple of {every} roads closes an epoch, so no snapshot would be written"
             )
@@ -544,10 +540,7 @@ impl Producer {
     }
 
     pub fn wants(&self, road: u64) -> bool {
-        road.is_multiple_of(self.every)
-            && road
-                .checked_sub(self.epochs.0)
-                .is_some_and(|r| !(r + 1).is_multiple_of(self.epochs.1))
+        self.epochs.wants_snapshot(road, self.every)
     }
 
     pub fn executed(&mut self, road: u64, app_data: AppHashData) {
@@ -740,6 +733,7 @@ fn live_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot::tests::registry;
     use axion_executor::{Row, VisitError};
     use axion_giga::cursor::cursor_value;
     use axion_giga::epochs::Epoch;
@@ -1116,11 +1110,11 @@ mod tests {
     fn producer_refuses_an_interval_that_only_hits_closing_roads() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        assert!(Producer::new(root.clone(), 10, (1, 10)).is_err());
-        assert!(Producer::new(root.clone(), 20, (11, 10)).is_err());
-        assert!(Producer::new(root.clone(), 1, (5, 1)).is_err());
-        assert!(Producer::new(root.clone(), 5, (1, 10)).is_ok());
-        assert!(Producer::new(root, 10, (0, 10)).is_ok());
+        assert!(Producer::new(root.clone(), 10, registry(1, 10)).is_err());
+        assert!(Producer::new(root.clone(), 20, registry(11, 10)).is_err());
+        assert!(Producer::new(root.clone(), 1, registry(5, 1)).is_err());
+        assert!(Producer::new(root.clone(), 5, registry(1, 10)).is_ok());
+        assert!(Producer::new(root, 10, registry(0, 10)).is_ok());
     }
 
     #[test]
@@ -1153,7 +1147,7 @@ mod tests {
         let (snap_dir, app_data, proof, epochs, chain_id, gas_limit) = signed_fixture(tmp.path());
         // Reuse the fixture rows by reading them back from the exported snapshot.
         let root = tmp.path().join("periodic");
-        let mut producer = Producer::new(root.clone(), 50, (1, 108_000)).unwrap();
+        let mut producer = Producer::new(root.clone(), 50, registry(1, 108_000)).unwrap();
         assert!(producer.wants(150));
         assert!(!producer.wants(151));
         assert!(!producer.wants(108_000));

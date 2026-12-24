@@ -13,6 +13,7 @@ zero-downtime-upgrades = ["axion-gov/zero-downtime-upgrades"]
 [dependencies]
 alloy-primitives = { workspace = true }
 rayon = { workspace = true }
+axion-bud = { path = "../axion-bud", features = ["rayon"] }
 axion-crypto = { path = "../axion-crypto" }
 axion-engine = { path = "../axion-engine" }
 axion-executor = { path = "../axion-executor" }

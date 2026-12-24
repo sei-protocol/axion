@@ -1413,9 +1413,11 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
     };
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (local_m, h1) = spawn_apphash_srv("0xaaaa", Arc::clone(&stop));
-    let (good_peer_m, h2) = spawn_apphash_srv("0xaaaa", Arc::clone(&stop));
-    let (bad_peer_m, h3) = spawn_apphash_srv("0xbbbb", Arc::clone(&stop));
+    let hash_a = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hash_b = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (local_m, h1) = spawn_apphash_srv(hash_a, Arc::clone(&stop));
+    let (good_peer_m, h2) = spawn_apphash_srv(hash_a, Arc::clone(&stop));
+    let (bad_peer_m, h3) = spawn_apphash_srv(hash_b, Arc::clone(&stop));
 
     let ok = axion()
         .args([
@@ -1492,4 +1494,52 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
         "expected clear lock refusal, got: {stderr}"
     );
     drop(lock_file);
+
+    // 3. Offline verification on a populated changelog store recomputes matching LtHash.
+    let pop_dir = tempfile::tempdir().unwrap();
+    {
+        use axion_giga::block::Tip;
+        use axion_lthash::LtHash;
+        use axion_state_layout::flat::Database;
+        use axion_storage::{Backend, Retention};
+        let store = Backend::Changelog
+            .open(pop_dir.path(), Retention::ALL)
+            .unwrap();
+        let mut lattice = LtHash::new();
+        let row = (Database::Account, b"v1".to_vec());
+        lattice.update(b"k1", None, Some(&row.1));
+        let tip = Tip {
+            app_hash: [0x11; 32],
+            block_hash: [0x22; 32],
+            legacy_hash: [0; 32],
+        };
+        let changes = [(b"k1".as_slice(), Some(&row))];
+        store
+            .save(
+                (2, 1, &tip),
+                &mut std::iter::empty(),
+                &mut changes.into_iter(),
+                &lattice,
+            )
+            .unwrap();
+    }
+    let verified = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            pop_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let vdoc: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(vdoc["match"], true);
+    assert_eq!(vdoc["rows_scanned"], 1);
 }

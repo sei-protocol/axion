@@ -363,13 +363,13 @@ pub enum StateCmd {
     /// Compare local AppHash/stateRoot against a peer, or recompute the state hash offline from disk.
     Verify {
         /// Recompute the full LtHash state commitment offline from the local DB to detect disk corruption.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["height", "peer_metrics", "peer_rpc"])]
         offline: bool,
         /// Local data directory for --offline verification (defaults to <home>/data or axion.toml).
-        #[arg(long)]
+        #[arg(long, requires = "offline")]
         data: Option<PathBuf>,
         /// Storage backend override for --offline: redb or changelog.
-        #[arg(long)]
+        #[arg(long, requires = "offline")]
         store: Option<StoreBackend>,
         /// Height to compare in live mode (defaults to local node's latest checked road / head).
         #[arg(long)]
@@ -377,7 +377,7 @@ pub enum StateCmd {
         /// Local metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
         #[arg(long)]
         metrics: Option<String>,
-        /// Peer metrics address (host:port) to compare /apphash/<height> against.
+        /// Loopback-tunneled peer metrics address (host:port) for /apphash/<height> comparison (e.g. via ssh -L; use --peer-rpc for direct remote peers).
         #[arg(long)]
         peer_metrics: Option<String>,
         /// Local JSON-RPC address (host:port; defaults to axion.toml rpc.listen or 127.0.0.1:8545).

@@ -217,12 +217,11 @@ fn run_live_verify(opts: StateVerifyOpts) -> Result<ExitCode, CliErr> {
             );
             let local_blk = extract_block(&opts.rpc, height, local_res)?;
             let peer_blk = extract_block(peer_rpc, height, peer_res)?;
-            let local_hash = str_field(&local_blk, "hash").to_owned();
-            let peer_hash = str_field(&peer_blk, "hash").to_owned();
-            let local_root = str_field(&local_blk, "stateRoot").to_owned();
-            let peer_root = str_field(&peer_blk, "stateRoot").to_owned();
-            let matched = local_hash.eq_ignore_ascii_case(&peer_hash)
-                && local_root.eq_ignore_ascii_case(&peer_root);
+            let local_hash = parse_hex32_field(&opts.rpc, &local_blk, "hash")?;
+            let peer_hash = parse_hex32_field(peer_rpc, &peer_blk, "hash")?;
+            let local_root = parse_hex32_field(&opts.rpc, &local_blk, "stateRoot")?;
+            let peer_root = parse_hex32_field(peer_rpc, &peer_blk, "stateRoot")?;
+            let matched = local_hash == peer_hash && local_root == peer_root;
             if !matched {
                 all_ok = false;
             }
@@ -346,18 +345,18 @@ fn extract_apphash(
     res: Result<(u16, String), String>,
 ) -> Result<String, CliErr> {
     let (status, body) = res.map_err(|e| CliErr::runtime(format!("{addr} {path}: {e}")))?;
+    if status == 404 {
+        return Err(CliErr::runtime(format!(
+            "{addr} {path} returned HTTP 404 (/apphash is served on loopback only; tunnel peer metrics over ssh -L or use --peer-rpc for remote peers)"
+        )));
+    }
     if status != 200 {
         return Err(CliErr::runtime(format!(
             "{addr} {path} returned HTTP {status}"
         )));
     }
-    let h = body.trim();
-    if h.is_empty() {
-        return Err(CliErr::runtime(format!(
-            "{addr} {path} returned empty body"
-        )));
-    }
-    Ok(h.to_owned())
+    parse_hex32(body.trim())
+        .map_err(|e| CliErr::runtime(format!("{addr} {path}: invalid 32-byte AppHash: {e}")))
 }
 
 fn extract_block(
@@ -375,9 +374,40 @@ fn extract_block(
             "{addr} has no block at height {height}"
         )));
     }
+    let num_hex = blk
+        .get("number")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")))
+        .ok_or_else(|| {
+            CliErr::runtime(format!("{addr} block response missing hex number field"))
+        })?;
+    let got_height = u64::from_str_radix(num_hex, 16)
+        .map_err(|e| CliErr::runtime(format!("{addr} invalid block number hex: {e}")))?;
+    if got_height != height {
+        return Err(CliErr::runtime(format!(
+            "{addr} returned block {got_height} for requested height {height}"
+        )));
+    }
     Ok(blk)
 }
 
-fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("-")
+fn parse_hex32_field(addr: &str, v: &Value, key: &str) -> Result<String, CliErr> {
+    let raw = v
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliErr::runtime(format!("{addr} block response missing {key}")))?;
+    parse_hex32(raw).map_err(|e| CliErr::runtime(format!("{addr} invalid 32-byte {key}: {e}")))
+}
+
+fn parse_hex32(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = hex::decode(stripped).map_err(|e| e.to_string())?;
+    if bytes.len() != 32 {
+        return Err(format!("expected 32 bytes, got {}", bytes.len()));
+    }
+    Ok(format!("0x{}", hex::encode(bytes)))
 }

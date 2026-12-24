@@ -34,6 +34,7 @@ struct ProofCase {
 struct BlockCase {
     budlets: Vec<BudletCase>,
     bud_hash: String,
+    app_hash: String,
     app_hash_data: AppHashDataCase,
     #[serde(default)]
     proofs: Vec<ProofCase>,
@@ -102,6 +103,9 @@ fn bud_matches_sei_chain() {
             previous: hex32(&block.app_hash_data.previous),
         };
 
+        let want_app_hash = hex32(&block.app_hash);
+        assert_eq!(ah.hash(), want_app_hash, "block {i} app_hash mismatch");
+
         for pc in &block.proofs {
             total_proofs += 1;
             let key = hex::decode(&pc.key).expect("proof key hex");
@@ -133,7 +137,7 @@ fn bud_matches_sei_chain() {
 
             let dec_sp = BudStateProof::deserialize(&got_sp).expect("deserialize bud state proof");
             assert_eq!(dec_sp, sp, "block {i} bud state proof round-trip");
-            assert!(dec_sp.verify(&ah.hash(), ah.chain_id));
+            assert!(dec_sp.verify(&want_app_hash, ah.chain_id));
         }
     }
 

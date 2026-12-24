@@ -44,6 +44,7 @@ type proofCaseJSON struct {
 type blockCaseJSON struct {
 	Budlets     []budletJSON    `json:"budlets"`
 	BudHash     string          `json:"bud_hash"`
+	AppHash     string          `json:"app_hash"`
 	AppHashData appHashDataJSON `json:"app_hash_data"`
 	Proofs      []proofCaseJSON `json:"proofs"`
 }
@@ -90,10 +91,13 @@ func main() {
 	flag.Parse()
 
 	rng := rand.New(rand.NewSource(*seed))
-	// Always cover edge tree shapes first, then random counts up to 64.
-	fixedCounts := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33}
+	// Always cover edge tree shapes first (starting with n=1 so -count 1 emits proofs and invalid cases), then random counts up to 64.
+	fixedCounts := []int{1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33}
 
-	var out outputJSON
+	out := outputJSON{
+		Blocks:  []blockCaseJSON{},
+		Invalid: []invalidCaseJSON{},
+	}
 	var sampleProofBytes, sampleStateProofBytes []byte
 
 	for i := 0; i < *count; i++ {
@@ -168,10 +172,12 @@ func main() {
 		receiptHash := randHash(rng)
 		prevAppHash := randHash(rng)
 		ah := apphash.NewAppHashData(chainID, height, blockHash, stateHash, bh, receiptHash, prevAppHash)
+		appHash := ah.AppHash()
 
 		bc := blockCaseJSON{
 			Budlets: bJSON,
 			BudHash: hex.EncodeToString(bh[:]),
+			AppHash: hex.EncodeToString(appHash[:]),
 			AppHashData: appHashDataJSON{
 				ChainID:     chainID,
 				Height:      height,

@@ -265,15 +265,22 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                 let queue = roads.clone();
                 #[cfg(feature = "sedna")]
                 let sedna_acc = Arc::clone(&sedna);
-                // A bundle can spend only an applied deposit. Ordinary roads
-                // and deferred solves that were already paid retain lookahead.
+                // Use applied balances for bundle fees and applied nonces for
+                // ordinary traffic competing with already paid deferred work.
+                // The previous decoding worker has returned before this lock.
                 #[cfg(feature = "sedna")]
                 let ledger = {
-                    if network.sedna_active(block.height)
-                        && block
+                    let needs_parent = network.sedna_active(block.height)
+                        && !block.txs.is_empty()
+                        && (block
                             .txs
                             .iter()
                             .any(|raw| axion_sedna::is_sedna_bundle(raw))
+                            || sedna_acc
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .has_deferred());
+                    if needs_parent
                         && applied
                             .wait_for(|&next| next >= block.height)
                             .await
@@ -457,6 +464,61 @@ pub fn decode_sedna(
     ))
 }
 
+/// Reserve gas only for the ordinary SIP-6 cut at the applied parent. The
+/// final cut runs again with reconstructed transactions in their real slots.
+#[cfg(feature = "sedna")]
+fn remaining_gas(
+    plain: &Decoded,
+    limit: u64,
+    base_fee: alloy_primitives::U256,
+    ledger: &impl SednaLedger,
+) -> std::result::Result<u64, String> {
+    use std::collections::hash_map::Entry;
+
+    let txs = plain.txs();
+    if txs.is_empty() {
+        return Ok(limit);
+    }
+    let metas: Vec<_> = txs
+        .iter()
+        .map(|tx| {
+            // Phase 1 has no active SIP-5 registry. Ignore PQ envelopes even
+            // when this build can decode them, as classical nodes do.
+            let cap = tx.fee_cap();
+            let tip = if matches!(tx.tx_type(), 0 | 1 | 2 | 4) && tx.gas_limit() <= limit {
+                cap.checked_sub(base_fee)
+                    .map(|room| room.min(tx.tip_cap().unwrap_or(cap)))
+            } else {
+                None
+            };
+            axion_ordering::TxMeta {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                tip,
+            }
+        })
+        .collect();
+    let mut nonces = std::collections::HashMap::new();
+    let cut = axion_ordering::order(&metas, |i| {
+        let sender = metas[i].sender;
+        match nonces.entry(sender) {
+            Entry::Occupied(e) => Ok::<_, String>(*e.get()),
+            Entry::Vacant(e) => {
+                let nonce = ledger.read_parent(plain.block().height, |state| {
+                    state.nonce(&sender).map_err(|e| e.to_string())
+                })?;
+                e.insert(nonce);
+                Ok(nonce)
+            }
+        }
+    })?;
+    Ok(cut
+        .txs
+        .into_iter()
+        .fold(limit, |gas, i| gas.saturating_sub(txs[i].gas_limit())))
+}
+
 /// Decode the plain prefix once and use its gas limits to budget every
 /// reconstruction. Keep the resulting suffix separate until its signed
 /// limits can be checked against the recovered EVM transactions.
@@ -519,37 +581,22 @@ pub fn resolve_sedna_road(
     }
 
     let plain = axion_giga::block::decode_with(network, block, known);
-    // Phase 1 requires an inactive SIP-5 registry. PQ builds decode those
-    // envelopes before refusing them, classical builds drop them up front.
-    // Dropped inputs cannot execute and need no gas reservation.
-    // SIP-6 keeps at most one envelope per sender and nonce, including
-    // exact copies from other lanes. Before the parent is available we
-    // cannot know which bid wins. Reserve the largest possible limit once.
-    let mut reserved = std::collections::HashMap::with_capacity(plain.txs().len());
-    let mut after_plain = network.gas_limit;
-    for tx in plain.txs() {
-        if matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
-            let limit = reserved.entry((tx.sender, tx.nonce())).or_insert(0);
-            if tx.gas_limit() > *limit {
-                after_plain = after_plain.saturating_sub(tx.gas_limit() - *limit);
-                *limit = tx.gas_limit();
-            }
-        }
-    }
     let refs: Vec<_> = bundles
         .iter()
         .map(|(key, raw)| (*key, raw.as_slice()))
         .collect();
     let mut balances = std::collections::BTreeMap::new();
-    let base_fee = if refs.is_empty() {
-        0
+    let base_fee = if refs.is_empty() && plain.txs().is_empty() {
+        alloy_primitives::U256::ZERO
     } else {
         ledger.read_parent(height, |state| {
             let schedule = axion_giga::block::scheduled_base_fees(state.view())
                 .map_err(|e| format!("Sedna base fee read failed: {e:?}"))?;
-            Ok(schedule[1].saturating_to::<u128>())
+            Ok(schedule[1])
         })?
     };
+    let after_plain = remaining_gas(&plain, network.gas_limit, base_fee, ledger)?;
+    let base_fee = base_fee.saturating_to::<u128>();
     // Quote each candidate against the same starting balance. The accumulator
     // charges only after signature verification, in finalized lane order.
     let mut outcome = acc.ingest_paid_road(height, &refs, after_plain, |bundle| {

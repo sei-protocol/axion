@@ -387,7 +387,12 @@ fn only_accepted_plain_transactions_reduce_deferred_headroom() {
     // The deferred high-tip transaction cannot take a slot from ordinary
     // transfers on road 2. Road 3 has exactly one transfer's worth of gas left.
     for (height, start, count) in [(2, 0, 6), (3, 6, 5)] {
-        let plain: Vec<_> = (start..start + count).map(transfer).collect();
+        let mut plain: Vec<_> = (start..start + count).map(transfer).collect();
+        if height == 3 {
+            // The parent has executed nonce 0 and the cut lacks nonce 11.
+            // Neither a replay nor a future nonce can take the remaining slot.
+            plain.extend([transfer(0), transfer(12)]);
+        }
         let mut lanes = vec![
             (lane_id_for(lane_key(1)), 1),
             (lane_id_for(lane_key(2)), plain.len() - 1),
@@ -402,7 +407,7 @@ fn only_accepted_plain_transactions_reduce_deferred_headroom() {
         )
         .unwrap();
         assert!(decoded.block().txs.starts_with(&plain));
-        assert_eq!(decoded.txs().len(), 6);
+        assert_eq!(decoded.txs().len(), plain.len() + usize::from(height == 3));
         let next = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
         let executed = commit(&mut state, &network, &tip, next).unwrap();
         assert_eq!(executed.output.receipts.len(), 6);

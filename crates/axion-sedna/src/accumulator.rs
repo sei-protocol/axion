@@ -227,10 +227,24 @@ impl Accumulator {
         mut gas: u64,
         mut quote: impl FnMut(&Bundle) -> Result<Option<FeeQuote>, String>,
     ) -> Result<RoadOutcome, String> {
+        // Preserve every finalized position for payment and scheduling, but
+        // parse and verify an exact repeat only once. Include the actual lane
+        // so a misplaced copy cannot borrow another lane's successful check.
+        let mut distinct = Vec::new();
+        let mut seen = HashMap::new();
+        let mut order = Vec::with_capacity(bundles.len());
+        for &input in bundles {
+            let index = seen.entry(input).or_insert_with(|| {
+                distinct.push(input);
+                distinct.len() - 1
+            });
+            order.push(*index);
+        }
+        drop(seen);
         // Bind the ID to its header before looking up any deposit. Reject
         // cheap failures before either Ed25519 check. No funds are reserved yet.
         let min_fee = self.min_fee_per_byte;
-        let mut candidates: Vec<_> = bundles
+        let mut candidates: Vec<_> = distinct
             .par_iter()
             .map(|&(lane, raw)| {
                 let b = Bundle::decode(raw).ok()?;
@@ -268,8 +282,8 @@ impl Accumulator {
         // These rows never enter the checkpoint or its byte accounting.
         let mut finishing = BTreeMap::new();
         let mut scratch_left = bundle::MAX_BUNDLE_LEN;
-        for (position, item) in candidates.into_iter().enumerate() {
-            let Some((b, payment)) = item else {
+        for (position, index) in order.into_iter().enumerate() {
+            let Some((b, payment)) = &mut candidates[index] else {
                 outcome.dropped_invalid += 1;
                 continue;
             };
@@ -284,9 +298,14 @@ impl Accumulator {
                 }
                 *spent += payment.amount;
             }
-            let raw_len = b.encoded_len();
+            let raw_len = distinct[index].1.len();
             outcome.verified_bundles += 1;
             outcome.verified_bytes += raw_len;
+            // Only the first paid copy contributes rows. Capacity cannot
+            // increase during ingestion, so a later copy cannot fit either.
+            if b.symbols.is_empty() {
+                continue;
+            }
             let mut priority = || {
                 let turn = turns.entry(b.lane).or_default();
                 let key = (height, *turn, position as u32);
@@ -298,7 +317,7 @@ impl Accumulator {
             // actually store. A header cannot reserve space for future symbols.
             // Preflight the entire update before creating an entry or index.
             let pre = b.header.pre;
-            let mut incoming = b.symbols;
+            let mut incoming = std::mem::take(&mut b.symbols);
             let full = self.entries.len() >= self.capacity.max_ids;
             let slot = self.entries.entry(b.tx_id);
             let existing = match &slot {

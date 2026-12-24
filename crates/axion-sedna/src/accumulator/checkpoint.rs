@@ -321,6 +321,7 @@ mod tests {
                 &[
                     ([0; 32], &wrong_id),
                     ([0; 32], &invalid),
+                    ([1; 32], &a[0]),
                     ([0; 32], &a[0]),
                     ([0; 32], &a[0]),
                 ],
@@ -335,10 +336,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(quoted, 3); // Wrong ID rejected before the state lookup.
+        assert_eq!(quoted, 2); // One valid and one invalid signature, each checked once.
         assert_eq!(out.fees, BTreeMap::from([([9; 20], 7)]));
         assert_eq!(out.verified_bundles, 1);
-        assert_eq!(out.dropped_invalid, 3);
+        assert_eq!(out.dropped_invalid, 4);
         assert_eq!(acc.pending_count(), 1);
 
         // A storage failure aborts before changing even the unsaved writes.

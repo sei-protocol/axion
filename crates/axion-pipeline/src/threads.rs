@@ -29,8 +29,8 @@ pub const POOLS: [&str; 13] = [
     "other",
 ];
 
-/// The pool of a thread by its ID and name from `/proc` (cut to 15 bytes).
-fn pool(tid: &str, name: &str) -> usize {
+/// The pool of a thread by its name from `/proc` (cut to 15 bytes).
+fn pool(name: &str, leader: bool) -> usize {
     let pool = match name {
         n if n.starts_with("exec-") => "exec",
         n if n.starts_with("seal-") => "seal",
@@ -43,9 +43,8 @@ fn pool(tid: &str, name: &str) -> usize {
         "save" | "drop-layer" => "save",
         "snapshot" => "snapshot",
         "disk" => "disk",
-        // Unnamed workers can inherit the executable name. Only the main
-        // thread has the process ID as its thread ID.
-        "axion" | "axion-follow" if tid.parse() == Ok(std::process::id()) => "main",
+        // Unnamed workers can inherit the executable name.
+        "axion" | "axion-follow" if leader => "main",
         _ => "other",
     };
     POOLS
@@ -65,15 +64,20 @@ fn listed(tasks: &Path) -> Option<Vec<u32>> {
     )
 }
 
+/// The numeric ID at the end of a procfs link target.
+fn link_id(link: &Path) -> Option<u32> {
+    let target = fs::read_link(link).ok()?;
+    target.file_name()?.to_str()?.parse().ok()
+}
+
 /// When a thread started, its pool, and its CPU ticks, from its `stat` file.
-fn stat(task: &Path) -> Option<(u64, usize, u64)> {
+fn stat(task: &Path, leader: bool) -> Option<(u64, usize, u64)> {
     let stat = fs::read_to_string(task.join("stat")).ok()?;
     // The name sits in parentheses and may hold any byte, ")" included.
-    let (tid, rest) = stat.split_once(" (")?;
-    let (name, rest) = rest.rsplit_once(") ")?;
+    let (name, rest) = stat.split_once(" (")?.1.rsplit_once(") ")?;
     let fields: Vec<&str> = rest.split_whitespace().take(20).collect();
     let field = |i: usize| fields.get(i)?.parse::<u64>().ok();
-    Some((field(19)?, pool(tid, name), field(11)? + field(12)?))
+    Some((field(19)?, pool(name, leader), field(11)? + field(12)?))
 }
 
 /// CPU seconds the process's threads have run, by pool, counting each thread
@@ -106,8 +110,12 @@ impl ThreadCpu {
         // A thread keeps what was counted for it while it is listed, read or
         // not, so it is never counted twice.
         if let Some(tids) = listed(tasks) {
+            // /proc/self and the task directory use the mount's PID namespace,
+            // which may differ from the one that reports std::process::id().
+            let pid = tasks.parent().and_then(link_id);
             for &tid in tids.iter().take(MAX_THREADS) {
-                if let Some((start, pool, ticks)) = stat(&tasks.join(tid.to_string())) {
+                let task = tasks.join(tid.to_string());
+                if let Some((start, pool, ticks)) = stat(&task, Some(tid) == pid) {
                     counted.count(tid, start, pool, ticks);
                 }
             }
@@ -124,10 +132,11 @@ impl ThreadCpu {
     /// Counts the thread whose task directory `task` links to, one of those in
     /// `tasks`.
     fn ended(&self, task: &Path, tasks: &Path) {
-        let tid = fs::read_link(task)
-            .ok()
-            .and_then(|link| link.file_name()?.to_str()?.parse().ok());
-        if let (Some(tid), Some((start, pool, ticks))) = (tid, stat(task)) {
+        let Some(tid) = link_id(task) else {
+            return;
+        };
+        let pid = tasks.parent().and_then(link_id);
+        if let Some((start, pool, ticks)) = stat(task, Some(tid) == pid) {
             let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
             counted.count(tid, start, pool, ticks);
             // Without scrapes, nothing else forgets threads that have ended.
@@ -181,17 +190,30 @@ mod tests {
     }
 
     #[test]
-    fn only_the_main_thread_counts_as_main() {
-        let pid = std::process::id();
+    fn identifies_the_main_thread_in_the_procfs_pid_namespace() {
+        // A worker can have the same ID in procfs as the leader has locally.
+        let worker = std::process::id();
+        let leader = worker + 1;
         for name in ["axion", "axion-follow"] {
             let dir = tempfile::tempdir().unwrap();
-            task(dir.path(), pid, name, 100, 0);
-            task(dir.path(), pid + 1, name, 30, 0);
+            let proc_self = dir.path().join("self");
+            std::os::unix::fs::symlink(leader.to_string(), &proc_self).unwrap();
+            let tasks = dir.path().join(leader.to_string()).join("task");
+            task(&tasks, leader, name, 100, 0);
+            task(&tasks, worker, name, 30, 0);
             let cpu = ThreadCpu::new();
-            let sample = cpu.sample(dir.path());
+            let tasks = proc_self.join("task");
+            let sample = cpu.sample(&tasks);
             assert_eq!(seconds(sample, "main"), 1.0, "{name}");
             assert_eq!(seconds(sample, "other"), 0.3, "{name}");
-            assert_eq!(seconds(cpu.sample(dir.path()), "main"), 1.0, "{name}");
+            let thread_self = dir.path().join("thread-self");
+            std::os::unix::fs::symlink(format!("{leader}/task/{worker}"), &thread_self).unwrap();
+            task(&tasks, worker, name, 50, 0);
+            cpu.ended(&thread_self, &tasks);
+            fs::remove_dir_all(tasks.join(worker.to_string())).unwrap();
+            let sample = cpu.sample(&tasks);
+            assert_eq!(seconds(sample, "main"), 1.0, "{name}");
+            assert_eq!(seconds(sample, "other"), 0.5, "{name}");
         }
     }
 

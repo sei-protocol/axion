@@ -34,9 +34,10 @@ fn symbol_key(id: &[u8; 32], slot: u16) -> Vec<u8> {
     [b"sym/".as_slice(), id, &slot.to_be_bytes()].concat()
 }
 
-fn encode_symbol(index: u32, symbol: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + symbol.len());
+fn encode_symbol(index: u32, lane: crate::bundle::LaneKey, symbol: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + lane.len() + symbol.len());
     out.extend(index.to_be_bytes());
+    out.extend(lane);
     out.extend(symbol);
     out
 }
@@ -121,7 +122,7 @@ impl Entry {
         {
             return Err("malformed Sedna entry".into());
         }
-        let width = 4 + usize::from(pre.symbol_len);
+        let width = 4 + 32 + usize::from(pre.symbol_len);
         let mut symbols = BTreeMap::new();
         let mut symbol_order = Vec::with_capacity(usize::from(count));
         for slot in 0..count {
@@ -130,14 +131,15 @@ impl Entry {
                 return Err("malformed Sedna symbol".into());
             }
             let index = u32::from_be_bytes(row[..4].try_into().unwrap());
+            let lane: crate::bundle::LaneKey = row[4..36].try_into().unwrap();
             if index == 0
                 || (pre.variant == Variant::Mds && index > MDS_SYMBOLS as u32)
                 || symbols.contains_key(&index)
             {
                 return Err("malformed Sedna symbol".into());
             }
-            symbol_order.push(index);
-            symbols.insert(index, row[4..].to_vec());
+            symbol_order.push((index, lane));
+            symbols.insert(index, row[36..].to_vec());
         }
         Ok(Self {
             ready_since,
@@ -193,10 +195,10 @@ impl Accumulator {
                 continue;
             };
             for slot in slots {
-                let index = symbol_order[usize::from(slot)];
+                let (index, lane) = symbol_order[usize::from(slot)];
                 changes.push(Change {
                     key: symbol_key(&id, slot),
-                    value: Some(encode_symbol(index, &symbols[&index])),
+                    value: Some(encode_symbol(index, lane, &symbols[&index])),
                 });
             }
         }
@@ -290,6 +292,7 @@ mod tests {
             expiry,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 128,
             decode_threshold: 2,
             symbols_per_lane: 1,
@@ -301,7 +304,7 @@ mod tests {
         (id, [bundles[0].encode(), bundles[1].encode()])
     }
 
-    const ROW_BYTES: usize = 128 + 4;
+    const ROW_BYTES: usize = 128 + 4 + 32;
 
     #[test]
     fn preflight_binds_the_id_and_only_verified_inclusions_spend_the_deposit() {
@@ -503,6 +506,7 @@ mod tests {
             expiry: 100,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 128,
             decode_threshold: 33,
             symbols_per_lane: 2,
@@ -662,6 +666,7 @@ mod tests {
                 expiry: 3,
                 fee_per_byte: 1,
                 gas_limit: 21_000,
+                bounty: 0,
                 symbol_len: 128,
                 decode_threshold: 2,
                 symbols_per_lane: 1,
@@ -719,6 +724,7 @@ mod tests {
             expiry: 4,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 64,
             decode_threshold: 65,
             symbols_per_lane: 1,
@@ -750,13 +756,13 @@ mod tests {
                 .iter()
                 .map(|c| c.key.len() + c.value.as_ref().unwrap().len())
                 .sum();
-            assert_eq!(bytes, 249); // Includes both keys and both values.
+            assert_eq!(bytes, 289); // Includes both keys and both values.
             assert!(bytes < raw[0].len());
             for c in writes {
                 assert!(c.key == entry_key(&id) || c.key == symbol_key(&id, 61 + n));
                 saved.insert(c.key, c.value.unwrap());
             }
-            assert_eq!(saved[&symbol_key(&id, 61 + n)].len(), 68);
+            assert_eq!(saved[&symbol_key(&id, 61 + n)].len(), 100);
             acc = Accumulator::restore(0, u64::from(n) + 2, |k| Ok(saved.get(k).cloned())).unwrap();
         }
         let mut incomplete = saved.clone();
@@ -807,7 +813,10 @@ mod tests {
         // symbol. A used up the budget just before expiring on road 1001.
         let end = 1 + MAX_EXPIRY_WINDOW;
         let (id_a, a) = pair(1, end);
-        let (id_b, b) = pair(2, end + 2);
+        let (id_b, b) = (2u64..100)
+            .map(|n| pair(n, end + 2))
+            .find(|(id, _)| id_a < *id)
+            .expect("find nonce with id_a < id_b");
         assert!(id_a < id_b);
         let mut stored = BTreeMap::new();
         let mut live = Accumulator::with_decode_budget(0, 1);
@@ -883,6 +892,7 @@ mod tests {
             expiry,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 64,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -938,6 +948,7 @@ mod tests {
             expiry: 50,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 320,
             decode_threshold: 201,
             symbols_per_lane: 2,
@@ -969,7 +980,7 @@ mod tests {
             .iter()
             .map(|c| c.value.as_ref().map_or(0, Vec::len))
             .sum();
-        assert!(written < 800, "unexpected write amplification: {written} B");
+        assert!(written < 900, "unexpected write amplification: {written} B");
         for row in delta {
             stored.insert(row.key, row.value.unwrap());
         }

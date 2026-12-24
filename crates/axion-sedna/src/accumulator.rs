@@ -34,6 +34,12 @@ pub struct DecodedPayload {
     pub height: u64,
     pub payload: Vec<u8>,
     pub gas_limit: u64,
+    /// PIVOT-K pivotal prefix counts (`I*`, first `K = decode_threshold`
+    /// distinct symbols in deterministic resolution order), sorted by lane.
+    pub pivotal_shares: Vec<(LaneKey, u16)>,
+    /// Deterministic PIVOT-K bounty payouts (`shares * (bounty / K)`) per lane,
+    /// sorted by lane (arXiv:2603.17614v1 §5). Empty when `bounty < K`.
+    pub pivotal_payouts: Vec<(LaneKey, u64)>,
 }
 
 /// Summary of ingesting all Sedna bundles from one finalized road block.
@@ -62,14 +68,11 @@ enum EntryState {
         commitment: [u8; 32],
         /// First verified symbol per index `j` in `(height, lane, position)` order.
         symbols: BTreeMap<u32, Vec<u8>>,
-        /// Insertion order of retained symbol indices, addressing `sym/<tx_id>/<slot>`.
-        symbol_order: Vec<u32>,
+        /// Insertion order of retained `(index, first_lane)` pairs, addressing
+        /// `sym/<tx_id>/<slot>` and identifying the PIVOT-K decoding prefix `I*`.
+        symbol_order: Vec<(u32, LaneKey)>,
         /// Number of `sym/<tx_id>/<slot>` rows already committed in checkpoint state.
         persisted_slots: u16,
-        // TODO(sedna-phase2-pivot-k): Record the first `κ` distinct bundles
-        // (proposer lane + bundle bytes) that form the decoding prefix so
-        // PIVOT-K can split the pivotal bounty evenly among them
-        // (arXiv:2603.17614v1 §5).
     },
     /// Already decoded (or failed commitment check) and kept until `expiry` so
     /// late/duplicate bundles cannot re-trigger execution.
@@ -89,7 +92,34 @@ fn max_rows(pre: &PreHeader) -> usize {
 }
 
 fn row_bytes(pre: &PreHeader) -> usize {
-    usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD
+    usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD + std::mem::size_of::<LaneKey>()
+}
+
+struct PivotK {
+    shares: Vec<(LaneKey, u16)>,
+    payouts: Vec<(LaneKey, u64)>,
+}
+
+/// Computes the deterministic PIVOT-K pivotal prefix `I*` (first `K` distinct
+/// symbols in resolution order) and uniform `B / K` per-symbol bounty split
+/// across the lanes that first contributed them (arXiv:2603.17614v1 §5).
+fn compute_pivot_k(pre: &PreHeader, symbol_order: &[(u32, LaneKey)]) -> PivotK {
+    let k = usize::from(pre.decode_threshold);
+    let mut counts: BTreeMap<LaneKey, u16> = BTreeMap::new();
+    for &(_, lane) in symbol_order.iter().take(k) {
+        *counts.entry(lane).or_insert(0) += 1;
+    }
+    let per_symbol = pre.bounty / k as u64;
+    let shares: Vec<(LaneKey, u16)> = counts.iter().map(|(&l, &c)| (l, c)).collect();
+    let payouts: Vec<(LaneKey, u64)> = if per_symbol == 0 {
+        Vec::new()
+    } else {
+        counts
+            .into_iter()
+            .map(|(l, c)| (l, u64::from(c).saturating_mul(per_symbol)))
+            .collect()
+    };
+    PivotK { shares, payouts }
 }
 
 impl Entry {
@@ -387,7 +417,7 @@ impl Accumulator {
                 unreachable!("closed entries skipped above");
             };
             for (j, y) in incoming {
-                symbol_order.push(j);
+                symbol_order.push((j, b.lane));
                 symbols.insert(j, y);
             }
             self.dirty.insert(b.tx_id);
@@ -492,14 +522,20 @@ impl Accumulator {
             };
             match res {
                 DecodeOutcome::Verified(payload) => {
-                    let EntryState::Pending { pre, .. } = &entry.state else {
+                    let EntryState::Pending {
+                        pre, symbol_order, ..
+                    } = &entry.state
+                    else {
                         unreachable!("only pending entries are decoded");
                     };
+                    let pivot = compute_pivot_k(pre, symbol_order);
                     outcome.decoded.push(DecodedPayload {
                         gas_limit: pre.gas_limit,
                         tx_id,
                         height,
                         payload,
+                        pivotal_shares: pivot.shares,
+                        pivotal_payouts: pivot.payouts,
                     });
                 }
                 DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {}
@@ -608,6 +644,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 5,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 128,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -664,6 +701,7 @@ mod tests {
                 expiry: 10,
                 fee_per_byte: 1,
                 gas_limit: 21_000,
+                bounty: 0,
                 symbol_len: 128,
                 decode_threshold: 5,
                 symbols_per_lane: 2,
@@ -705,5 +743,52 @@ mod tests {
         assert_eq!(updates.len(), 7); // 1 closed metadata row + 6 deleted symbol rows.
         assert_eq!(updates[0].value, Some(vec![0]));
         assert!(updates[1..].iter().all(|c| c.value.is_none()));
+    }
+
+    #[test]
+    fn pivot_k_pays_only_first_k_symbols_and_survives_restore() {
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let lanes: [LaneKey; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let payload = vec![0x5a; 320];
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 7,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 600,
+            symbol_len: 64,
+            decode_threshold: 6,
+            symbols_per_lane: 2,
+            lanes: &lanes,
+            sigma: [8u8; SIGMA_LEN],
+        };
+        let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
+
+        // Road 1: lanes[0] (2 syms) and lanes[1] (2 syms) arrive -> 4 < K=6.
+        let mut acc = Accumulator::new(0);
+        acc.ingest_road(1, &[(lanes[0], &raw[0]), (lanes[1], &raw[1])]);
+        let stored: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        let mut restored = Accumulator::restore(0, 2, |k| Ok(stored.get(k).cloned())).unwrap();
+
+        // Road 2: lanes[2] (2 syms, completes K=6) and lanes[3] (2 redundant tail syms).
+        let out = restored.ingest_road(2, &[(lanes[2], &raw[2]), (lanes[3], &raw[3])]);
+        assert_eq!(out.decoded.len(), 1);
+        let dec = &out.decoded[0];
+        assert_eq!(dec.tx_id, tx_id);
+        // Only the first K=6 symbols (lanes 0, 1, 2) are pivotal; lane 3 is redundant tail.
+        assert_eq!(
+            dec.pivotal_shares,
+            vec![(lanes[0], 2), (lanes[1], 2), (lanes[2], 2)]
+        );
+        assert_eq!(
+            dec.pivotal_payouts,
+            vec![(lanes[0], 200), (lanes[1], 200), (lanes[2], 200)]
+        );
     }
 }

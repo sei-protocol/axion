@@ -1,0 +1,318 @@
+//! Adaptive sender ratchet for multi-slot withholding mitigation (arXiv:2603.17614v1 §7).
+//!
+//! After each finalized slot, the sender observes which contacted lanes
+//! redeemed their lane-bound bundles on-chain and removes non-responsive lanes
+//! from its eligible set `E_t`. Every withheld bundle therefore burns a cartel
+//! lane's cover permanently (or after `max_misses` consecutive misses under
+//! Appendix D network jitter tolerance).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ed25519_dalek::SigningKey;
+use sha2::{Digest, Sha256};
+
+use crate::bundle::{build_bundles_from, Bundle, BundleError, LaneKey, SendParams};
+
+/// Client-side adaptive lane selector implementing the Section 7 ratchet.
+#[derive(Debug, Clone)]
+pub struct SenderRatchet {
+    eligible: Vec<LaneKey>,
+    excluded: BTreeSet<LaneKey>,
+    misses: BTreeMap<LaneKey, u32>,
+    max_misses: u32,
+    seed: [u8; 32],
+    round: u64,
+    next_symbol_index: u32,
+}
+
+impl SenderRatchet {
+    /// Creates a strict Section 7 ratchet (`max_misses = 1`: any contacted lane
+    /// that fails to finalize its bundle is immediately excluded from `E_{t+1}`).
+    pub fn new(committee: &[LaneKey], seed: [u8; 32]) -> Self {
+        Self::with_jitter_tolerance(committee, seed, 1)
+    }
+
+    /// Creates a ratchet that tolerates `max_misses - 1` consecutive missed
+    /// redemptions before excluding a lane (Appendix D network jitter model).
+    pub fn with_jitter_tolerance(committee: &[LaneKey], seed: [u8; 32], max_misses: u32) -> Self {
+        let mut eligible: Vec<LaneKey> = committee.to_vec();
+        eligible.sort_unstable();
+        eligible.dedup();
+        Self {
+            eligible,
+            excluded: BTreeSet::new(),
+            misses: BTreeMap::new(),
+            max_misses: max_misses.max(1),
+            seed,
+            round: 0,
+            next_symbol_index: 1,
+        }
+    }
+
+    pub fn eligible(&self) -> &[LaneKey] {
+        &self.eligible
+    }
+
+    pub fn excluded(&self) -> &BTreeSet<LaneKey> {
+        &self.excluded
+    }
+
+    pub fn round(&self) -> u64 {
+        self.round
+    }
+
+    pub fn next_symbol_index(&self) -> u32 {
+        self.next_symbol_index
+    }
+
+    /// Uniformly samples up to `count` distinct lanes without replacement from
+    /// the current eligible set `E_t` using a deterministic SHA-256 stream.
+    pub fn sample_lanes(&mut self, count: usize) -> Vec<LaneKey> {
+        let take = count.min(self.eligible.len());
+        let mut pool = self.eligible.clone();
+        let round = self.round;
+        self.round = self.round.saturating_add(1);
+        for i in 0..take {
+            let rem = pool.len() - i;
+            let pick = i + (stream_u64(&self.seed, round, i as u64) as usize % rem);
+            pool.swap(i, pick);
+        }
+        pool.truncate(take);
+        pool
+    }
+
+    /// Samples `lane_count` eligible lanes and encodes fresh repair/initial
+    /// bundles for `payload` starting at `next_symbol_index`.
+    pub fn build_round(
+        &mut self,
+        sk: &SigningKey,
+        base: &SendParams<'_>,
+        payload: &[u8],
+        lane_count: usize,
+    ) -> Result<([u8; 32], Vec<Bundle>), BundleError> {
+        let lanes = self.sample_lanes(lane_count);
+        let params = SendParams {
+            lanes: &lanes,
+            ..*base
+        };
+        let first_j = self.next_symbol_index;
+        let (tx_id, bundles) = build_bundles_from(sk, &params, payload, first_j)?;
+        let produced =
+            u32::try_from(lanes.len().saturating_mul(base.symbols_per_lane)).unwrap_or(u32::MAX);
+        self.next_symbol_index = self.next_symbol_index.saturating_add(produced);
+        Ok((tx_id, bundles))
+    }
+
+    /// Updates `E_{t+1}` after slot `t` finalizes (Section 7):
+    ///
+    /// `E_{t+1} = E_t \ {l in contacted : l not in redeemed}` (once `l` reaches
+    /// `max_misses` consecutive unredeemed contacts). Returns newly excluded lanes.
+    pub fn observe_finalized(
+        &mut self,
+        contacted: &[LaneKey],
+        redeemed: &[LaneKey],
+    ) -> Vec<LaneKey> {
+        let redeemed_set: BTreeSet<LaneKey> = redeemed.iter().copied().collect();
+        let mut newly_excluded = Vec::new();
+        for &lane in contacted {
+            if redeemed_set.contains(&lane) {
+                self.misses.remove(&lane);
+                continue;
+            }
+            let count = self.misses.entry(lane).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count >= self.max_misses && self.excluded.insert(lane) {
+                newly_excluded.push(lane);
+            }
+        }
+        if !newly_excluded.is_empty() {
+            self.eligible.retain(|lane| !self.excluded.contains(lane));
+        }
+        newly_excluded
+    }
+}
+
+/// Effective cartel fraction after `flagged` cartel lanes are excluded
+/// (arXiv:2603.17614v1 §7.2 Eq. 11): `beta_t = (cartel - flagged) / (n - flagged)`.
+pub fn effective_cartel_fraction(n: usize, cartel: usize, flagged: usize) -> f64 {
+    if n == 0 || flagged >= n {
+        return 0.0;
+    }
+    let rem_cartel = cartel.saturating_sub(flagged);
+    rem_cartel as f64 / (n - flagged) as f64
+}
+
+/// First-slot ratchet delay probability `q_rat = P[A_1 > delta_rec]` where
+/// `A_1 ~ Hypergeom(n, cartel, m)` (arXiv:2603.17614v1 §7.1 Eq. 10).
+pub fn ratchet_delay_prob(n: usize, cartel: usize, m: usize, delta_rec: usize) -> f64 {
+    if m == 0 || cartel == 0 || n == 0 || m > n || cartel > n {
+        return 0.0;
+    }
+    let min_a = m.saturating_sub(n - cartel);
+    let max_a = m.min(cartel);
+    let start = (delta_rec + 1).max(min_a);
+    if start > max_a {
+        return 0.0;
+    }
+    let mut prob = 0.0;
+    for a in start..=max_a {
+        prob += hypergeom_pmf(n, cartel, m, a);
+    }
+    prob.clamp(0.0, 1.0)
+}
+
+fn stream_u64(seed: &[u8; 32], round: u64, step: u64) -> u64 {
+    let mut h = Sha256::new();
+    h.update(b"sedna/v1/ratchet");
+    h.update(seed);
+    h.update(round.to_be_bytes());
+    h.update(step.to_be_bytes());
+    let digest = h.finalize();
+    u64::from_be_bytes(digest[..8].try_into().unwrap())
+}
+
+fn hypergeom_pmf(n: usize, k_pop: usize, m: usize, x: usize) -> f64 {
+    let log_num = ln_choose(k_pop, x) + ln_choose(n - k_pop, m - x);
+    let log_den = ln_choose(n, m);
+    (log_num - log_den).exp()
+}
+
+fn ln_choose(n: usize, k: usize) -> f64 {
+    if k == 0 || k == n {
+        return 0.0;
+    }
+    let k = k.min(n - k);
+    let mut acc = 0.0;
+    for i in 1..=k {
+        acc += ((n - k + i) as f64).ln() - (i as f64).ln();
+    }
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accumulator::Accumulator;
+    use crate::bundle::SIGMA_LEN;
+    use crate::codec::Variant;
+
+    fn committee(n: usize) -> Vec<LaneKey> {
+        (0..n).map(|i| [i as u8; 32]).collect()
+    }
+
+    #[test]
+    fn strict_ratchet_excludes_non_redeeming_lanes_permanently() {
+        let lanes = committee(10);
+        let mut ratchet = SenderRatchet::new(&lanes, [0x42; 32]);
+        let contacted = ratchet.sample_lanes(4);
+        assert_eq!(contacted.len(), 4);
+
+        // First two redeem; last two withhold.
+        let excluded = ratchet.observe_finalized(&contacted, &contacted[..2]);
+        assert_eq!(excluded, contacted[2..]);
+        assert_eq!(ratchet.eligible().len(), 8);
+        assert!(ratchet.excluded().contains(&contacted[2]));
+        assert!(ratchet.excluded().contains(&contacted[3]));
+
+        // Future rounds never contact excluded lanes again.
+        for _ in 0..20 {
+            let next = ratchet.sample_lanes(4);
+            assert!(next.iter().all(|l| !ratchet.excluded().contains(l)));
+        }
+    }
+
+    #[test]
+    fn jitter_tolerance_requires_consecutive_misses() {
+        let lanes = committee(6);
+        let mut ratchet = SenderRatchet::with_jitter_tolerance(&lanes, [7; 32], 2);
+        let target = lanes[0];
+
+        // One miss does not exclude.
+        assert!(ratchet.observe_finalized(&[target], &[]).is_empty());
+        assert_eq!(ratchet.eligible().len(), 6);
+
+        // Redemption resets the miss counter.
+        assert!(ratchet.observe_finalized(&[target], &[target]).is_empty());
+        assert!(ratchet.observe_finalized(&[target], &[]).is_empty());
+        assert_eq!(ratchet.eligible().len(), 6);
+
+        // Second consecutive miss excludes the lane.
+        assert_eq!(ratchet.observe_finalized(&[target], &[]), vec![target]);
+        assert_eq!(ratchet.eligible().len(), 5);
+    }
+
+    #[test]
+    fn multi_slot_ratchet_burns_cartel_cover_and_decodes_with_pivot_k() {
+        let sk = SigningKey::from_bytes(&[55u8; 32]);
+        let lanes = committee(40);
+        // 13 cartel lanes (beta = 13/40 < 1/3) withhold every bundle addressed to them.
+        let cartel: BTreeSet<LaneKey> = lanes[..13].iter().copied().collect();
+
+        let payload = vec![0xcd; 512];
+        let base = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 1_200,
+            symbol_len: 64,
+            decode_threshold: 12,
+            symbols_per_lane: 2,
+            lanes: &[],
+            sigma: [9u8; SIGMA_LEN],
+        };
+
+        let mut ratchet = SenderRatchet::new(&lanes, [0xaa; 32]);
+        let mut acc = Accumulator::new(0);
+        let mut decoded = None;
+
+        for slot in 1u64..=4 {
+            let (tx_id, bundles) = ratchet.build_round(&sk, &base, &payload, 6).unwrap();
+            let contacted: Vec<LaneKey> = bundles.iter().map(|b| b.lane).collect();
+            let finalized: Vec<(LaneKey, Vec<u8>)> = bundles
+                .iter()
+                .filter(|b| !cartel.contains(&b.lane))
+                .map(|b| (b.lane, b.encode()))
+                .collect();
+            let redeemed: Vec<LaneKey> = finalized.iter().map(|(l, _)| *l).collect();
+            ratchet.observe_finalized(&contacted, &redeemed);
+
+            let refs: Vec<(LaneKey, &[u8])> =
+                finalized.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+            let out = acc.ingest_road(slot, &refs);
+            if let Some(d) = out.decoded.into_iter().next() {
+                assert_eq!(d.tx_id, tx_id);
+                decoded = Some(d);
+                break;
+            }
+        }
+
+        let dec = decoded.expect("ratchet must decode within 4 slots");
+        assert_eq!(dec.payload, payload);
+        // Every PIVOT-K bounty recipient is an honest lane and total payout == bounty.
+        assert!(dec.pivotal_payouts.iter().all(|(l, _)| !cartel.contains(l)));
+        let total_paid: u64 = dec.pivotal_payouts.iter().map(|(_, p)| *p).sum();
+        assert_eq!(total_paid, 1_200);
+        // Every excluded lane must be a cartel lane (perfect detection with eps=0).
+        assert!(ratchet.excluded().iter().all(|l| cartel.contains(l)));
+    }
+
+    #[test]
+    fn analytical_ratchet_bounds_match_section_7() {
+        // Eq. (11): effective cartel fraction strictly shrinks as cartel lanes are flagged.
+        let b0 = effective_cartel_fraction(40, 13, 0);
+        let b3 = effective_cartel_fraction(40, 13, 3);
+        let b13 = effective_cartel_fraction(40, 13, 13);
+        assert!((b0 - 13.0 / 40.0).abs() < 1e-12);
+        assert!(b3 < b0);
+        assert_eq!(b13, 0.0);
+
+        // Eq. (10): P[A_1 > delta_rec] shrinks sharply with recovery slack delta_rec.
+        let q0 = ratchet_delay_prob(40, 13, 10, 0);
+        let q5 = ratchet_delay_prob(40, 13, 10, 5);
+        assert!(q0 > 0.9);
+        assert!(q5 < 0.05);
+        assert_eq!(ratchet_delay_prob(40, 13, 10, 10), 0.0);
+    }
+}

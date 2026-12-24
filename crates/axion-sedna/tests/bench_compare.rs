@@ -85,6 +85,7 @@ fn compare_naive_mds_rateless() {
                         expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
                         fee_per_byte: 1,
                         gas_limit: 21_000,
+                        bounty: 0,
                         symbol_len: mds.share_bytes as u16,
                         decode_threshold: mds.threshold as u16,
                         symbols_per_lane: 1,
@@ -141,6 +142,7 @@ fn compare_naive_mds_rateless() {
                         expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
                         fee_per_byte: 1,
                         gas_limit: 21_000,
+                        bounty: 0,
                         symbol_len: rtl.symbol_len as u16,
                         decode_threshold: rtl.decode_threshold as u16,
                         symbols_per_lane: rtl.symbols_per_lane,
@@ -202,6 +204,7 @@ fn bench_poa_verify_cost() {
         expiry: 100,
         fee_per_byte: 1,
         gas_limit: 21_000,
+        bounty: 0,
         symbol_len: 128,
         decode_threshold: 10,
         symbols_per_lane: 2,

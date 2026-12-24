@@ -43,7 +43,7 @@ pub const MIN_SYMBOL_LEN: u16 = 64;
 pub const MAX_EXPIRY_WINDOW: u64 = 1_000;
 
 /// Fixed byte length of `PreHeader` (`H_pre`).
-pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2 + 8;
+pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2 + 8 + 8;
 
 /// Fixed byte overhead of a serialized bundle excluding symbol payloads
 /// (`M_h`: type byte + txID + lane + pre-header + commitment + 2 sigs + count).
@@ -92,6 +92,9 @@ pub struct PreHeader {
     pub fee_per_byte: u64,
     /// Reserve the entire transaction limit on every lane that might complete it.
     pub gas_limit: u64,
+    /// PIVOT-K bounty budget `B` split uniformly across the first `K` pivotal
+    /// symbols upon valid decode (arXiv:2603.17614v1 §5).
+    pub bounty: u64,
     pub payload_len: u32,
     pub symbol_len: u16,
     pub decode_threshold: u16,
@@ -120,6 +123,7 @@ impl PreHeader {
         out[61..63].copy_from_slice(&self.symbol_len.to_be_bytes());
         out[63..65].copy_from_slice(&self.decode_threshold.to_be_bytes());
         out[65..73].copy_from_slice(&self.gas_limit.to_be_bytes());
+        out[73..81].copy_from_slice(&self.bounty.to_be_bytes());
         out
     }
 
@@ -137,6 +141,7 @@ impl PreHeader {
         let symbol_len = u16::from_be_bytes(bytes[61..63].try_into().unwrap());
         let decode_threshold = u16::from_be_bytes(bytes[63..65].try_into().unwrap());
         let gas_limit = u64::from_be_bytes(bytes[65..73].try_into().unwrap());
+        let bounty = u64::from_be_bytes(bytes[73..81].try_into().unwrap());
         if gas_limit == 0 {
             return Err(BundleError::InvalidGasLimit);
         }
@@ -174,6 +179,7 @@ impl PreHeader {
         }
         Ok(Self {
             gas_limit,
+            bounty,
             variant,
             sender,
             nonce,
@@ -483,6 +489,9 @@ pub struct SendParams<'a> {
     pub fee_per_byte: u64,
     /// Reserve the entire transaction limit on every lane that might complete it.
     pub gas_limit: u64,
+    /// Optional PIVOT-K bounty budget `B` split uniformly across the first `K`
+    /// pivotal symbols upon valid decode (arXiv:2603.17614v1 §5).
+    pub bounty: u64,
     pub symbol_len: u16,
     pub decode_threshold: u16,
     pub symbols_per_lane: usize,
@@ -491,16 +500,28 @@ pub struct SendParams<'a> {
 }
 
 /// Encodes `payload` into one addressed [`Bundle`] per lane in `params.lanes`
-/// with disjoint symbol index sets `J_i` (§4).
-///
-/// TODO(sedna-phase2-ratchet): Track lanes that fail to finalize their bundles
-/// across slots and exclude them from subsequent resampling rounds (adaptive
-/// sender ratchet, arXiv:2603.17614v1 §7).
+/// with disjoint symbol index sets `J_i` starting at `j = 1` (§4).
 pub fn build_bundles(
     sk: &SigningKey,
     params: &SendParams<'_>,
     payload: &[u8],
 ) -> Result<([u8; 32], Vec<Bundle>), BundleError> {
+    build_bundles_from(sk, params, payload, 1)
+}
+
+/// Encodes `payload` into one addressed [`Bundle`] per lane in `params.lanes`
+/// with disjoint symbol indices starting at `first_symbol_index` (>= 1). Used
+/// by multi-slot repair rounds (e.g. the adaptive sender ratchet) so later
+/// slots emit fresh symbol indices under the same `tx_id`.
+pub fn build_bundles_from(
+    sk: &SigningKey,
+    params: &SendParams<'_>,
+    payload: &[u8],
+    first_symbol_index: u32,
+) -> Result<([u8; 32], Vec<Bundle>), BundleError> {
+    if first_symbol_index == 0 {
+        return Err(BundleError::Codec(CodecError::InvalidSymbolIndex(0)));
+    }
     let payload_len =
         u32::try_from(payload.len()).map_err(|_| BundleError::InvalidPayloadLen(u32::MAX))?;
     if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
@@ -530,6 +551,7 @@ pub fn build_bundles(
         expiry: params.expiry,
         fee_per_byte: params.fee_per_byte,
         gas_limit: params.gas_limit,
+        bounty: params.bounty,
         payload_len,
         symbol_len: params.symbol_len,
         decode_threshold: params.decode_threshold,
@@ -546,7 +568,7 @@ pub fn build_bundles(
     };
 
     let mut bundles = Vec::with_capacity(params.lanes.len());
-    let mut next_j = 1u32;
+    let mut next_j = first_symbol_index;
     for &lane in params.lanes {
         let mut symbols = Vec::with_capacity(params.symbols_per_lane);
         for _ in 0..params.symbols_per_lane {
@@ -677,6 +699,7 @@ mod tests {
             expiry: 100,
             fee_per_byte: 10,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 128,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -713,6 +736,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 64,
             decode_threshold: 2,
             symbols_per_lane: 2,
@@ -753,6 +777,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 64,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -775,6 +800,7 @@ mod tests {
             expiry: 100,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             payload_len: 100,
             symbol_len: 64,
             decode_threshold: 4000,

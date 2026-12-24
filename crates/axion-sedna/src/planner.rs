@@ -387,6 +387,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: plan.share_bytes.try_into().unwrap(),
             decode_threshold: plan.threshold.try_into().unwrap(),
             symbols_per_lane: 1,
@@ -415,7 +416,7 @@ mod tests {
             (19, 1, 1024, 13)
         );
         assert_eq!(plan.failure_prob, 0.0);
-        assert_eq!(plan.total_bytes, 19 * (300 + 4 + 1024));
+        assert_eq!(plan.total_bytes, 19 * (308 + 4 + 1024));
         // These 13 rows had rank 11 for 12 source blocks before the MDS prefix.
         let indices = [1, 2, 3, 6, 9, 10, 11, 12, 13, 14, 16, 17, 18];
         let msg: Vec<u8> = (0..12_000 + SIGMA_LEN).map(|i| (i % 251) as u8).collect();
@@ -468,6 +469,7 @@ mod tests {
             expiry: 1,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: plan.symbol_len.try_into().unwrap(),
             decode_threshold: plan.decode_threshold.try_into().unwrap(),
             symbols_per_lane: plan.symbols_per_lane,

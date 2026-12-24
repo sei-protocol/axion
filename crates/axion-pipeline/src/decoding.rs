@@ -262,7 +262,7 @@ pub(super) fn keep_proving(
 /// `snapshot_every`th road come with what proves them.
 #[cfg_attr(feature = "sedna", allow(clippy::too_many_arguments))]
 pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
-    mut follower: Follower<E>,
+    follower: Follower<E>,
     network: Network,
     #[cfg(feature = "sedna")] accumulator: axion_sedna::Accumulator,
     #[cfg(feature = "sedna")] ledger: Arc<Rpc<Chain>>,
@@ -276,6 +276,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
     let track_production = network.production_window().is_some();
     let score = network.participation().is_some();
+    let mut follower = follower.with_participation(score);
     let _fetching = Aborting(tokio::spawn(async move {
         loop {
             let started = Instant::now();

@@ -121,6 +121,8 @@ pub struct Follower<E> {
     others: Arc<[Other]>,
     /// Where a lane block is looked for before any peer is asked.
     held: Option<Held>,
+    /// Whether the network scores participation, see [`get_block`].
+    participation: bool,
     /// The road [`Follower::next`] returns next.
     next: u64,
     /// The road the QC stream delivers next.
@@ -161,6 +163,7 @@ impl<E: Epochs> Follower<E> {
             slots: Arc::new(Semaphore::new(GET_BLOCK.concurrent as usize)),
             others: Arc::new([]),
             held: None,
+            participation: false,
             next,
             queued: next,
             ahead: VecDeque::new(),
@@ -181,6 +184,13 @@ impl<E: Epochs> Follower<E> {
     /// [`HELD_FIRST`] looks, or after one when catching up.
     pub fn with_held(mut self, held: Held) -> Self {
         self.held = Some(held);
+        self
+    }
+
+    /// Follows a network that scores participation, whose lane blocks carry
+    /// reward evidence.
+    pub fn with_participation(mut self, participation: bool) -> Self {
+        self.participation = participation;
         self
     }
 
@@ -258,6 +268,7 @@ impl<E: Epochs> Follower<E> {
         let others = self.others.clone();
         let wants = road.header_hashes.clone();
         let held = self.held.clone();
+        let participation = self.participation;
         // A full window of roads ahead is a follower catching up, on roads
         // consensus is not about to bring it.
         let patient = held.is_some() && self.ahead.len() + 1 < PREFETCH;
@@ -330,7 +341,7 @@ impl<E: Epochs> Follower<E> {
                                     let got = if has_ready_other {
                                         match tokio::time::timeout(
                                             primary_timeout,
-                                            get_block(&mux, index, offset as u64),
+                                            get_block(&mux, index, offset as u64, participation),
                                         )
                                         .await
                                         {
@@ -338,7 +349,7 @@ impl<E: Epochs> Follower<E> {
                                             Err(_) => None,
                                         }
                                     } else {
-                                        get_block(&mux, index, offset as u64).await?
+                                        get_block(&mux, index, offset as u64, participation).await?
                                     };
                                     if let Some(b) = got {
                                         verify_block(&b, &want).map_err(invalid)?;
@@ -346,7 +357,10 @@ impl<E: Epochs> Follower<E> {
                                     }
                                     continue;
                                 };
-                                if let Some(b) = others[i].ask(index, offset as u64, &want).await {
+                                if let Some(b) = others[i]
+                                    .ask(index, offset as u64, participation, &want)
+                                    .await
+                                {
                                     return Ok((offset, b));
                                 }
                             }
@@ -422,9 +436,19 @@ impl Other {
     /// stream slots is free. A peer that does not answer within [`ASK_OTHER`]
     /// of taking the slot, or sends a bad block, is set aside for
     /// [`STALL_COOLDOWN`].
-    async fn ask(&self, index: u64, offset: u64, want: &Hash) -> Option<Block> {
+    async fn ask(
+        &self,
+        index: u64,
+        offset: u64,
+        participation: bool,
+        want: &Hash,
+    ) -> Option<Block> {
         let _slot = self.slots.try_acquire().ok()?;
-        let asked = tokio::time::timeout(ASK_OTHER, get_block(&self.mux, index, offset)).await;
+        let asked = tokio::time::timeout(
+            ASK_OTHER,
+            get_block(&self.mux, index, offset, participation),
+        )
+        .await;
         let block = match asked {
             Ok(Ok(None)) => Ok(None),
             Ok(Ok(Some(b))) if verify_block(&b, want).is_ok() => Ok(Some(b)),
@@ -557,6 +581,14 @@ mod tests {
     async fn follows_verified_roads() {
         let b = follow(|_| {}).await.unwrap();
         assert_eq!((b.road.index(), b.blocks), (150, golden().blocks));
+    }
+
+    #[tokio::test]
+    async fn drops_reward_evidence_without_participation() {
+        let b = follow(|b| b.payload.as_mut().unwrap().reward_evidence = vec![vec![1]])
+            .await
+            .unwrap();
+        assert_eq!(b.blocks, golden().blocks);
     }
 
     #[tokio::test]
@@ -725,7 +757,7 @@ mod tests {
         let asks: Vec<_> = (0..=GET_BLOCK.concurrent)
             .map(|_| {
                 let other = other.clone();
-                tokio::spawn(async move { other.ask(150, 0, &want).await })
+                tokio::spawn(async move { other.ask(150, 0, false, &want).await })
             })
             .collect();
         let mut answered = 0;

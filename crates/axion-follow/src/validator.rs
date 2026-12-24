@@ -887,7 +887,8 @@ mod tests {
             let mux = Mux::new(client_config());
             let run = mux.clone();
             tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
-            let block = tokio::time::timeout(Duration::from_secs(10), get_block(&mux, 0, 0)).await;
+            let block =
+                tokio::time::timeout(Duration::from_secs(10), get_block(&mux, 0, 0, false)).await;
             match served {
                 true => assert_eq!(block.expect("answered").unwrap(), None),
                 false => assert!(!matches!(block, Ok(Ok(_))), "{block:?}"),

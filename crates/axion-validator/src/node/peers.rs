@@ -9,7 +9,7 @@ use axion_p2p::autobahn::{
     AppProposal, AppQc, Block, CommitQc, FullCommitQc, Hash, LaneId, SignedAppVote, SignedBlock,
 };
 use axion_p2p::follow::Epochs;
-use axion_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
+use axion_p2p::giga::{self, AppVote, LaneVote};
 use axion_p2p::hot;
 use axion_p2p::mux::Mux;
 use axion_p2p::verify::{
@@ -513,11 +513,13 @@ impl Node {
             tasks.spawn(async move {
                 let (index, offset) = claim.key.expect("claim holds key");
                 let started = Instant::now();
-                let got =
-                    tokio::time::timeout(ASK_PEER, giga::get_block(&mux, index, offset as u64))
-                        .await
-                        .map_err(other)
-                        .and_then(|got| got);
+                let got = tokio::time::timeout(
+                    ASK_PEER,
+                    giga::get_block(&mux, index, offset as u64, node.rewards.is_some()),
+                )
+                .await
+                .map_err(other)
+                .and_then(|got| got);
                 Stats::bump(&node.stats.fetches);
                 Stats::add(&node.stats.fetch_nanos, started.elapsed());
                 match got {
@@ -787,7 +789,7 @@ impl Node {
         loop {
             let first = self.lock().lanes.next(&peer).unwrap_or_default();
             let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
-            while let Ok(m) = s.recv_msg::<LaneProposal>().await {
+            while let Ok(m) = giga::recv_lane_proposal(&s, self.rewards.is_some()).await {
                 if let Some(block) = m.into_block() {
                     self.take_block(block).await?;
                 }

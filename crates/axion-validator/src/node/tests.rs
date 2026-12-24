@@ -2,6 +2,7 @@ mod crash_matrix;
 mod crash_one;
 mod reward_delay;
 mod reward_evidence;
+mod unknown_fields;
 use super::commits::road_of;
 use super::epoch::{held_lanes, restored_lanes};
 use super::peers::{Checked, BAD_SIGNATURES};

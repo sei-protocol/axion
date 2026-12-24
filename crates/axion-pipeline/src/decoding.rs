@@ -522,10 +522,18 @@ pub fn resolve_sedna_road(
     // Phase 1 requires an inactive SIP-5 registry. PQ builds decode those
     // envelopes before refusing them, classical builds drop them up front.
     // Dropped inputs cannot execute and need no gas reservation.
+    // SIP-6 keeps at most one envelope per sender and nonce, including
+    // exact copies from other lanes. Before the parent is available we
+    // cannot know which bid wins. Reserve the largest possible limit once.
+    let mut reserved = std::collections::HashMap::with_capacity(plain.txs().len());
     let mut after_plain = network.gas_limit;
     for tx in plain.txs() {
         if matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
-            after_plain = after_plain.saturating_sub(tx.gas_limit());
+            let limit = reserved.entry((tx.sender, tx.nonce())).or_insert(0);
+            if tx.gas_limit() > *limit {
+                after_plain = after_plain.saturating_sub(tx.gas_limit() - *limit);
+                *limit = tx.gas_limit();
+            }
         }
     }
     let refs: Vec<_> = bundles

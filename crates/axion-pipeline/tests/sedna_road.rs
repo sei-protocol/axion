@@ -352,6 +352,38 @@ fn only_accepted_plain_transactions_reduce_deferred_headroom() {
         assert_eq!(decoded.txs()[5].tip_cap(), Some(U256::from(tip)));
     }
 
+    // A second lane replicates the last transfer and a third submits a
+    // competing bid. SIP-6 can execute only one of the three at nonce 4.
+    let mut replay = restore_sedna(&network, &state, 2).unwrap();
+    let mut raw: Vec<_> = (0..5).map(transfer).collect();
+    raw.push(transfer(4));
+    raw.push(sign_eip1559(
+        &signer,
+        network.evm.chain_id,
+        4,
+        2_000_000_000,
+    ));
+    let mut lanes = vec![
+        (lane_id_for(lane_key(1)), 5),
+        (lane_id_for(lane_key(2)), 1),
+        (lane_id_for(lane_key(3)), 1),
+    ];
+    let decoded = decode_sedna(
+        &network,
+        road(2, raw),
+        &mut lanes,
+        &mut replay,
+        &state,
+        &|_| None,
+    )
+    .unwrap();
+    assert!(!replay.has_deferred());
+    assert_eq!(decoded.txs().len(), 8);
+    let mut fork = FlatState::from_entries(state.entries());
+    let planned = plan(&Sequential, &fork, &network, &tip, decoded).unwrap();
+    let executed = commit(&mut fork, &network, &tip, planned).unwrap();
+    assert_eq!(executed.output.receipts.len(), 6);
+
     // The deferred high-tip transaction cannot take a slot from ordinary
     // transfers on road 2. Road 3 has exactly one transfer's worth of gas left.
     for (height, start, count) in [(2, 0, 6), (3, 6, 5)] {

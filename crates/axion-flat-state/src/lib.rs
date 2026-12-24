@@ -244,6 +244,12 @@ impl Shards {
 
     /// Applies `changes`, keeping the deleted keys of base rows if `based`.
     fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
+        // A cursor update changes just one row. Skip partitioning and scheduling all shards.
+        match changes.as_slice() {
+            [] => return,
+            [(key, _, _)] => return self.0[shard(key)].apply(changes, based),
+            _ => {}
+        }
         let at: Vec<usize> = changes.par_iter().map(|(key, _, _)| shard(key)).collect();
         let mut parts = vec![Vec::new(); SHARDS];
         for (change, at) in changes.into_iter().zip(at) {

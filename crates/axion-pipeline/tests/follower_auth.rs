@@ -323,10 +323,15 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
     frame.extend_from_slice(&payload);
     c_conn.writer.write(&frame).await.unwrap();
     c_conn.writer.flush().await.unwrap();
-    drop(c_conn);
 
+    let err = server_task
+        .await
+        .unwrap()
+        .err()
+        .expect("validator proof using earlier scheduled scheme must be rejected");
     assert!(
-        server_task.await.unwrap().is_err(),
-        "validator proof using earlier scheduled scheme must be rejected"
+        err.to_string().contains("validator_signature"),
+        "expected validator_signature error, got: {err}"
     );
+    drop(c_conn);
 }

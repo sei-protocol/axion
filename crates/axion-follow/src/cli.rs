@@ -414,6 +414,35 @@ impl KeyScheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PqScheme {
+    Mldsa44,
+    Mldsa65,
+    Mldsa87,
+    Shake192f,
+}
+
+#[cfg(feature = "pq")]
+impl PqScheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mldsa44 => "mldsa44",
+            Self::Mldsa65 => "mldsa65",
+            Self::Mldsa87 => "mldsa87",
+            Self::Shake192f => "shake192f",
+        }
+    }
+
+    fn to_hot_scheme(self) -> axion_pq::hot::Scheme {
+        match self {
+            Self::Mldsa44 => axion_pq::hot::Scheme::MlDsa44,
+            Self::Mldsa65 => axion_pq::hot::Scheme::MlDsa65,
+            Self::Mldsa87 => axion_pq::hot::Scheme::MlDsa87,
+            Self::Shake192f => axion_pq::hot::Scheme::Shake192f,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum KeyCmd {
     /// Generate a new PKCS#8 PEM private key.
@@ -434,6 +463,14 @@ pub enum KeyCmd {
     Pubkey {
         /// Path to PKCS#8 PEM key file.
         path: PathBuf,
+    },
+    /// Print a validator's seed-derived PQ hot public key for `axion key cert` (requires --features pq).
+    HotPubkey {
+        /// Path to validator Ed25519 PKCS#8 PEM key file.
+        path: PathBuf,
+        /// Target PQ hot-key scheme: mldsa44, mldsa65, mldsa87, or shake192f.
+        #[arg(long, value_enum)]
+        scheme: PqScheme,
     },
     /// Convert a legacy seid Ed25519 JSON key to PKCS#8 PEM.
     ImportSeid {
@@ -929,6 +966,7 @@ fn run_key(cmd: KeyCmd, json: bool) -> Result<ExitCode, CliErr> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        KeyCmd::HotPubkey { path, scheme } => run_key_hot_pubkey(&path, scheme, json),
         KeyCmd::ImportSeid { path, out } => {
             let raw = read_bounded(&path, MAX_KEY_FILE_BYTES)?;
             let pem = import_seid_json(&raw)
@@ -1057,6 +1095,34 @@ fn inspect_pem_file(path: &Path) -> Result<(KeyScheme, Vec<u8>), CliErr> {
             Ok((KeyScheme::Shake192f, key.public().to_vec()))
         }
     }
+}
+
+#[cfg(not(feature = "pq"))]
+fn run_key_hot_pubkey(_path: &Path, _scheme: PqScheme, _json: bool) -> Result<ExitCode, CliErr> {
+    Err(CliErr::pq_unsupported())
+}
+
+#[cfg(feature = "pq")]
+fn run_key_hot_pubkey(path: &Path, scheme: PqScheme, json: bool) -> Result<ExitCode, CliErr> {
+    let raw = read_bounded_utf8(path, MAX_KEY_FILE_BYTES)?;
+    let seed = pem::decode_ed25519(&raw)
+        .map_err(|e| CliErr::config(format!("{}: {e}", path.display())))?;
+    let hot = axion_p2p::hot::hot_key(scheme.to_hot_scheme(), &seed);
+    let hot_hex = hex::encode(hot.public());
+    if json {
+        let validator_hex = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&seed));
+        println!(
+            "{}",
+            serde_json::json!({
+                "validator_key": validator_hex,
+                "scheme": scheme.as_str(),
+                "hot_pubkey": hot_hex,
+            })
+        );
+    } else {
+        println!("{hot_hex}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(not(feature = "pq"))]

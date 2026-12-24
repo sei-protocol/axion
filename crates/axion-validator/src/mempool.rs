@@ -3,9 +3,13 @@
 //! policy; its blocks need only stay within the limits every member enforces.
 
 use std::collections::hash_map::Entry;
+#[cfg(feature = "sedna")]
+use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(feature = "pq")]
 use std::hash::{BuildHasher, RandomState};
+#[cfg(feature = "sedna")]
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use alloy_primitives::U256;
@@ -280,7 +284,7 @@ struct Finalised {
 
 #[cfg(feature = "sedna")]
 struct Bundle {
-    raw: Vec<u8>,
+    raw: Arc<Vec<u8>>,
     expiry: u64,
     gas: u64,
 }
@@ -336,6 +340,10 @@ pub struct Mempool {
     /// Verified Sedna coded bundles queued for this validator's lane (FIFO).
     #[cfg(feature = "sedna")]
     sedna_queue: VecDeque<Bundle>,
+    /// This lane's queued and sealed bytes, shared with the entries above.
+    /// Different repair bundles can carry the same transaction ID.
+    #[cfg(feature = "sedna")]
+    sedna_pending: HashSet<Arc<Vec<u8>>>,
     /// First road still eligible, including the latest admission view.
     #[cfg(feature = "sedna")]
     sedna_next: u64,
@@ -373,13 +381,15 @@ impl Mempool {
             #[cfg(feature = "sedna")]
             sedna_queue: VecDeque::new(),
             #[cfg(feature = "sedna")]
+            sedna_pending: HashSet::new(),
+            #[cfg(feature = "sedna")]
             sedna_next: 0,
             #[cfg(feature = "sedna")]
             sedna_first: false,
         }
     }
 
-    /// Queues a verified Sedna bundle for this validator's lane.
+    /// Queues a verified Sedna bundle once while it is pending on this lane.
     #[cfg(feature = "sedna")]
     pub fn insert_sedna(
         &mut self,
@@ -395,11 +405,15 @@ impl Mempool {
         if expiry < next {
             return Err(Refused::Expired);
         }
-        if self.len() >= self.capacity {
-            return Err(Refused::Full);
-        }
         if !self.limits.fits(1, raw.len(), gas, gas) {
             return Err(Refused::TooLarge);
+        }
+        if self.len() >= self.capacity && !self.sedna_pending.contains(&raw) {
+            return Err(Refused::Full);
+        }
+        let raw = Arc::new(raw);
+        if !self.sedna_pending.insert(Arc::clone(&raw)) {
+            return Ok(());
         }
         self.sedna_queue.push_back(Bundle { raw, expiry, gas });
         self.ids += 1;
@@ -411,7 +425,13 @@ impl Mempool {
         if next > self.sedna_next {
             self.sedna_next = next;
             // Expiries need not follow arrival order.
-            self.sedna_queue.retain(|bundle| bundle.expiry >= next);
+            self.sedna_queue.retain(|bundle| {
+                if bundle.expiry < next {
+                    self.sedna_pending.remove(&bundle.raw);
+                    return false;
+                }
+                true
+            });
         }
     }
 
@@ -845,6 +865,10 @@ impl Mempool {
         if road >= self.executed_below {
             self.awaiting_execution.push_back(road);
         }
+        #[cfg(feature = "sedna")]
+        for bundle in block.bundles {
+            self.sedna_pending.remove(&bundle.raw);
+        }
         for (tx, id) in block.txs {
             let p = self.pending.get_mut(&tx.sender);
             let Some(p) = p.filter(|p| p.id == id && p.first == tx.nonce) else {
@@ -1114,6 +1138,8 @@ impl Mempool {
                 for bundle in block.bundles.into_iter().rev() {
                     if bundle.expiry >= self.sedna_next {
                         self.sedna_queue.push_front(bundle);
+                    } else {
+                        self.sedna_pending.remove(&bundle.raw);
                     }
                 }
             }
@@ -1165,7 +1191,7 @@ impl Mempool {
             .sedna_queue
             .drain(..plan.bundles)
             .inspect(|bundle| {
-                raw_txs.push(bundle.raw.clone());
+                raw_txs.push(bundle.raw.as_ref().clone());
             })
             .collect();
         self.sealed.push_back(Sealed {
@@ -1259,6 +1285,38 @@ mod tests {
         }
 
         #[test]
+        fn exact_retries_take_one_slot_until_finality() {
+            let mut pool = Mempool::new(limits(1), 1);
+            let submit = |pool: &mut Mempool| pool.insert_sedna(vec![1], 1, 5, 10).unwrap();
+            submit(&mut pool);
+            submit(&mut pool); // Already full.
+            assert_eq!((pool.len(), pool.admitted()), (1, 1));
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1]]);
+            submit(&mut pool);
+            assert!(pool.is_empty());
+            pool.unseal();
+            submit(&mut pool);
+            assert_eq!((pool.len(), pool.admitted()), (1, 1));
+            pool.seal(SystemTime::UNIX_EPOCH);
+            pool.finalise(1);
+            submit(&mut pool);
+            assert_eq!((pool.len(), pool.admitted()), (1, 2));
+        }
+
+        #[test]
+        fn different_repairs_and_other_lanes_are_independent() {
+            let mut pool = Mempool::new(limits(2), 2);
+            let mut other = Mempool::new(limits(2), 2);
+            let mut repair = vec![7; 32];
+            repair.push(1);
+            pool.insert_sedna(repair.clone(), 1, 5, 10).unwrap();
+            other.insert_sedna(repair.clone(), 1, 5, 10).unwrap();
+            repair[32] = 2;
+            pool.insert_sedna(repair, 1, 5, 10).unwrap();
+            assert_eq!((pool.len(), other.len()), (2, 1));
+        }
+
+        #[test]
         fn capacity_and_metrics_cover_both_queues() {
             let mut pool = Mempool::new(limits(2), 2);
             pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
@@ -1317,6 +1375,7 @@ mod tests {
             pool.insert_sedna(vec![5], 6, 6, 1).unwrap();
             pool.unseal();
             assert_eq!((pool.len(), pool.admitted()), (2, 5));
+            assert_eq!(pool.sedna_pending.len(), 2);
             assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![2]]);
             assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![5]]);
         }
@@ -1327,6 +1386,7 @@ mod tests {
             pool.insert_sedna(vec![1], 1, 4, 1).unwrap();
             pool.insert_sedna(vec![2], 1, 1, 1).unwrap();
             pool.insert_sedna(vec![3], 2, 2, 1).unwrap();
+            assert_eq!(pool.sedna_pending.len(), 2);
             assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1], vec![3]]);
         }
 

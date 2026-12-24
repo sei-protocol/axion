@@ -91,7 +91,8 @@ fn compare_naive_mds_rateless() {
                     .iter()
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
-                let mut acc = Accumulator::new(0);
+                // Measure the full batch independent of per-road scheduling.
+                let mut acc = Accumulator::with_decode_budget(0, u64::MAX);
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();
@@ -144,7 +145,8 @@ fn compare_naive_mds_rateless() {
                     .iter()
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
-                let mut acc = Accumulator::new(0);
+                // Measure the full batch independent of per-road scheduling.
+                let mut acc = Accumulator::with_decode_budget(0, u64::MAX);
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();

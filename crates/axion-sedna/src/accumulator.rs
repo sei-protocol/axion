@@ -12,10 +12,9 @@ use rayon::prelude::*;
 use crate::bundle::{self, Bundle, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
 
-/// Deterministic per-road GF(256) elimination work cap (`sum(k_src^2 * rows)`),
-/// bounding worst-case execution-time decode CPU even under adversarial floods.
-/// Excess ready transactions are deferred deterministically (by `tx_id`) to the
-/// next finalized road.
+/// Per-road elimination budget in GF(256) elements, including both the
+/// coefficient matrix and the symbol bytes. A single larger solve may run
+/// alone to ensure progress. Its size is bounded by the wire limits.
 pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
 
 /// One transaction payload reconstructed and commitment-verified at `height`.
@@ -60,14 +59,15 @@ enum EntryState {
 }
 
 struct Entry {
+    ready_since: Option<u64>,
     state: EntryState,
 }
 
 /// Deterministic Sedna state machine held alongside chain execution state.
 pub struct Accumulator {
     entries: HashMap<[u8; 32], Entry>,
-    /// Ready `tx_id`s deferred from a previous road that hit `decode_ops_budget`.
-    deferred: BTreeSet<[u8; 32]>,
+    /// Ready in (first ready road, tx_id) order, including deferred work.
+    deferred: BTreeSet<(u64, [u8; 32])>,
     min_fee_per_byte: u64,
     decode_ops_budget: u64,
     // Append in consensus order, rewriting only new and expired pages.
@@ -124,7 +124,6 @@ impl Accumulator {
         self.dirty.clear();
         self.pages.clear();
         let mut outcome = RoadOutcome::default();
-        let mut ready_candidates: Vec<_> = std::mem::take(&mut self.deferred).into_iter().collect();
 
         // Verify bundles in parallel while preserving exact `(lane, position)`
         // order for deterministic per-`(txID, j)` deduplication below.
@@ -159,6 +158,7 @@ impl Accumulator {
                     .insert((b.header.pre.expiry, ids.len() / checkpoint::PAGE));
                 ids.push(b.tx_id);
                 Entry {
+                    ready_since: None,
                     state: EntryState::Pending {
                         pre: b.header.pre,
                         commitment: b.header.commitment,
@@ -182,40 +182,40 @@ impl Accumulator {
                 if added {
                     self.dirty.insert(b.tx_id);
                 }
-                if added && symbols.len() >= usize::from(pre.decode_threshold) {
-                    ready_candidates.push(b.tx_id);
+                if added
+                    && entry.ready_since.is_none()
+                    && symbols.len() >= usize::from(pre.decode_threshold)
+                {
+                    entry.ready_since = Some(height);
+                    self.deferred.insert((height, b.tx_id));
                 }
             }
         }
 
-        // Deduplicate candidates in deterministic `tx_id` order and enforce the
-        // per-road decode-work budget before dispatching parallel GF(256) solves.
-        ready_candidates.sort_unstable();
-        ready_candidates.dedup();
-
-        let mut budgeted = Vec::with_capacity(ready_candidates.len());
-        let mut ops_used = 0u64;
-        for tx_id in ready_candidates {
-            let Some(Entry {
-                state: EntryState::Pending { pre, symbols, .. },
-            }) = self.entries.get(&tx_id)
-            else {
-                continue;
+        // Serve earlier roads first. A fresh low ID must never displace
+        // deferred work. Leave the untouched tail in the ordered index.
+        let mut budgeted = Vec::new();
+        let mut left = self.decode_ops_budget;
+        while let Some(&(_, tx_id)) = self.deferred.first() {
+            let entry = self.entries.get_mut(&tx_id).expect("ready entry");
+            let EntryState::Pending { pre, symbols, .. } = &entry.state else {
+                unreachable!("only pending entries are queued");
             };
-            let msg_len = SIGMA_LEN + pre.payload_len as usize;
-            let k_src = msg_len.div_ceil(usize::from(pre.symbol_len)) as u64;
-            let ops = k_src
-                .saturating_mul(k_src)
-                .saturating_mul(symbols.len() as u64);
-            if ops_used > 0 && ops_used.saturating_add(ops) > self.decode_ops_budget {
-                self.deferred.insert(tx_id);
-                continue;
+            let width = usize::from(pre.symbol_len);
+            let k = (SIGMA_LEN + pre.payload_len as usize).div_ceil(width) as u64;
+            // Each pivot updates at most 'rows' rows of [A | B].
+            let ops = k * symbols.len() as u64 * (k + width as u64);
+            if !budgeted.is_empty() && ops > left {
+                break;
             }
-            ops_used = ops_used.saturating_add(ops);
-            // A deferred entry may change state without any new symbols.
+            left = left.saturating_sub(ops);
+            self.deferred.pop_first();
+            entry.ready_since = None;
             self.dirty.insert(tx_id);
             budgeted.push(tx_id);
         }
+        // The output order remains tx_id order within the chosen set.
+        budgeted.sort_unstable();
 
         enum DecodeOutcome {
             Verified(Vec<u8>),
@@ -306,8 +306,9 @@ impl Accumulator {
                 .extend((0..ids.len().div_ceil(checkpoint::PAGE)).map(|page| (expiry, page)));
             expired += ids.len();
             for id in ids {
-                self.entries.remove(&id);
-                self.deferred.remove(&id);
+                if let Some(since) = self.entries.remove(&id).and_then(|e| e.ready_since) {
+                    self.deferred.remove(&(since, id));
+                }
                 self.dirty.insert(id);
             }
         }

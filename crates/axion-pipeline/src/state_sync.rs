@@ -397,8 +397,8 @@ fn stage_snapshot(
         proved,
     } = snapshot;
     let road = app_data.height;
-    // Verify and import chunks in ascending key order so B-tree backends
-    // append sequentially instead of splitting pages across DB sections.
+    // Order chunks by first_key to improve B-tree append locality across DB
+    // sections (Misc keys can still span EVM prefixes, so order is approximate).
     let mut jobs = chunk_jobs(&manifest);
     jobs.sort_by(|a, b| a.chunk_ref.first_key.cmp(&b.chunk_ref.first_key));
     let (mut tally, mut checker) = (ChunkTally::default(), Checker::new(road));

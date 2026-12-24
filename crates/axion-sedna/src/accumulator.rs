@@ -1,8 +1,15 @@
 //! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
 
 const MAX_REPAIR_ROWS: usize = 16;
+
+/// Phase 1 consensus limits. Closed IDs count until their inclusive expiry
+/// because removing them sooner would allow the same payload to execute twice.
+pub const MAX_RETAINED_IDS: usize = 262_144;
+/// Logical reservation for pending symbol data and indices. Per-entry metadata
+/// and the expiry index are bounded separately by `MAX_RETAINED_IDS`.
+pub const MAX_RESERVED_SYMBOL_BYTES: usize = 256 * 1024 * 1024;
 
 mod checkpoint;
 pub use checkpoint::Change;
@@ -34,11 +41,13 @@ pub struct RoadOutcome {
     pub decoded: Vec<DecodedPayload>,
     /// Finalized bundles that failed decoding or `Ver = 1` and were dropped.
     pub dropped_invalid: usize,
+    /// Verified bundles for new IDs that did not fit. No partial entry is saved.
+    pub dropped_capacity: usize,
     /// Verified finalized bundles processed (charged bandwidth fees in full spec).
     pub verified_bundles: usize,
     /// Total serialized bytes of verified finalized bundles.
     pub verified_bytes: usize,
-    /// Pending transactions pruned because their expiry height elapsed.
+    /// Pending and closed IDs pruned at the end of their expiry road.
     pub expired: usize,
 }
 
@@ -63,9 +72,49 @@ struct Entry {
     state: EntryState,
 }
 
+fn max_rows(pre: &PreHeader) -> usize {
+    usize::from(pre.decode_threshold) + MAX_REPAIR_ROWS
+}
+
+impl Entry {
+    // Reserve the full symbol allowance on the first bundle. Filling the
+    // accumulator cannot strand all pending IDs one symbol short of decoding.
+    fn reservation(&self) -> usize {
+        match &self.state {
+            EntryState::Pending { pre, .. } => {
+                max_rows(pre) * (usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD)
+            }
+            EntryState::Closed => 0,
+        }
+    }
+}
+
+// Only tests inject smaller limits. Nodes cannot tune these locally.
+#[derive(Clone, Copy)]
+struct Capacity {
+    max_ids: usize,
+    free_symbol_bytes: usize,
+}
+
+impl Capacity {
+    const INITIAL: Self = Self {
+        max_ids: MAX_RETAINED_IDS,
+        free_symbol_bytes: MAX_RESERVED_SYMBOL_BYTES,
+    };
+
+    fn reserve(&mut self, entry: &Entry) -> bool {
+        let Some(remaining) = self.free_symbol_bytes.checked_sub(entry.reservation()) else {
+            return false;
+        };
+        self.free_symbol_bytes = remaining;
+        true
+    }
+}
+
 /// Deterministic Sedna state machine held alongside chain execution state.
 pub struct Accumulator {
     entries: HashMap<[u8; 32], Entry>,
+    capacity: Capacity,
     /// Ready in (first ready road, tx_id) order, including deferred work.
     deferred: BTreeSet<(u64, [u8; 32])>,
     min_fee_per_byte: u64,
@@ -90,6 +139,7 @@ impl Accumulator {
     pub fn with_decode_budget(min_fee_per_byte: u64, decode_ops_budget: u64) -> Self {
         Self {
             entries: HashMap::new(),
+            capacity: Capacity::INITIAL,
             deferred: BTreeSet::new(),
             expiry: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -152,23 +202,34 @@ impl Accumulator {
             // sender from FlatKV before EVM execution (even for duplicates or
             // late bundles after `Closed`, per paper §4–5).
 
-            let entry = self.entries.entry(b.tx_id).or_insert_with(|| {
-                let ids = self.expiry.entry(b.header.pre.expiry).or_default();
-                self.pages
-                    .insert((b.header.pre.expiry, ids.len() / checkpoint::PAGE));
-                ids.push(b.tx_id);
-                Entry {
-                    ready_since: None,
-                    state: EntryState::Pending {
-                        pre: b.header.pre,
-                        commitment: b.header.commitment,
-                        symbols: BTreeMap::new(),
-                    },
+            // Capacity decisions follow finalized input order, never worker
+            // completion order. Existing IDs keep their space even at the cap.
+            let full = self.entries.len() >= self.capacity.max_ids;
+            let entry = match self.entries.entry(b.tx_id) {
+                hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                hash_map::Entry::Vacant(slot) => {
+                    let entry = Entry {
+                        ready_since: None,
+                        state: EntryState::Pending {
+                            pre: b.header.pre,
+                            commitment: b.header.commitment,
+                            symbols: BTreeMap::new(),
+                        },
+                    };
+                    if full || !self.capacity.reserve(&entry) {
+                        outcome.dropped_capacity += 1;
+                        continue;
+                    }
+                    let expiry = b.header.pre.expiry;
+                    let ids = self.expiry.entry(expiry).or_default();
+                    self.pages.insert((expiry, ids.len() / checkpoint::PAGE));
+                    ids.push(b.tx_id);
+                    slot.insert(entry)
                 }
-            });
+            };
 
             if let EntryState::Pending { pre, symbols, .. } = &mut entry.state {
-                let max_symbols = usize::from(pre.decode_threshold).saturating_add(MAX_REPAIR_ROWS);
+                let max_symbols = max_rows(pre);
                 let mut added = false;
                 for (j, y) in b.symbols {
                     if symbols.len() >= max_symbols {
@@ -275,17 +336,13 @@ impl Accumulator {
                         height,
                         payload,
                     });
-                    entry.state = EntryState::Closed;
                 }
-                DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {
-                    // Full-rank decode failed commitment check (malicious sender): close.
-                    entry.state = EntryState::Closed;
-                }
-                DecodeOutcome::Underdetermined => {
-                    // Residual `δ_code`: keep symbols and retry on the next height
-                    // when additional verified symbols arrive (§4–5 Def 2).
-                }
+                DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {}
+                // Keep the reservation until new symbols arrive or the ID expires.
+                DecodeOutcome::Underdetermined => continue,
             }
+            self.capacity.free_symbol_bytes += entry.reservation();
+            entry.state = EntryState::Closed;
         }
 
         // Prune expired entries at the end of `height`.
@@ -306,7 +363,9 @@ impl Accumulator {
                 .extend((0..ids.len().div_ceil(checkpoint::PAGE)).map(|page| (expiry, page)));
             expired += ids.len();
             for id in ids {
-                if let Some(since) = self.entries.remove(&id).and_then(|e| e.ready_since) {
+                let entry = self.entries.remove(&id).expect("indexed live entry");
+                self.capacity.free_symbol_bytes += entry.reservation();
+                if let Some(since) = entry.ready_since {
                     self.deferred.remove(&(since, id));
                 }
                 self.dirty.insert(id);

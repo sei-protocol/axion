@@ -2,7 +2,7 @@
 //! expiry, even after decoding. A paged index bounds recovery to one expiry
 //! window and the live entries, independent of retained EVM history.
 
-use super::{Accumulator, Entry, EntryState};
+use super::{Accumulator, Capacity, Entry, EntryState};
 use crate::bundle::{compute_tx_id, PreHeader, MAX_EXPIRY_WINDOW, PRE_HEADER_LEN};
 use std::collections::BTreeMap;
 
@@ -82,7 +82,7 @@ impl Entry {
         if rows.is_empty()
             || (tag == 2 && rows.len() / width < usize::from(pre.decode_threshold))
             || !rows.len().is_multiple_of(width)
-            || rows.len() / width > usize::from(pre.decode_threshold) + super::MAX_REPAIR_ROWS
+            || rows.len() / width > super::max_rows(&pre)
         {
             return None;
         }
@@ -135,19 +135,39 @@ impl Accumulator {
     pub fn restore(
         min_fee_per_byte: u64,
         next: u64,
+        read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<Self, String> {
+        Self::restore_with_capacity(min_fee_per_byte, next, Capacity::INITIAL, read)
+    }
+
+    // Rebuild reservations from authenticated entries. Never truncate a
+    // checkpoint to fit, which would change the next road's execution.
+    fn restore_with_capacity(
+        min_fee_per_byte: u64,
+        next: u64,
+        capacity: Capacity,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, String>,
     ) -> Result<Self, String> {
-        let mut acc = Self::new(min_fee_per_byte);
+        let mut acc = Self {
+            capacity,
+            ..Self::new(min_fee_per_byte)
+        };
         for expiry in next..=next.saturating_add(MAX_EXPIRY_WINDOW - 1) {
             let mut page = 0;
             while let Some(bytes) = read(&index_key(expiry, page))? {
                 if bytes.is_empty() || bytes.len() > PAGE * 32 || !bytes.len().is_multiple_of(32) {
                     return Err("malformed Sedna expiry index".into());
                 }
+                if bytes.len() / 32 > acc.capacity.max_ids - acc.entries.len() {
+                    return Err("Sedna checkpoint exceeds retained ID limit".into());
+                }
                 let ids = acc.expiry.entry(expiry).or_default();
                 for &id in bytes.as_chunks::<32>().0 {
                     let row = read(&entry_key(&id))?.ok_or("missing Sedna entry")?;
                     let entry = Entry::decode(&id, expiry, &row).ok_or("malformed Sedna entry")?;
+                    if !acc.capacity.reserve(&entry) {
+                        return Err("Sedna checkpoint exceeds symbol byte limit".into());
+                    }
                     if let Some(since) = entry.ready_since {
                         if since >= next || expiry - since > MAX_EXPIRY_WINDOW {
                             return Err("invalid deferred Sedna height".into());
@@ -191,6 +211,109 @@ mod tests {
         let (id, bundles) =
             build_bundles(&SigningKey::from_bytes(&[1; 32]), &params, &[7; 128]).unwrap();
         (id, [bundles[0].encode(), bundles[1].encode()])
+    }
+
+    // Each pair needs two 128-byte symbols, plus the bounded repair allowance.
+    const PAIR_BYTES: usize = (2 + super::super::MAX_REPAIR_ROWS) * (128 + 4);
+
+    #[test]
+    fn byte_limit_reserves_completion_and_never_writes_a_refused_id() {
+        let (id, a) = pair(1, 8);
+        let (_, b) = pair(2, 9);
+        let mut acc = Accumulator::default();
+        acc.capacity.free_symbol_bytes = PAIR_BYTES;
+        let first = acc.ingest_road(1, &[([0; 32], &a[0]), ([0; 32], &b[0])]);
+        assert_eq!(first.dropped_capacity, 1);
+        assert_eq!(first.verified_bundles, 2);
+        assert_eq!(acc.capacity.free_symbol_bytes, 0);
+        assert_eq!(acc.take_changes().len(), 2); // One ID and one index.
+        let retry = acc.ingest_road(2, &[([0; 32], &a[0]), ([0; 32], &b[0])]);
+        assert_eq!(retry.dropped_capacity, 1);
+        assert!(acc.take_changes().is_empty());
+        let finish = acc.ingest_road(3, &[([1; 32], &a[1])]);
+        assert_eq!(finish.decoded[0].tx_id, id);
+        assert_eq!(acc.capacity.free_symbol_bytes, PAIR_BYTES);
+        assert_eq!(acc.ingest_road(4, &[([0; 32], &b[0])]).dropped_capacity, 0);
+        assert_eq!(acc.prune_expired(8), 1); // Closed A releases no bytes twice.
+        assert_eq!(acc.capacity.free_symbol_bytes, 0);
+        assert_eq!(acc.prune_expired(9), 1);
+        assert_eq!(acc.capacity.free_symbol_bytes, PAIR_BYTES);
+    }
+
+    #[test]
+    fn id_limit_keeps_closed_ids_until_expiry_and_allows_completion() {
+        let (_, a) = pair(1, 3);
+        let (_, b) = pair(2, 10);
+        let mut acc = Accumulator::default();
+        acc.capacity.max_ids = 1;
+        acc.ingest_road(1, &[([0; 32], &a[0])]);
+        let finish = acc.ingest_road(2, &[([0; 32], &b[0]), ([1; 32], &a[1])]);
+        assert_eq!(finish.dropped_capacity, 1);
+        assert_eq!(finish.decoded.len(), 1);
+        let last = acc.ingest_road(3, &[([0; 32], &a[0]), ([0; 32], &b[0]), ([1; 32], &a[1])]);
+        assert_eq!(last.dropped_capacity, 1);
+        assert_eq!(last.expired, 1);
+        assert!(last.decoded.is_empty());
+        assert_eq!(acc.ingest_road(4, &[([0; 32], &b[0])]).dropped_capacity, 0);
+        assert_eq!(acc.pending_count(), 1);
+    }
+
+    #[test]
+    fn saturated_checkpoint_restores_the_same_admission_decisions() {
+        let (_, a) = pair(1, 10);
+        let (_, b) = pair(2, 10);
+        let (_, c) = pair(3, 10);
+        let (_, d) = pair(4, 10);
+        let mut live = Accumulator::with_decode_budget(0, 1);
+        live.ingest_road(
+            1,
+            &[
+                ([0; 32], &a[0]),
+                ([0; 32], &b[0]),
+                ([0; 32], &c[0]),
+                ([1; 32], &a[1]),
+                ([1; 32], &b[1]),
+            ],
+        );
+        // One closed, one deferred, one incomplete. Only the latter two hold bytes.
+        assert!(live.has_deferred());
+        assert_eq!(live.pending_count(), 2);
+        let rows: BTreeMap<_, _> = live
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        let restore = |max_ids, free_symbol_bytes| {
+            Accumulator::restore_with_capacity(
+                0,
+                2,
+                Capacity {
+                    max_ids,
+                    free_symbol_bytes,
+                },
+                |k| Ok(rows.get(k).cloned()),
+            )
+        };
+        assert!(restore(2, 2 * PAIR_BYTES).is_err());
+        assert!(restore(4, 2 * PAIR_BYTES - 1).is_err());
+        let mut resumed = restore(4, 2 * PAIR_BYTES).unwrap();
+        assert_eq!(resumed.capacity.free_symbol_bytes, 0);
+        let original = live.capacity.free_symbol_bytes;
+        assert_eq!(
+            original,
+            Capacity::INITIAL.free_symbol_bytes - 2 * PAIR_BYTES
+        );
+        live.capacity = Capacity {
+            max_ids: 4,
+            free_symbol_bytes: 0,
+        };
+        resumed.decode_ops_budget = 1;
+        let next: &[(LaneKey, &[u8])] = &[([0; 32], &d[0]), ([1; 32], &c[1])];
+        let expected = live.ingest_road(2, next);
+        assert_eq!(expected.dropped_capacity, 1);
+        assert_eq!(resumed.ingest_road(2, next), expected);
+        assert_eq!(resumed.take_changes(), live.take_changes());
+        assert_eq!(resumed.capacity.free_symbol_bytes, PAIR_BYTES);
     }
 
     #[test]

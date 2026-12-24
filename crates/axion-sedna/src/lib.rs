@@ -7,7 +7,10 @@ pub mod codec;
 pub mod gf256;
 pub mod planner;
 
-pub use accumulator::{Accumulator, DecodedPayload, RoadOutcome, MAX_ROAD_DECODE_OPS};
+pub use accumulator::{
+    Accumulator, DecodedPayload, RoadOutcome, MAX_RESERVED_SYMBOL_BYTES, MAX_RETAINED_IDS,
+    MAX_ROAD_DECODE_OPS,
+};
 pub use bundle::{
     build_bundles, commit, compute_tx_id, is_sedna_bundle, Bundle, BundleError, LaneKey, PreHeader,
     PubHeader, SendParams, BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE, MAX_DECODE_OVERHEAD,

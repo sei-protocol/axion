@@ -134,10 +134,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let evm_sk = SecpSigningKey::from_slice(&[args.seed.max(1); 32])?;
     let sedna_sk = EdSigningKey::from_bytes(&[args.seed.max(1); 32]);
     let timeout = Duration::from_secs(5);
-    let head_url = endpoints[0].rpc_url.clone();
-    let mut head = block_number_rpc(&head_url, timeout).await?;
-    let mut last_head_refresh = Instant::now();
-    const HEAD_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
     let mut txs_attempted = 0usize;
     let mut txs_submitted = 0usize;
@@ -177,6 +173,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             start
         }
         Mode::Sedna => {
+            let head_url = endpoints[0].rpc_url.clone();
+            let mut head = block_number_rpc(&head_url, timeout).await?;
+            let mut last_head_refresh = Instant::now();
+            let head_refresh_interval = if args.expiry_window <= 4 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(2)
+            };
             let variant = match args.variant {
                 CodecChoice::Rateless => Variant::Rateless,
                 CodecChoice::Mds => Variant::Mds,
@@ -191,10 +195,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             let mut client = SednaClient::new(endpoints, [args.seed; 32], cfg)?;
+            let initial_committee = client.eligible_count();
+            let byz = args
+                .byzantine
+                .unwrap_or_else(|| initial_committee.saturating_sub(1) / 3);
             let start = Instant::now();
 
             for i in 0..args.count {
-                if i > 0 && last_head_refresh.elapsed() >= HEAD_REFRESH_INTERVAL {
+                if i > 0 && last_head_refresh.elapsed() >= head_refresh_interval {
                     match block_number_rpc(&head_url, timeout).await {
                         Ok(latest) => {
                             head = head.max(latest);
@@ -216,7 +224,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     args.payload_bytes,
                 );
                 let n = client.eligible_count();
-                let byz = args.byzantine.unwrap_or_else(|| n.saturating_sub(1) / 3);
                 let Some(plan) = client.plan_for_payload(raw.len(), byz) else {
                     stop_reason = Some(format!(
                         "no certified plan for {n} eligible lanes (byzantine={byz})"

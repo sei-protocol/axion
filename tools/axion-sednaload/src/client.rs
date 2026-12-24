@@ -345,9 +345,16 @@ impl SednaClient {
 
             if let (Some(url), Some(hash)) = (observer_rpc, evm_tx_hash) {
                 tokio::time::sleep(self.config.poll_interval).await;
-                if let Ok(Some(_)) = tx_receipt_status(url, hash, self.config.rpc_timeout).await {
-                    finalized = true;
-                    break;
+                match tx_receipt_status(url, hash, self.config.rpc_timeout).await {
+                    Ok(Some(_)) => {
+                        finalized = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        stop_reason = Some(format!("observer receipt check failed: {err}"));
+                        break;
+                    }
                 }
             } else if attempt == 0 {
                 break;

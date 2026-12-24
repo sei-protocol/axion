@@ -1186,7 +1186,10 @@ fn peers_road_tx_and_committee_commands() {
                              axion_validator_peer_connected{peer=\"v1\"} 1\n\
                              axion_validator_peer_quiet_seconds{peer=\"v1\"} 0.4\n\
                              axion_validator_peer_messages_total{peer=\"v1\",kind=\"vote\"} 12\n\
-                             axion_validator_peer_connected{peer=\"v2\"} 0\n"
+                             axion_validator_peer_connected{peer=\"v2\"} 0\n\
+                             axion_validator_peer_closed_total{reason=\"timeout\"} 5\n\
+                             axion_p2p_message_bytes_total{direction=\"received\",kind=\"block\"} 1024\n\
+                             axion_p2p_message_bytes_total{direction=\"sent\",kind=\"vote\"} 2048\n"
                                 .to_owned()
                         };
                         let resp = format!(
@@ -1219,9 +1222,24 @@ fn peers_road_tx_and_committee_commands() {
                     let mut req = [0u8; 4096];
                     if let Ok(n) = stream.read(&mut req) {
                         let body = String::from_utf8_lossy(&req[..n]);
-                        let json = if body.contains("eth_getBlockByNumber") {
+                        let json = if body.contains("eth_getBlockByNumber")
+                            && body.contains("eth_getBlockReceipts")
+                        {
                             format!(
                                 r#"[{{"jsonrpc":"2.0","id":1,"result":{{"number":"0xa","hash":"0xaa","parentHash":"0x99","stateRoot":"0xbb","timestamp":"0x64","gasUsed":"0x5208","gasLimit":"0x1c9c380","transactions":["{tx_hash_srv}"]}}}},{{"jsonrpc":"2.0","id":2,"result":[{{"transactionHash":"{tx_hash_srv}","status":"0x1","gasUsed":"0x5208","logs":[]}}]}}]"#
+                            )
+                        } else if body.contains("eth_getBlockByNumber") {
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0xa","hash":"0xaa","parentHash":"0x99","stateRoot":"0xbb","timestamp":"0x64","gasUsed":"0x5208","gasLimit":"0x1c9c380","transactions":["{tx_hash_srv}"]}}}}"#
+                            )
+                        } else if body.contains("eth_getBlockReceipts") {
+                            // Verify symbolic `latest` pinned receipts to concrete "0xa".
+                            assert!(
+                                body.contains("\"0xa\""),
+                                "expected receipts pinned to 0xa, got: {body}"
+                            );
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":1,"result":[{{"transactionHash":"{tx_hash_srv}","status":"0x1","gasUsed":"0x5208","logs":[]}}]}}"#
                             )
                         } else {
                             format!(
@@ -1256,6 +1274,30 @@ fn peers_road_tx_and_committee_commands() {
     let peers_doc: serde_json::Value = serde_json::from_slice(&peers_out.stdout).unwrap();
     assert_eq!(peers_doc["connected"], 1);
     assert_eq!(peers_doc["total"], 2);
+    assert_eq!(peers_doc["closed_total"], 5);
+    assert_eq!(peers_doc["wire_rx_bytes"], 1024);
+    assert_eq!(peers_doc["wire_tx_bytes"], 2048);
+
+    // `axion --json road latest --receipts` (two-call path pinning receipts to 0xa)
+    let latest_out = axion()
+        .args([
+            "--json",
+            "road",
+            "latest",
+            "--rpc",
+            &r_addr.to_string(),
+            "--receipts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        latest_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&latest_out.stderr)
+    );
+    let latest_doc: serde_json::Value = serde_json::from_slice(&latest_out.stdout).unwrap();
+    assert_eq!(latest_doc["height"], 10);
+    assert_eq!(latest_doc["receipts"].as_array().unwrap().len(), 1);
 
     // `axion --json road 10 --receipts`
     let road_out = axion()
@@ -1327,4 +1369,3 @@ fn peers_road_tx_and_committee_commands() {
     m_srv.join().unwrap();
     r_srv.join().unwrap();
 }
->>>>>>> 473fc7c (Add peers, road, tx, and committee CLI commands)

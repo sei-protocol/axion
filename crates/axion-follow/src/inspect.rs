@@ -272,7 +272,12 @@ pub(crate) fn run_road(opts: RoadOpts) -> Result<ExitCode, CliErr> {
                 match http_get(metrics_addr, &format!("/apphash/{h}"), timeout).await {
                     Ok((200, body)) => {
                         let trimmed = body.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                        trimmed
+                            .strip_prefix("0x")
+                            .or_else(|| trimmed.strip_prefix("0X"))
+                            .and_then(|h| hex::decode(h).ok())
+                            .filter(|b| b.len() == 32)
+                            .map(|b| format!("0x{}", hex::encode(b)))
                     }
                     _ => None,
                 }

@@ -756,6 +756,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
         } => {
             let resolved =
                 resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let rpc_overridden = rpc.is_some();
             let rpc = rpc
                 .or_else(|| {
                     resolved
@@ -763,7 +764,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                         .and_then(|r| r.rpc.listen.map(|a| a.to_string()))
                 })
                 .unwrap_or_else(|| "127.0.0.1:8545".to_owned());
-            let metrics = metrics.or_else(|| resolved.and_then(|r| r.metrics.listen));
+            let metrics = metrics.or_else(|| {
+                if rpc_overridden {
+                    None
+                } else {
+                    resolved.and_then(|r| r.metrics.listen)
+                }
+            });
             crate::inspect::run_road(crate::inspect::RoadOpts {
                 height,
                 rpc,

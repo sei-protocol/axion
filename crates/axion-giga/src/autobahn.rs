@@ -156,6 +156,8 @@ impl Alloc {
 /// the parent hash is stored at a chain's initial height.
 pub struct Genesis<'a> {
     pub protocol_accounts: bool,
+    /// Enabled throughout the chain's lifetime when tracking lane production.
+    pub production: Option<axion_gov::distribution::Production<'a>>,
     pub alloc: Option<&'a Alloc>,
     pub natives: &'a dyn Natives,
 }
@@ -200,7 +202,11 @@ impl Natives for Genesis<'_> {
     }
 
     fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.natives.begin_block(env, state)
+        self.natives.begin_block(env, state)?;
+        if let Some(production) = &self.production {
+            production.record(state, env)?;
+        }
+        Ok(())
     }
 
     fn needs_tip_total(&self) -> bool {

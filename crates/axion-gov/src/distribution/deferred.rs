@@ -25,7 +25,7 @@ pub fn pending_escrow() -> Address {
     Address::from_slice(&keccak256(preimage)[12..])
 }
 
-fn source(epoch: u64) -> U256 {
+pub(super) fn source(epoch: u64) -> U256 {
     map_u64(slot(SOURCES), epoch)
 }
 
@@ -115,6 +115,7 @@ impl DistributionStore<'_> {
         if self.s.u64(source(epoch), 0) == 0 {
             return Err("missing source stake snapshot".into());
         }
+        self.require_closed_production(epoch)?;
         let due = env
             .number
             .checked_add(1)
@@ -176,6 +177,13 @@ impl DistributionStore<'_> {
     }
 
     fn settle_pending(&mut self, epoch: u64) -> Result<(), String> {
+        self.require_closed_production(epoch)?;
+        let tracking = self.production_window().is_some();
+        let participation = if tracking {
+            self.participation()?
+        } else {
+            None
+        };
         let root = source(epoch);
         let count = self.s.u64(root, 0);
         let total = self.s.u256(offset(root, 1));
@@ -196,15 +204,26 @@ impl DistributionStore<'_> {
             let base = map_address(root, op);
             let stake = self.s.u256(base);
             let rate = self.s.u256(offset(base, 1));
-            if op.is_zero() || stake.is_zero() || self.s.u256(offset(base, 2)).is_zero() {
+            let key = self.s.word(offset(base, 2));
+            if op.is_zero() || stake.is_zero() || key == [0; 32] {
                 return Err("missing source validator".into());
             }
             stake_left = stake_left
                 .checked_sub(stake)
                 .ok_or("source stake mismatch")?;
-            let amount = allocation::share(pool, stake, total);
+            let amount = if let Some(params) = participation {
+                let amount =
+                    self.participation_share(epoch, key.into(), pool, stake, total, params)?;
+                self.clear_voter(epoch, key.into());
+                amount
+            } else {
+                allocation::share(pool, stake, total)
+            };
             remainder = remainder.checked_sub(amount).ok_or("pool overspent")?;
             self.publish_rewards(epoch, op, stake, rate, amount, dao)?;
+            if tracking {
+                self.clear_producer(epoch, key.into());
+            }
             self.s.set_u256(entry, U256::ZERO);
             for j in 0..5 {
                 self.s.set_u256(offset(base, j), U256::ZERO);
@@ -221,6 +240,12 @@ impl DistributionStore<'_> {
         }
         self.credit(escrow(), pool - remainder)?;
         self.credit(dao, remainder)?;
+        if tracking {
+            self.clear_production(epoch);
+        }
+        if participation.is_some() {
+            self.clear_participation(epoch);
+        }
         self.s.set_u256(root, U256::ZERO);
         self.s.set_u256(offset(root, 1), U256::ZERO);
         for key in DUE..=DAO {

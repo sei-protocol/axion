@@ -14,6 +14,7 @@ pub mod hot;
 #[path = "classical.rs"]
 pub mod hot;
 pub mod mux;
+pub mod rewards;
 pub mod secret;
 pub mod serve;
 pub mod tcp;

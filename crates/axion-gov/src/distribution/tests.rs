@@ -567,13 +567,8 @@ fn seal_for_changes(tips: u64, positions: &[(Address, u64)]) -> (MemState, staki
     seal_with_offset(tips, positions, 0)
 }
 
-fn seal_with_offset(
-    tips: u64,
-    positions: &[(Address, u64)],
-    delay: u64,
-) -> (MemState, staking::Genesis) {
-    let mut state = committee();
-    let genesis = staking::Genesis {
+fn source_genesis() -> staking::Genesis {
+    staking::Genesis {
         params: staking::default_params(),
         validators: [A, B]
             .map(|op| staking::GenesisValidator {
@@ -583,7 +578,16 @@ fn seal_with_offset(
                 min_self_delegation: U256::ONE,
             })
             .into(),
-    };
+    }
+}
+
+fn seal_with_offset(
+    tips: u64,
+    positions: &[(Address, u64)],
+    delay: u64,
+) -> (MemState, staking::Genesis) {
+    let mut state = committee();
+    let genesis = source_genesis();
     let mut st = DistributionStore::new(&mut state);
     st.start_fee_tracking(DAO);
     st.start_deferred(delay);
@@ -743,4 +747,293 @@ fn overlapping_sources_pay_pre_slash_stake_once_even_after_an_interim_withdrawal
         );
         assert_eq!(st.total_outstanding(A).unwrap(), U256::ZERO);
     }
+}
+
+#[test]
+fn production_counts_windows_once_and_rejects_missing_or_repeated_roads() {
+    let mut state = committee();
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(0);
+    st.set_production_window(2, None);
+    let mut env = closing(0, 0);
+    st.begin_deferred(&env, &source_genesis(), 0).unwrap();
+    assert!(st.reserve(&env, 0, 0, U256::ZERO).is_err());
+    let [a, b] = [A, B].map(|op| op.into_word().0);
+    let mut record = |index: u64, producers: &[[u8; 32]]| {
+        env.number = 100 + index;
+        env.closing_epoch = (index == 4).then_some(0);
+        super::Production {
+            road_in_epoch: index,
+            committee: (index == 0).then_some(vec![a, b]),
+            producers,
+        }
+        .record(&mut state, &env)
+    };
+    record(0, &[a, a]).unwrap();
+    assert!(record(0, &[a]).is_err());
+    assert!(record(2, &[a]).is_err());
+    record(1, &[a]).unwrap();
+    record(2, &[]).unwrap();
+    record(3, &[]).unwrap();
+    record(4, &[b]).unwrap();
+    let mut st = DistributionStore::new(&mut state);
+    assert_eq!(st.production(0, a.into()), Some((1, 3)));
+    assert_eq!(st.production(0, b.into()), Some((1, 3)));
+    assert_eq!(st.production(0, PAYEE.into_word()), None);
+    assert!(st.reserve(&env, 0, 0, U256::ZERO).is_ok());
+}
+
+#[test]
+fn weighted_settlement_uses_the_source_committee_and_inclusive_deadlines() {
+    use super::{Participation, ParticipationRoad, Production, VerifiedVote};
+
+    let params = Participation {
+        activity_weights: [2, 1, 1],
+        evidence_grace: 2,
+    };
+    let genesis = source_genesis();
+    let mut state = committee();
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(2);
+    st.set_production_window(3, Some(params));
+    let [a, b] = [A, B].map(|op| op.into_word().0);
+    // Equal stake. A has enough consensus power to certify a view alone.
+    let vote = |key, road, view: Option<u64>| VerifiedVote {
+        key,
+        road,
+        epoch: 0,
+        view,
+        commitment: [if view.is_some() {
+            road as u8
+        } else {
+            road as u8 + 10
+        }; 32],
+    };
+    let mut env = closing(0, 8);
+    for height in 100..=105 {
+        let epoch = u64::from(height >= 104);
+        let index = height - if epoch == 0 { 100 } else { 104 };
+        env.number = height;
+        env.epoch = Some(epoch);
+        env.closing_epoch = (height == 103).then_some(0);
+        if height == 104 {
+            // A leaves. Only B serves the new epoch. B's vote is still
+            // insufficient to certify a view for a road in the source epoch.
+            StakingStore::new(&mut state).set_last_validators(&[ValidatorPower {
+                operator: B,
+                power: 1,
+            }]);
+        }
+        DistributionStore::new(&mut state)
+            .begin_deferred(&env, &genesis, 2)
+            .unwrap();
+        let members = match height {
+            100 => Some(vec![(a, 3), (b, 1)]),
+            104 => Some(vec![(b, 1)]),
+            _ => None,
+        };
+        let producers = match height {
+            100 => vec![a, b],
+            103 => vec![a],
+            _ => vec![],
+        };
+        Production {
+            road_in_epoch: index,
+            committee: members.as_ref().map(|m| m.iter().map(|x| x.0).collect()),
+            producers: &producers,
+        }
+        .record(&mut state, &env)
+        .unwrap();
+        let votes = match height {
+            100 => vec![vote(a, 100, None)], // A road cannot attest itself.
+            101 => vec![
+                vote(b, 100, Some(0)),
+                vote(b, 100, Some(0)),
+                vote(a, 100, None),
+                VerifiedVote {
+                    commitment: [0; 32],
+                    ..vote(b, 100, None)
+                },
+            ],
+            102 => vec![
+                vote(a, 100, Some(0)),
+                vote(a, 100, Some(u64::MAX)),
+                vote(b, 100, Some(u64::MAX)),
+                vote(b, 101, Some(1)),
+                VerifiedVote {
+                    commitment: [0; 32],
+                    ..vote(a, 101, Some(1))
+                },
+                vote(b, 101, None), // Valid without an AppQC.
+            ],
+            103 => vec![vote(b, 100, None), vote(a, 102, Some(0))],
+            104 => vec![
+                vote(b, 102, Some(1)),
+                VerifiedVote {
+                    epoch: 1,
+                    ..vote(b, 102, None)
+                },
+                vote(b, 103, Some(0)),
+            ],
+            // The closing header and app hash still refer to the old
+            // committee. Road 103's votes are on time. Road 102's is late.
+            105 => vec![
+                vote(a, 102, None),
+                vote(a, 103, Some(0)),
+                vote(a, 103, None),
+                vote(b, 103, None),
+                vote(b, 103, None),
+            ],
+            _ => unreachable!(),
+        };
+        let road = ParticipationRoad {
+            height,
+            header_hash: [height as u8; 32],
+            parent_app_hash: [height as u8 + 9; 32],
+            committee: members,
+            votes,
+        };
+        road.record(&mut state, &env, params).unwrap();
+        assert!(road.record(&mut state, &env, params).is_err());
+        if height == 101 {
+            // Resume from committed state with one vote still awaiting quorum.
+            let mut resumed = MemState::default();
+            resumed.storage = state.storage.clone();
+            resumed.balances = state.balances.clone();
+            state = resumed;
+        }
+        if height == 103 {
+            state.add_balance(FEE_COLLECTOR, U256::from(141));
+            end_block_collected(&mut state, &env, fees(50, 41)).unwrap();
+            assert_eq!(state.balance(super::pending_escrow()), U256::from(101));
+            assert_eq!(state.balance(DAO), U256::from(120));
+        }
+    }
+
+    let mut st = DistributionStore::new(&mut state);
+    assert_eq!(st.production(0, a.into()), Some((2, 2)));
+    assert_eq!(st.production(0, b.into()), Some((1, 2)));
+    assert_eq!(st.attestations(0, a.into()), Some((3, 2)));
+    assert_eq!(st.attestations(0, b.into()), Some((2, 2)));
+    assert_eq!(st.attestations(1, a.into()), None);
+    assert_eq!(st.attestations(1, b.into()), Some((0, 0)));
+    env.number = 106;
+    st.begin_deferred(&env, &genesis, 2).unwrap();
+    // Scores 13/16 and 1/2, with a single floor on 101 * 1/2 * score.
+    assert_eq!(st.outstanding_rewards(A), U256::from(41));
+    assert_eq!(st.outstanding_rewards(B), U256::from(25));
+    assert_eq!(st.attestations(0, a.into()), None);
+    assert_eq!(st.attestations(0, b.into()), None);
+    assert_eq!(st.production(0, a.into()), None);
+    assert_eq!(st.attestations(1, b.into()), Some((0, 0)));
+    assert_eq!(state.balance(super::pending_escrow()), U256::ZERO);
+    assert_eq!(state.balance(escrow()), U256::from(66));
+    assert_eq!(state.balance(DAO), U256::from(155));
+    let before = state.clone();
+    DistributionStore::new(&mut state)
+        .begin_deferred(&env, &genesis, 2)
+        .unwrap();
+    assert_eq!(state.storage, before.storage);
+    assert_eq!(state.balances, before.balances);
+}
+
+#[test]
+fn participation_windows_keep_the_version_and_the_signer_limit_separate() {
+    use super::{Participation, ParticipationRoad, Production, VerifiedVote};
+
+    let params = Participation {
+        activity_weights: [1, 2, 3],
+        evidence_grace: 1,
+    };
+    let mut state = committee();
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(1);
+    st.set_production_window(1, None);
+    st.set_participation(params); // Unused slots cannot activate payouts.
+    assert_eq!(st.participation().unwrap(), None);
+    st.set_production_window(1, Some(params));
+    assert_eq!(st.participation().unwrap(), Some(params));
+
+    // Exercise a zero genesis height and the upper half of the voter mask.
+    let mut genesis = source_genesis();
+    let mut members = Vec::new();
+    genesis.validators.clear();
+    for i in 1..=params::MAX_BONDED_VALIDATORS as u8 {
+        let operator = Address::repeat_byte(i);
+        let consensus_pubkey = operator.into_word();
+        let tokens = U256::from(100);
+        StakingStore::new(st.s.state).set_validator(
+            operator,
+            &Validator {
+                status: STATUS_BONDED,
+                consensus_pubkey,
+                tokens,
+                delegator_shares: tokens * ONE,
+                ..Default::default()
+            },
+        );
+        genesis.validators.push(staking::GenesisValidator {
+            operator,
+            consensus_pubkey,
+            self_delegation: tokens,
+            min_self_delegation: U256::ONE,
+        });
+        members.push((consensus_pubkey.0, 1));
+    }
+    members.last_mut().unwrap().1 = 1000;
+    let last = members.last().unwrap().0;
+
+    let mut env = closing(0, 0);
+    env.number = 0;
+    env.closing_epoch = None;
+    st.begin_deferred(&env, &genesis, 1).unwrap();
+    let vote = |key, view| VerifiedVote {
+        key,
+        road: 0,
+        epoch: 0,
+        view,
+        commitment: [0; 32],
+    };
+    for height in 0..=1 {
+        env.number = height;
+        Production {
+            road_in_epoch: height,
+            committee: (height == 0).then(|| members.iter().map(|x| x.0).collect()),
+            producers: &[],
+        }
+        .record(&mut state, &env)
+        .unwrap();
+        let votes = if height == 0 {
+            vec![]
+        } else {
+            let a = A.into_word().0;
+            vec![
+                vote(a, Some(0)),
+                vote(a, Some(0)),
+                vote(a, Some(1)),
+                vote(a, Some(2)),
+                vote(a, Some(3)), // A has already used its three candidate views.
+                vote(a, None),
+                vote(B.into_word().0, Some(3)),
+                vote(last, Some(3)),
+                vote(last, None),
+            ]
+        };
+        ParticipationRoad {
+            height,
+            header_hash: [0; 32],
+            parent_app_hash: [0; 32],
+            committee: (height == 0).then(|| members.clone()),
+            votes,
+        }
+        .record(&mut state, &env, params)
+        .unwrap();
+    }
+    let mut st = DistributionStore::new(&mut state);
+    assert_eq!(st.attestations(0, A.into_word()), Some((0, 1)));
+    assert_eq!(st.attestations(0, B.into_word()), Some((1, 0)));
+    assert_eq!(st.attestations(0, last.into()), Some((1, 1)));
 }

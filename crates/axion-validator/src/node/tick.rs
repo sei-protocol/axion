@@ -83,7 +83,8 @@ pub(super) fn room(st: &State, index: u64) -> bool {
 
 /// Trims or drops lane certificates from `qcs` (and corresponding tip-vote
 /// `cuts` in hot mode) so the locally known gas and transaction bytes of the
-/// proposed road stay within `max_gas` and `max_bytes` (`0` disables either
+/// proposed road, including evidence bytes, stay within
+/// `max_gas` and `max_bytes` (`0` disables either
 /// cap). Iterates lanes in rotating order by road index so deferred lanes
 /// advance on subsequent roads without starving, keeps the longest certified
 /// prefix of each lane whose blocks are held locally, and falls back to a
@@ -174,6 +175,7 @@ pub(super) fn cap_proposal(
             } else {
                 p.txs
                     .iter()
+                    .chain(&p.reward_evidence)
                     .map(|t| t.len() as u64)
                     .fold(0u64, u64::saturating_add)
             };
@@ -302,20 +304,73 @@ impl Node {
         }
     }
 
+    /// Stagger idle members by their position in the sorted committee. A
+    /// missed tick can be retried later in the same window. The last window
+    /// of an epoch may be shorter than the configured width.
+    fn idle_due(&self, st: &State) -> bool {
+        let Some(width) = self.production_window else {
+            return false;
+        };
+        let epoch = &st.epoch;
+        let road = st.consensus.index();
+        if !(epoch.first_road..epoch.next_road).contains(&road) {
+            return false;
+        }
+        let elapsed = (road - epoch.first_road) % width;
+        let start = road - elapsed;
+        let length = width.min(epoch.next_road - start);
+        let members = epoch.committee.members();
+        let Ok(rank) = members.binary_search_by_key(&self.key, |m| m.key) else {
+            return false;
+        };
+        // A block sealed on the last road may only be certified in the
+        // next window. Leave one road for inclusion whenever possible.
+        let slots = (length - 1).max(1);
+        if elapsed < rank as u64 % slots {
+            return false;
+        }
+
+        // A signed block pending from any window can still advance this
+        // lane. Both frontiers are restored from the logs on restart.
+        let committed = st.tally.lanes.get(&self.key).map_or(0, |(first, _)| *first);
+        if st.lanes.next(&self.key) != Some(committed) {
+            return false;
+        }
+        if elapsed == 0 {
+            return true;
+        }
+        // Compare the prefix at the first road's start with the current one.
+        // Skip the retry if catch-up or pruning left a gap in our history.
+        if elapsed > st.qcs.len() as u64 {
+            return false;
+        }
+        let qc = &st.qcs[st.qcs.len() - elapsed as usize];
+        let Some(header) = qc.vote.as_ref().and_then(|v| v.header.as_ref()) else {
+            return false;
+        };
+        header.index == Some(start)
+            && header.epoch_index == Some(epoch.index)
+            && lane_range(Some(header), (self.key, members[rank].joined))
+                .is_ok_and(|(first, _, _)| first == committed)
+    }
+
     /// A view change can trigger a proposal but only a tick seals a lane block.
     /// Acquire the blocks lock under the state lock to preserve append order,
     /// then release state before writing. Neither lock crosses the sync await.
-    fn produce_lane_block(
+    pub(super) fn produce_lane_block(
         &self,
         ticked: bool,
         available_since: &mut Option<Instant>,
         blocked_since: &mut Option<Instant>,
     ) -> Result<Option<(BlockHeader, Syncer)>> {
-        let mut guard = self.lock();
-        let st = &mut *guard;
         if !ticked {
             return Ok(None);
         }
+        if let Some(rewards) = &self.rewards {
+            rewards.capture_commits(self);
+        }
+        let mut guard = self.lock();
+        let st = &mut *guard;
         self.send_overdue(st);
         let in_committee = st.epoch.committee.member(&self.key).is_some();
         if !st.lanes.has_capacity() || !in_committee || !has_room(st) {
@@ -335,12 +390,31 @@ impl Node {
         }
         // Time waiting for lane capacity does not fill a partial block.
         let since = available_since.get_or_insert_with(Instant::now);
-        let payload = self.lock_mempool().seal_ready(
-            since.elapsed() >= st.pace.interval,
-            st.tally.limits.buffer(),
-        );
-        let Some(payload) = payload else {
-            return Ok(None);
+        let payload = {
+            let mut pool = self.lock_mempool();
+            let buffer = st.tally.limits.buffer();
+            let next = st.consensus.index();
+            let mut queue = self.rewards.as_ref().map(|r| {
+                (
+                    r.lane_queue(st, self.key),
+                    super::rewards::Budget::available(st, &self.key),
+                )
+            });
+            let evidence = queue
+                .as_ref()
+                .is_some_and(|(q, space)| q.ready(next, *space));
+            let payload = if pool.is_empty() && (evidence || self.idle_due(st)) {
+                pool.seal_idle(buffer)
+            } else {
+                pool.seal_ready(evidence || since.elapsed() >= st.pace.interval, buffer)
+            };
+            let Some(mut payload) = payload else {
+                return Ok(None);
+            };
+            if let Some((q, space)) = &mut queue {
+                payload.reward_evidence = q.pack(next, *space);
+            }
+            payload
         };
         let n_txs = payload.txs.len() as u64;
         *available_since = Some(Instant::now());
@@ -359,7 +433,7 @@ impl Node {
 
     /// Build a proposal from the lane certificates available under the state lock.
     /// The caller handles the local vote before queuing the proposal for broadcast.
-    fn proposal(&self, st: &mut State) -> Result<Option<autobahn::FullProposal>> {
+    pub(super) fn proposal(&self, st: &mut State) -> Result<Option<autobahn::FullProposal>> {
         let (mut cuts, tip_votes) = if hot::enabled() {
             let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
             st.tips.cuts(&st.epoch, &st.lanes, first)

@@ -10,6 +10,7 @@ mod encoding;
 mod eth;
 mod filters;
 mod receipts_body;
+mod rewards;
 mod subscriptions;
 
 use std::collections::HashMap;
@@ -46,6 +47,7 @@ pub use encoding::RECEIPTS_MIB;
 use eth::{dial, request};
 use filters::Filters;
 pub use filters::{Logs, FILTER_TIMEOUT, LOGS, MAX_FILTERS};
+pub use rewards::RewardRelay;
 use subscriptions::announcer;
 use tokio::sync::{broadcast, Semaphore};
 
@@ -314,6 +316,17 @@ pub trait Chain: Send + Sync + 'static {
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
+    /// Takes a raw Sedna coded bundle directly for this node's lane and
+    /// returns its 32-byte `txID`. Called on a blocking worker without a
+    /// chain guard so implementations can verify outside the lock.
+    #[cfg(feature = "sedna")]
+    fn submit_sedna(_rpc: &Rpc<Self>, _raw: Vec<u8>) -> Result<[u8; 32], String>
+    where
+        Self: Sized,
+    {
+        Err("sedna bundle submission is not enabled on this node".into())
+    }
+
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
         None
@@ -358,6 +371,11 @@ pub trait Chain: Send + Sync + 'static {
         None
     }
 
+    /// Local validator evidence, when this chain has participation enabled.
+    fn reward_relay(&self) -> Option<Arc<dyn RewardRelay>> {
+        None
+    }
+
     /// The native contracts calls run with.
     fn natives(&self) -> Arc<dyn Natives + Send> {
         Arc::new(NoNatives)
@@ -376,6 +394,9 @@ pub struct Rpc<C> {
     /// Clients for the owners [`Chain::owner`] names, by URL.
     owners: Arc<Mutex<HashMap<String, Slot>>>,
     simulations: Arc<Semaphore>,
+    /// Bound queued and running bundle checks separately from EVM calls.
+    #[cfg(feature = "sedna")]
+    sedna_verifiers: Arc<Semaphore>,
     filters: Filters,
     /// The batches sent through this node.
     #[cfg(feature = "pq")]
@@ -462,6 +483,8 @@ impl<C: Chain> Rpc<C> {
             forward,
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
+            #[cfg(feature = "sedna")]
+            sedna_verifiers: Arc::new(Semaphore::new(max_simulations().min(4))),
             filters: Filters::default(),
             #[cfg(feature = "pq")]
             batches: Batches::default(),
@@ -602,7 +625,12 @@ pub async fn serve<C: Chain>(
 pub type Absent = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
+    // Resolve the local validator once. No evidence operation takes the chain lock.
+    let relay = rpc.chain().reward_relay();
     let mut module = RpcModule::from_arc(rpc);
+    if let Some(relay) = relay {
+        rewards::register(&mut module, relay)?;
+    }
     eth::register(&mut module)?;
     debug::register(&mut module)?;
     filters::register(&mut module)?;
@@ -645,6 +673,7 @@ mod tests {
         number: u64,
         native: Arc<TestNative>,
         included: Option<Block>,
+        relay: Option<Arc<dyn RewardRelay>>,
         #[cfg(feature = "pq")]
         history_error: Option<[u8; 32]>,
     }
@@ -721,6 +750,19 @@ mod tests {
             Err("test".to_owned())
         }
 
+        fn reward_relay(&self) -> Option<Arc<dyn RewardRelay>> {
+            self.relay.clone()
+        }
+
+        #[cfg(feature = "sedna")]
+        fn submit_sedna(rpc: &Rpc<Self>, _: Vec<u8>) -> Result<[u8; 32], String> {
+            let chain = rpc.chain.try_write().map_err(|_| "chain lock held")?;
+            let probe = chain.native.0.lock().unwrap();
+            let check = probe.as_ref().ok_or("no Sedna test handler")?;
+            check();
+            Ok([7; 32])
+        }
+
         fn natives(&self) -> Arc<dyn Natives + Send> {
             self.native.clone()
         }
@@ -794,9 +836,99 @@ mod tests {
             number: 0,
             native: Arc::default(),
             included: None,
+            relay: None,
             #[cfg(feature = "pq")]
             history_error: None,
         })
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
+    async fn sedna_submission_is_bounded_and_runs_unlocked_off_the_runtime() {
+        let rpc = test_rpc(FlatState::new());
+        let runtime = std::thread::current().id();
+        *rpc.chain().native.0.lock().unwrap() = Some(Box::new(move || {
+            assert_ne!(runtime, std::thread::current().id());
+        }));
+        let api = module(rpc.clone()).unwrap();
+        let slots = rpc.sedna_verifiers.available_permits();
+        let held = rpc.sedna_verifiers.try_acquire_many(slots as u32).unwrap();
+        let busy: Result<Value, _> = api.call("sedna_sendBundle", ["0x7e"]).await;
+        assert!(busy.is_err());
+        drop(held);
+        let accepted: Value = api.call("sedna_sendBundle", ["0x7e"]).await.unwrap();
+        assert_eq!(accepted, data(&[7; 32]));
+        assert_eq!(rpc.sedna_verifiers.available_permits(), slots);
+    }
+
+    #[tokio::test]
+    async fn reward_relay_is_local_bounded_and_off_the_chain_lock() {
+        use jsonrpsee::core::server::MethodsError;
+
+        struct Relay(std::sync::Weak<Rpc<TestChain>>);
+
+        impl RewardRelay for Relay {
+            fn max_record_bytes(&self) -> usize {
+                2
+            }
+
+            fn get(&self, road: u64) -> std::io::Result<Vec<Vec<u8>>> {
+                assert!(self.0.upgrade().unwrap().chain.try_write().is_ok());
+                assert_eq!(road, 10);
+                Ok(vec![vec![0, 0xab], vec![0xff]])
+            }
+
+            fn submit(&self, bytes: Vec<u8>) -> std::io::Result<()> {
+                assert!(self.0.upgrade().unwrap().chain.try_write().is_ok());
+                match bytes.as_slice() {
+                    [0, 0xab] => Ok(()),
+                    [0xff] => Err(std::io::Error::other("proof refused")),
+                    _ => panic!("unexpected submission"),
+                }
+            }
+        }
+
+        const GET: &str = "sei_getRewardEvidence";
+        const SUBMIT: &str = "sei_submitRewardEvidence";
+        let mut rpc = test_rpc(FlatState::new());
+        let disabled = module(rpc.clone()).unwrap();
+        assert!(!disabled.method_names().any(|m| m == GET || m == SUBMIT));
+        drop(disabled);
+        // The forwarding client must never receive a proof.
+        Arc::get_mut(&mut rpc).unwrap().forward = Some(
+            HttpClientBuilder::default()
+                .build("http://127.0.0.1:1")
+                .unwrap(),
+        );
+        rpc.chain_mut().relay = Some(Arc::new(Relay(Arc::downgrade(&rpc))));
+        let api = module(rpc).unwrap();
+        let records: Vec<String> = api.call(GET, ["0xa"]).await.unwrap();
+        assert_eq!(records, ["0x00ab", "0xff"]);
+        let accepted: bool = api.call(SUBMIT, [&records[0]]).await.unwrap();
+        assert!(accepted);
+        for (method, args) in [
+            (GET, vec!["0x0a"]),
+            (GET, vec!["0x10000000000000000"]),
+            (GET, vec!["0x+1"]),
+            (GET, vec!["latest"]),
+            (SUBMIT, vec!["00ab"]),
+            (SUBMIT, vec!["0x"]),
+            (SUBMIT, vec!["0x0"]),
+            (SUBMIT, vec!["0xgg"]),
+            (SUBMIT, vec!["0x0000ab"]),
+            (SUBMIT, vec!["0x00ab", "0xff"]),
+        ] {
+            let result: Result<Value, _> = api.call(method, args).await;
+            let Err(MethodsError::JsonRpc(error)) = result else {
+                panic!("expected invalid parameters");
+            };
+            assert_eq!(error.code(), -32602);
+        }
+        let refused: Result<Value, _> = api.call(SUBMIT, [&records[1]]).await;
+        let Err(MethodsError::JsonRpc(error)) = refused else {
+            panic!("expected admission failure");
+        };
+        assert_eq!(error.message(), "proof refused");
     }
 
     #[tokio::test]

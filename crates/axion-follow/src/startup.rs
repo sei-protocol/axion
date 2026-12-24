@@ -121,7 +121,7 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         profile::check_temp_dir(&std::env::temp_dir())?;
     }
 
-    let native = axion_giga::genesis::Genesis::from_path(genesis_path)?;
+    let native = crate::cli::load_genesis(genesis_path)?;
     #[cfg(feature = "pq")]
     {
         let mut hot_certs = axion_pipeline::keys::HotCerts::default();
@@ -207,6 +207,14 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         evm_rpc: v.evm_rpc,
         params,
         lane_votes_to_owner: false,
+        production_window: network.production_window(),
+        rewards: network
+            .reward_domain
+            .zip(network.participation())
+            .map(|(domain, p)| axion_validator::node::RewardConfig {
+                domain,
+                grace: p.evidence_grace,
+            }),
         tick: flags.tick,
         mempool: flags.mempool,
         served_mib: flags.served_mib,
@@ -413,10 +421,7 @@ fn open_chain(
             .epochs
             .check(chain.hashes.checked + 1)
             .map_err(|e| at(&e))?;
-        chain
-            .epochs
-            .reach(chain.next - 1, chain.hashes.checked + 1)
-            .map_err(|e| at(&e))?;
+        chain.reach_epochs(chain.next - 1).map_err(|e| at(&e))?;
         if let Some((dir, chain_id)) = flags.snapshots.as_ref().zip(snapshot_chain_id) {
             let producer = snapshot::Producer::new(
                 dir.clone(),
@@ -442,6 +447,7 @@ fn open_chain(
     } else {
         false
     };
+    chain.network.check_sedna_state(&chain.state, chain.next)?;
     if resumed {
         check_alloc_resume(&chain.state, &alloc, chain.next)?;
     } else {

@@ -132,7 +132,14 @@ impl Natives for Governance {
                 self.distribution.is_some(),
             ),
             distribution::ADDRESS if self.distribution.is_some() => {
-                distribution::run_with_settlement(call, state, deferred)
+                // Older deferred chains must still halt on the new selector.
+                // Read the genesis flag without adding a metered storage read.
+                let paged_exits = deferred
+                    && self
+                        .distribution
+                        .as_ref()
+                        .is_some_and(|d| d.production_window.is_some());
+                distribution::run_with_settlement(call, state, deferred, paged_exits)
             }
             _ => NativeOutcome::Halt("unknown governance contract".into()),
         }
@@ -157,6 +164,10 @@ impl Natives for Governance {
             let mut store = distribution::storage::DistributionStore::new(state);
             if store.tracks_collected_fees() != genesis.track_collected_fees
                 || store.settlement_offset() != genesis.settlement_offset
+                || (genesis.settlement_offset.is_some()
+                    && store.production_window() != genesis.production_window)
+                || (genesis.production_window.is_some()
+                    && store.participation()? != genesis.participation)
             {
                 return Err("distribution fee tracking differs from genesis".into());
             }

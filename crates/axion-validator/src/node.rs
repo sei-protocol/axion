@@ -36,6 +36,7 @@ mod commits;
 mod epoch;
 mod peers;
 mod recovery;
+mod rewards;
 mod serving;
 mod state;
 mod tally;
@@ -48,11 +49,14 @@ use state::State;
 use tick::{has_room, Pace};
 
 pub use peers::{BadSignatures, Heard};
+pub use rewards::RewardConfig;
 pub use serving::{serve, serve_node, serve_with_transport};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
 const KEEP_QCS: usize = 256;
+/// Published consensus messages retained for lagging subscribers.
+const OUT_CAPACITY: usize = 1024;
 /// Default transaction byte cap for a single road proposal (0 = uncapped).
 /// Under `pq`, matches the SIP-5 `MaxPQAuthBytesPerBlock` genesis budget (64 MiB)
 /// so a road proposal cannot overflow the per-block authorization byte limit.
@@ -110,6 +114,8 @@ pub struct Node {
     genesis: Timestamp,
     view_timeout: Duration,
     lane_votes_to_owner: bool,
+    production_window: Option<u64>,
+    rewards: Option<rewards::Rewards>,
     tick: Duration,
     max_road_gas: u64,
     max_road_bytes: AtomicU64,
@@ -204,6 +210,32 @@ pub(crate) fn kind(m: &ConsensusMsg) -> usize {
 impl Node {
     /// Opens the member's records in `cfg.dir` and resumes where it stopped.
     pub fn open(cfg: Config) -> Result<Arc<Self>> {
+        Self::open_with_production_window(cfg, None)
+    }
+
+    /// As [`Self::open`], optionally sealing an idle lane block in each
+    /// production window of the epoch. The window is measured in roads.
+    pub fn open_with_production_window(
+        cfg: Config,
+        production_window: Option<u64>,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_rewards(cfg, production_window, None)
+    }
+
+    /// Capture and carry votes only on networks that opt in to scoring.
+    pub fn open_with_rewards(
+        cfg: Config,
+        production_window: Option<u64>,
+        rewards: Option<RewardConfig>,
+    ) -> Result<Arc<Self>> {
+        if production_window == Some(0) {
+            return Err(other("production_window must be positive"));
+        }
+        if let Some(config) = rewards {
+            if production_window.is_none() || !(1..=KEEP_QCS as u64).contains(&config.grace) {
+                return Err(other("invalid reward evidence configuration"));
+            }
+        }
         let key = ed25519::public(&cfg.seed);
         let consensus_dir = cfg.dir.join("consensus");
         axion_wal::log::create_dir(&consensus_dir)?;
@@ -233,7 +265,7 @@ impl Node {
             finalised,
             anchor,
             anchor_next,
-        } = recovery::restore_lanes(&cfg, key, &epoch, &served, &qcs)?;
+        } = recovery::restore_lanes(&cfg, key, &epoch, &served, &qcs, rewards.is_some())?;
         let consensus = Consensus::new(
             cfg.seed,
             epoch.clone(),
@@ -244,7 +276,7 @@ impl Node {
         )
         .map_err(other)?;
         let synced = commits.next().unwrap_or(0);
-        let out = broadcast::channel(1024).0;
+        let out = broadcast::channel(OUT_CAPACITY).0;
         let persister = Persister::start(persisted, synced, out.clone())?;
         let mut app = AppVotes::new(epoch.clone(), epoch.first_road, consensus.index());
         // The votes for the roads before the restart are gone, so count from
@@ -314,6 +346,8 @@ impl Node {
             genesis: cfg.genesis,
             view_timeout: cfg.view_timeout,
             lane_votes_to_owner: cfg.lane_votes_to_owner,
+            production_window,
+            rewards: rewards.map(|config| rewards::Rewards::new(config, out.subscribe())),
             tick: cfg.tick,
             max_road_gas: cfg.limits.gas_estimated,
             max_road_bytes: AtomicU64::new(DEFAULT_MAX_ROAD_BYTES),
@@ -500,6 +534,45 @@ impl Node {
         mempool.insert_batch(txs, executed, balance)
     }
 
+    /// Sedna addresses the full validator key carried in the lane header.
+    #[cfg(feature = "sedna")]
+    pub fn sedna_lane_id(&self) -> [u8; 32] {
+        self.key
+    }
+
+    /// Returns true for a pending exact retry. A fresh bundle still
+    /// needs verification and a final capacity check at insertion.
+    #[cfg(feature = "sedna")]
+    pub fn check_sedna(
+        &self,
+        raw: &Vec<u8>,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+    ) -> std::result::Result<bool, Refused> {
+        if !self.is_member(&self.key) {
+            return Err(Refused::NotMember);
+        }
+        self.lock_mempool().check_sedna(raw, next, expiry, gas)
+    }
+
+    /// Queues a verified Sedna bundle directly on this validator's lane.
+    #[cfg(feature = "sedna")]
+    pub fn submit_sedna(
+        &self,
+        raw: Vec<u8>,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+        payment: crate::mempool::SednaPayment,
+    ) -> std::result::Result<(), Refused> {
+        if !self.is_member(&self.key) {
+            return Err(Refused::NotMember);
+        }
+        self.lock_mempool()
+            .insert_sedna(raw, next, expiry, gas, payment)
+    }
+
     /// The next nonce of `sender`, whose nonce is `executed` in the state that
     /// executed the roads below `next`, counting its transactions in this
     /// member's lane. `None` if that state is older than the pool's.
@@ -549,6 +622,11 @@ impl Node {
             return;
         };
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
+        if let Some(rewards) = &self.rewards {
+            if epoch.committee.member(&self.key).is_some() {
+                rewards.capture_app(self, road, &v);
+            }
+        }
         Stats::bump(&self.stats.app_votes);
         let mut st = self.lock();
         let qc = st.app.push(&v).ok().flatten();

@@ -7,8 +7,10 @@ use axion_executor::{
     decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
     DecodedTxs, Dropped, FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
+use axion_gov::distribution::{Participation, ParticipationRoad};
 use axion_gov::Governance;
 use axion_ordering::Removed;
+use axion_p2p::rewards::Evidence;
 use axion_state_layout::flat::{physical_key, value_header, Write};
 use axion_state_layout::storage_key;
 use axion_types::BlockContext;
@@ -28,10 +30,23 @@ use crate::cursor::{
 };
 use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
 
+#[cfg(feature = "sedna")]
+mod sedna;
+
 /// The balance an account with no state reads as on giga-testnet-0, which
 /// started without `evm_alloc`.
 pub fn missing_account_balance() -> U256 {
     U256::from(1) << 200
+}
+
+/// Separate misc rows, included in state and BUD hashes but not the EVM lattice.
+pub const SEDNA_STORE: &str = "sedna";
+pub const SEDNA_ACTIVATION: &[u8] = b"activation";
+
+/// Bind genesis, local stores and imported snapshots to the same rules.
+/// V3 binds the signed bounty and the contributing lane in every symbol row.
+pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
+    [b"sedna-height-v3".as_slice(), &height.to_be_bytes()].concat()
 }
 
 /// What a network fixes for every block.
@@ -48,14 +63,58 @@ pub struct Network {
     /// The height whose block sets up the protocol accounts, or `None` for a
     /// chain this node did not see start.
     pub initial_height: Option<u64>,
+    /// First road with Sedna semantics. Absent on existing networks.
+    pub sedna_height: Option<u64>,
     /// The balances a network with `evm_alloc` credits at its initial height.
     pub alloc: Option<Arc<Alloc>>,
     /// The epochs of an Autobahn network, whose registry row its roads
     /// write, or `None` for a chain that writes none.
     pub epochs: Option<Arc<EpochParams>>,
+    /// Genesis hash signed by reward contributors on a participating chain.
+    pub reward_domain: Option<Hash>,
 }
 
 impl Network {
+    pub fn participation(&self) -> Option<Participation> {
+        self.governance
+            .as_ref()?
+            .distribution
+            .as_ref()?
+            .participation
+    }
+
+    pub fn sedna_active(&self, height: u64) -> bool {
+        self.sedna_height.is_some_and(|first| height >= first)
+    }
+
+    /// Check imported snapshots as well as locally saved heads. A snapshot
+    /// taken since activation must carry this network's activation row.
+    pub fn check_sedna_state(&self, state: &FlatState, next: u64) -> Result<(), String> {
+        let key = physical_key(SEDNA_STORE, SEDNA_ACTIVATION).1;
+        let row = state.row(&key).map_err(|e| e.to_string())?;
+        let expected = self.sedna_height.filter(|&first| first < next);
+        match (expected, row) {
+            (None, None) => {}
+            (Some(first), Some(row))
+                if row.1.get(value_header(0).len()..)
+                    == Some(sedna_activation_marker(first).as_slice()) => {}
+            _ => return Err("Sedna activation mismatch in restored state".into()),
+        }
+        if self.sedna_height.is_some() {
+            axion_executor::require_classical_state(state.view()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Canonical roads per production opportunity, if tracking is enabled.
+    pub fn production_window(&self) -> Option<u64> {
+        self.governance
+            .as_ref()?
+            .distribution
+            .as_ref()?
+            .production_window
+    }
+
     /// The native contracts every block runs with.
     pub fn natives(&self) -> &dyn Natives {
         match &self.governance {
@@ -76,8 +135,10 @@ impl Network {
             gas_limit,
             governance: None,
             initial_height: None,
+            sedna_height: None,
             alloc: None,
             epochs: None,
+            reward_domain: None,
         }
     }
 }
@@ -161,9 +222,83 @@ pub fn execute(
 pub struct Decoded {
     block: Block,
     txs: DecodedTxs,
+    producers: Option<Vec<[u8; 32]>>,
+    evidence: Option<Vec<Evidence>>,
+    #[cfg(feature = "sedna")]
+    sedna: Option<sedna::Road>,
 }
 
 impl Decoded {
+    /// Each reconstructed envelope occupies a position at the end of the
+    /// compacted block. Check its signed reservation after normal EVM decoding
+    /// so sender recovery runs once and receipt positions stay aligned.
+    /// Fees cover the funded bundles in this road even if none reconstruct.
+    #[cfg(feature = "sedna")]
+    pub fn with_sedna(
+        mut self,
+        network: &Network,
+        known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+        changes: Vec<Write>,
+        payloads: impl Iterator<Item = (Vec<u8>, u64)>,
+        fees: std::collections::BTreeMap<[u8; 20], u128>,
+    ) -> Self {
+        self.sedna = Some(sedna::Road { changes, fees });
+        let first = self.block.txs.len();
+        let mut limits = Vec::new();
+        for (raw, limit) in payloads {
+            self.block.txs.push(raw);
+            limits.push(limit);
+        }
+        if limits.is_empty() {
+            return self;
+        }
+        let suffix = decode_block_with(&self.block.txs[first..], &network.evm, Path::Follow, known);
+        let mut dropped = suffix.dropped.into_iter().peekable();
+        let mut txs = suffix.txs.into_iter();
+        for (offset, limit) in limits.into_iter().enumerate() {
+            let index = first + offset;
+            if let Some(mut bad) = dropped.next_if(|d| d.index == offset) {
+                bad.index = index;
+                self.txs.dropped.push(bad);
+                continue;
+            }
+            let tx = txs
+                .next()
+                .expect("one result per reconstructed transaction");
+            if tx.gas_limit() <= limit {
+                self.txs.txs.push(tx);
+            } else {
+                self.txs.dropped.push(Dropped {
+                    index,
+                    tx_hash: Some(tx.hash),
+                    reason: axion_executor::InvalidTx::Ethereum(
+                        "exceeds Sedna gas reservation".into(),
+                    ),
+                });
+            }
+        }
+        self
+    }
+
+    /// Attach the advancing lane keys from a verified canonical road.
+    /// An empty list is an observed quiet road. Missing data is an error
+    /// on a chain that tracks production.
+    pub fn with_producers(mut self, producers: Vec<[u8; 32]>) -> Self {
+        self.producers = Some(producers);
+        self
+    }
+
+    pub fn producers(&self) -> Option<&[[u8; 32]]> {
+        self.producers.as_deref()
+    }
+
+    /// The records in committed lane order, independently of the local QC.
+    /// As with producers, an observed empty list differs from missing input.
+    pub fn with_reward_evidence(mut self, records: Vec<Evidence>) -> Self {
+        self.evidence = Some(records);
+        self
+    }
+
     pub fn block(&self) -> &Block {
         &self.block
     }
@@ -199,7 +334,14 @@ pub fn decode_with(
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> Decoded {
     let txs = decode_block_with(&block.txs, &network.evm, Path::Follow, known);
-    Decoded { block, txs }
+    Decoded {
+        block,
+        txs,
+        #[cfg(feature = "sedna")]
+        sedna: None,
+        producers: None,
+        evidence: None,
+    }
 }
 
 /// A block executed on a state without changing it, and the rows it changes.
@@ -246,6 +388,7 @@ pub fn plan(
         state.view(),
         network,
         &tip.block_hash,
+        Some(tip.app_hash),
         None,
         decoded,
     )
@@ -257,9 +400,40 @@ fn plan_on(
     state: View<'_>,
     network: &Network,
     parent_hash: &Hash,
+    parent_app_hash: Option<Hash>,
     parent_base_fees: Option<&[U256]>,
-    Decoded { block, txs }: Decoded,
+    Decoded {
+        block,
+        txs,
+        #[cfg(feature = "sedna")]
+        sedna,
+        producers,
+        evidence,
+    }: Decoded,
 ) -> Result<Plan, ExecuteError> {
+    #[cfg(feature = "sedna")]
+    let resolved = sedna.is_some();
+    #[cfg(not(feature = "sedna"))]
+    let resolved = false;
+    if network.sedna_active(block.height) != resolved {
+        return Err(internal(
+            "road decoder does not match Sedna activation".into(),
+        ));
+    }
+    #[cfg(feature = "sedna")]
+    let sedna = {
+        let mut road = sedna.unwrap_or_default();
+        if resolved {
+            axion_executor::require_classical_state(state).map_err(ExecuteError::Invalid)?;
+            if network.sedna_height == Some(block.height) {
+                road.changes.push(Write {
+                    key: SEDNA_ACTIVATION.to_vec(),
+                    value: Some(sedna_activation_marker(block.height)),
+                });
+            }
+        }
+        road
+    };
     // A programmatically assembled network need not have gone through
     // genesis validation. Check its actual schedule before executing a road.
     if let Some(d) = network
@@ -281,18 +455,37 @@ fn plan_on(
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
+    let (production, participation) = activities(
+        network,
+        state,
+        &block,
+        parent_app_hash,
+        producers.as_deref(),
+        evidence,
+    )?;
     let genesis = Genesis {
         protocol_accounts: network.initial_height == Some(block.height),
+        production,
+        participation,
         alloc: network
             .alloc
             .as_deref()
             .filter(|a| a.height == block.height),
         natives: network.natives(),
     };
-    let natives = if genesis.protocol_accounts || genesis.alloc.is_some() {
-        &genesis as &dyn Natives
+    let natives =
+        if genesis.protocol_accounts || genesis.alloc.is_some() || genesis.production.is_some() {
+            &genesis as &dyn Natives
+        } else {
+            network.natives()
+        };
+    #[cfg(feature = "sedna")]
+    let charged = sedna::Charge::new(natives, state, &sedna.fees)?;
+    #[cfg(feature = "sedna")]
+    let natives: &dyn Natives = if sedna.fees.is_empty() {
+        natives
     } else {
-        network.natives()
+        &charged
     };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
     let (planned, removed) = plan_cut(
@@ -317,7 +510,12 @@ fn plan_on(
             state.stage_onto(
                 staged,
                 block.height,
-                &[(CURSOR_STORE, &misc), (EPOCH_STORE, &epochs)],
+                &[
+                    (CURSOR_STORE, &misc),
+                    (EPOCH_STORE, &epochs),
+                    #[cfg(feature = "sedna")]
+                    (SEDNA_STORE, &sedna.changes),
+                ],
             )
         })
         .map_err(|error| ExecuteError::Apply(error.into()))?;
@@ -330,6 +528,179 @@ fn plan_on(
         pending,
         removed,
     })
+}
+
+type Activities<'a> = (
+    Option<axion_gov::distribution::Production<'a>>,
+    Option<(Participation, ParticipationRoad)>,
+);
+
+/// Only the verified cut supplies activity. Never consult a local commit
+/// or application certificate, whose selection of signers can vary by node.
+fn activities<'a>(
+    network: &Network,
+    state: View<'_>,
+    block: &Block,
+    parent_app_hash: Option<Hash>,
+    producers: Option<&'a [[u8; 32]]>,
+    evidence: Option<Vec<Evidence>>,
+) -> Result<Activities<'a>, ExecuteError> {
+    let params = network.participation();
+    if params.is_some() != evidence.is_some() {
+        return Err(ExecuteError::Invalid(BlockError::Internal(
+            "missing or unexpected reward evidence input".into(),
+        )));
+    }
+    if network.production_window().is_none() {
+        return Ok((None, None));
+    }
+    let height = block.height;
+    let producers = producers.ok_or_else(|| {
+        ExecuteError::Invalid(BlockError::Internal(
+            "missing verified production input".into(),
+        ))
+    })?;
+    let epochs = network
+        .epochs
+        .as_ref()
+        .ok_or_else(|| internal("missing production epochs".into()))?;
+    let road_in_epoch = height
+        .checked_sub(epochs.first_road)
+        .and_then(|n| n.checked_rem(epochs.params.epoch_length))
+        .ok_or_else(|| internal("production road outside the epoch schedule".into()))?;
+    let registry = if road_in_epoch == 0 || evidence.as_ref().is_some_and(|v| !v.is_empty()) {
+        Some(if height == epochs.first_road {
+            epochs.genesis().map_err(|e| internal(e.to_string()))?
+        } else {
+            crate::epochs::read(state)
+                .map_err(|e| internal(e.to_string()))?
+                .ok_or_else(|| internal("missing production registry".into()))?
+        })
+    } else {
+        None
+    };
+    let members = if road_in_epoch == 0 {
+        let epoch = registry
+            .as_ref()
+            .and_then(|r| {
+                r.epochs()
+                    .iter()
+                    .find(|e| e.first_road == height && Some(e.index) == epochs.epoch_of(height))
+            })
+            .ok_or_else(|| internal("missing production committee".into()))?;
+        Some(&epoch.members)
+    } else {
+        None
+    };
+    let production = axion_gov::distribution::Production {
+        road_in_epoch,
+        committee: members.map(|ms| ms.iter().map(|m| m.key).collect()),
+        producers,
+    };
+    let participation = if let Some((params, evidence)) = params.zip(evidence) {
+        let domain = network
+            .reward_domain
+            .ok_or_else(|| internal("missing reward domain".into()))?;
+        let parent_app_hash = parent_app_hash
+            .ok_or_else(|| internal("participation requires the sealed parent app hash".into()))?;
+        let votes = verify_evidence(
+            registry.as_ref(),
+            epochs,
+            height,
+            params.evidence_grace,
+            domain,
+            &evidence,
+        )?;
+        Some((
+            params,
+            ParticipationRoad {
+                height,
+                header_hash: block.hash,
+                parent_app_hash,
+                committee: members.map(|ms| ms.iter().map(|m| (m.key, m.weight)).collect()),
+                votes,
+            },
+        ))
+    } else {
+        None
+    };
+    Ok((Some(production), participation))
+}
+
+/// The registry retained in application state includes the previous
+/// committee at rollover. Both signatures use the source epoch's keys.
+fn verify_evidence(
+    registry: Option<&crate::epochs::Registry>,
+    epochs: &EpochParams,
+    height: u64,
+    grace: u64,
+    domain: Hash,
+    records: &[Evidence],
+) -> Result<Vec<axion_gov::distribution::VerifiedVote>, ExecuteError> {
+    use axion_p2p::verify::{Committee, Epoch, Member};
+    use rayon::prelude::*;
+    use std::collections::BTreeMap;
+
+    if records.len() > axion_types::MAX_VALIDATORS * axion_p2p::rewards::MAX_LANE_RECORDS {
+        return Err(internal("reward record count above road limit".into()));
+    }
+    let mut sources = BTreeMap::new();
+    for record in records {
+        let Some(road) = record
+            .road()
+            .filter(|r| *r < height && height - *r <= grace)
+        else {
+            continue;
+        };
+        let Some(index) = epochs.epoch_of(road) else {
+            continue;
+        };
+        if sources.contains_key(&index) || record.epoch() != Some(index) {
+            continue;
+        }
+        let epoch = registry
+            .and_then(|r| r.epochs().iter().find(|e| e.index == index))
+            .ok_or_else(|| internal("missing reward source committee".into()))?;
+        let members = epoch
+            .members
+            .iter()
+            .map(|m| Member {
+                key: m.key,
+                joined: m.joined,
+                weight: m.weight,
+            })
+            .collect();
+        let committee = Committee::new(members)
+            .map_err(|e| internal(e.to_string()))?
+            .with_lane_limits(epoch.params.lanes);
+        sources.insert(
+            index,
+            Epoch {
+                index,
+                first_road: epoch.first_road,
+                next_road: epoch.next_road,
+                committee,
+            },
+        );
+    }
+    // Preserve committed order when applying the per-member view bound.
+    Ok(records
+        .par_iter()
+        .filter_map(|record| {
+            let road = record.road()?;
+            if road >= height || height - road > grace {
+                return None;
+            }
+            let v = record.verify(domain, sources.get(&record.epoch()?)?)?;
+            Some(axion_gov::distribution::VerifiedVote {
+                key: v.key,
+                road: v.road,
+                epoch: v.epoch,
+                view: v.view,
+                commitment: v.commitment,
+            })
+        })
+        .collect())
 }
 
 fn block_context(
@@ -526,6 +897,19 @@ pub fn seal(
             lattice.update(&key, new, old);
         }
     }
+    #[cfg(feature = "sedna")]
+    if network.sedna_active(plan.height) {
+        let prefix = b"sedna/".as_slice();
+        let start = changes.partition_point(|(key, _, _)| key.as_slice() < prefix);
+        for (key, old, new) in changes[start..]
+            .iter()
+            .take_while(|(key, _, _)| key.starts_with(prefix))
+        {
+            let new = new.as_ref().map(|(_, value)| value.as_slice());
+            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            lattice.update(key, new, old);
+        }
+    }
     let evm_lattice = lattice.checksum();
     let bud_hash = budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
     let app_data = AppHashData {
@@ -602,11 +986,24 @@ pub fn commit(
 }
 
 /// Executes `next` on the state that `plan`, made on `state`, leaves.
+/// Weighted participation requires the parent's sealed app hash. Use
+/// [`seal_and_plan`] for that profile.
 pub fn plan_next(
     engine: &dyn Engine,
     state: &FlatState,
     network: &Network,
     plan: &Plan,
+    next: Decoded,
+) -> Result<Plan, ExecuteError> {
+    plan_after(engine, state, network, plan, None, next)
+}
+
+fn plan_after(
+    engine: &dyn Engine,
+    state: &FlatState,
+    network: &Network,
+    plan: &Plan,
+    app_hash: Option<Hash>,
     next: Decoded,
 ) -> Result<Plan, ExecuteError> {
     let after = state
@@ -617,6 +1014,7 @@ pub fn plan_next(
         after,
         network,
         &plan.hash,
+        app_hash,
         Some(&plan.base_fees),
         next,
     )
@@ -627,8 +1025,8 @@ pub fn plan_next(
 pub type Timed<T> = (Result<T, ExecuteError>, Duration, Duration);
 
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
-/// executes on the state the plan leaves, so the next block's execution does
-/// not wait for this one's hashes. Also returns how long each of the two ran
+/// executes on the state the plan leaves. Weighted participation waits for
+/// the parent seal before planning. Also returns how long each of the two ran
 /// and when it ended, so a wait for the seal job to start counts too.
 pub fn seal_and_plan(
     engine: &dyn Engine,
@@ -639,6 +1037,22 @@ pub fn seal_and_plan(
     plan: &Plan,
     next: Decoded,
 ) -> (Timed<Seal>, Timed<Plan>) {
+    // A vote in r+1 may refer to the exact post-state of r. Make that
+    // dependency explicit only for chains that pay for attestations.
+    if network.participation().is_some() {
+        let began = Instant::now();
+        let sealed = sealer.install(|| seal(state, network, tip, plan));
+        let elapsed = began.elapsed();
+        let started = Instant::now();
+        let following = match &sealed {
+            Ok(s) => plan_after(engine, state, network, plan, Some(s.tip.app_hash), next),
+            Err(_) => Err(internal("parent seal failed".into())),
+        };
+        return (
+            (sealed, elapsed, elapsed),
+            (following, started.elapsed(), began.elapsed()),
+        );
+    }
     let mut sealed = None;
     let began = Instant::now();
     let next = sealer.in_place_scope(|scope| {

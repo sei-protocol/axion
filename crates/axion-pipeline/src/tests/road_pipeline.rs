@@ -6,6 +6,37 @@ use axion_executor::Row;
 use axion_giga::block::decode;
 
 #[test]
+fn only_advancing_lanes_count_once_per_producer() {
+    use crate::decoding::producer_keys;
+    use axion_p2p::autobahn::{LaneId, LaneRange, PublicKey};
+
+    let lane = |key, first, next| LaneRange {
+        first: Some(first),
+        next: Some(next),
+        lane_id: Some(LaneId {
+            validator: Some(PublicKey {
+                ed25519: Some(vec![key; 32]),
+            }),
+            joined: Some(0),
+        }),
+        ..Default::default()
+    };
+    // No transaction or certificate data is needed to award production.
+    let ranges = [lane(1, 0, 4), lane(2, 8, 8), lane(3, 8, 9)];
+    assert_eq!(producer_keys(&ranges).unwrap(), [[1; 32], [3; 32]]);
+    assert_eq!(
+        producer_keys(&[lane(1, 0, 2), lane(1, 2, 4)]).unwrap(),
+        [[1; 32]]
+    );
+    assert!(producer_keys(&ranges[1..2]).unwrap().is_empty());
+    assert!(producer_keys(&[]).unwrap().is_empty());
+    assert!(producer_keys(&[lane(1, 4, 3)]).is_err());
+    let mut malformed = lane(1, 0, 1);
+    malformed.lane_id = None;
+    assert!(producer_keys(&[malformed]).is_err());
+}
+
+#[test]
 fn names_an_out_of_range_road_timestamp() {
     let road = |seconds, nanos| RoadBlock {
         road: axion_p2p::verify::Road {
@@ -341,4 +372,44 @@ fn measures_planning_beside_recovery() {
             median(recoveries)
         );
     }
+}
+
+#[test]
+fn reward_evidence_is_bounded_by_lane_and_separate_from_transactions() {
+    use crate::decoding::committed_evidence;
+    use axion_p2p::autobahn::{Block, BlockHeader, LaneId, Payload, PublicKey};
+    use axion_p2p::rewards::{MAX_LANE_RECORDS, MAX_RECORD_BYTES};
+    let block = |key, reward_evidence| Block {
+        header: Some(BlockHeader {
+            lane_id: Some(LaneId {
+                validator: Some(PublicKey {
+                    ed25519: Some(vec![key; 32]),
+                }),
+                joined: Some(0),
+            }),
+            ..Default::default()
+        }),
+        payload: Some(Payload {
+            txs: vec![vec![key]],
+            reward_evidence,
+            ..Default::default()
+        }),
+    };
+    let mut blocks = [
+        block(1, vec![vec![1]; MAX_LANE_RECORDS]),
+        block(1, vec![vec![2]]),
+        block(2, vec![vec![3; MAX_RECORD_BYTES]; 3]),
+        block(2, vec![vec![4]]),
+        block(3, vec![vec![5]]),
+    ];
+    assert!(committed_evidence(&mut blocks, false).is_err());
+    let records = committed_evidence(&mut blocks, true).unwrap().unwrap();
+    assert_eq!(records.len(), MAX_LANE_RECORDS + 4);
+    assert_eq!(records.last().unwrap(), &[5]);
+    assert!(records.iter().all(|r| matches!(r[0], 1 | 3 | 5)));
+    for b in &blocks {
+        assert_eq!(b.payload.as_ref().unwrap().txs.len(), 1);
+    }
+    assert_eq!(committed_evidence(&mut [], true).unwrap(), Some(vec![]));
+    assert_eq!(committed_evidence(&mut [], false).unwrap(), None);
 }

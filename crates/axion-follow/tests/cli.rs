@@ -59,6 +59,10 @@ fn version_reports_feature_gate() {
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.starts_with("axion "));
+    assert_eq!(
+        stdout.contains("legacy-fees"),
+        cfg!(feature = "legacy-fees")
+    );
     #[cfg(feature = "pq")]
     assert!(stdout.contains("pq)"), "expected pq in version: {stdout}");
     #[cfg(not(feature = "pq"))]
@@ -214,6 +218,97 @@ fn genesis_validate_and_hash() {
         "{}",
         String::from_utf8_lossy(&pq_res.stderr)
     );
+}
+
+#[test]
+fn legacy_fees_build_accepts_only_compatible_genesis() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("genesis.json");
+    let mut doc: serde_json::Value = serde_json::from_str(&minimal_genesis_json(false)).unwrap();
+    let op = "0x0000000000000000000000000000000000000001";
+    doc["validators"][0]["evm_voter"] = json!(op);
+    doc["validators"][0]["evm_stake"] = json!({
+        "operator": op,
+        "self_delegation": "1000000000000000000",
+        "min_self_delegation": "1"
+    });
+    doc["evm_alloc"][op]["balance"] = json!("1000000000000000000");
+    doc["evm_governance"] = json!({"params": {
+        "voting_period_ns": 60_000_000_000u64,
+        "expedited_voting_period_ns": 30_000_000_000u64,
+        "max_deposit_period_ns": 60_000_000_000u64,
+        "min_deposit": "1000000000000",
+        "min_expedited_deposit": "2000000000000",
+        "quorum": 334_000_000_000_000_000u64,
+        "threshold": 500_000_000_000_000_000u64,
+        "veto_threshold": 334_000_000_000_000_000u64,
+        "expedited_quorum": 400_000_000_000_000_000u64,
+        "expedited_threshold": 667_000_000_000_000_000u64
+    }});
+    doc["evm_staking"] = json!({});
+    for mut fees in [
+        json!({}),
+        json!({"track_collected_fees": false}),
+        json!({"track_collected_fees": true}),
+        json!({"track_collected_fees": true, "settlement_offset": 0}),
+        json!({"track_collected_fees": true, "settlement_offset": 1, "production_window": 2}),
+        json!({"track_collected_fees": true, "settlement_offset": 1, "production_window": 2,
+                "participation":{"activity_weights":[1,2,1],"evidence_grace":1}}),
+    ] {
+        fees["dao_address"] = json!("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        doc["evm_distribution"] = fees;
+        fs::write(&path, doc.to_string()).unwrap();
+        let native = axion_giga::genesis::Genesis::from_path(&path).unwrap();
+        let tracked = native
+            .evm_distribution
+            .as_ref()
+            .unwrap()
+            .track_collected_fees;
+        let out = axion()
+            .args(["genesis", "hash"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        if cfg!(feature = "legacy-fees") && tracked {
+            assert_eq!(out.status.code(), Some(3));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("legacy-fees"));
+        } else {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap().trim(),
+                format!("0x{}", hex::encode(native.hash()))
+            );
+        }
+    }
+
+    // Snapshot imports share node startup's gate and must fail before opening a store.
+    #[cfg(feature = "legacy-fees")]
+    {
+        let data = dir.path().join("data");
+        let out = axion()
+            .args([
+                "snapshot",
+                "import",
+                "unused",
+                "--app-hash",
+                &"01".repeat(32),
+                "--genesis",
+            ])
+            .arg(&path)
+            .arg("--data")
+            .arg(&data)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("legacy-fees"));
+        assert!(!data.exists());
+    }
 }
 
 #[test]

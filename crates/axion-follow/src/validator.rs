@@ -71,6 +71,8 @@ pub struct Options {
     pub evm_rpc: String,
     pub params: ConsensusParams,
     pub lane_votes_to_owner: bool,
+    pub production_window: Option<u64>,
+    pub rewards: Option<axion_validator::node::RewardConfig>,
     pub tick: Duration,
     pub mempool: usize,
     pub served_mib: usize,
@@ -107,7 +109,7 @@ pub async fn start(
         axion_p2p::hot::install_signer(&key, keys)?;
     }
     let genesis = opts.genesis_time.clone();
-    let node = Node::open(Config {
+    let config = Config {
         seed: key,
         dir: dir.to_owned(),
         epochs: epochs.clone(),
@@ -122,8 +124,9 @@ pub async fn start(
         served_bytes: opts.served_mib.saturating_mul(1 << 20),
         served_disk_roads: opts.served_roads,
         served_disk_bytes: opts.served_disk_gib.saturating_mul(1 << 30),
-    })
-    .map_err(|e| format!("{}: {e}", dir.display()))?;
+    };
+    let node = Node::open_with_rewards(config, opts.production_window, opts.rewards)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
     let listener = TcpListener::bind(&opts.listen)
         .await
         .map_err(|e| format!("validator on {}: {e}", opts.listen))?;

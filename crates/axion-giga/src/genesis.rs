@@ -43,6 +43,8 @@ pub struct Genesis {
     pub evm_chain_id: u64,
     pub genesis_time: GenesisTime,
     pub initial_height: u64,
+    /// First road that accepts Sedna bundles. Omission keeps Sedna disabled.
+    pub sedna_height: Option<u64>,
     pub block_gas_limit: u64,
     pub epoch: ConsensusParams,
     pub validators: Vec<GenesisValidator>,
@@ -100,6 +102,8 @@ struct RawGenesis {
     genesis_time: String,
     #[serde(default = "default_initial_height")]
     initial_height: u64,
+    #[serde(default)]
+    sedna_height: Option<u64>,
     block_gas_limit: u64,
     epoch: RawEpoch,
     validators: Vec<RawValidator>,
@@ -276,6 +280,10 @@ struct RawDistribution {
     track_collected_fees: bool,
     #[serde(default)]
     settlement_offset: Option<u64>,
+    #[serde(default)]
+    production_window: Option<u64>,
+    #[serde(default)]
+    participation: Option<distribution::Participation>,
     #[serde(default = "withdraw_enabled")]
     withdraw_addr_enabled: bool,
     #[serde(default)]
@@ -338,6 +346,8 @@ impl RawDistribution {
         let genesis = distribution::Genesis {
             track_collected_fees: self.track_collected_fees,
             settlement_offset: self.settlement_offset,
+            production_window: self.production_window,
+            participation: self.participation,
             params: params::Distribution {
                 dao_address: parse_address(&self.dao_address)
                     .map_err(|e| format!("dao_address: {e}"))?,
@@ -392,6 +402,12 @@ impl Genesis {
         let genesis_time = parse_rfc3339(&raw.genesis_time)?;
         if raw.initial_height == 0 {
             return Err("initial_height must be at least 1".into());
+        }
+        if raw
+            .sedna_height
+            .is_some_and(|height| height < raw.initial_height)
+        {
+            return Err("sedna_height must be at least initial_height".into());
         }
         if raw.block_gas_limit == 0 {
             return Err("block_gas_limit must be positive".into());
@@ -675,6 +691,7 @@ impl Genesis {
             evm_chain_id: raw.evm_chain_id,
             genesis_time,
             initial_height: raw.initial_height,
+            sedna_height: raw.sedna_height,
             block_gas_limit: raw.block_gas_limit,
             epoch,
             validators,
@@ -782,6 +799,11 @@ impl Genesis {
             None => h.update([0]),
         }
 
+        // Preserve the exact v1 hash of chains that never enable Sedna.
+        if let Some(height) = self.sedna_height {
+            h.update(crate::block::sedna_activation_marker(height));
+        }
+
         // PQ
         match &self.pq {
             Some(pq) => {
@@ -820,6 +842,17 @@ impl Genesis {
             if let Some(offset) = d.settlement_offset {
                 put_str(&mut h, "settlement_offset");
                 h.update(offset.to_be_bytes());
+            }
+            if let Some(window) = d.production_window {
+                put_str(&mut h, "production_window");
+                h.update(window.to_be_bytes());
+            }
+            if let Some(p) = d.participation {
+                put_str(&mut h, "participation-v1");
+                for weight in p.activity_weights {
+                    h.update(weight.to_be_bytes());
+                }
+                h.update(p.evidence_grace.to_be_bytes());
             }
         }
         h.finalize().into()
@@ -996,8 +1029,15 @@ fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
         let d = value
             .as_object()
             .ok_or("evm_distribution must be a JSON object")?;
-        if d.get("settlement_offset").is_some_and(|v| !v.is_u64()) {
-            return Err("evm_distribution.settlement_offset must be a nonnegative integer".into());
+        for key in ["settlement_offset", "production_window"] {
+            if d.get(key).is_some_and(|v| !v.is_u64()) {
+                return Err(format!(
+                    "evm_distribution.{key} must be a nonnegative integer"
+                ));
+            }
+        }
+        if d.get("participation").is_some_and(|v| !v.is_object()) {
+            return Err("evm_distribution.participation must be an object".into());
         }
         if let Some(schedule) = d.get("token_release_schedule") {
             let periods = schedule
@@ -1010,6 +1050,9 @@ fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
                 return Err("each token release period must be a JSON object".into());
             }
         }
+    }
+    if root.get("sedna_height").is_some_and(|v| !v.is_u64()) {
+        return Err("sedna_height must be an unsigned integer when present".into());
     }
     fn require_obj<'a>(
         map: &'a serde_json::Map<String, serde_json::Value>,
@@ -1362,6 +1405,32 @@ mod tests {
     }
 
     #[test]
+    fn sedna_activation_is_optional_and_committed_at_its_exact_height() {
+        let mut doc: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        doc["initial_height"] = serde_json::json!(5);
+        let parse =
+            |value: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(value).unwrap());
+        let disabled = parse(&doc).unwrap();
+        assert_eq!(disabled.sedna_height, None);
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!("5"),
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(4),
+        ] {
+            doc["sedna_height"] = invalid;
+            assert!(parse(&doc).unwrap_err().contains("sedna_height"));
+        }
+        doc["sedna_height"] = serde_json::json!(5);
+        let enabled = parse(&doc).unwrap();
+        assert_eq!(enabled.sedna_height, Some(5));
+        assert_ne!(enabled.hash(), disabled.hash());
+        doc["sedna_height"] = serde_json::json!(6);
+        assert_ne!(parse(&doc).unwrap().hash(), enabled.hash());
+    }
+
+    #[test]
     fn rejects_duplicate_keys_and_unknown_or_deprecated_fields() {
         let dup = minimal_json().replace(
             r#""evm_chain_id": 1328,"#,
@@ -1492,6 +1561,88 @@ mod tests {
             .unwrap()
             .remove("settlement_offset");
         assert_ne!(first.hash(), parse(&doc).unwrap().hash());
+    }
+
+    #[test]
+    fn production_windows_require_deferred_settlement_and_bind_the_genesis() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        doc["epoch"]["epoch_length"] = json!(3);
+        doc["evm_distribution"] = json!({
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "track_collected_fees": true,
+            "production_window": 2
+        });
+        let parse = |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap());
+        assert!(parse(&doc)
+            .unwrap_err()
+            .contains("requires settlement_offset"));
+        doc["evm_distribution"]["settlement_offset"] = json!(0);
+        // Two roads, then one final road. A longer window covers the whole epoch.
+        let partial = parse(&doc).unwrap();
+        let gov = partial
+            .build_governance("", vec![], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gov.distribution.unwrap().production_window, Some(2));
+        doc["evm_distribution"]["production_window"] = json!(4);
+        assert_ne!(partial.hash(), parse(&doc).unwrap().hash());
+        for bad in [json!(0), json!(-1), json!(null), json!("1"), json!(1.5)] {
+            doc["evm_distribution"]["production_window"] = bad;
+            assert!(parse(&doc).unwrap_err().contains("production_window"));
+        }
+        doc["evm_distribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("production_window");
+        assert_ne!(partial.hash(), parse(&doc).unwrap().hash());
+    }
+
+    #[test]
+    fn participation_requires_a_complete_profile_and_binds_the_genesis() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        doc["epoch"]["epoch_length"] = json!(4);
+        doc["evm_distribution"] = json!({
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "track_collected_fees": true, "settlement_offset": 2, "production_window": 2
+        });
+        let parse = |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap());
+        let prior = parse(&doc).unwrap().hash();
+        let profile = json!({"activity_weights":[2,3,4], "evidence_grace":2});
+        doc["evm_distribution"]["participation"] = profile.clone();
+        let active = parse(&doc).unwrap();
+        assert_ne!(prior, active.hash());
+        let gov = active.build_governance("", vec![], false).unwrap().unwrap();
+        let p = gov.distribution.unwrap().participation.unwrap();
+        assert_eq!(p.activity_weights, [2, 3, 4]);
+        assert_eq!(p.evidence_grace, 2);
+        for variant in [
+            json!({"activity_weights":[2,3,4], "evidence_grace":1}),
+            json!({"activity_weights":[2,4,3], "evidence_grace":2}),
+        ] {
+            doc["evm_distribution"]["participation"] = variant;
+            assert_ne!(parse(&doc).unwrap().hash(), active.hash());
+        }
+        for bad in [
+            json!(null),
+            json!({}),
+            json!([[1, 1, 1], 1]),
+            json!({"activity_weights":[0,1,1], "evidence_grace":1}),
+            json!({"activity_weights":[1,1], "evidence_grace":1}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":0}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":3}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":1, "extra":1}),
+        ] {
+            doc["evm_distribution"]["participation"] = bad;
+            assert!(parse(&doc).is_err());
+        }
+        doc["evm_distribution"]["participation"] = profile;
+        doc["evm_distribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("production_window");
+        assert!(parse(&doc).is_err());
     }
 
     #[test]

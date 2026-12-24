@@ -11,6 +11,7 @@ path = "src/bin/axion.rs"
 
 [features]
 default = ["tui"]
+legacy-fees = []
 tui = ["dep:ratatui", "dep:crossterm"]
 pq = [
     "dep:axion-pq",
@@ -22,6 +23,11 @@ pq = [
     "axion-rpc/pq",
     "axion-validator/pq",
     "axion-p2p/pq",
+]
+sedna = [
+    "axion-pipeline/sedna",
+    "axion-rpc/sedna",
+    "axion-validator/sedna",
 ]
 
 [dependencies]

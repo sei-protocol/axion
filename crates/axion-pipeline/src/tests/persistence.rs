@@ -223,6 +223,8 @@ fn resuming_requires_the_same_fee_accounting() {
     let mut d = distribution::Genesis {
         track_collected_fees: false,
         settlement_offset: None,
+        production_window: None,
+        participation: None,
         params: params::Distribution {
             dao_address: Address::repeat_byte(7),
             withdraw_addr_enabled: true,
@@ -249,7 +251,28 @@ fn resuming_requires_the_same_fee_accounting() {
     let first = followed(&deferred);
     assert!(store.check_committee(&first, false).is_err());
     deferred.settlement_offset = Some(1);
-    assert_ne!(followed(&deferred), first);
+    let second = followed(&deferred);
+    assert_ne!(second, first);
+    deferred.production_window = Some(1);
+    let production = followed(&deferred);
+    assert_ne!(production, second);
+    let mut scored = deferred.clone();
+    scored.participation = Some(distribution::Participation {
+        activity_weights: [1, 2, 3],
+        evidence_grace: 1,
+    });
+    let paying = followed(&scored);
+    assert_ne!(paying, production);
+    scored
+        .participation
+        .as_mut()
+        .unwrap()
+        .activity_weights
+        .swap(0, 1);
+    assert_ne!(followed(&scored), paying);
+    assert!(store.check_committee(&paying, false).is_err());
+    deferred.production_window = Some(2);
+    assert_ne!(followed(&deferred), production);
     let mut changed = d.clone();
     changed.params.dao_address = Address::repeat_byte(8);
     assert_ne!(followed(&changed), tracked);

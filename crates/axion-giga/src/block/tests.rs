@@ -932,6 +932,8 @@ fn distribution_network(
         .with_distribution(distribution::Genesis {
             track_collected_fees,
             settlement_offset,
+            production_window: None,
+            participation: None,
             params: params::Distribution {
                 dao_address: dao,
                 withdraw_addr_enabled: true,
@@ -962,6 +964,209 @@ fn distribution_network(
         weights: vec![(key, 1)],
     }));
     (network, operator, dao)
+}
+
+#[test]
+fn production_keeps_the_retiring_committee_until_its_settlement() {
+    use axion_gov::{
+        abi::Token,
+        distribution,
+        solstorage::{map_u64, map_word, slot},
+        staking::{self, POWER_REDUCTION},
+    };
+
+    // One seat, initially backed by 1 SEI. A second operator creates a
+    // validator with 2 SEI in epoch 0. Its staged delegation takes effect
+    // at the end of epoch 1, as projected by the registry at road 3.
+    let (mut network, incumbent, _) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
+    gov.distribution.as_mut().unwrap().production_window = Some(2);
+    let params = &mut gov.staking.as_mut().unwrap().params;
+    params.max_validators = 1;
+    params.create_validator_enabled = true;
+    let old = network.epochs.as_ref().unwrap().weights[0].0;
+    let new = axion_crypto::ed25519_pubkey_from_seed(&[2; 32]);
+    let signer = SigningKey::from_slice(&[2; 32]).unwrap();
+    let point = signer.verifying_key().to_encoded_point(false);
+    let entrant = Address::from_word(keccak256(&point.as_bytes()[1..]));
+    let funds = POWER_REDUCTION * U256::from(3);
+    network.alloc = Some(Arc::new(Alloc::from_balances(
+        1,
+        [(incumbent, funds), (entrant, funds)],
+    )));
+    let create = gov_call(
+        "createValidator(bytes32,(string,string,string,string,string),uint256,uint256,uint256,uint256)",
+        &[
+            Token::Uint(U256::from_be_bytes(new)),
+            Token::Tuple(["entrant", "", "", "", ""].map(Token::String).into()),
+            Token::Uint(U256::ZERO),
+            Token::Uint(U256::ZERO),
+            Token::Uint(U256::ZERO),
+            Token::Uint(POWER_REDUCTION),
+        ],
+    );
+    let mut state = FlatState::new();
+    let mut tip = Tip::default();
+    for height in 1..=8 {
+        let mut txs = Vec::new();
+        if height == 2 {
+            txs.push(legacy_from(
+                2,
+                0,
+                TxKind::Call(staking::ADDRESS),
+                5_000_000,
+                2_000_000_000_000_000_000,
+                &create,
+            ));
+        }
+        if height == 7 {
+            state = FlatState::from_entries(state.entries());
+            let stale = decode(&network, test_block(height, vec![])).with_producers(vec![old]);
+            assert!(plan(&Sequential, &state, &network, &tip, stale).is_err());
+        }
+        let producer = if height < 7 { old } else { new };
+        let block = decode(&network, test_block(height, txs)).with_producers(vec![producer]);
+        let planned = plan(&Sequential, &state, &network, &tip, block).unwrap();
+        let result = commit(&mut state, &network, &tip, planned).unwrap();
+        tip = result.tip;
+        if height == 2 {
+            assert!(result.output.receipts[0].status);
+        }
+        if height == 3 {
+            let registry = crate::epochs::read(state.view()).unwrap().unwrap();
+            assert_eq!(registry.epochs()[1].members[0].key, old);
+            assert_eq!(registry.epochs()[2].members[0].key, new);
+        }
+        if height >= 7 {
+            let entry = |epoch, key: [u8; 32]| {
+                let at = map_word(map_u64(slot(26), epoch), key.into());
+                let word = state
+                    .storage(&distribution::ADDRESS.into_array(), &at.to_be_bytes())
+                    .unwrap();
+                U256::from_be_bytes(word).as_limbs()[0]
+            };
+            assert_eq!(entry(1, old), if height == 7 { 2 } else { 0 });
+            assert_eq!(entry(1, new), 0);
+            assert_eq!(entry(2, old), 0);
+            assert_eq!(entry(2, new), 1);
+        }
+    }
+}
+
+#[test]
+fn production_windows_follow_canonical_roads_across_restart_without_changing_rewards() {
+    use axion_gov::{
+        abi::Token,
+        distribution,
+        solstorage::{map_u64, map_word, slot},
+        staking::POWER_REDUCTION,
+    };
+
+    let (mut network, operator, dao) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    Arc::get_mut(network.governance.as_mut().unwrap())
+        .unwrap()
+        .distribution
+        .as_mut()
+        .unwrap()
+        .production_window = Some(2);
+    let key = network.epochs.as_ref().unwrap().weights[0].0;
+    let first = || decode(&network, test_block(1, vec![]));
+    let state = FlatState::new();
+    // Missing evidence and a key outside the source committee both fail.
+    // An explicit empty set, exercised below, is a valid observation.
+    for bad in [first(), first().with_producers(vec![[0xff; 32]])] {
+        assert!(plan(&Sequential, &state, &network, &Tip::default(), bad).is_err());
+        assert!(state.is_empty());
+    }
+    // Even a quiet road must bind the source stake to the serving committee.
+    let mut mismatched = network.clone();
+    Arc::make_mut(mismatched.epochs.as_mut().unwrap()).weights[0].0 = [7; 32];
+    let quiet = decode(&mismatched, test_block(1, vec![])).with_producers(vec![]);
+    assert!(plan(&Sequential, &state, &mismatched, &Tip::default(), quiet).is_err());
+
+    let claim = gov_call(
+        "withdrawDelegationRewards(address)",
+        &[Token::Uint(operator.into_word().into())],
+    );
+    let withdraw = legacy(0, TxKind::Call(distribution::ADDRESS), 1_000_000, 0, &claim);
+    let root = |epoch| map_u64(slot(26), epoch);
+    let member = |epoch| map_word(root(epoch), key.into());
+    let packed = |lo, hi, flag: bool| U256::from_limbs([lo, hi, u64::from(flag), 0]);
+    let run = |engine: &dyn Engine, produced: bool, restart: bool| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut hashes = Vec::new();
+        for height in 1..=5 {
+            if restart && matches!(height, 2 | 4) {
+                state = FlatState::from_entries(state.entries());
+            }
+            let txs = if height == 5 {
+                vec![withdraw.clone()]
+            } else {
+                vec![]
+            };
+            let keys = if produced && height <= 3 {
+                vec![key]
+            } else {
+                vec![]
+            };
+            let decoded = decode(&network, test_block(height, txs)).with_producers(keys);
+            let before = state.balance(&operator.into_array()).unwrap();
+            let planned = plan(engine, &state, &network, &tip, decoded).unwrap();
+            let result = commit(&mut state, &network, &tip, planned).unwrap();
+            tip = result.tip;
+            hashes.push(tip.app_hash);
+            let read = |at: U256| {
+                U256::from_be_bytes(
+                    state
+                        .storage(&distribution::ADDRESS.into_array(), &at.to_be_bytes())
+                        .unwrap(),
+                )
+            };
+            // Roads one and two share a window. The final road is a
+            // separate, short window. Keep both until settlement at five.
+            if height <= 4 {
+                let windows = if height <= 2 { 1 } else { 2 };
+                let earned = if produced { windows } else { 0 };
+                assert_eq!(read(root(0)), packed(height.min(3), windows, height >= 3));
+                assert_eq!(read(member(0)), packed(earned, earned, true));
+            }
+            let balance = |a: Address| state.balance(&a.into_array()).unwrap();
+            let reserve = if matches!(height, 3 | 4) {
+                POWER_REDUCTION
+            } else {
+                U256::ZERO
+            };
+            assert_eq!(balance(distribution::pending_escrow()), reserve);
+            assert_eq!(balance(distribution::escrow()), U256::ZERO);
+            if height >= 4 {
+                assert_eq!(read(root(1)), packed(height - 3, 1, false));
+                assert_eq!(read(member(1)), packed(0, 0, true));
+            }
+            if height == 5 {
+                assert_eq!(read(root(0)), U256::ZERO);
+                assert_eq!(read(member(0)), U256::ZERO);
+                let receipt = &result.output.receipts[0];
+                assert!(receipt.status);
+                let fee = U256::from(receipt.gas_used) * receipt.effective_gas_price;
+                assert_eq!(balance(dao), fee);
+                assert_eq!(balance(operator), before + POWER_REDUCTION - fee);
+                assert_eq!(receipt.logs[0].data, POWER_REDUCTION.to_be_bytes::<32>());
+            }
+        }
+        hashes
+    };
+    let expected = run(&Sequential, true, false);
+    assert_ne!(run(&Sequential, false, true)[2], expected[2]);
+    assert_eq!(run(&axion_engine::Evm2Sequential, true, true), expected);
+    for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+        let engine = BlockStm {
+            interpreter,
+            min_txs: 0,
+            min_gas: 0,
+            ..BlockStm::default()
+        };
+        assert_eq!(run(&engine, true, true), expected);
+    }
 }
 
 fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>) {
@@ -1141,4 +1346,154 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
         ),
         expected
     );
+}
+
+#[test]
+fn signed_participation_pays_once_after_replay_and_pipelining() {
+    use axion_gov::{distribution, staking::POWER_REDUCTION};
+    use axion_p2p::autobahn::{
+        hash, msg_hash, AppProposal, CommitVote, MsgKind, PublicKey, RoadBlockHeader,
+        Signature as VoteSignature, SignedAppVote, SignedCommitVote, Timestamp,
+    };
+    use axion_p2p::hot;
+
+    let (mut network, _, dao) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let settings = Arc::get_mut(network.governance.as_mut().unwrap())
+        .unwrap()
+        .distribution
+        .as_mut()
+        .unwrap();
+    settings.production_window = Some(2);
+    settings.participation = Some(Participation {
+        activity_weights: [2, 3, 5],
+        evidence_grace: 1,
+    });
+    let domain = [90; 32];
+    network.reward_domain = Some(domain);
+    let key = network.epochs.as_ref().unwrap().weights[0].0;
+    let sig = |digest: Hash| VoteSignature {
+        key: Some(PublicKey {
+            ed25519: Some(key.to_vec()),
+        }),
+        sig: Some(hot::sign(0, &[1; 32], &digest)),
+    };
+    let header = |height: u64| RoadBlockHeader {
+        index: Some(height),
+        epoch_index: Some((height - 1) / 3),
+        timestamp: Some(Timestamp {
+            seconds: Some(1_700_000_000 + height as i64),
+            nanos: Some(0),
+        }),
+        ..Default::default()
+    };
+    let consensus = |road, chain| {
+        let msg = CommitVote {
+            header: Some(header(road)),
+            view_number: Some(7),
+        };
+        Evidence::commit(
+            chain,
+            &[1; 32],
+            SignedCommitVote {
+                sig: Some(sig(msg_hash(MsgKind::CommitVote, &msg))),
+                msg: Some(msg),
+            },
+        )
+    };
+    let attestation = |road, app: Hash| {
+        let msg = AppProposal {
+            epoch_index: Some(0),
+            road_index: Some(road),
+            app_hash: Some(app.to_vec()),
+        };
+        Evidence::app(
+            domain,
+            &[1; 32],
+            SignedAppVote {
+                sig: Some(sig(msg_hash(MsgKind::AppVote, &msg))),
+                msg: Some(msg),
+            },
+        )
+    };
+    let decoded = |height, records: Vec<Evidence>| {
+        let mut block = test_block(height, vec![]);
+        block.hash = hash(&header(height));
+        let lanes = if height == 1 { vec![key] } else { vec![] };
+        decode(&network, block)
+            .with_producers(lanes)
+            .with_reward_evidence(records)
+    };
+    let state = FlatState::new();
+    let missing = decode(&network, test_block(1, vec![])).with_producers(vec![key]);
+    assert!(plan(&Sequential, &state, &network, &Tip::default(), missing).is_err());
+
+    // A duplicate, a conflicting app hash, an authentic vote bound to
+    // another genesis and an authentic late vote all earn zero extra credit.
+    let records = |height, parent| match height {
+        2 => vec![
+            consensus(1, domain),
+            consensus(1, domain),
+            attestation(1, [0xee; 32]),
+        ],
+        3 => vec![consensus(2, domain), attestation(2, parent)],
+        4 => vec![
+            consensus(3, [0x55; 32]),
+            attestation(3, parent),
+            attestation(3, parent),
+        ],
+        5 => vec![consensus(3, domain)],
+        _ => vec![],
+    };
+    let check = |state: &FlatState| {
+        // Production 1/2, certified commits 2/3, app votes 2/3.
+        let reward = POWER_REDUCTION * U256::from(19) / U256::from(30);
+        let balance = |a: Address| state.balance(&a.into_array()).unwrap();
+        assert_eq!(balance(distribution::pending_escrow()), U256::ZERO);
+        assert_eq!(balance(distribution::escrow()), reward);
+        assert_eq!(balance(dao), POWER_REDUCTION - reward);
+    };
+    let (mut state, mut tip) = (state, Tip::default());
+    let mut hashes = vec![];
+    for height in 1..=5 {
+        if height == 4 {
+            state = FlatState::from_entries(state.entries());
+        }
+        let road = decoded(height, records(height, tip.app_hash));
+        let p = plan(&Sequential, &state, &network, &tip, road).unwrap();
+        tip = commit(&mut state, &network, &tip, p).unwrap().tip;
+        hashes.push(tip.app_hash);
+    }
+    check(&state);
+
+    let sealer = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let run = |engine: &dyn Engine| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut p = plan(engine, &state, &network, &tip, decoded(1, vec![])).unwrap();
+        assert!(plan_next(engine, &state, &network, &p, decoded(2, vec![])).is_err());
+        for (i, app) in hashes.iter().take(4).enumerate() {
+            let height = i as u64 + 2;
+            let next = decoded(height, records(height, *app));
+            let ((seal, ..), (next, ..)) =
+                seal_and_plan(engine, &sealer, &state, &network, &tip, &p, next);
+            tip = apply(&mut state, p, seal.unwrap()).unwrap().tip;
+            assert_eq!(tip.app_hash, *app);
+            p = next.unwrap();
+        }
+        let last = commit(&mut state, &network, &tip, p).unwrap();
+        assert_eq!(last.tip.app_hash, hashes[4]);
+        check(&state);
+    };
+    run(&Sequential);
+    run(&axion_engine::Evm2Sequential);
+    for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+        run(&BlockStm {
+            interpreter,
+            min_txs: 0,
+            min_gas: 0,
+            ..Default::default()
+        });
+    }
 }

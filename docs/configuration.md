@@ -103,6 +103,20 @@ other mode.
   nothing. Direct transfers and the opening collector balance remain in
   the collector, outside the split.
 
+To build an Axion client restricted to the original fee rules, run
+
+```sh
+cargo build --locked --release -p axion-follow --bin axion --features legacy-fees
+```
+
+Check for `legacy-fees` in `axion --version`. The binary accepts existing
+legacy genesis files unchanged, including networks without distribution.
+With distribution enabled, keep `track_collected_fees` absent or false
+and omit `settlement_offset` and `production_window`. This runs the original
+collector sweep and immediate settlement. The client rejects incompatible
+genesis files before opening a store. The flag never overrides a chain's
+rules. A normal build remains compatible with both fee modes.
+
 At epoch close, the DAO receives half of the aggregate tips rounded down.
 For example, 41 one-wei tips give the DAO 20 wei and leave 21 wei for
 rewards. The scheduled release joins the reward share once. Unless a
@@ -157,6 +171,105 @@ automatically. Once the last changed position with positive source stake
 is collected, any dust from rounding those individual F1 claims goes to
 that epoch's DAO. New entrants cannot delay the transfer. Staking's
 projected committee updates never pay rewards.
+
+On networks with `production_window` set at genesis, the distribution
+precompile exposes `exitedRewardValidators(address,bytes)`, returning
+`(address[],bytes)`. Older deferred networks still treat this selector
+as unknown so replay preserves their original behaviour.
+Start with an empty key. Each page scans at most 100 checkpoints, omitting
+live delegations. Pass the returned key back unchanged until it is empty,
+even if a page contains no operators. As with staking, mutations can reorder
+the set. Restart pagination after withdrawals or stake changes. Use
+`delegationRewards(address,address)` to quote each operator individually.
+The existing `rewards(address)` still requests the full list.
+
+### Lane production
+
+Set `evm_distribution.production_window` to a positive number of roads to
+track production on a deferred network. Omit the field to keep production
+tracking and idle sealing disabled. The setting is part of the genesis
+hash and store identity. For example, with an epoch of five roads and a
+window of two, the opportunities cover roads 1–2, 3–4 and 5 of each epoch.
+
+At the start of the epoch, the serving committee must match the frozen
+staking keys. The verified road header supplies the canonical lane ranges.
+A lane whose prefix advances earns at most one credit in a window, including
+when the new block has no transactions. Repeating a frontier earns nothing.
+Every window counts even if all lanes are quiet. The signer set of a local
+certificate has no effect. Axion retains the counters in application state
+through settlement and clears them with the source snapshot.
+
+An idle validator can seal an empty lane block on its scheduled turn.
+For a window of `L` roads, the earliest road has zero-based offset
+`committee_rank % max(1, L - 1)` using the zero-based rank. This leaves
+one road for inclusion when possible. A single-road window has no such
+margin. Existing signing, capacity and availability checks apply.
+The validator skips a new idle seal while a lane block awaits inclusion
+or after its lane has advanced in that window. If it cannot reconstruct
+the start of a window after catch-up, it skips the idle retry.
+
+With `participation` omitted, production tracking leaves every validator
+on full participation credit at settlement.
+
+### Weighted participation
+
+For a new Axion network, set `evm_distribution.participation` alongside
+`track_collected_fees: true`, a positive `production_window` and a
+`settlement_offset`. An illustrative value for the participation object is
+
+```json
+{"activity_weights": [2, 3, 5], "evidence_grace": 12}
+```
+
+The three positive integer weights apply to production, consensus and
+execution in that order. There are no default weights or deadlines. Set
+`1 <= evidence_grace <= 256` and
+`evidence_grace <= settlement_offset < epoch_length`. A `legacy-fees` build
+rejects this genesis. Enabling scoring changes the genesis hash, wire
+traffic and state transitions. All nodes must agree from genesis.
+
+Each source road supplies one opportunity apiece for consensus and execution.
+Votes must appear in committed lane payloads from the following road through
+the source road plus the grace period, inclusive. Each record contains the
+original signed vote and a second signature binding it to this genesis.
+
+* Commit votes must match the canonical header. Votes accumulate across
+  payloads by view. Each view needs CommitQC voting power from the source
+  committee in these records. Even a valid local QC cannot fill a gap.
+  Each signer can earn one credit across the qualifying views. The first
+  three distinct valid views per signer are retained.
+* An app vote must match the canonical post-state hash of the source road.
+  It earns individual credit even without an AppQC. Execution waits for the
+  parent hash before planning the next road on these networks.
+
+At expiry the chain folds the votes into source-epoch counters. At settlement
+it multiplies the pool by the frozen stake share and the weighted mean of
+the three completion fractions, rounding down once per validator. Missed
+credit and rounding remainders go to the configured DAO. Neither increases
+any other validator's share.
+
+Each lane can contribute up to eight records and 288 KiB per road, with a
+96 KiB limit per record. The validator reserves capacity for public relay
+and can publish evidence without transactions. On a participating validator,
+call `sei_getRewardEvidence` with a road as a hex quantity (for example,
+`["0x2a"]`) to retrieve its signed records. Pass each returned hex string as
+the sole argument to `sei_submitRewardEvidence` on a serving validator,
+in the returned order. When available, the app vote comes first and the
+commit from the locally certified view precedes other commit views.
+This allows relay after a committee change. Each validator queues up to
+256 public records, with at most four waiting per source signer across all
+roads. Packing or expiry releases those slots. Admission is fee-free and
+does not guarantee inclusion. Unsealed queues are local and volatile.
+Only evidence in committed payloads affects rewards.
+
+Snapshot proofs include every certified lane block, including records
+beyond the scoring budget. A valid multi-block cut can exceed the 46 MiB
+proof limit. In that case the node skips that snapshot and keeps the prior
+one. The limit does not affect road validity or credit.
+
+Measure inclusion delay, signing and verification cost, and execution
+throughput under the intended committee and signature scheme before
+choosing a production profile.
 
 ## Node roles
 

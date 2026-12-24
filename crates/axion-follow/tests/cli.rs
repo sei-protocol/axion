@@ -1542,4 +1542,48 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
     let vdoc: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
     assert_eq!(vdoc["match"], true);
     assert_eq!(vdoc["rows_scanned"], 1);
+
+    // 4. Offline verification detects a corrupted/mismatched stored LtHash and exits non-zero.
+    let bad_dir = tempfile::tempdir().unwrap();
+    {
+        use axion_giga::block::Tip;
+        use axion_lthash::LtHash;
+        use axion_state_layout::flat::Database;
+        use axion_storage::{Backend, Retention};
+        let store = Backend::Changelog
+            .open(bad_dir.path(), Retention::ALL)
+            .unwrap();
+        let mut wrong_lattice = LtHash::new();
+        wrong_lattice.update(b"k1", None, Some(b"DIFFERENT"));
+        let row = (Database::Account, b"v1".to_vec());
+        let tip = Tip {
+            app_hash: [0x11; 32],
+            block_hash: [0x22; 32],
+            legacy_hash: [0; 32],
+        };
+        let changes = [(b"k1".as_slice(), Some(&row))];
+        store
+            .save(
+                (2, 1, &tip),
+                &mut std::iter::empty(),
+                &mut changes.into_iter(),
+                &wrong_lattice,
+            )
+            .unwrap();
+    }
+    let bad_out = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            bad_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bdoc: serde_json::Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bdoc["match"], false);
+    assert_ne!(bdoc["stored_state_hash"], bdoc["recomputed_state_hash"]);
 }

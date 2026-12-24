@@ -606,7 +606,7 @@ pub enum KeyCmd {
 #[derive(Debug)]
 pub(crate) struct CliErr {
     code: u8,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl CliErr {

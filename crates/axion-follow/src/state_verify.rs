@@ -68,11 +68,20 @@ fn ensure_unlocked(data: &Path) -> Result<(), CliErr> {
             .write(true)
             .open(&path)
             .map_err(|e| CliErr::runtime(format!("checking lock on {}: {e}", path.display())))?;
-        if file.try_lock().is_err() {
-            return Err(CliErr::runtime(format!(
-                "refusing offline state verify: {} is locked by a running node; stop the node first",
-                path.display()
-            )));
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(CliErr::runtime(format!(
+                    "refusing offline state verify: {} is locked by a running node; stop the node first",
+                    path.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(CliErr::runtime(format!(
+                    "checking lock on {}: {e}",
+                    path.display()
+                )));
+            }
         }
         // Release the probe lock immediately before opening the store.
         let _ = file.unlock();
@@ -204,37 +213,57 @@ fn run_live_verify(opts: StateVerifyOpts) -> Result<ExitCode, CliErr> {
         }
 
         // 2. Block hash & stateRoot comparison via JSON-RPC on local vs peer RPC endpoints.
+        let mut rpc_err: Option<String> = None;
         if let Some(ref peer_rpc) = opts.peer_rpc {
-            let height = match opts.height {
-                Some(h) => h,
-                None => resolve_latest_rpc_height(&opts.rpc, timeout).await?,
-            };
-            let tag = format!("0x{height:x}");
-            let calls = [("eth_getBlockByNumber", json!([tag, false]))];
-            let (local_res, peer_res) = tokio::join!(
-                json_rpc_batch(&opts.rpc, &calls, timeout),
-                json_rpc_batch(peer_rpc, &calls, timeout),
-            );
-            let local_blk = extract_block(&opts.rpc, height, local_res)?;
-            let peer_blk = extract_block(peer_rpc, height, peer_res)?;
-            let local_hash = parse_hex32_field(&opts.rpc, &local_blk, "hash")?;
-            let peer_hash = parse_hex32_field(peer_rpc, &peer_blk, "hash")?;
-            let local_root = parse_hex32_field(&opts.rpc, &local_blk, "stateRoot")?;
-            let peer_root = parse_hex32_field(peer_rpc, &peer_blk, "stateRoot")?;
-            let matched = local_hash == peer_hash && local_root == peer_root;
-            if !matched {
-                all_ok = false;
+            let rpc_check: Result<Value, CliErr> = async {
+                let height = match opts.height {
+                    Some(h) => h,
+                    None => resolve_latest_rpc_height(&opts.rpc, timeout).await?,
+                };
+                let tag = format!("0x{height:x}");
+                let calls = [("eth_getBlockByNumber", json!([tag, false]))];
+                let (local_res, peer_res) = tokio::join!(
+                    json_rpc_batch(&opts.rpc, &calls, timeout),
+                    json_rpc_batch(peer_rpc, &calls, timeout),
+                );
+                let local_blk = extract_block(&opts.rpc, height, local_res)?;
+                let peer_blk = extract_block(peer_rpc, height, peer_res)?;
+                let local_hash = parse_hex32_field(&opts.rpc, &local_blk, "hash")?;
+                let peer_hash = parse_hex32_field(peer_rpc, &peer_blk, "hash")?;
+                let local_root = parse_hex32_field(&opts.rpc, &local_blk, "stateRoot")?;
+                let peer_root = parse_hex32_field(peer_rpc, &peer_blk, "stateRoot")?;
+                let matched = local_hash == peer_hash && local_root == peer_root;
+                Ok(json!({
+                    "height": height,
+                    "local_rpc": opts.rpc,
+                    "peer_rpc": peer_rpc,
+                    "local_block_hash": local_hash,
+                    "peer_block_hash": peer_hash,
+                    "local_state_root": local_root,
+                    "peer_state_root": peer_root,
+                    "match": matched,
+                }))
             }
-            rpc_report = Some(json!({
-                "height": height,
-                "local_rpc": opts.rpc,
-                "peer_rpc": peer_rpc,
-                "local_block_hash": local_hash,
-                "peer_block_hash": peer_hash,
-                "local_state_root": local_root,
-                "peer_state_root": peer_root,
-                "match": matched,
-            }));
+            .await;
+            match rpc_check {
+                Ok(report) => {
+                    if report["match"].as_bool() != Some(true) {
+                        all_ok = false;
+                    }
+                    rpc_report = Some(report);
+                }
+                Err(e) => {
+                    all_ok = false;
+                    let msg = e.message;
+                    rpc_err = Some(msg.clone());
+                    rpc_report = Some(json!({
+                        "local_rpc": opts.rpc,
+                        "peer_rpc": peer_rpc,
+                        "error": msg,
+                        "match": false,
+                    }));
+                }
+            }
         }
 
         if opts.json {
@@ -269,36 +298,42 @@ fn run_live_verify(opts: StateVerifyOpts) -> Result<ExitCode, CliErr> {
                 );
             }
             if let Some(ref r) = rpc_report {
-                println!("height: {}", r["height"]);
-                println!(
-                    "local_state_root: {}",
-                    r["local_state_root"].as_str().unwrap_or("-")
-                );
-                println!(
-                    "peer_state_root:  {}",
-                    r["peer_state_root"].as_str().unwrap_or("-")
-                );
-                println!(
-                    "local_block_hash: {}",
-                    r["local_block_hash"].as_str().unwrap_or("-")
-                );
-                println!(
-                    "peer_block_hash:  {}",
-                    r["peer_block_hash"].as_str().unwrap_or("-")
-                );
-                println!(
-                    "rpc:              {}",
-                    if r["match"].as_bool() == Some(true) {
-                        "OK"
-                    } else {
-                        "MISMATCH"
-                    }
-                );
+                if let Some(err) = r["error"].as_str() {
+                    println!("rpc_error:      {err}");
+                } else {
+                    println!("height: {}", r["height"]);
+                    println!(
+                        "local_state_root: {}",
+                        r["local_state_root"].as_str().unwrap_or("-")
+                    );
+                    println!(
+                        "peer_state_root:  {}",
+                        r["peer_state_root"].as_str().unwrap_or("-")
+                    );
+                    println!(
+                        "local_block_hash: {}",
+                        r["local_block_hash"].as_str().unwrap_or("-")
+                    );
+                    println!(
+                        "peer_block_hash:  {}",
+                        r["peer_block_hash"].as_str().unwrap_or("-")
+                    );
+                    println!(
+                        "rpc:              {}",
+                        if r["match"].as_bool() == Some(true) {
+                            "OK"
+                        } else {
+                            "MISMATCH"
+                        }
+                    );
+                }
             }
         }
 
         if all_ok {
             Ok(ExitCode::SUCCESS)
+        } else if let Some(err) = rpc_err {
+            Err(CliErr::runtime(err))
         } else {
             Err(CliErr::runtime("state verification mismatch against peer"))
         }

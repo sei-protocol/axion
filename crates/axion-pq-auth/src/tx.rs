@@ -162,18 +162,22 @@ pub enum Tx {
     Create(CreatePqAccountTx),
 }
 
-fn list(fields: &[&dyn Encodable]) -> Vec<u8> {
-    let payload_length = fields.iter().map(|f| f.length()).sum();
-    let mut out = Vec::with_capacity(payload_length + 9);
-    Header {
+fn prefixed_list(prefix: &[u8], fields: &[&dyn Encodable]) -> Vec<u8> {
+    let header = Header {
         list: true,
-        payload_length,
-    }
-    .encode(&mut out);
+        payload_length: fields.iter().map(|f| f.length()).sum(),
+    };
+    let mut out = Vec::with_capacity(prefix.len() + header.length_with_payload());
+    out.extend_from_slice(prefix);
+    header.encode(&mut out);
     for f in fields {
         f.encode(&mut out);
     }
     out
+}
+
+fn list(fields: &[&dyn Encodable]) -> Vec<u8> {
+    prefixed_list(&[], fields)
 }
 
 fn encoded(fields: &[&dyn Encodable]) -> u64 {
@@ -181,9 +185,7 @@ fn encoded(fields: &[&dyn Encodable]) -> u64 {
 }
 
 fn typed(ty: u8, fields: &[&dyn Encodable]) -> Vec<u8> {
-    let mut out = vec![ty];
-    out.extend(list(fields));
-    out
+    prefixed_list(&[ty], fields)
 }
 
 /// `keccak256(SIP5_AUTH_PREFIX || kind || rlp(fields))`.
@@ -1070,6 +1072,17 @@ mod tests {
         let mut trailing = raw(2);
         trailing.push(0);
         assert_eq!(decode_batch(&trailing), None);
+    }
+
+    #[test]
+    fn the_type_byte_stays_outside_the_rlp_list() {
+        // The encoded field takes 55, 56, 255 or 256 bytes.
+        for len in [54, 55, 253, 254] {
+            let data = bytes(len);
+            let mut expected = vec![PQ_AUTH_TX_TYPE];
+            alloy_rlp::encode_list::<_, Bytes>(&[&data], &mut expected);
+            assert_eq!(typed(PQ_AUTH_TX_TYPE, &[&data]), expected);
+        }
     }
 
     #[test]

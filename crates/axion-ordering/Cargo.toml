@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

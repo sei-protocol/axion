@@ -370,7 +370,7 @@ pub fn create_dir(dir: &Path) -> Result<()> {
     };
     create_dir(parent)?;
     match fs::create_dir(dir) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
         r => r?,
     }
     File::open(parent)?.sync_all()
@@ -394,6 +394,20 @@ mod tests {
 
     fn indices(records: &Records) -> Vec<u64> {
         records.iter().map(|(i, _)| *i).collect()
+    }
+
+    #[test]
+    fn create_dir_accepts_an_existing_directory_but_refuses_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("wal/segments");
+        create_dir(&nested).unwrap();
+        create_dir(&nested).unwrap();
+
+        let file = nested.join("record");
+        fs::write(&file, b"kept").unwrap();
+        let err = create_dir(&file).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&file).unwrap(), b"kept");
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl Hasher for FxHasher {
     }
 }
 
-type Fx = BuildHasherDefault<FxHasher>;
+pub(crate) type Fx = BuildHasherDefault<FxHasher>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Location {
@@ -184,19 +184,33 @@ impl<'a> Memory<'a> {
         &self.shards[(Fx::default().hash_one(location) >> 32) as usize % SHARDS]
     }
 
-    /// Marks `location` as about to be written by `tx`, so readers above
-    /// wait for it instead of running on the older value.
-    pub(crate) fn expect_write(&self, tx: usize, location: Location) {
-        self.shard(&location)
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(location)
-            .or_default()
-            .insert(tx, Entry::Estimate);
-        self.written[tx]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(location);
+    /// Marks each `(tx, location)` as about to be written by `tx`, before
+    /// worker threads start, avoiding per-entry lock contention.
+    pub(crate) fn expect_writes(&mut self, pairs: impl IntoIterator<Item = (usize, Location)>) {
+        for (tx, location) in pairs {
+            let shard = (Fx::default().hash_one(location) >> 32) as usize % SHARDS;
+            self.shards[shard]
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(location)
+                .or_default()
+                .insert(tx, Entry::Estimate);
+            self.written[tx]
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(location);
+        }
+    }
+
+    /// Takes the owned allocations so they can be dropped off the execution
+    /// path without borrowing the backing pre-state.
+    pub(crate) fn take_garbage(&mut self) -> impl Send + 'static {
+        (
+            std::mem::take(&mut self.shards),
+            std::mem::take(&mut self.written),
+            std::mem::take(&mut self.code),
+            std::mem::take(&mut self.fees),
+        )
     }
 
     /// Reads the highest entry of `location` below `tx` while it is locked.

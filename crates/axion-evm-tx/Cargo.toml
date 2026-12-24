@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["dep:axion-pq-auth", "dep:once_cell"]
+pq = ["dep:axion-pq-auth", "dep:once_cell", "dep:rayon"]
 
 [dependencies]
 alloy-consensus.workspace = true
@@ -13,6 +13,7 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp = "0.3"
 once_cell = { version = "1.21", optional = true }
+rayon = { workspace = true, optional = true }
 axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" }
 
 [dev-dependencies]

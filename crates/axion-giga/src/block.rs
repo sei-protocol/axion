@@ -168,6 +168,12 @@ impl Decoded {
         &self.block
     }
 
+    /// Takes the raw transaction bytes from the block without cloning them.
+    /// Execution uses the already-decoded transactions and never reads them.
+    pub fn take_txs(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.block.txs)
+    }
+
     /// The decoded transactions, without those the block drops.
     pub fn txs(&self) -> &[DecodedTx] {
         &self.txs.txs
@@ -202,7 +208,7 @@ pub struct Plan {
     height: u64,
     hash: Hash,
     planned: Planned,
-    legacy: Hash,
+    base_fee: U256,
     base_fees: Vec<U256>,
     pending: Pending,
     removed: Removed,
@@ -216,7 +222,7 @@ impl Plan {
 }
 
 /// The hashes of a [`Plan`] on the state it was made on, for [`apply`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Seal {
     evm_lattice: Hash,
     state_hash: Hash,
@@ -224,6 +230,7 @@ pub struct Seal {
     receipt_hash: Hash,
     app_data: AppHashData,
     tip: Tip,
+    cursor: Pending,
 }
 
 /// Executes `block` on `state` without changing it, for [`commit`] to apply.
@@ -238,21 +245,25 @@ pub fn plan(
         engine,
         state.view(),
         network,
-        (&tip.legacy_hash, &tip.block_hash),
+        &tip.block_hash,
+        None,
         decoded,
     )
 }
 
-/// Executes a block on `state` after the block whose legacy and block hashes
-/// are `parent`.
+/// Executes a block on `state` after the block whose hash is `parent_hash`.
 fn plan_on(
     engine: &dyn Engine,
     state: View<'_>,
     network: &Network,
-    (parent_legacy, parent_hash): (&Hash, &Hash),
+    parent_hash: &Hash,
+    parent_base_fees: Option<&[U256]>,
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let scheduled = scheduled_base_fees(state)?;
+    let scheduled = match parent_base_fees {
+        Some(fees) => fees.to_vec(),
+        None => scheduled_base_fees(state)?,
+    };
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
     let context = block_context(network, &block, parent_hash, base_fee);
@@ -285,20 +296,10 @@ fn plan_on(
     .map_err(ExecuteError::Invalid)?;
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     // Stage writes for the next road to read while this one is being hashed.
-    let (legacy, staged) = rayon::join(
-        || {
-            legacy_hash(
-                parent_legacy,
-                block.height,
-                &block.hash,
-                &base_fee,
-                planned.gas_used,
-                &planned.writes,
-            )
-        },
-        || state.stage(block.height, &[("evm", &planned.writes)]),
-    );
-    let misc = cursor_writes(network, &block, &legacy, &base_fees);
+    // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
+    // `apply` so `legacy_hash` overlaps with the next road's execution.
+    let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+    let misc = misc_writes(network, &block);
     let epochs = epoch_writes(network, state, block.height, &planned.writes)?;
     let pending = staged
         .and_then(|staged| {
@@ -313,7 +314,7 @@ fn plan_on(
         height: block.height,
         hash: block.hash,
         planned,
-        legacy,
+        base_fee,
         base_fees,
         pending,
         removed,
@@ -347,28 +348,11 @@ fn block_context(
     }
 }
 
-fn cursor_writes(
-    network: &Network,
-    block: &Block,
-    legacy: &Hash,
-    base_fees: &[U256],
-) -> Vec<Write> {
-    let mut misc = vec![
-        Write {
-            key: CHAIN_ID_KEY.to_vec(),
-            value: Some(network.evm.chain_id.to_be_bytes().to_vec()),
-        },
-        Write {
-            key: CURSOR_KEY.to_vec(),
-            value: Some(cursor_value(
-                block.height,
-                legacy,
-                &block.hash,
-                network.gas_limit,
-                base_fees,
-            )),
-        },
-    ];
+fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
+    let mut misc = vec![Write {
+        key: CHAIN_ID_KEY.to_vec(),
+        value: Some(network.evm.chain_id.to_be_bytes().to_vec()),
+    }];
     if let Some(alloc) = network.alloc.as_ref().filter(|a| a.height == block.height) {
         misc.push(Write {
             key: GENESIS_ALLOC_KEY.to_vec(),
@@ -458,12 +442,67 @@ pub fn seal(
     state
         .check_staged(&plan.pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
+    let (legacy, receipt_hash) = rayon::join(
+        || {
+            legacy_hash(
+                &tip.legacy_hash,
+                plan.height,
+                &plan.hash,
+                &plan.base_fee,
+                plan.planned.gas_used,
+                &plan.planned.writes,
+            )
+        },
+        || {
+            let receipts: Vec<Receipt> = plan
+                .planned
+                .receipts
+                .iter()
+                .map(|r| {
+                    Ok(Receipt {
+                        success: r.status,
+                        tx_hash: r.tx_hash,
+                        gas_used: r.gas_used,
+                        tx_type: r.tx_type,
+                        from: r.sender,
+                        to: r.to,
+                        contract_address: r.contract_address,
+                        effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
+                            .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))?,
+                        logs: &r.logs,
+                    })
+                })
+                .collect::<Result<_, ExecuteError>>()?;
+            Ok::<_, ExecuteError>(receipt_hash(&receipts))
+        },
+    );
+    let receipt_hash = receipt_hash?;
+    let cursor = Write {
+        key: CURSOR_KEY.to_vec(),
+        value: Some(cursor_value(
+            plan.height,
+            &legacy,
+            &plan.hash,
+            network.gas_limit,
+            &plan.base_fees,
+        )),
+    };
+    let cursor_pending = state
+        .view()
+        .stage(
+            plan.height,
+            &[(CURSOR_STORE, std::slice::from_ref(&cursor))],
+        )
+        .map_err(|error| ExecuteError::Apply(error.into()))?;
     let mut lattice = state.lattice().clone();
     lattice.merge(plan.pending.delta());
-    let state_hash = lattice.checksum();
-    // The EVM lattice is the state's without the misc rows.
+    let mut state_lattice = lattice.clone();
+    state_lattice.merge(cursor_pending.delta());
+    let state_hash = state_lattice.checksum();
+    // The EVM lattice is the state's without the misc rows (cursor is not in
+    // `plan.pending`).
     let changes = plan.pending.changes();
-    let misc = [CHAIN_ID_KEY, CURSOR_KEY, GENESIS_ALLOC_KEY]
+    let misc = [CHAIN_ID_KEY, GENESIS_ALLOC_KEY]
         .map(|key| (CURSOR_STORE, key))
         .into_iter()
         .chain([(EPOCH_STORE, EPOCH_KEY)]);
@@ -477,27 +516,7 @@ pub fn seal(
         }
     }
     let evm_lattice = lattice.checksum();
-    let bud_hash = budlets_hash(changes).map_err(ExecuteError::Apply)?;
-    let receipts: Vec<Receipt> = plan
-        .planned
-        .receipts
-        .iter()
-        .map(|r| {
-            Ok(Receipt {
-                success: r.status,
-                tx_hash: r.tx_hash,
-                gas_used: r.gas_used,
-                tx_type: r.tx_type,
-                from: r.sender,
-                to: r.to,
-                contract_address: r.contract_address,
-                effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
-                    .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))?,
-                logs: &r.logs,
-            })
-        })
-        .collect::<Result<_, ExecuteError>>()?;
-    let receipt_hash = receipt_hash(&receipts);
+    let bud_hash = budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
     let app_data = AppHashData {
         chain_id: network.evm.chain_id,
         height: plan.height,
@@ -516,9 +535,10 @@ pub fn seal(
         app_data,
         tip: Tip {
             app_hash,
-            legacy_hash: plan.legacy,
+            legacy_hash: legacy,
             block_hash: plan.hash,
         },
+        cursor: cursor_pending,
     })
 }
 
@@ -538,7 +558,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         )));
     }
     state
-        .apply_pending(pending)
+        .apply_pending_with(pending, seal.cursor)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     Ok(Executed {
         output: BlockOutput {
@@ -581,7 +601,14 @@ pub fn plan_next(
     let after = state
         .after(&plan.pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-    plan_on(engine, after, network, (&plan.legacy, &plan.hash), next)
+    plan_on(
+        engine,
+        after,
+        network,
+        &plan.hash,
+        Some(&plan.base_fees),
+        next,
+    )
 }
 
 /// A stage's result, how long it ran, and when it ended since the stages
@@ -616,25 +643,35 @@ pub fn seal_and_plan(
     (sealed.expect("the seal ran"), next)
 }
 
-/// The BUD hash of the rows a block changes.
-fn budlets_hash(changes: &[RowChange]) -> Result<Hash, BlockError> {
+/// The BUD hash of the rows a block changes, merging `extra` (sorted) into
+/// `changes` (sorted) in key order without cloning `changes`.
+fn budlets_hash(changes: &[RowChange], extra: &[RowChange]) -> Result<Hash, BlockError> {
     let malformed = |key: &[u8]| {
         BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
     };
-    let payloads = changes
-        .iter()
-        .map(|(key, old, new)| {
-            let value = match new {
-                Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
-                None => Vec::new(),
-            };
-            let (previous, since) = match old {
-                Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
-                None => (Vec::new(), 0),
-            };
-            Ok((key, value, previous, since))
-        })
-        .collect::<Result<Vec<_>, BlockError>>()?;
+    let mut payloads = Vec::with_capacity(changes.len() + extra.len());
+    let (mut i, mut j) = (0, 0);
+    while i < changes.len() || j < extra.len() {
+        let row = if j >= extra.len() || (i < changes.len() && changes[i].0 <= extra[j].0) {
+            let r = &changes[i];
+            i += 1;
+            r
+        } else {
+            let r = &extra[j];
+            j += 1;
+            r
+        };
+        let (key, old, new) = row;
+        let value = match new {
+            Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
+            None => Vec::new(),
+        };
+        let (previous, since) = match old {
+            Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
+            None => (Vec::new(), 0),
+        };
+        payloads.push((key, value, previous, since));
+    }
     let budlets: Vec<Budlet> = payloads
         .iter()
         .map(|(key, value, previous, since)| Budlet {

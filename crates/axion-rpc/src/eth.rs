@@ -579,17 +579,11 @@ pub(crate) fn register<C: Chain>(
             return Ok(Value::Null);
         };
         let (sent, blocks, spent) = read(rpc, move |chain| {
-            let blocks: Vec<_> = sent
-                .hashes
-                .iter()
-                .map(|hash| {
-                    chain
-                        .transaction(hash)
-                        .ok()
-                        .flatten()
-                        .map(|(block, _)| block.number)
-                })
-                .collect();
+            let mut blocks = Vec::with_capacity(sent.hashes.len());
+            for hash in &sent.hashes {
+                let tx = chain.transaction(hash).map_err(history_failed)?;
+                blocks.push(tx.map(|(block, _)| block.number));
+            }
             let spent = blocks.iter().any(Option::is_some) || nonce_used(chain, &sent)?;
             Ok((sent, blocks, spent))
         })
@@ -667,16 +661,27 @@ pub(crate) async fn pending_member<C: Chain>(
         return Ok(None);
     };
     read(rpc.clone(), move |chain| {
-        if sent.expired()
-            || sent
-                .hashes
-                .iter()
-                .any(|hash| chain.transaction(hash).is_ok_and(|tx| tx.is_some()))
-            || nonce_used(chain, &sent)?
-        {
+        if sent.expired() {
             return Ok(None);
         }
-        Ok(Some(sent.raws[at].clone()))
+        // A mined sibling or a spent nonce rules out the whole batch,
+        // even if an earlier sibling's history was unreadable.
+        let mut read_error = None;
+        for hash in &sent.hashes {
+            match chain.transaction(hash) {
+                Ok(Some(_)) => return Ok(None),
+                Ok(None) => {}
+                Err(err) => {
+                    read_error.get_or_insert(err);
+                }
+            }
+        }
+        match (nonce_used(chain, &sent), read_error) {
+            (Ok(true), _) => Ok(None),
+            (_, Some(err)) => Err(history_failed(err)),
+            (Err(err), None) => Err(err),
+            (Ok(false), None) => Ok(Some(sent.raws[at].clone())),
+        }
     })
     .await
 }

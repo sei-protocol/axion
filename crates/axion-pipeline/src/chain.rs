@@ -421,7 +421,7 @@ pub(super) type HashedRoad = ExecutedRoad<(Plan, Seal, Accounts)>;
 impl ExecutedRoad {
     /// Times `plan` executing `road`.
     fn of(
-        road: Decoded,
+        mut road: Decoded,
         plan: impl FnOnce(Decoded) -> std::result::Result<Plan, ExecuteError>,
     ) -> Self {
         let Block {
@@ -430,9 +430,9 @@ impl ExecutedRoad {
             time_nanos,
             prevrandao,
             hash,
-            ref txs,
+            ..
         } = *road.block();
-        let txs = txs.clone();
+        let txs = road.take_txs();
         let started = Instant::now();
         let plan = plan(road);
         ExecutedRoad {

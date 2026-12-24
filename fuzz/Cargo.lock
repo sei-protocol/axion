@@ -861,6 +861,7 @@ dependencies = [
  "alloy-rlp",
  "axion-pq-auth",
  "once_cell",
+ "rayon",
 ]
 
 [[package]]
@@ -956,6 +957,7 @@ name = "axion-ordering"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "rayon",
 ]
 
 [[package]]

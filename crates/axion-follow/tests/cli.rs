@@ -690,6 +690,35 @@ fn config_validate_rejects_bad_rust_log_and_duplicate_peer_addrs() {
 }
 
 #[test]
+fn db_rejects_mixed_stores_even_with_an_explicit_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("state")).unwrap();
+    fs::write(dir.path().join("state.redb"), b"untouched").unwrap();
+
+    for action in ["inspect", "prune"] {
+        for store in [None, Some("redb"), Some("changelog")] {
+            let mut cmd = axion();
+            cmd.args(["db", action, "--data"]).arg(dir.path());
+            if action == "prune" {
+                cmd.args(["--keep", "3"]);
+            }
+            if let Some(store) = store {
+                cmd.args(["--store", store]);
+            }
+            let out = cmd.output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(3), "{err}");
+            assert!(err.contains("Both state.redb and state/"), "{err}");
+            assert!(err.contains("Use --data"), "{err}");
+        }
+    }
+    assert_eq!(
+        fs::read(dir.path().join("state.redb")).unwrap(),
+        b"untouched"
+    );
+}
+
+#[test]
 fn db_inspect_and_prune_and_snapshot_inspect_errors() {
     use axion_giga::block::Tip;
     use axion_storage::history::Road;

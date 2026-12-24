@@ -491,4 +491,53 @@ impl FlatState {
         self.revision = revision;
         Ok(())
     }
+
+    /// Applies `pending` together with a disjoint `extra` staged on the same
+    /// state, advancing the state's revision to `pending`'s. A subsequent plan
+    /// staged on [`FlatState::after`] of `pending` stays valid only if it
+    /// neither reads nor writes any row touched by `extra`, since
+    /// [`FlatState::after`] does not include `extra`'s writes.
+    pub fn apply_pending_with(&mut self, pending: Pending, extra: Pending) -> Result<(), String> {
+        self.check_staged(&pending)?;
+        self.check_staged(&extra)?;
+        for (key, _, _) in &extra.changes {
+            if pending
+                .changes
+                .binary_search_by(|(k, _, _)| k.cmp(key))
+                .is_ok()
+            {
+                return Err("a row is staged twice".to_owned());
+            }
+        }
+        self.lattice.merge(pending.delta());
+        self.lattice.merge(extra.delta());
+        let Pending {
+            revision,
+            changes,
+            code,
+            index,
+            ..
+        } = pending;
+        let Pending {
+            changes: extra_changes,
+            code: extra_code,
+            ..
+        } = extra;
+        let based = self.base.is_some();
+        rayon::join(
+            || drop(index),
+            || {
+                self.rows.apply(changes, based);
+                self.rows.apply(extra_changes, based);
+            },
+        );
+        if !code.is_empty() || !extra_code.is_empty() {
+            let index = Arc::make_mut(&mut self.code_by_hash);
+            for (hash, code) in code.into_iter().chain(extra_code) {
+                index.entry(hash).or_insert(code);
+            }
+        }
+        self.revision = revision;
+        Ok(())
+    }
 }

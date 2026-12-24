@@ -380,6 +380,11 @@ fn open_tips(dir: &Path) -> Result<(Log, Option<Committed>)> {
     let path = dir.join(TIPS);
     let bytes = read(&path)?;
     let (found, end) = frames(&bytes);
+    // A later whole tip proves this isn't a torn tail. Rolling back here
+    // would also truncate the shards to an earlier save.
+    if is_corrupt(&bytes, end) {
+        return Err(format!("{}: corrupt frame at byte {end}", path.display()).into());
+    }
     let last = found
         .last()
         .map(|(seq, payload, _)| (*seq, payload.to_vec()));
@@ -755,17 +760,58 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn save_twice(dir: &Path) -> Vec<u8> {
+        let key = keys(1).pop().unwrap();
+        let state = ChangelogState::open(dir).unwrap();
+        state.start_at(5, &tip(0), &LtHash::new()).unwrap();
+        save(&state, 7, &[(key.clone(), Some(row(1)))]);
+        save(&state, 8, &[(key.clone(), Some(row(2)))]);
+        key
+    }
+
+    #[test]
+    fn refuses_a_corrupt_middle_tip_without_truncating_logs() {
+        let dir = dir("corrupt-tip");
+        let key = save_twice(&dir);
+        let log = dir.join(format!("s{}", shard(&key))).join(LOG);
+        let shard_bytes = fs::read(&log).unwrap();
+        let path = dir.join(TIPS);
+        let mut bytes = fs::read(&path).unwrap();
+        let at = frames(&bytes).0[0].2;
+        bytes[at + HEADER] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+
+        let opened = ChangelogState::open(&dir).err().unwrap().to_string();
+        assert!(
+            opened.contains(&format!("corrupt frame at byte {at}")),
+            "{opened}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&log).unwrap(), shard_bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drops_a_torn_final_tip_and_its_shard_changes() {
+        let dir = dir("torn-tip");
+        let key = save_twice(&dir);
+        let path = dir.join(TIPS);
+        let bytes = fs::read(&path).unwrap();
+        let kept = frames(&bytes).0[1].2;
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+
+        let state = ChangelogState::open(&dir).unwrap();
+        assert_eq!(state.load().unwrap().unwrap().0, 7);
+        assert_eq!(state.rows.get(&key).unwrap(), Some(row(1)));
+        assert_eq!(fs::read(&path).unwrap(), bytes[..kept]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn refuses_a_corrupt_committed_frame() {
         let dir = dir("corrupt");
-        let keys = keys(1);
-        {
-            let state = ChangelogState::open(&dir).unwrap();
-            state.start_at(5, &tip(0), &LtHash::new()).unwrap();
-            save(&state, 7, &[(keys[0].clone(), Some(row(1)))]);
-            save(&state, 8, &[(keys[0].clone(), Some(row(2)))]);
-        }
-        let log = dir.join(format!("s{}", shard(&keys[0]))).join(LOG);
+        let key = save_twice(&dir);
+        let log = dir.join(format!("s{}", shard(&key))).join(LOG);
         let mut bytes = fs::read(&log).unwrap();
         bytes[HEADER] ^= 1;
         fs::write(&log, bytes).unwrap();

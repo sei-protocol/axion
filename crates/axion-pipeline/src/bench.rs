@@ -281,3 +281,204 @@ fn follow_bench() {
         let _ = fs::remove_dir_all(&data);
     }
 }
+
+#[cfg(feature = "pq")]
+#[test]
+#[ignore = "set SENDERS=<n> BATCH=<k> ROADS=<r> and run with --features pq --release"]
+fn pq_follow_bench() {
+    use alloy_primitives::{Address, Bytes, TxKind};
+    use axion_pq::account::Key;
+    use axion_pq_auth::state::{Binding, Params};
+    use axion_pq_auth::tx::{self, Fees, PqAuthTx};
+    use axion_pq_auth::{ML_DSA_44, REGISTRY, SOLO};
+    use rayon::prelude::*;
+
+    let senders_n: usize = env::var("SENDERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000);
+    let batch: usize = env::var("BATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let roads_n: usize = env::var("ROADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let chain_id = Network::giga_testnet_0(u64::MAX / 4).evm.chain_id;
+
+    let keys: Vec<(Address, Key)> = (0..senders_n)
+        .into_par_iter()
+        .map(|i| {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&((i + 1) as u64).to_be_bytes());
+            let key = Key::from_seed(ML_DSA_44, &seed).unwrap();
+            let mut addr = [0u8; 20];
+            addr[12..].copy_from_slice(&((i + 1) as u64).to_be_bytes());
+            (Address::from(addr), key)
+        })
+        .collect();
+
+    let params = Params::genesis(0, 0).allowing(ML_DSA_44);
+    let mut writes: Vec<Write> = params
+        .words()
+        .into_iter()
+        .map(|(slot, word)| Write {
+            key: storage_key(&REGISTRY.into_array(), &slot.to_be_bytes()).to_vec(),
+            value: (!word.is_zero()).then(|| word.to_be_bytes::<32>().to_vec()),
+        })
+        .collect();
+    let funds = U256::from(10u128.pow(24));
+    for (addr, key) in &keys {
+        let public = key.public();
+        let binding = Binding {
+            alg: ML_DSA_44,
+            key_hash: keccak256(&public).0,
+            migration_nonce: 0,
+            activate_height: 0,
+            transition_mode: SOLO,
+        };
+        for (slot, word) in binding.words(*addr, &public, None) {
+            writes.push(Write {
+                key: storage_key(&REGISTRY.into_array(), &slot.to_be_bytes()).to_vec(),
+                value: (!word.is_zero()).then(|| word.to_be_bytes::<32>().to_vec()),
+            });
+        }
+        writes.push(Write {
+            key: balance_key(&addr.into_array()).to_vec(),
+            value: Some(funds.to_be_bytes::<32>().to_vec()),
+        });
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("genesis");
+
+    let all_roads: Vec<Vec<Vec<u8>>> = (0..roads_n)
+        .map(|r| {
+            let base_nonce = (r * batch) as u64;
+            let per_sender: Vec<Vec<Vec<u8>>> = keys
+                .par_iter()
+                .enumerate()
+                .map(|(i, (sender, key))| {
+                    let mut to_bytes = [0u8; 20];
+                    to_bytes[0] = 0xee;
+                    to_bytes[12..].copy_from_slice(&((i + 1) as u64).to_be_bytes());
+                    let to = Address::from(to_bytes);
+                    let mut txs: Vec<PqAuthTx> = (0..batch)
+                        .map(|j| PqAuthTx {
+                            alg_id: ML_DSA_44,
+                            hash_id: tx::KECCAK_256,
+                            fees: Fees {
+                                chain_id,
+                                nonce: base_nonce + j as u64,
+                                max_priority_fee_per_gas: 1_000_000_000,
+                                max_fee_per_gas: 100_000_000_000,
+                                gas_limit: 200_000,
+                            },
+                            to: TxKind::Call(to),
+                            value: U256::from(1u64),
+                            data: Bytes::new(),
+                            access_list: Default::default(),
+                            authorization_list: Vec::new(),
+                            sender: *sender,
+                            classical_signature: Bytes::new(),
+                            pq_signature: Bytes::new(),
+                            relay: None,
+                            batch: None,
+                            leaves: Bytes::new(),
+                        })
+                        .collect();
+                    assert!(tx::sign_batch(&mut txs, |m| key.sign(m.as_slice())));
+                    txs.into_iter().map(|t| t.encode()).collect()
+                })
+                .collect();
+            per_sender.into_iter().flatten().collect()
+        })
+        .collect();
+
+    let mut chain = bench_chain(state, None);
+    chain.network.evm.h_batch = Some(0);
+    chain.network.gas_limit = 2_000_000_000;
+    let (roads_tx, roads) = sync_channel(DECODED_AHEAD);
+    let decoding = {
+        let recoverer = chain.recoverer.clone();
+        let network = chain.network.clone();
+        std::thread::spawn(move || {
+            let mut decode = Duration::ZERO;
+            for (index, raw) in all_roads.into_iter().enumerate() {
+                let block = Block {
+                    height: (index + 1) as u64,
+                    timestamp: 10 + index as u64,
+                    time_nanos: 0,
+                    prevrandao: [0; 32],
+                    hash: [index as u8; 32],
+                    txs: raw,
+                };
+                let started = Instant::now();
+                let take = |_hash: &[u8; 32]| None;
+                let decoded = decode_apart(&recoverer, &network, block, &take);
+                decode += started.elapsed();
+                if roads_tx.send(decoded).is_err() {
+                    break;
+                }
+            }
+            decode
+        })
+    };
+    let mut s = Stages::default();
+    let (mut ahead, mut n, mut roads_run) = (None, 0usize, 0u64);
+    let all = Instant::now();
+    loop {
+        let started = Instant::now();
+        let planned = match ahead.take() {
+            Some(planned) => planned,
+            None => match roads.recv() {
+                Ok(road) => {
+                    s.wait += started.elapsed();
+                    let t = Instant::now();
+                    let planned = chain.execute_road(road);
+                    s.seal += t.elapsed();
+                    planned
+                }
+                Err(_) => break,
+            },
+        };
+        let next = roads.try_recv().ok();
+        let t = Instant::now();
+        let (sealed, next) = chain.hash_and_execute_next(planned, next);
+        ahead = next;
+        let t1 = Instant::now();
+        chain.apply_road(sealed).map_err(|_| "extend").unwrap();
+        chain.settle().map_err(|_| "settle").unwrap();
+        chain.finish_save(false).map_err(|_| "save").unwrap();
+        let t2 = Instant::now();
+        chain.hand_off().map_err(|_| "hand off").unwrap();
+        let t3 = Instant::now();
+        s.seal += t1 - t;
+        s.extend += t2 - t1;
+        s.hand_off += t3 - t2;
+        n += chain.head.as_ref().map_or(0, |r| r.txs.len());
+        roads_run += 1;
+    }
+    let secs = all.elapsed().as_secs_f64();
+    let nanos = |m: &std::sync::atomic::AtomicU64| Duration::from_nanos(m.swap(0, Relaxed));
+    let (plan_d, seal_d, apply_d) = (
+        nanos(&METRICS.plan_nanos),
+        nanos(&METRICS.seal_nanos),
+        nanos(&METRICS.apply_nanos),
+    );
+    s.decode = decoding.join().unwrap();
+    let ms = |d: Duration| d.as_secs_f64() * 1e3 / roads_run as f64;
+    println!(
+        "pq_mldsa44 senders={senders_n} batch={batch} roads={roads_run} txs={n} tx/s={:.0} ms/road: decode={:.2} wait={:.2} \
+         seal+plan={:.2} (plan={:.2} seal={:.2}) extend={:.2} (apply={:.2}) app={}",
+        n as f64 / secs,
+        ms(s.decode),
+        ms(s.wait),
+        ms(s.seal),
+        ms(plan_d),
+        ms(seal_d),
+        ms(s.extend),
+        ms(apply_d),
+        &hex::encode(chain.tip.app_hash)[..16],
+    );
+}

@@ -90,16 +90,18 @@ pub fn order<E>(
     txs: &[TxMeta],
     mut next_nonce: impl FnMut(usize) -> Result<u64, E>,
 ) -> Result<Ordered, E> {
+    use rayon::prelude::*;
+
     // By nonce, then by key: each sender's nonces come in order, the winner of
     // a nonce conflict first, and occurrences of one hash next to each other.
     let mut candidates: Vec<(u64, Key, usize)> = txs
-        .iter()
+        .par_iter()
         .enumerate()
         .filter_map(|(i, tx)| Some((tx.nonce, key(tx.tip?, &tx.hash), i)))
         .collect();
     let mut removed = Removed::default();
     removed[Removal::InvalidFee as usize] = (txs.len() - candidates.len()) as u64;
-    candidates.sort_unstable();
+    candidates.par_sort_unstable();
     let mut last: HashMap<Address, (u64, Key)> =
         HashMap::with_capacity_and_hasher(candidates.len(), Default::default());
     let mut previous = None;
@@ -140,7 +142,7 @@ pub fn order<E>(
         last.insert(tx.sender, (nonce, key));
         kept.push((key, nonce, i));
     }
-    kept.sort_unstable();
+    kept.par_sort_unstable();
     Ok(Ordered {
         txs: kept.into_iter().map(|(_, _, i)| i).collect(),
         removed,

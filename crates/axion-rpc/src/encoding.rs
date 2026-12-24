@@ -354,7 +354,7 @@ pub(crate) fn block_json(block: &Block, full: bool) -> Value {
             *out |= bits;
         }
     }
-    json!({
+    let mut result = json!({
         "number": quantity(block.number),
         "hash": data(&block.hash),
         "parentHash": data(&block.parent_hash),
@@ -374,17 +374,28 @@ pub(crate) fn block_json(block: &Block, full: bool) -> Value {
         "timestamp": quantity(block.timestamp),
         "baseFeePerGas": quantity(block.base_fee()),
         "mixHash": data(&block.mix_hash),
-        "transactions": (0..block.receipts.len())
-            .map(|index| {
+        "transactions": [],
+        "uncles": [],
+    });
+    if block.receipts.is_empty() {
+        return result;
+    }
+    // Move the values into the response. Passing them through json! copies them.
+    result["transactions"] = Value::Array(
+        block
+            .receipts
+            .iter()
+            .enumerate()
+            .map(|(index, receipt)| {
                 if full {
                     transaction_json(block, index)
                 } else {
-                    data(&block.receipts[index].tx_hash)
+                    data(&receipt.tx_hash)
                 }
             })
-            .collect::<Vec<_>>(),
-        "uncles": [],
-    })
+            .collect(),
+    );
+    result
 }
 
 /// The receipts of `block`, as `eth_getBlockReceipts` answers, written

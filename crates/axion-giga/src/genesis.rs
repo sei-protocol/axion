@@ -280,6 +280,8 @@ struct RawDistribution {
     track_collected_fees: bool,
     #[serde(default)]
     settlement_offset: Option<u64>,
+    #[serde(default)]
+    production_window: Option<u64>,
     #[serde(default = "withdraw_enabled")]
     withdraw_addr_enabled: bool,
     #[serde(default)]
@@ -342,6 +344,7 @@ impl RawDistribution {
         let genesis = distribution::Genesis {
             track_collected_fees: self.track_collected_fees,
             settlement_offset: self.settlement_offset,
+            production_window: self.production_window,
             params: params::Distribution {
                 dao_address: parse_address(&self.dao_address)
                     .map_err(|e| format!("dao_address: {e}"))?,
@@ -838,6 +841,10 @@ impl Genesis {
                 put_str(&mut h, "settlement_offset");
                 h.update(offset.to_be_bytes());
             }
+            if let Some(window) = d.production_window {
+                put_str(&mut h, "production_window");
+                h.update(window.to_be_bytes());
+            }
         }
         h.finalize().into()
     }
@@ -1013,8 +1020,12 @@ fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
         let d = value
             .as_object()
             .ok_or("evm_distribution must be a JSON object")?;
-        if d.get("settlement_offset").is_some_and(|v| !v.is_u64()) {
-            return Err("evm_distribution.settlement_offset must be a nonnegative integer".into());
+        for key in ["settlement_offset", "production_window"] {
+            if d.get(key).is_some_and(|v| !v.is_u64()) {
+                return Err(format!(
+                    "evm_distribution.{key} must be a nonnegative integer"
+                ));
+            }
         }
         if let Some(schedule) = d.get("token_release_schedule") {
             let periods = schedule
@@ -1538,6 +1549,41 @@ mod tests {
             .unwrap()
             .remove("settlement_offset");
         assert_ne!(first.hash(), parse(&doc).unwrap().hash());
+    }
+
+    #[test]
+    fn production_windows_require_deferred_settlement_and_bind_the_genesis() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        doc["epoch"]["epoch_length"] = json!(3);
+        doc["evm_distribution"] = json!({
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "track_collected_fees": true,
+            "production_window": 2
+        });
+        let parse = |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap());
+        assert!(parse(&doc)
+            .unwrap_err()
+            .contains("requires settlement_offset"));
+        doc["evm_distribution"]["settlement_offset"] = json!(0);
+        // Two roads, then one final road. A longer window covers the whole epoch.
+        let partial = parse(&doc).unwrap();
+        let gov = partial
+            .build_governance("", vec![], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gov.distribution.unwrap().production_window, Some(2));
+        doc["evm_distribution"]["production_window"] = json!(4);
+        assert_ne!(partial.hash(), parse(&doc).unwrap().hash());
+        for bad in [json!(0), json!(-1), json!(null), json!("1"), json!(1.5)] {
+            doc["evm_distribution"]["production_window"] = bad;
+            assert!(parse(&doc).unwrap_err().contains("production_window"));
+        }
+        doc["evm_distribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("production_window");
+        assert_ne!(partial.hash(), parse(&doc).unwrap().hash());
     }
 
     #[test]

@@ -894,6 +894,162 @@ async fn a_committee_with_nothing_to_do_finalises_empty_roads() {
     assert_eq!(stats.views_timed_out.load(Relaxed), timed_out);
 }
 
+/// Drive a single lane tick through the normal log, signature and vote paths.
+async fn tick_lane(node: &Node) -> Option<axion_p2p::autobahn::Payload> {
+    let written = node
+        .produce_lane_block(true, &mut None, &mut None)
+        .unwrap()?;
+    let number = written.0.block_number.unwrap();
+    node.sync_and_vote(written).await.unwrap();
+    let block = node.lock().lanes.block(&node.key, number).unwrap().clone();
+    Lanes::check(block.clone()).unwrap();
+    Some(block.msg.unwrap().payload.unwrap())
+}
+
+/// Commit a signed road when this node leads the view and holds a quorum.
+fn commit_lane_road(node: &Node, include_lane: bool) {
+    let mut st = node.lock();
+    let proposal = if include_lane {
+        node.proposal(&mut st).unwrap().unwrap()
+    } else {
+        st.consensus
+            .propose(SystemTime::now(), &HashMap::new())
+            .unwrap()
+            .unwrap()
+    };
+    let step = st.consensus.on_proposal(proposal).unwrap();
+    let qc = step.committed.as_ref().unwrap();
+    verify_commit_qc(qc, &st.epoch).unwrap();
+    assert_eq!(extends(qc, node.key), include_lane);
+    node.apply_consensus_step(&mut st, step).unwrap();
+}
+
+// Rank one leads all six roads and can commit without a peer.
+fn rank_one_leader(window: u64) -> (Net, Arc<Node>) {
+    let mut net = Net::with_epochs(6);
+    let mut members = net.epochs.1.members()[..2].to_vec();
+    members[1].weight = 4;
+    let i = net
+        .seeds
+        .iter()
+        .position(|s| ed25519::public(s) == members[1].key)
+        .unwrap();
+    net.epochs = Arc::new(Every(6, Committee::new(members).unwrap()));
+    let node = Node::open_with_production_window(net.config(i), Some(window)).unwrap();
+    (net, node)
+}
+
+#[tokio::test]
+async fn idle_lane_seals_once_at_its_nonzero_slot() {
+    let (_net, node) = rank_one_leader(3);
+    // The second window starts with a nonzero committed lane prefix.
+    for start in [0, 3] {
+        assert_eq!(node.index(), start);
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, false);
+
+        assert_eq!(node.index(), start + 1);
+        assert!(tick_lane(&node).await.unwrap().txs.is_empty());
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, true);
+
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, false);
+    }
+    assert_eq!(node.stats().lane_blocks.load(Relaxed), 2);
+}
+
+#[tokio::test]
+async fn idle_lane_leaves_a_road_for_inclusion_in_each_window() {
+    let (_net, node) = rank_one_leader(2);
+    // Delay every inclusion by one road. Scheduling rank one at the last
+    // slot would move its credit into the next window and suppress a seal.
+    for start in [0, 2, 4] {
+        assert_eq!(node.index(), start);
+        assert!(tick_lane(&node).await.unwrap().txs.is_empty());
+        commit_lane_road(&node, false);
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, true);
+    }
+    assert_eq!(node.stats().lane_blocks.load(Relaxed), 3);
+}
+
+#[tokio::test]
+async fn idle_lanes_are_staggered_even_in_a_short_epoch() {
+    let net = Net::with_epochs(3);
+    assert!(Node::open_with_production_window(net.config(0), Some(0)).is_err());
+    for i in 0..net.seeds.len() {
+        let mut cfg = net.config(i);
+        cfg.start = 3;
+        let node = Node::open_with_production_window(cfg, Some(8)).unwrap();
+        let members = net.epochs.1.members();
+        let rank = members.iter().position(|m| m.key == node.key).unwrap();
+        assert_eq!(tick_lane(&node).await.is_some(), rank.is_multiple_of(2));
+        assert!(tick_lane(&node).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn idle_lanes_resume_from_signed_blocks_and_committed_ranges() {
+    // A one-member committee lets the test control inclusion and commit
+    // real, signed roads without relying on timing between peers.
+    let mut net = Net::with_epochs(3);
+    let member = Member {
+        key: ed25519::public(&net.seeds[0]),
+        joined: 0,
+        weight: 1,
+    };
+    net.epochs = Arc::new(Every(3, Committee::new(vec![member]).unwrap()));
+    let open = || Node::open_with_production_window(net.config(0), Some(2)).unwrap();
+
+    let node = open();
+    let payload = tick_lane(&node).await.unwrap();
+    assert!(payload.txs.is_empty());
+    assert!(payload.created_at.is_some());
+    assert_eq!(payload.total_gas_wanted, Some(0));
+    assert_eq!(payload.total_gas_estimated, Some(0));
+    drop(node);
+
+    let node = open();
+    assert_eq!(node.index(), 0);
+    assert!(tick_lane(&node).await.is_none());
+    commit_lane_road(&node, true);
+    drop(node);
+
+    let node = open();
+    assert_eq!(node.index(), 1);
+    assert!(tick_lane(&node).await.is_none());
+    commit_lane_road(&node, false);
+    // Road 2 forms a one-road final window. Leave the block pending
+    // across the epoch boundary and include it under the next committee.
+    assert!(tick_lane(&node).await.unwrap().txs.is_empty());
+    commit_lane_road(&node, false);
+    assert_eq!(node.index(), 3);
+    assert!(tick_lane(&node).await.is_none());
+    commit_lane_road(&node, true);
+    assert!(tick_lane(&node).await.is_none());
+    commit_lane_road(&node, false);
+
+    // Seal the final short window. The schedule resets at the next epoch.
+    assert!(tick_lane(&node).await.unwrap().txs.is_empty());
+    commit_lane_road(&node, true);
+    assert_eq!(node.index(), 6);
+
+    // A transaction wins over an idle seal and satisfies the full window.
+    let tx = Tx {
+        raw: vec![1],
+        gas_wanted: 21_000,
+        gas_estimated: 21_000,
+        ..Default::default()
+    };
+    node.submit(tx, 0, U256::ZERO, node.index(), false).unwrap();
+    assert_eq!(tick_lane(&node).await.unwrap().txs, vec![vec![1]]);
+    commit_lane_road(&node, true);
+    assert!(tick_lane(&node).await.is_none());
+    commit_lane_road(&node, false);
+    assert!(tick_lane(&node).await.unwrap().txs.is_empty());
+}
+
 /// With no AppQC, members stop at the roads sei-tendermint's data state
 /// holds, and go on once one forms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

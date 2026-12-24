@@ -239,9 +239,22 @@ impl DistributionStore<'_> {
             .ok_or_else(|| "outstanding reward overflow".into())
     }
 
-    pub(super) fn add_exited(&mut self, owner: Address, operators: &mut Vec<Address>) {
+    /// Bound the number of checkpoints visited, including live positions
+    /// that are filtered out. An empty result can still have a next page.
+    pub(super) fn add_exited(
+        &mut self,
+        owner: Address,
+        operators: &mut Vec<Address>,
+        start: u64,
+        limit: u64,
+    ) -> Result<Option<u64>, String> {
         let set = checkpoints(owner);
-        for i in 0..set.len(&mut self.s) {
+        let len = set.len(&mut self.s);
+        if start > len {
+            return Err("invalid page key".into());
+        }
+        let end = start.saturating_add(limit).min(len);
+        for i in start..end {
             if self.s.state.failed() {
                 break;
             }
@@ -250,6 +263,7 @@ impl DistributionStore<'_> {
                 operators.push(op);
             }
         }
+        Ok((end < len).then_some(end))
     }
 
     /// A pending checkpoint must survive withdrawals of earlier periods.

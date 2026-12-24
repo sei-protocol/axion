@@ -6,6 +6,37 @@ use axion_executor::Row;
 use axion_giga::block::decode;
 
 #[test]
+fn only_advancing_lanes_count_once_per_producer() {
+    use crate::decoding::producer_keys;
+    use axion_p2p::autobahn::{LaneId, LaneRange, PublicKey};
+
+    let lane = |key, first, next| LaneRange {
+        first: Some(first),
+        next: Some(next),
+        lane_id: Some(LaneId {
+            validator: Some(PublicKey {
+                ed25519: Some(vec![key; 32]),
+            }),
+            joined: Some(0),
+        }),
+        ..Default::default()
+    };
+    // No transaction or certificate data is needed to award production.
+    let ranges = [lane(1, 0, 4), lane(2, 8, 8), lane(3, 8, 9)];
+    assert_eq!(producer_keys(&ranges).unwrap(), [[1; 32], [3; 32]]);
+    assert_eq!(
+        producer_keys(&[lane(1, 0, 2), lane(1, 2, 4)]).unwrap(),
+        [[1; 32]]
+    );
+    assert!(producer_keys(&ranges[1..2]).unwrap().is_empty());
+    assert!(producer_keys(&[]).unwrap().is_empty());
+    assert!(producer_keys(&[lane(1, 4, 3)]).is_err());
+    let mut malformed = lane(1, 0, 1);
+    malformed.lane_id = None;
+    assert!(producer_keys(&[malformed]).is_err());
+}
+
+#[test]
 fn names_an_out_of_range_road_timestamp() {
     let road = |seconds, nanos| RoadBlock {
         road: axion_p2p::verify::Road {

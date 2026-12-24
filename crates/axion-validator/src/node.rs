@@ -110,6 +110,7 @@ pub struct Node {
     genesis: Timestamp,
     view_timeout: Duration,
     lane_votes_to_owner: bool,
+    production_window: Option<u64>,
     tick: Duration,
     max_road_gas: u64,
     max_road_bytes: AtomicU64,
@@ -204,6 +205,18 @@ pub(crate) fn kind(m: &ConsensusMsg) -> usize {
 impl Node {
     /// Opens the member's records in `cfg.dir` and resumes where it stopped.
     pub fn open(cfg: Config) -> Result<Arc<Self>> {
+        Self::open_with_production_window(cfg, None)
+    }
+
+    /// As [`Self::open`], optionally sealing an idle lane block in each
+    /// production window of the epoch. The window is measured in roads.
+    pub fn open_with_production_window(
+        cfg: Config,
+        production_window: Option<u64>,
+    ) -> Result<Arc<Self>> {
+        if production_window == Some(0) {
+            return Err(other("production_window must be positive"));
+        }
         let key = ed25519::public(&cfg.seed);
         let consensus_dir = cfg.dir.join("consensus");
         axion_wal::log::create_dir(&consensus_dir)?;
@@ -314,6 +327,7 @@ impl Node {
             genesis: cfg.genesis,
             view_timeout: cfg.view_timeout,
             lane_votes_to_owner: cfg.lane_votes_to_owner,
+            production_window,
             tick: cfg.tick,
             max_road_gas: cfg.limits.gas_estimated,
             max_road_bytes: AtomicU64::new(DEFAULT_MAX_ROAD_BYTES),

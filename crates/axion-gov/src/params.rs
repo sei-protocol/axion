@@ -369,20 +369,35 @@ pub(crate) fn check_deferred_changes(changes: &[Change]) -> Result<(), String> {
     check_deferred_dao(&resolve(changes)?)
 }
 
-/// Checks `changes` against the current values.
-pub fn check(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
+/// Governance dispatch has already checked the proposal's DAO against its
+/// configured mode. Avoid an extra metered storage read during submission.
+pub(crate) fn check_proposal_values(
+    state: &mut dyn NativeState,
+    changes: &[Change],
+) -> Result<(), String> {
     plan(state, changes).map(drop)
 }
 
-pub fn apply(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
+fn checked_plan(state: &mut dyn NativeState, changes: &[Change]) -> Result<Vec<Update>, String> {
     let updates = plan(state, changes)?;
-    // Recheck at execution even for proposals loaded from a snapshot.
+    // Both preflight and execution use the mode committed in state, including
+    // for proposals loaded from a snapshot.
     if crate::distribution::storage::DistributionStore::new(state)
         .settlement_offset()
         .is_some()
     {
         check_deferred_dao(&updates)?;
     }
+    Ok(updates)
+}
+
+/// Checks `changes` against the current values and settlement policy.
+pub fn check(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
+    checked_plan(state, changes).map(drop)
+}
+
+pub fn apply(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
+    let updates = checked_plan(state, changes)?;
     let mut store = store(state);
     for update in updates {
         let p = &update.subspace.params[update.index];

@@ -84,6 +84,15 @@ impl Network {
         Ok(())
     }
 
+    /// Canonical roads per production opportunity, if tracking is enabled.
+    pub fn production_window(&self) -> Option<u64> {
+        self.governance
+            .as_ref()?
+            .distribution
+            .as_ref()?
+            .production_window
+    }
+
     /// The native contracts every block runs with.
     pub fn natives(&self) -> &dyn Natives {
         match &self.governance {
@@ -190,6 +199,7 @@ pub fn execute(
 pub struct Decoded {
     block: Block,
     txs: DecodedTxs,
+    producers: Option<Vec<[u8; 32]>>,
     #[cfg(feature = "sedna")]
     sedna: Option<Vec<Write>>,
 }
@@ -227,6 +237,18 @@ impl Decoded {
             self.txs.dropped.sort_unstable_by_key(|d| d.index);
         }
         self
+    }
+
+    /// Attach the advancing lane keys from a verified canonical road.
+    /// An empty list is an observed quiet road. Missing data is an error
+    /// on a chain that tracks production.
+    pub fn with_producers(mut self, producers: Vec<[u8; 32]>) -> Self {
+        self.producers = Some(producers);
+        self
+    }
+
+    pub fn producers(&self) -> Option<&[[u8; 32]]> {
+        self.producers.as_deref()
     }
 
     pub fn block(&self) -> &Block {
@@ -269,6 +291,7 @@ pub fn decode_with(
         txs,
         #[cfg(feature = "sedna")]
         sedna: None,
+        producers: None,
     }
 }
 
@@ -333,6 +356,7 @@ fn plan_on(
         txs,
         #[cfg(feature = "sedna")]
         sedna,
+        producers,
     }: Decoded,
 ) -> Result<Plan, ExecuteError> {
     #[cfg(feature = "sedna")]
@@ -381,17 +405,19 @@ fn plan_on(
         .map(AccountInfo::from_balance);
     let genesis = Genesis {
         protocol_accounts: network.initial_height == Some(block.height),
+        production: production_on(network, state, block.height, producers.as_deref())?,
         alloc: network
             .alloc
             .as_deref()
             .filter(|a| a.height == block.height),
         natives: network.natives(),
     };
-    let natives = if genesis.protocol_accounts || genesis.alloc.is_some() {
-        &genesis as &dyn Natives
-    } else {
-        network.natives()
-    };
+    let natives =
+        if genesis.protocol_accounts || genesis.alloc.is_some() || genesis.production.is_some() {
+            &genesis as &dyn Natives
+        } else {
+            network.natives()
+        };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
     let (planned, removed) = plan_cut(
         engine,
@@ -433,6 +459,52 @@ fn plan_on(
         pending,
         removed,
     })
+}
+
+fn production_on<'a>(
+    network: &Network,
+    state: View<'_>,
+    height: u64,
+    producers: Option<&'a [[u8; 32]]>,
+) -> Result<Option<axion_gov::distribution::Production<'a>>, ExecuteError> {
+    if network.production_window().is_none() {
+        return Ok(None);
+    }
+    let producers = producers.ok_or_else(|| {
+        ExecuteError::Invalid(BlockError::Internal(
+            "missing verified production input".into(),
+        ))
+    })?;
+    let epochs = network
+        .epochs
+        .as_ref()
+        .ok_or_else(|| internal("missing production epochs".into()))?;
+    let road_in_epoch = height
+        .checked_sub(epochs.first_road)
+        .and_then(|n| n.checked_rem(epochs.params.epoch_length))
+        .ok_or_else(|| internal("production road outside the epoch schedule".into()))?;
+    let committee = if road_in_epoch == 0 {
+        let registry = if height == epochs.first_road {
+            epochs.genesis().map_err(|e| internal(e.to_string()))?
+        } else {
+            crate::epochs::read(state)
+                .map_err(|e| internal(e.to_string()))?
+                .ok_or_else(|| internal("missing production registry".into()))?
+        };
+        let epoch = registry
+            .epochs()
+            .iter()
+            .find(|e| e.first_road == height && Some(e.index) == epochs.epoch_of(height))
+            .ok_or_else(|| internal("missing production committee".into()))?;
+        Some(epoch.members.iter().map(|m| m.key).collect())
+    } else {
+        None
+    };
+    Ok(Some(axion_gov::distribution::Production {
+        road_in_epoch,
+        committee,
+        producers,
+    }))
 }
 
 fn block_context(

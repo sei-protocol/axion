@@ -1195,9 +1195,19 @@ impl Mempool {
         self.seal_plan(now, self.plan())
     }
 
+    fn has_seal_capacity(&self, buffer: u64) -> bool {
+        ((self.sealed.len() + self.awaiting_execution.len()) as u64) < buffer
+    }
+
+    /// Idle blocks occupy the same buffer slots as blocks with transactions.
+    pub(crate) fn seal_idle(&mut self, buffer: u64) -> Option<Payload> {
+        (self.is_empty() && self.has_seal_capacity(buffer))
+            .then(|| self.seal_count(SystemTime::now(), 0))
+    }
+
     /// Seal early only when the next transaction would exceed a limit.
     pub(crate) fn seal_ready(&mut self, elapsed: bool, buffer: u64) -> Option<Payload> {
-        if (self.sealed.len() + self.awaiting_execution.len()) as u64 >= buffer {
+        if !self.has_seal_capacity(buffer) {
             return None;
         }
         let plan = self.plan();
@@ -1970,6 +1980,25 @@ mod tests {
         assert_eq!(pool.seal_ready(true, 1).unwrap().txs.len(), 1);
         assert!(pool.is_empty() && !pool.is_full());
         assert!(pool.seal(SystemTime::UNIX_EPOCH).txs.is_empty());
+    }
+
+    #[test]
+    fn idle_seals_share_the_buffer_and_never_jump_queued_work() {
+        let limits = Limits {
+            txs: 1,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+        };
+        let mut pool = Mempool::new(limits, 2);
+        assert!(pool.seal_ready(true, 1).is_none());
+        assert!(pool.seal_idle(1).unwrap().txs.is_empty());
+        assert!(pool.seal_idle(1).is_none());
+        pool.finalise(3);
+        assert!(pool.seal_idle(1).is_none());
+        pool.executed(3, |_| 1);
+        pool.insert(tx(1, 21_000), 0, U256::ZERO).unwrap();
+        assert!(pool.seal_idle(1).is_none());
+        assert_eq!(pool.seal_ready(true, 1).unwrap().txs.len(), 1);
     }
 
     #[test]

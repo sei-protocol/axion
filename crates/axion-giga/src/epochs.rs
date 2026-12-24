@@ -1217,6 +1217,46 @@ mod tests {
         assert!(ConsensusParams::decode(&fields.concat()).is_err());
     }
 
+    /// The row sei-chain@b14f92339 writes for the genesis epochs of two
+    /// validators on chain 713715, with epochs of 3 roads.
+    #[test]
+    fn matches_the_genesis_row_of_sei_chain() {
+        let row = hex!(
+            "0a84010800125c0a2a0a260a220a20d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"
+            "100010010a2a0a260a220a20e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"
+            "1000100110f3c72b180120042a1e08031080dea0cb051880a3c347200a28283080c2d72f3880e1eb1740d00f"
+            "0a84010801125c0a2a0a260a220a20d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"
+            "100010010a2a0a260a220a20e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"
+            "1000100110f3c72b180420072a1e08031080dea0cb051880a3c347200a28283080c2d72f3880e1eb1740d00f"
+        );
+        let weights = [
+            hex!("e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"),
+            hex!("d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"),
+        ];
+        let p = EpochParams {
+            chain_id: 713_715,
+            weights: weights.map(|k| (k, 1)).to_vec(),
+            ..params()
+        };
+        assert_eq!(hex::encode(p.genesis().unwrap().encode()), hex::encode(row));
+        assert!(Registry::decode(&row).is_ok());
+
+        // The chain ID of the second committee, which ends 36 bytes before
+        // the row does.
+        let at = row.len() - 40;
+        assert_eq!(row[at..at + 4], hex!("10f3c72b"));
+        let mut other = row.to_vec();
+        other[at + 1] ^= 1;
+        assert!(Registry::decode(&other).is_err());
+        let mut missing = row.to_vec();
+        missing.drain(at..at + 4);
+        let epoch = row.len() / 2;
+        missing[epoch + 1] -= 4;
+        missing[epoch + 6] -= 4;
+        let error = Registry::decode(&missing).unwrap_err();
+        assert!(format!("{error:?}").contains("chain_id"), "{error:?}");
+    }
+
     #[test]
     fn decodes_only_canonical_rows() {
         let row = params().genesis().unwrap().encode();

@@ -1136,7 +1136,6 @@ fn genesis_rejects_empty_alloc_and_classical_rejects_pq_genesis() {
         );
     }
 }
-
 #[test]
 fn status_rejects_offline_with_watch() {
     let dir = tempfile::tempdir().unwrap();
@@ -1157,3 +1156,175 @@ fn status_rejects_offline_with_watch() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn peers_road_tx_and_committee_commands() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // 1. Mock metrics server serving /metrics and /apphash/10.
+    let m_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m_listener.set_nonblocking(true).unwrap();
+    let m_addr = m_listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_m = Arc::clone(&stop);
+    let m_srv = std::thread::spawn(move || {
+        while !stop_m.load(Ordering::Relaxed) {
+            match m_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        let body = if head.starts_with("GET /apphash/10 ") {
+                            "0xdeadbeef00000000000000000000000000000000000000000000000000000000\n"
+                                .to_owned()
+                        } else {
+                            "axion_validator_epoch 2\n\
+                             axion_validator_peer_connected{peer=\"v1\"} 1\n\
+                             axion_validator_peer_quiet_seconds{peer=\"v1\"} 0.4\n\
+                             axion_validator_peer_messages_total{peer=\"v1\",kind=\"vote\"} 12\n\
+                             axion_validator_peer_connected{peer=\"v2\"} 0\n"
+                                .to_owned()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Mock JSON-RPC server serving road + tx batch queries.
+    let r_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    r_listener.set_nonblocking(true).unwrap();
+    let r_addr = r_listener.local_addr().unwrap();
+    let stop_r = Arc::clone(&stop);
+    let tx_hash = format!("0x{}", "11".repeat(32));
+    let tx_hash_srv = tx_hash.clone();
+    let r_srv = std::thread::spawn(move || {
+        while !stop_r.load(Ordering::Relaxed) {
+            match r_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 4096];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let body = String::from_utf8_lossy(&req[..n]);
+                        let json = if body.contains("eth_getBlockByNumber") {
+                            format!(
+                                r#"[{{"jsonrpc":"2.0","id":1,"result":{{"number":"0xa","hash":"0xaa","parentHash":"0x99","stateRoot":"0xbb","timestamp":"0x64","gasUsed":"0x5208","gasLimit":"0x1c9c380","transactions":["{tx_hash_srv}"]}}}},{{"jsonrpc":"2.0","id":2,"result":[{{"transactionHash":"{tx_hash_srv}","status":"0x1","gasUsed":"0x5208","logs":[]}}]}}]"#
+                            )
+                        } else {
+                            format!(
+                                r#"[{{"jsonrpc":"2.0","id":1,"result":{{"hash":"{tx_hash_srv}","blockNumber":"0xa","from":"0x11","to":"0x22","nonce":"0x1","value":"0x0","gas":"0x5208","type":"0x2"}}}},{{"jsonrpc":"2.0","id":2,"result":{{"transactionHash":"{tx_hash_srv}","blockNumber":"0xa","status":"0x1","gasUsed":"0x5208","logs":[]}}}}]"#
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+                            json.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // `axion --json peers`
+    let peers_out = axion()
+        .args(["--json", "peers", "--metrics", &m_addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        peers_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&peers_out.stderr)
+    );
+    let peers_doc: serde_json::Value = serde_json::from_slice(&peers_out.stdout).unwrap();
+    assert_eq!(peers_doc["connected"], 1);
+    assert_eq!(peers_doc["total"], 2);
+
+    // `axion --json road 10 --receipts`
+    let road_out = axion()
+        .args([
+            "--json",
+            "road",
+            "10",
+            "--rpc",
+            &r_addr.to_string(),
+            "--metrics",
+            &m_addr.to_string(),
+            "--receipts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        road_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&road_out.stderr)
+    );
+    let road_doc: serde_json::Value = serde_json::from_slice(&road_out.stdout).unwrap();
+    assert_eq!(road_doc["height"], 10);
+    assert_eq!(
+        road_doc["app_hash"],
+        "0xdeadbeef00000000000000000000000000000000000000000000000000000000"
+    );
+    assert_eq!(road_doc["receipts"].as_array().unwrap().len(), 1);
+
+    // `axion --json tx <hash>`
+    let tx_out = axion()
+        .args(["--json", "tx", &tx_hash, "--rpc", &r_addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        tx_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tx_out.stderr)
+    );
+    let tx_doc: serde_json::Value = serde_json::from_slice(&tx_out.stdout).unwrap();
+    assert_eq!(tx_doc["hash"], tx_hash);
+    assert_eq!(tx_doc["receipt"]["status"], "0x1");
+
+    // `axion --json committee`
+    let dir = tempfile::tempdir().unwrap();
+    let gen_path = dir.path().join("genesis.json");
+    std::fs::write(&gen_path, minimal_genesis_json(false)).unwrap();
+    let comm_out = axion()
+        .args([
+            "--json",
+            "committee",
+            "--genesis",
+            gen_path.to_str().unwrap(),
+            "--metrics",
+            &m_addr.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        comm_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&comm_out.stderr)
+    );
+    let comm_doc: serde_json::Value = serde_json::from_slice(&comm_out.stdout).unwrap();
+    assert_eq!(comm_doc["committee_size"], 1);
+    assert_eq!(comm_doc["quorum"], 1);
+    assert_eq!(comm_doc["epoch"], 2);
+
+    stop.store(true, Ordering::Relaxed);
+    m_srv.join().unwrap();
+    r_srv.join().unwrap();
+}
+>>>>>>> 473fc7c (Add peers, road, tx, and committee CLI commands)

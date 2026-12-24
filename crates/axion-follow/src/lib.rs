@@ -25,6 +25,7 @@ pub mod cli;
 pub mod config;
 mod db_snap;
 pub(crate) mod http;
+mod inspect;
 mod key;
 mod ops;
 mod startup;

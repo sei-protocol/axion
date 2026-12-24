@@ -131,6 +131,55 @@ pub enum Command {
         #[arg(long)]
         data: Option<PathBuf>,
     },
+    /// Show connected validator P2P peers, quiet times, and message counts.
+    Peers {
+        /// Node metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Inspect an Axion road (EVM block) by height or tag, with optional receipts and AppHash.
+    Road {
+        /// Road height (decimal, 0x-hex, or latest).
+        height: String,
+        /// JSON-RPC address (host:port; defaults to axion.toml rpc.listen or 127.0.0.1:8545).
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Optional metrics address (host:port) to also fetch /apphash/<height>.
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Include per-transaction receipt summaries via eth_getBlockReceipts.
+        #[arg(long)]
+        receipts: bool,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Inspect an EVM transaction and its receipt by hash.
+    Tx {
+        /// 32-byte transaction hash (0x-prefixed or raw hex).
+        hash: String,
+        /// JSON-RPC address (host:port; defaults to axion.toml rpc.listen or 127.0.0.1:8545).
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Show validator committee keys from genesis.json, enriched with live leader stats when reachable.
+    Committee {
+        /// Path to genesis.json (defaults to <home>/genesis.json or axion.toml node.genesis).
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        /// Optional metrics address (host:port) for live epoch and leader commit/timeout counts.
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
     /// Inspect or validate effective axion.toml configuration.
     Config {
         #[command(subcommand)]
@@ -684,6 +733,87 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 offline_data,
             })
         }
+        Command::Peers { metrics, timeout } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let metrics = metrics
+                .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+            let configured_peers = resolved.map(|r| r.p2p.peers).unwrap_or_default();
+            crate::inspect::run_peers(crate::inspect::PeersOpts {
+                metrics,
+                configured_peers,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Road {
+            height,
+            rpc,
+            metrics,
+            receipts,
+            timeout,
+        } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let rpc = rpc
+                .or_else(|| {
+                    resolved
+                        .as_ref()
+                        .and_then(|r| r.rpc.listen.map(|a| a.to_string()))
+                })
+                .unwrap_or_else(|| "127.0.0.1:8545".to_owned());
+            let metrics = metrics.or_else(|| resolved.and_then(|r| r.metrics.listen));
+            crate::inspect::run_road(crate::inspect::RoadOpts {
+                height,
+                rpc,
+                metrics,
+                receipts,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Tx { hash, rpc, timeout } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let rpc = rpc
+                .or_else(|| {
+                    resolved
+                        .as_ref()
+                        .and_then(|r| r.rpc.listen.map(|a| a.to_string()))
+                })
+                .unwrap_or_else(|| "127.0.0.1:8545".to_owned());
+            crate::inspect::run_tx(crate::inspect::TxOpts {
+                hash,
+                rpc,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Committee {
+            genesis,
+            metrics,
+            timeout,
+        } => {
+            let home_genesis = cli.home.as_ref().map(|h| h.join("genesis.json"));
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let genesis_path = genesis
+                .or_else(|| resolved.as_ref().map(|r| r.node.genesis.clone()))
+                .or(home_genesis)
+                .ok_or_else(|| {
+                    CliErr::config(
+                        "committee requires --genesis <path>, --home <dir>, or --config <file>",
+                    )
+                })?;
+            let metrics = metrics.or_else(|| resolved.and_then(|r| r.metrics.listen));
+            crate::inspect::run_committee(crate::inspect::CommitteeOpts {
+                genesis: genesis_path,
+                metrics,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
         Command::Genesis { cmd } => run_genesis(cmd, cli.json),
         Command::Key { cmd } => run_key(cmd, cli.json),
         Command::Db { cmd } => run_db(
@@ -717,6 +847,32 @@ fn load_and_resolve(
 ) -> Result<ResolvedConfig, CliErr> {
     load_and_resolve_with_store(home, config_path, log_level, log_format, cli_layer)
         .map(|(resolved, _)| resolved)
+}
+
+fn resolve_optional_config(
+    home: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    log_level: Option<LogLevel>,
+    log_format: Option<LogFormat>,
+) -> Result<Option<ResolvedConfig>, CliErr> {
+    let has_file = config_path.is_some()
+        || home
+            .as_ref()
+            .map(|h| h.join("axion.toml").try_exists())
+            .transpose()
+            .map_err(|e| CliErr::config(e.to_string()))?
+            .unwrap_or(false);
+    if !has_file {
+        return Ok(None);
+    }
+    load_and_resolve(
+        home,
+        config_path,
+        log_level,
+        log_format,
+        ConfigFile::default(),
+    )
+    .map(Some)
 }
 
 /// Offline database commands auto-detect the store unless one was explicitly selected.

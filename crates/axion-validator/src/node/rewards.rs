@@ -154,6 +154,7 @@ pub(super) struct Queue {
     own: Votes,
     relay: Votes,
     reserve_local: bool,
+    awaiting_certified: bool,
 }
 
 /// Execution caps evidence across all blocks from one lane on a road.
@@ -217,16 +218,36 @@ impl Queue {
     // the local allocation until both duties have arrived for every open
     // road served by this member. Packed local records remain in records.
     fn reserve_for(&mut self, key: Hash, mut roads: std::ops::Range<u64>) {
-        self.reserve_local = !self.relay.waiting.is_empty()
-            && roads.any(|road| {
-                !self.own.records.contains_key(&(road, key, None))
-                    || self
-                        .own
-                        .records
-                        .range((road, key, Some(0))..=(road, key, Some(u64::MAX)))
-                        .next()
-                        .is_none()
-            });
+        // An alternate commit in the queue does not discharge the duty.
+        // Even if the app vote has arrived, keep a lane slot for the
+        // certified vote across seals until it arrives or the road expires.
+        self.awaiting_certified = self
+            .own
+            .certified
+            .range(roads.clone())
+            .any(|(&road, &view)| !self.own.records.contains_key(&(road, key, Some(view))));
+        self.reserve_local = self.awaiting_certified
+            || (!self.relay.waiting.is_empty()
+                && roads.any(|road| {
+                    !self.own.records.contains_key(&(road, key, None))
+                        || self
+                            .own
+                            .records
+                            .range((road, key, Some(0))..=(road, key, Some(u64::MAX)))
+                            .next()
+                            .is_none()
+                }));
+    }
+
+    fn local_space(&self, space: Budget) -> Budget {
+        if self.awaiting_certified {
+            Budget {
+                records: space.records.saturating_sub(1),
+                bytes: space.bytes.saturating_sub(MAX_RECORD_BYTES),
+            }
+        } else {
+            space
+        }
     }
 
     fn enqueue_verified(
@@ -268,7 +289,7 @@ impl Queue {
     }
 
     pub(super) fn ready(&self, next: u64, space: Budget) -> bool {
-        self.own.ready(next, space)
+        self.own.ready(next, self.local_space(space))
             || self.relay.ready(
                 next,
                 if self.reserve_local {
@@ -284,9 +305,10 @@ impl Queue {
         // space to local votes first. A new member with no local votes
         // can relay both duties of a departed member in one block.
         let mut out = Vec::new();
-        self.own.take(next, true, &mut out, space.local());
+        self.own
+            .take(next, true, &mut out, self.local_space(space.local()));
         self.relay.take(next, false, &mut out, space.relay());
-        let spare = space.after(&out);
+        let spare = self.local_space(space.after(&out));
         self.own.take(next, true, &mut out, spare);
         if !self.reserve_local {
             let spare = space.after(&out);
@@ -627,6 +649,39 @@ mod tests {
                 assert_eq!(rest[0], vec![1; bytes]);
                 assert!(axion_p2p::rewards::valid_frame(&[records, rest].concat()));
             }
+        }
+    }
+
+    #[test]
+    fn reward_lane_keeps_room_for_a_late_certified_vote_despite_alternates_and_relays() {
+        let key = [1; 32];
+        for size in [1, MAX_RECORD_BYTES] {
+            let mut queue = Queue::default();
+            queue
+                .enqueue_verified(key, (42, key, None), vec![0; size], None)
+                .unwrap();
+            let commit = |q: &mut Queue, view: u8| {
+                q.enqueue_verified(key, (42, key, Some(view.into())), vec![view; size], Some(5))
+            };
+            commit(&mut queue, 1).unwrap();
+            commit(&mut queue, 2).unwrap();
+            for i in 6..14 {
+                queue
+                    .enqueue_relay((42, [i; 32], None), vec![i; size])
+                    .unwrap();
+            }
+            queue.reserve_for(key, 42..43);
+            let first = queue.pack(43, Budget::FULL);
+            let space = Budget::FULL.after(&first);
+            assert!(space.bytes >= MAX_RECORD_BYTES && space.records >= 1);
+            assert!(!queue.ready(43, space));
+            assert!(queue.pack(43, space).is_empty());
+            commit(&mut queue, 5).unwrap();
+            queue.reserve_for(key, 42..43);
+            assert!(queue.ready(43, space));
+            let last = queue.pack(43, space);
+            assert_eq!(last[0], vec![5; size]);
+            assert!(axion_p2p::rewards::valid_frame(&[first, last].concat()));
         }
     }
 

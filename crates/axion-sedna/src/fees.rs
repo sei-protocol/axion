@@ -1,4 +1,4 @@
-//! Fee quotes for canonical, verified Sedna bundles.
+//! Fee quotes for canonical Sedna bundles. Only verified bundles can be charged.
 use sha2::{Digest, Sha256};
 
 use crate::Bundle;
@@ -8,6 +8,15 @@ use crate::Bundle;
 pub const MIN_FEE_PER_BYTE: u64 = 1;
 const WIRE_GAS_PER_BYTE: u128 = 16;
 const OPS_PER_GAS: u128 = 256;
+
+/// Quote against the applied parent. Multiple inclusions may share a
+/// deposit. Only the verified subset competes for the starting balance.
+#[derive(Default)]
+pub struct FeeQuote {
+    pub payer: [u8; 20],
+    pub amount: u128,
+    pub balance: u128,
+}
 
 /// Fund this dedicated address before inclusion. The ID binds the sender,
 /// bid, expiry and payload commitment. An Ed25519 signature never authorizes

@@ -540,7 +540,6 @@ pub fn resolve_sedna_road(
         .iter()
         .map(|(key, raw)| (*key, raw.as_slice()))
         .collect();
-    let mut fees = std::collections::BTreeMap::new();
     let mut balances = std::collections::BTreeMap::new();
     let base_fee = if refs.is_empty() {
         0
@@ -551,12 +550,12 @@ pub fn resolve_sedna_road(
             Ok(schedule[1].saturating_to::<u128>())
         })?
     };
-    // Order matters if several copies compete for one deposit. Charge even
-    // duplicate, late (closed but unexpired) and capacity-dropped bundles.
+    // Quote each candidate against the same starting balance. The accumulator
+    // charges only after signature verification, in finalized lane order.
     let mut outcome = acc.ingest_paid_road(height, &refs, after_plain, |bundle| {
         use std::collections::btree_map::Entry;
         let Some(fee) = bundle.fee(base_fee) else {
-            return Ok(false);
+            return Ok(None);
         };
         let payer = axion_sedna::fee_address(network.evm.chain_id, &bundle.tx_id);
         let balance = match balances.entry(payer) {
@@ -568,14 +567,12 @@ pub fn resolve_sedna_road(
                     .map_err(|e| e.to_string())
             })?),
         };
-        let Some(left) = balance.checked_sub(fee) else {
-            return Ok(false);
-        };
-        *balance = left;
-        *fees.entry(payer).or_insert(0u128) += fee;
-        Ok(true)
+        Ok(Some(axion_sedna::FeeQuote {
+            payer,
+            amount: fee,
+            balance: *balance,
+        }))
     })?;
-    outcome.fees = fees;
     outcome.dropped_invalid += invalid;
     if !outcome.decoded.is_empty() {
         lanes.push((LaneId::default(), outcome.decoded.len()));

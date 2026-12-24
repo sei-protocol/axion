@@ -6,7 +6,7 @@ pub mod accumulator;
 pub mod bundle;
 pub mod codec;
 mod fees;
-pub use fees::{fee_address, MIN_FEE_PER_BYTE};
+pub use fees::{fee_address, FeeQuote, MIN_FEE_PER_BYTE};
 pub mod gf256;
 pub mod planner;
 

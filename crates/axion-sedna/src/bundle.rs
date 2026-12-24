@@ -410,10 +410,19 @@ impl Bundle {
 
     /// Cryptographic checks 1, 2, and 4 from paper §4 (`Ver = 1`).
     pub fn verify_crypto(&self) -> Result<(), BundleError> {
+        self.check_id()?;
+        self.verify_signatures()
+    }
+
+    pub(crate) fn check_id(&self) -> Result<(), BundleError> {
         let expected_id = compute_tx_id(&self.header.pre, &self.header.commitment);
         if expected_id != self.tx_id {
             return Err(BundleError::TxIdMismatch);
         }
+        Ok(())
+    }
+
+    pub(crate) fn verify_signatures(&self) -> Result<(), BundleError> {
         let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
             .map_err(|_| BundleError::InvalidSenderKey)?;
         if vk.is_weak() {

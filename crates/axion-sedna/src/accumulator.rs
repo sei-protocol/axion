@@ -21,6 +21,7 @@ use rayon::prelude::*;
 
 use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
+use crate::FeeQuote;
 
 /// Per-road elimination budget in GF(256) elements, including both the
 /// coefficient matrix and symbol bytes. Each admitted solve fits in 1/8.
@@ -210,8 +211,10 @@ impl Accumulator {
         bundles: &[(LaneKey, &[u8])],
         after_plain: u64,
     ) -> RoadOutcome {
-        self.ingest_paid_road(height, bundles, after_plain, |_| Ok(true))
-            .expect("infallible local fee check")
+        self.ingest_paid_road(height, bundles, after_plain, |_| {
+            Ok(Some(FeeQuote::default()))
+        })
+        .expect("infallible local fee check")
     }
 
     /// Authorize in finalized order before touching the accumulator. A read
@@ -222,28 +225,38 @@ impl Accumulator {
         height: u64,
         bundles: &[(LaneKey, &[u8])],
         mut gas: u64,
-        mut pay: impl FnMut(&Bundle) -> Result<bool, String>,
+        mut quote: impl FnMut(&Bundle) -> Result<Option<FeeQuote>, String>,
     ) -> Result<RoadOutcome, String> {
-        // Verify bundles in parallel while preserving exact `(lane, position)`
-        // order for deterministic per-`(txID, j)` deduplication below.
+        // Bind the ID to its header before looking up any deposit. Reject
+        // cheap failures before either Ed25519 check. No funds are reserved yet.
         let min_fee = self.min_fee_per_byte;
-        let mut verified: Vec<Option<(usize, Bundle)>> = bundles
+        let mut candidates: Vec<_> = bundles
             .par_iter()
             .map(|&(lane, raw)| {
                 let b = Bundle::decode(raw).ok()?;
                 b.check_accounting(Some(lane), height, min_fee).ok()?;
-                b.verify_crypto().ok()?;
-                Some((raw.len(), b))
+                b.check_id().ok()?;
+                Some((b, FeeQuote::default()))
             })
             .collect();
 
-        for item in &mut verified {
-            if let Some((_, bundle)) = item {
-                if !pay(bundle)? {
-                    *item = None;
-                }
+        for item in &mut candidates {
+            let Some((bundle, payment)) = item else {
+                continue;
+            };
+            match quote(bundle)? {
+                Some(q) if q.amount <= q.balance => *payment = q,
+                _ => *item = None,
             }
         }
+        candidates.par_iter_mut().for_each(|item| {
+            if item
+                .as_ref()
+                .is_some_and(|(b, _)| b.verify_signatures().is_err())
+            {
+                *item = None;
+            }
+        });
         self.dirty.clear();
         self.dirty_symbols.clear();
         self.deleted_slots.clear();
@@ -255,12 +268,23 @@ impl Accumulator {
         // These rows never enter the checkpoint or its byte accounting.
         let mut finishing = BTreeMap::new();
         let mut scratch_left = bundle::MAX_BUNDLE_LEN;
-        for (position, item) in verified.into_iter().enumerate() {
-            let Some((raw_len, b)) = item else {
+        for (position, item) in candidates.into_iter().enumerate() {
+            let Some((b, payment)) = item else {
                 outcome.dropped_invalid += 1;
                 continue;
             };
 
+            // Debit in finalized order, before deduplication or capacity
+            // checks. Invalid signatures never displace a funded inclusion.
+            if payment.amount > 0 {
+                let spent = outcome.fees.entry(payment.payer).or_default();
+                if payment.amount > payment.balance.saturating_sub(*spent) {
+                    outcome.dropped_invalid += 1;
+                    continue;
+                }
+                *spent += payment.amount;
+            }
+            let raw_len = b.encoded_len();
             outcome.verified_bundles += 1;
             outcome.verified_bytes += raw_len;
             let mut priority = || {

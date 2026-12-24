@@ -304,6 +304,53 @@ mod tests {
     const ROW_BYTES: usize = 128 + 4;
 
     #[test]
+    fn preflight_binds_the_id_and_only_verified_inclusions_spend_the_deposit() {
+        use crate::{Bundle, FeeQuote};
+
+        let (_, a) = pair(1, 8);
+        let mut bad = Bundle::decode(&a[0]).unwrap();
+        bad.bundle_sig[0] ^= 1;
+        let invalid = bad.encode();
+        bad.tx_id[0] ^= 1;
+        let wrong_id = bad.encode();
+        let mut acc = Accumulator::default();
+        let mut quoted = 0;
+        let out = acc
+            .ingest_paid_road(
+                1,
+                &[
+                    ([0; 32], &wrong_id),
+                    ([0; 32], &invalid),
+                    ([0; 32], &a[0]),
+                    ([0; 32], &a[0]),
+                ],
+                u64::MAX,
+                |_| {
+                    quoted += 1;
+                    Ok(Some(FeeQuote {
+                        payer: [9; 20],
+                        amount: 7,
+                        balance: 7,
+                    }))
+                },
+            )
+            .unwrap();
+        assert_eq!(quoted, 3); // Wrong ID rejected before the state lookup.
+        assert_eq!(out.fees, BTreeMap::from([([9; 20], 7)]));
+        assert_eq!(out.verified_bundles, 1);
+        assert_eq!(out.dropped_invalid, 3);
+        assert_eq!(acc.pending_count(), 1);
+
+        // A storage failure aborts before changing even the unsaved writes.
+        assert!(acc
+            .ingest_paid_road(2, &[([1; 32], &a[1])], u64::MAX, |_| Err(
+                "read failed".into()
+            ))
+            .is_err());
+        assert_eq!(acc.take_changes().len(), 3);
+    }
+
+    #[test]
     fn expiry_quota_counts_closed_ids_and_symbol_rows_across_restart() {
         use crate::accumulator::MAX_EXPIRY_ROWS;
 

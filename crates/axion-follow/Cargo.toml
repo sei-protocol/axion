@@ -66,6 +66,7 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 
 [dev-dependencies]
+axion-gov = { path = "../axion-gov" }
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 k256.workspace = true

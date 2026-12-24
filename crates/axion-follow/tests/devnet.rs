@@ -9,12 +9,16 @@ use std::{env, fs};
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Signature, TxKind, U256};
+use axion_gov::distribution;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 
 mod support;
 
 const CHAIN_ID: u64 = 713_715;
+const EPOCH: u64 = 12;
+const GRACE: u64 = 8;
+const DEPOSIT: u64 = 2_000;
 const DAO: &str = "0x00000000000000000000000000000000000da0da";
 const FEE_BUILD: bool = cfg!(feature = "legacy-fees") != cfg!(feature = "weighted-fees");
 
@@ -47,8 +51,10 @@ fn transfer(key: &SigningKey, nonce: u64) -> Vec<u8> {
         gas_limit: 21_000,
         max_fee_per_gas: 1_000_000_000_000,
         max_priority_fee_per_gas: 1,
-        to: TxKind::Call([2; 20].into()),
-        value: U256::from(1),
+        // The legacy sweep splits this direct deposit with the tips.
+        // Tracked fees must leave the deposit with the collector.
+        to: TxKind::Call(distribution::FEE_COLLECTOR),
+        value: U256::from(DEPOSIT),
         ..Default::default()
     };
     let (sig, recid) = key
@@ -101,9 +107,14 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     // restricted build. Keep the ordinary devnet free of distribution.
     if FEE_BUILD {
         support::add_staking(&mut genesis);
+        genesis["epoch"]["epoch_length"] = json!(EPOCH);
         let mut fees = if cfg!(feature = "weighted-fees") {
-            json!({"track_collected_fees":true, "production_window":2, "settlement_offset":12,
-                   "participation":{"activity_weights":[2,3,5],"evidence_grace":12}})
+            json!({
+                "track_collected_fees": true,
+                "production_window": EPOCH,
+                "settlement_offset": GRACE,
+                "participation": {"activity_weights":[2,3,5], "evidence_grace":GRACE}
+            })
         } else {
             json!({})
         };
@@ -195,8 +206,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
             {
                 assert_eq!(receipt["status"], "0x1", "{receipt}");
                 if FEE_BUILD {
-                    let balance = call("eth_getBalance", json!([DAO, "latest"])).unwrap();
-                    assert_ne!(balance, "0x0", "missing DAO credit");
+                    check_settlement(&receipt, &call, deadline);
                 }
                 drop(validator);
                 let _ = fs::remove_dir_all(&dir);
@@ -206,4 +216,47 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
         std::thread::sleep(Duration::from_millis(200));
     }
     panic!("no executed lane transaction for {submitted:?}:\n{scraped}");
+}
+
+fn check_settlement(
+    receipt: &Value,
+    call: &impl Fn(&str, Value) -> Option<Value>,
+    deadline: Instant,
+) {
+    let quantity =
+        |v: &Value| u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    let weighted = cfg!(feature = "weighted-fees");
+    // Native chains start at road one. Use the actual inclusion height so
+    // even a delayed submission waits for the correct epoch to settle.
+    let close = quantity(&receipt["blockNumber"]).div_ceil(EPOCH) * EPOCH;
+    let due = if weighted { close + 1 + GRACE } else { close };
+    while call("eth_blockNumber", json!([])).is_none_or(|head| quantity(&head) < due) {
+        assert!(
+            Instant::now() < deadline,
+            "never reached settlement road {due}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let balance =
+        |account: &str| quantity(&call("eth_getBalance", json!([account, "latest"])).unwrap());
+    // The single transfer pays a one-wei priority fee per gas. There is no
+    // release and the sole validator has one production window per epoch.
+    let gas = quantity(&receipt["gasUsed"]);
+    let base = gas * (quantity(&receipt["effectiveGasPrice"]) - 1);
+    let retained = if weighted { DEPOSIT } else { 0 };
+    let split = gas + DEPOSIT - retained;
+    assert_eq!(balance(DAO), base + split / 2);
+    assert_eq!(
+        balance(&format!("{:#x}", distribution::FEE_COLLECTOR)),
+        retained
+    );
+    assert_eq!(
+        balance(&format!("{:#x}", distribution::pending_escrow())),
+        0
+    );
+    assert_eq!(
+        balance(&format!("{:#x}", distribution::escrow())),
+        split - split / 2
+    );
 }

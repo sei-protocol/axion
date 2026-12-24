@@ -248,7 +248,9 @@ fn fee_build_accepts_only_compatible_genesis() {
         fs::write(&path, doc.to_string()).unwrap();
         let native = axion_giga::genesis::Genesis::from_path(&path).unwrap();
         let distribution = native.evm_distribution.as_ref().unwrap();
-        let incompatible = if cfg!(feature = "legacy-fees") && distribution.track_collected_fees {
+        let incompatible = if cfg!(all(feature = "legacy-fees", feature = "weighted-fees")) {
+            Some("legacy-fees and weighted-fees conflict")
+        } else if cfg!(feature = "legacy-fees") && distribution.track_collected_fees {
             Some("legacy-fees")
         } else if cfg!(feature = "weighted-fees") && distribution.participation.is_none() {
             Some("weighted-fees")

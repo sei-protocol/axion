@@ -31,11 +31,17 @@ for mode in legacy-fees weighted-fees; do
     version_reports_feature_gate fee_build_accepts_only_compatible_genesis \
     a_validator_observes_the_latency_of_its_lane_blocks || exit 1
 done
+cargo test --locked -p axion-follow --features legacy-fees,weighted-fees --test cli -- \
+  version_reports_feature_gate genesis_validate_and_hash fee_build_accepts_only_compatible_genesis
 ```
 
 Each build checks the version, accepted genesis hashes and rejection of
 incompatible snapshot imports before store creation. A one-validator network
-then submits a signed transfer and checks the receipt and DAO balance.
+sends 2,000 wei directly to the collector with a one-wei tip per gas. After
+settlement, the test checks the DAO, both escrows and the collector against
+the receipt. The legacy sweep splits the deposit along with tips. Weighted
+accounting leaves the deposit untouched. With both features, the CLI must
+report the conflict while still accepting a network without distribution.
 
 ## Evidence size and cost
 

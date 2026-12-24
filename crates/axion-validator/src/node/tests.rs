@@ -2862,7 +2862,7 @@ async fn replaces_inbound_connections_per_member() {
     let mut cx = Context::from_waker(Waker::noop());
     let mux = Mux::new(server_config());
     let (transport, mut closed) = oneshot::channel::<()>();
-    let mut first = Box::pin(serve_with_transport(&mux, from, node.clone(), async move {
+    let mut first = std::pin::pin!(serve_with_transport(&mux, from, node.clone(), async move {
         let _transport = transport;
         std::future::pending().await
     }));
@@ -2887,7 +2887,7 @@ async fn replaces_inbound_connections_per_member() {
     assert_eq!(count(), 1);
     let another = Mux::new(server_config());
     let separate_started = Cell::new(false);
-    let mut separate = Box::pin(serve_with_transport(&another, other, node.clone(), async {
+    let mut separate = std::pin::pin!(serve_with_transport(&another, other, node.clone(), async {
         separate_started.set(true);
         std::future::pending().await
     }));

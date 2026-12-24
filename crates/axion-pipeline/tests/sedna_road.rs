@@ -95,11 +95,14 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
             corrupt,
         ],
     };
-    let lane_map1 = vec![(lane_id_for(lanes[0]), 2), (lane_id_for(lanes[0]), 2)];
-    let out1 = resolve_sedna_road(&mut acc, &mut road1, &lane_map1);
+    let mut lane_map1 = vec![(lane_id_for(lanes[0]), 2), (lane_id_for(lanes[0]), 2)];
+    let mut road1_clone = road1.clone();
+    let mut lane_map1_clone = lane_map1.clone();
+    let out1 = resolve_sedna_road(&mut acc, &mut road1, &mut lane_map1);
     assert_eq!(out1.decoded.len(), 0);
     assert_eq!(out1.dropped_invalid, 1);
     assert_eq!(road1.txs.len(), 1); // Only the plain EVM tx remains.
+    assert_eq!(lane_map1.iter().map(|(_, n)| *n).sum::<usize>(), 1);
 
     // Road 11: remaining bundles arrive across lanes -> both Sedna txs decode.
     let mut txs2 = Vec::new();
@@ -117,10 +120,34 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
         hash: [2u8; 32],
         txs: txs2,
     };
-    let out2 = resolve_sedna_road(&mut acc, &mut road2, &lane_map2);
+    let mut road2_clone = road2.clone();
+    let mut lane_map2_clone = lane_map2.clone();
+    let out2 = resolve_sedna_road(&mut acc, &mut road2, &mut lane_map2);
     assert_eq!(out2.decoded.len(), 2);
     assert_eq!(out2.dropped_invalid, 0);
     assert_eq!(road2.txs.len(), 2);
+    assert_eq!(lane_map2.iter().map(|(_, n)| *n).sum::<usize>(), 2);
+
+    // Simulating a restart/reconnect between Road 10 and Road 11: a fresh
+    // accumulator that replays Road 10 before Road 11 produces identical txs.
+    let mut resumed = Accumulator::new(0);
+    resolve_sedna_road(&mut resumed, &mut road1_clone, &mut lane_map1_clone);
+    let resumed_out2 = resolve_sedna_road(&mut resumed, &mut road2_clone, &mut lane_map2_clone);
+    assert_eq!(resumed_out2.decoded.len(), 2);
+    assert_eq!(road2_clone.txs, road2.txs);
+
+    // A plain road past `expiry` (50) must still prune expired entries.
+    let mut plain_road = Block {
+        height: 51,
+        timestamp: 1051,
+        time_nanos: 1_051_000_000_000,
+        prevrandao: [0u8; 32],
+        hash: [3u8; 32],
+        txs: vec![raw_plain],
+    };
+    let mut plain_lanes = vec![(lane_id_for(lanes[0]), 1)];
+    let plain_out = resolve_sedna_road(&mut resumed, &mut plain_road, &mut plain_lanes);
+    assert_eq!(plain_out.expired, 2);
 
     // Feed into Axion's normal decoder and verify SIP-6 tip-first ordering
     // places the 10 gwei tx ahead of the 1 gwei tx.

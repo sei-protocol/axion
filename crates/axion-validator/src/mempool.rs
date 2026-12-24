@@ -282,6 +282,9 @@ pub struct Mempool {
     /// Verified Sedna coded bundles queued for this validator's lane (FIFO).
     #[cfg(feature = "sedna")]
     sedna_queue: VecDeque<Vec<u8>>,
+    /// Sedna bundles sealed into each unfinalised lane block, parallel to `sealed`.
+    #[cfg(feature = "sedna")]
+    sealed_sedna: VecDeque<Vec<Vec<u8>>>,
 }
 
 impl Mempool {
@@ -312,6 +315,8 @@ impl Mempool {
             prints: RandomState::new(),
             #[cfg(feature = "sedna")]
             sedna_queue: VecDeque::new(),
+            #[cfg(feature = "sedna")]
+            sealed_sedna: VecDeque::new(),
         }
     }
 
@@ -751,6 +756,10 @@ impl Mempool {
         let Some(block) = self.sealed.pop_front() else {
             return;
         };
+        #[cfg(feature = "sedna")]
+        {
+            let _ = self.sealed_sedna.pop_front();
+        }
         if road >= self.executed_below {
             self.awaiting_execution.push_back(road);
         }
@@ -1010,6 +1019,12 @@ impl Mempool {
                 }
             }
         }
+        #[cfg(feature = "sedna")]
+        for block in self.sealed_sedna.drain(..).rev() {
+            for raw in block.into_iter().rev() {
+                self.sedna_queue.push_front(raw);
+            }
+        }
     }
 
     /// Takes the next block's worth of transactions, in arrival order.
@@ -1055,6 +1070,7 @@ impl Mempool {
         {
             let max_txs = self.limits.txs.min(MAX_TXS);
             let mut used_bytes: usize = raw_txs.iter().map(Vec::len).sum();
+            let mut sealed_bundles = Vec::new();
             while let Some(front) = self.sedna_queue.front() {
                 if raw_txs.len() >= max_txs
                     || used_bytes.saturating_add(front.len()) > MAX_TXS_BYTES
@@ -1063,8 +1079,10 @@ impl Mempool {
                 }
                 let raw = self.sedna_queue.pop_front().unwrap();
                 used_bytes += raw.len();
+                sealed_bundles.push(raw.clone());
                 raw_txs.push(raw);
             }
+            self.sealed_sedna.push_back(sealed_bundles);
         }
 
         Payload {
@@ -2075,5 +2093,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pool.len(), 0);
+    }
+
+    #[cfg(feature = "sedna")]
+    #[test]
+    fn unseal_restores_sealed_sedna_bundles() {
+        let limits = Limits {
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+            txs: 100,
+        };
+        let mut pool = Mempool::new(limits, 8);
+        let b1 = vec![0x7e, 1, 2, 3];
+        let b2 = vec![0x7e, 4, 5, 6];
+        pool.insert_sedna(b1.clone()).unwrap();
+        pool.insert_sedna(b2.clone()).unwrap();
+        let sealed = pool.seal(SystemTime::UNIX_EPOCH);
+        assert_eq!(sealed.txs, vec![b1.clone(), b2.clone()]);
+
+        pool.unseal();
+        let resealed = pool.seal(SystemTime::UNIX_EPOCH);
+        assert_eq!(resealed.txs, vec![b1, b2]);
+
+        pool.finalise(1);
+        pool.unseal();
+        assert!(pool.seal(SystemTime::UNIX_EPOCH).txs.is_empty());
     }
 }

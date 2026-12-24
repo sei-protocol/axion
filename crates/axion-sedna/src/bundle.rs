@@ -27,6 +27,10 @@ pub const MAX_SYMBOLS_PER_BUNDLE: usize = 512;
 /// height, bounding pending accumulator memory against far-future expiries.
 pub const MAX_EXPIRY_WINDOW: u64 = 1_000;
 
+/// Maximum extra symbols `decode_threshold` may request above `k_src`,
+/// bounding GF(256) Gaussian elimination work per transaction.
+pub const MAX_DECODE_OVERHEAD: usize = 32;
+
 /// Fixed byte length of `PreHeader` (`H_pre`).
 pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2;
 
@@ -92,6 +96,13 @@ impl PreHeader {
                 k_src,
             });
         }
+        let max_threshold = k_src.saturating_add(MAX_DECODE_OVERHEAD);
+        if usize::from(decode_threshold) > max_threshold {
+            return Err(BundleError::ThresholdAboveLimit {
+                threshold: decode_threshold,
+                max: max_threshold,
+            });
+        }
         Ok(Self {
             variant,
             sender,
@@ -131,6 +142,7 @@ pub enum BundleError {
     InvalidPayloadLen(u32),
     InvalidSymbolLen,
     ThresholdBelowSourceBlocks { threshold: u16, k_src: usize },
+    ThresholdAboveLimit { threshold: u16, max: usize },
     EmptySymbols,
     TooManySymbols(usize),
     UnsortedOrDuplicateIndex(u32),
@@ -154,6 +166,9 @@ impl fmt::Display for BundleError {
             Self::InvalidSymbolLen => write!(f, "Sedna symbol length is zero"),
             Self::ThresholdBelowSourceBlocks { threshold, k_src } => {
                 write!(f, "decode threshold {threshold} < source blocks {k_src}")
+            }
+            Self::ThresholdAboveLimit { threshold, max } => {
+                write!(f, "decode threshold {threshold} exceeds max {max}")
             }
             Self::EmptySymbols => write!(f, "Sedna bundle carries no symbols"),
             Self::TooManySymbols(n) => write!(f, "Sedna bundle symbol count {n} exceeds cap"),
@@ -503,5 +518,27 @@ mod tests {
             bundles[0].verify_crypto(),
             Err(BundleError::BundleSignatureInvalid)
         );
+    }
+
+    #[test]
+    fn oversized_decode_threshold_is_rejected() {
+        let pre = PreHeader {
+            variant: Variant::Rateless,
+            sender: [2u8; 32],
+            nonce: 1,
+            expiry: 100,
+            fee_per_byte: 1,
+            payload_len: 100,
+            symbol_len: 32,
+            decode_threshold: 4000,
+        };
+        let encoded = pre.encode();
+        assert!(matches!(
+            PreHeader::decode(&encoded),
+            Err(BundleError::ThresholdAboveLimit {
+                threshold: 4000,
+                ..
+            })
+        ));
     }
 }

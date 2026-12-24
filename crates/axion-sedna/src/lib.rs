@@ -10,8 +10,8 @@ pub mod planner;
 pub use accumulator::{Accumulator, DecodedPayload, RoadOutcome};
 pub use bundle::{
     build_bundles, commit, compute_tx_id, is_sedna_bundle, Bundle, BundleError, PreHeader,
-    PubHeader, SendParams, BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE, MAX_PAYLOAD_LEN,
-    MAX_SYMBOLS_PER_BUNDLE, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+    PubHeader, SendParams, BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE, MAX_DECODE_OVERHEAD,
+    MAX_EXPIRY_WINDOW, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
 pub use codec::{CodecError, Variant};
 pub use planner::{

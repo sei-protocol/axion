@@ -169,6 +169,7 @@ pub(super) fn keep_proving(
 /// Fetches roads from `follower` and decodes their transactions ahead of
 /// execution, until `roads` closes or a road fails to arrive. Those of every
 /// `snapshot_every`th road come with what proves them.
+#[cfg_attr(feature = "sedna", allow(clippy::too_many_arguments))]
 pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     mut follower: Follower<E>,
     network: Network,
@@ -177,6 +178,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     recoverer: Arc<ThreadPool>,
     saved_rows: SavedRows,
     roads: mpsc::Sender<Result<Fetched>>,
+    #[cfg(feature = "sedna")] resume_from: u64,
 ) {
     let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
     let _fetching = Aborting(tokio::spawn(async move {
@@ -221,7 +223,24 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
         let decoded = match block {
             Ok((block, lanes, proving, created, received, span)) => {
                 #[cfg(feature = "sedna")]
-                let mut block = block;
+                let (mut block, mut lanes) = (block, lanes);
+                #[cfg(feature = "sedna")]
+                if block.height < resume_from {
+                    let recoverer = recoverer.clone();
+                    let sedna_acc = Arc::clone(&sedna);
+                    let replay = tokio::task::spawn_blocking(move || {
+                        let _span = span.entered();
+                        recoverer.install(|| {
+                            let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
+                            resolve_sedna_road(&mut acc, &mut block, &mut lanes);
+                        });
+                    });
+                    if let Err(e) = replay.await {
+                        let _ = roads.send(Err(invalid(e))).await;
+                        return;
+                    }
+                    continue;
+                }
                 let (network, senders) = (network.clone(), senders.clone());
                 let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
                 let queue = roads.clone();
@@ -233,7 +252,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     #[cfg(feature = "sedna")]
                     recoverer.install(|| {
                         let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
-                        resolve_sedna_road(&mut acc, &mut block, &lanes);
+                        resolve_sedna_road(&mut acc, &mut block, &mut lanes);
                     });
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     let decoded = decode_apart(&recoverer, &network, block, &take);
@@ -274,24 +293,29 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
 
 /// Partitions `block.txs` into plain EVM transactions and `0x7e`-prefixed
 /// Sedna bundles, ingests the bundles into `acc` in finalized `(lane, pos)`
-/// order, and appends newly reconstructed EVM payloads back into `block.txs`
-/// so they flow into Axion's standard SIP-6 `Cut::order`.
+/// order, updates `lanes` counts for dropped-tx attribution, and appends newly
+/// reconstructed EVM payloads back into `block.txs` so they flow into Axion's
+/// standard SIP-6 `Cut::order`.
 #[cfg(feature = "sedna")]
 pub fn resolve_sedna_road(
     acc: &mut axion_sedna::Accumulator,
     block: &mut Block,
-    lanes: &[(LaneId, usize)],
+    lanes: &mut Vec<(LaneId, usize)>,
 ) -> axion_sedna::RoadOutcome {
     if !block
         .txs
         .iter()
         .any(|raw| axion_sedna::is_sedna_bundle(raw))
     {
-        return axion_sedna::RoadOutcome::default();
+        return axion_sedna::RoadOutcome {
+            expired: acc.prune_expired(block.height),
+            ..Default::default()
+        };
     }
 
     let mut plain = Vec::with_capacity(block.txs.len());
     let mut bundles: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut plain_counts = vec![0usize; lanes.len()];
 
     let mut lane_cursor = 0usize;
     let mut lane_remaining = lanes.first().map_or(0, |(_, n)| *n);
@@ -314,8 +338,15 @@ pub fn resolve_sedna_road(
         if axion_sedna::is_sedna_bundle(&raw) {
             bundles.push((lane_id, raw));
         } else {
+            if let Some(slot) = plain_counts.get_mut(lane_cursor) {
+                *slot += 1;
+            }
             plain.push(raw);
         }
+    }
+
+    for (entry, count) in lanes.iter_mut().zip(plain_counts) {
+        entry.1 = count;
     }
 
     let refs: Vec<(u32, &[u8])> = bundles
@@ -325,6 +356,9 @@ pub fn resolve_sedna_road(
     let outcome = acc.ingest_road(block.height, &refs);
     for decoded in &outcome.decoded {
         plain.push(decoded.payload.clone());
+    }
+    if !outcome.decoded.is_empty() {
+        lanes.push((LaneId::default(), outcome.decoded.len()));
     }
     block.txs = plain;
     outcome

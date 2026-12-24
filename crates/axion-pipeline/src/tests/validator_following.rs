@@ -38,6 +38,8 @@ async fn decodes_roads_while_fetching_ahead() {
         recoverer(false).unwrap(),
         saved_rows,
         roads_tx,
+        #[cfg(feature = "sedna")]
+        1,
     ));
     for want in 1..=4 {
         let (decoded, _, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())

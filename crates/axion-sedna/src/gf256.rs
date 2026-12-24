@@ -121,11 +121,13 @@ pub fn solve(
                 add_scaled_row(row_b, piv_b, f);
             }
         }
-        for (row_a, row_b) in tail_a.iter_mut().zip(tail_b.iter_mut()) {
-            let f = row_a[col];
-            if f != 0 {
-                add_scaled_row(&mut row_a[col..k], piv_a, f);
-                add_scaled_row(row_b, piv_b, f);
+        if col + 1 < k {
+            for (row_a, row_b) in tail_a.iter_mut().zip(tail_b.iter_mut()) {
+                let f = row_a[col];
+                if f != 0 {
+                    add_scaled_row(&mut row_a[col..k], piv_a, f);
+                    add_scaled_row(row_b, piv_b, f);
+                }
             }
         }
     }

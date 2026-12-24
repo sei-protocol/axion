@@ -74,6 +74,16 @@ impl Accumulator {
             .count()
     }
 
+    /// Drops all pending and closed entries whose `expiry <= height`.
+    ///
+    /// Must be called on every finalized road — including plain roads with no
+    /// Sedna bundles — so expired buffers do not linger in memory.
+    pub fn prune_expired(&mut self, height: u64) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.expiry > height);
+        before - self.entries.len()
+    }
+
     /// Ingests all Sedna bundles from finalized road `height`.
     ///
     /// `bundles` MUST be supplied in deterministic `(lane, intra_block_position)`
@@ -125,7 +135,7 @@ impl Accumulator {
             });
 
             if let EntryState::Pending { pre, symbols, .. } = &mut entry.state {
-                let max_symbols = usize::from(pre.decode_threshold).saturating_add(64);
+                let max_symbols = usize::from(pre.decode_threshold).saturating_add(16);
                 let mut added = false;
                 for (j, y) in b.symbols {
                     if symbols.len() >= max_symbols {
@@ -214,9 +224,7 @@ impl Accumulator {
         }
 
         // Prune expired entries at the end of `height`.
-        let before = self.entries.len();
-        self.entries.retain(|_, e| e.expiry > height);
-        outcome.expired = before - self.entries.len();
+        outcome.expired = self.prune_expired(height);
 
         outcome
     }

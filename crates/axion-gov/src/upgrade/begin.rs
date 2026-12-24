@@ -95,6 +95,9 @@ fn check_early_binary(
         }
     }
     if !plan.is_minor_release() {
+        #[cfg(feature = "zero-downtime-upgrades")]
+        return Ok(failures);
+        #[cfg(not(feature = "zero-downtime-upgrades"))]
         return Err(Halt::UpdatedBeforeTrigger(plan.name));
     }
     Ok(failures)

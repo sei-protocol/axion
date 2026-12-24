@@ -125,6 +125,40 @@ pub struct Epoch {
     pub first_road: u64,
     pub next_road: u64,
     pub members: Vec<Member>,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub protocol_version: u64,
+}
+
+impl Epoch {
+    pub fn new(
+        params: ConsensusParams,
+        index: u64,
+        first_road: u64,
+        next_road: u64,
+        members: Vec<Member>,
+    ) -> Self {
+        Self {
+            params,
+            index,
+            first_road,
+            next_road,
+            members,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            protocol_version: 0,
+        }
+    }
+}
+
+/// Checks Chapter 06 §6.4 dual-path version range: halts when the active epoch's
+/// `protocol_version` exceeds `max`, and never halts solely because `max > active`.
+#[cfg(feature = "zero-downtime-upgrades")]
+pub fn check_protocol_version_range(active: u64, min: u64, max: u64) -> Result<(), EpochError> {
+    if active < min || active > max {
+        return Err(error(format!(
+            "unsupported protocol version {active}: binary supports {min}..={max}"
+        )));
+    }
+    Ok(())
 }
 
 /// The epochs a network fixes at genesis: the road epoch 0 begins at, the
@@ -179,20 +213,8 @@ impl EpochParams {
             .checked_add(self.params.epoch_length)
             .ok_or(error("road out of range"))?;
         Registry::new(vec![
-            Epoch {
-                params: self.params,
-                index: 0,
-                first_road: first,
-                next_road: second,
-                members: members.clone(),
-            },
-            Epoch {
-                params: self.params,
-                index: 1,
-                first_road: second,
-                next_road: third,
-                members,
-            },
+            Epoch::new(self.params, 0, first, second, members.clone()),
+            Epoch::new(self.params, 1, second, third, members),
         ])
     }
 
@@ -266,14 +288,14 @@ impl EpochParams {
             &staked
         };
         let members = committee(&newest.members, weights, index)?;
+        #[allow(unused_mut)]
+        let mut next_epoch = Epoch::new(params, index, first_road, next_road, members);
+        #[cfg(feature = "zero-downtime-upgrades")]
+        {
+            next_epoch.protocol_version = newest.protocol_version;
+        }
         let mut epochs = registry.epochs;
-        epochs.push(Epoch {
-            params,
-            index,
-            first_road,
-            next_road,
-            members,
-        });
+        epochs.push(next_epoch);
         if epochs.len() > KEPT {
             epochs.remove(0);
         }
@@ -296,6 +318,33 @@ impl EpochParams {
         Ok(self
             .after(before, road, || staking_weights(storage))?
             .map(|registry| registry.encode()))
+    }
+
+    /// Like [`Self::row_on`], returning the decoded [`Registry`] before encoding
+    /// so callers can evaluate Chapter 06 closing-road readiness on epoch `E + 2`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn registry_on(
+        &self,
+        view: View<'_>,
+        road: u64,
+        storage: impl FnMut(U256) -> Result<U256, EpochError>,
+    ) -> Result<Option<Registry>, EpochError> {
+        if !self.may_write(road) {
+            return Ok(None);
+        }
+        let before = read(view)?;
+        self.after(before, road, || staking_weights(storage))
+    }
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+impl Registry {
+    /// Updates the newest epoch's `protocol_version` after validating monotonicity.
+    pub fn with_newest_protocol_version(mut self, version: u64) -> Result<Self, EpochError> {
+        if let Some(last) = self.epochs.last_mut() {
+            last.protocol_version = version;
+        }
+        Registry::new(self.epochs)
     }
 }
 
@@ -429,6 +478,15 @@ impl Registry {
                         e.index, prev.index
                     )));
                 }
+                #[cfg(feature = "zero-downtime-upgrades")]
+                if e.protocol_version < prev.protocol_version
+                    || e.protocol_version > prev.protocol_version.saturating_add(1)
+                {
+                    return Err(error(format!(
+                        "epoch {} protocol_version {} invalid after {}",
+                        e.index, e.protocol_version, prev.protocol_version
+                    )));
+                }
             }
         }
         Ok(Self { epochs })
@@ -511,6 +569,10 @@ impl Epoch {
         field_uint(&mut epoch, 3, self.first_road);
         field_uint(&mut epoch, 4, self.next_road);
         field_bytes(&mut epoch, 5, &self.params.encode());
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if self.protocol_version > 0 {
+            field_uint(&mut epoch, 6, self.protocol_version);
+        }
         epoch
     }
 
@@ -524,10 +586,25 @@ impl Epoch {
 }
 
 fn decode_epoch(bytes: &[u8]) -> Result<Epoch, EpochError> {
-    let [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params))] =
-        fields(bytes)?[..]
-    else {
-        return Err(error("epoch registry row is not canonical"));
+    let parsed = fields(bytes)?;
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let (index, committee, first_road, next_road, params) = match parsed[..] {
+        [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params))] => {
+            (index, committee, first_road, next_road, params)
+        }
+        _ => return Err(error("epoch registry row is not canonical")),
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let (index, committee, first_road, next_road, params, protocol_version) = match parsed[..] {
+        [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params))] => {
+            (index, committee, first_road, next_road, params, 0)
+        }
+        [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params)), (6, Value::Uint(pv))]
+            if pv > 0 =>
+        {
+            (index, committee, first_road, next_road, params, pv)
+        }
+        _ => return Err(error("epoch registry row is not canonical")),
     };
     let mut members = Vec::new();
     for member in fields(committee)? {
@@ -536,13 +613,19 @@ fn decode_epoch(bytes: &[u8]) -> Result<Epoch, EpochError> {
         };
         members.push(decode_member(member)?);
     }
-    Ok(Epoch {
+    #[allow(unused_mut)]
+    let mut epoch = Epoch::new(
+        ConsensusParams::decode(params)?,
         index,
         first_road,
         next_road,
         members,
-        params: ConsensusParams::decode(params)?,
-    })
+    );
+    #[cfg(feature = "zero-downtime-upgrades")]
+    {
+        epoch.protocol_version = protocol_version;
+    }
+    Ok(epoch)
 }
 
 fn decode_member(bytes: &[u8]) -> Result<Member, EpochError> {
@@ -878,5 +961,50 @@ mod tests {
         assert!(Registry::decode(&noncanonical).is_err());
         assert!(Registry::decode(&[row.as_slice(), &[0x10, 0x00]].concat()).is_err());
         assert!(Registry::decode(&row[..row.len() - 1]).is_err());
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    #[test]
+    fn protocol_version_encoding_and_monotonicity() {
+        let mut e0 = Epoch::new(
+            ConsensusParams {
+                epoch_length: 100,
+                ..ConsensusParams::default()
+            },
+            0,
+            0,
+            100,
+            vec![Member {
+                key: [0x01; 32],
+                joined: 0,
+                weight: 40,
+            }],
+        );
+        let mut e1 = Epoch::new(e0.params, 1, 100, 200, e0.members.clone());
+        let legacy_row = Registry::new(vec![e0.clone(), e1.clone()])
+            .unwrap()
+            .encode();
+        assert_eq!(Registry::decode(&legacy_row).unwrap().encode(), legacy_row);
+
+        // Encoding field 6 when protocol_version > 0 round-trips and stays monotonic.
+        e0.protocol_version = 1;
+        e1.protocol_version = 2;
+        let v_row = Registry::new(vec![e0.clone(), e1.clone()])
+            .unwrap()
+            .encode();
+        let decoded = Registry::decode(&v_row).unwrap();
+        assert_eq!(decoded.epochs()[0].protocol_version, 1);
+        assert_eq!(decoded.epochs()[1].protocol_version, 2);
+
+        // Step > 1 and decreasing versions are rejected.
+        e1.protocol_version = 3;
+        assert!(Registry::new(vec![e0.clone(), e1.clone()]).is_err());
+        e1.protocol_version = 0;
+        assert!(Registry::new(vec![e0, e1]).is_err());
+
+        // Dual-path version range check (§6.4): max > active is allowed, active > max halts.
+        assert!(check_protocol_version_range(1, 1, 2).is_ok());
+        assert!(check_protocol_version_range(2, 1, 2).is_ok());
+        assert!(check_protocol_version_range(3, 1, 2).is_err());
     }
 }

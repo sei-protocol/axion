@@ -454,7 +454,8 @@ fn plan_on(
         &charged
     };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
-    let (planned, removed) = plan_cut(
+    #[allow(unused_mut)]
+    let (mut planned, removed) = plan_cut(
         engine,
         natives,
         state,
@@ -468,9 +469,20 @@ fn plan_on(
     // Stage writes for the next road to read while this one is being hashed.
     // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
     // `apply` so `legacy_hash` overlaps with the next road's execution.
-    let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let (epochs, staged) = {
+        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+        let epochs = epoch_writes(network, state, block.height, &planned.writes)?;
+        (epochs, staged)
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let (epochs, staged) = {
+        let (epochs, upgrade_clears) = epoch_writes(network, state, block.height, &planned.writes)?;
+        planned.writes.extend(upgrade_clears);
+        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+        (epochs, staged)
+    };
     let misc = misc_writes(network, &block);
-    let epochs = epoch_writes(network, state, block.height, &planned.writes)?;
     let pending = staged
         .and_then(|staged| {
             state.stage_onto(
@@ -584,36 +596,141 @@ fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
 }
 
 /// The new committee depends on staking changes made by this very block.
+#[cfg(not(feature = "zero-downtime-upgrades"))]
 fn epoch_writes(
     network: &Network,
     state: View<'_>,
     height: u64,
     writes: &[Write],
 ) -> Result<Vec<Write>, ExecuteError> {
-    Ok(match &network.epochs {
-        Some(params) => params
-            .row_on(state, height, |slot| {
-                staking_storage_after(state, writes, slot)
-            })
-            .map_err(|e| internal(e.to_string()))?
-            .map(|row| Write {
-                key: EPOCH_KEY.to_vec(),
-                value: Some(row),
-            })
-            .into_iter()
-            .collect(),
-        None => Vec::new(),
-    })
+    let Some(params) = &network.epochs else {
+        return Ok(Vec::new());
+    };
+    Ok(params
+        .row_on(state, height, |slot| {
+            contract_storage_after(
+                state,
+                writes,
+                axion_gov::staking::ADDRESS.into_array(),
+                slot,
+            )
+        })
+        .map_err(|e| internal(e.to_string()))?
+        .map(|row| Write {
+            key: EPOCH_KEY.to_vec(),
+            value: Some(row),
+        })
+        .into_iter()
+        .collect())
 }
 
-/// The staking address's storage `slot` once the block whose EVM writes are
+/// The new committee depends on staking changes made by this very block.
+/// Returns `(epoch_store_writes, evm_upgrade_slot_clears)`.
+#[cfg(feature = "zero-downtime-upgrades")]
+fn epoch_writes(
+    network: &Network,
+    state: View<'_>,
+    height: u64,
+    writes: &[Write],
+) -> Result<(Vec<Write>, Vec<Write>), ExecuteError> {
+    let Some(params) = &network.epochs else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let Some(registry) = params
+        .registry_on(state, height, |slot| {
+            contract_storage_after(
+                state,
+                writes,
+                axion_gov::staking::ADDRESS.into_array(),
+                slot,
+            )
+        })
+        .map_err(|e| internal(e.to_string()))?
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut evm_clears = Vec::new();
+    let registry = if params.closing_epoch(height).is_some() {
+        let upgrade_addr = axion_gov::upgrade::ADDRESS.into_array();
+        let read_u64 = |slot: U256| -> Result<u64, ExecuteError> {
+            contract_storage_after(state, writes, upgrade_addr, slot)
+                .map(|v| v.as_limbs()[0])
+                .map_err(|e| internal(e.to_string()))
+        };
+        let pending = axion_gov::upgrade::PendingProtocolUpgrade {
+            version: read_u64(U256::from(axion_gov::upgrade::SLOT_PENDING_VERSION))?,
+            earliest_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EARLIEST_EPOCH))?,
+            expiry_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EXPIRY_EPOCH))?,
+            min_readiness_bps: read_u64(U256::from(axion_gov::upgrade::SLOT_MIN_READINESS_BPS))?,
+        };
+        let newest = registry
+            .epochs()
+            .last()
+            .ok_or_else(|| internal("empty epoch registry".to_owned()))?;
+        let current_version = newest.protocol_version;
+        let target_epoch = newest.index;
+        let weights: Vec<([u8; 32], u64)> =
+            newest.members.iter().map(|m| (m.key, m.weight)).collect();
+        let mut signal_err: Option<ExecuteError> = None;
+        let outcome = axion_gov::upgrade::evaluate_readiness_pure(
+            current_version,
+            target_epoch,
+            pending,
+            &weights,
+            |key| match read_u64(axion_gov::upgrade::validator_signal_slot(key)) {
+                Ok(v) => v,
+                Err(e) => {
+                    if signal_err.is_none() {
+                        signal_err = Some(e);
+                    }
+                    0
+                }
+            },
+        );
+        if let Some(err) = signal_err {
+            return Err(err);
+        }
+        if outcome.cleared {
+            for slot_num in [
+                axion_gov::upgrade::SLOT_PENDING_VERSION,
+                axion_gov::upgrade::SLOT_EARLIEST_EPOCH,
+                axion_gov::upgrade::SLOT_EXPIRY_EPOCH,
+                axion_gov::upgrade::SLOT_MIN_READINESS_BPS,
+            ] {
+                let slot = U256::from(slot_num).to_be_bytes::<32>();
+                evm_clears.push(Write {
+                    key: storage_key(&upgrade_addr, &slot).to_vec(),
+                    value: None,
+                });
+            }
+        }
+        if outcome.activated {
+            registry
+                .with_newest_protocol_version(outcome.next_version)
+                .map_err(|e| internal(e.to_string()))?
+        } else {
+            registry
+        }
+    } else {
+        registry
+    };
+    Ok((
+        vec![Write {
+            key: EPOCH_KEY.to_vec(),
+            value: Some(registry.encode()),
+        }],
+        evm_clears,
+    ))
+}
+
+/// A contract address's storage `slot` once the block whose EVM writes are
 /// `writes` has executed on `state`.
-fn staking_storage_after(
+fn contract_storage_after(
     state: View<'_>,
     writes: &[Write],
+    address: [u8; 20],
     slot: U256,
 ) -> Result<U256, EpochError> {
-    let address = axion_gov::staking::ADDRESS.into_array();
     let slot = slot.to_be_bytes::<32>();
     let key = storage_key(&address, &slot);
     let value = match writes.iter().rev().find(|w| w.key[..] == key[..]) {

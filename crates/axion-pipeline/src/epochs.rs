@@ -114,13 +114,7 @@ impl Registry {
                         weight: m.weight,
                     })
                     .collect();
-                axion_giga::epochs::Epoch {
-                    params: self.0.params,
-                    index,
-                    first_road,
-                    next_road,
-                    members,
-                }
+                axion_giga::epochs::Epoch::new(self.0.params, index, first_road, next_road, members)
             })
             .collect()
     }

@@ -3,9 +3,13 @@
 
 mod begin;
 mod plan;
+#[cfg(feature = "zero-downtime-upgrades")]
+pub mod protocol;
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "zero-downtime-upgrades")]
+use alloy_primitives::B256;
 use alloy_primitives::U256;
 use axion_engine::{NativeCall, NativeOutcome, NativeState};
 
@@ -13,6 +17,8 @@ use crate::abi::{self, Token};
 
 pub use begin::{begin_block, Halt};
 pub use plan::*;
+#[cfg(feature = "zero-downtime-upgrades")]
+pub use protocol::*;
 
 /// Work an upgrade does at its block, beyond recording that it applied.
 pub type Handler = fn(u64, &mut dyn NativeState) -> Result<(), String>;
@@ -40,18 +46,31 @@ enum Method {
     CurrentPlan,
     AppliedPlan,
     ModuleVersions,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    SignalSupport,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    SupportedVersion,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    PendingProtocolUpgrade,
 }
 
 fn method(input: &[u8]) -> Option<Method> {
     let selector: [u8; 4] = input.get(..4)?.try_into().ok()?;
-    [
+    let candidates: &[(&str, Method)] = &[
         ("currentPlan()", Method::CurrentPlan),
         ("appliedPlan(string)", Method::AppliedPlan),
         ("moduleVersions(string)", Method::ModuleVersions),
-    ]
-    .into_iter()
-    .find(|(signature, _)| abi::selector(signature) == selector)
-    .map(|(_, method)| method)
+        #[cfg(feature = "zero-downtime-upgrades")]
+        ("signalSupport(uint64)", Method::SignalSupport),
+        #[cfg(feature = "zero-downtime-upgrades")]
+        ("supportedVersion(bytes32)", Method::SupportedVersion),
+        #[cfg(feature = "zero-downtime-upgrades")]
+        ("pendingProtocolUpgrade()", Method::PendingProtocolUpgrade),
+    ];
+    candidates
+        .iter()
+        .find(|(signature, _)| abi::selector(signature) == selector)
+        .map(|(_, method)| *method)
 }
 
 pub fn required_gas(input: &[u8]) -> u64 {
@@ -91,6 +110,49 @@ pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome 
             }
             let height = applied(state, &name);
             NativeOutcome::Return(abi::encode(&[Token::Uint(U256::from(height))]).into())
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        (Method::SignalSupport, _) => {
+            if call.read_only {
+                return NativeOutcome::Halt("cannot modify state in staticcall".into());
+            }
+            let at = match abi::word_at(args, 0) {
+                Ok(at) => at,
+                Err(error) => return NativeOutcome::Halt(error),
+            };
+            let word = U256::from_be_slice(&args[at..at + 32]);
+            let Ok(version) = u64::try_from(word) else {
+                return revert("protocol version out of uint64 range");
+            };
+            match protocol::signal_support(state, call.caller, version) {
+                Ok(ok) => NativeOutcome::Return(
+                    abi::encode(&[Token::Uint(U256::from(u64::from(ok)))]).into(),
+                ),
+                Err(reason) => revert(&reason),
+            }
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        (Method::SupportedVersion, _) => {
+            let at = match abi::word_at(args, 0) {
+                Ok(at) => at,
+                Err(error) => return NativeOutcome::Halt(error),
+            };
+            let key = B256::from_slice(&args[at..at + 32]);
+            let version = protocol::supported_version(state, key);
+            NativeOutcome::Return(abi::encode(&[Token::Uint(U256::from(version))]).into())
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        (Method::PendingProtocolUpgrade, _) => {
+            let pending = protocol::pending_protocol_upgrade(state);
+            NativeOutcome::Return(
+                abi::encode(&[
+                    Token::Uint(U256::from(pending.version)),
+                    Token::Uint(U256::from(pending.earliest_epoch)),
+                    Token::Uint(U256::from(pending.expiry_epoch)),
+                    Token::Uint(U256::from(pending.min_readiness_bps)),
+                ])
+                .into(),
+            )
         }
         _ => match current_plan(state) {
             Err(error) => NativeOutcome::Halt(error),

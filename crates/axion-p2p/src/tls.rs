@@ -112,6 +112,62 @@ impl Plane {
             None
         }
     }
+
+    /// Parses a versioned SIP-9 plane ALPN `sei-giga-<plane>/<major>` where `<major> >= 2`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn parse_versioned_alpn(alpn: &[u8]) -> Option<(Self, u32)> {
+        let s = std::str::from_utf8(alpn).ok()?;
+        let rest = s.strip_prefix("sei-giga-")?;
+        let (plane_str, ver_str) = rest.split_once('/')?;
+        if ver_str.is_empty()
+            || (ver_str.len() > 1 && ver_str.starts_with('0'))
+            || !ver_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let major: u32 = ver_str.parse().ok()?;
+        if major < 2 {
+            return None;
+        }
+        let plane = match plane_str {
+            "control" => Self::Control,
+            "bulk" => Self::Bulk,
+            "sync" => Self::Sync,
+            _ => return None,
+        };
+        Some((plane, major))
+    }
+}
+
+/// Negotiates a plane-scoped multi-ALPN offer per specs Chapter 06 §6.5.
+#[cfg(feature = "zero-downtime-upgrades")]
+pub fn negotiate_plane_alpn<'a>(
+    offered: &[&'a [u8]],
+    supported: &[&[u8]],
+) -> std::result::Result<&'a [u8], &'static str> {
+    if offered.is_empty() {
+        return Err("empty offer");
+    }
+    let mut plane = None;
+    for (i, &alpn) in offered.iter().enumerate() {
+        let Some((p, _)) = Plane::parse_versioned_alpn(alpn) else {
+            return Err("invalid alpn");
+        };
+        match plane {
+            None => plane = Some(p),
+            Some(prev) if prev != p => return Err("mixed planes"),
+            _ => {}
+        }
+        if offered[..i].contains(&alpn) {
+            return Err("duplicate alpn");
+        }
+    }
+    for &alpn in offered {
+        if supported.contains(&alpn) {
+            return Ok(alpn);
+        }
+    }
+    Err("no common version")
 }
 
 /// Post-quantum signature algorithm for TLS 1.3 raw public key mTLS.
@@ -793,9 +849,26 @@ fn validate_client_hello_body(mut body: &[u8], alg: SigAlg) -> Result<()> {
                 if !ext_data.is_empty() {
                     return Err(other("malformed ALPN extension"));
                 }
-                let proto = take_vec_u8(&mut list)?;
-                if !list.is_empty() || Plane::from_alpn(proto).is_none() {
-                    return Err(other("ClientHello must offer exactly one SIP-9 plane ALPN"));
+                #[cfg(not(feature = "zero-downtime-upgrades"))]
+                {
+                    let proto = take_vec_u8(&mut list)?;
+                    if !list.is_empty() || Plane::from_alpn(proto).is_none() {
+                        return Err(other("ClientHello must offer exactly one SIP-9 plane ALPN"));
+                    }
+                }
+                #[cfg(feature = "zero-downtime-upgrades")]
+                {
+                    let mut offered = Vec::new();
+                    while !list.is_empty() {
+                        offered.push(take_vec_u8(&mut list)?);
+                    }
+                    let supported = [
+                        Plane::Control.alpn(),
+                        Plane::Bulk.alpn(),
+                        Plane::Sync.alpn(),
+                    ];
+                    negotiate_plane_alpn(&offered, &supported)
+                        .map_err(|why| other(format!("ClientHello ALPN rejected: {why}")))?;
                 }
                 has_alpn = true;
             }
@@ -1294,5 +1367,41 @@ mod tests {
             .await;
         assert!(dialled.is_err());
         assert!(accepted.await.unwrap());
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    #[test]
+    fn plane_scoped_multi_alpn_matches_chapter_06_vectors() {
+        let sup_both: &[&[u8]] = &[b"sei-giga-control/2", b"sei-giga-control/3"];
+        let sup_v2: &[&[u8]] = &[b"sei-giga-control/2"];
+        assert_eq!(
+            negotiate_plane_alpn(&[b"sei-giga-control/3", b"sei-giga-control/2"], sup_both),
+            Ok(b"sei-giga-control/3".as_slice())
+        );
+        assert_eq!(
+            negotiate_plane_alpn(&[b"sei-giga-control/3", b"sei-giga-control/2"], sup_v2),
+            Ok(b"sei-giga-control/2".as_slice())
+        );
+        assert_eq!(
+            negotiate_plane_alpn(
+                &[b"sei-giga-control/3", b"sei-giga-bulk/3"],
+                &[b"sei-giga-control/3", b"sei-giga-bulk/3"],
+            ),
+            Err("mixed planes")
+        );
+        assert_eq!(
+            negotiate_plane_alpn(
+                &[b"sei-giga-sync/2", b"sei-giga-sync/2"],
+                &[b"sei-giga-sync/2"],
+            ),
+            Err("duplicate alpn")
+        );
+        assert_eq!(
+            negotiate_plane_alpn(
+                &[b"sei-giga-bulk/4"],
+                &[b"sei-giga-bulk/2", b"sei-giga-bulk/3"],
+            ),
+            Err("no common version")
+        );
     }
 }

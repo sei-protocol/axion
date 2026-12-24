@@ -1135,12 +1135,12 @@ fn hashed(name: &str, v: &Value) -> Built<(Vec<u8>, ab::Hash)> {
 /// Axion's encoding of the message `name` built from `v`.
 fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
     Ok(match name {
-        "autobahn.Epoch" => Epoch {
-            params: consensus_params(&v["params"])?,
-            index: json_u64(&v["index"])?,
-            first_road: json_u64(&v["first_road"])?,
-            next_road: json_u64(&v["next_road"])?,
-            members: many(&v["committee"], "members", |m| {
+        "autobahn.Epoch" => Epoch::new(
+            consensus_params(&v["params"])?,
+            json_u64(&v["index"])?,
+            json_u64(&v["first_road"])?,
+            json_u64(&v["next_road"])?,
+            many(&v["committee"], "members", |m| {
                 let lane = &m["lane_id"];
                 Ok(Member {
                     key: fixed_hex(&lane["validator"]["ed25519"], "validator")?,
@@ -1148,7 +1148,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
                     weight: json_u64(&m["weight"])?,
                 })
             })?,
-        }
+        )
         .encode(),
         "autobahn.LaneQC" => lane_qc(v)?.encode_to_vec(),
         "autobahn.FullCommitQC" => full_commit_qc(v)?.encode_to_vec(),

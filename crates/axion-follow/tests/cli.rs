@@ -778,11 +778,16 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
             .unwrap();
     }
 
-    // Inspect reports initialized tip and first_history_road == 1.
-    let insp = axion()
-        .args(["--json", "db", "inspect", "--data", data.to_str().unwrap()])
-        .output()
-        .unwrap();
+    // Supplying the directory through --home must not force the node's redb default.
+    let home_db = || {
+        let mut cmd = axion();
+        cmd.env_clear()
+            .arg("--home")
+            .arg(dir.path())
+            .args(["--json", "db"]);
+        cmd
+    };
+    let insp = home_db().arg("inspect").output().unwrap();
     assert!(
         insp.status.success(),
         "{}",
@@ -795,18 +800,7 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
     assert_eq!(doc["first_history_road"], 1);
 
     // Prune keeping the latest 3 roads (8, 9, 10): older roads 1..=7 must be deleted.
-    let prune = axion()
-        .args([
-            "--json",
-            "db",
-            "prune",
-            "--data",
-            data.to_str().unwrap(),
-            "--keep",
-            "3",
-        ])
-        .output()
-        .unwrap();
+    let prune = home_db().args(["prune", "--keep", "3"]).output().unwrap();
     assert!(
         prune.status.success(),
         "{}",
@@ -825,6 +819,21 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
     let adoc: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(adoc["next_road"], 11);
     assert_eq!(adoc["first_history_road"], 8);
+
+    // An explicit backend still takes precedence over auto-detection.
+    write_file(
+        &dir.path().join("axion.toml"),
+        "[storage]\nstore = \"redb\"\n",
+    );
+    let mut configured = home_db();
+    configured.arg("inspect");
+    let wrong = configured.output().unwrap();
+    assert_eq!(wrong.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("no redb store found"));
+    configured.env("AXION_STORE", "changelog");
+    assert!(configured.output().unwrap().status.success());
+    configured.args(["--store", "redb"]);
+    assert_eq!(configured.output().unwrap().status.code(), Some(3));
 
     // Non-existent data dir exits 3.
     let missing = axion()

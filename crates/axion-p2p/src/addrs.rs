@@ -342,6 +342,15 @@ fn validate_host_port(hostname: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Maximum time a kind 9 stream waits for a peer's future epoch to enter the
+/// local Anchor before closing the stream and releasing the worker.
+const FUTURE_EPOCH_WAIT: Duration = Duration::from_secs(60);
+
+/// Reports whether a resolved IP address may be dialed.
+pub fn routable_ip(ip: IpAddr, allow_local: bool) -> bool {
+    allow_local || !is_non_routable_ip(ip)
+}
+
 /// Reports whether `hostname` may be dialed. Rejects `localhost`, loopback,
 /// unspecified, and link-local addresses (including IPv4-mapped IPv6 forms)
 /// unless `allow_local` is set, matching sei-chain's `routableAddr`.
@@ -580,7 +589,9 @@ impl RateLimiter {
             Duration::ZERO
         } else {
             let need = 1.0 - self.tokens;
-            self.tokens = 0.0;
+            // Debit the delayed token so subsequent calls wait a full refill
+            // interval after this caller's scheduled execution time.
+            self.tokens -= 1.0;
             Duration::from_secs_f64(need * refill_secs)
         }
     }
@@ -743,8 +754,12 @@ async fn exchange_epoch(
     epoch_index: u64,
     mut limiter: RateLimiter,
 ) -> Result<()> {
-    // Wait until our local Anchor holds `epoch_index` or has moved past it.
+    // Wait until our local Anchor holds `epoch_index` or has moved past it,
+    // bounded by `FUTURE_EPOCH_WAIT` and releasing the worker immediately if
+    // the peer closes the stream.
     let mut anchor_rx = addrs.subscribe_anchor();
+    let deadline = tokio::time::Instant::now() + FUTURE_EPOCH_WAIT;
+    let mut buffered: Option<Vec<u8>> = None;
     let epoch = loop {
         let current = anchor_rx.borrow_and_update().clone();
         if let Some(ep) = current.epoch(epoch_index) {
@@ -753,13 +768,39 @@ async fn exchange_epoch(
         if current.min_epoch().is_some_and(|min| min > epoch_index) {
             return Ok(());
         }
-        if anchor_rx.changed().await.is_err() {
-            return Ok(());
+        tokio::select! {
+            changed = anchor_rx.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Ok(());
+            }
+            res = stream.recv(), if buffered.is_none() => {
+                match res {
+                    Ok(bytes) => {
+                        if bytes.len() > MAX_ADDR_MSG_BYTES {
+                            return Err(refused("validator addr message exceeds 4 KiB".to_owned()));
+                        }
+                        buffered = Some(bytes);
+                    }
+                    Err(e) if is_stream_closed(&e) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
         }
     };
 
     let sent = Arc::new(Mutex::new(HashMap::<[u8; 32], u64>::new()));
     let members = Arc::new(epoch.members);
+
+    if let Some(bytes) = buffered {
+        limiter.wait().await;
+        let msg = ValidatorAddrMsg::decode(bytes.as_slice())
+            .map_err(|e| refused(format!("validator addr decode: {e}")))?;
+        handle_received_msg(addrs, epoch_index, &members, msg)?;
+    }
 
     let send_fut = send_loop(&stream, addrs, epoch_index, &members, &sent);
     let recv_fut = recv_loop(&stream, addrs, epoch_index, &members, &mut limiter);
@@ -822,6 +863,40 @@ async fn send_loop(
     }
 }
 
+fn handle_received_msg(
+    addrs: &Arc<ValidatorAddrs>,
+    epoch_index: u64,
+    members: &HashSet<[u8; 32]>,
+    msg: ValidatorAddrMsg,
+) -> Result<()> {
+    let ann = msg
+        .announcement
+        .ok_or_else(|| refused("validator addr announcement missing".to_owned()))?;
+    let msg_epoch = msg
+        .epoch
+        .ok_or_else(|| refused("validator addr epoch missing".to_owned()))?;
+    if msg_epoch != epoch_index {
+        return Err(refused(format!(
+            "validator addr epoch {msg_epoch} on stream of epoch {epoch_index}"
+        )));
+    }
+    let signer_bytes = ann
+        .sig
+        .as_ref()
+        .and_then(|s| s.key.as_ref())
+        .and_then(|k| k.ed25519.as_deref())
+        .ok_or_else(|| refused("validator addr signer missing".to_owned()))?;
+    let signer: [u8; 32] = signer_bytes
+        .try_into()
+        .map_err(|_| refused("validator addr signer must be 32 bytes".to_owned()))?;
+    if !members.contains(&signer) {
+        return Err(refused(format!(
+            "validator addr signer is not a member of epoch {epoch_index}"
+        )));
+    }
+    addrs.receive(&ann)
+}
+
 async fn recv_loop(
     stream: &Stream,
     addrs: &Arc<ValidatorAddrs>,
@@ -831,32 +906,7 @@ async fn recv_loop(
 ) -> Result<()> {
     loop {
         let msg = recv_msg(stream, limiter).await?;
-        let ann = msg
-            .announcement
-            .ok_or_else(|| refused("validator addr announcement missing".to_owned()))?;
-        let msg_epoch = msg
-            .epoch
-            .ok_or_else(|| refused("validator addr epoch missing".to_owned()))?;
-        if msg_epoch != epoch_index {
-            return Err(refused(format!(
-                "validator addr epoch {msg_epoch} on stream of epoch {epoch_index}"
-            )));
-        }
-        let signer_bytes = ann
-            .sig
-            .as_ref()
-            .and_then(|s| s.key.as_ref())
-            .and_then(|k| k.ed25519.as_deref())
-            .ok_or_else(|| refused("validator addr signer missing".to_owned()))?;
-        let signer: [u8; 32] = signer_bytes
-            .try_into()
-            .map_err(|_| refused("validator addr signer must be 32 bytes".to_owned()))?;
-        if !members.contains(&signer) {
-            return Err(refused(format!(
-                "validator addr signer is not a member of epoch {epoch_index}"
-            )));
-        }
-        addrs.receive(&ann)?;
+        handle_received_msg(addrs, epoch_index, members, msg)?;
     }
 }
 
@@ -1133,8 +1183,22 @@ mod tests {
         for _ in 0..ADDR_RATE_BURST {
             assert_eq!(rl.take_delay(start), Duration::ZERO);
         }
-        assert!(rl.take_delay(start) > Duration::ZERO);
-        assert_eq!(rl.take_delay(start + ADDR_TOKEN_INTERVAL), Duration::ZERO);
+        // Sustained traffic after burst must advance at 1 msg per refill
+        // interval (100 msgs per 10s), never double-crediting the delay.
+        let mut now = start;
+        let mut admitted = 0u32;
+        while now.duration_since(start) < ADDR_RATE_INTERVAL {
+            let delay = rl.take_delay(now);
+            assert!(delay > Duration::ZERO);
+            now += delay;
+            if now.duration_since(start) <= ADDR_RATE_INTERVAL {
+                admitted += 1;
+            }
+        }
+        assert!(
+            admitted <= MAX_VALIDATORS as u32,
+            "sustained rate admitted {admitted} > {MAX_VALIDATORS} in 10s"
+        );
     }
 
     #[tokio::test]

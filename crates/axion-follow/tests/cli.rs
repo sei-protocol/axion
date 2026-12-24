@@ -1659,6 +1659,8 @@ fn mempool_metrics_and_debug_profile_commands() {
     assert_eq!(mp_doc["txs"], 12);
     assert_eq!(mp_doc["senders"], 4);
     assert_eq!(mp_doc["refused_total"], 2);
+    assert_eq!(mp_doc["rejected_total"], 3);
+    assert_eq!(mp_doc["rejected_by_reason"]["nonce"], 3);
 
     // 2. axion metrics --filter --diff
     let met = axion()
@@ -1709,6 +1711,15 @@ fn mempool_metrics_and_debug_profile_commands() {
         std::fs::read(&out_file).unwrap(),
         b"worker;execute;evm 42\n"
     );
+    let prof_doc: serde_json::Value = serde_json::from_slice(&prof.stdout).unwrap();
+    assert_eq!(prof_doc["format"], "folded");
+
+    // 4. Reject --seconds above server cap (60s) with config exit code 3.
+    let bad_secs = axion()
+        .args(["debug", "profile", "--seconds", "61"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_secs.status.code(), Some(3));
 
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();

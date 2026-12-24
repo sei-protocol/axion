@@ -1366,14 +1366,11 @@ mod tests {
 
     #[test]
     fn wide_fee_cost_uses_256_bit_fee_cap() {
-        let mut wide = tx(21_000, u128::MAX, U256::from(7));
-        wide.wide = Some(Box::new(axion_evm_tx::WideFees {
-            fee_cap: U256::ONE << 128,
-            tip_cap: Some(U256::ONE),
-        }));
+        let raw = alloy_primitives::hex!("02f876830ae3f380019101000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a0b148ebe446041ceff8739d1d99982d723762ca02f37bb55711e548644534fc74a0715ee9103d4129acf0ad9fe2c77a1a79345f443a08973127b44de69d4c71a1f2");
+        let mut wide = axion_evm_tx::decode(&raw).unwrap();
         assert_eq!(
             cost(&wide).unwrap(),
-            U256::from(21_000u64) * (U256::ONE << 128) + U256::from(7)
+            U256::from(21_000u64) * (U256::ONE << 128) + U256::ONE
         );
         #[cfg(feature = "pq")]
         assert_eq!(

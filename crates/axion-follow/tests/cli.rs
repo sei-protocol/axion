@@ -1587,3 +1587,125 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
     assert_eq!(bdoc["match"], false);
     assert_ne!(bdoc["stored_state_hash"], bdoc["recomputed_state_hash"]);
 }
+
+#[test]
+fn mempool_metrics_and_debug_profile_commands() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let scrapes = Arc::new(AtomicU64::new(0));
+    let scrapes_c = Arc::clone(&scrapes);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        if head.starts_with("GET /debug/pprof/profile") {
+                            let body = b"\x1f\x8bFAKEPPROF";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let n = scrapes_c.fetch_add(1, Ordering::Relaxed);
+                            let txs = 100 + n * 50;
+                            let body = format!(
+                                "axion_validator_mempool_txs 12\n\
+                                 axion_validator_mempool_senders 4\n\
+                                 axion_validator_admitted_total {txs}\n\
+                                 axion_refused_total{{reason=\"full\"}} 2\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. axion mempool
+    let mp = axion()
+        .args(["--json", "mempool", "--metrics", &addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        mp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mp.stderr)
+    );
+    let mp_doc: serde_json::Value = serde_json::from_slice(&mp.stdout).unwrap();
+    assert_eq!(mp_doc["txs"], 12);
+    assert_eq!(mp_doc["senders"], 4);
+    assert_eq!(mp_doc["refused_total"], 2);
+
+    // 2. axion metrics --filter --diff
+    let met = axion()
+        .args([
+            "--json",
+            "metrics",
+            "--metrics",
+            &addr.to_string(),
+            "--filter",
+            "admitted",
+            "--diff",
+            "250ms",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        met.status.success(),
+        "{}",
+        String::from_utf8_lossy(&met.stderr)
+    );
+    let met_doc: serde_json::Value = serde_json::from_slice(&met.stdout).unwrap();
+    assert_eq!(met_doc["changed"], 1);
+    assert_eq!(met_doc["deltas"][0]["delta"], 50.0);
+
+    // 3. axion debug profile
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("cpu.pb.gz");
+    let prof = axion()
+        .args([
+            "--json",
+            "debug",
+            "profile",
+            "--metrics",
+            &addr.to_string(),
+            "--seconds",
+            "1",
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prof.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prof.stderr)
+    );
+    assert_eq!(std::fs::read(&out_file).unwrap(), b"\x1f\x8bFAKEPPROF");
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+}

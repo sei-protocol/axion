@@ -108,35 +108,37 @@ impl Votes {
             .collect()
     }
 
-    fn first(&self) -> Option<Id> {
-        let &id = self.waiting.first()?;
-        if id.2.is_some() {
-            if let Some(&view) = self.certified.get(&id.0) {
-                let preferred = (id.0, id.1, Some(view));
-                if self.waiting.contains(&preferred) {
-                    return Some(preferred);
-                }
-            }
+    fn first(&self, next: u64, space: Budget) -> Option<Id> {
+        if space.records == 0 || space.bytes == 0 {
+            return None;
         }
-        Some(id)
+        // Earliest deadline first. Within that road, serve primary votes
+        // across all signers before any alternate view. Keep key order for
+        // ties and skip records too large for the remaining allocation.
+        let mut alternate: Option<Id> = None;
+        for &id in &self.waiting {
+            let (road, _, view) = id;
+            if road >= next || alternate.is_some_and(|a| a.0 != road) {
+                break;
+            }
+            if self.records[&id].len() > space.bytes {
+                continue;
+            }
+            if view.is_none() || view == self.certified.get(&road).copied() {
+                return Some(id);
+            }
+            alternate.get_or_insert(id);
+        }
+        alternate
     }
 
     fn ready(&self, next: u64, space: Budget) -> bool {
-        space.records != 0
-            && self
-                .first()
-                .is_some_and(|id| id.0 < next && self.records[&id].len() <= space.bytes)
+        self.first(next, space).is_some()
     }
 
     fn take(&mut self, next: u64, retain: bool, output: &mut Vec<Vec<u8>>, mut space: Budget) {
-        while let Some(id) = self.first() {
-            if id.0 >= next || space.records == 0 {
-                break;
-            }
+        while let Some(id) = self.first(next, space) {
             let bytes = self.records.get_mut(&id).expect("queued proof");
-            if bytes.len() > space.bytes {
-                break;
-            }
             space.records -= 1;
             space.bytes -= bytes.len();
             output.push(if retain {
@@ -738,6 +740,40 @@ mod tests {
         queue.own.expire(43);
         assert!(queue.own.for_relay(42, key).is_empty());
         assert!(queue.own.certified.is_empty());
+    }
+
+    #[test]
+    fn reward_relay_serves_primary_votes_across_signers_before_alternate_views() {
+        let mut queue = Queue::default();
+        let successor = [0; 32];
+        for signer in 1..=64 {
+            for view in [None, Some(1), Some(5), Some(9)] {
+                queue
+                    .enqueue_verified(
+                        successor,
+                        (42, [signer; 32], view),
+                        vec![signer, view.unwrap_or_default() as u8],
+                        view.map(|_| 5),
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(queue.relay.waiting.len(), MAX_WAITING_RELAY);
+        queue.reserve_for(successor, 43..43);
+        for first in (1..=64).step_by(4) {
+            let expected: Vec<_> = (first..first + 4)
+                .flat_map(|signer| [vec![signer, 0], vec![signer, 5]])
+                .collect();
+            assert_eq!(queue.pack(43, Budget::FULL), expected);
+        }
+        // An older alternate still has an earlier deadline than a fresh app.
+        queue
+            .enqueue_relay((43, [99; 32], None), vec![99, 0])
+            .unwrap();
+        assert!(queue
+            .pack(44, Budget::FULL)
+            .iter()
+            .all(|record| matches!(record[1], 1 | 9)));
     }
 
     #[test]

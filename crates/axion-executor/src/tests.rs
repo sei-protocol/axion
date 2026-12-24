@@ -1025,6 +1025,28 @@ fn wide_fees_and_balances_execute_identically_across_all_engines() {
         effective_gas_price(&higher_decoded, U256::from(10)),
         (U256::ONE << 129) + U256::from(10)
     );
+
+    // 8. Wide Legacy (type 0), EIP-2930 (type 1), and EIP-7702 (type 4) all execute identically
+    // across all four engines.
+    let typed_sender = hex!("307d7813c5a74191a951d82a6f2ee8c0f93d796a");
+    let wide_legacy = hex!("f873809101000000000000000000000000000000008252089400000000000000000000000000000000000000a101808315c80aa08481938205c6298abf1033beff410f5d00a84b88de8e2d3c1f5ca0fc86437d33a047ff7532168bdba24a2997ee3279a39f5e055b5d9958d1ea728ea60ab3df4146");
+    let wide_eip2930 = hex!("01f8ae830ae3f3809101000000000000000000000000000000008265909400000000000000000000000000000000000000a10180f838f79400000000000000000000000000000000000000a1e1a0000000000000000000000000000000000000000000000000000000000000000180a00dea5a83762b46462a04967e115e8a4fef7addf541619591e47bf0f4beea27c7a02d5ddbc97ec2f65783c0e40293b73c8aed725ac6046c11a03a6b80eeb38d5b4c");
+    let wide_eip7702 = hex!("04f90110830ae3f3806491010000000000000000000000000000000082ea609400000000000000000000000000000000000000a10180f838f79400000000000000000000000000000000000000a1e1a00000000000000000000000000000000000000000000000000000000000000001f85ff85d830ae3f39400000000000000000000000000000000000000a18080a042876fdbc6fca218a4b265365ed769a710910233c03504f80acee46344157602a01dc917609152715ea87dc597d032cfa5b30960ccb1b88e1a9d79556556fd7bd380a0247dc28a0fd33bfd96de652398ff858c30eb93e4c4476624df7aa8a79c910c34a0063daed23d034200a1fc733578c9f9b89b39b5515bd4d67603b0a78c07499274");
+
+    let plan = run(typed_sender, huge_balance, U256::from(10), &wide_legacy);
+    assert_eq!(plan.receipts.len(), 1);
+    assert_eq!(plan.receipts[0].effective_gas_price, U256::ONE << 128);
+    assert_eq!(plan.gas_used, 21_000);
+
+    let plan = run(typed_sender, huge_balance, U256::from(10), &wide_eip2930);
+    assert_eq!(plan.receipts.len(), 1);
+    assert_eq!(plan.receipts[0].effective_gas_price, U256::ONE << 128);
+    assert_eq!(plan.gas_used, 25_300);
+
+    let plan = run(typed_sender, huge_balance, U256::from(10), &wide_eip7702);
+    assert_eq!(plan.receipts.len(), 1);
+    assert_eq!(plan.receipts[0].effective_gas_price, U256::from(110));
+    assert!(plan.receipts[0].status);
 }
 
 #[test]

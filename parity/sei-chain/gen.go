@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/holiman/uint256"
 )
 
 const chainID = 713715
@@ -149,6 +150,21 @@ func wideCases() []tcase {
 		}
 	}
 
+	authKey, err := crypto.ToECDSA(crypto.Keccak256([]byte("parity/wide/authority")))
+	if err != nil {
+		panic(err)
+	}
+	auth, err := ethtypes.SignSetCode(authKey, ethtypes.SetCodeAuthorization{
+		ChainID: *uint256.NewInt(chainID),
+		Address: recipient,
+		Nonce:   0,
+	})
+	if err != nil {
+		panic(err)
+	}
+	legacyCost := new(big.Int).Add(new(big.Int).Mul(big.NewInt(21_000), feeCap128), big.NewInt(1))
+	alCost := new(big.Int).Add(new(big.Int).Mul(big.NewInt(26_000), feeCap128), big.NewInt(1))
+
 	return []tcase{
 		// gas_limit * u128::MAX > 2^128 with balance > 2^128: Revm and Evm2 must agree with sei-chain.
 		mkCase("wide/gas_times_u128_max", 2, big.NewInt(10), hugeBalance, false,
@@ -200,6 +216,34 @@ func wideCases() []tcase {
 			sign(&ethtypes.DynamicFeeTx{
 				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: feeCap130, GasFeeCap: feeCap128,
 				Gas: 21_000, To: &recipient, Value: big.NewInt(1),
+			}),
+		),
+		// Wide EIP-7702 (type 4): fee_cap = 2^128, tip = 100, valid authorization delegates authority -> recipient.
+		mkCase("wide/eip7702_fee_cap_above_128", 9, big.NewInt(10), hugeBalance, false,
+			sign(&ethtypes.SetCodeTx{
+				ChainID:    uint256.NewInt(chainID),
+				Nonce:      0,
+				GasTipCap:  uint256.NewInt(100),
+				GasFeeCap:  uint256.MustFromBig(feeCap128),
+				Gas:        60_000,
+				To:         recipient,
+				Value:      uint256.NewInt(1),
+				AccessList: ethtypes.AccessList{{Address: recipient, StorageKeys: []common.Hash{common.HexToHash("0x01")}}},
+				AuthList:   []ethtypes.SetCodeAuthorization{auth},
+			}),
+		),
+		// Wide legacy (type 0): gas_price = 2^128, 1 wei short of upfront cost is rejected.
+		mkCase("wide/legacy_cost_one_wei_short", 10, big.NewInt(10), new(big.Int).Sub(legacyCost, big.NewInt(1)), false,
+			sign(&ethtypes.LegacyTx{
+				Nonce: 0, GasPrice: feeCap128, Gas: 21_000, To: &recipient, Value: big.NewInt(1),
+			}),
+		),
+		// Wide EIP-2930 (type 1): gas_price = 2^128 with access list, 1 wei short of upfront cost is rejected.
+		mkCase("wide/eip2930_cost_one_wei_short", 11, big.NewInt(10), new(big.Int).Sub(alCost, big.NewInt(1)), false,
+			sign(&ethtypes.AccessListTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasPrice: feeCap128, Gas: 26_000,
+				To: &recipient, Value: big.NewInt(1),
+				AccessList: ethtypes.AccessList{{Address: recipient, StorageKeys: []common.Hash{common.HexToHash("0x01")}}},
 			}),
 		),
 	}

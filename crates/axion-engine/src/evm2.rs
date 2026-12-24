@@ -14,9 +14,10 @@ use evm2::{
         access_list_counts, effective_gas_price as evm2_effective_gas_price, eip1559, eip2930,
         eip4844, eip7702, execute_initial_frame, finalize_gas, halted_initial_frame,
         initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
-        validate_block_gas_limit, validate_create_initcode, validate_gas_price,
-        validate_priority_fee, validate_sender_and_bump_nonce, validate_tx_gas_limit_cap,
-        warm_access_list, warm_base_accounts, LazyTxEip7702, PreparedTx, TxEnvelope,
+        validate_block_gas_limit, validate_chain_id, validate_create_initcode,
+        validate_execution_gas_limit_cap, validate_gas_price, validate_priority_fee,
+        validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
+        warm_base_accounts, LazyTxEip7702, PreparedTx, TxEnvelope,
     },
     evm::{
         handler::{GasSettlement, TxHandlerHooks},
@@ -1041,6 +1042,8 @@ struct WidePrepared {
 
 struct WideTx<'a> {
     caller: Address,
+    chain_id: Option<u64>,
+    allow_missing_chain_id: bool,
     nonce: u64,
     gas_limit: u64,
     to: TxKind,
@@ -1058,6 +1061,7 @@ fn prepare_wide<H: TxHandlerHooks<BaseEvmTypes>>(
     tip_cap: Option<U256>,
 ) -> HandlerResult<WidePrepared> {
     let version = host.version();
+    validate_chain_id(version, tx.chain_id, tx.allow_missing_chain_id)?;
     let gas_price = match tip_cap {
         Some(tip) => {
             validate_priority_fee(version, fee_cap, tip)?;
@@ -1107,6 +1111,7 @@ fn prepare_wide<H: TxHandlerHooks<BaseEvmTypes>>(
             got: tx.gas_limit,
         });
     }
+    validate_execution_gas_limit_cap(host.version(), tx.gas_limit, intrinsic, floor_gas)?;
     let max_upfront = U256::from(tx.gas_limit)
         .checked_mul(fee_cap)
         .and_then(|gas_cost| gas_cost.checked_add(tx.value))
@@ -1192,6 +1197,8 @@ fn prepare_legacy<H: TxHandlerHooks<BaseEvmTypes>>(
         req.envelope,
         WideTx {
             caller,
+            chain_id: tx.chain_id,
+            allow_missing_chain_id: true,
             nonce: tx.nonce,
             gas_limit: tx.gas_limit,
             to: tx.to,
@@ -1220,6 +1227,8 @@ fn execute_legacy<H: TxHandlerHooks<BaseEvmTypes>>(
                 req.envelope,
                 WideTx {
                     caller,
+                    chain_id: tx.chain_id,
+                    allow_missing_chain_id: true,
                     nonce: tx.nonce,
                     gas_limit: tx.gas_limit,
                     to: tx.to,
@@ -1247,6 +1256,8 @@ fn prepare_eip2930<H: TxHandlerHooks<BaseEvmTypes>>(
         req.envelope,
         WideTx {
             caller,
+            chain_id: Some(tx.chain_id),
+            allow_missing_chain_id: false,
             nonce: tx.nonce,
             gas_limit: tx.gas_limit,
             to: tx.to,
@@ -1275,6 +1286,8 @@ fn execute_eip2930<H: TxHandlerHooks<BaseEvmTypes>>(
                 req.envelope,
                 WideTx {
                     caller,
+                    chain_id: Some(tx.chain_id),
+                    allow_missing_chain_id: false,
                     nonce: tx.nonce,
                     gas_limit: tx.gas_limit,
                     to: tx.to,
@@ -1302,6 +1315,8 @@ fn prepare_eip1559<H: TxHandlerHooks<BaseEvmTypes>>(
         req.envelope,
         WideTx {
             caller,
+            chain_id: Some(tx.chain_id),
+            allow_missing_chain_id: false,
             nonce: tx.nonce,
             gas_limit: tx.gas_limit,
             to: tx.to,
@@ -1330,6 +1345,8 @@ fn execute_eip1559<H: TxHandlerHooks<BaseEvmTypes>>(
                 req.envelope,
                 WideTx {
                     caller,
+                    chain_id: Some(tx.chain_id),
+                    allow_missing_chain_id: false,
                     nonce: tx.nonce,
                     gas_limit: tx.gas_limit,
                     to: tx.to,
@@ -1361,6 +1378,8 @@ fn prepare_eip7702<H: TxHandlerHooks<BaseEvmTypes>>(
         req.envelope,
         WideTx {
             caller,
+            chain_id: Some(tx.chain_id),
+            allow_missing_chain_id: false,
             nonce: tx.nonce,
             gas_limit: tx.gas_limit,
             to: tx.to.into(),

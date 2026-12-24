@@ -43,12 +43,20 @@ impl Hooks {
     pub(crate) fn before_delegation_created(
         &mut self,
         state: &mut dyn NativeState,
+        height: u64,
+        delegator: Address,
         op: Address,
     ) -> Result<(), String> {
         if !self.active(state) {
             return Ok(());
         }
         let mut s = DistributionStore::new(state);
+        if s.settlement_offset().is_some() {
+            return self.record(
+                "BeforeDelegationCreated",
+                s.before_change(height, op, delegator, false),
+            );
+        }
         let result = s
             .validator_stake(op)
             .and_then(|v| s.increment_validator_period(op, v.tokens));
@@ -65,8 +73,14 @@ impl Hooks {
         if !self.active(state) {
             return Ok(());
         }
-        let result =
-            DistributionStore::new(state).withdraw_delegation_rewards(height, op, delegator);
+        let mut s = DistributionStore::new(state);
+        if s.settlement_offset().is_some() {
+            return self.record(
+                "BeforeDelegationSharesModified",
+                s.before_change(height, op, delegator, true),
+            );
+        }
+        let result = s.withdraw_delegation_rewards(height, op, delegator);
         self.record("BeforeDelegationSharesModified", result.map(|_| ()))
     }
 

@@ -24,6 +24,8 @@ const MINT: u64 = 11;
 const EPOCH_TIPS: u64 = 13;
 const FEE_ACCOUNTING: u64 = 14;
 const COLLECTED_FEES_V1: U256 = U256::from_be_bytes(*b"axion.distribution.track_fees.v1");
+// The low eight bytes encode the zero-based settlement offset.
+const DEFERRED_V1: U256 = U256::from_be_bytes(*b"axion.deferred.rewards.1\0\0\0\0\0\0\0\0");
 
 // A slash event has eight reserved slots following its two data slots.
 const SLASH_EVENT_SLOTS: u64 = 10;
@@ -129,7 +131,17 @@ impl<'s> DistributionStore<'s> {
     // Keep the format marker separate from the counter, which can be zero,
     // and from the epoch word, whose spare bytes belong to legacy allocs.
     pub(crate) fn tracks_collected_fees(&mut self) -> bool {
-        self.s.u256(slot(FEE_ACCOUNTING)) == COLLECTED_FEES_V1
+        self.s.u256(slot(FEE_ACCOUNTING)) == COLLECTED_FEES_V1 || self.settlement_offset().is_some()
+    }
+
+    pub(crate) fn settlement_offset(&mut self) -> Option<u64> {
+        let tag = self.s.u256(slot(FEE_ACCOUNTING));
+        (tag & !U256::from(u64::MAX) == DEFERRED_V1).then(|| tag.wrapping_to())
+    }
+
+    pub(super) fn set_settlement_offset(&mut self, n: u64) {
+        self.s
+            .set_u256(slot(FEE_ACCOUNTING), DEFERRED_V1 | U256::from(n));
     }
 
     pub(super) fn start_fee_tracking(&mut self, dao: Address) {

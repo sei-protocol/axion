@@ -13,7 +13,7 @@ use crate::staking::{
 const ERR_REFERENCE_COUNT: &str = "historical rewards reference count out of range";
 const ERR_FRACTION: &str = "rate or fraction outside zero to one";
 
-fn reward_ratio(rewards: U256, tokens: U256) -> Wide {
+pub(super) fn reward_ratio(rewards: U256, tokens: U256) -> Wide {
     Wide::from(rewards) * Wide::from(ONE) / Wide::from(tokens)
 }
 
@@ -197,7 +197,7 @@ impl DistributionStore<'_> {
     fn delegation_rewards(
         &mut self,
         val: Address,
-        info: StartingInfo,
+        (info, skip): (StartingInfo, U256),
         ending_period: u64,
         ending_ratio: Wide,
         height: u64,
@@ -205,6 +205,17 @@ impl DistributionStore<'_> {
     ) -> Result<Wide, String> {
         let mut rewards = Wide::ZERO;
         let (mut period, mut stake) = (info.previous_period, info.stake);
+        // A changed position receives this single delayed increment on
+        // its old exposure. Exclude it from the new stake's first segment.
+        let adjusted_start = |start: U256, p| {
+            start
+                .checked_add(if p == info.previous_period {
+                    skip
+                } else {
+                    U256::ZERO
+                })
+                .ok_or("starting reward ratio overflow")
+        };
         let count = self.slash_event_count(val)?;
         for i in self.first_slash_event_at(val, count, info.height)..count {
             if self.s.state.failed() {
@@ -221,7 +232,7 @@ impl DistributionStore<'_> {
             let end = self
                 .historical_rewards(val, event.validator_period)
                 .cumulative_reward_ratio;
-            rewards += rewards_between(start, Wide::from(end), stake)?;
+            rewards += rewards_between(adjusted_start(start, period)?, Wide::from(end), stake)?;
             let retained = ONE
                 .checked_sub(event.fraction)
                 .ok_or_else(|| format!("{ERR_FRACTION}: -{}", event.fraction - ONE))?;
@@ -235,7 +246,12 @@ impl DistributionStore<'_> {
         }
         // Rounding slashes and converting the current shares can differ.
         let start = self.historical_rewards(val, period).cumulative_reward_ratio;
-        Ok(rewards + rewards_between(start, ending_ratio, stake.min(current_stake))?)
+        Ok(rewards
+            + rewards_between(
+                adjusted_start(start, period)?,
+                ending_ratio,
+                stake.min(current_stake),
+            )?)
     }
 
     fn position(
@@ -261,6 +277,16 @@ impl DistributionStore<'_> {
         val: Address,
         delegator: Address,
     ) -> Result<U256, String> {
+        self.live_rewards(height, val, delegator, None)
+    }
+
+    pub(super) fn live_rewards(
+        &mut self,
+        height: u64,
+        val: Address,
+        delegator: Address,
+        skip: Option<U256>,
+    ) -> Result<U256, String> {
         let (info, tokens, current_stake) = self.position(val, delegator)?;
         let cur = self.open_period(val)?;
         let mut ratio = if tokens.is_zero() {
@@ -272,9 +298,18 @@ impl DistributionStore<'_> {
             self.historical_rewards(val, cur.period - 1)
                 .cumulative_reward_ratio,
         );
-        Ok(self
-            .delegation_rewards(val, info, cur.period, ratio, height, current_stake)?
-            .wrapping_to())
+        let owed = self.delegation_rewards(
+            val,
+            (info, skip.unwrap_or_default()),
+            cur.period,
+            ratio,
+            height,
+            current_stake,
+        )?;
+        if skip.is_some() {
+            return self.backed_rewards(val, owed);
+        }
+        Ok(owed.wrapping_to())
     }
 
     /// Pay and forget a delegation's start. A continuing delegation is
@@ -285,20 +320,52 @@ impl DistributionStore<'_> {
         val: Address,
         delegator: Address,
     ) -> Result<U256, String> {
+        self.withdraw_live(height, val, delegator, None)
+    }
+
+    pub(super) fn withdraw_live(
+        &mut self,
+        height: u64,
+        val: Address,
+        delegator: Address,
+        skip: Option<U256>,
+    ) -> Result<U256, String> {
         let (info, tokens, current_stake) = self.position(val, delegator)?;
         let period = self.increment_validator_period(val, tokens)?;
         let ratio = self.historical_rewards(val, period).cumulative_reward_ratio;
-        let owed =
-            self.delegation_rewards(val, info, period, Wide::from(ratio), height, current_stake)?;
-        let paid = owed
-            .min(Wide::from(self.outstanding_rewards(val)))
-            .to::<U256>();
+        let owed = self.delegation_rewards(
+            val,
+            (info, skip.unwrap_or_default()),
+            period,
+            Wide::from(ratio),
+            height,
+            current_stake,
+        )?;
+        let paid = if skip.is_some() {
+            self.backed_rewards(val, owed)?
+        } else {
+            owed.min(Wide::from(self.outstanding_rewards(val)))
+                .to::<U256>()
+        };
         self.take_outstanding(val, paid)?;
         let payee = self.withdraw_address(delegator);
         self.transfer(escrow(), payee, paid)?;
         self.decrement_reference_count(val, info.previous_period)?;
         self.delete_starting_info(val, delegator);
         Ok(paid)
+    }
+
+    // Deferred claims have separate backing. A shortfall must never
+    // consume commission, pay a partial claim or discard a checkpoint.
+    fn backed_rewards(&mut self, val: Address, owed: Wide) -> Result<U256, String> {
+        let available = self
+            .outstanding_rewards(val)
+            .checked_sub(self.accumulated_commission(val))
+            .ok_or("commission exceeds outstanding rewards")?;
+        if owed > Wide::from(available) {
+            return Err("unfunded delegation rewards".into());
+        }
+        Ok(owed.to())
     }
 
     pub(super) fn withdraw_validator_commission(&mut self, val: Address) -> Result<U256, String> {
@@ -338,7 +405,7 @@ impl DistributionStore<'_> {
         Ok(())
     }
 
-    fn take_outstanding(&mut self, val: Address, amount: U256) -> Result<(), String> {
+    pub(super) fn take_outstanding(&mut self, val: Address, amount: U256) -> Result<(), String> {
         let held = self.outstanding_rewards(val);
         let left = held.checked_sub(amount).ok_or_else(||
             format!("outstanding rewards are less than what is taken from them: {val} holds {held}, taking {amount}"))?;

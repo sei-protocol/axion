@@ -274,6 +274,8 @@ struct RawDistribution {
     dao_address: String,
     #[serde(default)]
     track_collected_fees: bool,
+    #[serde(default)]
+    settlement_offset: Option<u64>,
     #[serde(default = "withdraw_enabled")]
     withdraw_addr_enabled: bool,
     #[serde(default)]
@@ -315,7 +317,7 @@ fn release_amount(s: &str) -> Result<U256, String> {
 }
 
 impl RawDistribution {
-    fn validate(self) -> Result<distribution::Genesis, String> {
+    fn validate(self, epoch_length: u64) -> Result<distribution::Genesis, String> {
         fn nanos(s: &str) -> Result<u64, String> {
             let t = parse_rfc3339(s)?;
             let ns = i128::from(t.seconds) * 1_000_000_000 + i128::from(t.nanos);
@@ -323,6 +325,9 @@ impl RawDistribution {
                 return Err(format!("{s} is outside 1970 to 2262"));
             }
             Ok(ns as u64)
+        }
+        if self.settlement_offset.is_some_and(|n| n >= epoch_length) {
+            return Err("settlement_offset must be less than epoch.epoch_length".into());
         }
         let mut release_schedule = Vec::new();
         for (i, p) in self.token_release_schedule.into_iter().enumerate() {
@@ -335,6 +340,7 @@ impl RawDistribution {
         }
         let genesis = distribution::Genesis {
             track_collected_fees: self.track_collected_fees,
+            settlement_offset: self.settlement_offset,
             params: params::Distribution {
                 dao_address: parse_address(&self.dao_address)
                     .map_err(|e| format!("dao_address: {e}"))?,
@@ -616,7 +622,7 @@ impl Genesis {
         }
         let evm_distribution = raw
             .evm_distribution
-            .map(RawDistribution::validate)
+            .map(|d| d.validate(epoch.epoch_length))
             .transpose()
             .map_err(|e| format!("evm_distribution: {e}"))?;
 
@@ -813,6 +819,10 @@ impl Genesis {
             if d.track_collected_fees {
                 put_str(&mut h, "track_collected_fees");
             }
+            if let Some(offset) = d.settlement_offset {
+                put_str(&mut h, "settlement_offset");
+                h.update(offset.to_be_bytes());
+            }
         }
         h.finalize().into()
     }
@@ -984,6 +994,9 @@ fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
         let d = value
             .as_object()
             .ok_or("evm_distribution must be a JSON object")?;
+        if d.get("settlement_offset").is_some_and(|v| !v.is_u64()) {
+            return Err("evm_distribution.settlement_offset must be a nonnegative integer".into());
+        }
         if let Some(schedule) = d.get("token_release_schedule") {
             let periods = schedule
                 .as_array()
@@ -1435,6 +1448,41 @@ mod tests {
                 "{field} = {bad}"
             );
         }
+    }
+
+    #[test]
+    fn deferred_settlement_requires_tracking_and_a_road_in_the_next_epoch() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        doc["epoch"]["epoch_length"] = json!(3);
+        doc["evm_distribution"] = json!({
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "settlement_offset": 0
+        });
+        let parse = |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap());
+        assert!(parse(&doc).unwrap_err().contains("track_collected_fees"));
+        doc["evm_distribution"]["track_collected_fees"] = json!(true);
+        let first = parse(&doc).unwrap();
+        let gov = first.build_governance("", vec![], false).unwrap().unwrap();
+        assert_eq!(gov.distribution.unwrap().settlement_offset, Some(0));
+        doc["evm_distribution"]["settlement_offset"] = json!(2);
+        assert_ne!(first.hash(), parse(&doc).unwrap().hash());
+        for bad in [
+            json!(3),
+            json!(u64::MAX),
+            json!(-1),
+            json!(null),
+            json!("0"),
+            json!(0.5),
+        ] {
+            doc["evm_distribution"]["settlement_offset"] = bad;
+            assert!(parse(&doc).unwrap_err().contains("settlement_offset"));
+        }
+        doc["evm_distribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("settlement_offset");
+        assert_ne!(first.hash(), parse(&doc).unwrap().hash());
     }
 
     #[test]

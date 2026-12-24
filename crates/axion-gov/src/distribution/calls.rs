@@ -158,6 +158,14 @@ pub fn required_gas(input: &[u8]) -> u64 {
 
 /// Runs a distribution call in the caller's normal EVM snapshot.
 pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+    run_with_settlement(call, state, false)
+}
+
+pub(crate) fn run_with_settlement(
+    call: &NativeCall<'_>,
+    state: &mut dyn NativeState,
+    deferred: bool,
+) -> NativeOutcome {
     use NativeOutcome::{Halt, Return, Revert};
     if call.delegate_call || call.call_code {
         return Halt("cannot delegatecall distribution".into());
@@ -186,7 +194,7 @@ pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome 
     if let Err(reason) = m.check(&args) {
         return Revert(abi::revert(&reason).into());
     }
-    match dispatch(m, call, &mut DistributionStore::new(state), &args) {
+    match dispatch(m, call, &mut DistributionStore::new(state), &args, deferred) {
         Ok(output) => Return(output.into()),
         Err(e) => Halt(e),
     }
@@ -197,15 +205,22 @@ fn dispatch(
     call: &NativeCall<'_>,
     st: &mut DistributionStore<'_>,
     args: &[Address],
+    deferred: bool,
 ) -> Result<Vec<u8>, String> {
     let height = call.env.number;
     let caller = call.caller;
     match method {
-        Method::Rewards => return rewards(st, height, args[0]),
+        Method::Rewards => return rewards(st, height, args[0], deferred),
+        Method::DelegationRewards if deferred => {
+            return Ok(st.claimable(height, args[1], args[0])?.to_be_bytes_vec());
+        }
         Method::DelegationRewards => {
             return Ok(st
                 .pending_rewards(height, args[1], args[0])?
                 .to_be_bytes_vec());
+        }
+        Method::Outstanding if deferred => {
+            return Ok(st.total_outstanding(args[0])?.to_be_bytes_vec())
         }
         Method::Outstanding => return Ok(st.outstanding_rewards(args[0]).to_be_bytes_vec()),
         Method::Commission => return Ok(st.accumulated_commission(args[0]).to_be_bytes_vec()),
@@ -228,6 +243,7 @@ fn dispatch(
                 FEE_COLLECTOR,
             ]
             .contains(&payee)
+                || (deferred && payee == super::pending_escrow())
             {
                 return Err(format!("withdraw address may not receive rewards: {payee}"));
             }
@@ -245,8 +261,13 @@ fn dispatch(
         }
         Method::WithdrawOne | Method::WithdrawMany => {
             for &validator in args {
-                let paid = st.withdraw_delegation_rewards(height, validator, caller)?;
-                st.initialize_delegation(height, validator, caller)?;
+                let paid = if deferred {
+                    st.withdraw_claim(height, validator, caller, true)?
+                } else {
+                    let amount = st.withdraw_delegation_rewards(height, validator, caller)?;
+                    st.initialize_delegation(height, validator, caller)?;
+                    amount
+                };
                 emit(
                     st,
                     call,
@@ -275,11 +296,20 @@ fn rewards(
     st: &mut DistributionStore<'_>,
     height: u64,
     delegator: Address,
+    deferred: bool,
 ) -> Result<Vec<u8>, String> {
     let mut total = U256::ZERO;
     let mut entries = Vec::new();
-    for validator in staking::delegator_validators(st.s.state, delegator) {
-        let owed = st.pending_rewards(height, validator, delegator)?;
+    let mut validators = staking::delegator_validators(st.s.state, delegator);
+    if deferred {
+        st.add_exited(delegator, &mut validators);
+    }
+    for validator in validators {
+        let owed = if deferred {
+            st.claimable(height, validator, delegator)?
+        } else {
+            st.pending_rewards(height, validator, delegator)?
+        };
         entries.push(Token::Tuple(vec![
             Token::Uint(validator.into_word().into()),
             Token::Uint(owed),

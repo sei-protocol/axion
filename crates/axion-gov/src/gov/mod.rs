@@ -239,7 +239,16 @@ pub fn run(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
 ) -> NativeOutcome {
-    match dispatch(electorate, call, state) {
+    run_with_settlement(electorate, call, state, false)
+}
+
+pub(crate) fn run_with_settlement(
+    electorate: &Electorate,
+    call: &NativeCall<'_>,
+    state: &mut dyn NativeState,
+    deferred: bool,
+) -> NativeOutcome {
+    match dispatch(electorate, call, state, deferred) {
         Ok(out) => NativeOutcome::Return(out.into()),
         Err(Stop::Halt(message)) => NativeOutcome::Halt(message),
         Err(Stop::Revert(message)) => NativeOutcome::Revert(abi::revert(&message).into()),
@@ -265,6 +274,7 @@ fn dispatch(
     electorate: &Electorate,
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
+    deferred: bool,
 ) -> Res<Vec<u8>> {
     if !params::has_gov(state) {
         return Err(halt("gov starts after the first block"));
@@ -358,7 +368,12 @@ fn dispatch(
             let (title, description, is_expedited, changes) =
                 decode::<(sol_data::Bytes, sol_data::Bytes, Bool, Array<ParamChange>)>(args)?;
             content::check_text(&title, &description).map_err(revert)?;
-            params::check_changes(&content::changes(&changes)).map_err(revert)?;
+            let params = content::changes(&changes);
+            if deferred {
+                params::check_deferred_changes(&params).map_err(revert)?;
+            } else {
+                params::check_changes(&params).map_err(revert)?;
+            }
             submit(
                 &ctx,
                 &mut g,

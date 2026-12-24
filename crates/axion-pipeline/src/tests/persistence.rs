@@ -222,6 +222,7 @@ fn resuming_requires_the_same_fee_accounting() {
     };
     let mut d = distribution::Genesis {
         track_collected_fees: false,
+        settlement_offset: None,
         params: params::Distribution {
             dao_address: Address::repeat_byte(7),
             withdraw_addr_enabled: true,
@@ -243,6 +244,12 @@ fn resuming_requires_the_same_fee_accounting() {
     let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
     store.check_committee(&followed(&d), false).unwrap();
     assert!(store.check_committee(&legacy, false).is_err());
+    let mut deferred = d.clone();
+    deferred.settlement_offset = Some(0);
+    let first = followed(&deferred);
+    assert!(store.check_committee(&first, false).is_err());
+    deferred.settlement_offset = Some(1);
+    assert_ne!(followed(&deferred), first);
     let mut changed = d.clone();
     changed.params.dao_address = Address::repeat_byte(8);
     assert_ne!(followed(&changed), tracked);

@@ -448,3 +448,117 @@ fn collected_fees_require_canonical_context_and_checked_totals() {
     assert_eq!(state.balance(escrow()), U256::from(100));
     assert_eq!(state.balance(DAO), U256::from(21));
 }
+
+fn deferred_committee() -> (MemState, staking::Genesis, Env) {
+    let mut state = committee();
+    let validators = [(A, 19), (B, 11)].map(|(operator, tenths)| {
+        let tokens = ONE / U256::from(10) * U256::from(tenths);
+        let mut st = StakingStore::new(&mut state);
+        let mut v = st.validator(operator).unwrap();
+        v.tokens = tokens;
+        v.delegator_shares = tokens * ONE;
+        st.set_validator(operator, &v);
+        staking::GenesisValidator {
+            operator,
+            consensus_pubkey: operator.into_word(),
+            self_delegation: tokens,
+            min_self_delegation: ONE,
+        }
+    });
+    let genesis = staking::Genesis {
+        params: staking::default_params(),
+        validators: validators.into(),
+    };
+    StakingStore::new(&mut state).set_commission(
+        A,
+        &Commission {
+            rate: ONE / U256::from(2),
+            ..Default::default()
+        },
+    );
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(1);
+    let mut env = closing(0, 8);
+    st.begin_deferred(&env, &genesis, 1).unwrap();
+    params::apply(
+        &mut state,
+        &[params::Change {
+            subspace: b"distribution".to_vec(),
+            key: b"daoaddress".to_vec(),
+            value: PAYEE.into_word().to_vec(),
+        }],
+    )
+    .unwrap();
+    state.add_balance(FEE_COLLECTOR, U256::from(139));
+    end_block_collected(&mut state, &env, fees(50, 39)).unwrap();
+    // Scheduled release 80 + 20 tips. At close the DAO has no dust yet.
+    assert_eq!(state.balance(super::pending_escrow()), U256::from(100));
+    assert_eq!(state.balance(DAO), U256::from(119));
+    assert_eq!(state.balance(escrow()), U256::ZERO);
+    let mut staking = StakingStore::new(&mut state);
+    staking.set_commission(A, &Commission::default());
+    let mut v = staking.validator(A).unwrap();
+    v.tokens = ONE * U256::from(5);
+    staking.set_validator(A, &v);
+    env.epoch = Some(1);
+    env.number += 1;
+    env.closing_epoch = None;
+    DistributionStore::new(&mut state)
+        .begin_deferred(&env, &genesis, 1)
+        .unwrap();
+    state.add_balance(FEE_COLLECTOR, U256::from(9));
+    end_block_collected(&mut state, &env, fees(2, 5)).unwrap();
+    env.number += 1;
+    (state, genesis, env)
+}
+
+#[test]
+fn pending_pool_uses_source_wei_commission_and_dao_once() {
+    let (mut state, genesis, env) = deferred_committee();
+    let mut st = DistributionStore::new(&mut state);
+    assert_eq!(st.outstanding_rewards(A), U256::ZERO);
+    assert_eq!(st.outstanding_rewards(B), U256::ZERO);
+    st.begin_deferred(&env, &genesis, 1).unwrap();
+    // 1.9 and 1.1 SEI, not their integer powers or new balances.
+    assert_eq!(st.outstanding_rewards(A), U256::from(63));
+    assert_eq!(st.outstanding_rewards(B), U256::from(36));
+    assert_eq!(st.accumulated_commission(A), U256::from(31));
+    assert_eq!(st.payment_cursor(), 1);
+    assert_eq!(st.epoch_tips(), U256::from(5));
+    assert_eq!(state.balance(super::pending_escrow()), U256::ZERO);
+    assert_eq!(state.balance(escrow()), U256::from(99));
+    assert_eq!(state.balance(DAO), U256::from(120));
+    assert_eq!(state.balance(PAYEE), U256::from(4));
+    assert_eq!(state.balance(FEE_COLLECTOR), U256::from(5));
+    let before = state.clone();
+    DistributionStore::new(&mut state)
+        .begin_deferred(&env, &genesis, 1)
+        .unwrap();
+    assert_eq!(state.storage, before.storage);
+    assert_eq!(state.balances, before.balances);
+}
+
+#[test]
+fn settlement_failure_rolls_back_credits_and_cannot_skip_the_deadline() {
+    let (original, genesis, env) = deferred_committee();
+    for fault in 0..4 {
+        let mut state = original.clone();
+        let mut road = env;
+        match fault {
+            0 => DistributionStore::new(&mut state).delete_current_rewards(B),
+            1 => assert!(state.sub_balance(super::pending_escrow(), U256::ONE)),
+            2 => state.add_balance(escrow(), U256::MAX),
+            _ => road.number += 1,
+        }
+        let before = state.clone();
+        assert!(DistributionStore::new(&mut state)
+            .begin_deferred(&road, &genesis, 1)
+            .is_err());
+        assert_eq!(state.storage, before.storage);
+        assert_eq!(state.balances, before.balances);
+        assert!(end_block_collected(&mut state, &closing(1, 9), fees(0, 0)).is_err());
+        assert_eq!(state.storage, before.storage);
+        assert_eq!(state.balances, before.balances);
+    }
+}

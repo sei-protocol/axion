@@ -114,8 +114,12 @@ impl Natives for Governance {
     }
 
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+        let deferred = self
+            .distribution
+            .as_ref()
+            .is_some_and(|d| d.settlement_offset.is_some());
         match call.address {
-            gov::ADDRESS => gov::run(&self.electorate, call, state),
+            gov::ADDRESS => gov::run_with_settlement(&self.electorate, call, state, deferred),
             params::ADDRESS if !params::has_gov(state) => {
                 NativeOutcome::Halt("params start after the first block".into())
             }
@@ -127,7 +131,9 @@ impl Natives for Governance {
                 self.validator_creation_disabled,
                 self.distribution.is_some(),
             ),
-            distribution::ADDRESS if self.distribution.is_some() => distribution::run(call, state),
+            distribution::ADDRESS if self.distribution.is_some() => {
+                distribution::run_with_settlement(call, state, deferred)
+            }
             _ => NativeOutcome::Halt("unknown governance contract".into()),
         }
     }
@@ -148,8 +154,9 @@ impl Natives for Governance {
             }
             // An imported snapshot may have been produced under different
             // rules even when the local store was just created.
-            if distribution::storage::DistributionStore::new(state).tracks_collected_fees()
-                != genesis.track_collected_fees
+            let mut store = distribution::storage::DistributionStore::new(state);
+            if store.tracks_collected_fees() != genesis.track_collected_fees
+                || store.settlement_offset() != genesis.settlement_offset
             {
                 return Err("distribution fee tracking differs from genesis".into());
             }
@@ -162,6 +169,10 @@ impl Natives for Governance {
                     genesis,
                     self.distribution.is_some(),
                 )?;
+            }
+            if let Some(offset) = self.distribution.as_ref().and_then(|d| d.settlement_offset) {
+                distribution::storage::DistributionStore::new(state)
+                    .begin_deferred(env, genesis, offset)?;
             }
         }
         Ok(())

@@ -61,17 +61,21 @@ pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (512 * KB, 20));
 pub const CONSENSUS: Rpc = rpc(6, 10, (3 * MB, 1), (KB, 1));
 pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (800 * KB, 20));
 pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (2 * MB, 1));
+pub const STREAM_VALIDATOR_ADDRS: Rpc = rpc(9, 2, (4 * KB, 64), (4 * KB, 64));
 
 /// The stream kinds that carry live validator lane blocks, which travel on
 /// the bulk connection where a peer has one.
 pub const BULK_KINDS: [Kind; 1] = [STREAM_LANE_PROPOSALS.kind];
 
-/// The stream kinds that carry road catch-up for followers and lagging
-/// peers, which travel on the sync connection where a peer has one.
-/// Kind 9 (`STREAM_VALIDATOR_ADDRS` in SIP-9) is reserved on Sync.
-pub const SYNC_KINDS: [Kind; 3] = [STREAM_FULL_COMMIT_QCS.kind, GET_BLOCK.kind, 9];
+/// The stream kinds that carry road catch-up and validator address streams,
+/// which travel on the sync connection where a peer has one.
+pub const SYNC_KINDS: [Kind; 3] = [
+    STREAM_FULL_COMMIT_QCS.kind,
+    GET_BLOCK.kind,
+    STREAM_VALIDATOR_ADDRS.kind,
+];
 
-const ALL: [Rpc; 9] = [
+const ALL: [Rpc; 10] = [
     PING,
     STREAM_LANE_PROPOSALS,
     STREAM_LANE_VOTES,
@@ -81,6 +85,7 @@ const ALL: [Rpc; 9] = [
     CONSENSUS,
     STREAM_FULL_COMMIT_QCS,
     GET_BLOCK,
+    STREAM_VALIDATOR_ADDRS,
 ];
 
 /// The name of each RPC in `ALL`, in the same order.
@@ -94,6 +99,7 @@ const NAMES: [&str; ALL.len()] = [
     "consensus",
     "full_commit_qcs",
     "get_block",
+    "validator_addrs",
 ];
 
 /// The name of the RPC whose stream kind is `kind`, or `other`.

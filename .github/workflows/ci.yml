@@ -16,6 +16,9 @@ jobs:
           - name: check
             features: ''
             lint: ''
+          - name: check-sedna
+            features: '--features sedna'
+            lint: '--features sedna'
           - name: check-pq
             features: '--features pq'
             lint: '--all-features'
@@ -104,6 +107,7 @@ jobs:
         run: cargo test --workspace --doc ${{ matrix.features }}
 
       - name: Run conformance
+        if: matrix.name != 'check-sedna'
         run: scripts/conformance.sh ${{ matrix.features }}
 
   check-pq-adapter:

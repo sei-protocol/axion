@@ -498,6 +498,20 @@ struct Load<'a> {
     mix: Mix,
 }
 
+impl Load<'_> {
+    fn kept_path(&self, first: u64, n: usize) -> Option<String> {
+        let prefix = self.kept?;
+        let rate = self.rate;
+        // Extending a step can add transactions to a maker's last signed
+        // batch. Without batching, the shorter step is always a prefix.
+        Some(if self.mix.maker_share > 0 && self.mix.batch_ms > 0 {
+            format!("{prefix}-{first}-{n}-{rate}-{}s.txs", self.secs)
+        } else {
+            format!("{prefix}-{first}-{n}-{rate}.txs")
+        })
+    }
+}
+
 /// Who sends a step's transactions.
 #[derive(Clone, Copy)]
 struct Mix {
@@ -801,8 +815,8 @@ async fn step(
         rate,
         secs,
         max_fee,
-        kept,
         mix,
+        ..
     } = load;
     let senders_from = accounts.start;
     let senders: Vec<Account> = accounts
@@ -879,7 +893,7 @@ async fn step(
     // A fresh network takes the transactions an earlier one of the same
     // accounts took, so those kept from it are not signed again: an
     // SLH-DSA signature takes a core half a second.
-    let kept = kept.map(|prefix| format!("{prefix}-{senders_from}-{n}-{rate}.txs"));
+    let kept = load.kept_path(senders_from, n);
     let mut signed = kept.as_deref().map_or_else(Vec::new, read_kept);
     signed.truncate(units.len());
     let fresh: Vec<Vec<u8>> = units[signed.len()..].par_iter().map(sign).collect();
@@ -1114,6 +1128,34 @@ async fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_batched_maker_steps_need_a_duration_in_the_cache_key() {
+        let path = |secs, maker_share, batch_ms| {
+            Load {
+                rate: 2,
+                secs,
+                max_fee: 1,
+                kept: Some("cache"),
+                mix: Mix {
+                    maker_share,
+                    maker_rate: 2,
+                    batch_ms,
+                },
+            }
+            .kept_path(1, 2)
+            .unwrap()
+        };
+        // At two transactions per second, the first 1.5s window holds
+        // two transactions in a one-second step and three in a longer one.
+        let legacy = "cache-1-2-2.txs";
+        assert_ne!(path(1, 100, 1500), path(2, 100, 1500));
+        assert_ne!(path(1, 100, 1500), legacy);
+        for secs in [1, 2] {
+            assert_eq!(path(secs, 100, 0), legacy);
+            assert_eq!(path(secs, 0, 1500), legacy);
+        }
+    }
 
     #[test]
     fn watcher_drains_available_blocks_even_after_the_cutoff() {

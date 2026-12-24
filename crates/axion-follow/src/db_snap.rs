@@ -294,6 +294,12 @@ fn resolve_existing_backend(
     }
     let has_redb = data.join("state.redb").is_file();
     let has_changelog = data.join("state").is_dir();
+    if has_redb && has_changelog {
+        return Err(CliErr::config(format!(
+            "Both state.redb and state/ exist in {}. Use --data to select a directory with one store.",
+            data.display()
+        )));
+    }
     match explicit {
         Some(StoreBackend::Redb) => {
             if !has_redb {
@@ -313,18 +319,12 @@ fn resolve_existing_backend(
             }
             Ok((Backend::Changelog, "changelog"))
         }
-        None => match (has_redb, has_changelog) {
-            (true, false) => Ok((Backend::Redb, "redb")),
-            (false, true) => Ok((Backend::Changelog, "changelog")),
-            (true, true) => Err(CliErr::config(format!(
-                "{}: both redb and changelog stores present; pass --store",
-                data.display()
-            ))),
-            (false, false) => Err(CliErr::config(format!(
-                "{}: no axion store found (missing state/ or state.redb)",
-                data.display()
-            ))),
-        },
+        None if has_redb => Ok((Backend::Redb, "redb")),
+        None if has_changelog => Ok((Backend::Changelog, "changelog")),
+        None => Err(CliErr::config(format!(
+            "{}: no axion store found (missing state/ or state.redb)",
+            data.display()
+        ))),
     }
 }
 

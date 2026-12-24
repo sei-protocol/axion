@@ -1304,6 +1304,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-sednaload"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "axion-sedna",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "jsonrpsee",
+ "k256 0.13.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "axion-slh"
 version = "0.1.0"
 dependencies = [

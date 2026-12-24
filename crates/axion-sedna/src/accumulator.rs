@@ -1,6 +1,7 @@
 //! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
 
 use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 pub(crate) const MAX_REPAIR_ROWS: usize = 16;
 
@@ -34,6 +35,17 @@ pub struct DecodedPayload {
     pub height: u64,
     pub payload: Vec<u8>,
     pub gas_limit: u64,
+    /// PIVOT-K pivotal prefix counts (`I*`, first `K = decode_threshold`
+    /// distinct symbols in deterministic resolution order), sorted by lane.
+    /// This includes temporary rows used to complete a decode at capacity.
+    /// Extra rows needed to resolve a rank-deficient prefix do not change `I*`.
+    pub pivotal_shares: Vec<(LaneKey, u16)>,
+    /// Provisional PIVOT-K allocations (`shares * (bounty / K)`) sorted by lane
+    /// (arXiv:2603.17614v1 §5). The remainder `bounty % K` stays unallocated.
+    /// Empty when `bounty < K`. The sender declares the bounty and the accumulator
+    /// reserves no funds. Settlement must verify funding before crediting lanes
+    /// (`TODO(sedna-fees)`).
+    pub pivotal_payouts: Vec<(LaneKey, u64)>,
 }
 
 /// Summary of ingesting all Sedna bundles from one finalized road block.
@@ -62,14 +74,11 @@ enum EntryState {
         commitment: [u8; 32],
         /// First verified symbol per index `j` in `(height, lane, position)` order.
         symbols: BTreeMap<u32, Vec<u8>>,
-        /// Insertion order of retained symbol indices, addressing `sym/<tx_id>/<slot>`.
-        symbol_order: Vec<u32>,
+        /// Insertion order of retained `(index, first_lane)` pairs, addressing
+        /// `sym/<tx_id>/<slot>` and identifying the PIVOT-K decoding prefix `I*`.
+        symbol_order: Vec<(u32, LaneKey)>,
         /// Number of `sym/<tx_id>/<slot>` rows already committed in checkpoint state.
         persisted_slots: u16,
-        // TODO(sedna-phase2-pivot-k): Record the first `κ` distinct bundles
-        // (proposer lane + bundle bytes) that form the decoding prefix so
-        // PIVOT-K can split the pivotal bounty evenly among them
-        // (arXiv:2603.17614v1 §5).
     },
     /// Already decoded (or failed commitment check) and kept until `expiry` so
     /// late/duplicate bundles cannot re-trigger execution.
@@ -78,6 +87,13 @@ enum EntryState {
 
 // Finalized height, completion number on this lane, original road position.
 type Ready = (u64, u32, u32);
+
+/// A verified bundle that can complete an entry without storing its symbol rows.
+struct Finishing {
+    ready: Ready,
+    lane: LaneKey,
+    rows: Vec<(u32, Vec<u8>)>,
+}
 
 struct Entry {
     ready_since: Option<Ready>,
@@ -89,7 +105,43 @@ fn max_rows(pre: &PreHeader) -> usize {
 }
 
 fn row_bytes(pre: &PreHeader) -> usize {
-    usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD
+    usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD + std::mem::size_of::<LaneKey>()
+}
+
+struct PivotK {
+    shares: Vec<(LaneKey, u16)>,
+    payouts: Vec<(LaneKey, u64)>,
+}
+
+/// Computes the deterministic PIVOT-K pivotal prefix `I*` (first `K` distinct
+/// symbols in resolution order) and uniform `B / K` per-symbol bounty split
+/// across the lanes that first contributed them (arXiv:2603.17614v1 §5).
+fn compute_pivot_k(
+    pre: &PreHeader,
+    symbol_order: &[(u32, LaneKey)],
+    finishing: Option<&Finishing>,
+) -> PivotK {
+    let k = usize::from(pre.decode_threshold);
+    let mut counts: BTreeMap<LaneKey, u16> = BTreeMap::new();
+    // Scratch rows were deduplicated against retained rows at admission.
+    let retained = symbol_order.iter().map(|&(_, lane)| lane);
+    let scratch = finishing
+        .into_iter()
+        .flat_map(|b| std::iter::repeat_n(b.lane, b.rows.len()));
+    for lane in retained.chain(scratch).take(k) {
+        *counts.entry(lane).or_insert(0) += 1;
+    }
+    let per_symbol = pre.bounty / k as u64;
+    let shares: Vec<(LaneKey, u16)> = counts.iter().map(|(&l, &c)| (l, c)).collect();
+    let payouts: Vec<(LaneKey, u64)> = if per_symbol == 0 {
+        Vec::new()
+    } else {
+        counts
+            .into_iter()
+            .map(|(l, c)| (l, u64::from(c).saturating_mul(per_symbol)))
+            .collect()
+    };
+    PivotK { shares, payouts }
 }
 
 impl Entry {
@@ -132,6 +184,38 @@ struct ExpiryBucket {
 impl ExpiryBucket {
     fn fits(&self, additional_rows: usize) -> bool {
         self.ids.len() + self.symbols + additional_rows <= MAX_EXPIRY_ROWS
+    }
+}
+
+// Bound parallel work for a single deposit independently of the road size.
+const VERIFY_WINDOW: usize = 16;
+
+/// Check a contiguous window only when the payer can afford every position
+/// in it, including repeats. Settle the window before deciding whether the
+/// next position fits. Failed checks release their reservation. A position
+/// that still cannot fit is skipped, since a cheaper one may follow it.
+fn verify_payer(
+    mut positions: &[(usize, &FeeQuote)],
+    mut verify_window: impl FnMut(&[(usize, &FeeQuote)]) -> u128,
+) {
+    let mut spent = 0u128;
+    while !positions.is_empty() {
+        let mut reserved = spent;
+        let mut len = 0;
+        for (_, payment) in positions.iter().take(VERIFY_WINDOW) {
+            if payment.amount > payment.balance.saturating_sub(reserved) {
+                break;
+            }
+            reserved += payment.amount;
+            len += 1;
+        }
+        if len == 0 {
+            positions = &positions[1..];
+            continue;
+        }
+        let (window, rest) = positions.split_at(len);
+        spent += verify_window(window);
+        positions = rest;
     }
 }
 
@@ -263,14 +347,54 @@ impl Accumulator {
                 _ => *item = None,
             }
         }
-        candidates.par_iter_mut().for_each(|item| {
-            if item
-                .as_ref()
-                .is_some_and(|(b, _)| b.verify_signatures().is_err())
-            {
-                *item = None;
+        // A payer's positions must stay in finalized order, including repeats.
+        // Different payers are independent. Free codec/replay inputs can also
+        // run in parallel without serializing on the default payer.
+        let mut by_payer = HashMap::<_, Vec<_>>::new();
+        for &index in &order {
+            if let Some((_, payment)) = &candidates[index] {
+                if payment.amount > 0 {
+                    by_payer
+                        .entry(payment.payer)
+                        .or_default()
+                        .push((index, payment));
+                }
+            }
+        }
+        let verified: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
+        let verify = |index: usize| {
+            *verified[index].get_or_init(|| {
+                candidates[index]
+                    .as_ref()
+                    .is_some_and(|(b, _)| b.verify_signatures().is_ok())
+            })
+        };
+        candidates.par_iter().enumerate().for_each(|(index, item)| {
+            if item.as_ref().is_some_and(|(_, p)| p.amount == 0) {
+                verify(index);
             }
         });
+        by_payer.into_par_iter().for_each(|(_, positions)| {
+            verify_payer(&positions, |window| {
+                let charge = |&(index, payment): &(usize, &FeeQuote)| {
+                    if verify(index) {
+                        payment.amount
+                    } else {
+                        0
+                    }
+                };
+                if let [one] = window {
+                    charge(one)
+                } else {
+                    window.par_iter().map(charge).sum()
+                }
+            });
+        });
+        for (item, result) in candidates.iter_mut().zip(verified) {
+            if result.into_inner() != Some(true) {
+                *item = None;
+            }
+        }
         self.dirty.clear();
         self.dirty_symbols.clear();
         self.deleted_slots.clear();
@@ -354,7 +478,14 @@ impl Accumulator {
                 if can_finish && raw_len <= scratch_left {
                     scratch_left -= raw_len;
                     let ready = priority();
-                    finishing.insert(b.tx_id, (ready, incoming));
+                    finishing.insert(
+                        b.tx_id,
+                        Finishing {
+                            ready,
+                            lane: b.lane,
+                            rows: incoming,
+                        },
+                    );
                     self.deferred.insert((ready, b.tx_id));
                 } else {
                     outcome.dropped_capacity += 1;
@@ -387,7 +518,7 @@ impl Accumulator {
                 unreachable!("closed entries skipped above");
             };
             for (j, y) in incoming {
-                symbol_order.push(j);
+                symbol_order.push((j, b.lane));
                 symbols.insert(j, y);
             }
             self.dirty.insert(b.tx_id);
@@ -413,7 +544,7 @@ impl Accumulator {
             let Some(remaining) = gas.checked_sub(pre.gas_limit) else {
                 continue;
             };
-            let rows = symbols.len() + finishing.get(&tx_id).map_or(0, |(_, rows)| rows.len());
+            let rows = symbols.len() + finishing.get(&tx_id).map_or(0, |b| b.rows.len());
             let ops = pre.decode_ops(rows);
             // Only deliberately tiny test budgets allow an oversized first solve.
             if ops > left && !budgeted.is_empty() {
@@ -423,8 +554,8 @@ impl Accumulator {
             left = left.saturating_sub(ops);
             budgeted.push(tx_id);
         }
-        for (&tx_id, (ready, _)) in &finishing {
-            self.deferred.remove(&(*ready, tx_id));
+        for (&tx_id, bundle) in &finishing {
+            self.deferred.remove(&(bundle.ready, tx_id));
         }
         for &tx_id in &budgeted {
             if finishing.contains_key(&tx_id) {
@@ -460,8 +591,8 @@ impl Accumulator {
                 let msg_len = SIGMA_LEN + pre.payload_len as usize;
                 let mut pairs: Vec<(u32, &[u8])> =
                     symbols.iter().map(|(&j, y)| (j, y.as_slice())).collect();
-                if let Some((_, extra)) = finishing.get(&tx_id) {
-                    pairs.extend(extra.iter().map(|(j, y)| (*j, y.as_slice())));
+                if let Some(extra) = finishing.get(&tx_id) {
+                    pairs.extend(extra.rows.iter().map(|(j, y)| (*j, y.as_slice())));
                     pairs.sort_unstable_by_key(|&(j, _)| j);
                 }
                 let res = match codec::decode(
@@ -492,14 +623,20 @@ impl Accumulator {
             };
             match res {
                 DecodeOutcome::Verified(payload) => {
-                    let EntryState::Pending { pre, .. } = &entry.state else {
+                    let EntryState::Pending {
+                        pre, symbol_order, ..
+                    } = &entry.state
+                    else {
                         unreachable!("only pending entries are decoded");
                     };
+                    let pivot = compute_pivot_k(pre, symbol_order, finishing.get(&tx_id));
                     outcome.decoded.push(DecodedPayload {
                         gas_limit: pre.gas_limit,
                         tx_id,
                         height,
                         payload,
+                        pivotal_shares: pivot.shares,
+                        pivotal_payouts: pivot.payouts,
                     });
                 }
                 DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {}
@@ -608,6 +745,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 5,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 128,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -664,6 +802,7 @@ mod tests {
                 expiry: 10,
                 fee_per_byte: 1,
                 gas_limit: 21_000,
+                bounty: 0,
                 symbol_len: 128,
                 decode_threshold: 5,
                 symbols_per_lane: 2,
@@ -705,5 +844,245 @@ mod tests {
         assert_eq!(updates.len(), 7); // 1 closed metadata row + 6 deleted symbol rows.
         assert_eq!(updates[0].value, Some(vec![0]));
         assert!(updates[1..].iter().all(|c| c.value.is_none()));
+    }
+
+    #[test]
+    fn pivot_k_pays_only_first_k_symbols_and_survives_restore() {
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let lanes: [LaneKey; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let payload = vec![0x5a; 320];
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 7,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 600,
+            symbol_len: 64,
+            decode_threshold: 6,
+            symbols_per_lane: 2,
+            lanes: &lanes,
+            sigma: [8u8; SIGMA_LEN],
+        };
+        let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
+
+        // Road 1: lanes[0] (2 syms) and lanes[1] (2 syms) arrive -> 4 < K=6.
+        let mut acc = Accumulator::new(0);
+        acc.ingest_road(1, &[(lanes[0], &raw[0]), (lanes[1], &raw[1])]);
+        let stored: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        let mut restored = Accumulator::restore(0, 2, |k| Ok(stored.get(k).cloned())).unwrap();
+
+        // Road 2: lanes[2] (2 syms, completes K=6) and lanes[3] (2 redundant tail syms).
+        let out = restored.ingest_road(2, &[(lanes[2], &raw[2]), (lanes[3], &raw[3])]);
+        assert_eq!(out.decoded.len(), 1);
+        let dec = &out.decoded[0];
+        assert_eq!(dec.tx_id, tx_id);
+        // Only the first K=6 symbols (lanes 0, 1, 2) are pivotal; lane 3 is redundant tail.
+        assert_eq!(
+            dec.pivotal_shares,
+            vec![(lanes[0], 2), (lanes[1], 2), (lanes[2], 2)]
+        );
+        assert_eq!(
+            dec.pivotal_payouts,
+            vec![(lanes[0], 200), (lanes[1], 200), (lanes[2], 200)]
+        );
+    }
+
+    #[test]
+    fn pivot_k_splits_partial_bundle_and_truncates_remainder() {
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let lanes: [LaneKey; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let payload = vec![0x33; 256];
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 9,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 53,
+            symbol_len: 64,
+            decode_threshold: 5,
+            symbols_per_lane: 2,
+            lanes: &lanes,
+            sigma: [4u8; SIGMA_LEN],
+        };
+        let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
+
+        let mut acc = Accumulator::new(0);
+        // 3 bundles x 2 symbols = 6 symbols; K=5 cuts through lane 2's bundle (2, 2, 1).
+        let input = [
+            (lanes[0], raw[0].as_slice()),
+            (lanes[1], raw[1].as_slice()),
+            (lanes[2], raw[2].as_slice()),
+        ];
+        let out = acc.ingest_road(1, &input);
+        assert_eq!(out.decoded.len(), 1);
+        let dec = &out.decoded[0];
+        assert_eq!(
+            dec.pivotal_shares,
+            vec![(lanes[0], 2), (lanes[1], 2), (lanes[2], 1)]
+        );
+        // 53 / 5 = 10 per symbol (remainder 3 unallocated).
+        assert_eq!(
+            dec.pivotal_payouts,
+            vec![(lanes[0], 20), (lanes[1], 20), (lanes[2], 10)]
+        );
+
+        // Only the first of the two scratch rows belongs to the pivotal prefix.
+        let mut capped = Accumulator::new(0);
+        capped.capacity.free_symbol_bytes = 4 * row_bytes(&bundles[0].header.pre);
+        assert_eq!(capped.ingest_road(1, &input), out);
+        assert_eq!(capped.take_changes(), acc.take_changes());
+    }
+
+    #[test]
+    fn payer_verification_scans_once_across_failures_and_skips_unfunded_work() {
+        let quote = FeeQuote {
+            payer: [1; 20],
+            amount: 10,
+            balance: 10,
+        };
+        let positions: Vec<_> = (0..2048).map(|index| (index, &quote)).collect();
+        let mut checks = 0;
+        verify_payer(&positions, |window| {
+            assert_eq!(window.len(), 1);
+            assert_eq!(window[0].0, checks);
+            checks += 1;
+            if checks == 1024 {
+                quote.amount
+            } else {
+                0
+            }
+        });
+        assert_eq!(checks, 1024);
+    }
+
+    #[test]
+    fn failed_windows_preserve_the_first_funded_position() {
+        let quote = FeeQuote {
+            payer: [1; 20],
+            amount: 1,
+            balance: VERIFY_WINDOW as u128 + 2,
+        };
+        let positions: Vec<_> = (0..4 * VERIFY_WINDOW).map(|i| (i, &quote)).collect();
+        let mut windows = Vec::new();
+        verify_payer(&positions, |window| {
+            windows.push((window[0].0, window.len()));
+            // The first window fails. Every later position is valid.
+            if window[0].0 == 0 {
+                0
+            } else {
+                window.len() as u128
+            }
+        });
+        assert_eq!(
+            windows,
+            [
+                (0, VERIFY_WINDOW),
+                (VERIFY_WINDOW, VERIFY_WINDOW),
+                (2 * VERIFY_WINDOW, 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn payer_verification_counts_repeats_and_keeps_affordable_suffix() {
+        let small = FeeQuote {
+            payer: [1; 20],
+            amount: 3,
+            balance: 9,
+        };
+        let large = FeeQuote { amount: 5, ..small };
+        let mut funded = Vec::new();
+        verify_payer(
+            &[(0, &small), (0, &small), (1, &large), (2, &small)],
+            |window| {
+                funded.extend(window.iter().map(|&(index, _)| index));
+                window.iter().map(|(_, p)| p.amount).sum()
+            },
+        );
+        assert_eq!(funded, [0, 0, 2]);
+    }
+
+    #[test]
+    fn deposit_verification_bounds_valid_flood_without_displacing_after_invalid_sig() {
+        let sk = SigningKey::from_bytes(&[29u8; 32]);
+        let lanes: [LaneKey; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let params = SendParams {
+            variant: Variant::Mds,
+            nonce: 1,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 0,
+            symbol_len: 64,
+            decode_threshold: 2,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [6u8; SIGMA_LEN],
+        };
+        let (_, bundles) = build_bundles(&sk, &params, &[0x11; 64]).unwrap();
+        let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
+
+        // Balance covers only 1 inclusion: later distinct bundles sharing the
+        // deposit are not included (and skipped after wave 1 exhausts balance).
+        let mut acc = Accumulator::new(1);
+        let out = acc
+            .ingest_paid_road(
+                1,
+                &[
+                    (lanes[0], &raw[0]),
+                    (lanes[1], &raw[1]),
+                    (lanes[2], &raw[2]),
+                    (lanes[3], &raw[3]),
+                ],
+                u64::MAX,
+                |_| {
+                    Ok(Some(FeeQuote {
+                        payer: [0xaa; 20],
+                        amount: 10,
+                        balance: 10,
+                    }))
+                },
+            )
+            .unwrap();
+        assert_eq!(out.verified_bundles, 1);
+        assert_eq!(out.dropped_invalid, 3);
+        assert_eq!(out.fees, BTreeMap::from([([0xaa; 20], 10)]));
+
+        // An invalid-signature bundle before a valid bundle must not displace
+        // the funded valid bundle in wave 2.
+        let mut forged = bundles[0].clone();
+        forged.bundle_sig[0] ^= 1;
+        let forged_raw = forged.encode();
+        let mut acc = Accumulator::new(1);
+        let out = acc
+            .ingest_paid_road(
+                1,
+                &[
+                    (lanes[0], &forged_raw),
+                    (lanes[1], &raw[1]),
+                    (lanes[2], &raw[2]),
+                ],
+                u64::MAX,
+                |_| {
+                    Ok(Some(FeeQuote {
+                        payer: [0xbb; 20],
+                        amount: 10,
+                        balance: 10,
+                    }))
+                },
+            )
+            .unwrap();
+        assert_eq!(out.verified_bundles, 1);
+        assert_eq!(out.dropped_invalid, 2);
+        assert_eq!(out.fees, BTreeMap::from([([0xbb; 20], 10)]));
+        assert_eq!(acc.pending_count(), 1);
     }
 }

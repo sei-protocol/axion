@@ -58,7 +58,11 @@ impl Read for OpenOnRead {
 const PROOF_MAGIC: &[u8] = b"SEISSP";
 const PROOF_VERSION: u8 = 1;
 const MAX_MANIFEST: u64 = 16 << 20;
-const MAX_PROOF: u64 = 16 << 20;
+// Snapshot I/O budget, not a consensus limit. Add room for one 288 KiB
+// evidence allocation per lane across 100 lanes, plus framing. A proof
+// contains every certified block before execution's per-lane selection.
+// A multi-block cut can exceed this budget and skip a snapshot.
+pub(super) const MAX_PROOF: u64 = (16 + 30) << 20;
 const MAX_CHUNK: u64 = 128 << 20;
 /// The largest zstd window, 8 MiB, as a power of two.
 const WINDOW_LOG: u32 = 23;
@@ -256,6 +260,9 @@ pub fn write(
     proof: &StateSyncProof,
     rows: &dyn axion_executor::Rows,
 ) -> Result<()> {
+    if (proof.encoded_len() + PROOF_MAGIC.len() + 1) as u64 > MAX_PROOF {
+        return Err("snapshot proof exceeds the restore limit".into());
+    }
     let (mut lattice, mut row_count, mut state_bytes) = (LtHash::new(), 0u64, 0u64);
     rows.each(&mut |key, (_, value)| {
         lattice.update(key, None, Some(value));

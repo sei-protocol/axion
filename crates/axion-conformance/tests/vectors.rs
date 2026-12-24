@@ -345,7 +345,7 @@ fn pq_execution_output(case: &Value, engine: &dyn Engine) -> Result<Value, Strin
 fn check_dropped(case: &Value) -> Result<(), String> {
     let chain = axion_executor::ChainSpec {
         chain_id: case["input"]["chain_id"].as_u64().ok_or("chain ID")?,
-        spec: axion_executor::SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: None,
     };
     let txs = case["input"]["txs"].as_array().ok_or("txs missing")?;
@@ -905,6 +905,7 @@ fn payload(v: &Value) -> Built<ab::Payload> {
         txs: many(v, "txs", hex_value)?,
         total_gas_wanted: opt(v, "total_gas_wanted", json_u64)?,
         total_gas_estimated: opt(v, "total_gas_estimated", json_u64)?,
+        reward_evidence: many(v, "reward_evidence", hex_value)?,
     })
 }
 
@@ -1971,7 +1972,7 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
     let chain_id = u64_of(&input["chain_id"])?;
     let chain = ChainSpec {
         chain_id,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: None,
     };
 

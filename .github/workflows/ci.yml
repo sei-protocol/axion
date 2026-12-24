@@ -94,6 +94,17 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace ${{ matrix.features }}
 
+      - name: Exercise both fee builds on fresh validator devnets
+        if: matrix.name == 'check'
+        run: |
+          for mode in legacy-fees weighted-fees; do
+            cargo test --locked -p axion-follow --features "$mode" --test cli --test devnet -- \
+              version_reports_feature_gate fee_build_accepts_only_compatible_genesis \
+              a_validator_observes_the_latency_of_its_lane_blocks
+          done
+          cargo test --locked -p axion-follow --features legacy-fees,weighted-fees --test cli -- \
+            version_reports_feature_gate genesis_validate_and_hash fee_build_accepts_only_compatible_genesis
+
       - name: Test Sedna with the PQ decoder
         if: matrix.name == 'check-pq'
         run: >-

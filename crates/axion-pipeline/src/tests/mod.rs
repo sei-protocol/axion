@@ -102,6 +102,7 @@ pub(super) fn chain() -> Chain {
         },
         head: None,
         head_gas_limited: std::collections::HashSet::new(),
+        head_epoch_written: false,
         next: 9,
         started: 9,
         hashes: AppHashTracker {

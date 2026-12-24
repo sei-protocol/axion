@@ -121,6 +121,8 @@ impl Chain {
         let lattice = self.state.lattice().clone();
         let layer = self.state.freeze();
         self.published.reset(&self.state, self.next);
+        self.published
+            .set_timestamp(self.head.as_ref().map_or(0, |road| road.timestamp));
         Some(Frozen {
             layer,
             at: (self.next, self.hashes.checked, self.tip),

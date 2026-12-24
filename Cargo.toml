@@ -5,6 +5,7 @@ members = [
     "crates/axion-pq",
     "tools/axion-pqload",
     "tools/axion-pqscale",
+    "tools/axion-sednaload",
     "crates/axion-pq-auth",
     "crates/axion-evm-tx",
     "crates/axion-lthash",

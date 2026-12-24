@@ -43,6 +43,8 @@ pub struct Chain {
     pub head: Option<Arc<Road>>,
     /// `(sender, nonce)` pairs refused on `head` because the road hit its gas limit.
     pub head_gas_limited: HashSet<([u8; 20], u64)>,
+    /// Whether the head road wrote an updated epoch registry row.
+    pub head_epoch_written: bool,
     /// Execution has applied through `next - 1`. Confirmation and saves can lag.
     pub next: u64,
     /// The road this run started executing from.
@@ -205,7 +207,10 @@ impl Chain {
         (self.hashes.computed, self.state, self.saves.saved) = (computed, state, next - 1);
         self.published.reset(&self.state, next);
         self.head = store.road(next - 1)?.map(Arc::new);
+        self.published
+            .set_timestamp(self.head.as_ref().map_or(0, |road| road.timestamp));
         self.head_gas_limited.clear();
+        self.head_epoch_written = false;
         Ok(true)
     }
 
@@ -264,6 +269,7 @@ impl Chain {
         METRICS.rejected(&executed.output.rejected);
         METRICS.removed(&executed.removed);
         self.head_gas_limited.clear();
+        self.head_epoch_written = executed.epoch_written;
         self.head_gas_limited.extend(
             executed
                 .output
@@ -318,6 +324,7 @@ impl Chain {
         self.published.road(accounts, self.next);
         self.published
             .set_base_fee(admission_base_fee(&executed.base_fees));
+        self.published.set_timestamp(timestamp);
         METRICS.next_road.store(self.next, Relaxed);
         METRICS.head_time.store(timestamp, Relaxed);
         Ok(())
@@ -372,15 +379,22 @@ impl Chain {
     }
 
     fn publish_epochs_through(&self, road: u64) -> storage::Result<()> {
-        if self
-            .network
-            .epochs
-            .as_ref()
-            .is_some_and(|p| p.may_write(road))
-        {
+        if self.head_epoch_written || self.epochs.may_write(road) {
             self.record_epochs()?;
         }
-        self.epochs.reach(road, self.keep_from())
+        self.reach_epochs(road)
+    }
+
+    /// Advance and prune with the same retention rule on resume and live
+    /// handoff. The earliest vote in the next road is for next minus grace.
+    pub fn reach_epochs(&self, road: u64) -> storage::Result<()> {
+        // Even after a checkpoint is checked, the relay must still verify
+        // votes from a retired committee through its last inclusive deadline.
+        let mut keep_from = self.keep_from();
+        if let Some(p) = self.network.participation() {
+            keep_from = keep_from.min(road.saturating_add(1).saturating_sub(p.evidence_grace));
+        }
+        self.epochs.reach(road, keep_from)
     }
 
     /// Takes the committees of the state's epoch registry row into the

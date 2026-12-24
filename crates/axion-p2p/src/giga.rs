@@ -16,6 +16,9 @@ use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
 const FRAME_SIZE: usize = 10 * 1024;
+// Reserve space for the evidence and its protobuf tags and lengths, including
+// the enclosing messages. The transaction and signature limits stay the same.
+const LANE_MESSAGE: u64 = 2 * MB + crate::rewards::MAX_LANE_BYTES as u64 + 128;
 
 /// The largest message and the number of messages buffered in one direction.
 #[derive(Debug, Clone, Copy)]
@@ -53,25 +56,29 @@ const fn rpc(kind: Kind, concurrent: u64, req: (u64, u64), resp: (u64, u64)) -> 
 // votes, a TimeoutQC with its PrepareQC, an AppQC, and every lane's range
 // and tip headers.
 pub const PING: Rpc = rpc(0, 2, (KB, 1), (KB, 1));
-pub const STREAM_LANE_PROPOSALS: Rpc = rpc(1, 1, (KB, 1), (2 * MB, 5));
+pub const STREAM_LANE_PROPOSALS: Rpc = rpc(1, 1, (KB, 1), (LANE_MESSAGE, 5));
 pub const STREAM_LANE_VOTES: Rpc = rpc(2, 1, (KB, 1), (16 * KB, 100));
 pub const STREAM_COMMIT_QCS: Rpc = rpc(3, 1, (KB, 1), (512 * KB, 20));
 pub const STREAM_APP_VOTES: Rpc = rpc(4, 1, (KB, 1), (10 * KB, 100));
 pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (512 * KB, 20));
 pub const CONSENSUS: Rpc = rpc(6, 10, (3 * MB, 1), (KB, 1));
 pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (800 * KB, 20));
-pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (2 * MB, 1));
+pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (LANE_MESSAGE, 1));
+pub const STREAM_VALIDATOR_ADDRS: Rpc = rpc(9, 2, (4 * KB, 64), (4 * KB, 64));
 
 /// The stream kinds that carry live validator lane blocks, which travel on
 /// the bulk connection where a peer has one.
 pub const BULK_KINDS: [Kind; 1] = [STREAM_LANE_PROPOSALS.kind];
 
-/// The stream kinds that carry road catch-up for followers and lagging
-/// peers, which travel on the sync connection where a peer has one.
-/// Kind 9 (`STREAM_VALIDATOR_ADDRS` in SIP-9) is reserved on Sync.
-pub const SYNC_KINDS: [Kind; 3] = [STREAM_FULL_COMMIT_QCS.kind, GET_BLOCK.kind, 9];
+/// The stream kinds that carry road catch-up and validator address streams,
+/// which travel on the sync connection where a peer has one.
+pub const SYNC_KINDS: [Kind; 3] = [
+    STREAM_FULL_COMMIT_QCS.kind,
+    GET_BLOCK.kind,
+    STREAM_VALIDATOR_ADDRS.kind,
+];
 
-const ALL: [Rpc; 9] = [
+const ALL: [Rpc; 10] = [
     PING,
     STREAM_LANE_PROPOSALS,
     STREAM_LANE_VOTES,
@@ -81,6 +88,7 @@ const ALL: [Rpc; 9] = [
     CONSENSUS,
     STREAM_FULL_COMMIT_QCS,
     GET_BLOCK,
+    STREAM_VALIDATOR_ADDRS,
 ];
 
 /// The name of each RPC in `ALL`, in the same order.
@@ -94,6 +102,7 @@ const NAMES: [&str; ALL.len()] = [
     "consensus",
     "full_commit_qcs",
     "get_block",
+    "validator_addrs",
 ];
 
 /// The name of the RPC whose stream kind is `kind`, or `other`.
@@ -397,7 +406,9 @@ pub(crate) mod tests {
         };
         let block = Block {
             payload: Some(Payload {
-                txs: vec![vec![7; 300 * 1024]],
+                // Fetch a block that uses both independent byte budgets.
+                txs: vec![vec![7; 1024]; crate::verify::MAX_TXS],
+                reward_evidence: vec![vec![1; crate::rewards::MAX_RECORD_BYTES]; 3],
                 ..Default::default()
             }),
             ..Default::default()

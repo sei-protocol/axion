@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use axion_engine::{Natives, NoNatives, SpecId, StateReadError};
+use axion_engine::{ForkSchedule, Natives, NoNatives, StateReadError};
 use axion_executor::FlatState;
 use axion_rpc::{Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup};
 use tracing::error;
@@ -20,6 +20,22 @@ use crate::chain::Chain;
 use crate::metrics::{self, METRICS};
 use crate::recorder::Recorder;
 
+struct RewardRelay(Arc<axion_validator::node::Node>);
+
+impl axion_rpc::RewardRelay for RewardRelay {
+    fn max_record_bytes(&self) -> usize {
+        axion_p2p::rewards::MAX_RECORD_BYTES
+    }
+
+    fn get(&self, road: u64) -> std::io::Result<Vec<Vec<u8>>> {
+        self.0.reward_evidence(road)
+    }
+
+    fn submit(&self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.0.submit_reward_evidence(bytes)
+    }
+}
+
 /// The follower serves what it executed. As a committee member it puts the
 /// transactions sent to it on its own lane; otherwise it takes none.
 impl axion_rpc::Chain for Chain {
@@ -27,8 +43,8 @@ impl axion_rpc::Chain for Chain {
         self.network.evm.chain_id
     }
 
-    fn spec(&self) -> SpecId {
-        self.network.evm.spec
+    fn forks(&self) -> ForkSchedule {
+        self.network.evm.forks
     }
 
     fn gas_limit(&self) -> u64 {
@@ -187,7 +203,14 @@ impl axion_rpc::Chain for Chain {
 
     fn admission(&self) -> Option<Arc<dyn axion_rpc::Admission>> {
         self.published.reset(&self.state, self.next);
+        self.published
+            .set_timestamp(self.head.as_ref().map_or(0, |road| road.timestamp));
         Some(Arc::new(self.gate()))
+    }
+
+    fn reward_relay(&self) -> Option<Arc<dyn axion_rpc::RewardRelay>> {
+        self.network.participation()?;
+        Some(Arc::new(RewardRelay(self.validator.clone()?)))
     }
 
     fn absent(&self) -> axion_rpc::Absent {

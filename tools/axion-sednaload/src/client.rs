@@ -1,0 +1,698 @@
+//! Multi-lane Sedna RPC dissemination client with planner and adaptive ratchet.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use axion_sedna::{
+    build_bundles_from, plan_mds_with_gas, plan_rateless_with_gas, Bundle, LaneKey, SendParams,
+    SenderRatchet, Variant, SIGMA_LEN,
+};
+use ed25519_dalek::SigningKey;
+use jsonrpsee::core::client::ClientT;
+use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+
+/// Mapping from a validator's full 32-byte Ed25519 `LaneKey` to its HTTP RPC URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneEndpoint {
+    pub lane: LaneKey,
+    pub rpc_url: String,
+}
+
+/// Parameters controlling Sedna planning, bundle signing, and repair rounds.
+#[derive(Debug, Clone)]
+pub struct SednaPlanConfig {
+    pub variant: Variant,
+    pub epsilon: f64,
+    pub fee_per_byte: u64,
+    pub gas_limit: u64,
+    pub bounty: u64,
+    pub expiry_window: u64,
+    pub max_misses: u32,
+    pub max_repair_rounds: usize,
+    /// When true, `send_with_repairs` feeds RPC-accepted tickets into the
+    /// ratchet as a liveness fallback when on-chain ticket observation is
+    /// unavailable.
+    pub ratchet_on_rpc_ack: bool,
+    pub poll_interval: Duration,
+    pub rpc_timeout: Duration,
+}
+
+impl Default for SednaPlanConfig {
+    fn default() -> Self {
+        Self {
+            variant: Variant::Rateless,
+            epsilon: 1e-4,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 0,
+            expiry_window: 32,
+            max_misses: 3,
+            max_repair_rounds: 3,
+            ratchet_on_rpc_ack: false,
+            poll_interval: Duration::from_millis(500),
+            rpc_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Selected coding parameters for one dissemination round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundPlan {
+    pub variant: Variant,
+    pub lanes: usize,
+    pub symbols_per_lane: usize,
+    pub symbol_len: u16,
+    pub decode_threshold: u16,
+    pub total_bytes: usize,
+}
+
+/// Result of fanning out one round of Sedna bundles to `m` validator lanes.
+#[derive(Debug, Clone)]
+pub struct RoundReport {
+    pub tx_id: [u8; 32],
+    pub issued: Vec<Bundle>,
+    pub contacted: Vec<LaneKey>,
+    pub accepted: Vec<LaneKey>,
+    pub failed: Vec<(LaneKey, String)>,
+    pub total_wire_bytes: usize,
+}
+
+/// Result of disseminating a transaction across an initial round plus optional repairs.
+#[derive(Debug, Clone)]
+pub struct SendOutcome {
+    pub tx_id: [u8; 32],
+    pub rounds: Vec<RoundReport>,
+    pub finalized: bool,
+    pub excluded_lanes: Vec<LaneKey>,
+    /// Populated when dissemination or repairs stopped early (e.g. exhausted
+    /// eligible lanes, MDS symbol index cap >255, or a failed repair round).
+    pub stop_reason: Option<String>,
+}
+
+/// Client that plans coded symbols, fans bundles to validator lanes via
+/// `sedna_sendBundle`, and ratchets non-responsive lanes across repair rounds.
+pub struct SednaClient {
+    endpoints: BTreeMap<LaneKey, HttpClient>,
+    ratchet: SenderRatchet,
+    config: SednaPlanConfig,
+}
+
+impl SednaClient {
+    pub fn new(
+        endpoints: Vec<LaneEndpoint>,
+        seed: [u8; 32],
+        config: SednaPlanConfig,
+    ) -> Result<Self, String> {
+        let mut map = BTreeMap::new();
+        for ep in endpoints {
+            let client = build_http(&ep.rpc_url, config.rpc_timeout)?;
+            map.insert(ep.lane, client);
+        }
+        let committee: Vec<LaneKey> = map.keys().copied().collect();
+        let ratchet = SenderRatchet::with_jitter_tolerance(&committee, seed, config.max_misses);
+        Ok(Self {
+            endpoints: map,
+            ratchet,
+            config,
+        })
+    }
+
+    pub fn ratchet(&self) -> &SenderRatchet {
+        &self.ratchet
+    }
+
+    pub fn eligible_count(&self) -> usize {
+        self.ratchet.eligible().len()
+    }
+
+    /// Computes a certified coding plan for `payload_len` over the current
+    /// eligible committee size with at most `byzantine` withholding lanes.
+    pub fn plan_for_payload(&self, payload_len: usize, byzantine: usize) -> Option<RoundPlan> {
+        let n = self.ratchet.eligible().len();
+        if n == 0 || byzantine >= n {
+            return None;
+        }
+        match self.config.variant {
+            Variant::Rateless => {
+                let p = plan_rateless_with_gas(
+                    n,
+                    byzantine,
+                    self.config.epsilon,
+                    0.0,
+                    0.05,
+                    payload_len,
+                    self.config.gas_limit,
+                    &[64, 128, 256, 512, 1024],
+                )?;
+                Some(RoundPlan {
+                    variant: Variant::Rateless,
+                    lanes: p.lanes,
+                    symbols_per_lane: p.symbols_per_lane,
+                    symbol_len: u16::try_from(p.symbol_len).ok()?,
+                    decode_threshold: u16::try_from(p.decode_threshold).ok()?,
+                    total_bytes: p.total_bytes,
+                })
+            }
+            Variant::Mds => {
+                let p = plan_mds_with_gas(
+                    n,
+                    byzantine,
+                    self.config.epsilon,
+                    payload_len,
+                    self.config.gas_limit,
+                )?;
+                Some(RoundPlan {
+                    variant: Variant::Mds,
+                    lanes: p.lanes,
+                    symbols_per_lane: 1,
+                    symbol_len: u16::try_from(p.share_bytes).ok()?,
+                    decode_threshold: u16::try_from(p.threshold).ok()?,
+                    total_bytes: p.total_bytes,
+                })
+            }
+        }
+    }
+
+    /// Samples `plan.lanes` eligible lanes, encodes fresh bundles starting at
+    /// `first_symbol_index` (1 for initial round; incremented by symbols sent
+    /// on repair rounds for the same `tx_id`), and submits each bundle
+    /// concurrently via its pooled `HttpClient`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn disseminate_round(
+        &mut self,
+        sk: &SigningKey,
+        payload: &[u8],
+        nonce: u64,
+        expiry: u64,
+        sigma: [u8; SIGMA_LEN],
+        plan: &RoundPlan,
+        first_symbol_index: u32,
+    ) -> Result<RoundReport, String> {
+        let lanes = self.ratchet.sample_lanes(plan.lanes);
+        let params = SendParams {
+            variant: plan.variant,
+            nonce,
+            expiry,
+            fee_per_byte: self.config.fee_per_byte,
+            gas_limit: self.config.gas_limit,
+            bounty: self.config.bounty,
+            symbol_len: plan.symbol_len,
+            decode_threshold: plan.decode_threshold,
+            symbols_per_lane: plan.symbols_per_lane,
+            lanes: &lanes,
+            sigma,
+        };
+        let (tx_id, bundles) = build_bundles_from(sk, &params, payload, first_symbol_index)
+            .map_err(|e| format!("build_bundles_from failed: {e}"))?;
+
+        let contacted: Vec<LaneKey> = bundles.iter().map(|b| b.lane).collect();
+        let mut total_wire_bytes = 0usize;
+        let mut tasks = JoinSet::new();
+
+        for bundle in &bundles {
+            let lane = bundle.lane;
+            let raw = bundle.encode();
+            total_wire_bytes = total_wire_bytes.saturating_add(raw.len());
+            let rpc =
+                self.endpoints.get(&lane).cloned().ok_or_else(|| {
+                    format!("missing RPC endpoint for lane {}", hex::encode(lane))
+                })?;
+            tasks.spawn(async move {
+                let hex_bundle = format!("0x{}", hex::encode(&raw));
+                let res = rpc
+                    .request::<String, _>("sedna_sendBundle", [hex_bundle])
+                    .await
+                    .map_err(|e| e.to_string());
+                (lane, res)
+            });
+        }
+
+        let mut accepted = Vec::new();
+        let mut failed = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((lane, Ok(_))) => accepted.push(lane),
+                Ok((lane, Err(err))) => failed.push((lane, err)),
+                Err(join_err) => return Err(format!("fanout task panicked: {join_err}")),
+            }
+        }
+        accepted.sort_unstable();
+        failed.sort_by_key(|(l, _)| *l);
+
+        Ok(RoundReport {
+            tx_id,
+            issued: bundles,
+            contacted,
+            accepted,
+            failed,
+            total_wire_bytes,
+        })
+    }
+
+    /// Feeds observed redemptions into the Section 7 adaptive sender ratchet
+    /// and returns any newly excluded lanes.
+    pub fn observe_and_ratchet(
+        &mut self,
+        issued: &[Bundle],
+        finalized: &[(LaneKey, &[u8])],
+    ) -> Vec<LaneKey> {
+        self.ratchet.observe_finalized(issued, finalized)
+    }
+
+    /// RPC-level liveness fallback that treats RPC-accepted tickets from
+    /// `report` as redeemed when on-chain lane-bundle inspection is unavailable.
+    pub fn observe_report(&mut self, report: &RoundReport) -> Vec<LaneKey> {
+        let accepted_wire: Vec<(LaneKey, Vec<u8>)> = report
+            .issued
+            .iter()
+            .filter(|b| report.accepted.binary_search(&b.lane).is_ok())
+            .map(|b| (b.lane, b.encode()))
+            .collect();
+        let accepted_refs: Vec<(LaneKey, &[u8])> = accepted_wire
+            .iter()
+            .map(|(lane, raw)| (*lane, raw.as_slice()))
+            .collect();
+        self.observe_and_ratchet(&report.issued, &accepted_refs)
+    }
+
+    /// Disseminates `payload` and, if `observer_rpc` and `evm_tx_hash` are
+    /// provided, polls `eth_getTransactionReceipt` between rounds and issues
+    /// up to `config.max_repair_rounds` ratcheted repair rounds until finalized.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_with_repairs(
+        &mut self,
+        sk: &SigningKey,
+        payload: &[u8],
+        nonce: u64,
+        expiry: u64,
+        plan: &RoundPlan,
+        observer_rpc: Option<&str>,
+        evm_tx_hash: Option<[u8; 32]>,
+    ) -> Result<SendOutcome, String> {
+        let sigma = derive_sigma(sk, nonce, payload);
+        let mut rounds = Vec::new();
+        let mut excluded_lanes = Vec::new();
+        let mut finalized = false;
+        let mut stop_reason = None;
+
+        let total_attempts = 1 + self.config.max_repair_rounds;
+        let mut next_j = 1u32;
+        for attempt in 0..total_attempts {
+            let eligible = self.eligible_count();
+            if eligible == 0 {
+                stop_reason = Some("no eligible lanes remaining".to_string());
+                break;
+            }
+            let round_symbols = plan
+                .lanes
+                .min(eligible)
+                .saturating_mul(plan.symbols_per_lane);
+            if plan.variant == Variant::Mds
+                && attempt > 0
+                && next_j
+                    .saturating_add(u32::try_from(round_symbols).unwrap_or(u32::MAX))
+                    .saturating_sub(1)
+                    > u32::from(u8::MAX)
+            {
+                stop_reason = Some(format!(
+                    "mds symbol index range exhausted at next_j={next_j} (need {round_symbols}, max 255)"
+                ));
+                break;
+            }
+            let report = match self
+                .disseminate_round(sk, payload, nonce, expiry, sigma, plan, next_j)
+                .await
+            {
+                Ok(report) => report,
+                Err(err) if attempt > 0 => {
+                    stop_reason = Some(err);
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let emitted =
+                u32::try_from(report.contacted.len() * plan.symbols_per_lane).unwrap_or(u32::MAX);
+            next_j = next_j.saturating_add(emitted);
+            if self.config.ratchet_on_rpc_ack {
+                let newly_excluded = self.observe_report(&report);
+                excluded_lanes.extend(newly_excluded);
+            }
+            rounds.push(report);
+
+            if let (Some(url), Some(hash)) = (observer_rpc, evm_tx_hash) {
+                tokio::time::sleep(self.config.poll_interval).await;
+                match tx_receipt_status(url, hash, self.config.rpc_timeout).await {
+                    Ok(Some(_)) => {
+                        finalized = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        stop_reason = Some(format!("observer receipt check failed: {err}"));
+                        break;
+                    }
+                }
+            } else if attempt == 0 {
+                break;
+            }
+        }
+
+        let tx_id = rounds.first().map(|r| r.tx_id).unwrap_or([0u8; 32]);
+        Ok(SendOutcome {
+            tx_id,
+            rounds,
+            finalized,
+            excluded_lanes,
+            stop_reason,
+        })
+    }
+}
+
+/// Derives deterministic, secret-keyed commitment randomness `sigma` per
+/// `(sk, nonce, payload)` so repair rounds reproduce the same `tx_id` while
+/// preserving commitment hiding before decode.
+pub fn derive_sigma(sk: &SigningKey, nonce: u64, payload: &[u8]) -> [u8; SIGMA_LEN] {
+    let mut h = Sha256::new();
+    h.update(b"sedna/v1/sigma");
+    h.update(sk.to_bytes());
+    h.update(nonce.to_be_bytes());
+    h.update(payload);
+    h.finalize().into()
+}
+
+/// Builds a pooled `HttpClient` for reuse across plain-mode A/B submissions.
+pub fn build_rpc_client(url: &str, timeout: Duration) -> Result<HttpClient, String> {
+    build_http(url, timeout)
+}
+
+/// Sends a plain signed EIP-2718 transaction over a pooled `HttpClient`.
+pub async fn send_plain_tx_pooled(client: &HttpClient, raw: &[u8]) -> Result<String, String> {
+    let hex_tx = format!("0x{}", hex::encode(raw));
+    client
+        .request::<String, _>("eth_sendRawTransaction", [hex_tx])
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Sends a single encoded Sedna bundle to `url` via `sedna_sendBundle`.
+pub async fn send_bundle_rpc(url: &str, raw: &[u8], timeout: Duration) -> Result<String, String> {
+    let client = build_http(url, timeout)?;
+    let hex_bundle = format!("0x{}", hex::encode(raw));
+    client
+        .request::<String, _>("sedna_sendBundle", [hex_bundle])
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Sends a plain signed EIP-2718 transaction to `url` via `eth_sendRawTransaction`
+/// (used by `--mode plain` for apples-to-apples A/B benchmarks).
+pub async fn send_plain_tx_rpc(url: &str, raw: &[u8], timeout: Duration) -> Result<String, String> {
+    let client = build_http(url, timeout)?;
+    let hex_tx = format!("0x{}", hex::encode(raw));
+    client
+        .request::<String, _>("eth_sendRawTransaction", [hex_tx])
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Queries `eth_blockNumber` on `url` and returns the current height.
+pub async fn block_number_rpc(url: &str, timeout: Duration) -> Result<u64, String> {
+    let client = build_http(url, timeout)?;
+    let hex_num: String = client
+        .request("eth_blockNumber", jsonrpsee::rpc_params![])
+        .await
+        .map_err(|e| e.to_string())?;
+    let trimmed = hex_num.strip_prefix("0x").unwrap_or(&hex_num);
+    u64::from_str_radix(trimmed, 16).map_err(|e| e.to_string())
+}
+
+/// Queries `eth_getTransactionReceipt` on `url`; returns `Ok(Some(true))` if mined with status 0x1.
+pub async fn tx_receipt_status(
+    url: &str,
+    tx_hash: [u8; 32],
+    timeout: Duration,
+) -> Result<Option<bool>, String> {
+    let client = build_http(url, timeout)?;
+    let hash_hex = format!("0x{}", hex::encode(tx_hash));
+    let receipt: Value = client
+        .request("eth_getTransactionReceipt", [hash_hex])
+        .await
+        .map_err(|e| e.to_string())?;
+    if receipt.is_null() {
+        return Ok(None);
+    }
+    let ok = receipt
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "0x1");
+    Ok(Some(ok))
+}
+
+fn build_http(url: &str, timeout: Duration) -> Result<HttpClient, String> {
+    HttpClientBuilder::default()
+        .request_timeout(timeout)
+        .build(url)
+        .map_err(|e| e.to_string())
+}
+
+/// Convenience helper for encoding a bundle directly in tests or callers.
+pub fn encode_bundle_hex(bundle: &Bundle) -> String {
+    format!("0x{}", hex::encode(bundle.encode()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axion_sedna::Bundle;
+
+    type SeenIndices = Arc<Mutex<Vec<Vec<u32>>>>;
+
+    fn spawn_mock_rpc(
+        accept: bool,
+        receipt_after_hits: usize,
+        max_requests: usize,
+    ) -> (String, Arc<AtomicUsize>, SeenIndices) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let seen_indices: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_indices);
+        std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+                        content_len = len.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let id = req.get("id").cloned().unwrap_or(Value::from(1));
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let reply = match method {
+                    "eth_getTransactionReceipt" => {
+                        if hits_bg.load(Ordering::SeqCst) >= receipt_after_hits {
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"status": "0x1"}})
+                        } else {
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": null})
+                        }
+                    }
+                    _ => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        if let Some(hex_str) = req
+                            .get("params")
+                            .and_then(|p| p.get(0))
+                            .and_then(Value::as_str)
+                        {
+                            let raw = hex::decode(hex_str.trim_start_matches("0x")).unwrap();
+                            let bundle = Bundle::decode(&raw).unwrap();
+                            let idxs: Vec<u32> = bundle.symbols.iter().map(|s| s.0).collect();
+                            seen_bg.lock().unwrap().push(idxs);
+                        }
+                        if accept {
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x01"})
+                        } else {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32000, "message": "withheld"}
+                            })
+                        }
+                    }
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        (format!("http://{addr}"), hits, seen_indices)
+    }
+
+    #[test]
+    fn planner_produces_valid_round_plans_for_both_variants() {
+        let eps: Vec<LaneEndpoint> = (0..40u8)
+            .map(|i| LaneEndpoint {
+                lane: [i; 32],
+                rpc_url: format!("http://127.0.0.1:{}", 9000 + u16::from(i)),
+            })
+            .collect();
+        for variant in [Variant::Rateless, Variant::Mds] {
+            let cfg = SednaPlanConfig {
+                variant,
+                ..Default::default()
+            };
+            let client = SednaClient::new(eps.clone(), [1; 32], cfg).unwrap();
+            let plan = client.plan_for_payload(4096, 13).expect("certified plan");
+            assert!(plan.lanes >= 1 && plan.lanes <= 40);
+            assert!(plan.symbol_len >= axion_sedna::MIN_SYMBOL_LEN);
+            assert!(plan.decode_threshold >= 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_with_repairs_ratchets_failing_lane_and_uses_disjoint_indices() {
+        // 3 honest lanes + 1 withholding lane; receipt confirms after round 2.
+        let (url0, hits0, idx0) = spawn_mock_rpc(true, 2, 6);
+        let (url1, hits1, idx1) = spawn_mock_rpc(true, 2, 4);
+        let (url2, hits2, idx2) = spawn_mock_rpc(true, 2, 4);
+        let (url3, hits3, _idx3) = spawn_mock_rpc(false, 2, 4);
+
+        let lanes = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let observer = url0.clone();
+        let eps = vec![
+            LaneEndpoint {
+                lane: lanes[0],
+                rpc_url: url0,
+            },
+            LaneEndpoint {
+                lane: lanes[1],
+                rpc_url: url1,
+            },
+            LaneEndpoint {
+                lane: lanes[2],
+                rpc_url: url2,
+            },
+            LaneEndpoint {
+                lane: lanes[3],
+                rpc_url: url3,
+            },
+        ];
+
+        let cfg = SednaPlanConfig {
+            max_misses: 1,
+            max_repair_rounds: 3,
+            ratchet_on_rpc_ack: true,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(eps, [0x77; 32], cfg).unwrap();
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let payload = vec![0xab; 256];
+        let plan = RoundPlan {
+            variant: Variant::Rateless,
+            lanes: 4,
+            symbols_per_lane: 2,
+            symbol_len: 64,
+            decode_threshold: 6,
+            total_bytes: 0,
+        };
+
+        let out = client
+            .send_with_repairs(
+                &sk,
+                &payload,
+                1,
+                50,
+                &plan,
+                Some(&observer),
+                Some([0x55; 32]),
+            )
+            .await
+            .unwrap();
+        assert!(out.finalized);
+        assert_eq!(out.rounds.len(), 2);
+        assert_eq!(out.rounds[0].tx_id, out.rounds[1].tx_id);
+        assert_eq!(out.excluded_lanes, vec![lanes[3]]);
+        assert_eq!(out.rounds[1].contacted.len(), 3);
+        assert!(out.rounds[1].failed.is_empty());
+
+        // Every honest lane received 2 bundles with strictly disjoint symbol indices.
+        for seen in [&idx0, &idx1, &idx2] {
+            let guard = seen.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(
+                guard[1][0] > guard[0][1],
+                "repair indices must advance: {guard:?}"
+            );
+        }
+        assert_eq!(hits0.load(Ordering::SeqCst), 2);
+        assert_eq!(hits1.load(Ordering::SeqCst), 2);
+        assert_eq!(hits2.load(Ordering::SeqCst), 2);
+        assert_eq!(hits3.load(Ordering::SeqCst), 1);
+        assert!(out.stop_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_with_repairs_reports_mds_index_exhaustion() {
+        let (url, _hits, _idx) = spawn_mock_rpc(true, usize::MAX, 200);
+        let eps: Vec<LaneEndpoint> = (0..130u8)
+            .map(|i| LaneEndpoint {
+                lane: [i; 32],
+                rpc_url: url.clone(),
+            })
+            .collect();
+        let cfg = SednaPlanConfig {
+            variant: Variant::Mds,
+            max_repair_rounds: 2,
+            poll_interval: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(eps, [0x22; 32], cfg).unwrap();
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let payload = vec![0xcd; 256];
+        let plan = RoundPlan {
+            variant: Variant::Mds,
+            lanes: 130,
+            symbols_per_lane: 1,
+            symbol_len: 64,
+            decode_threshold: 5,
+            total_bytes: 0,
+        };
+
+        let out = client
+            .send_with_repairs(&sk, &payload, 1, 50, &plan, Some(&url), Some([0x99; 32]))
+            .await
+            .unwrap();
+        assert!(!out.finalized);
+        assert_eq!(out.rounds.len(), 1);
+        assert!(
+            out.stop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("mds symbol index range exhausted")),
+            "expected MDS exhaustion stop_reason, got {:?}",
+            out.stop_reason
+        );
+    }
+}

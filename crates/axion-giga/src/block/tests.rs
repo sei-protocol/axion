@@ -620,9 +620,13 @@ fn with_name(name: &str) -> String {
 /// A network whose one voter signs [`legacy`]'s transactions, knowing
 /// the upgrades in `release_names`.
 fn governed(release_names: &str) -> Network {
+    governed_with_epoch_length(release_names, 108_000)
+}
+
+fn governed_with_epoch_length(release_names: &str, epoch_length: u64) -> Network {
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
     let doc = format!(
-        r#"{{"version":1,"chain_id":"axion-test-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":1,"block_gas_limit":{GAS_LIMIT},"epoch":{{"max_gas":{GAS_LIMIT}}},
+        r#"{{"version":1,"chain_id":"axion-test-1","evm_chain_id":1328,"genesis_time":"2026-01-01T00:00:00Z","initial_height":1,"block_gas_limit":{GAS_LIMIT},"epoch":{{"epoch_length":{epoch_length},"max_gas":{GAS_LIMIT}}},
         "validators":[{{"validator_key":"0x{}","evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}}],
         "evm_alloc":{{"0x0000000000000000000000000000000000000001":{{"balance":"0x1"}}}},
         "evm_governance":{{"params":{{"voting_period_ns":172800000000000,"expedited_voting_period_ns":86400000000000,
@@ -917,7 +921,7 @@ fn distribution_network(
     let dao = Address::repeat_byte(0xd0);
     let sei = staking::POWER_REDUCTION;
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1; 32]);
-    let mut network = governed(crate::governance::RELEASE_NAMES);
+    let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
     let gov = Arc::try_unwrap(network.governance.take().unwrap()).unwrap();
     let gov = gov
         .with_staking(staking::Genesis {
@@ -933,6 +937,7 @@ fn distribution_network(
             track_collected_fees,
             settlement_offset,
             production_window: None,
+            participation: None,
             params: params::Distribution {
                 dao_address: dao,
                 withdraw_addr_enabled: true,
@@ -1168,6 +1173,27 @@ fn production_windows_follow_canonical_roads_across_restart_without_changing_rew
     }
 }
 
+fn tipped(nonce: u64, tip: u128, to: TxKind, input: alloy_primitives::Bytes) -> Vec<u8> {
+    let tx = TxLegacy {
+        chain_id: Some(713_715),
+        nonce,
+        gas_price: 1_000_000_000 + tip,
+        gas_limit: 1_000_000,
+        to,
+        value: U256::ZERO,
+        input,
+    };
+    let signature = sign(&tx, 1);
+    let mut raw = Vec::new();
+    TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+fn tipped_revert(nonce: u64, tip: u128) -> Vec<u8> {
+    // JUMPDEST makes the charged gas odd.
+    tipped(nonce, tip, TxKind::Create, hex!("5b60006000fd").into())
+}
+
 fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>) {
     use axion_gov::{abi::Token, distribution, staking};
 
@@ -1182,25 +1208,8 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
         opening,
         reserve_deposit,
     );
-    let tipped = |nonce, tip: u128, to, input| {
-        let tx = TxLegacy {
-            chain_id: Some(713_715),
-            nonce,
-            gas_price: 1_000_000_000 + tip,
-            gas_limit: 1_000_000,
-            to,
-            value: U256::ZERO,
-            input,
-        };
-        let signature = sign(&tx, 1);
-        let mut raw = Vec::new();
-        TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
-        raw
-    };
-    // The JUMPDEST makes both reverting creations pay odd tips. Splitting
-    // each road separately would give the DAO one wei too little.
-    let revert = |nonce, tip| tipped(nonce, tip, TxKind::Create, hex!("5b60006000fd").into());
-    let first = revert(1, 1);
+    // Splitting each road separately would give the DAO one wei too little.
+    let first = tipped_revert(1, 1);
     let transfer = legacy(
         0,
         TxKind::Call(distribution::FEE_COLLECTOR),
@@ -1226,7 +1235,7 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
     let mut blocks = vec![
         test_block(1, vec![transfer, legacy_transfer_from(2, 0)]),
         test_block(2, vec![first.clone(), first]),
-        test_block(3, vec![revert(2, 3)]),
+        test_block(3, vec![tipped_revert(2, 3)]),
         withdraw(4),
     ];
     if settlement_offset.is_some() {
@@ -1636,4 +1645,337 @@ fn zero_downtime_v1_to_v2_end_to_end() {
         .expect_err("lagging binary must halt at v2 activation");
     assert!(format!("{err:?}").contains("unsupported protocol version 2"));
     run_road(&network, &mut state, &mut tip, 31, vec![]).expect("upgraded binary runs epoch 5");
+}
+
+/// A passed param-change proposal updating `autobahn` takes effect on epoch
+/// N+2 when epoch N closes, leaving epochs N and N+1 unchanged.
+#[test]
+fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
+    use axion_gov::abi::Token;
+
+    let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
+    let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
+    network.epochs = Some(Arc::new(EpochParams {
+        first_road: 1,
+        params: crate::epochs::ConsensusParams {
+            epoch_length: 3,
+            max_gas: GAS_LIMIT,
+            ..Default::default()
+        },
+        weights: vec![(key, 1)],
+    }));
+
+    let gov = TxKind::Call(axion_gov::gov::ADDRESS);
+    let epoch_len = U256::from(5u64).to_be_bytes::<32>();
+    let lane_range = U256::from(12u64).to_be_bytes::<32>();
+    let max_txs = U256::from(1_500u64).to_be_bytes::<32>();
+    let submit = gov_call(
+        "submitParamChangeProposal(string,string,bool,(string,string,bytes)[])",
+        &[
+            Token::String("autobahn"),
+            Token::String("update"),
+            Token::Uint(U256::ZERO),
+            Token::Array(vec![
+                Token::Tuple(vec![
+                    Token::String("autobahn"),
+                    Token::String("epoch_length"),
+                    Token::Bytes(&epoch_len),
+                ]),
+                Token::Tuple(vec![
+                    Token::String("autobahn"),
+                    Token::String("lane_range_cap"),
+                    Token::Bytes(&lane_range),
+                ]),
+                Token::Tuple(vec![
+                    Token::String("autobahn"),
+                    Token::String("max_txs"),
+                    Token::Bytes(&max_txs),
+                ]),
+            ]),
+        ],
+    );
+    let vote = gov_call(
+        "vote(uint64,int32)",
+        &[Token::Uint(U256::from(1)), Token::Uint(U256::from(1))],
+    );
+
+    let deposit = 10_000_000_000_000_000_000u64;
+    let start = 1_700_000_000u64;
+    let blocks = [
+        // Road 1 (epoch 0): genesis writes initial autobahn params (epoch_length=3) in EndBlock.
+        (1, start, vec![]),
+        // Road 2 (epoch 0): submit param-change proposal and vote yes.
+        (
+            2,
+            start + 1,
+            vec![
+                legacy(0, gov, 10_000_000, deposit, &submit),
+                legacy(1, gov, 10_000_000, 0, &vote),
+            ],
+        ),
+        // Road 3 (closes epoch 0): voting period ends in EndBlock, applies autobahn params,
+        // and epoch 2 is derived from post-block params (epoch_length=5, lane_range_cap=12, max_txs=1500).
+        (3, start + 1 + 48 * 3_600, vec![]),
+    ];
+
+    let run = |engine: &dyn Engine| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut hashes = Vec::new();
+        for (height, timestamp, txs) in blocks.clone() {
+            let block = Block {
+                height,
+                timestamp,
+                time_nanos: timestamp * 1_000_000_000,
+                prevrandao: [0; 32],
+                hash: [height as u8; 32],
+                txs,
+            };
+            let executed = execute(engine, &mut state, &network, &tip, block).expect("executes");
+            assert!(
+                executed.output.receipts.iter().all(|r| r.status),
+                "road {height}"
+            );
+            tip = executed.tip;
+            hashes.push(executed.tip.app_hash);
+        }
+        let registry = crate::epochs::read(state.view())
+            .expect("read registry")
+            .expect("registry written");
+        let epochs = registry.epochs();
+        assert_eq!(epochs.len(), 3);
+        // Epochs 0 and 1 keep genesis params (length 3, roads 1..4 and 4..7).
+        assert_eq!(
+            (epochs[0].index, epochs[0].first_road, epochs[0].next_road),
+            (0, 1, 4)
+        );
+        assert_eq!(epochs[0].params.epoch_length, 3);
+        assert_eq!(
+            (epochs[1].index, epochs[1].first_road, epochs[1].next_road),
+            (1, 4, 7)
+        );
+        assert_eq!(epochs[1].params.epoch_length, 3);
+        // Epoch 2 adopts the governance-updated params (length 5, roads 7..12).
+        assert_eq!(
+            (epochs[2].index, epochs[2].first_road, epochs[2].next_road),
+            (2, 7, 12)
+        );
+        assert_eq!(epochs[2].params.epoch_length, 5);
+        assert_eq!(epochs[2].params.lanes.range(), 12);
+        assert_eq!(epochs[2].params.max_txs, 1_500);
+        hashes
+    };
+    let seq = run(&Sequential);
+    assert_eq!(seq, run(&BlockStm::default()));
+}
+
+#[test]
+fn signed_participation_pays_once_after_replay_and_pipelining() {
+    use axion_gov::{abi::Token, distribution, staking::POWER_REDUCTION};
+    use axion_p2p::autobahn::{
+        hash, msg_hash, AppProposal, CommitVote, MsgKind, PublicKey, RoadBlockHeader,
+        Signature as VoteSignature, SignedAppVote, SignedCommitVote, Timestamp,
+    };
+    use axion_p2p::hot;
+
+    let (mut network, operator, dao) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let settings = Arc::get_mut(network.governance.as_mut().unwrap())
+        .unwrap()
+        .distribution
+        .as_mut()
+        .unwrap();
+    settings.production_window = Some(2);
+    settings.participation = Some(Participation {
+        activity_weights: [2, 3, 5],
+        evidence_grace: 1,
+    });
+    let domain = [90; 32];
+    network.reward_domain = Some(domain);
+    let key = network.epochs.as_ref().unwrap().weights[0].0;
+    let sig = |digest: Hash| VoteSignature {
+        key: Some(PublicKey {
+            ed25519: Some(key.to_vec()),
+        }),
+        sig: Some(hot::sign(0, &[1; 32], &digest)),
+    };
+    let header = |height: u64| RoadBlockHeader {
+        index: Some(height),
+        epoch_index: Some((height - 1) / 3),
+        timestamp: Some(Timestamp {
+            seconds: Some(1_700_000_000 + height as i64),
+            nanos: Some(0),
+        }),
+        ..Default::default()
+    };
+    let consensus = |road, chain| {
+        let msg = CommitVote {
+            header: Some(header(road)),
+            view_number: Some(7),
+        };
+        Evidence::commit(
+            chain,
+            &[1; 32],
+            SignedCommitVote {
+                sig: Some(sig(msg_hash(MsgKind::CommitVote, &msg))),
+                msg: Some(msg),
+            },
+        )
+    };
+    let attestation = |road, app: Hash| {
+        let msg = AppProposal {
+            epoch_index: Some(0),
+            road_index: Some(road),
+            app_hash: Some(app.to_vec()),
+        };
+        Evidence::app(
+            domain,
+            &[1; 32],
+            SignedAppVote {
+                sig: Some(sig(msg_hash(MsgKind::AppVote, &msg))),
+                msg: Some(msg),
+            },
+        )
+    };
+    let claim = gov_call(
+        "withdrawDelegationRewards(address)",
+        &[Token::Uint(operator.into_word().into())],
+    );
+    let withdraw = |nonce| {
+        legacy(
+            nonce,
+            TxKind::Call(distribution::ADDRESS),
+            1_000_000,
+            0,
+            &claim,
+        )
+    };
+    let txs = [
+        vec![tipped_revert(0, 1)],
+        vec![tipped_revert(1, 3)],
+        vec![tipped_revert(2, 5)],
+        vec![withdraw(3)], // Still in the evidence grace period.
+        vec![],            // Settlement publishes the F1 credit.
+        vec![withdraw(4)],
+        vec![withdraw(5)], // Replay cannot pay the same credit again.
+    ];
+    let decoded = |height: u64, records: Vec<Evidence>| {
+        let mut block = test_block(height, txs[height as usize - 1].clone());
+        block.hash = hash(&header(height));
+        let lanes = if height == 1 { vec![key] } else { vec![] };
+        decode(&network, block)
+            .with_producers(lanes)
+            .with_reward_evidence(records)
+    };
+    let state = FlatState::new();
+    let missing = decode(&network, test_block(1, vec![])).with_producers(vec![key]);
+    assert!(plan(&Sequential, &state, &network, &Tip::default(), missing).is_err());
+
+    // A duplicate, a conflicting app hash, an authentic vote bound to
+    // another genesis and an authentic late vote all earn zero extra credit.
+    let records = |height, parent| match height {
+        2 => vec![
+            consensus(1, domain),
+            consensus(1, domain),
+            attestation(1, [0xee; 32]),
+        ],
+        3 => vec![consensus(2, domain), attestation(2, parent)],
+        4 => vec![
+            consensus(3, [0x55; 32]),
+            attestation(3, parent),
+            attestation(3, parent),
+        ],
+        5 => vec![consensus(3, domain)],
+        _ => vec![],
+    };
+    let (mut state, mut tip) = (state, Tip::default());
+    let mut hashes = vec![];
+    let base_fee = U256::from(1_000_000_000);
+    let mut tips = U256::ZERO;
+    let mut dao_due = U256::ZERO;
+    let mut pending = U256::ZERO;
+    let mut claimable = U256::ZERO;
+    // The operator starts with 3 SEI and self-delegates one at genesis.
+    let mut liquid = POWER_REDUCTION * U256::from(2);
+    for height in 1..=txs.len() as u64 {
+        if matches!(height, 4 | 6 | 7) {
+            state = FlatState::from_entries(state.entries());
+        }
+        let road = decoded(height, records(height, tip.app_hash));
+        let p = plan(&Sequential, &state, &network, &tip, road).unwrap();
+        let result = commit(&mut state, &network, &tip, p).unwrap();
+        tip = result.tip;
+        hashes.push(tip.app_hash);
+        let receipts = &result.output.receipts;
+        assert_eq!(receipts.len(), usize::from(height != 5));
+        if let Some(receipt) = receipts.first() {
+            let gas = U256::from(receipt.gas_used);
+            dao_due += gas * base_fee;
+            assert_eq!(receipt.status, height > 3);
+            if height <= 3 {
+                let price = U256::from(2 * height - 1);
+                assert_eq!(receipt.effective_gas_price, base_fee + price);
+                assert_eq!(receipt.gas_used % 2, 1);
+                tips += gas * price;
+            } else {
+                assert_eq!(receipt.effective_gas_price, base_fee);
+                assert_eq!(receipt.logs.len(), 1);
+                assert_eq!(receipt.logs[0].data, claimable.to_be_bytes::<32>());
+                claimable = U256::ZERO;
+            }
+        }
+        if height == 3 {
+            // Split once over three odd tips. The pool gets the spare wei.
+            dao_due += tips >> 1;
+            pending = POWER_REDUCTION + tips - (tips >> 1);
+            liquid += POWER_REDUCTION;
+            tips = U256::ZERO;
+        }
+        if height == 5 {
+            // Production 1/2, certified commits 2/3, app votes 2/3.
+            claimable = pending * U256::from(19) / U256::from(30);
+            dao_due += pending - claimable;
+            pending = U256::ZERO;
+        }
+        let balance = |a: Address| state.balance(&a.into_array()).unwrap();
+        assert_eq!(balance(distribution::FEE_COLLECTOR), tips);
+        assert_eq!(balance(distribution::pending_escrow()), pending);
+        assert_eq!(balance(distribution::escrow()), claimable);
+        assert_eq!(balance(dao), dao_due);
+        assert_eq!(
+            balance(operator) + tips + pending + claimable + dao_due,
+            liquid
+        );
+    }
+
+    let expected = state.entries();
+    let sealer = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let run = |engine: &dyn Engine| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut p = plan(engine, &state, &network, &tip, decoded(1, vec![])).unwrap();
+        assert!(plan_next(engine, &state, &network, &p, decoded(2, vec![])).is_err());
+        for (i, app) in hashes.iter().take(hashes.len() - 1).enumerate() {
+            let height = i as u64 + 2;
+            let next = decoded(height, records(height, *app));
+            let ((seal, ..), (next, ..)) =
+                seal_and_plan(engine, &sealer, &state, &network, &tip, &p, next);
+            tip = apply(&mut state, p, seal.unwrap()).unwrap().tip;
+            assert_eq!(tip.app_hash, *app);
+            p = next.unwrap();
+        }
+        let last = commit(&mut state, &network, &tip, p).unwrap();
+        assert_eq!(last.tip.app_hash, *hashes.last().unwrap());
+        assert_eq!(state.entries(), expected);
+    };
+    run(&Sequential);
+    run(&axion_engine::Evm2Sequential);
+    for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+        run(&BlockStm {
+            interpreter,
+            min_txs: 0,
+            min_gas: 0,
+            ..Default::default()
+        });
+    }
 }

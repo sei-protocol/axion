@@ -103,19 +103,30 @@ other mode.
   nothing. Direct transfers and the opening collector balance remain in
   the collector, outside the split.
 
-To build an Axion client restricted to the original fee rules, run
+For a standalone validator, choose one build and a matching native genesis.
+These commands keep the binaries in separate target directories.
 
 ```sh
-cargo build --locked --release -p axion-follow --bin axion --features legacy-fees
+cargo build --locked --release -p axion-follow --bin axion --features legacy-fees --target-dir target/legacy
+cargo build --locked --release -p axion-follow --bin axion --features weighted-fees --target-dir target/weighted
 ```
 
-Check for `legacy-fees` in `axion --version`. The binary accepts existing
-legacy genesis files unchanged, including networks without distribution.
-With distribution enabled, keep `track_collected_fees` absent or false
-and omit `settlement_offset` and `production_window`. This runs the original
-collector sweep and immediate settlement. The client rejects incompatible
-genesis files before opening a store. The flag never overrides a chain's
-rules. A normal build remains compatible with both fee modes.
+| Build | Accepted rules when `evm_distribution` is configured |
+| --- | --- |
+| `legacy-fees` | Original collector sweep and immediate settlement. Omit `track_collected_fees` or set it to false. Omit `settlement_offset`, `production_window` and `participation`. |
+| `weighted-fees` | [Weighted participation](#weighted-participation) with receipt tracking, a production window, deferred settlement and explicit weights and grace period. |
+| Neither flag | All valid genesis profiles, including intermediate tracked modes. |
+| Both flags | Reject distribution at genesis because the two restrictions conflict. |
+
+Check the selected flags with `axion --version` and run
+`axion genesis validate <genesis.json>` with the same binary. A build
+restriction never rewrites genesis or chooses the weights. Incompatible
+rules fail before a store opens. Networks without `evm_distribution` have
+no fee split and remain usable in every build.
+
+Use a fresh home and data directory for each mode. Start a validator with
+`axion node`. The lightweight `axion dev` block producer only imports the
+EVM allocation and chain parameters from a native genesis.
 
 At epoch close, the DAO receives half of the aggregate tips rounded down.
 For example, 41 one-wei tips give the DAO 20 wei and leave 21 wei for
@@ -208,8 +219,68 @@ The validator skips a new idle seal while a lane block awaits inclusion
 or after its lane has advanced in that window. If it cannot reconstruct
 the start of a window after catch-up, it skips the idle retry.
 
-Production tracking does not reduce rewards. Every validator still receives
-full participation credit at settlement.
+With `participation` omitted, production tracking leaves every validator
+on full participation credit at settlement.
+
+### Weighted participation
+
+For a new Axion network, set `evm_distribution.participation` alongside
+`track_collected_fees: true`, a positive `production_window` and a
+`settlement_offset`. An illustrative value for the participation object is
+
+```json
+{"activity_weights": [2, 3, 5], "evidence_grace": 12}
+```
+
+The three positive integer weights apply to production, consensus and
+execution in that order. There are no default weights or deadlines. Set
+`1 <= evidence_grace <= 256` and
+`evidence_grace <= settlement_offset < epoch_length`. A `legacy-fees` build
+rejects this genesis. Enabling scoring changes the genesis hash, wire
+traffic and state transitions. All nodes must agree from genesis.
+
+Each source road supplies one opportunity apiece for consensus and execution.
+Votes must appear in committed lane payloads from the following road through
+the source road plus the grace period, inclusive. Each record contains the
+original signed vote and a second signature binding it to this genesis.
+
+* Commit votes must match the canonical header. Votes accumulate across
+  payloads by view. Each view needs CommitQC voting power from the source
+  committee in these records. Even a valid local QC cannot fill a gap.
+  Each signer can earn one credit across the qualifying views. The first
+  three distinct valid views per signer are retained.
+* An app vote must match the canonical post-state hash of the source road.
+  It earns individual credit even without an AppQC. Execution waits for the
+  parent hash before planning the next road on these networks.
+
+At expiry the chain folds the votes into source-epoch counters. At settlement
+it multiplies the pool by the frozen stake share and the weighted mean of
+the three completion fractions, rounding down once per validator. Missed
+credit and rounding remainders go to the configured DAO. Neither increases
+any other validator's share.
+
+Each lane can contribute up to eight records and 288 KiB per road, with a
+96 KiB limit per record. The validator reserves capacity for public relay
+and can publish evidence without transactions. On a participating validator,
+call `sei_getRewardEvidence` with a road as a hex quantity (for example,
+`["0x2a"]`) to retrieve its signed records. Pass each returned hex string as
+the sole argument to `sei_submitRewardEvidence` on a serving validator,
+in the returned order. When available, the app vote comes first and the
+commit from the locally certified view precedes other commit views.
+This allows relay after a committee change. Each validator queues up to
+256 public records, with at most four waiting per source signer across all
+roads. Packing or expiry releases those slots. Admission is fee-free and
+does not guarantee inclusion. Unsealed queues are local and volatile.
+Only evidence in committed payloads affects rewards.
+
+Snapshot proofs include every certified lane block, including records
+beyond the scoring budget. A valid multi-block cut can exceed the 46 MiB
+proof limit. In that case the node skips that snapshot and keeps the prior
+one. The limit does not affect road validity or credit.
+
+See [Reward validation](reward-validation.md) for accounting and recovery
+tests and for commands to measure evidence size, signing, verification
+and inclusion delay.
 
 ## Node roles
 

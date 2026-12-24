@@ -5,10 +5,12 @@ use alloy_primitives::{hex, keccak256, U256};
 use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
     decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    DecodedTxs, Dropped, FlatState, Path, Pending, Planned, RowChange, SpecId, View,
+    DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned, RowChange, View,
 };
+use axion_gov::distribution::{Participation, ParticipationRoad};
 use axion_gov::Governance;
 use axion_ordering::Removed;
+use axion_p2p::rewards::Evidence;
 use axion_state_layout::flat::{physical_key, value_header, Write};
 use axion_state_layout::storage_key;
 use axion_types::BlockContext;
@@ -26,7 +28,7 @@ use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
     GENESIS_ALLOC_KEY,
 };
-use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
+use crate::epochs::{ConsensusParams, EpochError, EpochParams, Registry, EPOCH_KEY, EPOCH_STORE};
 
 #[cfg(feature = "sedna")]
 mod sedna;
@@ -42,9 +44,9 @@ pub const SEDNA_STORE: &str = "sedna";
 pub const SEDNA_ACTIVATION: &[u8] = b"activation";
 
 /// Bind genesis, local stores and imported snapshots to the same rules.
-/// The unpaid prototype had a different ready queue and stored only height.
+/// V3 binds the signed bounty and the contributing lane in every symbol row.
 pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
-    [b"sedna-height-v2".as_slice(), &height.to_be_bytes()].concat()
+    [b"sedna-height-v3".as_slice(), &height.to_be_bytes()].concat()
 }
 
 /// What a network fixes for every block.
@@ -74,9 +76,19 @@ pub struct Network {
     /// Inclusive `[V_min, V_max]` protocol version range supported by this binary.
     #[cfg(feature = "zero-downtime-upgrades")]
     pub supported_protocol_versions: (u64, u64),
+    /// Genesis hash signed by reward contributors on a participating chain.
+    pub reward_domain: Option<Hash>,
 }
 
 impl Network {
+    pub fn participation(&self) -> Option<Participation> {
+        self.governance
+            .as_ref()?
+            .distribution
+            .as_ref()?
+            .participation
+    }
+
     pub fn sedna_active(&self, height: u64) -> bool {
         self.sedna_height.is_some_and(|first| height >= first)
     }
@@ -122,7 +134,7 @@ impl Network {
         Self {
             evm: ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::AMSTERDAM,
+                forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
                 h_batch: None,
             },
             missing_account_balance: Some(missing_account_balance()),
@@ -139,6 +151,7 @@ impl Network {
                 crate::epochs::SUPPORTED_PROTOCOL_VERSION_MIN,
                 crate::epochs::SUPPORTED_PROTOCOL_VERSION_MAX,
             ),
+            reward_domain: None,
         }
     }
 }
@@ -195,6 +208,8 @@ pub struct Executed {
     pub base_fees: Vec<U256>,
     /// The transactions the canonical order left out, by reason.
     pub removed: Removed,
+    /// Whether this road wrote an updated epoch registry row.
+    pub epoch_written: bool,
 }
 
 /// Why [`execute`] failed, and so what `state` holds afterwards.
@@ -223,6 +238,7 @@ pub struct Decoded {
     block: Block,
     txs: DecodedTxs,
     producers: Option<Vec<[u8; 32]>>,
+    evidence: Option<Vec<Evidence>>,
     #[cfg(feature = "sedna")]
     sedna: Option<sedna::Road>,
 }
@@ -291,6 +307,13 @@ impl Decoded {
         self.producers.as_deref()
     }
 
+    /// The records in committed lane order, independently of the local QC.
+    /// As with producers, an observed empty list differs from missing input.
+    pub fn with_reward_evidence(mut self, records: Vec<Evidence>) -> Self {
+        self.evidence = Some(records);
+        self
+    }
+
     pub fn block(&self) -> &Block {
         &self.block
     }
@@ -332,6 +355,7 @@ pub fn decode_with(
         #[cfg(feature = "sedna")]
         sedna: None,
         producers: None,
+        evidence: None,
     }
 }
 
@@ -345,6 +369,7 @@ pub struct Plan {
     base_fees: Vec<U256>,
     pending: Pending,
     removed: Removed,
+    epoch_written: bool,
 }
 
 impl Plan {
@@ -379,6 +404,7 @@ pub fn plan(
         state.view(),
         network,
         &tip.block_hash,
+        Some(tip.app_hash),
         None,
         decoded,
     )
@@ -390,6 +416,7 @@ fn plan_on(
     state: View<'_>,
     network: &Network,
     parent_hash: &Hash,
+    parent_app_hash: Option<Hash>,
     parent_base_fees: Option<&[U256]>,
     Decoded {
         block,
@@ -397,6 +424,7 @@ fn plan_on(
         #[cfg(feature = "sedna")]
         sedna,
         producers,
+        evidence,
     }: Decoded,
 ) -> Result<Plan, ExecuteError> {
     #[cfg(feature = "sedna")]
@@ -422,14 +450,27 @@ fn plan_on(
         }
         road
     };
+    let epoch_registry = match &network.epochs {
+        Some(_) => crate::epochs::read(state).map_err(|e| internal(e.to_string()))?,
+        None => None,
+    };
     // A programmatically assembled network need not have gone through
-    // genesis validation. Check its actual schedule before executing a road.
+    // genesis validation. Check the active epoch's length before executing a road.
     if let Some(d) = network
         .governance
         .as_ref()
         .and_then(|gov| gov.distribution.as_ref())
     {
-        let length = network.epochs.as_ref().map_or(0, |e| e.params.epoch_length);
+        let length = epoch_registry
+            .as_ref()
+            .and_then(|r| {
+                r.epochs()
+                    .iter()
+                    .find(|e| (e.first_road..e.next_road).contains(&block.height))
+            })
+            .map(|e| e.params.epoch_length)
+            .or_else(|| network.epochs.as_ref().map(|e| e.params.epoch_length))
+            .unwrap_or(0);
         d.validate_epoch_length(length)
             .map_err(|e| ExecuteError::Invalid(BlockError::Internal(e)))?;
     }
@@ -439,7 +480,13 @@ fn plan_on(
     };
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
-    let context = block_context(network, &block, parent_hash, base_fee);
+    let context = block_context(
+        network,
+        epoch_registry.as_ref(),
+        &block,
+        parent_hash,
+        base_fee,
+    );
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -472,9 +519,18 @@ fn plan_on(
     };
     #[cfg(not(feature = "zero-downtime-upgrades"))]
     let base_natives: &dyn Natives = network.natives();
+    let (production, participation) = activities(
+        network,
+        state,
+        &block,
+        parent_app_hash,
+        producers.as_deref(),
+        evidence,
+    )?;
     let genesis = Genesis {
         protocol_accounts: network.initial_height == Some(block.height),
-        production: production_on(network, state, block.height, producers.as_deref())?,
+        production,
+        participation,
         alloc: network
             .alloc
             .as_deref()
@@ -514,16 +570,29 @@ fn plan_on(
     #[cfg(not(feature = "zero-downtime-upgrades"))]
     let (epochs, staged) = {
         let staged = state.stage(block.height, &[("evm", &planned.writes)]);
-        let epochs = epoch_writes(network, state, block.height, &planned.writes)?;
+        let epochs = epoch_writes(
+            network,
+            state,
+            epoch_registry,
+            block.height,
+            &planned.writes,
+        )?;
         (epochs, staged)
     };
     #[cfg(feature = "zero-downtime-upgrades")]
     let (epochs, staged) = {
-        let (epochs, upgrade_clears) = epoch_writes(network, state, block.height, &planned.writes)?;
+        let (epochs, upgrade_clears) = epoch_writes(
+            network,
+            state,
+            epoch_registry,
+            block.height,
+            &planned.writes,
+        )?;
         planned.writes.extend(upgrade_clears);
         let staged = state.stage(block.height, &[("evm", &planned.writes)]);
         (epochs, staged)
     };
+    let epoch_written = !epochs.is_empty();
     let misc = misc_writes(network, &block);
     let pending = staged
         .and_then(|staged| {
@@ -547,18 +616,35 @@ fn plan_on(
         base_fees,
         pending,
         removed,
+        epoch_written,
     })
 }
 
-fn production_on<'a>(
+type Activities<'a> = (
+    Option<axion_gov::distribution::Production<'a>>,
+    Option<(Participation, ParticipationRoad)>,
+);
+
+/// Only the verified cut supplies activity. Never consult a local commit
+/// or application certificate, whose selection of signers can vary by node.
+fn activities<'a>(
     network: &Network,
     state: View<'_>,
-    height: u64,
+    block: &Block,
+    parent_app_hash: Option<Hash>,
     producers: Option<&'a [[u8; 32]]>,
-) -> Result<Option<axion_gov::distribution::Production<'a>>, ExecuteError> {
-    if network.production_window().is_none() {
-        return Ok(None);
+    evidence: Option<Vec<Evidence>>,
+) -> Result<Activities<'a>, ExecuteError> {
+    let params = network.participation();
+    if params.is_some() != evidence.is_some() {
+        return Err(ExecuteError::Invalid(BlockError::Internal(
+            "missing or unexpected reward evidence input".into(),
+        )));
     }
+    if network.production_window().is_none() {
+        return Ok((None, None));
+    }
+    let height = block.height;
     let producers = producers.ok_or_else(|| {
         ExecuteError::Invalid(BlockError::Internal(
             "missing verified production input".into(),
@@ -572,36 +658,159 @@ fn production_on<'a>(
         .checked_sub(epochs.first_road)
         .and_then(|n| n.checked_rem(epochs.params.epoch_length))
         .ok_or_else(|| internal("production road outside the epoch schedule".into()))?;
-    let committee = if road_in_epoch == 0 {
-        let registry = if height == epochs.first_road {
+    let registry = if road_in_epoch == 0 || evidence.as_ref().is_some_and(|v| !v.is_empty()) {
+        Some(if height == epochs.first_road {
             epochs.genesis().map_err(|e| internal(e.to_string()))?
         } else {
             crate::epochs::read(state)
                 .map_err(|e| internal(e.to_string()))?
                 .ok_or_else(|| internal("missing production registry".into()))?
-        };
-        let epoch = registry
-            .epochs()
-            .iter()
-            .find(|e| e.first_road == height && Some(e.index) == epochs.epoch_of(height))
-            .ok_or_else(|| internal("missing production committee".into()))?;
-        Some(epoch.members.iter().map(|m| m.key).collect())
+        })
     } else {
         None
     };
-    Ok(Some(axion_gov::distribution::Production {
+    let members = if road_in_epoch == 0 {
+        let epoch = registry
+            .as_ref()
+            .and_then(|r| {
+                r.epochs()
+                    .iter()
+                    .find(|e| e.first_road == height && Some(e.index) == epochs.epoch_of(height))
+            })
+            .ok_or_else(|| internal("missing production committee".into()))?;
+        Some(&epoch.members)
+    } else {
+        None
+    };
+    let production = axion_gov::distribution::Production {
         road_in_epoch,
-        committee,
+        committee: members.map(|ms| ms.iter().map(|m| m.key).collect()),
         producers,
-    }))
+    };
+    let participation = if let Some((params, evidence)) = params.zip(evidence) {
+        let domain = network
+            .reward_domain
+            .ok_or_else(|| internal("missing reward domain".into()))?;
+        let parent_app_hash = parent_app_hash
+            .ok_or_else(|| internal("participation requires the sealed parent app hash".into()))?;
+        let votes = verify_evidence(
+            registry.as_ref(),
+            epochs,
+            height,
+            params.evidence_grace,
+            domain,
+            &evidence,
+        )?;
+        Some((
+            params,
+            ParticipationRoad {
+                height,
+                header_hash: block.hash,
+                parent_app_hash,
+                committee: members.map(|ms| ms.iter().map(|m| (m.key, m.weight)).collect()),
+                votes,
+            },
+        ))
+    } else {
+        None
+    };
+    Ok((Some(production), participation))
+}
+
+/// The registry retained in application state includes the previous
+/// committee at rollover. Both signatures use the source epoch's keys.
+fn verify_evidence(
+    registry: Option<&crate::epochs::Registry>,
+    epochs: &EpochParams,
+    height: u64,
+    grace: u64,
+    domain: Hash,
+    records: &[Evidence],
+) -> Result<Vec<axion_gov::distribution::VerifiedVote>, ExecuteError> {
+    use axion_p2p::verify::{Committee, Epoch, Member};
+    use rayon::prelude::*;
+    use std::collections::BTreeMap;
+
+    if records.len() > axion_types::MAX_VALIDATORS * axion_p2p::rewards::MAX_LANE_RECORDS {
+        return Err(internal("reward record count above road limit".into()));
+    }
+    let mut sources = BTreeMap::new();
+    for record in records {
+        let Some(road) = record
+            .road()
+            .filter(|r| *r < height && height - *r <= grace)
+        else {
+            continue;
+        };
+        let Some(index) = epochs.epoch_of(road) else {
+            continue;
+        };
+        if sources.contains_key(&index) || record.epoch() != Some(index) {
+            continue;
+        }
+        let epoch = registry
+            .and_then(|r| r.epochs().iter().find(|e| e.index == index))
+            .ok_or_else(|| internal("missing reward source committee".into()))?;
+        let members = epoch
+            .members
+            .iter()
+            .map(|m| Member {
+                key: m.key,
+                joined: m.joined,
+                weight: m.weight,
+            })
+            .collect();
+        let committee = Committee::new(members)
+            .map_err(|e| internal(e.to_string()))?
+            .with_lane_limits(epoch.params.lanes);
+        sources.insert(
+            index,
+            Epoch {
+                index,
+                first_road: epoch.first_road,
+                next_road: epoch.next_road,
+                committee,
+            },
+        );
+    }
+    // Preserve committed order when applying the per-member view bound.
+    Ok(records
+        .par_iter()
+        .filter_map(|record| {
+            let road = record.road()?;
+            if road >= height || height - road > grace {
+                return None;
+            }
+            let v = record.verify(domain, sources.get(&record.epoch()?)?)?;
+            Some(axion_gov::distribution::VerifiedVote {
+                key: v.key,
+                road: v.road,
+                epoch: v.epoch,
+                view: v.view,
+                commitment: v.commitment,
+            })
+        })
+        .collect())
 }
 
 fn block_context(
     network: &Network,
+    epoch_registry: Option<&Registry>,
     block: &Block,
     parent_hash: &Hash,
     base_fee: U256,
 ) -> BlockContext {
+    let (epoch, closing_epoch) = match (epoch_registry, &network.epochs) {
+        (Some(registry), _) => (
+            registry.epoch_of(block.height),
+            registry.closing_epoch(block.height),
+        ),
+        (None, Some(params)) => (
+            params.epoch_of(block.height),
+            params.closing_epoch(block.height),
+        ),
+        (None, None) => (None, None),
+    };
     BlockContext {
         number: block.height,
         timestamp: block.timestamp,
@@ -612,14 +821,8 @@ fn block_context(
         base_fee: base_fee.to_be_bytes(),
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
-        epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.epoch_of(block.height)),
-        closing_epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.closing_epoch(block.height)),
+        epoch,
+        closing_epoch,
     }
 }
 
@@ -637,66 +840,100 @@ fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
     misc
 }
 
-/// The new committee depends on staking changes made by this very block.
+/// The new committee and epoch params depend on staking and governance changes
+/// made by this very block.
 #[cfg(not(feature = "zero-downtime-upgrades"))]
 fn epoch_writes(
     network: &Network,
     state: View<'_>,
+    before: Option<Registry>,
     height: u64,
     writes: &[Write],
 ) -> Result<Vec<Write>, ExecuteError> {
-    let Some(params) = &network.epochs else {
-        return Ok(Vec::new());
-    };
-    Ok(params
-        .row_on(state, height, |slot| {
-            contract_storage_after(
-                state,
-                writes,
-                axion_gov::staking::ADDRESS.into_array(),
-                slot,
+    Ok(match &network.epochs {
+        Some(params) => params
+            .row_on_with_params(
+                before,
+                height,
+                |slot| {
+                    storage_after(
+                        state,
+                        writes,
+                        axion_gov::staking::ADDRESS.into_array(),
+                        slot,
+                    )
+                    .map(U256::from_be_bytes)
+                },
+                || {
+                    let stored = axion_gov::params::read_autobahn_with(|slot| {
+                        storage_after(state, writes, axion_gov::params::ADDRESS.into_array(), slot)
+                    })?;
+                    stored.map(ConsensusParams::from_autobahn).transpose()
+                },
             )
-        })
-        .map_err(|e| internal(e.to_string()))?
-        .map(|row| Write {
-            key: EPOCH_KEY.to_vec(),
-            value: Some(row),
-        })
-        .into_iter()
-        .collect())
+            .map_err(|e| internal(e.to_string()))?
+            .map(|row| Write {
+                key: EPOCH_KEY.to_vec(),
+                value: Some(row),
+            })
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    })
 }
 
-/// The new committee depends on staking changes made by this very block.
+/// The new committee and epoch params depend on staking and governance changes
+/// made by this very block.
 /// Returns `(epoch_store_writes, evm_upgrade_slot_clears)`.
 #[cfg(feature = "zero-downtime-upgrades")]
 fn epoch_writes(
     network: &Network,
     state: View<'_>,
+    before: Option<Registry>,
     height: u64,
     writes: &[Write],
 ) -> Result<(Vec<Write>, Vec<Write>), ExecuteError> {
     let Some(params) = &network.epochs else {
         return Ok((Vec::new(), Vec::new()));
     };
+    let closing = match before.as_ref() {
+        Some(reg) => reg
+            .epochs()
+            .iter()
+            .any(|e| e.next_road.checked_sub(1) == Some(height)),
+        None => params.closing_epoch(height).is_some(),
+    };
     let Some(registry) = params
-        .registry_on(state, height, network.genesis_protocol_version, |slot| {
-            contract_storage_after(
-                state,
-                writes,
-                axion_gov::staking::ADDRESS.into_array(),
-                slot,
-            )
-        })
+        .registry_on_with_params(
+            before,
+            height,
+            network.genesis_protocol_version,
+            |slot| {
+                storage_after(
+                    state,
+                    writes,
+                    axion_gov::staking::ADDRESS.into_array(),
+                    slot,
+                )
+                .map(U256::from_be_bytes)
+            },
+            || {
+                let stored = axion_gov::params::read_autobahn_with(|slot| {
+                    storage_after(state, writes, axion_gov::params::ADDRESS.into_array(), slot)
+                })?;
+                stored.map(ConsensusParams::from_autobahn).transpose()
+            },
+        )
         .map_err(|e| internal(e.to_string()))?
     else {
         return Ok((Vec::new(), Vec::new()));
     };
     let mut evm_clears = Vec::new();
-    let registry = if params.closing_epoch(height).is_some() {
+    let registry = if closing {
         let upgrade_addr = axion_gov::upgrade::ADDRESS.into_array();
         let read_u64 = |slot: U256| -> Result<u64, ExecuteError> {
-            contract_storage_after(state, writes, upgrade_addr, slot)
-                .map(|v| v.as_limbs()[0])
+            storage_after(state, writes, upgrade_addr, slot)
+                .map(|b| U256::from_be_bytes(b).as_limbs()[0])
                 .map_err(|e| internal(e.to_string()))
         };
         let pending = axion_gov::upgrade::PendingProtocolUpgrade {
@@ -768,27 +1005,26 @@ fn epoch_writes(
     ))
 }
 
-/// A contract address's storage `slot` once the block whose EVM writes are
-/// `writes` has executed on `state`.
-fn contract_storage_after(
+/// `address`'s storage `slot` once the block whose EVM writes are `writes` has
+/// executed on `state`.
+fn storage_after(
     state: View<'_>,
     writes: &[Write],
     address: [u8; 20],
     slot: U256,
-) -> Result<U256, EpochError> {
+) -> Result<[u8; 32], EpochError> {
     let slot = slot.to_be_bytes::<32>();
     let key = storage_key(&address, &slot);
-    let value = match writes.iter().rev().find(|w| w.key[..] == key[..]) {
-        Some(write) => write.value.as_deref().map_or([0; 32], |v| {
+    match writes.iter().rev().find(|w| w.key[..] == key[..]) {
+        Some(write) => Ok(write.value.as_deref().map_or([0; 32], |v| {
             let mut word = [0; 32];
             word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
             word
-        }),
+        })),
         None => state
             .storage(&address, &slot)
-            .map_err(|e| EpochError::from(e.to_string()))?,
-    };
-    Ok(U256::from_be_bytes(value))
+            .map_err(|e| EpochError::from(e.to_string())),
+    }
 }
 
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks
@@ -946,6 +1182,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         base_fees,
         pending,
         removed,
+        epoch_written,
         ..
     } = plan;
     if seal.tip.block_hash != hash {
@@ -972,6 +1209,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         tip: seal.tip,
         base_fees,
         removed,
+        epoch_written,
     })
 }
 
@@ -987,11 +1225,24 @@ pub fn commit(
 }
 
 /// Executes `next` on the state that `plan`, made on `state`, leaves.
+/// Weighted participation requires the parent's sealed app hash. Use
+/// [`seal_and_plan`] for that profile.
 pub fn plan_next(
     engine: &dyn Engine,
     state: &FlatState,
     network: &Network,
     plan: &Plan,
+    next: Decoded,
+) -> Result<Plan, ExecuteError> {
+    plan_after(engine, state, network, plan, None, next)
+}
+
+fn plan_after(
+    engine: &dyn Engine,
+    state: &FlatState,
+    network: &Network,
+    plan: &Plan,
+    app_hash: Option<Hash>,
     next: Decoded,
 ) -> Result<Plan, ExecuteError> {
     let after = state
@@ -1002,6 +1253,7 @@ pub fn plan_next(
         after,
         network,
         &plan.hash,
+        app_hash,
         Some(&plan.base_fees),
         next,
     )
@@ -1012,8 +1264,8 @@ pub fn plan_next(
 pub type Timed<T> = (Result<T, ExecuteError>, Duration, Duration);
 
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
-/// executes on the state the plan leaves, so the next block's execution does
-/// not wait for this one's hashes. Also returns how long each of the two ran
+/// executes on the state the plan leaves. Weighted participation waits for
+/// the parent seal before planning. Also returns how long each of the two ran
 /// and when it ended, so a wait for the seal job to start counts too.
 pub fn seal_and_plan(
     engine: &dyn Engine,
@@ -1024,6 +1276,22 @@ pub fn seal_and_plan(
     plan: &Plan,
     next: Decoded,
 ) -> (Timed<Seal>, Timed<Plan>) {
+    // A vote in r+1 may refer to the exact post-state of r. Make that
+    // dependency explicit only for chains that pay for attestations.
+    if network.participation().is_some() {
+        let began = Instant::now();
+        let sealed = sealer.install(|| seal(state, network, tip, plan));
+        let elapsed = began.elapsed();
+        let started = Instant::now();
+        let following = match &sealed {
+            Ok(s) => plan_after(engine, state, network, plan, Some(s.tip.app_hash), next),
+            Err(_) => Err(internal("parent seal failed".into())),
+        };
+        return (
+            (sealed, elapsed, elapsed),
+            (following, started.elapsed(), began.elapsed()),
+        );
+    }
     let mut sealed = None;
     let began = Instant::now();
     let next = sealer.in_place_scope(|scope| {

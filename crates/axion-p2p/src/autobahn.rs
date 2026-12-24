@@ -57,6 +57,9 @@ pub struct Payload {
     pub total_gas_wanted: Option<u64>,
     #[prost(uint64, optional, tag = "8")]
     pub total_gas_estimated: Option<u64>,
+    /// Axion participation records. An empty list adds no bytes to legacy payloads.
+    #[prost(bytes = "vec", repeated, tag = "100")]
+    pub reward_evidence: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -234,7 +237,7 @@ pub fn lane_proposal_hash(block: &Block, epoch_index: Option<u64>) -> Hash {
                 + block_len as usize;
             let mut wrapper = Vec::with_capacity(proposal_len + 12);
             encode_key(
-                MsgKind::LaneProposalV3 as u32,
+                MsgKind::LaneProposalV3.tag(),
                 WireType::LengthDelimited,
                 &mut wrapper,
             );
@@ -402,6 +405,54 @@ pub struct StreamQcsReq {
     pub next_block: u64,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct NodePublicKey {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub ed25519: Option<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct HostPort {
+    #[prost(string, optional, tag = "1")]
+    pub hostname: Option<String>,
+    #[prost(uint32, optional, tag = "2")]
+    pub port: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValidatorAddr {
+    #[prost(message, optional, tag = "1")]
+    pub node_key: Option<NodePublicKey>,
+    #[prost(message, optional, tag = "2")]
+    pub host_port: Option<HostPort>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValidatorAddrAnnouncement {
+    #[prost(uint64, optional, tag = "1")]
+    pub version: Option<u64>,
+    #[prost(message, optional, tag = "4")]
+    pub addr: Option<ValidatorAddr>,
+    #[prost(uint64, optional, tag = "5")]
+    pub chain_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SignedValidatorAddrAnnouncement {
+    #[prost(message, optional, tag = "1")]
+    pub msg: Option<ValidatorAddrAnnouncement>,
+    #[prost(message, optional, tag = "2")]
+    pub sig: Option<Signature>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValidatorAddrMsg {
+    #[prost(uint64, optional, tag = "1")]
+    pub epoch: Option<u64>,
+    #[prost(message, optional, tag = "2")]
+    pub announcement: Option<SignedValidatorAddrAnnouncement>,
+}
+
 pub type Hash = [u8; 32];
 
 /// The hash of a canonically encoded message.
@@ -412,16 +463,34 @@ pub fn hash(msg: &impl Message) -> Hash {
 /// The kinds of signed message, each a field of the `Msg` oneof.
 #[derive(Clone, Copy)]
 pub enum MsgKind {
-    Proposal = 3,
-    TimeoutVote = 6,
-    AppVote = 7,
-    PrepareVote = 8,
-    CommitVote = 9,
-    LaneProposal = 10,
-    LaneVote = 12,
+    Proposal,
+    TimeoutVote,
+    AppVote,
+    PrepareVote,
+    CommitVote,
+    LaneProposal,
+    LaneVote,
     /// Not a sei-tendermint kind: the tip vote of a post-quantum committee.
-    TipVote = 13,
-    LaneProposalV3 = 14,
+    TipVote,
+    LaneProposalV3,
+    ValidatorAddrAnnouncement,
+}
+
+impl MsgKind {
+    pub const fn tag(self) -> u32 {
+        match self {
+            Self::Proposal => 3,
+            Self::TimeoutVote => 6,
+            Self::AppVote => 7,
+            Self::PrepareVote => 8,
+            Self::CommitVote => 9,
+            Self::LaneProposal => 10,
+            Self::LaneVote => 12,
+            Self::TipVote => 13,
+            Self::LaneProposalV3 => 14,
+            Self::ValidatorAddrAnnouncement => 14,
+        }
+    }
 }
 
 /// The hash validators sign: that of `msg` wrapped in the `Msg` oneof.
@@ -440,7 +509,7 @@ fn digest_wrapper(buf: &[u8]) -> Hash {
 }
 
 fn encode_wrapper(kind: MsgKind, msg: &impl Message, buf: &mut Vec<u8>) {
-    prost::encoding::encode_key(kind as u32, prost::encoding::WireType::LengthDelimited, buf);
+    prost::encoding::encode_key(kind.tag(), prost::encoding::WireType::LengthDelimited, buf);
     prost::encoding::encode_varint(msg.encoded_len() as u64, buf);
     msg.encode(buf).expect("Vec grows");
 }

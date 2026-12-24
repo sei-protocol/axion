@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
+use axion_engine::ForkSchedule;
 use axion_gov::gov::{Electorate, Genesis as GovGenesis};
 use axion_gov::params::{self, Gov};
 use axion_gov::staking::{self, GenesisValidator as StakingValidator};
@@ -55,6 +56,7 @@ pub struct Genesis {
     pub evm_governance: Option<EvmGovernance>,
     pub evm_staking: Option<EvmStaking>,
     pub evm_distribution: Option<distribution::Genesis>,
+    pub forks: ForkSchedule,
     pub pq: Option<PqGenesis>,
 }
 
@@ -117,12 +119,20 @@ struct RawGenesis {
     evm_staking: Option<RawStaking>,
     #[serde(default)]
     evm_distribution: Option<RawDistribution>,
+    #[serde(default = "default_fork_time")]
+    osaka_time: Option<i64>,
+    #[serde(default = "default_fork_time")]
+    sei_amsterdam_time: Option<i64>,
     #[serde(default)]
     pq: Option<RawPq>,
 }
 
 fn default_initial_height() -> u64 {
     1
+}
+
+fn default_fork_time() -> Option<i64> {
+    Some(0)
 }
 
 #[derive(Deserialize)]
@@ -287,6 +297,8 @@ struct RawDistribution {
     settlement_offset: Option<u64>,
     #[serde(default)]
     production_window: Option<u64>,
+    #[serde(default)]
+    participation: Option<distribution::Participation>,
     #[serde(default = "withdraw_enabled")]
     withdraw_addr_enabled: bool,
     #[serde(default)]
@@ -350,6 +362,7 @@ impl RawDistribution {
             track_collected_fees: self.track_collected_fees,
             settlement_offset: self.settlement_offset,
             production_window: self.production_window,
+            participation: self.participation,
             params: params::Distribution {
                 dao_address: parse_address(&self.dao_address)
                     .map_err(|e| format!("dao_address: {e}"))?,
@@ -655,6 +668,17 @@ impl Genesis {
             .transpose()
             .map_err(|e| format!("evm_distribution: {e}"))?;
 
+        let fork_time = |raw: Option<i64>| match raw {
+            None => None,
+            Some(t) if t < 0 => None,
+            Some(t) => Some(t as u64),
+        };
+        let forks = ForkSchedule {
+            osaka_time: fork_time(raw.osaka_time),
+            sei_amsterdam_time: fork_time(raw.sei_amsterdam_time),
+        };
+        forks.validate().map_err(|e| format!("evm forks: {e}"))?;
+
         let pq = match raw.pq {
             Some(rpq) => {
                 #[cfg(not(feature = "pq"))]
@@ -716,6 +740,7 @@ impl Genesis {
             evm_governance,
             evm_staking,
             evm_distribution,
+            forks,
             pq,
         })
     }
@@ -869,6 +894,25 @@ impl Genesis {
                 put_str(&mut h, "production_window");
                 h.update(window.to_be_bytes());
             }
+            if let Some(p) = d.participation {
+                put_str(&mut h, "participation-v1");
+                for weight in p.activity_weights {
+                    h.update(weight.to_be_bytes());
+                }
+                h.update(p.evidence_grace.to_be_bytes());
+            }
+        }
+        if self.forks != ForkSchedule::AMSTERDAM_AT_GENESIS {
+            put_str(&mut h, "evm_forks");
+            for time in [self.forks.osaka_time, self.forks.sei_amsterdam_time] {
+                match time {
+                    Some(t) => {
+                        h.update([1]);
+                        h.update(t.to_be_bytes());
+                    }
+                    None => h.update([0]),
+                }
+            }
         }
         h.finalize().into()
     }
@@ -904,6 +948,7 @@ impl Genesis {
                 params: g.params.clone(),
                 starting_proposal_id: g.starting_proposal_id,
                 applied_upgrades: g.applied_upgrades.clone(),
+                autobahn: Some(self.epoch.to_autobahn()),
             },
             Electorate::new(voters),
             governance::upgrades(release_names, skip_heights, test_upgrades),
@@ -1050,6 +1095,9 @@ fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
                     "evm_distribution.{key} must be a nonnegative integer"
                 ));
             }
+        }
+        if d.get("participation").is_some_and(|v| !v.is_object()) {
+            return Err("evm_distribution.participation must be an object".into());
         }
         if let Some(schedule) = d.get("token_release_schedule") {
             let periods = schedule
@@ -1611,6 +1659,53 @@ mod tests {
     }
 
     #[test]
+    fn participation_requires_a_complete_profile_and_binds_the_genesis() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        doc["epoch"]["epoch_length"] = json!(4);
+        doc["evm_distribution"] = json!({
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "track_collected_fees": true, "settlement_offset": 2, "production_window": 2
+        });
+        let parse = |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap());
+        let prior = parse(&doc).unwrap().hash();
+        let profile = json!({"activity_weights":[2,3,4], "evidence_grace":2});
+        doc["evm_distribution"]["participation"] = profile.clone();
+        let active = parse(&doc).unwrap();
+        assert_ne!(prior, active.hash());
+        let gov = active.build_governance("", vec![], false).unwrap().unwrap();
+        let p = gov.distribution.unwrap().participation.unwrap();
+        assert_eq!(p.activity_weights, [2, 3, 4]);
+        assert_eq!(p.evidence_grace, 2);
+        for variant in [
+            json!({"activity_weights":[2,3,4], "evidence_grace":1}),
+            json!({"activity_weights":[2,4,3], "evidence_grace":2}),
+        ] {
+            doc["evm_distribution"]["participation"] = variant;
+            assert_ne!(parse(&doc).unwrap().hash(), active.hash());
+        }
+        for bad in [
+            json!(null),
+            json!({}),
+            json!([[1, 1, 1], 1]),
+            json!({"activity_weights":[0,1,1], "evidence_grace":1}),
+            json!({"activity_weights":[1,1], "evidence_grace":1}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":0}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":3}),
+            json!({"activity_weights":[1,1,1], "evidence_grace":1, "extra":1}),
+        ] {
+            doc["evm_distribution"]["participation"] = bad;
+            assert!(parse(&doc).is_err());
+        }
+        doc["evm_distribution"]["participation"] = profile;
+        doc["evm_distribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("production_window");
+        assert!(parse(&doc).is_err());
+    }
+
+    #[test]
     fn genesis_binds_normalised_distribution_fields() {
         use serde_json::json;
         let mut doc = full_fixture();
@@ -2073,6 +2168,13 @@ mod tests {
             }),
             ("evm_staking.create_validator_enabled", |v| {
                 v["evm_staking"]["params"]["create_validator_enabled"] = serde_json::json!(true);
+            }),
+            ("osaka_time", |v| {
+                v["osaka_time"] = serde_json::json!(1_000);
+                v["sei_amsterdam_time"] = serde_json::json!(2_000);
+            }),
+            ("sei_amsterdam_time_null", |v| {
+                v["sei_amsterdam_time"] = serde_json::Value::Null;
             }),
         ];
         #[cfg(feature = "pq")]

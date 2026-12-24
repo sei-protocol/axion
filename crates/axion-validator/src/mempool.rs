@@ -1364,6 +1364,7 @@ impl Mempool {
             total_gas_wanted: Some(plan.wanted),
             total_gas_estimated: Some(plan.estimated),
             txs: raw_txs,
+            reward_evidence: Vec::new(),
         }
     }
 }

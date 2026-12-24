@@ -997,6 +997,7 @@ dependencies = [
  "axion-engine",
  "axion-executor",
  "axion-giga",
+ "axion-gov",
  "axion-lthash",
  "axion-node",
  "axion-p2p",
@@ -1301,6 +1302,25 @@ dependencies = [
  "ed25519-dalek",
  "rayon",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "axion-sednaload"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "axion-sedna",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "jsonrpsee",
+ "k256 0.13.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

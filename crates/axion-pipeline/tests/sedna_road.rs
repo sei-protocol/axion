@@ -134,6 +134,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
         expiry: 50,
         fee_per_byte: FEE_PER_BYTE,
         gas_limit: 21_000,
+        bounty: 0,
         symbol_len: 64,
         decode_threshold: 6,
         symbols_per_lane: 2,
@@ -275,6 +276,7 @@ fn priced_fixture(network: &Network, gas_limit: u64, key: u8, fee_per_byte: u64)
         expiry: 4,
         fee_per_byte,
         gas_limit,
+        bounty: 0,
         symbol_len: 64,
         decode_threshold: 6,
         symbols_per_lane: 2,
@@ -776,4 +778,59 @@ fn underpriced_and_unfunded_bundles_are_dropped_even_on_testnet() {
         assert_eq!(acc.pending_count(), 0);
         assert!(acc.take_changes().is_empty());
     }
+}
+
+#[test]
+fn junk_0x7e_envelope_does_not_read_parent_state() {
+    struct NoParentRead;
+    impl axion_pipeline::decoding::SednaLedger for NoParentRead {
+        fn read_parent<T>(
+            &self,
+            _: u64,
+            _: impl FnOnce(&FlatState) -> Result<T, String>,
+        ) -> Result<T, String> {
+            Err("unexpected parent state read for junk 0x7e road".into())
+        }
+    }
+
+    let network = active_network(30_000_000);
+    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let junk = vec![0x7e, 0xff, 0x00];
+    let mut lanes = vec![(lane_id_for(lane_key(1)), 1)];
+    let (_, result) = resolve_sedna_road(
+        &network,
+        road(1, vec![junk]),
+        &mut lanes,
+        &mut acc,
+        &NoParentRead,
+        &|_| None,
+    )
+    .expect("junk 0x7e should bypass parent reads");
+    assert_eq!(result.dropped_invalid, 1);
+    assert_eq!(result.verified_bundles, 0);
+    assert_eq!(acc.pending_count(), 0);
+
+    // A full road leaves a transaction ready for the next gas budget.
+    let raw = fixture(&network, 21_000);
+    let refs: Vec<_> = (1..=3)
+        .zip(&raw)
+        .map(|(i, bytes)| (lane_key(i), bytes.as_slice()))
+        .collect();
+    acc.ingest_paid_road(1, &refs, 0, |_| Ok(Some(Default::default())))
+        .unwrap();
+    assert!(acc.has_deferred());
+    let underpriced = priced_fixture(&network, 21_000, 2, 1).remove(0);
+    let (_, outcome) = resolve_sedna_road(
+        &network,
+        road(2, vec![vec![BUNDLE_TYPE_BYTE], underpriced]),
+        &mut vec![(lane_id_for(lane_key(1)), 2)],
+        &mut acc,
+        &NoParentRead,
+        &|_| None,
+    )
+    .unwrap();
+    assert_eq!(outcome.dropped_invalid, 2);
+    assert_eq!(outcome.verified_bundles, 0);
+    assert_eq!(outcome.decoded.len(), 1);
+    assert!(!acc.has_deferred());
 }

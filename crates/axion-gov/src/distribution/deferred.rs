@@ -179,6 +179,11 @@ impl DistributionStore<'_> {
     fn settle_pending(&mut self, epoch: u64) -> Result<(), String> {
         self.require_closed_production(epoch)?;
         let tracking = self.production_window().is_some();
+        let participation = if tracking {
+            self.participation()?
+        } else {
+            None
+        };
         let root = source(epoch);
         let count = self.s.u64(root, 0);
         let total = self.s.u256(offset(root, 1));
@@ -206,7 +211,14 @@ impl DistributionStore<'_> {
             stake_left = stake_left
                 .checked_sub(stake)
                 .ok_or("source stake mismatch")?;
-            let amount = allocation::share(pool, stake, total);
+            let amount = if let Some(params) = participation {
+                let amount =
+                    self.participation_share(epoch, key.into(), pool, stake, total, params)?;
+                self.clear_voter(epoch, key.into());
+                amount
+            } else {
+                allocation::share(pool, stake, total)
+            };
             remainder = remainder.checked_sub(amount).ok_or("pool overspent")?;
             self.publish_rewards(epoch, op, stake, rate, amount, dao)?;
             if tracking {
@@ -230,6 +242,9 @@ impl DistributionStore<'_> {
         self.credit(dao, remainder)?;
         if tracking {
             self.clear_production(epoch);
+        }
+        if participation.is_some() {
+            self.clear_participation(epoch);
         }
         self.s.set_u256(root, U256::ZERO);
         self.s.set_u256(offset(root, 1), U256::ZERO);

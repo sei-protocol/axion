@@ -10,6 +10,7 @@ mod encoding;
 mod eth;
 mod filters;
 mod receipts_body;
+mod rewards;
 mod subscriptions;
 
 use std::collections::HashMap;
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, U256};
-use axion_engine::{Natives, NoNatives, Receipt, SpecId, StateReadError};
+use axion_engine::{ForkSchedule, Natives, NoNatives, Receipt, StateReadError};
 use axion_evm_tx::{decode_with, DecodedTx, Path, Signed, TxError};
 use axion_flat_state::FlatState;
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
@@ -46,6 +47,7 @@ pub use encoding::RECEIPTS_MIB;
 use eth::{dial, request};
 use filters::Filters;
 pub use filters::{Logs, FILTER_TIMEOUT, LOGS, MAX_FILTERS};
+pub use rewards::RewardRelay;
 use subscriptions::announcer;
 use tokio::sync::{broadcast, Semaphore};
 
@@ -276,7 +278,7 @@ impl From<Block> for BlockRef<'_> {
 /// The chain an RPC server reads, and where it sends transactions.
 pub trait Chain: Send + Sync + 'static {
     fn chain_id(&self) -> u64;
-    fn spec(&self) -> SpecId;
+    fn forks(&self) -> ForkSchedule;
     fn gas_limit(&self) -> u64;
     /// The most gas a lane block lets a transaction declare, and so the most
     /// an `eth_call` runs with. `eth_estimateGas` also stays within the
@@ -366,6 +368,11 @@ pub trait Chain: Send + Sync + 'static {
     /// What admits transactions and reads the head state's nonces and
     /// balances in place of the chain, if anything does.
     fn admission(&self) -> Option<Arc<dyn Admission>> {
+        None
+    }
+
+    /// Local validator evidence, when this chain has participation enabled.
+    fn reward_relay(&self) -> Option<Arc<dyn RewardRelay>> {
         None
     }
 
@@ -618,7 +625,12 @@ pub async fn serve<C: Chain>(
 pub type Absent = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
+    // Resolve the local validator once. No evidence operation takes the chain lock.
+    let relay = rpc.chain().reward_relay();
     let mut module = RpcModule::from_arc(rpc);
+    if let Some(relay) = relay {
+        rewards::register(&mut module, relay)?;
+    }
     eth::register(&mut module)?;
     debug::register(&mut module)?;
     filters::register(&mut module)?;
@@ -642,7 +654,7 @@ mod tests {
     use crate::eth::pending_member;
     use crate::filters::pending_filter_args;
     use alloy_primitives::{keccak256, Bytes};
-    use axion_engine::{Log, NativeCall, NativeOutcome, NativeState, Receipt, SpecId};
+    use axion_engine::{ForkSchedule, Log, NativeCall, NativeOutcome, NativeState, Receipt};
     use axion_evm_tx::decode;
     use jsonrpsee::types::Params;
     use serde_json::json;
@@ -656,11 +668,13 @@ mod tests {
 
     struct TestChain {
         chain_id: u64,
-        spec: SpecId,
+        forks: ForkSchedule,
         state: FlatState,
         number: u64,
+        timestamp: u64,
         native: Arc<TestNative>,
         included: Option<Block>,
+        relay: Option<Arc<dyn RewardRelay>>,
         #[cfg(feature = "pq")]
         history_error: Option<[u8; 32]>,
     }
@@ -693,8 +707,8 @@ mod tests {
         fn chain_id(&self) -> u64 {
             self.chain_id
         }
-        fn spec(&self) -> SpecId {
-            self.spec
+        fn forks(&self) -> ForkSchedule {
+            self.forks
         }
 
         fn gas_limit(&self) -> u64 {
@@ -705,8 +719,8 @@ mod tests {
             Head {
                 number: self.number,
                 hash: [0; 32],
-                timestamp: 0,
-                time_nanos: 0,
+                timestamp: self.timestamp,
+                time_nanos: self.timestamp.saturating_mul(1_000_000_000),
             }
         }
 
@@ -735,6 +749,10 @@ mod tests {
 
         fn submit(&self, _: Vec<u8>) -> Result<[u8; 32], String> {
             Err("test".to_owned())
+        }
+
+        fn reward_relay(&self) -> Option<Arc<dyn RewardRelay>> {
+            self.relay.clone()
         }
 
         #[cfg(feature = "sedna")]
@@ -814,11 +832,13 @@ mod tests {
     fn test_rpc(state: FlatState) -> Arc<Rpc<TestChain>> {
         Rpc::new(TestChain {
             chain_id: 1,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             state,
             number: 0,
+            timestamp: 0,
             native: Arc::default(),
             included: None,
+            relay: None,
             #[cfg(feature = "pq")]
             history_error: None,
         })
@@ -841,6 +861,76 @@ mod tests {
         let accepted: Value = api.call("sedna_sendBundle", ["0x7e"]).await.unwrap();
         assert_eq!(accepted, data(&[7; 32]));
         assert_eq!(rpc.sedna_verifiers.available_permits(), slots);
+    }
+
+    #[tokio::test]
+    async fn reward_relay_is_local_bounded_and_off_the_chain_lock() {
+        use jsonrpsee::core::server::MethodsError;
+
+        struct Relay(std::sync::Weak<Rpc<TestChain>>);
+
+        impl RewardRelay for Relay {
+            fn max_record_bytes(&self) -> usize {
+                2
+            }
+
+            fn get(&self, road: u64) -> std::io::Result<Vec<Vec<u8>>> {
+                assert!(self.0.upgrade().unwrap().chain.try_write().is_ok());
+                assert_eq!(road, 10);
+                Ok(vec![vec![0, 0xab], vec![0xff]])
+            }
+
+            fn submit(&self, bytes: Vec<u8>) -> std::io::Result<()> {
+                assert!(self.0.upgrade().unwrap().chain.try_write().is_ok());
+                match bytes.as_slice() {
+                    [0, 0xab] => Ok(()),
+                    [0xff] => Err(std::io::Error::other("proof refused")),
+                    _ => panic!("unexpected submission"),
+                }
+            }
+        }
+
+        const GET: &str = "sei_getRewardEvidence";
+        const SUBMIT: &str = "sei_submitRewardEvidence";
+        let mut rpc = test_rpc(FlatState::new());
+        let disabled = module(rpc.clone()).unwrap();
+        assert!(!disabled.method_names().any(|m| m == GET || m == SUBMIT));
+        drop(disabled);
+        // The forwarding client must never receive a proof.
+        Arc::get_mut(&mut rpc).unwrap().forward = Some(
+            HttpClientBuilder::default()
+                .build("http://127.0.0.1:1")
+                .unwrap(),
+        );
+        rpc.chain_mut().relay = Some(Arc::new(Relay(Arc::downgrade(&rpc))));
+        let api = module(rpc).unwrap();
+        let records: Vec<String> = api.call(GET, ["0xa"]).await.unwrap();
+        assert_eq!(records, ["0x00ab", "0xff"]);
+        let accepted: bool = api.call(SUBMIT, [&records[0]]).await.unwrap();
+        assert!(accepted);
+        for (method, args) in [
+            (GET, vec!["0x0a"]),
+            (GET, vec!["0x10000000000000000"]),
+            (GET, vec!["0x+1"]),
+            (GET, vec!["latest"]),
+            (SUBMIT, vec!["00ab"]),
+            (SUBMIT, vec!["0x"]),
+            (SUBMIT, vec!["0x0"]),
+            (SUBMIT, vec!["0xgg"]),
+            (SUBMIT, vec!["0x0000ab"]),
+            (SUBMIT, vec!["0x00ab", "0xff"]),
+        ] {
+            let result: Result<Value, _> = api.call(method, args).await;
+            let Err(MethodsError::JsonRpc(error)) = result else {
+                panic!("expected invalid parameters");
+            };
+            assert_eq!(error.code(), -32602);
+        }
+        let refused: Result<Value, _> = api.call(SUBMIT, [&records[1]]).await;
+        let Err(MethodsError::JsonRpc(error)) = refused else {
+            panic!("expected admission failure");
+        };
+        assert_eq!(error.message(), "proof refused");
     }
 
     #[tokio::test]
@@ -1302,5 +1392,90 @@ mod tests {
             let empty = encoding::block_json(&block, full);
             assert_eq!(empty["transactions"], json!([]));
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_call_and_estimate_use_fork_schedule() {
+        let clz_addr = [0xf1; 20];
+        // PUSH1 1, CLZ (0x1e), PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+        let clz_code = vec![
+            0x60, 0x01, 0x1e, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let mut state = FlatState::new();
+        state
+            .apply(
+                0,
+                &[
+                    axion_state_layout::flat::Write {
+                        key: axion_state_layout::code_key(&clz_addr).to_vec(),
+                        value: Some(clz_code.clone()),
+                    },
+                    axion_state_layout::flat::Write {
+                        key: axion_state_layout::code_hash_key(&clz_addr).to_vec(),
+                        value: Some(alloy_primitives::keccak256(&clz_code).to_vec()),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let make = |forks: ForkSchedule, timestamp: u64| {
+            Rpc::new(TestChain {
+                chain_id: 1,
+                forks,
+                state: state.clone(),
+                number: 1,
+                timestamp,
+                native: Arc::default(),
+                included: None,
+                relay: None,
+                #[cfg(feature = "pq")]
+                history_error: None,
+            })
+        };
+
+        let staged = ForkSchedule {
+            osaka_time: Some(1_000),
+            sei_amsterdam_time: Some(2_000),
+        };
+        let to = format!("0x{}", hex::encode(clz_addr));
+
+        let pre = make(staged, 999);
+        let pre_res: Result<Value, _> = module(pre)
+            .unwrap()
+            .call("eth_call", (json!({"to": to}), "latest"))
+            .await;
+        assert!(pre_res.is_err(), "CLZ must fail before osaka_time");
+
+        let post = make(staged, 1_000);
+        let post_res: Value = module(post)
+            .unwrap()
+            .call("eth_call", (json!({"to": to}), "latest"))
+            .await
+            .expect("CLZ must succeed at osaka_time");
+        assert_eq!(
+            post_res,
+            json!(format!("0x{:064x}", 255u64)),
+            "CLZ(1) == 255 at osaka_time"
+        );
+
+        let est_pre: Result<Value, _> = module(make(staged, 999))
+            .unwrap()
+            .call("eth_estimateGas", (json!({"to": to}), "latest"))
+            .await;
+        assert!(
+            est_pre.is_err(),
+            "estimateGas on CLZ must fail before osaka_time"
+        );
+
+        let est_post: Value = module(make(staged, 1_000))
+            .unwrap()
+            .call("eth_estimateGas", (json!({"to": to}), "latest"))
+            .await
+            .expect("estimateGas on CLZ must succeed at osaka_time");
+        assert!(est_post.is_string());
+
+        // Pre-Osaka (unscheduled) call gas cap is 10M; scheduled Osaka raises it to 16,777,216.
+        assert_eq!(ForkSchedule::PRAGUE.call_gas_cap(), 10_000_000);
+        assert_eq!(staged.call_gas_cap(), 16_777_216);
     }
 }

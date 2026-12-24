@@ -359,6 +359,7 @@ pub mod tests {
     pub fn add_registry(state: &mut FlatState) {
         use axion_giga::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
         let epochs = EpochParams {
+            chain_id: 1328,
             first_road: 1,
             params: ConsensusParams::default(),
             weights: vec![([1; 32], 1)],

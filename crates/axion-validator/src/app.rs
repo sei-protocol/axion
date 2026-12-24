@@ -291,6 +291,10 @@ mod tests {
         }
     }
 
+    fn vote(seed: &[u8; 32], epoch: u64, road: u64, app_hash: Hash) -> SignedAppVote {
+        super::vote(seed, 713715, epoch, road, app_hash)
+    }
+
     #[test]
     fn roads_finalised_by_entering_an_epoch_get_app_qcs() {
         let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();

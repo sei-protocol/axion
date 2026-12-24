@@ -908,7 +908,7 @@ async fn tick_lane(node: &Node) -> Option<axion_p2p::autobahn::Payload> {
     let number = written.0.block_number.unwrap();
     node.sync_and_vote(written).await.unwrap();
     let block = node.lock().lanes.block(&node.key, number).unwrap().clone();
-    Lanes::check(block.clone()).unwrap();
+    Lanes::check(713715, block.clone()).unwrap();
     Some(block.msg.unwrap().payload.unwrap())
 }
 
@@ -1209,7 +1209,7 @@ async fn a_member_takes_the_app_qcs_its_peers_serve() {
         .iter()
         .find_map(|s| {
             votes
-                .push(&app::vote(s, epoch.index, road, [5; 32]))
+                .push(&app::vote(s, 713715, epoch.index, road, [5; 32]))
                 .unwrap()
         })
         .unwrap();
@@ -1235,7 +1235,7 @@ async fn a_peer_s_app_qc_keeps_the_votes_for_earlier_roads() {
     let n = net.open(0);
     let road = 50;
     let epoch = n.epochs.epoch(road).unwrap();
-    let vote = |s: &[u8; 32], road: u64| app::vote(s, epoch.index, road, [5; 32]);
+    let vote = |s: &[u8; 32], road: u64| app::vote(s, 713715, epoch.index, road, [5; 32]);
     let mut votes = AppVotes::new(epoch.clone(), road, u64::MAX);
     let qc = net.seeds[..3]
         .iter()
@@ -1256,7 +1256,7 @@ async fn an_epoch_s_last_roads_get_app_qcs_after_the_next_begins() {
     let _one = COMMITTEE.lock().await;
     let net = Net::with_epochs(100);
     let n = net.open(0);
-    let vote = |s: &[u8; 32], road: u64| app::vote(s, road / 100, road, [5; 32]);
+    let vote = |s: &[u8; 32], road: u64| app::vote(s, 713715, road / 100, road, [5; 32]);
     let mut st = n.lock();
     st.app.finalise(100);
     for s in &net.seeds[..2] {
@@ -1448,7 +1448,7 @@ async fn votes_checked_before_the_lock_stand_while_their_committee_is_current() 
     assert!(counted(&st));
 
     let road = 1;
-    let good = |seed: &[u8; 32]| app::vote(seed, index, road, [5; 32]);
+    let good = |seed: &[u8; 32]| app::vote(seed, 713715, index, road, [5; 32]);
     let bad = |seed: &[u8; 32]| {
         let mut v = good(seed);
         v.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
@@ -1574,7 +1574,7 @@ async fn a_vote_again_after_a_restart_counts_once() {
         index: 0,
         number: 0,
     }));
-    let signed = app::vote(&net.seeds[1], index, 1, [5; 32]);
+    let signed = app::vote(&net.seeds[1], 713715, index, 1, [5; 32]);
     voter.app_vote(1, [5; 32]);
     assert_eq!(voter.app_votes().held, std::slice::from_ref(&signed));
     drop(voter);
@@ -1616,7 +1616,7 @@ async fn a_peer_whose_signatures_fail_is_closed() {
         .count();
     assert!((BAD_SIGNATURES as usize..64).contains(&taken));
 
-    let mut app = app::vote(&net.seeds[1], index, 1, [5; 32]);
+    let mut app = app::vote(&net.seeds[1], 713715, index, 1, [5; 32]);
     app.sig.as_mut().unwrap().sig = bad.clone();
     assert!((0..64).any(|_| refused(n.take_app_vote(peer.key, &app))));
 
@@ -1770,7 +1770,7 @@ async fn a_peer_is_not_closed_for_votes_around_an_epoch_change() {
             let old = n.committee();
             n.enter(&mut n.lock(), n.epochs.epoch(100).unwrap(), None)
                 .unwrap();
-            let mut bad = app::vote(&net.seeds[1], 0, 1, [5; 32]);
+            let mut bad = app::vote(&net.seeds[1], 713715, 0, 1, [5; 32]);
             bad.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
             let signed = app_vote_signer(&bad, &old);
             assert!(signed.as_ref().is_err_and(|e| e.is_bad_signature()));
@@ -1792,7 +1792,7 @@ async fn a_peer_is_not_closed_for_votes_around_an_epoch_change() {
             }
             for road in [epoch * 100, epoch * 100 + 99, epoch * 100 + 100] {
                 for seed in [&net.seeds[1], &outsider] {
-                    let v = app::vote(seed, road / 100, road, [5; 32]);
+                    let v = app::vote(seed, 713715, road / 100, road, [5; 32]);
                     n.take_app_vote(peer.key, &v).unwrap();
                 }
             }
@@ -1929,7 +1929,7 @@ async fn lane_proposals_follow_the_epoch_boundary() {
         &peer.seed,
         &autobahn::lane_proposal_hash(msg, different.epoch_index),
     );
-    assert!(Lanes::check(different.clone()).is_ok());
+    assert!(Lanes::check(713715, different.clone()).is_ok());
     for block in [different, earlier, carried.clone()] {
         assert_eq!(
             n.take_block(block).await.unwrap_err().to_string(),
@@ -2701,13 +2701,13 @@ async fn a_restarted_member_takes_app_votes_for_earlier_roads() {
     let back = net.open(3);
     assert!(back.lock().consensus.index() > 3);
     for s in &net.seeds[..2] {
-        let qc = back.lock().app.push(&app::vote(s, 0, 2, [5; 32]));
+        let qc = back.lock().app.push(&app::vote(s, 713715, 0, 2, [5; 32]));
         assert_eq!(qc.unwrap(), None);
     }
     let qc = back
         .lock()
         .app
-        .push(&app::vote(&net.seeds[2], 0, 2, [5; 32]));
+        .push(&app::vote(&net.seeds[2], 713715, 0, 2, [5; 32]));
     back.keep_app_qcs(&back.lock(), qc.unwrap());
     let served = serve::Data::app_qc(&*back, 2).await.unwrap();
     assert_eq!(served.vote.unwrap().road_index, Some(2));
@@ -3125,7 +3125,7 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
         net.epochs.1.clone(),
         Committee::new(713715, members).unwrap(),
     );
-    let mut lane = Lanes::new(seed, [(lane_id(&gone, 0), 0)]).unwrap();
+    let mut lane = Lanes::new(713715, seed, [(lane_id(&gone, 0), 0)]).unwrap();
     let (mut blocks, _) = Blocks::open(&net.dirs[0].join("lanes"), &[(gone, 0)]).unwrap();
     // Road 0 finalised and served block 0, which the log no longer holds.
     let mut hashes = Vec::new();
@@ -3195,7 +3195,7 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
 async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
     let net = Net::new();
     let peer = ed25519::public(&net.seeds[1]);
-    let mut lane = Lanes::new(net.seeds[1], [(lane_id(&peer, 0), 0)]).unwrap();
+    let mut lane = Lanes::new(713715, net.seeds[1], [(lane_id(&peer, 0), 0)]).unwrap();
     let (mut blocks, _) = Blocks::open(&net.dirs[0].join("lanes"), &[(peer, 0)]).unwrap();
     // Road 0 holds blocks 0 and 1, which this member missed; it then
     // logged blocks 2 and 3.

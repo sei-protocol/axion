@@ -207,7 +207,7 @@ mod tests {
             }),
             joined: Some(0),
         };
-        Lanes::new(seed, SEEDS.iter().map(|seed| (id(seed), 0))).unwrap()
+        Lanes::new(713715, seed, SEEDS.iter().map(|seed| (id(seed), 0))).unwrap()
     }
 
     #[test]

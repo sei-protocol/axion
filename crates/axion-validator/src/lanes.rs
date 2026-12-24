@@ -442,8 +442,8 @@ mod tests {
     fn peers_take_produced_blocks_in_order() {
         let (a, b) = ([1; 32], [2; 32]);
         let lanes = || [(id(&a), 0), (id(&b), 0)];
-        let mut producer = Lanes::new(a, lanes()).unwrap();
-        let mut peer = Lanes::new(b, lanes()).unwrap();
+        let mut producer = Lanes::new(713715, a, lanes()).unwrap();
+        let mut peer = Lanes::new(713715, b, lanes()).unwrap();
         let blocks: Vec<_> = (0..3)
             .map(|i| producer.produce(payload(i), 0).unwrap())
             .collect();
@@ -459,7 +459,7 @@ mod tests {
         forged.msg.as_mut().unwrap().payload = Some(payload(9));
         assert!(peer.push(forged).is_err());
 
-        let mut stolen = Lanes::new(b, lanes()).unwrap();
+        let mut stolen = Lanes::new(713715, b, lanes()).unwrap();
         let mut theirs = stolen.produce(payload(0), 0).unwrap();
         theirs
             .msg
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn a_lane_holds_at_most_blocks_per_lane() {
         let a = [1; 32];
-        let mut lanes = Lanes::new(a, [(id(&a), 0)]).unwrap();
+        let mut lanes = Lanes::new(713715, a, [(id(&a), 0)]).unwrap();
         lanes.set_buffer(3);
         for i in 0..3 {
             lanes.produce(payload(i as u8), 0).unwrap();
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn a_lane_opened_past_a_commit_chains_to_its_certified_parent() {
         let seed = [1; 32];
-        let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
+        let mut lanes = Lanes::new(713715, seed, [(id(&seed), 5)]).unwrap();
         lanes.prune(&ed25519::public(&seed), 5, Some([7; 32]));
         let b = lanes.produce(payload(1), 0).unwrap();
         let header = b.msg.unwrap().header.unwrap();
@@ -522,7 +522,7 @@ mod tests {
     fn a_commit_that_moves_first_without_a_hash_chains_to_the_lane_block_before_it() {
         let seed = [1; 32];
         let key = ed25519::public(&seed);
-        let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
+        let mut lanes = Lanes::new(713715, seed, [(id(&seed), 0)]).unwrap();
         let parent = |lanes: &mut Lanes| {
             let b = lanes.produce(payload(1), 0)?.msg.unwrap();
             Ok::<_, Error>(b.header.unwrap().parent_hash.unwrap())
@@ -552,11 +552,11 @@ mod tests {
             .zip(v["signed_lane_vote"].as_array().unwrap())
         {
             let seed = raw(&m["seed"]).try_into().unwrap();
-            let lanes = Lanes::new(seed, [(header.lane_id.clone().unwrap(), 0)]).unwrap();
+            let lanes = Lanes::new(713715, seed, [(header.lane_id.clone().unwrap(), 0)]).unwrap();
             let vote = lanes.vote(&header, epoch);
             assert_eq!(vote.lane_vote.unwrap().encode_to_vec(), raw(signed));
         }
-        let lanes = Lanes::new(raw(&members[0]["seed"]).try_into().unwrap(), []).unwrap();
+        let lanes = Lanes::new(713715, raw(&members[0]["seed"]).try_into().unwrap(), []).unwrap();
         let vote = lanes.vote(&header, epoch);
         assert_eq!(vote.encode_to_vec(), raw(&v["giga_lane_vote"]));
     }

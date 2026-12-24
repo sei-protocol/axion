@@ -982,7 +982,7 @@ mod tests {
                     };
                     (id, 0)
                 });
-                Lanes::new(*s, ids).unwrap()
+                Lanes::new(713715, *s, ids).unwrap()
             })
             .collect();
         let block = lanes[0]

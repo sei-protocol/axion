@@ -363,6 +363,7 @@ fn staking_gives_epoch_2_its_committee() {
     network.alloc = Some(Arc::new(native.evm_alloc));
     network.missing_account_balance = None;
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: 3,
@@ -406,6 +407,7 @@ fn two_validator_epochs(length: u64) -> Option<Arc<EpochParams>> {
     ]
     .map(|key| (key, 1));
     Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: length,
@@ -960,6 +962,7 @@ fn distribution_network(
     }
     network.alloc = Some(Arc::new(Alloc::from_balances(1, balances)));
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: 3,
@@ -1431,6 +1434,7 @@ fn zero_downtime_v1_to_v2_end_to_end() {
     network.alloc = Some(Arc::new(genesis.evm_alloc.clone()));
     network.genesis_protocol_version = genesis.protocol_version;
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: genesis.epoch,
         weights: pubkeys.iter().map(|k| (*k, 1)).collect(),
@@ -1725,6 +1729,7 @@ fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
     let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: 3,

@@ -316,6 +316,17 @@ pub trait Chain: Send + Sync + 'static {
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
+    /// Takes a raw Sedna coded bundle directly for this node's lane and
+    /// returns its 32-byte `txID`. Called on a blocking worker without a
+    /// chain guard so implementations can verify outside the lock.
+    #[cfg(feature = "sedna")]
+    fn submit_sedna(_rpc: &Rpc<Self>, _raw: Vec<u8>) -> Result<[u8; 32], String>
+    where
+        Self: Sized,
+    {
+        Err("sedna bundle submission is not enabled on this node".into())
+    }
+
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
         None
@@ -383,6 +394,9 @@ pub struct Rpc<C> {
     /// Clients for the owners [`Chain::owner`] names, by URL.
     owners: Arc<Mutex<HashMap<String, Slot>>>,
     simulations: Arc<Semaphore>,
+    /// Bound queued and running bundle checks separately from EVM calls.
+    #[cfg(feature = "sedna")]
+    sedna_verifiers: Arc<Semaphore>,
     filters: Filters,
     /// The batches sent through this node.
     #[cfg(feature = "pq")]
@@ -469,6 +483,8 @@ impl<C: Chain> Rpc<C> {
             forward,
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
+            #[cfg(feature = "sedna")]
+            sedna_verifiers: Arc::new(Semaphore::new(max_simulations().min(4))),
             filters: Filters::default(),
             #[cfg(feature = "pq")]
             batches: Batches::default(),
@@ -738,6 +754,15 @@ mod tests {
             self.relay.clone()
         }
 
+        #[cfg(feature = "sedna")]
+        fn submit_sedna(rpc: &Rpc<Self>, _: Vec<u8>) -> Result<[u8; 32], String> {
+            let chain = rpc.chain.try_write().map_err(|_| "chain lock held")?;
+            let probe = chain.native.0.lock().unwrap();
+            let check = probe.as_ref().ok_or("no Sedna test handler")?;
+            check();
+            Ok([7; 32])
+        }
+
         fn natives(&self) -> Arc<dyn Natives + Send> {
             self.native.clone()
         }
@@ -815,6 +840,25 @@ mod tests {
             #[cfg(feature = "pq")]
             history_error: None,
         })
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
+    async fn sedna_submission_is_bounded_and_runs_unlocked_off_the_runtime() {
+        let rpc = test_rpc(FlatState::new());
+        let runtime = std::thread::current().id();
+        *rpc.chain().native.0.lock().unwrap() = Some(Box::new(move || {
+            assert_ne!(runtime, std::thread::current().id());
+        }));
+        let api = module(rpc.clone()).unwrap();
+        let slots = rpc.sedna_verifiers.available_permits();
+        let held = rpc.sedna_verifiers.try_acquire_many(slots as u32).unwrap();
+        let busy: Result<Value, _> = api.call("sedna_sendBundle", ["0x7e"]).await;
+        assert!(busy.is_err());
+        drop(held);
+        let accepted: Value = api.call("sedna_sendBundle", ["0x7e"]).await.unwrap();
+        assert_eq!(accepted, data(&[7; 32]));
+        assert_eq!(rpc.sedna_verifiers.available_permits(), slots);
     }
 
     #[tokio::test]

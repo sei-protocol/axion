@@ -102,26 +102,18 @@ fn registry_slot(alloc: &Alloc) -> impl Fn(U256) -> U256 + '_ {
     }
 }
 
-#[cfg(not(feature = "pq"))]
-fn check_genesis_registry(alloc: &Alloc) -> Result<()> {
-    let slot = registry_slot(alloc);
-    let params = axion_executor::RegistryParameterWords::read(|key| {
-        Ok::<_, std::convert::Infallible>(slot(key))
-    })
-    .unwrap();
-    if params.active() {
+fn check_genesis_registry(genesis: &NativeGenesis, pq_committee: bool) -> Result<()> {
+    let slot = registry_slot(&genesis.evm_alloc);
+    let params =
+        axion_executor::RegistryParameterWords::read(|key| -> Result<_> { Ok(slot(key)) })?;
+    let active = params.active();
+    if active && genesis.sedna_height.is_some() {
+        return Err(invalid("Sedna does not support an active SIP-5 registry"));
+    }
+    if active && !cfg!(feature = "pq") {
         return Err(invalid("SIP-5 genesis requires --features pq"));
     }
-    Ok(())
-}
-
-#[cfg(feature = "pq")]
-fn check_genesis_registry(alloc: &Alloc, pq_committee: bool) -> Result<()> {
-    use axion_pq_auth::state::Params;
-
-    let slot = registry_slot(alloc);
-    let params = Params::read(|key| -> Result<_> { Ok(slot(key)) })?;
-    match (params != Params::inactive(), pq_committee) {
+    match (active, pq_committee) {
         (true, false) => Err(invalid("Axion PQ genesis requires a PQ committee")),
         (false, true) => Err(invalid("Axion PQ genesis requires registry parameters")),
         _ => Ok(()),
@@ -137,15 +129,16 @@ pub fn network_from_genesis(
     skip_upgrades: Vec<u64>,
     test_upgrades: bool,
 ) -> Result<(Network, Committee, Arc<Alloc>)> {
-    #[cfg(feature = "pq")]
+    if genesis.sedna_height.is_some() && !cfg!(feature = "sedna") {
+        return Err(invalid(
+            "sedna_height requires a build with --features sedna",
+        ));
+    }
     let pq_committee = genesis
         .pq
         .as_ref()
         .is_some_and(|pq| !pq.consensus_schedule.is_empty());
-    #[cfg(feature = "pq")]
-    check_genesis_registry(&genesis.evm_alloc, pq_committee)?;
-    #[cfg(not(feature = "pq"))]
-    check_genesis_registry(&genesis.evm_alloc)?;
+    check_genesis_registry(genesis, pq_committee)?;
 
     let committee = committee(genesis)?;
     let mut network = Network::giga_testnet_0(genesis.block_gas_limit);
@@ -165,6 +158,7 @@ pub fn network_from_genesis(
         }
         network.reward_domain = Some(genesis.hash());
     }
+    network.sedna_height = genesis.sedna_height;
     let alloc = Arc::new(genesis.evm_alloc.clone());
     network.alloc = Some(alloc.clone());
     network.missing_account_balance = None;
@@ -209,6 +203,10 @@ pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) ->
     if let Some(epochs) = &network.epochs {
         out.extend_from_slice(b"epoch-params");
         out.extend_from_slice(&epochs.params.encode());
+    }
+    // Bind the store to both the rules and activation road on Sedna networks.
+    if let Some(height) = network.sedna_height {
+        out.extend_from_slice(&axion_giga::block::sedna_activation_marker(height));
     }
     // A state from before app hashes committed to the chain ID chains on
     // hashes no current seid signs.
@@ -288,10 +286,33 @@ mod tests {
         assert_eq!(network.gas_limit, 50_000_000);
         assert_eq!(network.evm.chain_id, 1328);
         assert_eq!(network.initial_height, Some(1));
+        assert_eq!(network.sedna_height, None);
         assert_eq!(comm.members().len(), 1);
         assert_eq!(comm.members()[0].key, [1u8; 32]);
         assert_eq!(alloc.accounts.len(), 1);
         assert_eq!(genesis_fingerprint(&native), native.hash());
+
+        let mut enabled = native;
+        enabled.sedna_height = Some(5);
+        let result = network_from_genesis(
+            &enabled,
+            1,
+            axion_giga::governance::RELEASE_NAMES,
+            vec![],
+            false,
+        );
+        #[cfg(not(feature = "sedna"))]
+        assert!(result.unwrap_err().to_string().contains("--features sedna"));
+        #[cfg(feature = "sedna")]
+        {
+            let (mut activated, _, _) = result.unwrap();
+            assert_eq!(activated.sedna_height, Some(5));
+            let original = fingerprint(&comm, 1, &network);
+            let at_five = fingerprint(&comm, 1, &activated);
+            assert_ne!(at_five, original);
+            activated.sedna_height = Some(6);
+            assert_ne!(at_five, fingerprint(&comm, 1, &activated));
+        }
     }
 
     #[test]
@@ -321,19 +342,41 @@ mod tests {
             }}
         }}"#
         );
+        let build = |native: &NativeGenesis| {
+            network_from_genesis(
+                native,
+                1,
+                axion_giga::governance::RELEASE_NAMES,
+                vec![],
+                false,
+            )
+        };
         let native = NativeGenesis::from_bytes(doc.as_bytes()).unwrap();
-        let err = network_from_genesis(
-            &native,
-            1,
-            axion_giga::governance::RELEASE_NAMES,
-            vec![],
-            false,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = build(&native).unwrap_err().to_string();
         assert!(
             err.contains("PQ") || err.contains("SIP-5"),
             "unexpected error: {err}"
         );
+        #[cfg(feature = "sedna")]
+        {
+            #[cfg(feature = "pq")]
+            let native = {
+                // Even a valid PQ committee cannot use the Phase 1 Sedna format.
+                let mut doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+                doc["pq"] = serde_json::json!({"consensus_schedule": [[0, "shake192f"]]});
+                doc["validators"][0]["pq_root_key"] =
+                    serde_json::json!(format!("0x{}", "ab".repeat(48)));
+                let matched =
+                    NativeGenesis::from_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
+                check_genesis_registry(&matched, true).unwrap();
+                matched
+            };
+            let mut enabled = native;
+            enabled.sedna_height = Some(1);
+            let err = build(&enabled).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("Sedna does not support an active SIP-5 registry"));
+        }
     }
 }

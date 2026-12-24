@@ -43,6 +43,8 @@ pub struct Genesis {
     pub evm_chain_id: u64,
     pub genesis_time: GenesisTime,
     pub initial_height: u64,
+    /// First road that accepts Sedna bundles. Omission keeps Sedna disabled.
+    pub sedna_height: Option<u64>,
     pub block_gas_limit: u64,
     pub epoch: ConsensusParams,
     pub validators: Vec<GenesisValidator>,
@@ -100,6 +102,8 @@ struct RawGenesis {
     genesis_time: String,
     #[serde(default = "default_initial_height")]
     initial_height: u64,
+    #[serde(default)]
+    sedna_height: Option<u64>,
     block_gas_limit: u64,
     epoch: RawEpoch,
     validators: Vec<RawValidator>,
@@ -399,6 +403,12 @@ impl Genesis {
         if raw.initial_height == 0 {
             return Err("initial_height must be at least 1".into());
         }
+        if raw
+            .sedna_height
+            .is_some_and(|height| height < raw.initial_height)
+        {
+            return Err("sedna_height must be at least initial_height".into());
+        }
         if raw.block_gas_limit == 0 {
             return Err("block_gas_limit must be positive".into());
         }
@@ -681,6 +691,7 @@ impl Genesis {
             evm_chain_id: raw.evm_chain_id,
             genesis_time,
             initial_height: raw.initial_height,
+            sedna_height: raw.sedna_height,
             block_gas_limit: raw.block_gas_limit,
             epoch,
             validators,
@@ -786,6 +797,11 @@ impl Genesis {
                 h.update([u8::from(s.params.create_validator_enabled)]);
             }
             None => h.update([0]),
+        }
+
+        // Preserve the exact v1 hash of chains that never enable Sedna.
+        if let Some(height) = self.sedna_height {
+            h.update(crate::block::sedna_activation_marker(height));
         }
 
         // PQ
@@ -1034,6 +1050,9 @@ fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
                 return Err("each token release period must be a JSON object".into());
             }
         }
+    }
+    if root.get("sedna_height").is_some_and(|v| !v.is_u64()) {
+        return Err("sedna_height must be an unsigned integer when present".into());
     }
     fn require_obj<'a>(
         map: &'a serde_json::Map<String, serde_json::Value>,
@@ -1383,6 +1402,32 @@ mod tests {
         assert_eq!(g1.epoch.max_gas, 100_000_000);
         assert_eq!(g1.epoch.max_gas_wanted, 50_000_000);
         assert_eq!(g1.epoch.max_txs, 2_000);
+    }
+
+    #[test]
+    fn sedna_activation_is_optional_and_committed_at_its_exact_height() {
+        let mut doc: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        doc["initial_height"] = serde_json::json!(5);
+        let parse =
+            |value: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(value).unwrap());
+        let disabled = parse(&doc).unwrap();
+        assert_eq!(disabled.sedna_height, None);
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!("5"),
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(4),
+        ] {
+            doc["sedna_height"] = invalid;
+            assert!(parse(&doc).unwrap_err().contains("sedna_height"));
+        }
+        doc["sedna_height"] = serde_json::json!(5);
+        let enabled = parse(&doc).unwrap();
+        assert_eq!(enabled.sedna_height, Some(5));
+        assert_ne!(enabled.hash(), disabled.hash());
+        doc["sedna_height"] = serde_json::json!(6);
+        assert_ne!(parse(&doc).unwrap().hash(), enabled.hash());
     }
 
     #[test]

@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [features]
+sedna = []
 pq = ["axion-p2p/pq", "dep:axion-pq"]
 
 [dependencies]

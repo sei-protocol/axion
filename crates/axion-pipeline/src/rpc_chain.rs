@@ -222,9 +222,86 @@ impl axion_rpc::Chain for Chain {
             None => Arc::new(NoNatives),
         }
     }
+
+    #[cfg(feature = "sedna")]
+    fn submit_sedna(rpc: &axion_rpc::Rpc<Self>, raw: Vec<u8>) -> Result<[u8; 32], String> {
+        let bundle =
+            axion_sedna::Bundle::decode(&raw).map_err(|e| format!("invalid bundle: {e}"))?;
+        let pre = bundle.header.pre;
+        {
+            let chain = rpc.chain();
+            let validator = chain.sedna_candidate(&bundle)?;
+            if validator
+                .check_sedna(&raw, chain.next, pre.expiry, pre.gas_limit)
+                .map_err(|e| format!("mempool refused bundle: {e:?}"))?
+            {
+                return Ok(bundle.tx_id);
+            }
+            chain.sedna_fee(&bundle)?;
+        }
+        bundle
+            .verify_crypto()
+            .map_err(|e| format!("invalid bundle signature: {e}"))?;
+
+        // A road may have executed while checking the signature. Recheck
+        // lane, expiry and price under the guard held through insertion.
+        let chain = rpc.chain();
+        let validator = chain.sedna_candidate(&bundle)?;
+        let fee = chain.sedna_fee(&bundle)?;
+        let payer = axion_sedna::fee_address(chain.network.evm.chain_id, &bundle.tx_id);
+        let balance = chain
+            .state
+            .balance(&payer)
+            .map_err(|e| e.to_string())?
+            .saturating_to::<u128>();
+        if balance < fee {
+            return Err("insufficient Sedna deposit".into());
+        }
+        let payment = axion_validator::mempool::SednaPayment {
+            payer,
+            fee,
+            balance,
+        };
+        validator
+            .submit_sedna(raw, chain.next, pre.expiry, pre.gas_limit, payment)
+            .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
+        Ok(bundle.tx_id)
+    }
 }
 
 impl Chain {
+    #[cfg(feature = "sedna")]
+    fn sedna_candidate(
+        &self,
+        bundle: &axion_sedna::Bundle,
+    ) -> Result<&axion_validator::node::Node, String> {
+        if !self.network.sedna_active(self.next) {
+            return Err("Sedna is inactive on this road".into());
+        }
+        let Some(validator) = &self.validator else {
+            return Err("not a committee member".into());
+        };
+        let pre = bundle.header.pre;
+        if pre.gas_limit > axion_rpc::Chain::max_tx_gas(self) {
+            return Err("Sedna gas reservation exceeds transaction limit".into());
+        }
+        let lane = validator.sedna_lane_id();
+        bundle
+            .check_accounting(Some(lane), self.next, axion_sedna::MIN_FEE_PER_BYTE)
+            .map_err(|e| format!("bundle rejected: {e}"))?;
+        Ok(validator)
+    }
+
+    #[cfg(feature = "sedna")]
+    fn sedna_fee(&self, bundle: &axion_sedna::Bundle) -> Result<u128, String> {
+        let scheduled = axion_giga::block::scheduled_base_fees(self.state.view())
+            .map_err(|e| format!("Sedna fee schedule unavailable: {e:?}"))?;
+        let base_fee = axion_giga::block::admission_base_fee(&scheduled).saturating_to::<u128>();
+        bundle
+            .fee(base_fee)
+            .ok_or_else(|| "Sedna bid is below the resource fee floor".into())
+    }
+
     /// A road up to the head still waiting to be recorded.
     fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Arc<Road>>) -> Option<BlockRef<'_>> {
         let road = find(self.recorder.as_deref()?)?;

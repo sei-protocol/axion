@@ -1,0 +1,791 @@
+//! Sedna bundle wire format and 4-step verification (arXiv:2512.17045v2 §4).
+//!
+//! Bundles travel inside Autobahn lane payloads (`Payload.txs`) prefixed by
+//! [`BUNDLE_TYPE_BYTE`] so no consensus changes are needed.
+
+use std::fmt;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+use crate::accumulator::{MAX_REPAIR_ROWS, MAX_ROAD_DECODE_OPS};
+use crate::codec::{self, CodecError, Variant};
+
+/// Envelope prefix byte distinguishing Sedna bundles from EIP-2718 and SIP-5
+/// transactions inside `autobahn::Payload.txs`.
+pub const BUNDLE_TYPE_BYTE: u8 = 0x7e;
+
+/// Full Ed25519 public key of the validator whose lane carries the bundle.
+pub type LaneKey = [u8; 32];
+
+const LANE_KEY_LEN: usize = std::mem::size_of::<LaneKey>();
+
+/// Commitment randomness length (`|σ|`, §3).
+pub const SIGMA_LEN: usize = 32;
+
+/// Maximum payload size accepted in a Sedna bundle (128 KiB, matching RPC cap).
+pub const MAX_PAYLOAD_LEN: u32 = 128 * 1024;
+
+/// Serialized bundle limit including its header and symbol metadata.
+pub const MAX_BUNDLE_LEN: usize = 128 * 1024;
+/// Cap excess work independently of the u16 wire field.
+pub const MAX_DECODE_OVERHEAD: usize = 32;
+
+/// Maximum symbols allowed in a single addressed bundle.
+pub const MAX_SYMBOLS_PER_BUNDLE: usize = 512;
+
+/// Minimum symbol size in bytes, preventing tiny-symbol `O(k^3)` amplification
+/// per finalized wire byte.
+pub const MIN_SYMBOL_LEN: u16 = 64;
+
+/// Maximum road horizon a bundle's `expiry` may sit ahead of the current
+/// height, bounding pending accumulator memory against far-future expiries.
+pub const MAX_EXPIRY_WINDOW: u64 = 1_000;
+
+/// Fixed byte length of `PreHeader` (`H_pre`).
+pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2 + 8;
+
+/// Fixed byte overhead of a serialized bundle excluding symbol payloads
+/// (`M_h`: type byte + txID + lane + pre-header + commitment + 2 sigs + count).
+pub const BUNDLE_HEADER_OVERHEAD: usize = 1 + 32 + LANE_KEY_LEN + PRE_HEADER_LEN + 32 + 64 + 64 + 2;
+
+/// Per-symbol metadata overhead (`M_s`: 4-byte symbol index `j`).
+pub const SYMBOL_META_OVERHEAD: usize = 4;
+
+/// A single solve, including all allowed repairs, can consume at most
+/// one eighth of the consensus road budget.
+pub const MAX_ENTRY_DECODE_OPS: u64 = MAX_ROAD_DECODE_OPS / 8;
+/// Bound the cost of processing each distinct row by its serialized bytes.
+pub const MAX_OPS_PER_SYMBOL_BYTE: u64 = 256;
+/// Cap each lane reservation in proportion to the signed bundle's wire size.
+pub const MAX_GAS_PER_BYTE: u64 = 128;
+
+fn row_ops(k: u64, width: u64) -> u64 {
+    k.saturating_mul(k + width)
+}
+
+/// Shared by the planner and the wire decoder after checking codec bounds.
+pub(crate) fn fits_decode_budget(k: usize, width: usize, threshold: usize) -> bool {
+    let cost = row_ops(k as u64, width as u64);
+    cost <= MAX_OPS_PER_SYMBOL_BYTE * (width + SYMBOL_META_OVERHEAD) as u64
+        && cost * (threshold + MAX_REPAIR_ROWS) as u64 <= MAX_ENTRY_DECODE_OPS
+}
+
+pub(crate) fn check_reservation(gas: u64, bytes: usize) -> Result<(), BundleError> {
+    if gas == 0 {
+        return Err(BundleError::InvalidGasLimit);
+    }
+    let max = (MAX_GAS_PER_BYTE * bytes as u64).max(21_000);
+    if gas > max {
+        return Err(BundleError::ExcessiveGasReservation { gas, max });
+    }
+    Ok(())
+}
+
+/// Deterministic preimage header `H_pre` (§3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreHeader {
+    pub variant: Variant,
+    pub sender: [u8; 32],
+    pub nonce: u64,
+    pub expiry: u64,
+    pub fee_per_byte: u64,
+    /// Reserve the entire transaction limit on every lane that might complete it.
+    pub gas_limit: u64,
+    pub payload_len: u32,
+    pub symbol_len: u16,
+    pub decode_threshold: u16,
+}
+
+impl PreHeader {
+    /// Upper bound on GF(256) work for `rows` retained symbols, counting
+    /// both the coefficient matrix and the symbol bytes at every pivot.
+    pub fn decode_ops(&self, rows: usize) -> u64 {
+        let width = u64::from(self.symbol_len);
+        if width == 0 {
+            return u64::MAX;
+        }
+        let k = (SIGMA_LEN as u64 + u64::from(self.payload_len)).div_ceil(width);
+        row_ops(k, width).saturating_mul(rows as u64)
+    }
+
+    pub fn encode(&self) -> [u8; PRE_HEADER_LEN] {
+        let mut out = [0u8; PRE_HEADER_LEN];
+        out[0] = self.variant as u8;
+        out[1..33].copy_from_slice(&self.sender);
+        out[33..41].copy_from_slice(&self.nonce.to_be_bytes());
+        out[41..49].copy_from_slice(&self.expiry.to_be_bytes());
+        out[49..57].copy_from_slice(&self.fee_per_byte.to_be_bytes());
+        out[57..61].copy_from_slice(&self.payload_len.to_be_bytes());
+        out[61..63].copy_from_slice(&self.symbol_len.to_be_bytes());
+        out[63..65].copy_from_slice(&self.decode_threshold.to_be_bytes());
+        out[65..73].copy_from_slice(&self.gas_limit.to_be_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, BundleError> {
+        if bytes.len() < PRE_HEADER_LEN {
+            return Err(BundleError::Truncated);
+        }
+        let variant = Variant::from_byte(bytes[0]).map_err(BundleError::Codec)?;
+        let mut sender = [0u8; 32];
+        sender.copy_from_slice(&bytes[1..33]);
+        let nonce = u64::from_be_bytes(bytes[33..41].try_into().unwrap());
+        let expiry = u64::from_be_bytes(bytes[41..49].try_into().unwrap());
+        let fee_per_byte = u64::from_be_bytes(bytes[49..57].try_into().unwrap());
+        let payload_len = u32::from_be_bytes(bytes[57..61].try_into().unwrap());
+        let symbol_len = u16::from_be_bytes(bytes[61..63].try_into().unwrap());
+        let decode_threshold = u16::from_be_bytes(bytes[63..65].try_into().unwrap());
+        let gas_limit = u64::from_be_bytes(bytes[65..73].try_into().unwrap());
+        if gas_limit == 0 {
+            return Err(BundleError::InvalidGasLimit);
+        }
+        if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
+            return Err(BundleError::InvalidPayloadLen(payload_len));
+        }
+        if symbol_len < MIN_SYMBOL_LEN {
+            return Err(BundleError::InvalidSymbolLen);
+        }
+        let msg_len = SIGMA_LEN + payload_len as usize;
+        let k_src = codec::source_blocks(variant, msg_len, usize::from(symbol_len))
+            .map_err(BundleError::Codec)?;
+        if usize::from(decode_threshold) < k_src {
+            return Err(BundleError::ThresholdBelowSourceBlocks {
+                threshold: decode_threshold,
+                k_src,
+            });
+        }
+        let mut max = k_src + MAX_DECODE_OVERHEAD;
+        if variant == Variant::Mds {
+            max = max.min(codec::MDS_SYMBOLS);
+        }
+        if usize::from(decode_threshold) > max {
+            return Err(BundleError::ThresholdAboveLimit {
+                threshold: decode_threshold,
+                max,
+            });
+        }
+        if !fits_decode_budget(
+            k_src,
+            usize::from(symbol_len),
+            usize::from(decode_threshold),
+        ) {
+            return Err(BundleError::ExcessiveDecodeWork);
+        }
+        Ok(Self {
+            gas_limit,
+            variant,
+            sender,
+            nonce,
+            expiry,
+            fee_per_byte,
+            payload_len,
+            symbol_len,
+            decode_threshold,
+        })
+    }
+}
+
+/// Public transaction header `H_pub = (H_pre, C, Σ)` (§3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PubHeader {
+    pub pre: PreHeader,
+    pub commitment: [u8; 32],
+    pub header_sig: [u8; 64],
+}
+
+/// Addressed bundle `Bundle_i = (txID, i, J_i, {y_j}, Σ_i, H_pub)` (§4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundle {
+    pub tx_id: [u8; 32],
+    pub lane: LaneKey,
+    pub header: PubHeader,
+    pub bundle_sig: [u8; 64],
+    pub symbols: Vec<(u32, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleError {
+    NotSednaBundle,
+    Truncated,
+    TrailingBytes,
+    InvalidPayloadLen(u32),
+    InvalidSymbolLen,
+    InvalidGasLimit,
+    ExcessiveGasReservation { gas: u64, max: u64 },
+    ExcessiveDecodeWork,
+    ThresholdAboveLimit { threshold: u16, max: usize },
+    OversizedBundle,
+    ThresholdBelowSourceBlocks { threshold: u16, k_src: usize },
+    EmptySymbols,
+    TooManySymbols(usize),
+    UnsortedOrDuplicateIndex(u32),
+    InvalidSenderKey,
+    TxIdMismatch,
+    HeaderSignatureInvalid,
+    BundleSignatureInvalid,
+    FeeBelowFloor { got: u64, min: u64 },
+    Expired { expiry: u64, height: u64 },
+    WrongLane { expected: LaneKey, actual: LaneKey },
+    Codec(CodecError),
+}
+
+impl fmt::Display for BundleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSednaBundle => write!(f, "not a Sedna bundle"),
+            Self::Truncated => write!(f, "truncated Sedna bundle"),
+            Self::TrailingBytes => write!(f, "trailing bytes after Sedna bundle"),
+            Self::InvalidPayloadLen(n) => write!(f, "invalid Sedna payload length {n}"),
+            Self::InvalidGasLimit => write!(f, "zero Sedna gas limit"),
+            Self::ExcessiveGasReservation { gas, max } => {
+                write!(f, "Sedna gas reservation {gas} exceeds bundle limit {max}")
+            }
+            Self::ExcessiveDecodeWork => {
+                write!(f, "Sedna decode work exceeds the entry or per-byte limit")
+            }
+            Self::ThresholdAboveLimit { threshold, max } => {
+                write!(f, "decode threshold {threshold} exceeds max {max}")
+            }
+            Self::OversizedBundle => write!(f, "encoded bundle exceeds size limit"),
+            Self::InvalidSymbolLen => {
+                write!(f, "Sedna symbol length is below {MIN_SYMBOL_LEN} bytes")
+            }
+            Self::ThresholdBelowSourceBlocks { threshold, k_src } => {
+                write!(f, "decode threshold {threshold} < source blocks {k_src}")
+            }
+            Self::EmptySymbols => write!(f, "Sedna bundle carries no symbols"),
+            Self::TooManySymbols(n) => write!(f, "Sedna bundle symbol count {n} exceeds cap"),
+            Self::UnsortedOrDuplicateIndex(j) => {
+                write!(f, "Sedna symbol index {j} is zero, unsorted, or duplicate")
+            }
+            Self::InvalidSenderKey => write!(f, "invalid Ed25519 sender public key"),
+            Self::TxIdMismatch => write!(f, "txID does not match H(H_pre || C)"),
+            Self::HeaderSignatureInvalid => write!(f, "header signature failed verification"),
+            Self::BundleSignatureInvalid => write!(f, "bundle signature failed verification"),
+            Self::FeeBelowFloor { got, min } => {
+                write!(f, "bundle fee_per_byte {got} below floor {min}")
+            }
+            Self::Expired { expiry, height } => {
+                write!(f, "bundle expired at height {expiry} (current {height})")
+            }
+            Self::WrongLane { expected, actual } => {
+                write!(
+                    f,
+                    "bundle addressed to lane {actual:02x?}, expected {expected:02x?}"
+                )
+            }
+            Self::Codec(e) => write!(f, "codec error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BundleError {}
+
+/// Fast prefix check for partitioning `Payload.txs`.
+#[inline]
+pub fn is_sedna_bundle(raw: &[u8]) -> bool {
+    raw.first() == Some(&BUNDLE_TYPE_BYTE)
+}
+
+/// Hiding commitment `C = SHA256("sedna/v1/com" || σ || payload)` (§3).
+pub fn commit(sigma: &[u8; SIGMA_LEN], payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sedna/v1/com");
+    h.update(sigma);
+    h.update(payload);
+    h.finalize().into()
+}
+
+/// Transaction identifier `txID = SHA256("sedna/v1/txid" || H_pre || C)` (§3).
+pub fn compute_tx_id(pre: &PreHeader, commitment: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sedna/v1/txid");
+    h.update(pre.encode());
+    h.update(commitment);
+    h.finalize().into()
+}
+
+/// Digest signed by `Σ_i = Sig(txID || i || ⟨j, y_j⟩)` (§4).
+fn bundle_signing_digest(tx_id: &[u8; 32], lane: LaneKey, symbols: &[(u32, Vec<u8>)]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sedna/v1/bundle");
+    h.update(tx_id);
+    h.update(lane);
+    for (j, y) in symbols {
+        h.update(j.to_be_bytes());
+        h.update(y);
+    }
+    h.finalize().into()
+}
+
+impl Bundle {
+    pub(crate) fn encoded_len(&self) -> usize {
+        BUNDLE_HEADER_OVERHEAD
+            + self.symbols.len() * (SYMBOL_META_OVERHEAD + usize::from(self.header.pre.symbol_len))
+    }
+
+    /// Serializes the bundle into wire bytes prefixed by [`BUNDLE_TYPE_BYTE`].
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        out.push(BUNDLE_TYPE_BYTE);
+        out.extend_from_slice(&self.tx_id);
+        out.extend_from_slice(&self.lane);
+        out.extend_from_slice(&self.header.pre.encode());
+        out.extend_from_slice(&self.header.commitment);
+        out.extend_from_slice(&self.header.header_sig);
+        out.extend_from_slice(&self.bundle_sig);
+        out.extend_from_slice(&(self.symbols.len() as u16).to_be_bytes());
+        for (j, y) in &self.symbols {
+            out.extend_from_slice(&j.to_be_bytes());
+            out.extend_from_slice(y);
+        }
+        out
+    }
+
+    /// Parses a wire-encoded bundle without verifying cryptographic signatures.
+    pub fn decode(raw: &[u8]) -> Result<Self, BundleError> {
+        if raw.first() != Some(&BUNDLE_TYPE_BYTE) {
+            return Err(BundleError::NotSednaBundle);
+        }
+        if raw.len() > MAX_BUNDLE_LEN {
+            return Err(BundleError::OversizedBundle);
+        }
+        if raw.len() < BUNDLE_HEADER_OVERHEAD {
+            return Err(BundleError::Truncated);
+        }
+        let mut at = 1;
+        let tx_id: [u8; 32] = raw[at..at + 32].try_into().unwrap();
+        at += 32;
+        let lane: LaneKey = raw[at..at + LANE_KEY_LEN].try_into().unwrap();
+        at += LANE_KEY_LEN;
+        let pre = PreHeader::decode(&raw[at..at + PRE_HEADER_LEN])?;
+        at += PRE_HEADER_LEN;
+        let commitment: [u8; 32] = raw[at..at + 32].try_into().unwrap();
+        at += 32;
+        let header_sig: [u8; 64] = raw[at..at + 64].try_into().unwrap();
+        at += 64;
+        let bundle_sig: [u8; 64] = raw[at..at + 64].try_into().unwrap();
+        at += 64;
+        let count = usize::from(u16::from_be_bytes(raw[at..at + 2].try_into().unwrap()));
+        at += 2;
+        if count == 0 {
+            return Err(BundleError::EmptySymbols);
+        }
+        if count > MAX_SYMBOLS_PER_BUNDLE {
+            return Err(BundleError::TooManySymbols(count));
+        }
+        let sym_len = usize::from(pre.symbol_len);
+        let expected_end = at + count * (SYMBOL_META_OVERHEAD + sym_len);
+        if raw.len() < expected_end {
+            return Err(BundleError::Truncated);
+        }
+        if raw.len() > expected_end {
+            return Err(BundleError::TrailingBytes);
+        }
+        let mut symbols = Vec::with_capacity(count);
+        let mut prev_j = 0u32;
+        for _ in 0..count {
+            let j = u32::from_be_bytes(raw[at..at + 4].try_into().unwrap());
+            at += 4;
+            if j == 0 || j <= prev_j {
+                return Err(BundleError::UnsortedOrDuplicateIndex(j));
+            }
+            if pre.variant == Variant::Mds && j > codec::MDS_SYMBOLS as u32 {
+                return Err(BundleError::Codec(CodecError::InvalidSymbolIndex(j)));
+            }
+            prev_j = j;
+            symbols.push((j, raw[at..at + sym_len].to_vec()));
+            at += sym_len;
+        }
+        Ok(Self {
+            tx_id,
+            lane,
+            header: PubHeader {
+                pre,
+                commitment,
+                header_sig,
+            },
+            bundle_sig,
+            symbols,
+        })
+    }
+
+    /// Cryptographic checks 1, 2, and 4 from paper §4 (`Ver = 1`).
+    pub fn verify_crypto(&self) -> Result<(), BundleError> {
+        self.check_id()?;
+        self.verify_signatures()
+    }
+
+    pub(crate) fn check_id(&self) -> Result<(), BundleError> {
+        let expected_id = compute_tx_id(&self.header.pre, &self.header.commitment);
+        if expected_id != self.tx_id {
+            return Err(BundleError::TxIdMismatch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_signatures(&self) -> Result<(), BundleError> {
+        let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
+            .map_err(|_| BundleError::InvalidSenderKey)?;
+        if vk.is_weak() {
+            return Err(BundleError::InvalidSenderKey);
+        }
+        let h_sig = Signature::from_bytes(&self.header.header_sig);
+        vk.verify_strict(&self.tx_id, &h_sig)
+            .map_err(|_| BundleError::HeaderSignatureInvalid)?;
+        let b_digest = bundle_signing_digest(&self.tx_id, self.lane, &self.symbols);
+        let b_sig = Signature::from_bytes(&self.bundle_sig);
+        vk.verify_strict(&b_digest, &b_sig)
+            .map_err(|_| BundleError::BundleSignatureInvalid)?;
+        Ok(())
+    }
+
+    /// Stateless accounting checks. The caller enforces payer solvency
+    /// separately against the applicable state.
+    pub fn check_accounting(
+        &self,
+        expected_lane: Option<LaneKey>,
+        current_height: u64,
+        min_fee_per_byte: u64,
+    ) -> Result<(), BundleError> {
+        if let Some(lane) = expected_lane {
+            if self.lane != lane {
+                return Err(BundleError::WrongLane {
+                    expected: lane,
+                    actual: self.lane,
+                });
+            }
+        }
+        if self.header.pre.expiry < current_height
+            || self.header.pre.expiry > current_height.saturating_add(MAX_EXPIRY_WINDOW)
+        {
+            return Err(BundleError::Expired {
+                expiry: self.header.pre.expiry,
+                height: current_height,
+            });
+        }
+        if self.header.pre.fee_per_byte < min_fee_per_byte {
+            return Err(BundleError::FeeBelowFloor {
+                got: self.header.pre.fee_per_byte,
+                min: min_fee_per_byte,
+            });
+        }
+        check_reservation(self.header.pre.gas_limit, self.encoded_len())
+    }
+}
+
+/// Sender parameters for sharding one transaction payload into addressed bundles.
+pub struct SendParams<'a> {
+    pub variant: Variant,
+    pub nonce: u64,
+    pub expiry: u64,
+    pub fee_per_byte: u64,
+    /// Reserve the entire transaction limit on every lane that might complete it.
+    pub gas_limit: u64,
+    pub symbol_len: u16,
+    pub decode_threshold: u16,
+    pub symbols_per_lane: usize,
+    pub lanes: &'a [LaneKey],
+    pub sigma: [u8; SIGMA_LEN],
+}
+
+/// Encodes `payload` into one addressed [`Bundle`] per lane in `params.lanes`
+/// with disjoint symbol index sets `J_i` (§4).
+///
+/// TODO(sedna-phase2-ratchet): Track lanes that fail to finalize their bundles
+/// across slots and exclude them from subsequent resampling rounds (adaptive
+/// sender ratchet, arXiv:2603.17614v1 §7).
+pub fn build_bundles(
+    sk: &SigningKey,
+    params: &SendParams<'_>,
+    payload: &[u8],
+) -> Result<([u8; 32], Vec<Bundle>), BundleError> {
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| BundleError::InvalidPayloadLen(u32::MAX))?;
+    if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
+        return Err(BundleError::InvalidPayloadLen(payload_len));
+    }
+    if params.symbol_len < MIN_SYMBOL_LEN {
+        return Err(BundleError::InvalidSymbolLen);
+    }
+    if params.symbols_per_lane == 0 || params.symbols_per_lane > MAX_SYMBOLS_PER_BUNDLE {
+        return Err(BundleError::TooManySymbols(params.symbols_per_lane));
+    }
+
+    let width = SYMBOL_META_OVERHEAD + usize::from(params.symbol_len);
+    let encoded_len = BUNDLE_HEADER_OVERHEAD + params.symbols_per_lane * width;
+    if encoded_len > MAX_BUNDLE_LEN {
+        return Err(BundleError::OversizedBundle);
+    }
+    check_reservation(params.gas_limit, encoded_len)?;
+    let mut msg = Vec::with_capacity(SIGMA_LEN + payload.len());
+    msg.extend_from_slice(&params.sigma);
+    msg.extend_from_slice(payload);
+
+    let pre = PreHeader {
+        variant: params.variant,
+        sender: sk.verifying_key().to_bytes(),
+        nonce: params.nonce,
+        expiry: params.expiry,
+        fee_per_byte: params.fee_per_byte,
+        gas_limit: params.gas_limit,
+        payload_len,
+        symbol_len: params.symbol_len,
+        decode_threshold: params.decode_threshold,
+    };
+    // Keep sender and receiver acceptance criteria identical.
+    PreHeader::decode(&pre.encode())?;
+    let commitment = commit(&params.sigma, payload);
+    let tx_id = compute_tx_id(&pre, &commitment);
+    let header_sig = sk.sign(&tx_id).to_bytes();
+    let header = PubHeader {
+        pre,
+        commitment,
+        header_sig,
+    };
+
+    let mut bundles = Vec::with_capacity(params.lanes.len());
+    let mut next_j = 1u32;
+    for &lane in params.lanes {
+        let mut symbols = Vec::with_capacity(params.symbols_per_lane);
+        for _ in 0..params.symbols_per_lane {
+            let y =
+                codec::encode_symbol(params.variant, &msg, usize::from(params.symbol_len), next_j)
+                    .map_err(BundleError::Codec)?;
+            symbols.push((next_j, y));
+            next_j = next_j
+                .checked_add(1)
+                .ok_or(BundleError::TooManySymbols(usize::MAX))?;
+        }
+        let b_digest = bundle_signing_digest(&tx_id, lane, &symbols);
+        let bundle_sig = sk.sign(&b_digest).to_bytes();
+        bundles.push(Bundle {
+            tx_id,
+            lane,
+            header: header.clone(),
+            bundle_sig,
+            symbols,
+        });
+    }
+
+    Ok((tx_id, bundles))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn single_symbol() -> SendParams<'static> {
+        SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: 64,
+            decode_threshold: 1,
+            symbols_per_lane: 1,
+            lanes: &[[7; 32]],
+            sigma: [9; SIGMA_LEN],
+        }
+    }
+
+    #[test]
+    fn entry_and_per_byte_limits_include_all_repair_rows() {
+        let header = |k: u16, width: u16| PreHeader {
+            variant: Variant::Rateless,
+            sender: [7; 32],
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            payload_len: u32::from(k) * u32::from(width) - SIGMA_LEN as u32,
+            symbol_len: width,
+            decode_threshold: k,
+        };
+        // At width 64 the per-byte limit binds first.
+        let small = header(103, 64);
+        assert_eq!(PreHeader::decode(&small.encode()), Ok(small));
+        for k in [104, 512] {
+            assert_eq!(
+                PreHeader::decode(&header(k, 64).encode()),
+                Err(BundleError::ExcessiveDecodeWork)
+            );
+        }
+        // At width 1024 even a nominally affordable threshold must leave
+        // room for the entire repair allowance.
+        let mut large = header(120, 1024);
+        assert_eq!(PreHeader::decode(&large.encode()), Ok(large));
+        assert_eq!(large.decode_ops(136), 18_670_080);
+        large.decode_threshold += 1;
+        assert!(large.decode_ops(121) < MAX_ENTRY_DECODE_OPS);
+        assert!(large.decode_ops(121 + MAX_REPAIR_ROWS) > MAX_ENTRY_DECODE_OPS);
+        assert_eq!(
+            PreHeader::decode(&large.encode()),
+            Err(BundleError::ExcessiveDecodeWork)
+        );
+    }
+
+    #[test]
+    fn reservation_scales_with_serialized_bundle_bytes() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let mut params = single_symbol();
+        let max = 368 * MAX_GAS_PER_BYTE;
+        params.gas_limit = max;
+        let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
+        let b = &mut bundles[0];
+        assert_eq!(b.encode().len(), 368);
+        b.check_accounting(Some(b.lane), 1, 1).unwrap();
+        for gas in [max + 1, 50_000_000] {
+            let error = BundleError::ExcessiveGasReservation { gas, max };
+            params.gas_limit = gas;
+            assert_eq!(build_bundles(&sk, &params, &[1]).unwrap_err(), error);
+            b.header.pre.gas_limit = gas;
+            assert_eq!(b.check_accounting(Some(b.lane), 1, 1).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn weak_senders_are_rejected_before_admission_or_accumulation() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let (_, mut bundles) = build_bundles(&sk, &single_symbol(), &[1]).unwrap();
+        let b = &mut bundles[0];
+        b.verify_crypto().unwrap();
+        b.header.header_sig[0] ^= 1;
+        assert_eq!(b.verify_crypto(), Err(BundleError::HeaderSignatureInvalid));
+        // Encoded Ed25519 identity is a parseable, weak verifying key.
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        b.header.pre.sender = identity;
+        b.tx_id = compute_tx_id(&b.header.pre, &b.header.commitment);
+        assert_eq!(b.verify_crypto(), Err(BundleError::InvalidSenderKey));
+        let mut acc = crate::Accumulator::new(0);
+        let outcome = acc.ingest_road(1, &[(b.lane, &b.encode())]);
+        assert_eq!(outcome.dropped_invalid, 1);
+        assert!(outcome.decoded.is_empty());
+        assert!(acc.take_changes().is_empty());
+    }
+
+    #[test]
+    fn bundle_encode_decode_verify_round_trip() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let payload = b"raw-eip2718-transaction-bytes-for-sedna-test".repeat(12);
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 42,
+            expiry: 100,
+            fee_per_byte: 10,
+            gas_limit: 21_000,
+            symbol_len: 128,
+            decode_threshold: 6,
+            symbols_per_lane: 2,
+            lanes: &[[0; 32], [1; 32], [2; 32], [3; 32], [4; 32]],
+            sigma: [9u8; SIGMA_LEN],
+        };
+        let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        assert_eq!(bundles.len(), 5);
+        let mut pre = bundles[0].header.pre;
+        pre.gas_limit = 0;
+        assert_eq!(
+            PreHeader::decode(&pre.encode()),
+            Err(BundleError::InvalidGasLimit)
+        );
+        for b in &bundles {
+            let raw = b.encode();
+            assert!(is_sedna_bundle(&raw));
+            let parsed = Bundle::decode(&raw).unwrap();
+            assert_eq!(parsed.tx_id, tx_id);
+            parsed.verify_crypto().unwrap();
+            parsed.check_accounting(Some(b.lane), 50, 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn lane_address_and_signature_bind_the_entire_validator_key() {
+        let sk = SigningKey::from_bytes(&[3; 32]);
+        let recipient = [0x42; 32];
+        let mut other = recipient;
+        other[31] ^= 1;
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: 64,
+            decode_threshold: 2,
+            symbols_per_lane: 2,
+            lanes: &[recipient],
+            sigma: [1; SIGMA_LEN],
+        };
+        let (_, bundles) = build_bundles(&sk, &params, &[0xab; 96]).unwrap();
+        let mut raw = bundles[0].encode();
+        let bundle = Bundle::decode(&raw).unwrap();
+        assert_eq!(bundle.lane, recipient);
+        bundle.verify_crypto().unwrap();
+        bundle.check_accounting(Some(recipient), 1, 1).unwrap();
+        assert_eq!(
+            bundle.check_accounting(Some(other), 1, 1),
+            Err(BundleError::WrongLane {
+                expected: other,
+                actual: recipient
+            })
+        );
+
+        // Alter only the final byte of the signed lane key on the wire.
+        raw[1 + 32 + LANE_KEY_LEN - 1] ^= 1;
+        let changed = Bundle::decode(&raw).unwrap();
+        assert_eq!(changed.lane, other);
+        assert_eq!(
+            changed.verify_crypto(),
+            Err(BundleError::BundleSignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn tampered_symbol_fails_bundle_signature() {
+        let sk = SigningKey::from_bytes(&[3u8; 32]);
+        let payload = vec![0xab; 300];
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: 64,
+            decode_threshold: 6,
+            symbols_per_lane: 2,
+            lanes: &[[0; 32]],
+            sigma: [1u8; SIGMA_LEN],
+        };
+        let (_, mut bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        bundles[0].symbols[0].1[0] ^= 0xff;
+        assert_eq!(
+            bundles[0].verify_crypto(),
+            Err(BundleError::BundleSignatureInvalid)
+        );
+    }
+    #[test]
+    fn oversized_decode_threshold_is_rejected() {
+        let pre = PreHeader {
+            variant: Variant::Rateless,
+            sender: [2u8; 32],
+            nonce: 1,
+            expiry: 100,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            payload_len: 100,
+            symbol_len: 64,
+            decode_threshold: 4000,
+        };
+        let encoded = pre.encode();
+        assert!(matches!(
+            PreHeader::decode(&encoded),
+            Err(BundleError::ThresholdAboveLimit {
+                threshold: 4000,
+                ..
+            })
+        ));
+    }
+}

@@ -644,6 +644,8 @@ mod tests {
         number: u64,
         native: Arc<TestNative>,
         included: Option<Block>,
+        #[cfg(feature = "pq")]
+        history_error: Option<[u8; 32]>,
     }
 
     #[derive(Default)]
@@ -704,6 +706,10 @@ mod tests {
         }
 
         fn transaction(&self, hash: &[u8; 32]) -> Transaction<'_> {
+            #[cfg(feature = "pq")]
+            if self.history_error == Some(*hash) {
+                return Err(HistoryReadError);
+            }
             Ok(self.included.as_ref().and_then(|block| {
                 let index = block.txs.iter().position(|raw| keccak256(raw).0 == *hash)?;
                 Some((BlockRef::Borrowed(block), index))
@@ -787,6 +793,8 @@ mod tests {
             number: 0,
             native: Arc::default(),
             included: None,
+            #[cfg(feature = "pq")]
+            history_error: None,
         })
     }
 
@@ -842,6 +850,40 @@ mod tests {
                 .call("eth_sendRawTransaction", [format!("0x{ty:02x}")])
                 .await;
             assert!(result.unwrap_err().to_string().contains("--features pq"));
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn batch_lookups_propagate_history_errors_from_other_members() {
+        use jsonrpsee::core::server::MethodsError;
+
+        let rpc = test_rpc(FlatState::new());
+        let raws = vec![vec![1], vec![2]];
+        let hashes: Vec<_> = raws.iter().map(|raw| keccak256(raw).0).collect();
+        // The queried hash genuinely misses. Only its batch sibling fails to read.
+        let args = [data(&hashes[0])];
+        rpc.chain_mut().history_error = Some(hashes[1]);
+        rpc.batches.remember(Sent {
+            raws,
+            hashes,
+            sender: [1; 20],
+            first_nonce: 0,
+            at: Instant::now(),
+        });
+        let api = module(rpc).unwrap();
+        let expected = crate::encoding::history_failed(HistoryReadError);
+        for method in [
+            "sei_getBatchByHash",
+            "eth_getTransactionByHash",
+            "eth_getRawTransactionByHash",
+        ] {
+            let result: Result<Value, _> = api.call(method, args.clone()).await;
+            let MethodsError::JsonRpc(error) = result.unwrap_err() else {
+                panic!("{method}: expected a JSON-RPC error");
+            };
+            assert_eq!(error.code(), expected.code(), "{method}");
+            assert_eq!(error.message(), expected.message(), "{method}");
         }
     }
 

@@ -168,11 +168,16 @@ start() {
 }
 
 build_baseline() {
-    local commit=$1
+    local commit=$1 changes
     if [ ! -d "$work/baseline" ]; then
         git worktree add --detach "$work/baseline" "$commit"
     elif [ ! -e "$work/baseline/.git" ] || [ "$(git -C "$work/baseline" rev-parse HEAD)" != "$commit" ]; then
         echo "$work/baseline does not match BASELINE_REF=$baseline_ref ($commit). Use a fresh PQ_RACE_DIR." >&2
+        exit 1
+    fi
+    changes=$(git -C "$work/baseline" status --porcelain --untracked-files=no)
+    if [ -n "$changes" ]; then
+        echo "$work/baseline has local changes to tracked files. Use a fresh PQ_RACE_DIR." >&2
         exit 1
     fi
     (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p axion-follow)

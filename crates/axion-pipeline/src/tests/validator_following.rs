@@ -163,7 +163,7 @@ async fn check_decoded_roads(idle: bool, score: bool) {
     v.tasks.push(tokio::spawn(async move {
         drop(axion_validator::node::serve(&server, key, node).await)
     }));
-    let follower = Follower::new(client, v.epochs.clone(), 1, true)
+    let follower = Follower::new(client, v.epochs.clone(), 1, score)
         .await
         .unwrap();
     let (roads_tx, mut roads_rx) = mpsc::channel(1);

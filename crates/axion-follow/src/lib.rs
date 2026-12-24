@@ -86,12 +86,6 @@ pub(crate) fn init_logs_with(
     Ok(())
 }
 
-/// Logs to stdout at the levels `RUST_LOG` names, by default Axion's own at
-/// info and other crates' at warn.
-fn init_logs() -> std::result::Result<(), String> {
-    init_logs_with(config::LogLevel::Info, config::LogFormat::Text)
-}
-
 /// Builds the tokio and rayon runtimes and runs `fut` to completion.
 pub(crate) fn run_runtime<F>(wire_stats: Option<&std::path::Path>, fut: F) -> ExitCode
 where
@@ -119,51 +113,6 @@ where
         std::thread::spawn(move || metrics::write_wire_stats(&path));
     }
     match runtime.block_on(fut) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("{e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-pub fn entrypoint() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-    if args.get(1).map(String::as_str) == Some("key") {
-        return match key::run(&args[2..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if let Err(e) = init_logs() {
-        eprintln!("{e}");
-        return ExitCode::FAILURE;
-    }
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if env::var_os("TOKIO_WORKER_THREADS").is_none() {
-        runtime.worker_threads(cpus::budget());
-    }
-    let runtime = match runtime.enable_all().build() {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            eprintln!("starting the runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut exec = rayon::ThreadPoolBuilder::new()
-        .thread_name(|i| format!("exec-{i}"))
-        .start_handler(|_| priority::bulk());
-    if env::var_os("RAYON_NUM_THREADS").is_none() {
-        exec = exec.num_threads(cpus::budget().min(pools::EXEC_THREADS));
-    }
-    let _ = exec.build_global();
-    if let Some(path) = env::var_os("AXION_WIRE_STATS") {
-        std::thread::spawn(move || metrics::write_wire_stats(path.as_ref()));
-    }
-    match runtime.block_on(startup::run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");

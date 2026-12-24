@@ -25,8 +25,6 @@ use axion_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
 use axion_p2p::giga::client_config;
 use axion_p2p::mux::Mux;
 use axion_p2p::verify::{Committee, Member};
-#[cfg(feature = "pq")]
-use axion_pq::hot::Scheme;
 use axion_rpc::{BlockRef, Lookup, Rpc};
 use axion_state_layout::flat;
 use rayon::ThreadPoolBuilder;
@@ -49,9 +47,6 @@ use crate::epochs::Registry;
 use crate::failure::{invalid, Halt};
 use crate::following::Skips;
 use crate::genesis::{check_alloc_resume, check_alloc_start, epoch_params, fingerprint};
-#[cfg(feature = "pq")]
-use crate::keys::schedule;
-use crate::keys::{h_batch, key, load};
 use crate::metrics::{self, METRICS};
 use crate::pools::{bulk_share, decode_apart, recover_threads, recoverer, seal_threads, sealer};
 use crate::recorder::Recorder;

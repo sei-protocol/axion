@@ -6,16 +6,13 @@
 //! | Saved | Application store | Resume at saved `next`, one past the durable state. |
 //! | Checked | AppHash tracker | Inclusive; a save can lower it if served AppQCs are not synced. |
 //! | Committed | Validator CommitQC log | Resume after the last persisted CommitQC; restore votes separately. |
+use std::fs;
 use std::io::Read;
-#[cfg(feature = "pq")]
-use std::io::Result;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use std::{env, fs};
 
-use alloy_primitives::U256;
 use axion_admission::{Published, Routes, SenderRecovery};
 use axion_blockstm::BlockStm;
 use axion_engine::Sequential;
@@ -24,18 +21,13 @@ use axion_giga::autobahn::Alloc;
 use axion_giga::block::{Network, Tip};
 use axion_giga::governance;
 use axion_p2p::follow::Genesis;
-use axion_p2p::tls;
 use axion_pipeline::app_hash::{AppHashTracker, KEEP};
 use axion_pipeline::chain::Chain;
 use axion_pipeline::decoding::SavedRows;
 use axion_pipeline::epochs::{Ahead, Registry};
-#[cfg(feature = "pq")]
-use axion_pipeline::failure::invalid;
 use axion_pipeline::following::{follow_peers, Peer};
-use axion_pipeline::genesis::{
-    self, check_alloc_resume, check_alloc_start, epoch_params, fingerprint, Genesis as GenesisFile,
-};
-use axion_pipeline::keys::{h_batch, load, seed};
+use axion_pipeline::genesis::{check_alloc_resume, check_alloc_start, fingerprint};
+use axion_pipeline::keys::seed;
 use axion_pipeline::metrics::{self, METRICS};
 use axion_pipeline::pools::{recoverer, sealer};
 #[cfg(target_os = "linux")]
@@ -45,7 +37,7 @@ use axion_pipeline::saves::{
     after_saving, save_for_stop, stop_outcome, SaveState, STOP_SAVE_WITHIN,
 };
 use axion_pipeline::snapshot::{self, OpenOnRead};
-use axion_pipeline::{state_sync, HISTORY, VALIDATOR_HISTORY};
+use axion_pipeline::state_sync;
 use axion_rpc::Rpc;
 use axion_storage::{self as storage, disk, import, Store};
 use tokio::task::{JoinHandle, JoinSet};
@@ -54,23 +46,11 @@ use tracing::info;
 use tracing::warn;
 
 use crate::validator;
-use axion_giga::autobahn::evm_genesis;
 use cli::{Flags, Role};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 
 mod cli;
-
-pub(super) async fn run() -> std::result::Result<(), String> {
-    let flags = parse_flags()?;
-    let Config {
-        flags,
-        chain,
-        validator,
-        peers,
-    } = read_config(flags)?;
-    run_with_config(flags, chain, validator, peers, false).await
-}
 
 pub(crate) async fn run_resolved(
     cfg: &crate::config::ResolvedConfig,
@@ -81,7 +61,7 @@ pub(crate) async fn run_resolved(
         validator,
         peers,
     } = read_native_config(cfg)?;
-    run_with_config(flags, chain, validator, peers, true).await
+    run_with_config(flags, chain, validator, peers).await
 }
 
 async fn run_with_config(
@@ -89,25 +69,16 @@ async fn run_with_config(
     chain: ChainConfig,
     validator: Option<validator::Options>,
     peers: Vec<Peer>,
-    pem_keys: bool,
 ) -> std::result::Result<(), String> {
     let chain = open_chain(&flags, chain, validator.is_some())?;
     let seed = match &flags.node_key {
-        Some(path) if pem_keys => axion_validator::key::load_pem(path),
-        Some(path) => axion_validator::key::load_node(path),
+        Some(path) => axion_validator::key::load_pem(path),
         None => seed(flags.data.as_deref()),
     }
     .map_err(|e| format!("node key: {e}"))?;
 
     let services = start_services(chain, &flags, validator, &peers, seed).await?;
     run_until_stopped(services, &peers, &seed, flags.data.as_deref()).await
-}
-
-fn parse_flags() -> std::result::Result<Flags, String> {
-    // Refuses an unknown `AXION_TRANSPORT` or `AXION_TLS_SIG_ALG` before anything starts.
-    tls::enabled();
-    tls::sig_alg();
-    cli::parse(env::args().skip(1))
 }
 
 struct Config {
@@ -223,7 +194,6 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         listen: v.listen,
         addr: v.addr,
         evm_rpc: v.evm_rpc,
-        genesis: genesis_path.clone(),
         params,
         lane_votes_to_owner: false,
         tick: flags.tick,
@@ -231,11 +201,10 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         served_mib: flags.served_mib,
         served_roads: flags.served_roads,
         served_disk_gib: flags.served_disk_gib,
-        pem_keys: true,
-        genesis_time: Some(axion_p2p::autobahn::Timestamp {
+        genesis_time: axion_p2p::autobahn::Timestamp {
             seconds: Some(native.genesis_time.seconds),
             nanos: Some(native.genesis_time.nanos as i32),
-        }),
+        },
     });
 
     let snapshot_chain_id = flags.snapshots.as_ref().map(|_| native.chain_id.clone());
@@ -334,182 +303,6 @@ fn store_has_existing_tip(
     store
         .has_tip()
         .map_err(|e| format!("{}: {e}", dir.display()))
-}
-
-fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
-    let genesis = &flags.genesis;
-    let config = &flags.config;
-    let first_road = flags.first_road;
-    let _ = METRICS.duty.set(metrics::Duty {
-        role: flags.role.map_or("none", Role::name),
-        history: if flags.data.is_some() {
-            flags.retention.roads
-        } else {
-            0
-        },
-    });
-    #[cfg(target_os = "linux")]
-    if flags.cpu_profile {
-        #[cfg(not(frame_pointers))]
-        warn!(
-            "--cpu-profile on a build without frame pointers: stacks may be cut short or wrong; \
-             build with RUSTFLAGS=\"-C force-frame-pointers=yes\" and \
-             CFLAGS=-fno-omit-frame-pointer, see README"
-        );
-        profile::check_temp_dir(&std::env::temp_dir())?;
-    }
-    let GenesisFile {
-        gas_limit,
-        initial_height,
-        autobahn,
-    } = GenesisFile::read(genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
-    let params = autobahn.epoch;
-    let validator = flags.validator.take().map(|v| validator::Options {
-        key: v.key,
-        listen: v.listen,
-        addr: v.addr,
-        evm_rpc: v.evm_rpc,
-        genesis: genesis.clone(),
-        params,
-        lane_votes_to_owner: autobahn.lane_votes_to_owner,
-        tick: flags.tick,
-        mempool: flags.mempool,
-        served_mib: flags.served_mib,
-        served_roads: flags.served_roads,
-        served_disk_gib: flags.served_disk_gib,
-        pem_keys: false,
-        genesis_time: None,
-    });
-    let autobahn = fs::read(config).map_err(|e| format!("{config}: {e}"))?;
-    let (chain_id, alloc) =
-        evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
-    let (committee, mut peers, routes) =
-        load(&autobahn, chain_id).map_err(|e| format!("{config}: {e}"))?;
-    if let Some(address) = &flags.peer {
-        peers.retain(|p| &p.address == address);
-        if peers.is_empty() {
-            return Err(format!("{address} is not a validator in {config}"));
-        }
-    }
-    let snapshot_chain_id = flags
-        .snapshots
-        .as_ref()
-        .map(|_| genesis::chain_id(genesis))
-        .transpose()
-        .map_err(|e| format!("{}: {e}", genesis.display()))?;
-    cli::check_restore_pin(flags.restore.as_deref(), flags.app_hash.is_some())?;
-    let genesis_time_secs = if flags
-        .restore
-        .as_deref()
-        .is_some_and(state_sync::is_snapshot_dir)
-        && flags.app_hash.is_none()
-    {
-        let t =
-            validator::genesis_time(genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
-        Some(t.seconds.and_then(|s| u64::try_from(s).ok()).unwrap_or(0))
-    } else {
-        None
-    };
-    let mut network = Network::giga_testnet_0(gas_limit);
-    let alloc = alloc.ok_or_else(|| format!("{config}: sets no evm_alloc"))?;
-    #[cfg(feature = "pq")]
-    check_pq_genesis(&alloc, axion_p2p::hot::enabled()).map_err(|e| format!("{config}: {e}"))?;
-    #[cfg(not(feature = "pq"))]
-    check_classical_genesis(&alloc)?;
-    network.evm.chain_id = chain_id;
-    network.evm.h_batch = h_batch(&autobahn).map_err(|e| format!("{config}: {e}"))?;
-    network.initial_height = Some(initial_height);
-    let alloc = Arc::new(alloc);
-    network.alloc = Some(alloc.clone());
-    network.missing_account_balance = None;
-    network.governance = {
-        let names = flags
-            .release_names
-            .as_ref()
-            .map(|file| fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display())))
-            .transpose()?;
-        governance::from_autobahn(
-            &autobahn,
-            names.as_deref().unwrap_or(governance::RELEASE_NAMES),
-            std::mem::take(&mut flags.skip_upgrades),
-            flags.test_upgrades,
-        )
-        .map_err(|e| format!("{config}: {e}"))?
-        .map(|governance| {
-            #[cfg(feature = "pq")]
-            let governance = if axion_p2p::hot::enabled() {
-                governance.without_validator_creation()
-            } else {
-                governance
-            };
-            Arc::new(governance)
-        })
-    };
-    network.epochs = Some(Arc::new(epoch_params(first_road, params, &committee)));
-    let genesis = Genesis {
-        committee,
-        first_road,
-        length: params.epoch_length,
-    };
-
-    Ok(Config {
-        flags,
-        peers,
-        validator,
-        chain: ChainConfig {
-            network,
-            genesis,
-            routes,
-            alloc,
-            snapshot_chain_id,
-            genesis_time_secs,
-            expected: import::ChainParams {
-                gas_limit,
-                first_road,
-                params,
-            },
-        },
-    })
-}
-
-fn registry_slot(alloc: &Alloc) -> impl Fn(U256) -> U256 + '_ {
-    let registry = alloc
-        .accounts
-        .iter()
-        .find(|(address, _)| *address == axion_executor::REGISTRY)
-        .map(|(_, account)| &account.storage[..])
-        .unwrap_or_default();
-    move |slot| {
-        registry
-            .binary_search_by_key(&slot, |&(key, _)| key)
-            .map_or(U256::ZERO, |index| registry[index].1)
-    }
-}
-
-#[cfg(not(feature = "pq"))]
-pub(crate) fn check_classical_genesis(alloc: &Alloc) -> std::result::Result<(), String> {
-    let slot = registry_slot(alloc);
-    let params = axion_executor::RegistryParameterWords::read(|key| {
-        Ok::<_, std::convert::Infallible>(slot(key))
-    })
-    .unwrap();
-    if params.active() {
-        return Err("SIP-5 genesis requires --features pq".into());
-    }
-    Ok(())
-}
-
-#[cfg(feature = "pq")]
-pub(crate) fn check_pq_genesis(alloc: &Alloc, pq_committee: bool) -> Result<()> {
-    use axion_pq_auth::state::Params;
-
-    let slot = registry_slot(alloc);
-    let params = Params::read(|key| -> Result<_> { Ok(slot(key)) })?;
-    match (params != Params::inactive(), pq_committee) {
-        (true, false) => Err(invalid("Axion PQ genesis requires a PQ committee")),
-        (false, true) => Err(invalid("Axion PQ genesis requires registry parameters")),
-        _ => Ok(()),
-    }
 }
 
 fn open_chain(
@@ -819,30 +612,6 @@ pub(super) async fn ended(name: &str, task: JoinHandle<()>) -> String {
 mod tests {
     use super::*;
 
-    #[cfg(not(feature = "pq"))]
-    #[test]
-    fn classical_genesis_requires_inactive_registry_parameters() {
-        use axion_giga::autobahn::Account;
-
-        let mut alloc = Alloc::from_balances(1, []);
-        assert!(check_classical_genesis(&alloc).is_ok());
-        for slot in [0, 1, 2, 3, 4, 5, 6, 7, 0x101, 0x108, 0x109, 0x10b, 0x10c] {
-            alloc.accounts = vec![(
-                axion_executor::REGISTRY,
-                Account {
-                    storage: vec![(U256::from(slot), U256::ONE)],
-                    ..Default::default()
-                },
-            )];
-            let active = matches!(slot, 3..=7 | 0x101 | 0x108 | 0x109 | 0x10b);
-            assert_eq!(
-                check_classical_genesis(&alloc).is_err(),
-                active,
-                "slot {slot}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn an_ended_task_says_why() {
         assert_eq!(ended("x", tokio::spawn(async {})).await, "x stopped");
@@ -914,32 +683,7 @@ evm_rpc = "http://127.0.0.1:8545"
         assert_eq!(cfg.peers.len(), 1);
         assert_eq!(cfg.peers[0].address, "127.0.0.1:26656");
         let v = cfg.validator.expect("validator options");
-        assert!(v.pem_keys);
-        let ts = v.genesis_time.expect("pre-parsed genesis_time");
-        assert_eq!(ts.seconds, Some(1_767_225_600));
-        assert_eq!(ts.nanos, Some(0));
-    }
-
-    #[cfg(feature = "pq")]
-    #[test]
-    fn pq_genesis_requires_accounts_and_committee_to_agree() {
-        use axion_giga::autobahn::Account;
-        use axion_pq_auth::state::Params;
-
-        let mut alloc = Alloc::from_balances(1, []);
-        assert!(check_pq_genesis(&alloc, false).is_ok());
-        assert!(check_pq_genesis(&alloc, true).is_err());
-
-        let mut storage = Params::genesis(0, 0).words();
-        storage.sort_by_key(|&(slot, _)| slot);
-        alloc.accounts.push((
-            axion_pq_auth::REGISTRY,
-            Account {
-                storage,
-                ..Default::default()
-            },
-        ));
-        assert!(check_pq_genesis(&alloc, false).is_err());
-        assert!(check_pq_genesis(&alloc, true).is_ok());
+        assert_eq!(v.genesis_time.seconds, Some(1_767_225_600));
+        assert_eq!(v.genesis_time.nanos, Some(0));
     }
 }

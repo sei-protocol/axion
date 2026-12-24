@@ -74,6 +74,18 @@ pub(super) fn lane_txs(road: &RoadBlock) -> Vec<(LaneId, usize)> {
     road.blocks.iter().map(lane).collect()
 }
 
+/// Gas left for older reconstructions after accounting for this road's
+/// finalized lane reservations. Both totals are committed by the payload
+/// hash and required by verify_block. Missing data leaves no headroom.
+#[cfg(feature = "sedna")]
+pub fn sedna_headroom(limit: u64, blocks: &[axion_p2p::autobahn::Block]) -> u64 {
+    let reserved = blocks.iter().try_fold(0u64, |sum, block| {
+        let p = block.payload.as_ref()?;
+        Some(sum.saturating_add(p.total_gas_wanted?.max(p.total_gas_estimated?)))
+    });
+    limit.saturating_sub(reserved.unwrap_or(u64::MAX))
+}
+
 /// The lane that committed transaction `index` of a road whose [`lane_txs`] are
 /// `lanes`, as `<validator key>@e<epoch it joined>`.
 pub(super) fn lane_of(lanes: &[(LaneId, usize)], mut index: usize) -> String {
@@ -181,6 +193,8 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     roads: mpsc::Sender<Result<Fetched>>,
 ) {
     let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
+    #[cfg(feature = "sedna")]
+    let (activation, gas_limit) = (network.sedna_height, network.gas_limit);
     let _fetching = Aborting(tokio::spawn(async move {
         loop {
             let started = Instant::now();
@@ -207,6 +221,15 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                     let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
                     let lanes = lane_txs(&road);
+                    #[cfg(feature = "sedna")]
+                    let lanes = {
+                        let headroom = if activation.is_some_and(|start| index >= start) {
+                            sedna_headroom(gas_limit, &road.blocks)
+                        } else {
+                            0
+                        };
+                        (lanes, headroom)
+                    };
                     Ok((road_block(road)?, lanes, proving, created, received, span))
                 }),
                 Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
@@ -232,11 +255,13 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     let started = Instant::now();
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     #[cfg(feature = "sedna")]
+                    let (lanes, headroom) = lanes;
+                    #[cfg(feature = "sedna")]
                     let (decoded, lanes) = if network.sedna_active(block.height) {
                         let mut lanes = lanes;
                         let decoded = recoverer.install(|| {
                             let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
-                            decode_sedna(&network, block, &mut lanes, &mut acc, &take)
+                            decode_sedna(&network, block, &mut lanes, &mut acc, headroom, &take)
                         });
                         (decoded, lanes)
                     } else {
@@ -308,19 +333,21 @@ pub fn restore_sedna(
 
 /// Keep the accumulator delta with the decoded road through pipelined planning,
 /// sealing and applying. Never publish speculative state through RPC or saves.
+/// Pass [`sedna_headroom`] from the original lane blocks before flattening.
 #[cfg(feature = "sedna")]
 pub fn decode_sedna(
     network: &Network,
     mut block: Block,
     lanes: &mut Vec<(LaneId, usize)>,
     acc: &mut axion_sedna::Accumulator,
+    headroom: u64,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> Decoded {
     use axion_state_layout::flat::Write;
     if !network.sedna_active(block.height) {
         return axion_giga::block::decode_with(network, block, known);
     }
-    let outcome = resolve_sedna_road(acc, &mut block, lanes);
+    let outcome = resolve_sedna_road(acc, &mut block, lanes, headroom);
     let changes = acc
         .take_changes()
         .into_iter()
@@ -343,6 +370,7 @@ pub fn resolve_sedna_road(
     acc: &mut axion_sedna::Accumulator,
     block: &mut Block,
     lanes: &mut Vec<(LaneId, usize)>,
+    headroom: u64,
 ) -> axion_sedna::RoadOutcome {
     if !acc.has_deferred()
         && !block
@@ -384,7 +412,7 @@ pub fn resolve_sedna_road(
     if unmapped_plain > 0 {
         lanes.push((LaneId::default(), unmapped_plain));
     }
-    let mut outcome = acc.ingest_road(block.height, &bundles);
+    let mut outcome = acc.ingest_road_with_headroom(block.height, &bundles, headroom);
     outcome.dropped_invalid += invalid;
     block.txs.retain(|raw| !axion_sedna::is_sedna_bundle(raw));
     block

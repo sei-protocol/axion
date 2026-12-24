@@ -106,7 +106,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
     let mut lane_map1 = vec![(lane_id_for(lanes[0]), 2), (lane_id_for(lanes[0]), 2)];
     let mut road1_clone = road1.clone();
     let mut lane_map1_clone = lane_map1.clone();
-    let out1 = resolve_sedna_road(&mut acc, &mut road1, &mut lane_map1);
+    let out1 = resolve_sedna_road(&mut acc, &mut road1, &mut lane_map1, 0);
     assert_eq!(out1.decoded.len(), 0);
     assert_eq!(out1.dropped_invalid, 1);
     assert_eq!(road1.txs.len(), 1); // Only the plain EVM tx remains.
@@ -130,7 +130,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
     };
     let mut road2_clone = road2.clone();
     let mut lane_map2_clone = lane_map2.clone();
-    let out2 = resolve_sedna_road(&mut acc, &mut road2, &mut lane_map2);
+    let out2 = resolve_sedna_road(&mut acc, &mut road2, &mut lane_map2, 0);
     assert_eq!(out2.decoded.len(), 2);
     assert_eq!(out2.dropped_invalid, 0);
     assert_eq!(road2.txs.len(), 2);
@@ -139,8 +139,8 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
     // Simulating a restart/reconnect between Road 10 and Road 11: a fresh
     // accumulator that replays Road 10 before Road 11 produces identical txs.
     let mut resumed = Accumulator::new(0);
-    resolve_sedna_road(&mut resumed, &mut road1_clone, &mut lane_map1_clone);
-    let resumed_out2 = resolve_sedna_road(&mut resumed, &mut road2_clone, &mut lane_map2_clone);
+    resolve_sedna_road(&mut resumed, &mut road1_clone, &mut lane_map1_clone, 0);
+    let resumed_out2 = resolve_sedna_road(&mut resumed, &mut road2_clone, &mut lane_map2_clone, 0);
     assert_eq!(resumed_out2.decoded.len(), 2);
     assert_eq!(road2_clone.txs, road2.txs);
 
@@ -154,7 +154,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
         txs: vec![raw_plain],
     };
     let mut plain_lanes = vec![(lane_id_for(lanes[0]), 1)];
-    let plain_out = resolve_sedna_road(&mut resumed, &mut plain_road, &mut plain_lanes);
+    let plain_out = resolve_sedna_road(&mut resumed, &mut plain_road, &mut plain_lanes, 0);
     assert_eq!(plain_out.expired, 2);
 
     // Feed into Axion's normal decoder and verify SIP-6 tip-first ordering
@@ -196,7 +196,11 @@ fn road(height: u64, txs: Vec<Vec<u8>>) -> Block {
 }
 
 fn fixture(network: &Network, gas_limit: u64) -> Vec<Vec<u8>> {
-    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    fixture_for(network, gas_limit, 1)
+}
+
+fn fixture_for(network: &Network, gas_limit: u64, key: u8) -> Vec<Vec<u8>> {
+    let signer = SecpSigningKey::from_slice(&[key; 32]).unwrap();
     let tx = sign_eip1559(&signer, network.evm.chain_id, 0, 10_000_000_000);
     let params = SendParams {
         variant: Variant::Rateless,
@@ -216,6 +220,88 @@ fn fixture(network: &Network, gas_limit: u64) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|b| b.encode())
         .collect()
+}
+
+#[test]
+fn deferred_payload_waits_for_room_after_finalized_lane_reservations() {
+    use axion_engine::Sequential;
+    use axion_executor::FlatState;
+    use axion_giga::block::{commit, plan, Tip};
+    use axion_p2p::autobahn::{Block as LaneBlock, Payload};
+    use axion_pipeline::decoding::{decode_sedna, restore_sedna, sedna_headroom};
+
+    let mut network = Network::giga_testnet_0(6 * 21_000);
+    network.sedna_height = Some(1);
+    let mut acc = Accumulator::with_decode_budget(0, 1);
+    let mut bundles = fixture_for(&network, 21_000, 1);
+    bundles.extend(fixture_for(&network, 21_000, 2));
+    let mut lanes = (1..=3)
+        .cycle()
+        .take(6)
+        .map(|i| (lane_id_for(lane_key(i)), 1))
+        .collect();
+    let first_road = road(1, bundles);
+    let first = decode_sedna(&network, first_road, &mut lanes, &mut acc, 0, &|_| None);
+    assert_eq!(first.txs().len(), 1);
+    assert!(acc.has_deferred());
+    let mut state = FlatState::new();
+    let mut tip = Tip::default();
+    let first = plan(&Sequential, &state, &network, &tip, first).unwrap();
+    tip = commit(&mut state, &network, &tip, first).unwrap().tip;
+
+    let lane = |wanted, estimated| LaneBlock {
+        header: None,
+        payload: Some(Payload {
+            total_gas_wanted: wanted,
+            total_gas_estimated: estimated,
+            ..Default::default()
+        }),
+    };
+    let limit = network.gas_limit;
+    assert_eq!(sedna_headroom(limit, &[lane(None, Some(1))]), 0);
+    assert_eq!(
+        sedna_headroom(
+            limit,
+            &[lane(Some(u64::MAX), Some(1)), lane(Some(1), Some(1))]
+        ),
+        0
+    );
+
+    // The deferred high-tip transaction cannot take a slot from ordinary
+    // transfers on road 2. Road 3 has exactly one transfer's worth of gas left.
+    let signer = SecpSigningKey::from_slice(&[3; 32]).unwrap();
+    for (height, start, count, expected_room) in [(2, 0, 6, 0), (3, 6, 5, 21_000)] {
+        let plain: Vec<_> = (start..start + count)
+            .map(|nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 1_000_000_000))
+            .collect();
+        let rest = (count - 1) * 21_000;
+        let blocks = [
+            lane(Some(21_000), Some(20_000)),
+            lane(Some(rest - 1), Some(rest)),
+        ];
+        let headroom = sedna_headroom(limit, &blocks);
+        assert_eq!(headroom, expected_room);
+        let mut lanes = vec![
+            (lane_id_for(lane_key(1)), 1),
+            (lane_id_for(lane_key(2)), plain.len() - 1),
+        ];
+        let decoded = decode_sedna(
+            &network,
+            road(height, plain.clone()),
+            &mut lanes,
+            &mut acc,
+            headroom,
+            &|_| None,
+        );
+        assert!(decoded.block().txs.starts_with(&plain));
+        assert_eq!(decoded.txs().len(), 6);
+        let next = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, next).unwrap();
+        assert_eq!(executed.output.receipts.len(), 6);
+        tip = executed.tip;
+        acc = restore_sedna(&network, &state, height + 1).unwrap();
+        assert_eq!(acc.has_deferred(), height == 2);
+    }
 }
 
 #[test]
@@ -243,7 +329,7 @@ fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
     ] {
         let mut acc = Accumulator::new(0);
         let mut block = road(1, vec![bundles[0].clone()]);
-        let out = resolve_sedna_road(&mut acc, &mut block, &mut lanes);
+        let out = resolve_sedna_road(&mut acc, &mut block, &mut lanes, 0);
         assert_eq!(out.dropped_invalid, 1);
         assert_eq!(out.verified_bundles, 0);
         assert_eq!(acc.pending_count(), 0);
@@ -263,7 +349,7 @@ fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
         ],
     );
     let mut lanes = vec![(lane_id_for(lane_key(2)), 1), (addressed, 2)];
-    let out = resolve_sedna_road(&mut acc, &mut block, &mut lanes);
+    let out = resolve_sedna_road(&mut acc, &mut block, &mut lanes, 0);
     assert_eq!(out.verified_bundles, 1);
     assert_eq!(out.dropped_invalid, 1);
     assert_eq!(acc.pending_count(), 1);
@@ -296,6 +382,7 @@ fn sedna_recovery_uses_applied_rows_even_with_read_ahead() {
         road(1, bundles[..2].to_vec()),
         &mut vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 1)],
         &mut live,
+        0,
         &|_| None,
     );
     assert_eq!(live.pending_count(), 1);
@@ -310,6 +397,7 @@ fn sedna_recovery_uses_applied_rows_even_with_read_ahead() {
             road(2, bundles[2..].to_vec()),
             &mut vec![(lane_id_for(lane_key(3)), 1)],
             acc,
+            0,
             &|_| None,
         )
     };
@@ -345,10 +433,11 @@ fn sedna_recovery_uses_applied_rows_even_with_read_ahead() {
             (lane_id_for(lane_key(3)), 1),
         ],
         &mut closed,
+        0,
         &|_| None,
     );
     assert!(late.txs().is_empty());
-    let end = resolve_sedna_road(&mut closed, &mut road(4, vec![]), &mut vec![]);
+    let end = resolve_sedna_road(&mut closed, &mut road(4, vec![]), &mut vec![], 0);
     assert_eq!(end.expired, 1);
     assert!(closed.take_changes().iter().all(|row| row.value.is_none()));
 }
@@ -370,6 +459,7 @@ fn sedna_requires_activation_and_a_sufficient_gas_reservation() {
         road(1, fixture(&network, 21_000)),
         &mut lanes,
         &mut acc,
+        0,
         &|_| None,
     );
     assert_eq!(early.dropped().len(), 3);
@@ -379,6 +469,7 @@ fn sedna_requires_activation_and_a_sufficient_gas_reservation() {
         road(2, fixture(&network, 20_999)),
         &mut lanes,
         &mut acc,
+        0,
         &|_| None,
     );
     assert!(short.txs().is_empty());

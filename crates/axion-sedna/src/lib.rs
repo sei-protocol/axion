@@ -8,7 +8,7 @@ pub mod gf256;
 pub mod planner;
 
 pub use accumulator::{
-    Accumulator, DecodedPayload, RoadOutcome, MAX_RESERVED_SYMBOL_BYTES, MAX_RETAINED_IDS,
+    Accumulator, DecodedPayload, RoadOutcome, MAX_RETAINED_IDS, MAX_RETAINED_SYMBOL_BYTES,
     MAX_ROAD_DECODE_OPS,
 };
 pub use bundle::{

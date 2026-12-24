@@ -7,9 +7,9 @@ const MAX_REPAIR_ROWS: usize = 16;
 /// Phase 1 consensus limits. Closed IDs count until their inclusive expiry
 /// because removing them sooner would allow the same payload to execute twice.
 pub const MAX_RETAINED_IDS: usize = 262_144;
-/// Logical reservation for pending symbol data and indices. Per-entry metadata
+/// Maximum total bytes of retained symbols and their serialized indices. Per-entry metadata
 /// and the expiry index are bounded separately by `MAX_RETAINED_IDS`.
-pub const MAX_RESERVED_SYMBOL_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_RETAINED_SYMBOL_BYTES: usize = 256 * 1024 * 1024;
 
 mod checkpoint;
 pub use checkpoint::Change;
@@ -41,7 +41,7 @@ pub struct RoadOutcome {
     pub decoded: Vec<DecodedPayload>,
     /// Finalized bundles that failed decoding or `Ver = 1` and were dropped.
     pub dropped_invalid: usize,
-    /// Verified bundles for new IDs that did not fit. No partial entry is saved.
+    /// Verified bundles whose new rows did not fit. No partial entry is saved.
     pub dropped_capacity: usize,
     /// Verified finalized bundles processed (charged bandwidth fees in full spec).
     pub verified_bundles: usize,
@@ -76,14 +76,14 @@ fn max_rows(pre: &PreHeader) -> usize {
     usize::from(pre.decode_threshold) + MAX_REPAIR_ROWS
 }
 
+fn row_bytes(pre: &PreHeader) -> usize {
+    usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD
+}
+
 impl Entry {
-    // Reserve the full symbol allowance on the first bundle. Filling the
-    // accumulator cannot strand all pending IDs one symbol short of decoding.
-    fn reservation(&self) -> usize {
+    fn retained_bytes(&self) -> usize {
         match &self.state {
-            EntryState::Pending { pre, .. } => {
-                max_rows(pre) * (usize::from(pre.symbol_len) + bundle::SYMBOL_META_OVERHEAD)
-            }
+            EntryState::Pending { pre, symbols, .. } => symbols.len() * row_bytes(pre),
             EntryState::Closed => 0,
         }
     }
@@ -99,11 +99,11 @@ struct Capacity {
 impl Capacity {
     const INITIAL: Self = Self {
         max_ids: MAX_RETAINED_IDS,
-        free_symbol_bytes: MAX_RESERVED_SYMBOL_BYTES,
+        free_symbol_bytes: MAX_RETAINED_SYMBOL_BYTES,
     };
 
-    fn reserve(&mut self, entry: &Entry) -> bool {
-        let Some(remaining) = self.free_symbol_bytes.checked_sub(entry.reservation()) else {
+    fn charge(&mut self, bytes: usize) -> bool {
+        let Some(remaining) = self.free_symbol_bytes.checked_sub(bytes) else {
             return false;
         };
         self.free_symbol_bytes = remaining;
@@ -171,6 +171,17 @@ impl Accumulator {
     /// road block, matching `sei-chain` / `specs#71` so a single Byzantine lane
     /// proposer cannot halt finality.
     pub fn ingest_road(&mut self, height: u64, bundles: &[(LaneKey, &[u8])]) -> RoadOutcome {
+        self.ingest_road_with_headroom(height, bundles, u64::MAX)
+    }
+
+    /// Deferred IDs have no gas reservation in the current road. Only select
+    /// them when the finalized lane payloads have left enough gas unused.
+    pub fn ingest_road_with_headroom(
+        &mut self,
+        height: u64,
+        bundles: &[(LaneKey, &[u8])],
+        mut deferred_gas: u64,
+    ) -> RoadOutcome {
         self.dirty.clear();
         self.pages.clear();
         let mut outcome = RoadOutcome::default();
@@ -202,66 +213,76 @@ impl Accumulator {
             // sender from FlatKV before EVM execution (even for duplicates or
             // late bundles after `Closed`, per paper §4–5).
 
-            // Capacity decisions follow finalized input order, never worker
-            // completion order. Existing IDs keep their space even at the cap.
+            // In finalized order, charge only the distinct rows we will
+            // actually store. A header cannot reserve space for future symbols.
+            // Preflight the entire update before creating an entry or index.
+            let pre = b.header.pre;
+            let mut incoming = b.symbols;
             let full = self.entries.len() >= self.capacity.max_ids;
-            let entry = match self.entries.entry(b.tx_id) {
-                hash_map::Entry::Occupied(slot) => slot.into_mut(),
-                hash_map::Entry::Vacant(slot) => {
-                    let entry = Entry {
-                        ready_since: None,
-                        state: EntryState::Pending {
-                            pre: b.header.pre,
-                            commitment: b.header.commitment,
-                            symbols: BTreeMap::new(),
-                        },
-                    };
-                    if full || !self.capacity.reserve(&entry) {
-                        outcome.dropped_capacity += 1;
+            let slot = self.entries.entry(b.tx_id);
+            let existing = match &slot {
+                hash_map::Entry::Occupied(slot) => {
+                    let EntryState::Pending { symbols, .. } = &slot.get().state else {
                         continue;
-                    }
-                    let expiry = b.header.pre.expiry;
-                    let ids = self.expiry.entry(expiry).or_default();
-                    self.pages.insert((expiry, ids.len() / checkpoint::PAGE));
-                    ids.push(b.tx_id);
-                    slot.insert(entry)
+                    };
+                    incoming.retain(|(j, _)| !symbols.contains_key(j));
+                    symbols.len()
                 }
+                hash_map::Entry::Vacant(_) if full => {
+                    outcome.dropped_capacity += 1;
+                    continue;
+                }
+                hash_map::Entry::Vacant(_) => 0,
             };
-
-            if let EntryState::Pending { pre, symbols, .. } = &mut entry.state {
-                let max_symbols = max_rows(pre);
-                let mut added = false;
-                for (j, y) in b.symbols {
-                    if symbols.len() >= max_symbols {
-                        break;
-                    }
-                    if let std::collections::btree_map::Entry::Vacant(slot) = symbols.entry(j) {
-                        slot.insert(y);
-                        added = true;
-                    }
+            incoming.truncate(max_rows(&pre) - existing);
+            if incoming.is_empty() {
+                continue;
+            }
+            if !self.capacity.charge(incoming.len() * row_bytes(&pre)) {
+                outcome.dropped_capacity += 1;
+                continue;
+            }
+            let entry = slot.or_insert_with(|| {
+                let ids = self.expiry.entry(pre.expiry).or_default();
+                self.pages
+                    .insert((pre.expiry, ids.len() / checkpoint::PAGE));
+                ids.push(b.tx_id);
+                Entry {
+                    ready_since: None,
+                    state: EntryState::Pending {
+                        pre,
+                        commitment: b.header.commitment,
+                        symbols: BTreeMap::new(),
+                    },
                 }
-                if added {
-                    self.dirty.insert(b.tx_id);
-                }
-                if added
-                    && entry.ready_since.is_none()
-                    && symbols.len() >= usize::from(pre.decode_threshold)
-                {
-                    entry.ready_since = Some(height);
-                    self.deferred.insert((height, b.tx_id));
-                }
+            });
+            let EntryState::Pending { symbols, .. } = &mut entry.state else {
+                unreachable!("closed entries skipped above");
+            };
+            symbols.extend(incoming);
+            self.dirty.insert(b.tx_id);
+            if entry.ready_since.is_none() && symbols.len() >= usize::from(pre.decode_threshold) {
+                entry.ready_since = Some(height);
+                self.deferred.insert((height, b.tx_id));
             }
         }
 
-        // Serve earlier roads first. A fresh low ID must never displace
-        // deferred work. Leave the untouched tail in the ordered index.
+        // Serve older work first if it fits. Fresh candidates already have
+        // a lane reservation. A full road can skip the entire backlog.
         let mut budgeted = Vec::new();
         let mut left = self.decode_ops_budget;
-        while let Some(&(_, tx_id)) = self.deferred.first() {
-            let entry = self.entries.get_mut(&tx_id).expect("ready entry");
+        let start = if deferred_gas == 0 { height } else { 0 };
+        for &(since, tx_id) in self.deferred.range((start, [0; 32])..) {
+            let entry = self.entries.get(&tx_id).expect("ready entry");
             let EntryState::Pending { pre, symbols, .. } = &entry.state else {
                 unreachable!("only pending entries are queued");
             };
+            if since < height {
+                let Some(gas) = deferred_gas.checked_sub(pre.gas_limit) else {
+                    continue;
+                };
+                deferred_gas = gas;
+            }
             let width = usize::from(pre.symbol_len);
             let k = (SIGMA_LEN + pre.payload_len as usize).div_ceil(width) as u64;
             // Each pivot updates at most 'rows' rows of [A | B].
@@ -270,10 +291,13 @@ impl Accumulator {
                 break;
             }
             left = left.saturating_sub(ops);
-            self.deferred.pop_first();
-            entry.ready_since = None;
-            self.dirty.insert(tx_id);
             budgeted.push(tx_id);
+        }
+        for &tx_id in &budgeted {
+            let entry = self.entries.get_mut(&tx_id).expect("ready entry");
+            let since = entry.ready_since.take().expect("queued entry");
+            self.deferred.remove(&(since, tx_id));
+            self.dirty.insert(tx_id);
         }
         // The output order remains tx_id order within the chosen set.
         budgeted.sort_unstable();
@@ -338,10 +362,10 @@ impl Accumulator {
                     });
                 }
                 DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {}
-                // Keep the reservation until new symbols arrive or the ID expires.
+                // Keep existing rows charged until the ID closes or expires.
                 DecodeOutcome::Underdetermined => continue,
             }
-            self.capacity.free_symbol_bytes += entry.reservation();
+            self.capacity.free_symbol_bytes += entry.retained_bytes();
             entry.state = EntryState::Closed;
         }
 
@@ -364,7 +388,7 @@ impl Accumulator {
             expired += ids.len();
             for id in ids {
                 let entry = self.entries.remove(&id).expect("indexed live entry");
-                self.capacity.free_symbol_bytes += entry.reservation();
+                self.capacity.free_symbol_bytes += entry.retained_bytes();
                 if let Some(since) = entry.ready_since {
                     self.deferred.remove(&(since, id));
                 }

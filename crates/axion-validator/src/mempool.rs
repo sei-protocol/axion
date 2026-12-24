@@ -289,6 +289,46 @@ struct Bundle {
     gas: u64,
 }
 
+/// Separate local admission limits for unpaid bundles. Keep sealed entries
+/// charged until finality so unsealing cannot overflow either limit.
+#[cfg(feature = "sedna")]
+struct SednaPending {
+    capacity: usize,
+    bytes: usize,
+    // Share each allocation with its queue entry. Different repairs may
+    // carry the same transaction ID, so compare the full bytes.
+    raws: HashSet<Arc<Vec<u8>>>,
+}
+
+#[cfg(feature = "sedna")]
+impl SednaPending {
+    const MAX_BUNDLES: usize = 1_024;
+    const MAX_BYTES: usize = 8 << 20;
+
+    /// Charge the retained buffer, including any spare allocation. Exact
+    /// retries are successful even when neither quota has room.
+    fn insert(&mut self, raw: Vec<u8>) -> Result<Option<Arc<Vec<u8>>>, Refused> {
+        if self.raws.len() >= self.capacity || raw.capacity() > Self::MAX_BYTES - self.bytes {
+            return if self.raws.contains(&raw) {
+                Ok(None)
+            } else {
+                Err(Refused::Full)
+            };
+        }
+        let raw = Arc::new(raw);
+        if !self.raws.insert(Arc::clone(&raw)) {
+            return Ok(None);
+        }
+        self.bytes += raw.capacity();
+        Ok(Some(raw))
+    }
+
+    fn remove(&mut self, raw: &Arc<Vec<u8>>) {
+        self.raws.remove(raw);
+        self.bytes -= raw.capacity();
+    }
+}
+
 /// Keep both queues' entries together until this lane block is finalised
 /// or returned to the pool. Only ordinary transactions have pending nonces.
 struct Sealed {
@@ -340,10 +380,8 @@ pub struct Mempool {
     /// Verified Sedna coded bundles queued for this validator's lane (FIFO).
     #[cfg(feature = "sedna")]
     sedna_queue: VecDeque<Bundle>,
-    /// This lane's queued and sealed bytes, shared with the entries above.
-    /// Different repair bundles can carry the same transaction ID.
     #[cfg(feature = "sedna")]
-    sedna_pending: HashSet<Arc<Vec<u8>>>,
+    sedna_pending: SednaPending,
     /// First road still eligible, including the latest admission view.
     #[cfg(feature = "sedna")]
     sedna_next: u64,
@@ -353,7 +391,8 @@ pub struct Mempool {
 }
 
 impl Mempool {
-    /// A pool holding at most `capacity` transactions.
+    /// Reserve `capacity` ordinary slots. Sedna gets a separate allowance
+    /// bounded by the configured size and the lane's hard limits.
     pub fn new(limits: Limits, capacity: usize) -> Self {
         Self {
             limits,
@@ -381,7 +420,11 @@ impl Mempool {
             #[cfg(feature = "sedna")]
             sedna_queue: VecDeque::new(),
             #[cfg(feature = "sedna")]
-            sedna_pending: HashSet::new(),
+            sedna_pending: SednaPending {
+                capacity: capacity.min(SednaPending::MAX_BUNDLES),
+                bytes: 0,
+                raws: HashSet::new(),
+            },
             #[cfg(feature = "sedna")]
             sedna_next: 0,
             #[cfg(feature = "sedna")]
@@ -408,15 +451,10 @@ impl Mempool {
         if !self.limits.fits(1, raw.len(), gas, gas) {
             return Err(Refused::TooLarge);
         }
-        if self.len() >= self.capacity && !self.sedna_pending.contains(&raw) {
-            return Err(Refused::Full);
+        if let Some(raw) = self.sedna_pending.insert(raw)? {
+            self.sedna_queue.push_back(Bundle { raw, expiry, gas });
+            self.ids += 1;
         }
-        let raw = Arc::new(raw);
-        if !self.sedna_pending.insert(Arc::clone(&raw)) {
-            return Ok(());
-        }
-        self.sedna_queue.push_back(Bundle { raw, expiry, gas });
-        self.ids += 1;
         Ok(())
     }
 
@@ -547,7 +585,7 @@ impl Mempool {
         }
         let owed = self.pending.get(&sender).map_or(U256::ZERO, |p| p.owed);
         self.check_batch(&txs, owed, balance)?;
-        if self.len() + txs.len() > self.capacity {
+        if self.queue.len() + txs.len() > self.capacity {
             return Err(Refused::Full);
         }
         #[cfg(feature = "pq")]
@@ -595,7 +633,6 @@ impl Mempool {
                 return Err(Refused::Underpriced { want });
             }
         }
-        let full = self.len() >= self.capacity;
         // The sender is looked up once, with the rule of `next_nonce`.
         let entry = match self.pending.entry(tx.sender) {
             Entry::Occupied(p) if p.get().next <= executed => {
@@ -638,7 +675,7 @@ impl Mempool {
                 })
             }
         };
-        if full {
+        if self.queue.len() >= self.capacity {
             return Err(Refused::Full);
         }
         let p = entry.or_insert_with(|| {
@@ -719,7 +756,7 @@ impl Mempool {
         let remaining = owed.saturating_sub(cost);
         self.check_batch(&txs, remaining, balance)?;
         let end = first.checked_add(txs.len() as u64).ok_or(Refused::Sender)?;
-        if self.len() - goes + txs.len() > self.capacity {
+        if self.queue.len() - goes + txs.len() > self.capacity {
             return Err(Refused::Full);
         }
         // Leave the price and expiry of any older gap beyond `next` alone.
@@ -1293,6 +1330,7 @@ mod tests {
             assert_eq!((pool.len(), pool.admitted()), (1, 1));
             assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1]]);
             submit(&mut pool);
+            assert_eq!(pool.insert_sedna(vec![2], 1, 5, 10), Err(Refused::Full));
             assert!(pool.is_empty());
             pool.unseal();
             submit(&mut pool);
@@ -1317,25 +1355,65 @@ mod tests {
         }
 
         #[test]
-        fn capacity_and_metrics_cover_both_queues() {
-            let mut pool = Mempool::new(limits(2), 2);
-            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
-            assert!(!pool.is_empty());
-            assert_eq!(
-                pool.insert_batch(batch(1, 0, 2), 0, U256::ZERO),
-                Err(Refused::Full)
-            );
-            assert_eq!(pool.next_nonce(&[1; 20], 0), 0);
+        fn a_full_bundle_queue_leaves_every_ordinary_slot_available() {
+            let mut pool = Mempool::new(limits(3), 3);
+            for id in 1..=3 {
+                pool.insert_sedna(vec![id], 0, 5, 1).unwrap();
+            }
+            assert_eq!(pool.insert_sedna(vec![4], 0, 5, 1), Err(Refused::Full));
             pool.insert(from(1, 0), 0, U256::ZERO).unwrap();
-            assert_eq!(pool.insert(from(1, 1), 0, U256::ZERO), Err(Refused::Full));
-            assert_eq!(pool.insert_sedna(vec![2], 0, 5, 1), Err(Refused::Full));
-            assert_eq!((pool.len(), pool.admitted()), (2, 2));
+            pool.insert_batch(batch(1, 1, 2), 0, U256::ZERO).unwrap();
+            assert_eq!(pool.insert(from(1, 3), 0, U256::ZERO), Err(Refused::Full));
+            assert_eq!((pool.len(), pool.admitted()), (6, 6));
             assert!(pool.is_full());
-            assert!(pool.seal_ready(false, 1).is_none());
-            assert_eq!(pool.seal_ready(true, 1).unwrap().txs, [vec![0], vec![1]]);
+            assert_eq!(pool.seal_ready(false, 2).unwrap().txs, vec![vec![0]; 3]);
+            assert!(pool.seal_ready(false, 2).is_none());
+            assert_eq!(
+                pool.seal_ready(true, 2).unwrap().txs,
+                [vec![1], vec![2], vec![3]]
+            );
             assert!(pool.is_empty());
             pool.unseal();
-            assert_eq!((pool.len(), pool.admitted()), (2, 2));
+            assert_eq!((pool.len(), pool.admitted()), (6, 6));
+        }
+
+        #[test]
+        fn ordinary_requeues_and_bundles_do_not_take_each_others_slots() {
+            let mut pool = Mempool::new(limits(2), 2);
+            pool.insert(from(1, 0), 0, U256::ZERO).unwrap();
+            pool.seal(SystemTime::UNIX_EPOCH);
+            pool.insert(from(1, 1), 0, U256::ZERO).unwrap();
+            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
+            pool.finalise(1);
+            pool.executed(1, |_| 0);
+            assert_eq!(pool.queue.len(), 2);
+            pool.insert_sedna(vec![2], 2, 5, 1).unwrap();
+            assert_eq!(pool.len(), 4);
+            assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![0], vec![0]]);
+        }
+
+        #[test]
+        fn bundle_count_and_buffer_limits_cover_sealed_entries() {
+            let mut pool = Mempool::new(limits(1), SednaPending::MAX_BUNDLES + 1);
+            for id in 0..SednaPending::MAX_BUNDLES {
+                pool.insert_sedna(id.to_be_bytes().to_vec(), 0, 5, 1)
+                    .unwrap();
+            }
+            pool.seal(SystemTime::UNIX_EPOCH);
+            assert_eq!(pool.insert_sedna(vec![1], 0, 5, 1), Err(Refused::Full));
+            pool.unseal();
+            assert_eq!(pool.len(), SednaPending::MAX_BUNDLES);
+
+            let mut pool = Mempool::new(limits(1), 2);
+            let mut raw = Vec::with_capacity(SednaPending::MAX_BYTES);
+            raw.push(1);
+            pool.insert_sedna(raw, 0, 5, 1).unwrap();
+            pool.seal(SystemTime::UNIX_EPOCH);
+            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
+            assert_eq!(pool.insert_sedna(vec![2], 0, 5, 1), Err(Refused::Full));
+            pool.finalise(1);
+            assert_eq!(pool.sedna_pending.bytes, 0);
+            pool.insert_sedna(vec![2], 2, 5, 1).unwrap();
         }
 
         #[test]
@@ -1375,7 +1453,8 @@ mod tests {
             pool.insert_sedna(vec![5], 6, 6, 1).unwrap();
             pool.unseal();
             assert_eq!((pool.len(), pool.admitted()), (2, 5));
-            assert_eq!(pool.sedna_pending.len(), 2);
+            assert_eq!(pool.sedna_pending.raws.len(), 2);
+            assert_eq!(pool.sedna_pending.bytes, 2);
             assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![2]]);
             assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![5]]);
         }
@@ -1386,7 +1465,8 @@ mod tests {
             pool.insert_sedna(vec![1], 1, 4, 1).unwrap();
             pool.insert_sedna(vec![2], 1, 1, 1).unwrap();
             pool.insert_sedna(vec![3], 2, 2, 1).unwrap();
-            assert_eq!(pool.sedna_pending.len(), 2);
+            assert_eq!(pool.sedna_pending.raws.len(), 2);
+            assert_eq!(pool.sedna_pending.bytes, 2);
             assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1], vec![3]]);
         }
 
@@ -1433,10 +1513,10 @@ mod tests {
                 pool.insert_sedna(vec![0; MAX_TXS_BYTES + 1], 0, 1, 1),
                 Err(Refused::TooLarge)
             );
-            pool.insert(tx(1, 1), 0, U256::ZERO).unwrap();
-            pool.insert_sedna(vec![0; MAX_TXS_BYTES], 0, 1, 1).unwrap();
-            assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![0]]);
-            assert_eq!(pool.len(), 1);
+            pool.insert(tx(MAX_TXS_BYTES, 1), 0, U256::ZERO).unwrap();
+            pool.insert_sedna(vec![1], 0, 1, 1).unwrap();
+            assert_eq!(pool.plan().txs, 1);
+            assert_eq!(pool.plan().bundles, 0);
 
             let mut pool = Mempool::new(limits(3), 3);
             pool.insert(tx(1, 1), 0, U256::ZERO).unwrap();
@@ -1504,19 +1584,20 @@ mod tests {
 
         #[cfg(feature = "sedna")]
         #[test]
-        fn a_longer_replacement_cannot_take_a_bundles_slot() {
+        fn a_longer_replacement_can_fill_all_ordinary_slots() {
             let mut pool = roomy();
             pool.capacity = 2;
             pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
             pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
             assert_eq!(
-                pool.insert_batch(priced(1, 0, 2, 11), 0, U256::MAX),
+                pool.insert_batch(priced(1, 0, 3, 11), 0, U256::MAX),
                 Err(Refused::Full)
             );
             assert_eq!(nonces(&pool), [(0, 10)]);
             assert_eq!(pool.replaced(), 0);
-            pool.insert(single(1, 0, 11), 0, U256::MAX).unwrap();
-            assert_eq!(pool.len(), 2);
+            pool.insert_batch(priced(1, 0, 2, 11), 0, U256::MAX)
+                .unwrap();
+            assert_eq!(pool.len(), 3);
         }
 
         #[test]

@@ -838,6 +838,7 @@ mod tests {
         let header_hash = axion_p2p::autobahn::hash(&header);
 
         let ep_params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 1,
             params: Default::default(),
             weights: vec![(pk, 1)],
@@ -1071,6 +1072,7 @@ mod tests {
             u64::MAX,
             chain_id,
             axion_storage::import::ChainParams {
+                chain_id: 713715,
                 first_road: 1,
                 params: changed,
                 gas_limit,

@@ -804,6 +804,15 @@ mod tests {
     }
 
     /// A one-member committee's `Me`, listening on the returned address.
+    /// Dials the node that [`listening`] opens.
+    fn dial() -> Giga {
+        Giga::dial(
+            713_715,
+            ed25519::public(&[2; 32]),
+            Some(ed25519::public(&[1; 32])),
+        )
+    }
+
     async fn listening(name: &str) -> (Me, TcpListener, PathBuf) {
         let (seed, node_seed) = ([1; 32], [2; 32]);
         let member = Member {
@@ -878,10 +887,11 @@ mod tests {
         for (validator, served) in [(None, true), (Some(outsider), true), (None, false)] {
             let io = TcpStream::connect(addr).await.unwrap();
             let (conn, _) = match validator {
-                None => handshake(io, &[3; 32], None).await,
+                None => handshake(io, &[3; 32], None, &dial()).await,
                 Some(v) => {
                     let addr = advertised("127.0.0.1:1", &[3; 32]);
-                    axion_p2p::handshake::handshake_as_validator(io, &[3; 32], &addr, v).await
+                    axion_p2p::handshake::handshake_as_validator(io, &[3; 32], &addr, v, &dial())
+                        .await
                 }
             }
             .unwrap();
@@ -1029,7 +1039,7 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(5), closed.read_to_end(&mut rest));
         assert!(matches!(read.await, Ok(Ok(0))));
         let other = connect([127, 0, 0, 2]).await;
-        handshake(other, &[3; 32], None).await.unwrap();
+        handshake(other, &[3; 32], None, &dial()).await.unwrap();
 
         drop(silent);
         let freed = async {
@@ -1040,7 +1050,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), freed)
             .await
             .unwrap();
-        handshake(connect([127, 0, 0, 1]).await, &[3; 32], None)
+        handshake(connect([127, 0, 0, 1]).await, &[3; 32], None, &dial())
             .await
             .unwrap();
         std::fs::remove_dir_all(dir).unwrap();

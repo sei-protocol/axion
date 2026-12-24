@@ -733,6 +733,7 @@ mod tests {
     fn the_state_row_sets_the_committees() {
         let r = Registry::open(genesis(1, 5), None).unwrap();
         let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 5,
             params: ConsensusParams {
                 epoch_length: LENGTH,
@@ -750,6 +751,7 @@ mod tests {
         changed.params.max_txs = 1;
         assert!(r.record(&changed.genesis().unwrap()).is_err());
         let other = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 6,
             ..params
         };
@@ -848,6 +850,7 @@ mod tests {
             let r = open();
             let sync = producer(&r, 1);
             let params = axion_giga::epochs::EpochParams {
+                chain_id: 713715,
                 first_road: 1,
                 params: r.0.params,
                 weights: vec![([1; 32], 1)],
@@ -890,6 +893,7 @@ mod tests {
         updated.epoch_length = 50_000;
         updated.lanes = axion_giga::epochs::LaneLimits::new(12, 48).unwrap();
         let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 1,
             params: r.0.params,
             weights: vec![([1; 32], 1)],
@@ -928,6 +932,7 @@ mod tests {
     fn persists_protocol_version_across_restart_state_sync_and_gates_voting() {
         let dir = tempfile::tempdir().unwrap();
         let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 1,
             params: ConsensusParams {
                 epoch_length: LENGTH,

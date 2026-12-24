@@ -784,6 +784,7 @@ fn a_follower_publishes_future_committees_at_the_closing_road() {
     let mut chain = chain();
     let closing = DEFAULT_EPOCH_LENGTH;
     let params = EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: ConsensusParams::default(),
         weights: vec![([1; 32], 1)],

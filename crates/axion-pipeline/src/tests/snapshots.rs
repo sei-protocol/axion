@@ -153,6 +153,7 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
         0,
         restored.network.evm.chain_id,
         import::ChainParams {
+            chain_id: restored.network.epochs.as_ref().unwrap().chain_id,
             gas_limit: restored.network.gas_limit,
             first_road: 1,
             params: restored.network.epochs.as_ref().unwrap().params,

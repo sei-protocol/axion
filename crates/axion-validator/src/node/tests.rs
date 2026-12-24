@@ -2,6 +2,7 @@ mod crash_matrix;
 mod crash_one;
 mod reward_delay;
 mod reward_evidence;
+mod unknown_fields;
 use super::commits::road_of;
 use super::epoch::{held_lanes, restored_lanes};
 use super::peers::{Checked, BAD_SIGNATURES};
@@ -1328,7 +1329,7 @@ async fn a_node_far_behind_follows_a_member_from_its_roads_on_disk() {
     let first_held = held.and_then(|f| f.qc.as_ref().and_then(road_of));
     assert!(first_held > Some(0), "road 0 is held in memory");
     let (mux, _tasks) = outsider(up[0].0.clone()).await;
-    let mut follower = axion_p2p::follow::Follower::new(mux, (*net.epochs).clone(), 0)
+    let mut follower = axion_p2p::follow::Follower::new(mux, (*net.epochs).clone(), 0, false)
         .await
         .unwrap();
     let mut blocks = 0;
@@ -1349,7 +1350,7 @@ async fn a_node_outside_the_committee_follows_a_member() {
     let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
     let (mux, _tasks) = outsider(up[0].0.clone()).await;
     let epochs = (*net.epochs).clone();
-    let mut follower = axion_p2p::follow::Follower::new(mux, epochs, 0)
+    let mut follower = axion_p2p::follow::Follower::new(mux, epochs, 0, false)
         .await
         .unwrap();
     let mut blocks = 0;
@@ -2081,7 +2082,7 @@ async fn a_late_member_serves_every_road() {
         _tasks.extend(tasks);
     }
     let epochs = (*net.epochs).clone();
-    let follower = axion_p2p::follow::Follower::new(mux, epochs, 0).await;
+    let follower = axion_p2p::follow::Follower::new(mux, epochs, 0, false).await;
     let mut follower = follower.unwrap().with_others(lacking);
     for road in 0..10 {
         let next = tokio::time::timeout(Duration::from_secs(60), follower.next());

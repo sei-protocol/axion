@@ -65,9 +65,14 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
         dials.join_all().await.into_iter().flatten().unzip();
     METRICS.peers.store(1 + others.len() as u64, Relaxed);
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
-    let (epochs, from, next) = {
+    let (epochs, from, next, participation) = {
         let chain = rpc.chain();
-        (chain.epochs.clone(), chain.hashes.checked + 1, chain.next)
+        (
+            chain.epochs.clone(),
+            chain.hashes.checked + 1,
+            chain.next,
+            chain.network.participation().is_some(),
+        )
     };
     // A member executes the lane blocks consensus has already brought it.
     let held = rpc.chain().validator.clone().map(|node| -> Held {
@@ -82,7 +87,7 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
             })
         })
     });
-    let follower = Follower::new(mux.clone(), epochs.clone(), next);
+    let follower = Follower::new(mux.clone(), epochs.clone(), next, participation);
     let app_qcs = tokio::spawn(read_certificates(mux.clone(), epochs, from, tx));
     let halt = async {
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)

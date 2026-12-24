@@ -569,8 +569,8 @@ mod tests {
             let qc = s.recv_msg::<AppQc>().await.unwrap();
             assert_eq!(qc.vote.unwrap().road_index, Some(want));
         }
-        assert!(get_block(&client, 1, 0).await.unwrap().is_some());
-        assert!(get_block(&client, 1, 1).await.unwrap().is_none());
+        assert!(get_block(&client, 1, 0, false).await.unwrap().is_some());
+        assert!(get_block(&client, 1, 1, false).await.unwrap().is_none());
         let s = PING.call(&client).await.unwrap();
         s.send_msg(&PingReq {}).await.unwrap();
         s.recv_msg::<PingResp>().await.unwrap();

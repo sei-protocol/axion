@@ -87,27 +87,35 @@ pub struct Genesis {
     /// The first proposal's id; 0 means 1.
     pub starting_proposal_id: u64,
     pub applied_upgrades: Vec<String>,
+    /// Autobahn epoch consensus parameters written into the params contract.
+    pub autobahn: Option<params::Autobahn>,
 }
 
-/// Writes `genesis` into state unless gov's params are already there.
+/// Writes `genesis` into state unless gov's params are already there, and
+/// writes `genesis.autobahn` when set and not yet written.
 pub fn write_genesis(
     state: &mut dyn NativeState,
     genesis: &Genesis,
     number: u64,
 ) -> Result<(), String> {
-    if params::has_gov(state) {
-        return Ok(());
-    }
-    params::write_gov(state, &genesis.params)?;
-    params::write_evm(state, &params::Evm::genesis())?;
-    if genesis.starting_proposal_id != 0 {
-        let mut g = GovStore::new(state);
-        if g.last_proposal_id() != 0 {
-            return Err("gov already has proposals".into());
+    if !params::has_gov(state) {
+        params::write_gov(state, &genesis.params)?;
+        params::write_evm(state, &params::Evm::genesis())?;
+        if genesis.starting_proposal_id != 0 {
+            let mut g = GovStore::new(state);
+            if g.last_proposal_id() != 0 {
+                return Err("gov already has proposals".into());
+            }
+            g.set_starting_proposal_id(genesis.starting_proposal_id);
         }
-        g.set_starting_proposal_id(genesis.starting_proposal_id);
+        upgrade::write_genesis(state, &genesis.applied_upgrades, number)?;
     }
-    upgrade::write_genesis(state, &genesis.applied_upgrades, number)
+    if !params::has_autobahn(state) {
+        if let Some(autobahn) = &genesis.autobahn {
+            params::write_autobahn(state, autobahn)?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs gov's end block, returning the failures it moved past.
@@ -239,19 +247,17 @@ pub fn run(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
 ) -> NativeOutcome {
-    let deferred = crate::distribution::storage::DistributionStore::new(state)
-        .settlement_offset()
-        .is_some();
-    run_with_settlement(electorate, call, state, deferred)
+    let offset = crate::distribution::storage::DistributionStore::new(state).settlement_offset();
+    run_with_settlement(electorate, call, state, offset)
 }
 
 pub(crate) fn run_with_settlement(
     electorate: &Electorate,
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
-    deferred: bool,
+    settlement_offset: Option<u64>,
 ) -> NativeOutcome {
-    match dispatch(electorate, call, state, deferred) {
+    match dispatch(electorate, call, state, settlement_offset) {
         Ok(out) => NativeOutcome::Return(out.into()),
         Err(Stop::Halt(message)) => NativeOutcome::Halt(message),
         Err(Stop::Revert(message)) => NativeOutcome::Revert(abi::revert(&message).into()),
@@ -277,7 +283,7 @@ fn dispatch(
     electorate: &Electorate,
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
-    deferred: bool,
+    settlement_offset: Option<u64>,
 ) -> Res<Vec<u8>> {
     if !params::has_gov(state) {
         return Err(halt("gov starts after the first block"));
@@ -372,8 +378,8 @@ fn dispatch(
                 decode::<(sol_data::Bytes, sol_data::Bytes, Bool, Array<ParamChange>)>(args)?;
             content::check_text(&title, &description).map_err(revert)?;
             let params = content::changes(&changes);
-            if deferred {
-                params::check_deferred_changes(&params).map_err(revert)?;
+            if let Some(offset) = settlement_offset {
+                params::check_deferred_changes(&params, offset).map_err(revert)?;
             } else {
                 params::check_changes(&params).map_err(revert)?;
             }

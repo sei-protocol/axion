@@ -230,6 +230,7 @@ impl Chain {
             params: params(),
             starting_proposal_id: 0,
             applied_upgrades: vec![],
+            autobahn: None,
         };
         write_genesis(&mut state, &genesis, 1).unwrap();
         Self {
@@ -430,7 +431,7 @@ fn a_proposal_holds_one_change_per_declared_param() {
         )
     };
     let max = params::key_count();
-    assert_eq!(max, 22);
+    assert_eq!(max, 30);
     let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains(&format!("too many param changes: max {max}")));
     assert!(!too_many(chain.call(voter(0), E18, &submit(max))));
     assert!(too_many(chain.call(voter(0), E18, &submit(max + 1))));

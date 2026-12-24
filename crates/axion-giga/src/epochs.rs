@@ -69,6 +69,32 @@ impl ConsensusParams {
         Ok(())
     }
 
+    pub fn to_autobahn(&self) -> axion_gov::params::Autobahn {
+        axion_gov::params::Autobahn {
+            epoch_length: self.epoch_length,
+            view_timeout: u64::try_from(self.view_timeout.as_nanos()).unwrap_or(u64::MAX),
+            road_interval: u64::try_from(self.road_interval.as_nanos()).unwrap_or(u64::MAX),
+            lane_range_cap: self.lanes.range(),
+            lane_buffer_cap: self.lanes.buffer(),
+            max_gas: self.max_gas,
+            max_gas_wanted: self.max_gas_wanted,
+            max_txs: self.max_txs,
+        }
+    }
+
+    pub fn from_autobahn(a: axion_gov::params::Autobahn) -> Result<Self, EpochError> {
+        a.validate().map_err(EpochError::from)?;
+        Ok(Self {
+            epoch_length: a.epoch_length,
+            view_timeout: Duration::from_nanos(a.view_timeout),
+            road_interval: Duration::from_nanos(a.road_interval),
+            lanes: LaneLimits::new(a.lane_range_cap, a.lane_buffer_cap).map_err(error)?,
+            max_gas: a.max_gas,
+            max_gas_wanted: a.max_gas_wanted,
+            max_txs: a.max_txs,
+        })
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         field_uint(&mut out, 1, self.epoch_length);
@@ -82,7 +108,7 @@ impl ConsensusParams {
         out
     }
 
-    fn decode(mut bytes: &[u8]) -> Result<Self, EpochError> {
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, EpochError> {
         let mut values = [0; 8];
         for (i, v) in values.iter_mut().enumerate() {
             if varint(&mut bytes)? != (i as u64 + 1) << 3 {
@@ -228,6 +254,18 @@ impl EpochParams {
         road: u64,
         staked: impl FnOnce() -> Result<Vec<([u8; 32], u64)>, EpochError>,
     ) -> Result<Option<Registry>, EpochError> {
+        self.after_with_params(before, road, staked, || Ok(None))
+    }
+
+    /// Like [`after`](Self::after), adopting `next_params` (when `Some`) for
+    /// the epoch `road` derives on a closing road.
+    pub fn after_with_params(
+        &self,
+        before: Option<Registry>,
+        road: u64,
+        staked: impl FnOnce() -> Result<Vec<([u8; 32], u64)>, EpochError>,
+        next_params: impl FnOnce() -> Result<Option<ConsensusParams>, EpochError>,
+    ) -> Result<Option<Registry>, EpochError> {
         let mut registry = match before {
             Some(registry) => registry,
             None => self.genesis()?,
@@ -253,7 +291,10 @@ impl EpochParams {
             .index
             .checked_add(1)
             .ok_or(error("epoch out of range"))?;
-        let params = newest.params;
+        let params = next_params()
+            .map_err(|e| error(format!("read autobahn's params at road {road}: {e}")))?
+            .unwrap_or(newest.params);
+        params.validate()?;
         let first_road = newest.next_road;
         let next_road = first_road
             .checked_add(params.epoch_length)
@@ -289,12 +330,21 @@ impl EpochParams {
         road: u64,
         storage: impl FnMut(U256) -> Result<U256, EpochError>,
     ) -> Result<Option<Vec<u8>>, EpochError> {
-        if !self.may_write(road) {
-            return Ok(None);
-        }
         let before = read(view)?;
+        self.row_on_with_params(before, road, storage, || Ok(None))
+    }
+
+    /// Like [`row_on`](Self::row_on), taking the pre-block registry `before`
+    /// and adopting `next_params` on closing roads.
+    pub fn row_on_with_params(
+        &self,
+        before: Option<Registry>,
+        road: u64,
+        storage: impl FnMut(U256) -> Result<U256, EpochError>,
+        next_params: impl FnOnce() -> Result<Option<ConsensusParams>, EpochError>,
+    ) -> Result<Option<Vec<u8>>, EpochError> {
         Ok(self
-            .after(before, road, || staking_weights(storage))?
+            .after_with_params(before, road, || staking_weights(storage), next_params)?
             .map(|registry| registry.encode()))
     }
 }
@@ -420,14 +470,16 @@ impl Registry {
             e.validate_params()?;
             check_members(&e.members)?;
             if let Some(prev) = i.checked_sub(1).map(|p| &epochs[p]) {
-                if prev.index.checked_add(1) != Some(e.index)
-                    || prev.next_road != e.first_road
-                    || prev.params != e.params
-                {
+                if prev.index.checked_add(1) != Some(e.index) || prev.next_road != e.first_road {
                     return Err(error(format!(
                         "epoch {} does not follow epoch {}",
                         e.index, prev.index
                     )));
+                }
+                // Epochs 0 and 1 are both derived from genesis params; governance updates
+                // can only affect epoch 2 onward.
+                if e.index == 1 && e.params != prev.params {
+                    return Err(error("epoch 1 params differ from epoch 0"));
                 }
             }
         }
@@ -439,16 +491,41 @@ impl Registry {
         &self.epochs
     }
 
-    /// All retained epochs inherit the genesis parameters in this protocol.
+    /// The epoch `road` is in, when the retained window holds it.
+    pub fn epoch_of(&self, road: u64) -> Option<u64> {
+        self.epochs
+            .iter()
+            .find(|e| (e.first_road..e.next_road).contains(&road))
+            .map(|e| e.index)
+    }
+
+    /// The epoch `road` is the last road of, when the retained window holds it.
+    pub fn closing_epoch(&self, road: u64) -> Option<u64> {
+        let next = road.checked_add(1)?;
+        self.epochs
+            .iter()
+            .find(|e| e.next_road == next)
+            .map(|e| e.index)
+    }
+
+    /// Checks that any retained genesis epochs (0 and 1) match `first` and
+    /// `params`. Later epochs may carry governance-updated params.
     pub fn check_genesis(&self, first: u64, params: ConsensusParams) -> Result<(), EpochError> {
         for epoch in &self.epochs {
-            let start = epoch
-                .index
-                .checked_mul(params.epoch_length)
-                .and_then(|n| first.checked_add(n));
-            if epoch.params != params || start != Some(epoch.first_road) {
+            if epoch.index < 2 {
+                let start = epoch
+                    .index
+                    .checked_mul(params.epoch_length)
+                    .and_then(|n| first.checked_add(n));
+                if epoch.params != params || start != Some(epoch.first_road) {
+                    return Err(error(format!(
+                        "epoch {} parameters or roads differ from genesis",
+                        epoch.index
+                    )));
+                }
+            } else if epoch.first_road < first {
                 return Err(error(format!(
-                    "epoch {} parameters or roads differ from genesis",
+                    "epoch {} begins before genesis road {first}",
                     epoch.index
                 )));
             }

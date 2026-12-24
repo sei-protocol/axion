@@ -43,6 +43,8 @@ pub struct Chain {
     pub head: Option<Arc<Road>>,
     /// `(sender, nonce)` pairs refused on `head` because the road hit its gas limit.
     pub head_gas_limited: HashSet<([u8; 20], u64)>,
+    /// Whether the head road wrote an updated epoch registry row.
+    pub head_epoch_written: bool,
     /// Execution has applied through `next - 1`. Confirmation and saves can lag.
     pub next: u64,
     /// The road this run started executing from.
@@ -206,6 +208,7 @@ impl Chain {
         self.published.reset(&self.state, next);
         self.head = store.road(next - 1)?.map(Arc::new);
         self.head_gas_limited.clear();
+        self.head_epoch_written = false;
         Ok(true)
     }
 
@@ -264,6 +267,7 @@ impl Chain {
         METRICS.rejected(&executed.output.rejected);
         METRICS.removed(&executed.removed);
         self.head_gas_limited.clear();
+        self.head_epoch_written = executed.epoch_written;
         self.head_gas_limited.extend(
             executed
                 .output
@@ -372,12 +376,7 @@ impl Chain {
     }
 
     fn publish_epochs_through(&self, road: u64) -> storage::Result<()> {
-        if self
-            .network
-            .epochs
-            .as_ref()
-            .is_some_and(|p| p.may_write(road))
-        {
+        if self.head_epoch_written || self.epochs.may_write(road) {
             self.record_epochs()?;
         }
         self.reach_epochs(road)

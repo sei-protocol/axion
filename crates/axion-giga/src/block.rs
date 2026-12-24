@@ -28,7 +28,7 @@ use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
     GENESIS_ALLOC_KEY,
 };
-use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
+use crate::epochs::{ConsensusParams, EpochError, EpochParams, Registry, EPOCH_KEY, EPOCH_STORE};
 
 #[cfg(feature = "sedna")]
 mod sedna;
@@ -195,6 +195,8 @@ pub struct Executed {
     pub base_fees: Vec<U256>,
     /// The transactions the canonical order left out, by reason.
     pub removed: Removed,
+    /// Whether this road wrote an updated epoch registry row.
+    pub epoch_written: bool,
 }
 
 /// Why [`execute`] failed, and so what `state` holds afterwards.
@@ -354,6 +356,7 @@ pub struct Plan {
     base_fees: Vec<U256>,
     pending: Pending,
     removed: Removed,
+    epoch_written: bool,
 }
 
 impl Plan {
@@ -434,14 +437,27 @@ fn plan_on(
         }
         road
     };
+    let epoch_registry = match &network.epochs {
+        Some(_) => crate::epochs::read(state).map_err(|e| internal(e.to_string()))?,
+        None => None,
+    };
     // A programmatically assembled network need not have gone through
-    // genesis validation. Check its actual schedule before executing a road.
+    // genesis validation. Check the active epoch's length before executing a road.
     if let Some(d) = network
         .governance
         .as_ref()
         .and_then(|gov| gov.distribution.as_ref())
     {
-        let length = network.epochs.as_ref().map_or(0, |e| e.params.epoch_length);
+        let length = epoch_registry
+            .as_ref()
+            .and_then(|r| {
+                r.epochs()
+                    .iter()
+                    .find(|e| (e.first_road..e.next_road).contains(&block.height))
+            })
+            .map(|e| e.params.epoch_length)
+            .or_else(|| network.epochs.as_ref().map(|e| e.params.epoch_length))
+            .unwrap_or(0);
         d.validate_epoch_length(length)
             .map_err(|e| ExecuteError::Invalid(BlockError::Internal(e)))?;
     }
@@ -451,7 +467,13 @@ fn plan_on(
     };
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
-    let context = block_context(network, &block, parent_hash, base_fee);
+    let context = block_context(
+        network,
+        epoch_registry.as_ref(),
+        &block,
+        parent_hash,
+        base_fee,
+    );
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -504,7 +526,14 @@ fn plan_on(
     // `apply` so `legacy_hash` overlaps with the next road's execution.
     let staged = state.stage(block.height, &[("evm", &planned.writes)]);
     let misc = misc_writes(network, &block);
-    let epochs = epoch_writes(network, state, block.height, &planned.writes)?;
+    let epochs = epoch_writes(
+        network,
+        state,
+        epoch_registry,
+        block.height,
+        &planned.writes,
+    )?;
+    let epoch_written = !epochs.is_empty();
     let pending = staged
         .and_then(|staged| {
             state.stage_onto(
@@ -527,6 +556,7 @@ fn plan_on(
         base_fees,
         pending,
         removed,
+        epoch_written,
     })
 }
 
@@ -705,10 +735,22 @@ fn verify_evidence(
 
 fn block_context(
     network: &Network,
+    epoch_registry: Option<&Registry>,
     block: &Block,
     parent_hash: &Hash,
     base_fee: U256,
 ) -> BlockContext {
+    let (epoch, closing_epoch) = match (epoch_registry, &network.epochs) {
+        (Some(registry), _) => (
+            registry.epoch_of(block.height),
+            registry.closing_epoch(block.height),
+        ),
+        (None, Some(params)) => (
+            params.epoch_of(block.height),
+            params.closing_epoch(block.height),
+        ),
+        (None, None) => (None, None),
+    };
     BlockContext {
         number: block.height,
         timestamp: block.timestamp,
@@ -719,14 +761,8 @@ fn block_context(
         base_fee: base_fee.to_be_bytes(),
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
-        epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.epoch_of(block.height)),
-        closing_epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.closing_epoch(block.height)),
+        epoch,
+        closing_epoch,
     }
 }
 
@@ -744,18 +780,36 @@ fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
     misc
 }
 
-/// The new committee depends on staking changes made by this very block.
+/// The new committee and epoch params depend on staking and governance changes
+/// made by this very block.
 fn epoch_writes(
     network: &Network,
     state: View<'_>,
+    before: Option<Registry>,
     height: u64,
     writes: &[Write],
 ) -> Result<Vec<Write>, ExecuteError> {
     Ok(match &network.epochs {
         Some(params) => params
-            .row_on(state, height, |slot| {
-                staking_storage_after(state, writes, slot)
-            })
+            .row_on_with_params(
+                before,
+                height,
+                |slot| {
+                    storage_after(
+                        state,
+                        writes,
+                        axion_gov::staking::ADDRESS.into_array(),
+                        slot,
+                    )
+                    .map(U256::from_be_bytes)
+                },
+                || {
+                    let stored = axion_gov::params::read_autobahn_with(|slot| {
+                        storage_after(state, writes, axion_gov::params::ADDRESS.into_array(), slot)
+                    })?;
+                    stored.map(ConsensusParams::from_autobahn).transpose()
+                },
+            )
             .map_err(|e| internal(e.to_string()))?
             .map(|row| Write {
                 key: EPOCH_KEY.to_vec(),
@@ -767,27 +821,26 @@ fn epoch_writes(
     })
 }
 
-/// The staking address's storage `slot` once the block whose EVM writes are
-/// `writes` has executed on `state`.
-fn staking_storage_after(
+/// `address`'s storage `slot` once the block whose EVM writes are `writes` has
+/// executed on `state`.
+fn storage_after(
     state: View<'_>,
     writes: &[Write],
+    address: [u8; 20],
     slot: U256,
-) -> Result<U256, EpochError> {
-    let address = axion_gov::staking::ADDRESS.into_array();
+) -> Result<[u8; 32], EpochError> {
     let slot = slot.to_be_bytes::<32>();
     let key = storage_key(&address, &slot);
-    let value = match writes.iter().rev().find(|w| w.key[..] == key[..]) {
-        Some(write) => write.value.as_deref().map_or([0; 32], |v| {
+    match writes.iter().rev().find(|w| w.key[..] == key[..]) {
+        Some(write) => Ok(write.value.as_deref().map_or([0; 32], |v| {
             let mut word = [0; 32];
             word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
             word
-        }),
+        })),
         None => state
             .storage(&address, &slot)
-            .map_err(|e| EpochError::from(e.to_string()))?,
-    };
-    Ok(U256::from_be_bytes(value))
+            .map_err(|e| EpochError::from(e.to_string())),
+    }
 }
 
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks
@@ -945,6 +998,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         base_fees,
         pending,
         removed,
+        epoch_written,
         ..
     } = plan;
     if seal.tip.block_hash != hash {
@@ -971,6 +1025,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         tip: seal.tip,
         base_fees,
         removed,
+        epoch_written,
     })
 }
 

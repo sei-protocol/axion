@@ -39,6 +39,7 @@ if [[ -n ${SPECS_DIR:-} ]]; then
 fi
 (cd "$sei_chain" && go run "${go_args[@]}" "$pkg" "${args[@]}")
 (cd "$sei_chain" && go run "${go_args[@]}" "$pkg/stakingcalls" -seed "$seed" -count "$count" >"$out/staking-calls.json")
+(cd "$sei_chain" && go run "${go_args[@]}" "$pkg/budparity" -seed "$seed" -count "$count" >"$out/bud-parity.json")
 {
 	echo "seed $seed, count $count, profile ${SEI_CHAIN_PROFILE:-main}"
 	status=0
@@ -48,5 +49,7 @@ fi
 	done
 	echo "staking calls and EndBlock"
 	STAKING_CALLS=$out/staking-calls.json cargo test -q --release -p axion-gov --test staking calls_match_sei_chain 2>&1 || status=1
+	echo "BUD hashes, proofs, and state proofs"
+	BUD_PARITY=$out/bud-parity.json cargo test -q --release -p axion-bud --test parity bud_matches_sei_chain 2>&1 || status=1
 	exit $status
 } | tee "$out/report.txt"

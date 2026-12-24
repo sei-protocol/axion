@@ -5,7 +5,11 @@
 
 use alloy_primitives::{Address, U256};
 
-use super::{escrow, f1::reward_ratio, storage::DistributionStore};
+use super::{
+    escrow,
+    f1::{reward_ratio, Published},
+    storage::DistributionStore,
+};
 use crate::{
     solstorage::{address_key, map_address, map_u64, member_address, offset, slot, Set},
     staking::{
@@ -16,7 +20,7 @@ use crate::{
 
 // Per (operator, owner): source epoch + 1 (zero means absent), old stake.
 const EXPOSURE: u64 = 20;
-// Per (operator, epoch): references, total changed stake, published ratio,
+// Per (operator, epoch): references and publication period, unclaimed source stake, ratio,
 // remaining wei reserved for these claims and the source DAO.
 const INCREMENT: u64 = 21;
 // Per owner: operators with checkpoints, including exited delegations.
@@ -125,7 +129,7 @@ impl DistributionStore<'_> {
         if delta + Wide::from(start) > Wide::from(U256::MAX) {
             return Err("deferred F1 ratio overflow".into());
         }
-        self.increment_validator_period(op, tokens)?;
+        let published = self.increment_validator_period(op, tokens)?;
         let record = increment(op, epoch);
         if self.s.u64(record, 0) != 0 {
             let changed = self.s.u256(offset(record, 1));
@@ -143,6 +147,7 @@ impl DistributionStore<'_> {
                 .checked_add(reserved)
                 .ok_or("deferred claim overflow")?;
             self.s.set_u256(key, total);
+            self.s.set_u64(record, 8, published);
             self.s.set_u256(offset(record, 2), delta.to());
             self.s.set_u256(offset(record, 3), reserved);
             self.s.set_address_at(offset(record, 4), 0, dao);
@@ -184,9 +189,16 @@ impl DistributionStore<'_> {
         if id != 0 && id <= self.payment_cursor() {
             let record = increment(op, id - 1);
             claim.record = Some(record);
-            claim.delta = self.s.u256(offset(record, 2));
-            claim.paid = earned(self.s.u256(offset(key, 1)), claim.delta)?;
-            if self.s.u64(record, 0) == 0 || claim.paid > self.s.u256(offset(record, 3)) {
+            claim.skip = Published {
+                period: self.s.u64(record, 8),
+                delta: self.s.u256(offset(record, 2)),
+            };
+            claim.stake = self.s.u256(offset(key, 1));
+            claim.paid = earned(claim.stake, claim.skip.delta)?;
+            if self.s.u64(record, 0) == 0
+                || claim.skip.period == 0
+                || claim.paid > self.s.u256(offset(record, 3))
+            {
                 return Err("invalid deferred entitlement".into());
             }
         }
@@ -203,7 +215,7 @@ impl DistributionStore<'_> {
         if !claim.live {
             return Ok(claim.paid);
         }
-        self.live_rewards(height, op, owner, Some(claim.delta))?
+        self.live_rewards(height, op, owner, Some(claim.skip))?
             .checked_add(claim.paid)
             .ok_or_else(|| "claim overflow".into())
     }
@@ -218,7 +230,7 @@ impl DistributionStore<'_> {
         let claim = self.claim(op, owner)?;
         let mut paid = U256::ZERO;
         if claim.live {
-            paid = self.withdraw_live(height, op, owner, Some(claim.delta))?;
+            paid = self.withdraw_live(height, op, owner, Some(claim.skip))?;
             if restart {
                 self.initialize_delegation(height, op, owner)?;
             }
@@ -231,7 +243,12 @@ impl DistributionStore<'_> {
             .u64(record, 0)
             .checked_sub(1)
             .ok_or("missing claim reference")?;
-        let left = self
+        let stake_left = self
+            .s
+            .u256(offset(record, 1))
+            .checked_sub(claim.stake)
+            .ok_or("claim exceeds remaining exposure")?;
+        let mut left = self
             .s
             .u256(offset(record, 3))
             .checked_sub(claim.paid)
@@ -239,15 +256,24 @@ impl DistributionStore<'_> {
         let payee = self.withdraw_address(owner);
         self.transfer(escrow(), payee, claim.paid)?;
         let mut released = claim.paid;
-        if refs == 0 {
+        // Entrants still need to skip the increment, but they have no
+        // entitlement and must not delay returning the rounding remainder.
+        if stake_left.is_zero() && !left.is_zero() {
             let dao = self.s.address_at(offset(record, 4), 0);
             self.transfer(escrow(), dao, left)?;
             released += left;
+            left = U256::ZERO;
+        }
+        if refs == 0 {
+            if !stake_left.is_zero() {
+                return Err("missing source claim reference".into());
+            }
             for i in 0..5 {
                 self.s.set_u256(offset(record, i), U256::ZERO);
             }
         } else {
             self.s.set_u64(record, 0, refs);
+            self.s.set_u256(offset(record, 1), stake_left);
             self.s.set_u256(offset(record, 3), left);
         }
         let key = map_address(slot(RESERVED), op);
@@ -270,6 +296,7 @@ impl DistributionStore<'_> {
 struct Claim {
     live: bool,
     record: Option<U256>,
-    delta: U256,
+    skip: Published,
+    stake: U256,
     paid: U256,
 }

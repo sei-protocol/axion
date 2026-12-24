@@ -326,9 +326,6 @@ impl RawDistribution {
             }
             Ok(ns as u64)
         }
-        if self.settlement_offset.is_some_and(|n| n >= epoch_length) {
-            return Err("settlement_offset must be less than epoch.epoch_length".into());
-        }
         let mut release_schedule = Vec::new();
         for (i, p) in self.token_release_schedule.into_iter().enumerate() {
             release_schedule.push(distribution::ReleasePeriod {
@@ -349,6 +346,7 @@ impl RawDistribution {
             release_schedule,
         };
         genesis.validate()?;
+        genesis.validate_epoch_length(epoch_length)?;
         Ok(genesis)
     }
 }
@@ -835,6 +833,10 @@ impl Genesis {
         skip_heights: Vec<u64>,
         test_upgrades: bool,
     ) -> Result<Option<Governance>, String> {
+        if let Some(d) = &self.evm_distribution {
+            d.validate()?;
+            d.validate_epoch_length(self.epoch.epoch_length)?;
+        }
         let Some(g) = self.evm_governance.as_ref() else {
             return Ok(None);
         };
@@ -1466,7 +1468,14 @@ mod tests {
         let gov = first.build_governance("", vec![], false).unwrap().unwrap();
         assert_eq!(gov.distribution.unwrap().settlement_offset, Some(0));
         doc["evm_distribution"]["settlement_offset"] = json!(2);
-        assert_ne!(first.hash(), parse(&doc).unwrap().hash());
+        let mut last = parse(&doc).unwrap();
+        assert_ne!(first.hash(), last.hash());
+        // A typed genesis can change after parsing.
+        last.epoch.epoch_length = 2;
+        assert!(last
+            .build_governance("", vec![], false)
+            .unwrap_err()
+            .contains("settlement_offset"));
         for bad in [
             json!(3),
             json!(u64::MAX),

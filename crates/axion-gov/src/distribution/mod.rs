@@ -64,6 +64,14 @@ pub struct Genesis {
 }
 
 impl Genesis {
+    /// Check against the epoch length of the network that will execute the roads.
+    pub fn validate_epoch_length(&self, epoch_length: u64) -> Result<(), String> {
+        if self.settlement_offset.is_some_and(|n| n >= epoch_length) {
+            return Err("settlement_offset must be less than epoch.epoch_length".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.settlement_offset.is_some() && !self.track_collected_fees {
             return Err("settlement_offset requires track_collected_fees".into());

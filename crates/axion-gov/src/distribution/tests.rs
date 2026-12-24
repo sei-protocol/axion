@@ -562,3 +562,94 @@ fn settlement_failure_rolls_back_credits_and_cannot_skip_the_deadline() {
         assert_eq!(state.balances, before.balances);
     }
 }
+
+fn seal_for_changes(tips: u64, positions: &[(Address, u64)]) -> (MemState, staking::Genesis) {
+    let mut state = committee();
+    let genesis = staking::Genesis {
+        params: staking::default_params(),
+        validators: [A, B]
+            .map(|op| staking::GenesisValidator {
+                operator: op,
+                consensus_pubkey: op.into_word(),
+                self_delegation: U256::from(100),
+                min_self_delegation: U256::ONE,
+            })
+            .into(),
+    };
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(0);
+    let env = closing(0, 0);
+    st.begin_deferred(&env, &genesis, 0).unwrap();
+    for &(owner, stake) in positions {
+        st.increment_validator_period(A, U256::from(100)).unwrap();
+        StakingStore::new(st.s.state).set_delegation(owner, A, U256::from(stake) * ONE);
+        st.initialize_delegation(1, A, owner).unwrap();
+    }
+    state.add_balance(FEE_COLLECTOR, U256::from(tips));
+    end_block_collected(&mut state, &env, fees(0, tips)).unwrap();
+    (state, genesis)
+}
+
+#[test]
+fn slash_segments_exclude_the_increment_only_in_its_publication_period() {
+    for slash_first in [true, false] {
+        let (mut state, genesis) = seal_for_changes(400, &[(B, 60)]);
+        let mut st = DistributionStore::new(&mut state);
+        st.before_change(100, A, B, true).unwrap();
+        StakingStore::new(st.s.state).set_delegation(B, A, U256::from(40) * ONE);
+        st.initialize_delegation(100, A, B).unwrap();
+        let slash = |st: &mut DistributionStore<'_>, height| {
+            let period = st.increment_validator_period(A, U256::from(100)).unwrap();
+            let mut h = st.historical_rewards(A, period);
+            h.reference_count += 1;
+            st.set_historical_rewards(A, period, h);
+            st.append_slash_event(
+                A,
+                SlashEvent {
+                    height,
+                    validator_period: period,
+                    fraction: ONE / U256::from(2),
+                },
+            )
+            .unwrap();
+        };
+        if slash_first {
+            slash(&mut st, 100);
+        }
+        st.begin_deferred(&closing(1, 1), &genesis, 0).unwrap();
+        if !slash_first {
+            slash(&mut st, 101);
+        }
+        // The old 60 earned the deferred increment. Only the new 40
+        // are halved by the slash for the following increment.
+        st.s.state.add_balance(escrow(), U256::from(100));
+        st.allocate(A, U256::from(100), U256::ZERO).unwrap();
+        assert_eq!(st.claimable(102, A, B).unwrap(), U256::from(80));
+        assert_eq!(st.withdraw_claim(102, A, B, true).unwrap(), U256::from(80));
+        assert_eq!(st.claimable(102, A, B).unwrap(), U256::ZERO);
+    }
+}
+
+#[test]
+fn entrants_cannot_delay_returning_source_dust() {
+    let (mut state, genesis) = seal_for_changes(200, &[(A, 67), (B, 33)]);
+    let mut st = DistributionStore::new(&mut state);
+    for old in [A, B] {
+        st.before_change(100, A, old, true).unwrap();
+        StakingStore::new(st.s.state).remove_delegation(old, A);
+    }
+    st.before_change(100, A, PAYEE, false).unwrap();
+    StakingStore::new(st.s.state).set_delegation(PAYEE, A, U256::from(100) * ONE);
+    st.initialize_delegation(100, A, PAYEE).unwrap();
+    st.begin_deferred(&closing(1, 1), &genesis, 0).unwrap();
+    assert_eq!(st.withdraw_claim(101, A, A, true).unwrap(), U256::from(33));
+    assert_eq!(st.s.state.balance(DAO), U256::from(100));
+    assert_eq!(st.withdraw_claim(101, A, B, true).unwrap(), U256::from(16));
+    assert_eq!(st.s.state.balance(DAO), U256::from(101));
+    assert_eq!(st.total_outstanding(A).unwrap(), U256::ZERO);
+    // The entrant still skips the published ratio, even after the dust left.
+    assert_eq!(st.claimable(101, A, PAYEE).unwrap(), U256::ZERO);
+    assert_eq!(st.withdraw_claim(101, A, PAYEE, true).unwrap(), U256::ZERO);
+    assert_eq!(st.s.state.balance(DAO), U256::from(101));
+}

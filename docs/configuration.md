@@ -149,9 +149,10 @@ pending leaves the source entitlement intact.
 An exited owner can still use `rewards(address)` and
 `withdrawDelegationRewards(address)` with the original operator, even
 after validator removal. Later stake changes collect matured claims
-automatically. When the last changed position for an operator and epoch
+automatically. Once the last changed position with positive source stake
 is collected, any dust from rounding those individual F1 claims goes to
-that epoch's DAO. Staking's projected committee updates never pay rewards.
+that epoch's DAO. New entrants cannot delay the transfer. Staking's
+projected committee updates never pay rewards.
 
 ## Node roles
 

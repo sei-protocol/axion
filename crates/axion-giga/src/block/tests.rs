@@ -1,7 +1,7 @@
 use super::*;
 use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::{address, hex, Signature, TxKind};
+use alloy_primitives::{address, hex, Address, Signature, TxKind};
 use axion_blockstm::{BlockStm, Interpreter};
 use axion_engine::{Engine, Sequential};
 use k256::ecdsa::SigningKey;
@@ -880,16 +880,41 @@ fn deferred_rewards_are_claimable_on_the_settlement_road_after_restart() {
     }
 }
 
-fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>) {
-    use alloy_primitives::{Address, B256};
-    use axion_gov::{abi::Token, distribution, params, staking};
+#[test]
+fn deferred_settlement_checks_the_effective_epoch_before_the_first_road() {
+    let (mut network, ..) = distribution_network(true, Some(2), U256::ZERO, U256::ZERO);
+    Arc::make_mut(network.epochs.as_mut().unwrap())
+        .params
+        .epoch_length = 2;
+    for epochs in [network.epochs.take(), None] {
+        network.epochs = epochs;
+        let mut state = FlatState::new();
+        let result = execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &Tip::default(),
+            test_block(1, vec![]),
+        );
+        assert!(matches!(
+            result,
+            Err(ExecuteError::Invalid(BlockError::Internal(e))) if e.contains("settlement_offset")
+        ));
+        assert!(state.is_empty());
+    }
+}
+
+fn distribution_network(
+    track_collected_fees: bool,
+    settlement_offset: Option<u64>,
+    opening: U256,
+    reserve_deposit: U256,
+) -> (Network, Address, Address) {
+    use alloy_primitives::B256;
+    use axion_gov::{distribution, params, staking};
 
     let operator = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
     let dao = Address::repeat_byte(0xd0);
-    let opening = U256::from(17);
-    let deposit = 24;
-    let unrelated = opening + U256::from(deposit);
-    let reserve_deposit = U256::from(19);
     let sei = staking::POWER_REDUCTION;
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1; 32]);
     let mut network = governed(crate::governance::RELEASE_NAMES);
@@ -936,6 +961,23 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
         },
         weights: vec![(key, 1)],
     }));
+    (network, operator, dao)
+}
+
+fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>) {
+    use axion_gov::{abi::Token, distribution, staking};
+
+    let opening = U256::from(17);
+    let deposit = 24;
+    let unrelated = opening + U256::from(deposit);
+    let reserve_deposit = U256::from(19);
+    let sei = staking::POWER_REDUCTION;
+    let (network, operator, dao) = distribution_network(
+        track_collected_fees,
+        settlement_offset,
+        opening,
+        reserve_deposit,
+    );
     let tipped = |nonce, tip: u128, to, input| {
         let tx = TxLegacy {
             chain_id: Some(713_715),

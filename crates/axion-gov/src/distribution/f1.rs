@@ -13,6 +13,13 @@ use crate::staking::{
 const ERR_REFERENCE_COUNT: &str = "historical rewards reference count out of range";
 const ERR_FRACTION: &str = "rate or fraction outside zero to one";
 
+/// The F1 increment paid separately on the position's source exposure.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Published {
+    pub period: u64,
+    pub delta: U256,
+}
+
 pub(super) fn reward_ratio(rewards: U256, tokens: U256) -> Wide {
     Wide::from(rewards) * Wide::from(ONE) / Wide::from(tokens)
 }
@@ -197,7 +204,7 @@ impl DistributionStore<'_> {
     fn delegation_rewards(
         &mut self,
         val: Address,
-        (info, skip): (StartingInfo, U256),
+        (info, skip): (StartingInfo, Published),
         ending_period: u64,
         ending_ratio: Wide,
         height: u64,
@@ -205,12 +212,12 @@ impl DistributionStore<'_> {
     ) -> Result<Wide, String> {
         let mut rewards = Wide::ZERO;
         let (mut period, mut stake) = (info.previous_period, info.stake);
-        // A changed position receives this single delayed increment on
-        // its old exposure. Exclude it from the new stake's first segment.
-        let adjusted_start = |start: U256, p| {
+        // A slash can close a segment between restart and publication.
+        // Only the segment (from, to] containing the increment includes it.
+        let adjusted_start = |start: U256, from, to| {
             start
-                .checked_add(if p == info.previous_period {
-                    skip
+                .checked_add(if from < skip.period && skip.period <= to {
+                    skip.delta
                 } else {
                     U256::ZERO
                 })
@@ -232,7 +239,11 @@ impl DistributionStore<'_> {
             let end = self
                 .historical_rewards(val, event.validator_period)
                 .cumulative_reward_ratio;
-            rewards += rewards_between(adjusted_start(start, period)?, Wide::from(end), stake)?;
+            rewards += rewards_between(
+                adjusted_start(start, period, event.validator_period)?,
+                Wide::from(end),
+                stake,
+            )?;
             let retained = ONE
                 .checked_sub(event.fraction)
                 .ok_or_else(|| format!("{ERR_FRACTION}: -{}", event.fraction - ONE))?;
@@ -248,7 +259,7 @@ impl DistributionStore<'_> {
         let start = self.historical_rewards(val, period).cumulative_reward_ratio;
         Ok(rewards
             + rewards_between(
-                adjusted_start(start, period)?,
+                adjusted_start(start, period, ending_period)?,
                 ending_ratio,
                 stake.min(current_stake),
             )?)
@@ -285,7 +296,7 @@ impl DistributionStore<'_> {
         height: u64,
         val: Address,
         delegator: Address,
-        skip: Option<U256>,
+        skip: Option<Published>,
     ) -> Result<U256, String> {
         let (info, tokens, current_stake) = self.position(val, delegator)?;
         let cur = self.open_period(val)?;
@@ -328,7 +339,7 @@ impl DistributionStore<'_> {
         height: u64,
         val: Address,
         delegator: Address,
-        skip: Option<U256>,
+        skip: Option<Published>,
     ) -> Result<U256, String> {
         let (info, tokens, current_stake) = self.position(val, delegator)?;
         let period = self.increment_validator_period(val, tokens)?;

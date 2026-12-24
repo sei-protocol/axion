@@ -847,6 +847,7 @@ mod tests {
             ("base-port", "65524"),
         ]);
         assert!(write(&flags).unwrap_err().contains("--base-port"));
+        flags.insert("base-port", "26000");
         flags.insert("validators", &max);
         assert!(write(&flags).unwrap_err().contains("--base-port"));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);

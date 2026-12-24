@@ -368,7 +368,8 @@ pub trait Chain: Send + Sync + 'static {
 pub struct Rpc<C> {
     chain: RwLock<C>,
     admission: Option<Arc<dyn Admission>>,
-    heads: broadcast::Sender<Value>,
+    /// Each subscriber clones a handle to the same head JSON.
+    heads: broadcast::Sender<Arc<Value>>,
     /// Head blocks for the announcer thread to publish to `heads`.
     announced: SyncSender<Arc<Block>>,
     forward: Option<HttpClient>,
@@ -1180,8 +1181,7 @@ mod tests {
         assert_eq!(values[1]["logs"][1]["logIndex"], json!("0x2"));
     }
 
-    #[test]
-    fn serves_the_sender_its_receipt_records() {
+    fn transfer_block() -> Block {
         // A legacy transfer to 0x11.., whose signature (r = s = 1) does not
         // recover to the receipt's sender.
         let mut raw = vec![0xdf, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94];
@@ -1201,7 +1201,7 @@ mod tests {
             to: Some([0x11; 20]),
             contract_address: None,
         };
-        let mut block = Block {
+        Block {
             number: 1,
             hash: [1; 32],
             parent_hash: [0; 32],
@@ -1214,7 +1214,26 @@ mod tests {
             base_fees: Vec::new(),
             txs: vec![raw],
             receipts: vec![receipt],
-        };
+        }
+    }
+
+    #[test]
+    fn head_subscribers_share_the_same_json() {
+        let block = Arc::new(transfer_block());
+        let expected = encoding::block_json(&block, false);
+        let (heads, mut first) = broadcast::channel(1);
+        let mut second = heads.subscribe();
+        announcer(heads).send(block).unwrap();
+
+        let first = first.blocking_recv().unwrap();
+        let second = second.blocking_recv().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, expected);
+    }
+
+    #[test]
+    fn serves_the_sender_its_receipt_records() {
+        let mut block = transfer_block();
         let sender = Value::String(format!("0x{}", "22".repeat(20)));
         let to = Value::String(format!("0x{}", "11".repeat(20)));
         assert_eq!(

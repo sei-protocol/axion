@@ -1099,14 +1099,12 @@ fn live_authorization_rejects_transactions_after_rotation_in_same_block() {
         min_txs: 0,
         min_gas: 0,
         interpreter: Interpreter::Revm,
-        ..BlockStm::default()
     }));
     let stm_evm2: &'static BlockStm = Box::leak(Box::new(BlockStm {
         workers: std::num::NonZeroUsize::new(4).unwrap(),
         min_txs: 0,
         min_gas: 0,
         interpreter: Interpreter::Evm2,
-        ..BlockStm::default()
     }));
     let engines: [&'static dyn Engine; 4] = [&Sequential, &Evm2Sequential, stm_revm, stm_evm2];
     for engine in engines {

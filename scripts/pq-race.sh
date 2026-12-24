@@ -43,6 +43,9 @@
 # transactions are kept in PQ_RACE_DIR/presigned and a later run, of any
 # network size, sends them again.
 #
+# Classical results record the resolved baseline_commit. Use a fresh PQ_RACE_DIR
+# when switching baselines or reusing a cache from before this field was added.
+#
 # Counting the bytes validators exchange needs passwordless sudo for
 # iptables; without it those two fields are null.
 set -euo pipefail
@@ -70,6 +73,49 @@ chain=PQRACE
 
 mkdir -p "$work/results"
 cd "$root"
+
+# Pin even a fully cached classical run, without building its worktree.
+baseline_commit=
+for variant in $variants; do
+    if [ "$variant" = classical ]; then
+        baseline_commit=$(git rev-parse --verify --quiet --end-of-options "${baseline_ref}^{commit}") || {
+            echo "Cannot resolve BASELINE_REF=$baseline_ref to a commit." >&2
+            exit 1
+        }
+        break
+    fi
+done
+
+# The report includes earlier workloads too. Check the cache before spending
+# time on a run, then check the actual inputs again when writing the report.
+report() {
+    python3 - "$work/results" "$baseline_commit" "${1:-}" <<'PY'
+import json, re, subprocess, sys
+from pathlib import Path
+
+results, baseline, out = sys.argv[1:]
+race = {}
+for path in sorted(Path(results).glob("*.json" if out else "classical-*.json")):
+    variant, n, _ = path.stem.rsplit("-", 2)
+    run = json.loads(path.read_text())
+    if variant == "classical":
+        commit = run.get("baseline_commit")
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+            raise SystemExit(f"{path} has no valid baseline_commit. Use a fresh PQ_RACE_DIR.")
+        if baseline and commit != baseline:
+            raise SystemExit(f"{path} used baseline {commit}, expected {baseline}. Use a fresh PQ_RACE_DIR.")
+        baseline = commit
+    race.setdefault(variant, {}).setdefault(f"n{n}", {})[run["workload"]] = run
+if out:
+    race["commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if "classical" in race:
+        race["baseline_commit"] = baseline
+    with open(out, "w") as report:
+        json.dump(race, report, indent=2)
+    print(f"wrote {out}")
+PY
+}
+report
 cargo build --release --locked --features pq -p axion-follow -p axion-pqload
 load=$root/target/release/axion-pqload
 
@@ -122,11 +168,7 @@ start() {
 }
 
 build_baseline() {
-    local commit
-    commit=$(git rev-parse --verify --quiet --end-of-options "${baseline_ref}^{commit}") || {
-        echo "Cannot resolve BASELINE_REF=$baseline_ref to a commit." >&2
-        exit 1
-    }
+    local commit=$1
     if [ ! -d "$work/baseline" ]; then
         git worktree add --detach "$work/baseline" "$commit"
     elif [ ! -e "$work/baseline/.git" ] || [ "$(git -C "$work/baseline" rev-parse HEAD)" != "$commit" ]; then
@@ -170,7 +212,7 @@ for variant in $variants; do
             # measure again.
             [ -f "$out" ] && continue
             if [ "$variant" = classical ] && [ -z "$node" ]; then
-                build_baseline
+                build_baseline "$baseline_commit"
             fi
             # Each workload has a network of its own, whose chain data goes
             # once it is measured: a run writes tens of gigabytes.
@@ -181,7 +223,20 @@ for variant in $variants; do
                 --rates "$(IFS=,; echo "${rates[*]}")" --step-secs "$step_secs" \
                 --first-account 1 --accounts "$accounts" \
                 --maker-share "$maker_share" --maker-rate "$maker_rate" "${batch[@]}" \
-                --pids "$work/pids" --presigned "$work/presigned" --out "$out"
+                --pids "$work/pids" --presigned "$work/presigned" --out "$out.tmp"
+            # Publish only complete results, with the commit used for this run.
+            if [ "$variant" = classical ]; then
+                python3 - "$out.tmp" "$baseline_commit" <<'PY'
+import json, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+run = json.loads(path.read_text())
+run["baseline_commit"] = sys.argv[2]
+path.write_text(json.dumps(run, indent=2) + "\n")
+PY
+            fi
+            mv "$out.tmp" "$out"
             # What each node sent on each stream kind, where the node counts it.
             for wire in "$net"/*/wire; do
                 [ -f "$wire" ] && sed "s|^|$(basename "$(dirname "$wire")") |" "$wire"
@@ -192,16 +247,4 @@ for variant in $variants; do
     done
 done
 
-python3 - "$work" "${PQ_RACE_OUT:-$root/pq-race.json}" <<'PY'
-import glob, json, os, subprocess, sys
-work, out = sys.argv[1:]
-race = {}
-for path in sorted(glob.glob(f"{work}/results/*.json")):
-    variant, n, _ = os.path.basename(path).rsplit("-", 2)
-    run = json.load(open(path))
-    race.setdefault(variant, {}).setdefault(f"n{n}", {})[run["workload"]] = run
-head = lambda *ref: subprocess.check_output(["git", "rev-parse", *ref], text=True).strip()
-race["commit"] = head("HEAD")
-json.dump(race, open(out, "w"), indent=2)
-print(f"wrote {out}")
-PY
+report "${PQ_RACE_OUT:-$root/pq-race.json}"

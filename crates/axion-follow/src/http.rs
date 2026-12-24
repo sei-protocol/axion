@@ -425,9 +425,38 @@ async fn http_exchange(
                     && v.to_ascii_lowercase().contains("chunked")
             })
         });
+        let content_length = if is_chunked {
+            None
+        } else {
+            let mut cl: Option<usize> = None;
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        let parsed = v.trim().parse::<usize>().map_err(|_| {
+                            format!("invalid Content-Length header: {:?}", v.trim())
+                        })?;
+                        if let Some(prev) = cl {
+                            if prev != parsed {
+                                return Err("conflicting Content-Length headers".to_owned());
+                            }
+                        }
+                        cl = Some(parsed);
+                    }
+                }
+            }
+            cl
+        };
         let raw_body = &buf[header_end + 4..];
         let body = if is_chunked {
             decode_chunked(raw_body)?
+        } else if let Some(expected) = content_length {
+            if raw_body.len() < expected {
+                return Err(format!(
+                    "truncated HTTP response: expected {expected} bytes, got {}",
+                    raw_body.len()
+                ));
+            }
+            raw_body[..expected].to_vec()
         } else {
             raw_body.to_vec()
         };
@@ -514,5 +543,28 @@ axion_road_latency_seconds_bucket{le="+Inf"} 100
             parse_http_endpoint("http://127.0.0.1:8545/rpc").unwrap(),
             ("127.0.0.1:8545".to_owned(), "/rpc".to_owned())
         );
+    }
+
+    #[test]
+    fn rejects_truncated_content_length_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort");
+            }
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = rt.block_on(http_get(
+            &addr.to_string(),
+            "/metrics",
+            Duration::from_secs(2),
+        ));
+        srv.join().unwrap();
+        let err = res.expect_err("truncated body must error");
+        assert!(err.contains("truncated"), "got: {err}");
     }
 }

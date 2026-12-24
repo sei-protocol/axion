@@ -195,6 +195,8 @@ pub(crate) async fn run_tui(
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     loop {
         while let Ok(snap) = rx.try_recv() {
@@ -209,12 +211,19 @@ pub(crate) async fn run_tui(
         }
 
         // Poll crossterm events with a short 50ms timeout so keys feel instant
-        // without busy-spinning CPU, while still honoring SIGTERM.
+        // without busy-spinning CPU, while still honoring SIGTERM and SIGINT.
         let poll_fut = tokio::task::spawn_blocking(|| event::poll(Duration::from_millis(50)));
         #[cfg(unix)]
         let ready = tokio::select! {
             _ = async {
                 if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => break,
+            _ = async {
+                if let Some(ref mut s) = sigint {
                     s.recv().await;
                 } else {
                     std::future::pending::<()>().await;

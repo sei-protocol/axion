@@ -1136,3 +1136,24 @@ fn genesis_rejects_empty_alloc_and_classical_rejects_pq_genesis() {
         );
     }
 }
+
+#[test]
+fn status_rejects_offline_with_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = axion()
+        .args([
+            "status",
+            "--offline",
+            "--data",
+            dir.path().to_str().unwrap(),
+            "--watch",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--offline cannot be combined with --watch"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

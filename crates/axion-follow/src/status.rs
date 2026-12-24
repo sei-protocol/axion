@@ -243,6 +243,9 @@ pub(crate) fn run_status(opts: StatusOpts) -> Result<ExitCode, CliErr> {
     if opts.timeout_secs == 0 {
         return Err(CliErr::config("timeout must be greater than 0"));
     }
+    if opts.offline_data.is_some() && opts.watch {
+        return Err(CliErr::config("--offline cannot be combined with --watch"));
+    }
     if let Some(ref data_dir) = opts.offline_data {
         return crate::db_snap::run_db_inspect(data_dir, None, opts.json);
     }
@@ -338,12 +341,20 @@ async fn run_plain_watch(
                         prev.as_ref().map(|p| (p, now)),
                     ) => s,
                 };
-                if json {
-                    if let Ok(line) = serde_json::to_string(&snap) {
-                        println!("{line}");
-                    }
+                let line = if json {
+                    serde_json::to_string(&snap).ok()
                 } else {
-                    println!("{}", render_watch_plain_line(&snap));
+                    Some(render_watch_plain_line(&snap))
+                };
+                if let Some(line) = line {
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    if let Err(e) = writeln!(out, "{line}") {
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        return Err(CliErr::runtime(format!("writing stdout: {e}")));
+                    }
                 }
                 prev = Some(PrevSample { at: now, snapshot: snap });
             }
@@ -475,9 +486,11 @@ async fn fetch_rpc_status(addr: &str, timeout: Duration) -> RpcStatus {
         // Fallback for proxies/gateways that reject JSON-RPC batch arrays.
         let chain_call = [("eth_chainId", serde_json::json!([]))];
         let blk_call = [("eth_blockNumber", serde_json::json!([]))];
-        let (chain_res, blk_res) = tokio::join!(
+        let sync_call = [("eth_syncing", serde_json::json!([]))];
+        let (chain_res, blk_res, sync_res) = tokio::join!(
             json_rpc_batch(addr, &chain_call, timeout),
             json_rpc_batch(addr, &blk_call, timeout),
+            json_rpc_batch(addr, &sync_call, timeout),
         );
         if let Ok(r) = chain_res {
             out.reachable = true;
@@ -489,6 +502,16 @@ async fn fetch_rpc_status(addr: &str, timeout: Duration) -> RpcStatus {
             out.reachable = true;
             if let Some(Ok(v)) = r.first() {
                 out.block_number = v.as_str().map(ToOwned::to_owned);
+            }
+        }
+        if let Ok(r) = sync_res {
+            out.reachable = true;
+            if let Some(Ok(v)) = r.first() {
+                out.syncing = match v {
+                    serde_json::Value::Bool(b) => Some(*b),
+                    serde_json::Value::Object(_) => Some(true),
+                    _ => None,
+                };
             }
         }
     }
@@ -1026,6 +1049,13 @@ pub(crate) fn render_watch_plain_line(s: &StatusSnapshot) -> String {
     };
     let rss = s.resources.rss_bytes.map_or("-".into(), fmt_bytes);
     let state = if s.ready { "READY" } else { "LIVE" };
+    if let Some(ref err) = s.error {
+        return format!(
+            "ts={} state={state} err={}",
+            s.timestamp_ms,
+            sanitize_text(err)
+        );
+    }
     format!(
         "ts={} state={state} road={road} lag={lag} tx/s={tps} Mgas/s={mgas} peers={peers} rss={rss}",
         s.timestamp_ms
@@ -1135,5 +1165,73 @@ axion_p2p_message_bytes_total{direction="sent",kind="vote"} 2048
         let rendered = render_one_shot_text(&snap);
         assert!(!rendered.contains("INJECT\n") || !rendered.lines().any(|l| l == "INJECT"));
         assert!(!rendered.contains('\x1b'));
+
+        // Scrape errors must surface in plain watch output even while /healthz is 200.
+        let mut with_err = snap.clone();
+        with_err.error = Some("127.0.0.1:9090 /metrics returned HTTP 503".into());
+        let line = render_watch_plain_line(&with_err);
+        assert!(line.contains("503"), "expected error in watch line: {line}");
+    }
+
+    #[test]
+    fn rpc_fallback_fetches_chain_block_and_syncing_when_batch_rejected() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 2048];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let text = String::from_utf8_lossy(&req[..n]);
+                        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let (status_line, resp_body) = if body.trim_start().starts_with('[') {
+                            ("HTTP/1.1 400 Bad Request", r#"{"error":"no batch"}"#)
+                        } else if body.contains("eth_chainId") {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"jsonrpc":"2.0","id":1,"result":"0x531"}"#,
+                            )
+                        } else if body.contains("eth_blockNumber") {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"jsonrpc":"2.0","id":1,"result":"0x2a"}"#,
+                            )
+                        } else if body.contains("eth_syncing") {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"jsonrpc":"2.0","id":1,"result":true}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "{status_line}\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rpc = rt.block_on(fetch_rpc_status(&addr.to_string(), Duration::from_secs(2)));
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert!(rpc.reachable);
+        assert_eq!(rpc.chain_id.as_deref(), Some("0x531"));
+        assert_eq!(rpc.block_number.as_deref(), Some("0x2a"));
+        assert_eq!(rpc.syncing, Some(true));
     }
 }

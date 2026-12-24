@@ -3,6 +3,7 @@
 use axion_giga::apphash::{AppHashData, Hash, DATA_LEN};
 use axion_lthash::{framed_entry_hash, LtHash};
 use axion_state_layout::flat::Database;
+use rayon::prelude::*;
 
 use crate::chunk::{cut_database, object_id, Cutter};
 use crate::rows::{database_of, db_index, parse_chunk_rows, DATABASES};
@@ -185,12 +186,17 @@ pub fn build_snapshot<'a>(
     params: &Params,
 ) -> Result<BuiltSnapshot, Error> {
     let mut writer = SnapshotWriter::new(*params);
-    let mut chunks = Vec::new();
+    let mut raw = Vec::new();
     for (db_idx, (&db, rows)) in DATABASES.iter().zip(by_db.iter()).enumerate() {
-        for chunk in cut_database(db, rows.iter().copied(), params)? {
-            chunks.push(writer.seal(db_idx, chunk)?);
+        for bytes in cut_database(db, rows.iter().copied(), params)? {
+            raw.push(RawChunk { db: db_idx, bytes });
         }
     }
+    let chunks = writer
+        .seal_batch(raw)?
+        .into_iter()
+        .map(|chunk| chunk.bytes)
+        .collect();
     let built = writer.manifest(app_data)?;
     Ok(BuiltSnapshot {
         manifest: built.manifest,
@@ -202,13 +208,25 @@ pub fn build_snapshot<'a>(
     })
 }
 
-/// Builds a chapter 04 snapshot from rows that arrive one database after
-/// another in canonical order, each in strictly ascending key order. It holds
-/// at most one chunk, and hands each chunk to its caller to store.
+/// A sealed chunk with its content-addressed `Blake3-256` ID and raw bytes.
+pub struct SealedChunk {
+    pub id: ObjectId,
+    pub bytes: Vec<u8>,
+}
+
+/// An unsealed chunk closed by [`SnapshotWriter::push`], ready to be hashed
+/// and indexed by [`SnapshotWriter::seal_batch`].
+pub struct RawChunk {
+    db: usize,
+    bytes: Vec<u8>,
+}
+
+/// Builds a chapter 04 snapshot from rows that arrive in any database
+/// interleaving, provided each database's rows arrive in strictly ascending
+/// key order. Holds at most one open chunk per database.
 pub struct SnapshotWriter {
     params: Params,
-    db: usize,
-    cutter: Cutter,
+    cutters: [Cutter; 4],
     lattice: LtHash,
     sections: [Vec<ChunkRef>; 4],
 }
@@ -217,69 +235,78 @@ impl SnapshotWriter {
     pub fn new(params: Params) -> Self {
         Self {
             params,
-            db: 0,
-            cutter: Cutter::new(DATABASES[0], params),
+            cutters: std::array::from_fn(|i| Cutter::new(DATABASES[i], params)),
             lattice: LtHash::new(),
             sections: Default::default(),
         }
     }
 
     /// Adds a row and returns the chunk that it closes, if any.
-    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<RawChunk>, Error> {
         let db = database_of(key).map(db_index).ok_or_else(|| {
             Error::new(
                 Step::C4,
                 "row key is empty or under forbidden _meta/ prefix",
             )
         })?;
-        if db < self.db {
-            return Err(Error::new(
-                Step::C4,
-                "rows are not in canonical database order",
-            ));
-        }
-        // A database ends its last chunk; the first row of the next one
-        // cannot close a chunk, so at most one chunk closes here.
-        let mut closed = None;
-        if db > self.db {
-            closed = self.next_cutter(db).map(|chunk| (self.db, chunk));
-            self.db = db;
-        }
-        if let Some(chunk) = self.cutter.push(key, value)? {
-            closed = Some((db, chunk));
-        }
-        closed.map(|(db, chunk)| self.seal(db, chunk)).transpose()
+        Ok(self.cutters[db]
+            .push(key, value)?
+            .map(|bytes| RawChunk { db, bytes }))
     }
 
-    /// Returns the last chunk, if any, and the manifest over every chunk.
+    /// Seals `chunks` in parallel (LtHash, object ID, and first key), folds
+    /// them into the manifest in order, and returns the sealed chunks.
+    pub fn seal_batch(&mut self, chunks: Vec<RawChunk>) -> Result<Vec<SealedChunk>, Error> {
+        let sealed = chunks
+            .into_par_iter()
+            .map(|raw| -> Result<_, Error> {
+                let parsed = parse_chunk_rows(&raw.bytes)?;
+                let mut lattice = LtHash::new();
+                for row in &parsed {
+                    lattice.add(&framed_entry_hash(row.framed));
+                }
+                let first_key = parsed[0].key.to_vec();
+                let length = u32::try_from(raw.bytes.len())
+                    .map_err(|_| Error::new(Step::W1, "chunk length exceeds u32::MAX"))?;
+                let id = object_id(&raw.bytes);
+                Ok((
+                    raw.db,
+                    lattice,
+                    ChunkRef {
+                        id,
+                        length,
+                        first_key,
+                    },
+                    raw.bytes,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        let mut out = Vec::with_capacity(sealed.len());
+        for (db, lattice, chunk_ref, bytes) in sealed {
+            let id = chunk_ref.id;
+            self.lattice.merge(&lattice);
+            self.sections[db].push(chunk_ref);
+            out.push(SealedChunk { id, bytes });
+        }
+        Ok(out)
+    }
+
+    /// Closes any remaining open chunks across all four databases and builds
+    /// the manifest over every sealed chunk.
     pub fn finish(
         mut self,
         app_data: AppHashData,
-    ) -> Result<(Option<Vec<u8>>, BuiltManifest), Error> {
-        let last = self.next_cutter(self.db);
-        let last = last.map(|chunk| self.seal(self.db, chunk)).transpose()?;
-        Ok((last, self.manifest(app_data)?))
-    }
-
-    fn next_cutter(&mut self, db: usize) -> Option<Vec<u8>> {
-        let next = Cutter::new(DATABASES[db], self.params);
-        std::mem::replace(&mut self.cutter, next).finish()
-    }
-
-    fn seal(&mut self, db: usize, chunk: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let parsed = parse_chunk_rows(&chunk)?;
-        for row in &parsed {
-            self.lattice.add(&framed_entry_hash(row.framed));
+    ) -> Result<(Vec<SealedChunk>, BuiltManifest), Error> {
+        let mut raw = Vec::new();
+        for (db, cutter) in self.cutters.iter_mut().enumerate() {
+            let next = Cutter::new(DATABASES[db], self.params);
+            if let Some(bytes) = std::mem::replace(cutter, next).finish() {
+                raw.push(RawChunk { db, bytes });
+            }
         }
-        let first_key = parsed[0].key.to_vec();
-        let length = u32::try_from(chunk.len())
-            .map_err(|_| Error::new(Step::W1, "chunk length exceeds u32::MAX"))?;
-        self.sections[db].push(ChunkRef {
-            id: object_id(&chunk),
-            length,
-            first_key,
-        });
-        Ok(chunk)
+        let last = self.seal_batch(raw)?;
+        Ok((last, self.manifest(app_data)?))
     }
 
     fn manifest(self, mut app_data: AppHashData) -> Result<BuiltManifest, Error> {

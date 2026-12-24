@@ -18,7 +18,8 @@ pub use import::{
     ParsedCursor, VerifiedImport, VerifiedSnapshot,
 };
 pub use manifest::{
-    build_snapshot, BuiltManifest, BuiltSnapshot, ChunkRef, Manifest, SnapshotWriter,
+    build_snapshot, BuiltManifest, BuiltSnapshot, ChunkRef, Manifest, RawChunk, SealedChunk,
+    SnapshotWriter,
 };
 pub use rows::{database_of, frame_row, parse_chunk_rows, row_at, RowSlice};
 pub use transport::{

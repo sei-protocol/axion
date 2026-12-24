@@ -644,6 +644,8 @@ mod tests {
         number: u64,
         native: Arc<TestNative>,
         included: Option<Block>,
+        #[cfg(feature = "pq")]
+        history_error: Option<[u8; 32]>,
     }
 
     #[derive(Default)]
@@ -704,6 +706,10 @@ mod tests {
         }
 
         fn transaction(&self, hash: &[u8; 32]) -> Transaction<'_> {
+            #[cfg(feature = "pq")]
+            if self.history_error == Some(*hash) {
+                return Err(HistoryReadError);
+            }
             Ok(self.included.as_ref().and_then(|block| {
                 let index = block.txs.iter().position(|raw| keccak256(raw).0 == *hash)?;
                 Some((BlockRef::Borrowed(block), index))
@@ -787,6 +793,8 @@ mod tests {
             number: 0,
             native: Arc::default(),
             included: None,
+            #[cfg(feature = "pq")]
+            history_error: None,
         })
     }
 
@@ -846,12 +854,100 @@ mod tests {
     }
 
     #[cfg(feature = "pq")]
+    fn batch_rpc(
+        raws: &[Vec<u8>],
+        included: &[Vec<u8>],
+        used: bool,
+        expired: bool,
+    ) -> Arc<Rpc<TestChain>> {
+        let sender = [1; 20];
+        let mut state = FlatState::new();
+        if used {
+            state
+                .apply(
+                    1,
+                    &[axion_state_layout::flat::Write {
+                        key: axion_state_layout::nonce_key(&sender).to_vec(),
+                        value: Some(1u64.to_be_bytes().to_vec()),
+                    }],
+                )
+                .unwrap();
+        }
+        let rpc = test_rpc(state);
+        rpc.chain_mut().included = Some(Block {
+            number: 1,
+            hash: [1; 32],
+            parent_hash: [0; 32],
+            timestamp: 0,
+            time_nanos: 0,
+            mix_hash: [0; 32],
+            gas_limit: 30_000_000,
+            gas_used: 0,
+            state_root: [0; 32],
+            base_fees: Vec::new(),
+            txs: included.to_vec(),
+            receipts: Vec::new(),
+        });
+        let mut at = Instant::now();
+        if expired {
+            at -= batches::BATCH_TTL + Duration::from_secs(1);
+        }
+        rpc.batches.remember(Sent {
+            raws: raws.to_vec(),
+            hashes: raws.iter().map(|raw| keccak256(raw).0).collect(),
+            sender,
+            first_nonce: 0,
+            at,
+        });
+        rpc
+    }
+
+    #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn batch_lookups_with_an_unreadable_sibling() {
+        use jsonrpsee::core::server::MethodsError;
+
+        let raws = [vec![1], vec![2], vec![3]];
+        let args = [data(&keccak256(&raws[0]).0)];
+        let expected = crate::encoding::history_failed(HistoryReadError);
+        // The queried member always misses. Exercise both orders of the
+        // unreadable and mined siblings, then a spent nonce alone.
+        let none: &[Vec<u8>] = &[];
+        for (failed, included, used) in [
+            (1, none, false),
+            (1, &raws[2..], false),
+            (2, &raws[1..2], false),
+            (1, none, true),
+        ] {
+            let rpc = batch_rpc(&raws, included, used, false);
+            rpc.chain_mut().history_error = Some(keccak256(&raws[failed]).0);
+            let api = module(rpc).unwrap();
+            // Batch status needs every block number, even for a spent batch.
+            let spent = used || !included.is_empty();
+            for (method, expect_null) in [
+                ("sei_getBatchByHash", false),
+                ("eth_getTransactionByHash", spent),
+                ("eth_getRawTransactionByHash", spent),
+            ] {
+                let result: Result<Value, _> = api.call(method, args.clone()).await;
+                if expect_null {
+                    assert_eq!(result.unwrap(), Value::Null, "{method}, failed={failed}");
+                    continue;
+                }
+                let MethodsError::JsonRpc(error) = result.unwrap_err() else {
+                    panic!("{method}: expected a JSON-RPC error");
+                };
+                assert_eq!(error.code(), expected.code(), "{method}");
+                assert_eq!(error.message(), expected.message(), "{method}");
+            }
+        }
+    }
+
+    #[cfg(feature = "pq")]
     #[tokio::test]
     async fn pending_lookup_and_batch_status_agree() {
-        let sender = [1; 20];
-        let raws = vec![vec![1], vec![2]];
-        let hashes: Vec<_> = raws.iter().map(|raw| keccak256(raw).0).collect();
-        let args = [data(&hashes[1])];
+        let raws = [vec![1], vec![2]];
+        let args = [data(&keccak256(&raws[1]).0)];
         for (expired, used, held, expected) in [
             (false, false, 0, ["pending", "pending"]),
             (true, false, 0, ["dropped", "dropped"]),
@@ -860,44 +956,7 @@ mod tests {
             (true, true, 2, ["included", "included"]),
             (false, true, 2, ["included", "included"]),
         ] {
-            let mut state = FlatState::new();
-            if used {
-                state
-                    .apply(
-                        1,
-                        &[axion_state_layout::flat::Write {
-                            key: axion_state_layout::nonce_key(&sender).to_vec(),
-                            value: Some(1u64.to_be_bytes().to_vec()),
-                        }],
-                    )
-                    .unwrap();
-            }
-            let rpc = test_rpc(state);
-            rpc.chain_mut().included = Some(Block {
-                number: 1,
-                hash: [1; 32],
-                parent_hash: [0; 32],
-                timestamp: 0,
-                time_nanos: 0,
-                mix_hash: [0; 32],
-                gas_limit: 30_000_000,
-                gas_used: 0,
-                state_root: [0; 32],
-                base_fees: Vec::new(),
-                txs: raws[..held].to_vec(),
-                receipts: Vec::new(),
-            });
-            let mut at = Instant::now();
-            if expired {
-                at -= batches::BATCH_TTL + Duration::from_secs(1);
-            }
-            rpc.batches.remember(Sent {
-                raws: raws.clone(),
-                hashes: hashes.clone(),
-                sender,
-                first_nonce: 0,
-                at,
-            });
+            let rpc = batch_rpc(&raws, &raws[..held], used, expired);
             let module = module(rpc.clone()).unwrap();
             let batch: Value = module
                 .call("sei_getBatchByHash", args.clone())

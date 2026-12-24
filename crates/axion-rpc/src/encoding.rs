@@ -132,7 +132,7 @@ pub(crate) fn quantity(value: impl std::fmt::LowerHex) -> Value {
 }
 
 pub(crate) fn data(bytes: &[u8]) -> Value {
-    json!(format!("0x{}", hex::encode(bytes)))
+    Value::String(alloy_primitives::hex::encode_prefixed(bytes))
 }
 
 pub(crate) fn text(value: &Value) -> Result<&str, ErrorObjectOwned> {

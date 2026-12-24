@@ -1,9 +1,12 @@
 //! Sedna verifiable coded transaction dissemination for Autobahn lanes
 //! (arXiv:2512.17045v2).
+#![doc = include_str!("../README.md")]
 
 pub mod accumulator;
 pub mod bundle;
 pub mod codec;
+mod fees;
+pub use fees::{fee_address, MIN_FEE_PER_BYTE};
 pub mod gf256;
 pub mod planner;
 

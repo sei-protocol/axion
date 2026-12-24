@@ -5,9 +5,10 @@
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::accumulator::{MAX_REPAIR_ROWS, MAX_ROAD_DECODE_OPS};
 use crate::codec::{self, CodecError, Variant};
 
 /// Envelope prefix byte distinguishing Sedna bundles from EIP-2718 and SIP-5
@@ -51,6 +52,33 @@ pub const BUNDLE_HEADER_OVERHEAD: usize = 1 + 32 + LANE_KEY_LEN + PRE_HEADER_LEN
 /// Per-symbol metadata overhead (`M_s`: 4-byte symbol index `j`).
 pub const SYMBOL_META_OVERHEAD: usize = 4;
 
+/// A single solve, including all allowed repairs, can consume at most
+/// one eighth of the consensus road budget.
+pub const MAX_ENTRY_DECODE_OPS: u64 = MAX_ROAD_DECODE_OPS / 8;
+/// Bound the cost of processing each distinct row by its serialized bytes.
+pub const MAX_OPS_PER_SYMBOL_BYTE: u64 = 256;
+/// Cap each lane reservation in proportion to the signed bundle's wire size.
+pub const MAX_GAS_PER_BYTE: u64 = 128;
+
+fn row_ops(k: u64, width: u64) -> u64 {
+    k.saturating_mul(k + width)
+}
+
+/// Shared by the planner and the wire decoder after checking codec bounds.
+pub(crate) fn fits_decode_budget(k: usize, width: usize, threshold: usize) -> bool {
+    let cost = row_ops(k as u64, width as u64);
+    cost <= MAX_OPS_PER_SYMBOL_BYTE * (width + SYMBOL_META_OVERHEAD) as u64
+        && cost * (threshold + MAX_REPAIR_ROWS) as u64 <= MAX_ENTRY_DECODE_OPS
+}
+
+fn check_reservation(gas: u64, bytes: usize) -> Result<(), BundleError> {
+    let max = (MAX_GAS_PER_BYTE * bytes as u64).max(21_000);
+    if gas > max {
+        return Err(BundleError::ExcessiveGasReservation { gas, max });
+    }
+    Ok(())
+}
+
 /// Deterministic preimage header `H_pre` (§3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreHeader {
@@ -67,6 +95,17 @@ pub struct PreHeader {
 }
 
 impl PreHeader {
+    /// Upper bound on GF(256) work for `rows` retained symbols, counting
+    /// both the coefficient matrix and the symbol bytes at every pivot.
+    pub fn decode_ops(&self, rows: usize) -> u64 {
+        let width = u64::from(self.symbol_len);
+        if width == 0 {
+            return u64::MAX;
+        }
+        let k = (SIGMA_LEN as u64 + u64::from(self.payload_len)).div_ceil(width);
+        row_ops(k, width).saturating_mul(rows as u64)
+    }
+
     pub fn encode(&self) -> [u8; PRE_HEADER_LEN] {
         let mut out = [0u8; PRE_HEADER_LEN];
         out[0] = self.variant as u8;
@@ -123,6 +162,13 @@ impl PreHeader {
                 max,
             });
         }
+        if !fits_decode_budget(
+            k_src,
+            usize::from(symbol_len),
+            usize::from(decode_threshold),
+        ) {
+            return Err(BundleError::ExcessiveDecodeWork);
+        }
         Ok(Self {
             gas_limit,
             variant,
@@ -163,6 +209,8 @@ pub enum BundleError {
     InvalidPayloadLen(u32),
     InvalidSymbolLen,
     InvalidGasLimit,
+    ExcessiveGasReservation { gas: u64, max: u64 },
+    ExcessiveDecodeWork,
     ThresholdAboveLimit { threshold: u16, max: usize },
     OversizedBundle,
     ThresholdBelowSourceBlocks { threshold: u16, k_src: usize },
@@ -187,6 +235,12 @@ impl fmt::Display for BundleError {
             Self::TrailingBytes => write!(f, "trailing bytes after Sedna bundle"),
             Self::InvalidPayloadLen(n) => write!(f, "invalid Sedna payload length {n}"),
             Self::InvalidGasLimit => write!(f, "zero Sedna gas limit"),
+            Self::ExcessiveGasReservation { gas, max } => {
+                write!(f, "Sedna gas reservation {gas} exceeds bundle limit {max}")
+            }
+            Self::ExcessiveDecodeWork => {
+                write!(f, "Sedna decode work exceeds the entry or per-byte limit")
+            }
             Self::ThresholdAboveLimit { threshold, max } => {
                 write!(f, "decode threshold {threshold} exceeds max {max}")
             }
@@ -263,11 +317,14 @@ fn bundle_signing_digest(tx_id: &[u8; 32], lane: LaneKey, symbols: &[(u32, Vec<u
 }
 
 impl Bundle {
+    pub(crate) fn encoded_len(&self) -> usize {
+        BUNDLE_HEADER_OVERHEAD
+            + self.symbols.len() * (SYMBOL_META_OVERHEAD + usize::from(self.header.pre.symbol_len))
+    }
+
     /// Serializes the bundle into wire bytes prefixed by [`BUNDLE_TYPE_BYTE`].
     pub fn encode(&self) -> Vec<u8> {
-        let sym_len = usize::from(self.header.pre.symbol_len);
-        let cap = BUNDLE_HEADER_OVERHEAD + self.symbols.len() * (SYMBOL_META_OVERHEAD + sym_len);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::with_capacity(self.encoded_len());
         out.push(BUNDLE_TYPE_BYTE);
         out.extend_from_slice(&self.tx_id);
         out.extend_from_slice(&self.lane);
@@ -359,22 +416,21 @@ impl Bundle {
         }
         let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
             .map_err(|_| BundleError::InvalidSenderKey)?;
+        if vk.is_weak() {
+            return Err(BundleError::InvalidSenderKey);
+        }
         let h_sig = Signature::from_bytes(&self.header.header_sig);
-        vk.verify(&self.tx_id, &h_sig)
+        vk.verify_strict(&self.tx_id, &h_sig)
             .map_err(|_| BundleError::HeaderSignatureInvalid)?;
         let b_digest = bundle_signing_digest(&self.tx_id, self.lane, &self.symbols);
         let b_sig = Signature::from_bytes(&self.bundle_sig);
-        vk.verify(&b_digest, &b_sig)
+        vk.verify_strict(&b_digest, &b_sig)
             .map_err(|_| BundleError::BundleSignatureInvalid)?;
         Ok(())
     }
 
-    /// Minimal Phase-1 accounting predicate (check 3 from paper §4).
-    ///
-    /// TODO(sedna-fees): Replace this predicate with real per-sender EVM balance
-    /// verification at admission and aggregated per-sender FlatKV balance debit
-    /// at road finalization (charging `fee_per_byte * raw.len()` even for
-    /// duplicate or undecodable bundles per paper §4–5).
+    /// Stateless accounting checks. The caller enforces payer solvency
+    /// separately against the applicable state.
     pub fn check_accounting(
         &self,
         expected_lane: Option<LaneKey>,
@@ -403,7 +459,7 @@ impl Bundle {
                 min: min_fee_per_byte,
             });
         }
-        Ok(())
+        check_reservation(self.header.pre.gas_limit, self.encoded_len())
     }
 }
 
@@ -446,9 +502,11 @@ pub fn build_bundles(
     }
 
     let width = SYMBOL_META_OVERHEAD + usize::from(params.symbol_len);
-    if BUNDLE_HEADER_OVERHEAD + params.symbols_per_lane * width > MAX_BUNDLE_LEN {
+    let encoded_len = BUNDLE_HEADER_OVERHEAD + params.symbols_per_lane * width;
+    if encoded_len > MAX_BUNDLE_LEN {
         return Err(BundleError::OversizedBundle);
     }
+    check_reservation(params.gas_limit, encoded_len)?;
     let mut msg = Vec::with_capacity(SIGMA_LEN + payload.len());
     msg.extend_from_slice(&params.sigma);
     msg.extend_from_slice(payload);
@@ -505,6 +563,97 @@ pub fn build_bundles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn single_symbol() -> SendParams<'static> {
+        SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: 64,
+            decode_threshold: 1,
+            symbols_per_lane: 1,
+            lanes: &[[7; 32]],
+            sigma: [9; SIGMA_LEN],
+        }
+    }
+
+    #[test]
+    fn entry_and_per_byte_limits_include_all_repair_rows() {
+        let header = |k: u16, width: u16| PreHeader {
+            variant: Variant::Rateless,
+            sender: [7; 32],
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            payload_len: u32::from(k) * u32::from(width) - SIGMA_LEN as u32,
+            symbol_len: width,
+            decode_threshold: k,
+        };
+        // At width 64 the per-byte limit binds first.
+        let small = header(103, 64);
+        assert_eq!(PreHeader::decode(&small.encode()), Ok(small));
+        for k in [104, 512] {
+            assert_eq!(
+                PreHeader::decode(&header(k, 64).encode()),
+                Err(BundleError::ExcessiveDecodeWork)
+            );
+        }
+        // At width 1024 even a nominally affordable threshold must leave
+        // room for the entire repair allowance.
+        let mut large = header(120, 1024);
+        assert_eq!(PreHeader::decode(&large.encode()), Ok(large));
+        assert_eq!(large.decode_ops(136), 18_670_080);
+        large.decode_threshold += 1;
+        assert!(large.decode_ops(121) < MAX_ENTRY_DECODE_OPS);
+        assert!(large.decode_ops(121 + MAX_REPAIR_ROWS) > MAX_ENTRY_DECODE_OPS);
+        assert_eq!(
+            PreHeader::decode(&large.encode()),
+            Err(BundleError::ExcessiveDecodeWork)
+        );
+    }
+
+    #[test]
+    fn reservation_scales_with_serialized_bundle_bytes() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let mut params = single_symbol();
+        let max = 368 * MAX_GAS_PER_BYTE;
+        params.gas_limit = max;
+        let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
+        let b = &mut bundles[0];
+        assert_eq!(b.encode().len(), 368);
+        b.check_accounting(Some(b.lane), 1, 1).unwrap();
+        for gas in [max + 1, 50_000_000] {
+            let error = BundleError::ExcessiveGasReservation { gas, max };
+            params.gas_limit = gas;
+            assert_eq!(build_bundles(&sk, &params, &[1]).unwrap_err(), error);
+            b.header.pre.gas_limit = gas;
+            assert_eq!(b.check_accounting(Some(b.lane), 1, 1).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn weak_senders_are_rejected_before_admission_or_accumulation() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let (_, mut bundles) = build_bundles(&sk, &single_symbol(), &[1]).unwrap();
+        let b = &mut bundles[0];
+        b.verify_crypto().unwrap();
+        b.header.header_sig[0] ^= 1;
+        assert_eq!(b.verify_crypto(), Err(BundleError::HeaderSignatureInvalid));
+        // Encoded Ed25519 identity is a parseable, weak verifying key.
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        b.header.pre.sender = identity;
+        b.tx_id = compute_tx_id(&b.header.pre, &b.header.commitment);
+        assert_eq!(b.verify_crypto(), Err(BundleError::InvalidSenderKey));
+        let mut acc = crate::Accumulator::new(0);
+        let outcome = acc.ingest_road(1, &[(b.lane, &b.encode())]);
+        assert_eq!(outcome.dropped_invalid, 1);
+        assert!(outcome.decoded.is_empty());
+        assert!(acc.take_changes().is_empty());
+    }
 
     #[test]
     fn bundle_encode_decode_verify_round_trip() {

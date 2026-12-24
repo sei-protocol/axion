@@ -55,10 +55,12 @@ impl Entry {
         // 0 is closed, 1 is waiting for symbols, 2 is ready but deferred.
         // Symbols live in separate `sym/<tx_id>/<slot>` rows so each new symbol
         // writes O(1) bytes instead of rewriting the full entry.
-        let mut out = Vec::with_capacity(1 + 8 + PRE_HEADER_LEN + 32 + 2);
-        if let Some(since) = self.ready_since {
+        let mut out = Vec::with_capacity(1 + 16 + PRE_HEADER_LEN + 32 + 2);
+        if let Some((since, turn, position)) = self.ready_since {
             out.push(2);
             out.extend(since.to_be_bytes());
+            out.extend(turn.to_be_bytes());
+            out.extend(position.to_be_bytes());
         } else {
             out.push(1);
         }
@@ -87,7 +89,15 @@ impl Entry {
                 let (since, body) = body
                     .split_first_chunk::<8>()
                     .ok_or("malformed Sedna entry")?;
-                (Some(u64::from_be_bytes(*since)), body)
+                let (order, body) = body
+                    .split_first_chunk::<8>()
+                    .ok_or("missing Sedna ready order")?;
+                let turn = u32::from_be_bytes(order[..4].try_into().unwrap());
+                let position = u32::from_be_bytes(order[4..].try_into().unwrap());
+                if turn > position {
+                    return Err("invalid Sedna ready order".into());
+                }
+                (Some((u64::from_be_bytes(*since), turn, position)), body)
             }
             _ => return Err("malformed Sedna entry".into()),
         };
@@ -238,7 +248,7 @@ impl Accumulator {
                         return Err("Sedna checkpoint exceeds symbol byte limit".into());
                     }
                     if let Some(since) = entry.ready_since {
-                        if since >= next || expiry - since > MAX_EXPIRY_WINDOW {
+                        if since.0 >= next || expiry - since.0 > MAX_EXPIRY_WINDOW {
                             return Err("invalid deferred Sedna height".into());
                         }
                         acc.deferred.insert((since, id));
@@ -296,19 +306,91 @@ mod tests {
         assert_eq!(first.verified_bundles, 3);
         assert_eq!(acc.capacity.free_symbol_bytes, 0);
         assert_eq!(acc.take_changes().len(), 6); // Two indices, two entries, two symbol rows.
-        let retry = acc.ingest_road(2, &[([0; 32], &a[0]), ([1; 32], &a[1]), ([0; 32], &c[0])]);
+        let retry = acc.ingest_road_with_gas(
+            2,
+            &[([0; 32], &a[0]), ([1; 32], &a[1]), ([0; 32], &c[0])],
+            0,
+        );
         assert_eq!(retry.dropped_capacity, 2); // The duplicate consumed nothing.
         assert!(acc.take_changes().is_empty());
-        assert_eq!(acc.prune_expired(5), 1);
-        assert_eq!(acc.capacity.free_symbol_bytes, ROW_BYTES);
-        let finish = acc.ingest_road(6, &[([1; 32], &a[1])]);
+        assert!(!acc.has_deferred());
+        let finish = acc.ingest_road(3, &[([1; 32], &a[1])]);
         assert_eq!(finish.decoded[0].tx_id, id);
+        assert_eq!(finish.dropped_capacity, 0);
+        assert_eq!(acc.capacity.free_symbol_bytes, ROW_BYTES);
+        assert_eq!(
+            acc.take_changes(),
+            vec![
+                Change {
+                    key: entry_key(&id),
+                    value: Some(vec![0])
+                },
+                Change {
+                    key: symbol_key(&id, 0),
+                    value: None
+                },
+            ]
+        );
+        assert_eq!(acc.prune_expired(5), 1);
         assert_eq!(acc.capacity.free_symbol_bytes, 2 * ROW_BYTES);
         assert_eq!(acc.ingest_road(7, &[([0; 32], &c[0])]).dropped_capacity, 0);
         assert_eq!(acc.prune_expired(8), 1); // Closed A releases no bytes twice.
         assert_eq!(acc.capacity.free_symbol_bytes, ROW_BYTES);
         assert_eq!(acc.prune_expired(10), 1);
         assert_eq!(acc.capacity.free_symbol_bytes, 2 * ROW_BYTES);
+    }
+
+    #[test]
+    fn full_store_completion_respects_decode_budget_and_restart() {
+        let mut pairs = [pair(1, 8), pair(2, 8)];
+        pairs.sort_by_key(|(id, _)| *id);
+        let initial: Vec<_> = pairs
+            .iter()
+            .map(|(_, b)| ([0; 32], b[0].as_slice()))
+            .collect();
+        let finish: Vec<_> = pairs
+            .iter()
+            .map(|(_, b)| ([1; 32], b[1].as_slice()))
+            .collect();
+        let limits = Capacity {
+            max_ids: 2,
+            free_symbol_bytes: 2 * ROW_BYTES,
+        };
+        let mut live = Accumulator::with_decode_budget(0, 1);
+        live.capacity = limits;
+        live.ingest_road(1, &initial);
+        let mut saved: BTreeMap<_, _> = live
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        let mut restored =
+            Accumulator::restore_with_capacity(0, 2, limits, |k| Ok(saved.get(k).cloned()))
+                .unwrap();
+        restored.decode_ops_budget = 1;
+        let result = live.ingest_road(2, &finish);
+        assert_eq!(result, restored.ingest_road(2, &finish));
+        assert_eq!(result.decoded.len(), 1);
+        assert_eq!(result.decoded[0].tx_id, pairs[0].0);
+        assert_eq!(result.dropped_capacity, 1);
+        assert!(!live.has_deferred());
+        let changes = live.take_changes();
+        assert_eq!(changes, restored.take_changes());
+        for c in changes {
+            if let Some(v) = c.value {
+                saved.insert(c.key, v);
+            } else {
+                saved.remove(&c.key);
+            }
+        }
+        let mut again =
+            Accumulator::restore_with_capacity(0, 3, limits, |k| Ok(saved.get(k).cloned()))
+                .unwrap();
+        assert_eq!(again.capacity.free_symbol_bytes, ROW_BYTES);
+        let retry = again.ingest_road(3, &finish[1..]);
+        assert_eq!(retry, live.ingest_road(3, &finish[1..]));
+        assert_eq!(retry.decoded[0].tx_id, pairs[1].0);
+        assert_eq!(again.capacity.free_symbol_bytes, 2 * ROW_BYTES);
     }
 
     #[test]
@@ -419,40 +501,111 @@ mod tests {
     }
 
     #[test]
-    fn deferred_gas_is_shared_and_waits_across_restart_without_blocking_fresh_bundles() {
-        let pairs = [pair(1, 10), pair(2, 10), pair(3, 10)];
-        let all: Vec<_> = (0..2)
-            .flat_map(|i| {
-                pairs
-                    .iter()
-                    .map(move |(_, b)| ([i as u8; 32], b[i].as_slice()))
-            })
+    fn oldest_ready_has_priority_over_fresh_and_duplicate_bundles() {
+        let (a_id, a) = pair(1, 10);
+        let (b_id, b) = pair(2, 10);
+        let mut acc = Accumulator::default();
+        let first = acc.ingest_road_with_gas(1, &[([0; 32], &a[0]), ([1; 32], &a[1])], 0);
+        assert!(first.decoded.is_empty());
+        let saved: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|row| (row.key, row.value.unwrap()))
             .collect();
+        let mut acc = Accumulator::restore(0, 2, |k| Ok(saved.get(k).cloned())).unwrap();
+        assert!(acc.ingest_road_with_gas(2, &[], 20_999).decoded.is_empty());
+        let next = acc.ingest_road_with_gas(3, &[([0; 32], &b[0]), ([1; 32], &b[1])], 21_000);
+        assert_eq!(next.decoded.len(), 1);
+        assert_eq!(next.decoded[0].tx_id, a_id);
+        let repeat = acc.ingest_road_with_gas(4, &[([0; 32], &a[0])], 21_000);
+        assert_eq!(repeat.decoded[0].tx_id, b_id);
+        assert!(!acc.has_deferred());
+    }
+
+    #[test]
+    fn lane_turns_survive_restore_and_ignore_sender_chosen_ids() {
+        let mut items = [pair(1, 10), pair(2, 10), pair(3, 10)];
+        items.sort_by_key(|p| p.0);
+        let [(low, a), (mid, b), (high, c)] = items;
+        let mut acc = Accumulator::with_decode_budget(0, 520);
+        // Lane 0 completes the largest ID first and then the smallest.
+        // Lane 1 must get its first turn before lane 0 gets a second.
+        acc.ingest_road(1, &[([1; 32], &c[1]), ([1; 32], &a[1]), ([0; 32], &b[0])]);
+        let mut saved: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|row| (row.key, row.value.unwrap()))
+            .collect();
+        let next = acc.ingest_road(2, &[([0; 32], &c[0]), ([0; 32], &a[0]), ([1; 32], &b[1])]);
+        assert_eq!(next.decoded[0].tx_id, high);
+        for row in acc.take_changes() {
+            if let Some(v) = row.value {
+                saved.insert(row.key, v);
+            } else {
+                saved.remove(&row.key);
+            }
+        }
+        let mut restored = Accumulator::restore(0, 3, |k| Ok(saved.get(k).cloned())).unwrap();
+        restored.decode_ops_budget = 520;
+        assert_eq!(restored.ingest_road(3, &[]).decoded[0].tx_id, mid);
+        assert_eq!(restored.ingest_road(4, &[]).decoded[0].tx_id, low);
+    }
+
+    #[test]
+    fn a_verified_repair_renews_gas_without_resetting_queue_age() {
+        let make = |nonce| {
+            let params = SendParams {
+                variant: Variant::Mds,
+                nonce,
+                expiry: 3,
+                fee_per_byte: 1,
+                gas_limit: 21_000,
+                symbol_len: 128,
+                decode_threshold: 2,
+                symbols_per_lane: 1,
+                lanes: &[[0; 32], [1; 32], [2; 32]],
+                sigma: [4; 32],
+            };
+            build_bundles(&SigningKey::from_bytes(&[1; 32]), &params, &[7; 128]).unwrap()
+        };
+        let mut txs = [make(1), make(2), make(3)];
+        txs.sort_by_key(|(id, _)| *id);
+        let raw: Vec<_> = txs[1..]
+            .iter()
+            .flat_map(|(_, b)| b[..2].iter().map(|b| (b.lane, b.encode())))
+            .collect();
+        let road: Vec<_> = raw.iter().map(|(l, b)| (*l, b.as_slice())).collect();
         let mut live = Accumulator::with_decode_budget(0, 1);
-        assert_eq!(live.ingest_road_with_headroom(1, &all, 0).decoded.len(), 1);
+        let first = live.ingest_road_with_gas(1, &road, 84_000);
+        assert_eq!(first.decoded[0].tx_id, txs[1].0);
         let saved: BTreeMap<_, _> = live
             .take_changes()
             .into_iter()
             .map(|row| (row.key, row.value.unwrap()))
             .collect();
         let mut acc = Accumulator::restore(0, 2, |k| Ok(saved.get(k).cloned())).unwrap();
-        assert!(acc
-            .ingest_road_with_headroom(2, &[], 20_999)
-            .decoded
-            .is_empty());
+        acc.decode_ops_budget = 1;
+        let repair = txs[2].1[2].encode();
+        // A bundle addressed to another lane cannot reserve gas.
+        let wrong = acc.ingest_road_with_gas(2, &[([1; 32], &repair)], 0);
+        assert_eq!(wrong.dropped_invalid, 1);
+        assert!(wrong.decoded.is_empty());
         assert!(acc.take_changes().is_empty());
-        let (fresh_id, fresh) = pair(4, 10);
-        let full =
-            acc.ingest_road_with_headroom(3, &[([0; 32], &fresh[0]), ([1; 32], &fresh[1])], 0);
-        assert_eq!(full.decoded.len(), 1);
-        assert_eq!(full.decoded[0].tx_id, fresh_id);
-        let first = acc.ingest_road_with_headroom(4, &[], 41_999);
-        assert_eq!(first.decoded.len(), 1);
-        assert!(acc.has_deferred());
-        let second = acc.ingest_road_with_headroom(5, &[], 21_000);
-        assert_eq!(second.decoded.len(), 1);
-        assert!(first.decoded[0].tx_id < second.decoded[0].tx_id);
-        assert!(!acc.has_deferred());
+        // On the expiry road a fresh, lower ID and an older repair compete
+        // for one solve. Only the repair has been ready since road 1.
+        let fresh = &txs[0].1;
+        let last = acc.ingest_road_with_gas(
+            3,
+            &[
+                ([0; 32], &fresh[0].encode()),
+                ([1; 32], &fresh[1].encode()),
+                ([2; 32], &repair),
+            ],
+            63_000,
+        );
+        assert_eq!(last.decoded.len(), 1);
+        assert_eq!(last.decoded[0].tx_id, txs[2].0);
+        assert_eq!(last.expired, 3);
     }
 
     #[test]
@@ -683,14 +836,14 @@ mod tests {
             expiry: 50,
             fee_per_byte: 1,
             gas_limit: 21_000,
-            symbol_len: 64,
-            decode_threshold: 260,
+            symbol_len: 320,
+            decode_threshold: 201,
             symbols_per_lane: 2,
             lanes: &lanes,
             sigma: [3; 32],
         };
         let (id, bundles) =
-            build_bundles(&SigningKey::from_bytes(&[2; 32]), &params, &[9; 16_000]).unwrap();
+            build_bundles(&SigningKey::from_bytes(&[2; 32]), &params, &[9; 54_048]).unwrap();
         let raw: Vec<_> = bundles.iter().map(|b| b.encode()).collect();
         let mut acc = Accumulator::new(0);
         let first: Vec<_> = raw[..99]
@@ -714,7 +867,7 @@ mod tests {
             .iter()
             .map(|c| c.value.as_ref().map_or(0, Vec::len))
             .sum();
-        assert!(written < 300, "unexpected write amplification: {written} B");
+        assert!(written < 800, "unexpected write amplification: {written} B");
         for row in delta {
             stored.insert(row.key, row.value.unwrap());
         }

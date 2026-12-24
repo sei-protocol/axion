@@ -11,7 +11,7 @@ use axion_sedna::{Accumulator, LaneKey, Variant};
 use ed25519_dalek::SigningKey;
 
 const TX_COUNT: usize = 250;
-const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024];
+const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
 
 fn lane_keys(count: usize) -> Vec<LaneKey> {
     (0..count)

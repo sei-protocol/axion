@@ -528,11 +528,13 @@ impl Node {
         next: u64,
         expiry: u64,
         gas: u64,
+        payment: crate::mempool::SednaPayment,
     ) -> std::result::Result<(), Refused> {
         if !self.is_member(&self.key) {
             return Err(Refused::NotMember);
         }
-        self.lock_mempool().insert_sedna(raw, next, expiry, gas)
+        self.lock_mempool()
+            .insert_sedna(raw, next, expiry, gas, payment)
     }
 
     /// The next nonce of `sender`, whose nonce is `executed` in the state that

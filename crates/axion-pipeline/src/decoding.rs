@@ -98,57 +98,6 @@ pub(super) fn lane_txs(road: &RoadBlock) -> Vec<(LaneId, usize)> {
     road.blocks.iter().map(lane).collect()
 }
 
-/// Upper bound on deferred gas from declared lane totals. The payload hash
-/// commits to them but does not certify their accuracy. Missing totals leave
-/// no headroom.
-#[cfg(feature = "sedna")]
-pub fn sedna_headroom(limit: u64, blocks: &[axion_p2p::autobahn::Block]) -> u64 {
-    let reserved = blocks.iter().try_fold(0u64, |sum, block| {
-        let p = block.payload.as_ref()?;
-        Some(sum.saturating_add(p.total_gas_wanted?.max(p.total_gas_estimated?)))
-    });
-    limit.saturating_sub(reserved.unwrap_or(u64::MAX))
-}
-
-/// Bound headroom independently of lane estimates. Use the same EIP-2718
-/// parser as axion-evm-tx without recovering senders. Unsupported encodings
-/// (including wide fees) defer older work without changing normal execution.
-#[cfg(feature = "sedna")]
-fn content_headroom(mut gas: u64, block: &Block, lanes: &[(LaneId, usize)]) -> Option<u64> {
-    use alloy_consensus::{Transaction, TxEnvelope};
-    use alloy_eips::eip2718::Decodable2718;
-
-    let mut txs = block.txs.as_slice();
-    for (lane, count) in lanes {
-        let key = sedna_lane_key(lane)?;
-        let (current, rest) = txs.split_at_checked(*count)?;
-        txs = rest;
-        for raw in current {
-            let limit = if axion_sedna::is_sedna_bundle(raw) {
-                // Count every reservation. The accumulator verifies signatures
-                // and with_sedna checks the reconstructed transaction's limit.
-                let bundle = axion_sedna::Bundle::decode(raw).ok()?;
-                if bundle.lane != key {
-                    return None;
-                }
-                bundle.header.pre.gas_limit
-            } else {
-                let mut bytes = raw.as_slice();
-                let tx = TxEnvelope::decode_2718(&mut bytes).ok()?;
-                if !bytes.is_empty() || matches!(tx, TxEnvelope::Eip4844(_)) {
-                    return None;
-                }
-                tx.gas_limit()
-            };
-            gas = gas.checked_sub(limit)?;
-            if gas == 0 {
-                return Some(0);
-            }
-        }
-    }
-    txs.is_empty().then_some(gas)
-}
-
 /// The lane that committed transaction `index` of a road whose [`lane_txs`] are
 /// `lanes`, as `<validator key>@e<epoch it joined>`.
 pub(super) fn lane_of(lanes: &[(LaneId, usize)], mut index: usize) -> String {
@@ -249,6 +198,8 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     mut follower: Follower<E>,
     network: Network,
     #[cfg(feature = "sedna")] accumulator: axion_sedna::Accumulator,
+    #[cfg(feature = "sedna")] ledger: Arc<Rpc<Chain>>,
+    #[cfg(feature = "sedna")] mut applied: tokio::sync::watch::Receiver<u64>,
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
     recoverer: Arc<ThreadPool>,
@@ -256,8 +207,6 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     roads: mpsc::Sender<Result<Fetched>>,
 ) {
     let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
-    #[cfg(feature = "sedna")]
-    let (activation, gas_limit) = (network.sedna_height, network.gas_limit);
     let track_production = network.production_window().is_some();
     let _fetching = Aborting(tokio::spawn(async move {
         loop {
@@ -285,15 +234,6 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                     let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
                     let lanes = lane_txs(&road);
-                    #[cfg(feature = "sedna")]
-                    let lanes = {
-                        let headroom = if activation.is_some_and(|start| index >= start) {
-                            sedna_headroom(gas_limit, &road.blocks)
-                        } else {
-                            0
-                        };
-                        (lanes, headroom)
-                    };
                     let producers = track_production
                         .then(|| producer_keys(&road.road.header.lane_ranges))
                         .transpose()?;
@@ -325,19 +265,45 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                 let queue = roads.clone();
                 #[cfg(feature = "sedna")]
                 let sedna_acc = Arc::clone(&sedna);
+                // A bundle can spend only an applied deposit. Ordinary roads
+                // and deferred solves that were already paid retain lookahead.
+                #[cfg(feature = "sedna")]
+                let ledger = {
+                    if network.sedna_active(block.height)
+                        && block
+                            .txs
+                            .iter()
+                            .any(|raw| axion_sedna::is_sedna_bundle(raw))
+                        && applied
+                            .wait_for(|&next| next >= block.height)
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    Arc::clone(&ledger)
+                };
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     #[cfg(feature = "sedna")]
-                    let (lanes, headroom) = lanes;
-                    #[cfg(feature = "sedna")]
                     let (mut decoded, lanes) = if network.sedna_active(block.height) {
                         let mut lanes = lanes;
-                        let decoded = recoverer.install(|| {
-                            let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
-                            decode_sedna(&network, block, &mut lanes, &mut acc, headroom, &take)
-                        });
+                        let decoded = recoverer
+                            .install(|| {
+                                let mut acc =
+                                    sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
+                                decode_sedna(
+                                    &network,
+                                    block,
+                                    &mut lanes,
+                                    &mut acc,
+                                    ledger.as_ref(),
+                                    &take,
+                                )
+                            })
+                            .map_err(invalid)?;
                         (decoded, lanes)
                     } else {
                         (decode_apart(&recoverer, &network, block, &take), lanes)
@@ -363,12 +329,13 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                     let elapsed = started.elapsed();
                     Metrics::add_nanos(&METRICS.decode_nanos, elapsed);
                     METRICS.observe_stage(Stage::Decode, elapsed);
-                    decoded
+                    Ok::<_, Error>(decoded)
                 });
                 decoded
                     .await
-                    .map(|d| (d, proving, created, received))
                     .map_err(invalid)
+                    .and_then(|r| r)
+                    .map(|d| (d, proving, created, received))
             }
             Err(e) => Err(e),
         };
@@ -390,47 +357,86 @@ pub fn restore_sedna(
     state: &axion_executor::FlatState,
     next: u64,
 ) -> std::result::Result<axion_sedna::Accumulator, String> {
-    use axion_giga::block::SEDNA_STORE;
-    use axion_state_layout::flat;
     network.check_sedna_state(state, next)?;
     if !network.sedna_active(next.saturating_sub(1)) {
-        return Ok(axion_sedna::Accumulator::new(0));
+        return Ok(axion_sedna::Accumulator::new(axion_sedna::MIN_FEE_PER_BYTE));
     }
-    axion_sedna::Accumulator::restore(0, next, |key| {
-        let physical = flat::physical_key(SEDNA_STORE, key).1;
-        let row = state.row(&physical).map_err(|e| e.to_string())?;
-        row.map(|row| {
-            row.1
-                .get(flat::value_header(0).len()..)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| "truncated Sedna row".to_owned())
-        })
-        .transpose()
+    axion_sedna::Accumulator::restore(axion_sedna::MIN_FEE_PER_BYTE, next, |key| {
+        read_sedna_row(state, key)
     })
+}
+
+#[cfg(feature = "sedna")]
+pub(super) fn read_sedna_row(
+    state: &axion_executor::FlatState,
+    key: &[u8],
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    use axion_giga::block::SEDNA_STORE;
+    use axion_state_layout::flat;
+    let physical = flat::physical_key(SEDNA_STORE, key).1;
+    let row = state.row(&physical).map_err(|e| e.to_string())?;
+    row.map(|row| {
+        row.1
+            .get(flat::value_header(0).len()..)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "truncated Sedna row".to_owned())
+    })
+    .transpose()
+}
+
+/// Read fees from an applied parent without holding a chain lock over
+/// signature verification, EVM decoding or elimination.
+#[cfg(feature = "sedna")]
+pub trait SednaLedger {
+    fn read_parent<T>(
+        &self,
+        height: u64,
+        read: impl FnOnce(&axion_executor::FlatState) -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String>;
+}
+
+#[cfg(feature = "sedna")]
+impl SednaLedger for axion_executor::FlatState {
+    fn read_parent<T>(
+        &self,
+        _: u64,
+        read: impl FnOnce(&Self) -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        read(self)
+    }
+}
+
+#[cfg(feature = "sedna")]
+impl SednaLedger for Rpc<Chain> {
+    fn read_parent<T>(
+        &self,
+        height: u64,
+        read: impl FnOnce(&axion_executor::FlatState) -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        let chain = self.chain();
+        if chain.next != height {
+            return Err("Sedna fee ledger is not the applied parent".into());
+        }
+        read(&chain.state)
+    }
 }
 
 /// Keep the accumulator delta with the decoded road through pipelined planning,
 /// sealing and applying. Never publish speculative state through RPC or saves.
-/// Pass [`sedna_headroom`] from the original lane blocks before flattening.
 #[cfg(feature = "sedna")]
 pub fn decode_sedna(
     network: &Network,
-    mut block: Block,
+    block: Block,
     lanes: &mut Vec<(LaneId, usize)>,
     acc: &mut axion_sedna::Accumulator,
-    headroom: u64,
+    ledger: &impl SednaLedger,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
-) -> Decoded {
+) -> std::result::Result<Decoded, String> {
     use axion_state_layout::flat::Write;
     if !network.sedna_active(block.height) {
-        return axion_giga::block::decode_with(network, block, known);
+        return Ok(axion_giga::block::decode_with(network, block, known));
     }
-    let headroom = if headroom > 0 && acc.has_deferred() {
-        headroom.min(content_headroom(network.gas_limit, &block, lanes).unwrap_or(0))
-    } else {
-        headroom
-    };
-    let outcome = resolve_sedna_road(acc, &mut block, lanes, headroom);
+    let (plain, outcome) = resolve_sedna_road(network, block, lanes, acc, ledger, known)?;
     let changes = acc
         .take_changes()
         .into_iter()
@@ -439,72 +445,134 @@ pub fn decode_sedna(
             value: row.value,
         })
         .collect();
-    let gas: Vec<_> = outcome.decoded.iter().map(|tx| tx.gas_limit).collect();
-    axion_giga::block::decode_with(network, block, known).with_sedna(changes, &gas)
+    Ok(plain.with_sedna(
+        network,
+        known,
+        changes,
+        outcome
+            .decoded
+            .into_iter()
+            .map(|tx| (tx.payload, tx.gas_limit)),
+        outcome.fees,
+    ))
 }
 
-/// Partitions `block.txs` into plain EVM transactions and `0x7e`-prefixed
-/// Sedna bundles, ingests the bundles into `acc` in finalized `(lane, pos)`
-/// order, updates `lanes` counts for dropped-tx attribution, and appends newly
-/// reconstructed EVM payloads back into `block.txs` so they flow into Axion's
-/// standard SIP-6 `Cut::order`.
+/// Decode the plain prefix once and use its gas limits to budget every
+/// reconstruction. Keep the resulting suffix separate until its signed
+/// limits can be checked against the recovered EVM transactions.
 #[cfg(feature = "sedna")]
 pub fn resolve_sedna_road(
-    acc: &mut axion_sedna::Accumulator,
-    block: &mut Block,
+    network: &Network,
+    mut block: Block,
     lanes: &mut Vec<(LaneId, usize)>,
-    headroom: u64,
-) -> axion_sedna::RoadOutcome {
-    if !acc.has_deferred()
-        && !block
-            .txs
-            .iter()
-            .any(|raw| axion_sedna::is_sedna_bundle(raw))
-    {
-        return axion_sedna::RoadOutcome {
-            expired: acc.prune_expired(block.height),
+    acc: &mut axion_sedna::Accumulator,
+    ledger: &impl SednaLedger,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+) -> std::result::Result<(Decoded, axion_sedna::RoadOutcome), String> {
+    let height = block.height;
+    let has_bundles = block
+        .txs
+        .iter()
+        .any(|raw| axion_sedna::is_sedna_bundle(raw));
+    if !has_bundles && !acc.has_deferred() {
+        let outcome = axion_sedna::RoadOutcome {
+            expired: acc.prune_expired(height),
             ..Default::default()
         };
+        return Ok((
+            axion_giga::block::decode_with(network, block, known),
+            outcome,
+        ));
     }
 
-    // Each verified lane header owns exactly its original range. A missing
-    // header or a short range must never transfer a bundle to another lane.
-    let mut txs = block.txs.iter();
     let mut bundles = Vec::new();
     let mut invalid = 0;
-    for (lane, count) in lanes.iter_mut() {
-        let key = sedna_lane_key(lane);
-        for raw in txs.by_ref().take(std::mem::take(count)) {
-            if !axion_sedna::is_sedna_bundle(raw) {
-                *count += 1;
-            } else if let Some(key) = key {
-                bundles.push((key, raw.as_slice()));
-            } else {
-                invalid += 1;
+    if has_bundles {
+        // Drain each original range separately so missing headers or short
+        // ranges cannot attribute a bundle to the next validator.
+        let mut txs = std::mem::take(&mut block.txs).into_iter();
+        block.txs.reserve(txs.len());
+        for (lane, count) in lanes.iter_mut() {
+            let key = sedna_lane_key(lane);
+            for raw in txs.by_ref().take(std::mem::take(count)) {
+                if !axion_sedna::is_sedna_bundle(&raw) {
+                    *count += 1;
+                    block.txs.push(raw);
+                } else if let Some(key) = key {
+                    bundles.push((key, raw));
+                } else {
+                    invalid += 1;
+                }
             }
         }
-    }
-    let mut unmapped_plain = 0;
-    for raw in txs {
-        if axion_sedna::is_sedna_bundle(raw) {
-            invalid += 1;
-        } else {
-            unmapped_plain += 1;
+        let mapped = block.txs.len();
+        for raw in txs {
+            if axion_sedna::is_sedna_bundle(&raw) {
+                invalid += 1;
+            } else {
+                block.txs.push(raw);
+            }
+        }
+        if block.txs.len() > mapped {
+            lanes.push((LaneId::default(), block.txs.len() - mapped));
         }
     }
-    if unmapped_plain > 0 {
-        lanes.push((LaneId::default(), unmapped_plain));
+
+    let plain = axion_giga::block::decode_with(network, block, known);
+    // Phase 1 requires an inactive SIP-5 registry. PQ builds decode those
+    // envelopes before refusing them, classical builds drop them up front.
+    // Dropped inputs cannot execute and need no gas reservation.
+    let mut after_plain = network.gas_limit;
+    for tx in plain.txs() {
+        if matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
+            after_plain = after_plain.saturating_sub(tx.gas_limit());
+        }
     }
-    let mut outcome = acc.ingest_road_with_headroom(block.height, &bundles, headroom);
+    let refs: Vec<_> = bundles
+        .iter()
+        .map(|(key, raw)| (*key, raw.as_slice()))
+        .collect();
+    let mut fees = std::collections::BTreeMap::new();
+    let mut balances = std::collections::BTreeMap::new();
+    let base_fee = if refs.is_empty() {
+        0
+    } else {
+        ledger.read_parent(height, |state| {
+            let schedule = axion_giga::block::scheduled_base_fees(state.view())
+                .map_err(|e| format!("Sedna base fee read failed: {e:?}"))?;
+            Ok(schedule[1].saturating_to::<u128>())
+        })?
+    };
+    // Order matters if several copies compete for one deposit. Charge even
+    // duplicate, late (closed but unexpired) and capacity-dropped bundles.
+    let mut outcome = acc.ingest_paid_road(height, &refs, after_plain, |bundle| {
+        use std::collections::btree_map::Entry;
+        let Some(fee) = bundle.fee(base_fee) else {
+            return Ok(false);
+        };
+        let payer = axion_sedna::fee_address(network.evm.chain_id, &bundle.tx_id);
+        let balance = match balances.entry(payer) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(ledger.read_parent(height, |state| {
+                state
+                    .balance(&payer)
+                    .map(|b| b.saturating_to::<u128>())
+                    .map_err(|e| e.to_string())
+            })?),
+        };
+        let Some(left) = balance.checked_sub(fee) else {
+            return Ok(false);
+        };
+        *balance = left;
+        *fees.entry(payer).or_insert(0u128) += fee;
+        Ok(true)
+    })?;
+    outcome.fees = fees;
     outcome.dropped_invalid += invalid;
-    block.txs.retain(|raw| !axion_sedna::is_sedna_bundle(raw));
-    block
-        .txs
-        .extend(outcome.decoded.iter().map(|tx| tx.payload.clone()));
     if !outcome.decoded.is_empty() {
         lanes.push((LaneId::default(), outcome.decoded.len()));
     }
-    outcome
+    Ok((plain, outcome))
 }
 
 #[cfg(feature = "sedna")]

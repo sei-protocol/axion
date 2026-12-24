@@ -2,8 +2,8 @@
 //! (Theorems 3–5) and adversarial early-decode probability (Lemma 7).
 
 use crate::bundle::{
-    BUNDLE_HEADER_OVERHEAD, MAX_BUNDLE_LEN, MAX_DECODE_OVERHEAD, MAX_PAYLOAD_LEN,
-    MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+    fits_decode_budget, BUNDLE_HEADER_OVERHEAD, MAX_BUNDLE_LEN, MAX_DECODE_OVERHEAD,
+    MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
 use crate::codec::{self, Variant, MDS_SYMBOLS};
 
@@ -154,7 +154,10 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
         let share_bytes = msg_len.div_ceil(k).max(usize::from(MIN_SYMBOL_LEN));
         // Padding can make several candidate k values describe the same
         // symbol size. Use the source count the wire codec will actually see.
-        if share_bytes > u16::MAX as usize || msg_len.div_ceil(share_bytes) != k {
+        if share_bytes > u16::MAX as usize
+            || msg_len.div_ceil(share_bytes) != k
+            || !fits_decode_budget(k, share_bytes, k)
+        {
             continue;
         }
         let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + share_bytes;
@@ -222,7 +225,10 @@ pub fn plan_rateless(
         };
         // Apply the overhead to message bytes before rounding to symbols.
         let k_req = ((1.0 + epsilon) * msg_len as f64 / sym_len as f64).ceil() as usize;
-        if k_req > MDS_SYMBOLS || k_req > k_src + MAX_DECODE_OVERHEAD {
+        if k_req > MDS_SYMBOLS
+            || k_req > k_src + MAX_DECODE_OVERHEAD
+            || !fits_decode_budget(k_src, sym_len, k_req)
+        {
             continue;
         }
         for s in 1..=k_req.min(MAX_SYMBOLS_PER_BUNDLE) {
@@ -264,7 +270,7 @@ mod tests {
 
     use super::*;
 
-    const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024];
+    const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
 
     #[test]
     fn tiny_mds_payload_round_trips_with_minimum_symbol_padding() {
@@ -382,6 +388,22 @@ mod tests {
         assert!(plan_rateless(40, 13, 1e-6, 1e-7, 1.0, 100 * 128 - SIGMA_LEN, &[128]).is_none());
         assert!(plan_mds(1, 0, 1e-6, 65536).is_none());
         assert!(plan_mds(40, 13, 1e-6, MAX_PAYLOAD_LEN as usize + 1).is_none());
+    }
+
+    #[test]
+    fn expensive_plans_require_wider_symbols() {
+        let payload = MAX_PAYLOAD_LEN as usize;
+        // The source count fits in the MDS prefix at 1024 bytes but the
+        // worst-case solve exceeds the entry limit.
+        assert!(plan_rateless(40, 13, 1e-6, 1e-7, 0.05, payload, &[1024]).is_none());
+        let plan = plan_rateless(40, 13, 1e-6, 1e-7, 0.05, payload, &[1024, 2048]).unwrap();
+        assert_eq!(plan.symbol_len, 2048);
+        let mds = plan_mds(255, 0, 1e-6, payload).unwrap();
+        assert!(fits_decode_budget(
+            mds.threshold,
+            mds.share_bytes,
+            mds.threshold
+        ));
     }
 
     #[test]

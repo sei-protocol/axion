@@ -2,7 +2,7 @@
 
 use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
 
-const MAX_REPAIR_ROWS: usize = 16;
+pub(crate) const MAX_REPAIR_ROWS: usize = 16;
 
 /// Phase 1 consensus limits. Closed IDs count until their inclusive expiry
 /// because removing them sooner would allow the same payload to execute twice.
@@ -20,8 +20,7 @@ use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
 
 /// Per-road elimination budget in GF(256) elements, including both the
-/// coefficient matrix and the symbol bytes. A single larger solve may run
-/// alone to ensure progress. Its size is bounded by the wire limits.
+/// coefficient matrix and symbol bytes. Each admitted solve fits in 1/8.
 pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
 
 /// One transaction payload reconstructed and commitment-verified at `height`.
@@ -41,6 +40,8 @@ pub struct RoadOutcome {
     pub decoded: Vec<DecodedPayload>,
     /// Finalized bundles that failed decoding or `Ver = 1` and were dropped.
     pub dropped_invalid: usize,
+    /// Per-deposit charges issued by the stateful pipeline in finalized order.
+    pub fees: BTreeMap<[u8; 20], u128>,
     /// Verified bundles whose new rows did not fit. No partial entry is saved.
     pub dropped_capacity: usize,
     /// Verified finalized bundles processed (charged bandwidth fees in full spec).
@@ -71,8 +72,11 @@ enum EntryState {
     Closed,
 }
 
+// Finalized height, completion number on this lane, original road position.
+type Ready = (u64, u32, u32);
+
 struct Entry {
-    ready_since: Option<u64>,
+    ready_since: Option<Ready>,
     state: EntryState,
 }
 
@@ -119,8 +123,8 @@ impl Capacity {
 pub struct Accumulator {
     entries: HashMap<[u8; 32], Entry>,
     capacity: Capacity,
-    /// Ready in (first ready road, tx_id) order, including deferred work.
-    deferred: BTreeSet<(u64, [u8; 32])>,
+    /// Oldest road first, then round-robin by completing lane.
+    deferred: BTreeSet<(Ready, [u8; 32])>,
     min_fee_per_byte: u64,
     decode_ops_budget: u64,
     // Append in consensus order, rewriting only new and expired pages.
@@ -181,27 +185,34 @@ impl Accumulator {
     /// road block, matching `sei-chain` / `specs#71` so a single Byzantine lane
     /// proposer cannot halt finality.
     pub fn ingest_road(&mut self, height: u64, bundles: &[(LaneKey, &[u8])]) -> RoadOutcome {
-        self.ingest_road_with_headroom(height, bundles, u64::MAX)
+        self.ingest_road_with_gas(height, bundles, u64::MAX)
     }
 
-    /// Deferred IDs have no gas reservation in the current road. Only select
-    /// them when the finalized lane payloads have left enough gas unused.
-    pub fn ingest_road_with_headroom(
+    // The codec and replay harnesses have no ledger.
+    fn ingest_road_with_gas(
         &mut self,
         height: u64,
         bundles: &[(LaneKey, &[u8])],
-        mut deferred_gas: u64,
+        after_plain: u64,
     ) -> RoadOutcome {
-        self.dirty.clear();
-        self.dirty_symbols.clear();
-        self.deleted_slots.clear();
-        self.pages.clear();
-        let mut outcome = RoadOutcome::default();
+        self.ingest_paid_road(height, bundles, after_plain, |_| Ok(true))
+            .expect("infallible local fee check")
+    }
 
+    /// Authorize in finalized order before touching the accumulator. A read
+    /// failure aborts the whole transition. Invalid or unpaid bundles have
+    /// no effect on gas, priority, or retained state.
+    pub fn ingest_paid_road(
+        &mut self,
+        height: u64,
+        bundles: &[(LaneKey, &[u8])],
+        mut gas: u64,
+        mut pay: impl FnMut(&Bundle) -> Result<bool, String>,
+    ) -> Result<RoadOutcome, String> {
         // Verify bundles in parallel while preserving exact `(lane, position)`
         // order for deterministic per-`(txID, j)` deduplication below.
         let min_fee = self.min_fee_per_byte;
-        let verified: Vec<Option<(usize, Bundle)>> = bundles
+        let mut verified: Vec<Option<(usize, Bundle)>> = bundles
             .par_iter()
             .map(|&(lane, raw)| {
                 let b = Bundle::decode(raw).ok()?;
@@ -211,7 +222,25 @@ impl Accumulator {
             })
             .collect();
 
-        for item in verified {
+        for item in &mut verified {
+            if let Some((_, bundle)) = item {
+                if !pay(bundle)? {
+                    *item = None;
+                }
+            }
+        }
+        self.dirty.clear();
+        self.dirty_symbols.clear();
+        self.deleted_slots.clear();
+        self.pages.clear();
+        let mut outcome = RoadOutcome::default();
+        let mut turns = BTreeMap::<LaneKey, u32>::new();
+        // When durable storage is full, lend a bounded amount of this road's
+        // already verified input to solves for existing, incomplete IDs.
+        // These rows never enter the checkpoint or its byte accounting.
+        let mut finishing = BTreeMap::new();
+        let mut scratch_left = bundle::MAX_BUNDLE_LEN;
+        for (position, item) in verified.into_iter().enumerate() {
             let Some((raw_len, b)) = item else {
                 outcome.dropped_invalid += 1;
                 continue;
@@ -219,11 +248,12 @@ impl Accumulator {
 
             outcome.verified_bundles += 1;
             outcome.verified_bytes += raw_len;
-
-            // TODO(sedna-fees): Aggregate `b.header.pre.fee_per_byte * raw_len`
-            // per sender into a pre-execution debit map and deduct once per unique
-            // sender from FlatKV before EVM execution (even for duplicates or
-            // late bundles after `Closed`, per paper §4–5).
+            let mut priority = || {
+                let turn = turns.entry(b.lane).or_default();
+                let key = (height, *turn, position as u32);
+                *turn += 1;
+                key
+            };
 
             // In finalized order, charge only the distinct rows we will
             // actually store. A header cannot reserve space for future symbols.
@@ -250,8 +280,23 @@ impl Accumulator {
             if incoming.is_empty() {
                 continue;
             }
-            if !self.capacity.charge(incoming.len() * row_bytes(&pre)) {
+            if finishing.contains_key(&b.tx_id) {
+                // Keep only the first finishing bundle in finalized order.
                 outcome.dropped_capacity += 1;
+                continue;
+            }
+            if !self.capacity.charge(incoming.len() * row_bytes(&pre)) {
+                let can_finish = matches!(&slot, hash_map::Entry::Occupied(s)
+                    if s.get().ready_since.is_none())
+                    && existing + incoming.len() >= usize::from(pre.decode_threshold);
+                if can_finish && raw_len <= scratch_left {
+                    scratch_left -= raw_len;
+                    let ready = priority();
+                    finishing.insert(b.tx_id, (ready, incoming));
+                    self.deferred.insert((ready, b.tx_id));
+                } else {
+                    outcome.dropped_capacity += 1;
+                }
                 continue;
             }
             let entry = slot.or_insert_with(|| {
@@ -284,38 +329,44 @@ impl Accumulator {
             }
             self.dirty.insert(b.tx_id);
             if entry.ready_since.is_none() && symbols.len() >= usize::from(pre.decode_threshold) {
-                entry.ready_since = Some(height);
-                self.deferred.insert((height, b.tx_id));
+                let ready = priority();
+                entry.ready_since = Some(ready);
+                self.deferred.insert((ready, b.tx_id));
             }
         }
 
-        // Serve older work first if it fits. Fresh candidates already have
-        // a lane reservation. A full road can skip the entire backlog.
+        // Count actual candidates, never proposer totals, duplicates, or
+        // incomplete bundles. Repairs do not reset readiness.
         let mut budgeted = Vec::new();
         let mut left = self.decode_ops_budget;
-        let start = if deferred_gas == 0 { height } else { 0 };
-        for &(since, tx_id) in self.deferred.range((start, [0; 32])..) {
+        for &(_, tx_id) in &self.deferred {
+            if gas == 0 || left == 0 {
+                break;
+            }
             let entry = self.entries.get(&tx_id).expect("ready entry");
             let EntryState::Pending { pre, symbols, .. } = &entry.state else {
                 unreachable!("only pending entries are queued");
             };
-            if since < height {
-                let Some(gas) = deferred_gas.checked_sub(pre.gas_limit) else {
-                    continue;
-                };
-                deferred_gas = gas;
-            }
-            let width = usize::from(pre.symbol_len);
-            let k = (SIGMA_LEN + pre.payload_len as usize).div_ceil(width) as u64;
-            // Each pivot updates at most 'rows' rows of [A | B].
-            let ops = k * symbols.len() as u64 * (k + width as u64);
-            if !budgeted.is_empty() && ops > left {
+            let Some(remaining) = gas.checked_sub(pre.gas_limit) else {
+                continue;
+            };
+            let rows = symbols.len() + finishing.get(&tx_id).map_or(0, |(_, rows)| rows.len());
+            let ops = pre.decode_ops(rows);
+            // Only deliberately tiny test budgets allow an oversized first solve.
+            if ops > left && !budgeted.is_empty() {
                 break;
             }
+            gas = remaining;
             left = left.saturating_sub(ops);
             budgeted.push(tx_id);
         }
+        for (&tx_id, (ready, _)) in &finishing {
+            self.deferred.remove(&(*ready, tx_id));
+        }
         for &tx_id in &budgeted {
+            if finishing.contains_key(&tx_id) {
+                continue;
+            }
             let entry = self.entries.get_mut(&tx_id).expect("ready entry");
             let since = entry.ready_since.take().expect("queued entry");
             self.deferred.remove(&(since, tx_id));
@@ -344,8 +395,12 @@ impl Accumulator {
                     return None;
                 };
                 let msg_len = SIGMA_LEN + pre.payload_len as usize;
-                let pairs: Vec<(u32, &[u8])> =
+                let mut pairs: Vec<(u32, &[u8])> =
                     symbols.iter().map(|(&j, y)| (j, y.as_slice())).collect();
+                if let Some((_, extra)) = finishing.get(&tx_id) {
+                    pairs.extend(extra.iter().map(|(j, y)| (*j, y.as_slice())));
+                    pairs.sort_unstable_by_key(|&(j, _)| j);
+                }
                 let res = match codec::decode(
                     pre.variant,
                     msg_len,
@@ -388,6 +443,9 @@ impl Accumulator {
                 // Keep existing rows charged until the ID closes or expires.
                 DecodeOutcome::Underdetermined => continue,
             }
+            if finishing.remove(&tx_id).is_some() {
+                self.dirty.insert(tx_id);
+            }
             self.capacity.free_symbol_bytes += entry.retained_bytes();
             if let EntryState::Pending {
                 persisted_slots, ..
@@ -400,6 +458,8 @@ impl Accumulator {
             entry.state = EntryState::Closed;
         }
 
+        // Unscheduled or rank-deficient attempts leave the original rows intact.
+        outcome.dropped_capacity += finishing.len();
         // Prune expired entries at the end of `height`.
         outcome.expired = self.prune_expired(height);
 
@@ -423,7 +483,7 @@ impl Accumulator {
             }
         }
 
-        outcome
+        Ok(outcome)
     }
 
     /// Prune even on roads without bundles, recording deletions for the next save.
@@ -555,7 +615,7 @@ mod tests {
         let mut acc = Accumulator::with_decode_budget(0, 1);
         let r1 = acc.ingest_road(1, &refs);
         assert_eq!(r1.decoded.len(), 1);
-        assert_eq!(r1.decoded[0].tx_id, id_a.min(id_b));
+        assert_eq!(r1.decoded[0].tx_id, id_a);
         assert!(acc.has_deferred());
 
         let rows: BTreeMap<_, _> = acc
@@ -569,7 +629,7 @@ mod tests {
         // Next road with zero new bundles decodes the deferred transaction.
         let r2 = acc.ingest_road(2, &[]);
         assert_eq!(r2.decoded.len(), 1);
-        assert_eq!(r2.decoded[0].tx_id, id_a.max(id_b));
+        assert_eq!(r2.decoded[0].tx_id, id_b);
         assert!(!acc.has_deferred());
         let updates = acc.take_changes();
         assert_eq!(updates.len(), 7); // 1 closed metadata row + 6 deleted symbol rows.

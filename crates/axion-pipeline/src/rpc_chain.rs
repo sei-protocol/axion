@@ -215,18 +215,36 @@ impl axion_rpc::Chain for Chain {
         bundle
             .verify_crypto()
             .map_err(|e| format!("invalid bundle signature: {e}"))?;
-        // TODO(sedna-fees): Check sender EVM balance >= fee_per_byte * raw.len()
-        // and a network min_fee_per_byte floor here once real fee accounting lands.
         let pre = bundle.header.pre;
         if pre.gas_limit > self.max_tx_gas() {
             return Err("Sedna gas reservation exceeds transaction limit".into());
         }
         let lane = validator.sedna_lane_id();
         bundle
-            .check_accounting(Some(lane), self.next, 0)
+            .check_accounting(Some(lane), self.next, axion_sedna::MIN_FEE_PER_BYTE)
             .map_err(|e| format!("bundle rejected: {e}"))?;
+        let scheduled = axion_giga::block::scheduled_base_fees(self.state.view())
+            .map_err(|e| format!("Sedna fee schedule unavailable: {e:?}"))?;
+        let base_fee = axion_giga::block::admission_base_fee(&scheduled).saturating_to::<u128>();
+        let fee = bundle
+            .fee(base_fee)
+            .ok_or("Sedna bid is below the resource fee floor")?;
+        let payer = axion_sedna::fee_address(self.network.evm.chain_id, &bundle.tx_id);
+        let balance = self
+            .state
+            .balance(&payer)
+            .map_err(|e| e.to_string())?
+            .saturating_to::<u128>();
+        if balance < fee {
+            return Err("insufficient Sedna deposit".into());
+        }
+        let payment = axion_validator::mempool::SednaPayment {
+            payer,
+            fee,
+            balance,
+        };
         validator
-            .submit_sedna(raw, self.next, pre.expiry, pre.gas_limit)
+            .submit_sedna(raw, self.next, pre.expiry, pre.gas_limit, payment)
             .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
         Ok(bundle.tx_id)
     }

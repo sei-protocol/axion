@@ -45,7 +45,7 @@ type Roads = mpsc::Receiver<Result<Fetched>>;
 
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
-async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
+async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
     let (network_id, epoch) = {
         let chain = rpc.chain();
         let network_id = chain.network.evm.chain_id.to_string().into_bytes();
@@ -109,13 +109,18 @@ async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 
             )
         };
         #[cfg(feature = "sedna")]
-        let accumulator = crate::decoding::restore_sedna(&network, &rpc.chain().state, next)
-            .map_err(Halt::Fatal)?;
+        let accumulator = restore_applied_sedna(rpc, next).await?;
+        #[cfg(feature = "sedna")]
+        let (applied_tx, applied_rx) = tokio::sync::watch::channel(next);
         let decoding = decode_roads(
             follower,
             network,
             #[cfg(feature = "sedna")]
             accumulator,
+            #[cfg(feature = "sedna")]
+            Arc::clone(rpc),
+            #[cfg(feature = "sedna")]
+            applied_rx,
             every,
             senders,
             recoverer,
@@ -123,7 +128,15 @@ async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 
             roads_tx,
         );
         let _decoding = Aborting(tokio::spawn(decoding));
-        follow(rpc, &mut roads, &mut rx, next).await
+        follow(
+            rpc,
+            &mut roads,
+            &mut rx,
+            next,
+            #[cfg(feature = "sedna")]
+            applied_tx,
+        )
+        .await
     }
     .await;
     app_qcs.abort();
@@ -133,6 +146,78 @@ async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 
         Ok(never) => match never {},
         Err(h) => h,
     }
+}
+
+/// Pin the logical head across short reads. The last saved state can lag
+/// execution, and cloning FlatState would copy every unsaved EVM row.
+#[cfg(feature = "sedna")]
+struct SednaHead<'a> {
+    rpc: &'a Rpc<Chain>,
+    next: u64,
+    tip: axion_giga::block::Tip,
+}
+
+#[cfg(feature = "sedna")]
+impl SednaHead<'_> {
+    fn lock(&self) -> std::result::Result<std::sync::RwLockReadGuard<'_, Chain>, String> {
+        let chain = self.rpc.chain();
+        if (chain.next, chain.tip) != (self.next, self.tip) {
+            return Err("applied head changed during Sedna recovery".into());
+        }
+        Ok(chain)
+    }
+
+    fn rows(&self) -> impl FnMut(&[u8]) -> std::result::Result<Option<Vec<u8>>, String> + '_ {
+        let mut batch = None;
+        let (mut reads, mut bytes) = (0, 0);
+        move |key| {
+            let chain = match &batch {
+                Some(chain) => chain,
+                None => batch.insert(self.lock()?),
+            };
+            let row = crate::decoding::read_sedna_row(&chain.state, key)?;
+            reads += 1;
+            bytes += row.as_ref().map_or(0, Vec::len);
+            if reads >= 64 || bytes >= 1 << 20 {
+                batch = None;
+                (reads, bytes) = (0, 0);
+            }
+            Ok(row)
+        }
+    }
+}
+
+#[cfg(feature = "sedna")]
+async fn restore_applied_sedna(
+    rpc: &Arc<Rpc<Chain>>,
+    next: u64,
+) -> std::result::Result<axion_sedna::Accumulator, Halt> {
+    use axion_sedna::{Accumulator, MIN_FEE_PER_BYTE};
+
+    let tip = rpc.chain().tip;
+    let reader = Arc::clone(rpc);
+    let acc = tokio::task::spawn_blocking(move || {
+        let head = SednaHead {
+            rpc: &reader,
+            next,
+            tip,
+        };
+        {
+            let chain = head.lock()?;
+            chain.network.check_sedna_state(&chain.state, next)?;
+            if !chain.network.sedna_active(next.saturating_sub(1)) {
+                return Ok(Accumulator::new(MIN_FEE_PER_BYTE));
+            }
+        }
+        let rows = head.rows();
+        Accumulator::restore(MIN_FEE_PER_BYTE, next, rows)
+    })
+    .await
+    .map_err(|e| Halt::Fatal(format!("Sedna recovery worker failed: {e}")))?
+    .map_err(Halt::Fatal)?;
+    // Recheck after the worker releases its final batch.
+    drop(SednaHead { rpc, next, tip }.lock().map_err(Halt::Fatal)?);
+    Ok(acc)
 }
 
 async fn read_certificates(
@@ -170,6 +255,7 @@ async fn follow(
     roads: &mut Roads,
     certificates: &mut Certificates,
     next: u64,
+    #[cfg(feature = "sedna")] applied: tokio::sync::watch::Sender<u64>,
 ) -> std::result::Result<std::convert::Infallible, Halt> {
     let (mut logged, mut logged_road) = (Instant::now(), next);
     // The road executed ahead on the state the last one left, and the
@@ -233,6 +319,8 @@ async fn follow(
             if let Err(halt) = chain.apply_road(hashed) {
                 break 'apply Some(halt);
             }
+            #[cfg(feature = "sedna")]
+            applied.send_replace(chain.next);
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             if let Some((height, created, received)) = executing.pop_front() {
                 METRICS
@@ -372,6 +460,80 @@ async fn schedule_save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
     Ok(())
 }
 
+#[cfg(all(test, feature = "sedna"))]
+#[test]
+fn sedna_releases_each_batch_and_refuses_a_replaced_head() {
+    let rpc = Rpc::new(crate::tests::chain());
+    let tip = rpc.chain().tip;
+    let head = SednaHead {
+        rpc: &rpc,
+        next: 9,
+        tip,
+    };
+    let mut read = head.rows();
+    for _ in 0..64 {
+        assert!(read(b"missing").unwrap().is_none());
+    }
+    // The reader is still live. A writer must be able to acquire the lock
+    // now, and changing only the hash must invalidate the next batch.
+    let writer = Arc::clone(&rpc);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        writer.chain_mut().tip.app_hash[0] ^= 1;
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
+    assert!(read(b"missing").unwrap_err().contains("head changed"));
+}
+
+#[cfg(all(test, feature = "sedna"))]
+#[tokio::test]
+async fn sedna_loads_unsaved_activation_and_reads_the_index_off_the_runtime() {
+    use axion_executor::{Row, Rows, StateReadError};
+    use axion_giga::block::{SEDNA_ACTIVATION, SEDNA_STORE};
+    use axion_state_layout::flat::Write;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+
+    struct Reads(thread::ThreadId, AtomicUsize);
+    impl Rows for Reads {
+        fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+            if key.starts_with(b"sedna/index/") {
+                assert_ne!(thread::current().id(), self.0);
+                self.1.fetch_add(1, Relaxed);
+            }
+            Ok(None)
+        }
+        fn prefixed(&self, _: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+            Ok(Vec::new())
+        }
+    }
+    let mut chain = crate::tests::chain();
+    chain.network.sedna_height = Some(8);
+    let reads = Arc::new(Reads(thread::current().id(), AtomicUsize::new(0)));
+    chain.state.rebase(reads.clone());
+    chain
+        .state
+        .apply_store(
+            SEDNA_STORE,
+            8,
+            &[Write {
+                key: SEDNA_ACTIVATION.to_vec(),
+                value: Some(8u64.to_be_bytes().to_vec()),
+            }],
+        )
+        .unwrap();
+    let rpc = Rpc::new(chain);
+    let restored = restore_applied_sedna(&rpc, 9).await.unwrap();
+    assert_eq!(restored.pending_count(), 0);
+    assert!(reads.1.load(Relaxed) > 64);
+    assert!(matches!(
+        restore_applied_sedna(&rpc, 10).await,
+        Err(Halt::Fatal(_))
+    ));
+}
+
 #[tokio::test]
 async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_qc() {
     let dir = tempfile::tempdir().unwrap();
@@ -400,7 +562,14 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     let rpc = Rpc::new(chain);
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        follow(&rpc, &mut roads, &mut certificates, 9),
+        follow(
+            &rpc,
+            &mut roads,
+            &mut certificates,
+            9,
+            #[cfg(feature = "sedna")]
+            tokio::sync::watch::channel(9).0,
+        ),
     )
     .await
     .unwrap();
@@ -608,7 +777,7 @@ pub async fn connect_secret(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHa
 }
 
 pub async fn follow_peers(
-    rpc: &Rpc<Chain>,
+    rpc: &Arc<Rpc<Chain>>,
     peers: &[Peer],
     seed: &[u8; 32],
     data: Option<&Path>,

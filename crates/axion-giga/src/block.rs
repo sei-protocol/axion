@@ -28,6 +28,9 @@ use crate::cursor::{
 };
 use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
 
+#[cfg(feature = "sedna")]
+mod sedna;
+
 /// The balance an account with no state reads as on giga-testnet-0, which
 /// started without `evm_alloc`.
 pub fn missing_account_balance() -> U256 {
@@ -201,40 +204,57 @@ pub struct Decoded {
     txs: DecodedTxs,
     producers: Option<Vec<[u8; 32]>>,
     #[cfg(feature = "sedna")]
-    sedna: Option<Vec<Write>>,
+    sedna: Option<sedna::Road>,
 }
 
 impl Decoded {
     /// Each reconstructed envelope occupies a position at the end of the
     /// compacted block. Check its signed reservation after normal EVM decoding
     /// so sender recovery runs once and receipt positions stay aligned.
+    /// Fees cover the funded bundles in this road even if none reconstruct.
     #[cfg(feature = "sedna")]
-    pub fn with_sedna(mut self, changes: Vec<Write>, gas_limits: &[u64]) -> Self {
-        self.sedna = Some(changes);
-        if gas_limits.is_empty() {
+    pub fn with_sedna(
+        mut self,
+        network: &Network,
+        known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+        changes: Vec<Write>,
+        payloads: impl Iterator<Item = (Vec<u8>, u64)>,
+        fees: std::collections::BTreeMap<[u8; 20], u128>,
+    ) -> Self {
+        self.sedna = Some(sedna::Road { changes, fees });
+        let first = self.block.txs.len();
+        let mut limits = Vec::new();
+        for (raw, limit) in payloads {
+            self.block.txs.push(raw);
+            limits.push(limit);
+        }
+        if limits.is_empty() {
             return self;
         }
-        let first = self.block.txs.len() - gas_limits.len();
-        let mut refused = Vec::new();
-        let mut dropped = self.txs.dropped.iter().map(|d| d.index).peekable();
-        let mut positions = (0..self.block.txs.len()).filter(|i| dropped.next_if_eq(i).is_none());
-        self.txs.txs.retain(|tx| {
-            let index = positions
-                .next()
-                .expect("one position per decoded transaction");
-            if index < first || tx.gas_limit() <= gas_limits[index - first] {
-                return true;
+        let suffix = decode_block_with(&self.block.txs[first..], &network.evm, Path::Follow, known);
+        let mut dropped = suffix.dropped.into_iter().peekable();
+        let mut txs = suffix.txs.into_iter();
+        for (offset, limit) in limits.into_iter().enumerate() {
+            let index = first + offset;
+            if let Some(mut bad) = dropped.next_if(|d| d.index == offset) {
+                bad.index = index;
+                self.txs.dropped.push(bad);
+                continue;
             }
-            refused.push(Dropped {
-                index,
-                tx_hash: Some(tx.hash),
-                reason: axion_executor::InvalidTx::Ethereum("exceeds Sedna gas reservation".into()),
-            });
-            false
-        });
-        if !refused.is_empty() {
-            self.txs.dropped.extend(refused);
-            self.txs.dropped.sort_unstable_by_key(|d| d.index);
+            let tx = txs
+                .next()
+                .expect("one result per reconstructed transaction");
+            if tx.gas_limit() <= limit {
+                self.txs.txs.push(tx);
+            } else {
+                self.txs.dropped.push(Dropped {
+                    index,
+                    tx_hash: Some(tx.hash),
+                    reason: axion_executor::InvalidTx::Ethereum(
+                        "exceeds Sedna gas reservation".into(),
+                    ),
+                });
+            }
         }
         self
     }
@@ -370,17 +390,17 @@ fn plan_on(
     }
     #[cfg(feature = "sedna")]
     let sedna = {
-        let mut rows = sedna.unwrap_or_default();
+        let mut road = sedna.unwrap_or_default();
         if resolved {
             axion_executor::require_classical_state(state).map_err(ExecuteError::Invalid)?;
             if network.sedna_height == Some(block.height) {
-                rows.push(Write {
+                road.changes.push(Write {
                     key: SEDNA_ACTIVATION.to_vec(),
                     value: Some(block.height.to_be_bytes().to_vec()),
                 });
             }
         }
-        rows
+        road
     };
     // A programmatically assembled network need not have gone through
     // genesis validation. Check its actual schedule before executing a road.
@@ -418,6 +438,14 @@ fn plan_on(
         } else {
             network.natives()
         };
+    #[cfg(feature = "sedna")]
+    let charged = sedna::Charge::new(natives, state, &sedna.fees)?;
+    #[cfg(feature = "sedna")]
+    let natives: &dyn Natives = if sedna.fees.is_empty() {
+        natives
+    } else {
+        &charged
+    };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
     let (planned, removed) = plan_cut(
         engine,
@@ -445,7 +473,7 @@ fn plan_on(
                     (CURSOR_STORE, &misc),
                     (EPOCH_STORE, &epochs),
                     #[cfg(feature = "sedna")]
-                    (SEDNA_STORE, &sedna),
+                    (SEDNA_STORE, &sedna.changes),
                 ],
             )
         })

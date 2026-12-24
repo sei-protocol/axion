@@ -141,8 +141,23 @@ impl Checker {
         }
     }
 
-    /// Checks the row at `key` of `database`.
+    /// Checks the row at `key` of `database` and folds it into `self.lattice`.
     pub fn row(
+        &mut self,
+        database: Database,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(Vec<u8>, Row)> {
+        let (key, (database, value)) = self.check_row(database, key, value)?;
+        self.lattice.update(&key, None, Some(&value));
+        Ok((key, (database, value)))
+    }
+
+    /// Checks the row at `key` of `database` without updating `self.lattice`.
+    /// Callers that already verified the LtHash in parallel (such as chapter 04
+    /// chunk verification) must populate `self.lattice` before calling
+    /// [`Checker::start`].
+    pub fn check_row(
         &mut self,
         database: Database,
         key: Vec<u8>,
@@ -168,7 +183,6 @@ impl Checker {
         } else if key == axion_state_sync::import::EPOCH_REGISTRY_PHYSICAL_KEY {
             self.registry = Some(Registry::decode(&value[9..])?);
         }
-        self.lattice.update(&key, None, Some(&value));
         self.rows += 1;
         self.bytes += (key.len() + value.len()) as u64;
         Ok((key, (database, value)))

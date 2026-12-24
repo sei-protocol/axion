@@ -130,17 +130,15 @@ fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
         txs.truncate(order.len());
         return;
     }
-    let mut pos: Vec<usize> = (0..txs.len()).collect();
-    let mut who: Vec<usize> = (0..txs.len()).collect();
-    for (k, &target) in order.iter().enumerate() {
-        let cur = pos[target];
-        if cur != k {
-            txs.swap(k, cur);
-            let displaced = who[k];
-            who[k] = target;
-            who[cur] = displaced;
-            pos[target] = k;
-            pos[displaced] = cur;
+    let mut to = vec![usize::MAX; txs.len()];
+    for (k, &i) in order.iter().enumerate() {
+        to[i] = k;
+    }
+    for i in 0..txs.len() {
+        while to[i] < order.len() && to[i] != i {
+            let j = to[i];
+            txs.swap(i, j);
+            to.swap(i, j);
         }
     }
     txs.truncate(order.len());

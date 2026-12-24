@@ -580,7 +580,7 @@ impl Block<'_> {
 /// multi-version state does not hold up the next road. Drops in place while
 /// that thread is behind.
 fn drop_apart<T: Send + 'static>(value: T) {
-    const DROPS_AHEAD: usize = 4;
+    const DROPS_AHEAD: usize = 1;
     static DROPS: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
         std::sync::OnceLock::new();
     let drops = DROPS.get_or_init(|| {

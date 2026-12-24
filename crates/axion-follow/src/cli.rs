@@ -681,8 +681,20 @@ fn load_and_resolve(
     config_path: Option<PathBuf>,
     log_level: Option<LogLevel>,
     log_format: Option<LogFormat>,
-    mut cli_layer: ConfigFile,
+    cli_layer: ConfigFile,
 ) -> Result<ResolvedConfig, CliErr> {
+    load_and_resolve_with_store(home, config_path, log_level, log_format, cli_layer)
+        .map(|(resolved, _)| resolved)
+}
+
+/// Offline database commands auto-detect the store unless one was explicitly selected.
+fn load_and_resolve_with_store(
+    home: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    log_level: Option<LogLevel>,
+    log_format: Option<LogFormat>,
+    mut cli_layer: ConfigFile,
+) -> Result<(ResolvedConfig, Option<StoreBackend>), CliErr> {
     if log_level.is_some() {
         cli_layer.logging.level = log_level;
     }
@@ -706,7 +718,13 @@ fn load_and_resolve(
         },
     };
     let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
-    config::resolve(home, file, env, cli_layer).map_err(|e| CliErr::config(e.to_string()))
+    let explicit_store = cli_layer.storage.store.is_some()
+        || env.storage.store.is_some()
+        || file.storage.store.is_some();
+    let resolved =
+        config::resolve(home, file, env, cli_layer).map_err(|e| CliErr::config(e.to_string()))?;
+    let store = explicit_store.then_some(resolved.storage.store);
+    Ok((resolved, store))
 }
 
 fn run_node(
@@ -822,7 +840,7 @@ fn run_db(
     let (data, store) = if let Some(d) = data_arg {
         (d, store_arg)
     } else if config_path.is_some() || home.is_some() {
-        let resolved = load_and_resolve(
+        let (resolved, configured_store) = load_and_resolve_with_store(
             home,
             config_path,
             log_level,
@@ -833,7 +851,7 @@ fn run_db(
             .node
             .data
             .ok_or_else(|| CliErr::config("pass --data or set [node].data / --home"))?;
-        (d, store_arg.or(Some(resolved.storage.store)))
+        (d, store_arg.or(configured_store))
     } else {
         return Err(CliErr::config(
             "pass --data <dir> (or --home / --config with [node].data)",

@@ -271,12 +271,18 @@ impl SednaClient {
             if self.eligible_count() == 0 {
                 break;
             }
-            let report = self
+            let report = match self
                 .disseminate_round(sk, payload, nonce, expiry, sigma, plan, next_j)
-                .await?;
+                .await
+            {
+                Ok(report) => report,
+                Err(_) if attempt > 0 => break,
+                Err(err) => return Err(err),
+            };
             let emitted =
                 u32::try_from(report.contacted.len() * plan.symbols_per_lane).unwrap_or(u32::MAX);
             next_j = next_j.saturating_add(emitted);
+            // RPC-level liveness fallback when on-chain redemption is unavailable.
             let newly_excluded = self.observe_and_ratchet(&report.contacted, &report.accepted);
             excluded_lanes.extend(newly_excluded);
             rounds.push(report);
@@ -302,14 +308,30 @@ impl SednaClient {
     }
 }
 
-/// Derives a deterministic commitment randomness `sigma` per `(sender, nonce, payload)`.
+/// Derives deterministic, secret-keyed commitment randomness `sigma` per
+/// `(sk, nonce, payload)` so repair rounds reproduce the same `tx_id` while
+/// preserving commitment hiding before decode.
 pub fn derive_sigma(sk: &SigningKey, nonce: u64, payload: &[u8]) -> [u8; SIGMA_LEN] {
     let mut h = Sha256::new();
     h.update(b"sedna/v1/sigma");
-    h.update(sk.verifying_key().to_bytes());
+    h.update(sk.to_bytes());
     h.update(nonce.to_be_bytes());
     h.update(payload);
     h.finalize().into()
+}
+
+/// Builds a pooled `HttpClient` for reuse across plain-mode A/B submissions.
+pub fn build_rpc_client(url: &str, timeout: Duration) -> Result<HttpClient, String> {
+    build_http(url, timeout)
+}
+
+/// Sends a plain signed EIP-2718 transaction over a pooled `HttpClient`.
+pub async fn send_plain_tx_pooled(client: &HttpClient, raw: &[u8]) -> Result<String, String> {
+    let hex_tx = format!("0x{}", hex::encode(raw));
+    client
+        .request::<String, _>("eth_sendRawTransaction", [hex_tx])
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Sends a single encoded Sedna bundle to `url` via `sedna_sendBundle`.
@@ -384,20 +406,29 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    fn spawn_mock_rpc(accept: bool, max_requests: usize) -> (String, Arc<AtomicUsize>) {
+    use axion_sedna::Bundle;
+
+    type SeenIndices = Arc<Mutex<Vec<Vec<u32>>>>;
+
+    fn spawn_mock_rpc(
+        accept: bool,
+        receipt_after_hits: usize,
+        max_requests: usize,
+    ) -> (String, Arc<AtomicUsize>, SeenIndices) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = hits.clone();
+        let seen_indices: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_indices);
         std::thread::spawn(move || {
             for _ in 0..max_requests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                hits_bg.fetch_add(1, Ordering::SeqCst);
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut content_len = 0usize;
                 for line in reader.by_ref().lines() {
                     let line = line.unwrap();
@@ -412,14 +443,37 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 let req: Value = serde_json::from_slice(&body).unwrap();
                 let id = req.get("id").cloned().unwrap_or(Value::from(1));
-                let reply = if accept {
-                    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x01"})
-                } else {
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32000, "message": "withheld"}
-                    })
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let reply = match method {
+                    "eth_getTransactionReceipt" => {
+                        if hits_bg.load(Ordering::SeqCst) >= receipt_after_hits {
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"status": "0x1"}})
+                        } else {
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": null})
+                        }
+                    }
+                    _ => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        if let Some(hex_str) = req
+                            .get("params")
+                            .and_then(|p| p.get(0))
+                            .and_then(Value::as_str)
+                        {
+                            let raw = hex::decode(hex_str.trim_start_matches("0x")).unwrap();
+                            let bundle = Bundle::decode(&raw).unwrap();
+                            let idxs: Vec<u32> = bundle.symbols.iter().map(|s| s.0).collect();
+                            seen_bg.lock().unwrap().push(idxs);
+                        }
+                        if accept {
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x01"})
+                        } else {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32000, "message": "withheld"}
+                            })
+                        }
+                    }
                 }
                 .to_string();
                 let _ = write!(
@@ -429,7 +483,7 @@ mod tests {
                 );
             }
         });
-        (format!("http://{addr}"), hits)
+        (format!("http://{addr}"), hits, seen_indices)
     }
 
     #[test]
@@ -454,14 +508,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fanout_ratchets_failing_lane_and_advances_repair_indices() {
-        // 3 honest lanes + 1 withholding lane.
-        let (url0, hits0) = spawn_mock_rpc(true, 2);
-        let (url1, hits1) = spawn_mock_rpc(true, 2);
-        let (url2, hits2) = spawn_mock_rpc(true, 2);
-        let (url3, hits3) = spawn_mock_rpc(false, 2);
+    async fn send_with_repairs_ratchets_failing_lane_and_uses_disjoint_indices() {
+        // 3 honest lanes + 1 withholding lane; receipt confirms after round 2.
+        let (url0, hits0, idx0) = spawn_mock_rpc(true, 2, 6);
+        let (url1, hits1, idx1) = spawn_mock_rpc(true, 2, 4);
+        let (url2, hits2, idx2) = spawn_mock_rpc(true, 2, 4);
+        let (url3, hits3, _idx3) = spawn_mock_rpc(false, 2, 4);
 
         let lanes = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let observer = url0.clone();
         let eps = vec![
             LaneEndpoint {
                 lane: lanes[0],
@@ -481,7 +536,12 @@ mod tests {
             },
         ];
 
-        let mut client = SednaClient::new(eps, [0x77; 32], SednaPlanConfig::default()).unwrap();
+        let cfg = SednaPlanConfig {
+            max_repair_rounds: 3,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(eps, [0x77; 32], cfg).unwrap();
         let sk = SigningKey::from_bytes(&[11u8; 32]);
         let payload = vec![0xab; 256];
         let plan = RoundPlan {
@@ -492,33 +552,35 @@ mod tests {
             decode_threshold: 6,
             total_bytes: 0,
         };
-        let sigma = derive_sigma(&sk, 1, &payload);
 
-        // Round 1: contacts all 4 lanes with indices 1..=8; lane 3 fails and is excluded.
-        let r1 = client
-            .disseminate_round(&sk, &payload, 1, 50, sigma, &plan, 1)
+        let out = client
+            .send_with_repairs(
+                &sk,
+                &payload,
+                1,
+                50,
+                &plan,
+                Some(&observer),
+                Some([0x55; 32]),
+            )
             .await
             .unwrap();
-        assert_eq!(r1.contacted.len(), 4);
-        assert_eq!(r1.accepted, vec![lanes[0], lanes[1], lanes[2]]);
-        assert_eq!(r1.failed.len(), 1);
-        assert_eq!(r1.failed[0].0, lanes[3]);
-        assert!(r1.total_wire_bytes > 4 * 300);
+        assert!(out.finalized);
+        assert_eq!(out.rounds.len(), 2);
+        assert_eq!(out.rounds[0].tx_id, out.rounds[1].tx_id);
+        assert_eq!(out.excluded_lanes, vec![lanes[3]]);
+        assert_eq!(out.rounds[1].contacted.len(), 3);
+        assert!(out.rounds[1].failed.is_empty());
 
-        let excluded = client.observe_and_ratchet(&r1.contacted, &r1.accepted);
-        assert_eq!(excluded, vec![lanes[3]]);
-        assert_eq!(client.eligible_count(), 3);
-
-        // Round 2 (repair): only contacts the 3 honest lanes with fresh indices 9..=14.
-        let r2 = client
-            .disseminate_round(&sk, &payload, 1, 50, sigma, &plan, 9)
-            .await
-            .unwrap();
-        assert_eq!(r2.tx_id, r1.tx_id);
-        assert_eq!(r2.contacted.len(), 3);
-        assert_eq!(r2.accepted, vec![lanes[0], lanes[1], lanes[2]]);
-        assert!(r2.failed.is_empty());
-
+        // Every honest lane received 2 bundles with strictly disjoint symbol indices.
+        for seen in [&idx0, &idx1, &idx2] {
+            let guard = seen.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(
+                guard[1][0] > guard[0][1],
+                "repair indices must advance: {guard:?}"
+            );
+        }
         assert_eq!(hits0.load(Ordering::SeqCst), 2);
         assert_eq!(hits1.load(Ordering::SeqCst), 2);
         assert_eq!(hits2.load(Ordering::SeqCst), 2);

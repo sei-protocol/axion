@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, U256};
-use axion_sedna::{LaneKey, Variant};
+use axion_sedna::{LaneKey, Variant, MAX_EXPIRY_WINDOW};
 use axion_sednaload::client::{
-    block_number_rpc, derive_sigma, send_plain_tx_rpc, LaneEndpoint, SednaClient, SednaPlanConfig,
+    block_number_rpc, build_rpc_client, derive_sigma, send_plain_tx_pooled, LaneEndpoint,
+    SednaClient, SednaPlanConfig,
 };
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::SigningKey as EdSigningKey;
@@ -102,14 +103,14 @@ struct Args {
 struct Summary {
     mode: &'static str,
     txs_attempted: usize,
-    txs_succeeded: usize,
+    txs_submitted: usize,
     bundles_sent: usize,
     bundles_accepted: usize,
     bundles_failed: usize,
     total_wire_bytes: usize,
     excluded_lanes: usize,
     elapsed_ms: u128,
-    effective_tps: f64,
+    submission_tps: f64,
 }
 
 #[tokio::main]
@@ -119,25 +120,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if endpoints.is_empty() {
         return Err("at least one --lane or --lanes-file endpoint is required".into());
     }
+    if args.expiry_window == 0 || args.expiry_window > MAX_EXPIRY_WINDOW {
+        return Err(format!(
+            "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}, got {}",
+            args.expiry_window
+        )
+        .into());
+    }
 
     let evm_sk = SecpSigningKey::from_slice(&[args.seed.max(1); 32])?;
     let sedna_sk = EdSigningKey::from_bytes(&[args.seed.max(1); 32]);
     let timeout = Duration::from_secs(5);
-    let head = block_number_rpc(&endpoints[0].rpc_url, timeout)
-        .await
-        .unwrap_or(1);
+    let head_url = endpoints[0].rpc_url.clone();
+    let mut head = block_number_rpc(&head_url, timeout).await?;
 
-    let start = Instant::now();
-    let mut txs_succeeded = 0usize;
+    let mut txs_attempted = 0usize;
+    let mut txs_submitted = 0usize;
     let mut bundles_sent = 0usize;
     let mut bundles_accepted = 0usize;
     let mut bundles_failed = 0usize;
     let mut total_wire_bytes = 0usize;
     let mut excluded_lanes = 0usize;
 
-    match args.mode {
+    let start = match args.mode {
         Mode::Plain => {
+            let clients: Vec<_> = endpoints
+                .iter()
+                .map(|ep| build_rpc_client(&ep.rpc_url, timeout))
+                .collect::<Result<_, _>>()?;
+            let start = Instant::now();
             for i in 0..args.count {
+                txs_attempted += 1;
                 let raw = sign_eip1559(
                     &evm_sk,
                     args.chain_id,
@@ -146,16 +159,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     args.payload_bytes,
                 );
                 total_wire_bytes = total_wire_bytes.saturating_add(raw.len());
-                let ep = &endpoints[i % endpoints.len()];
                 bundles_sent += 1;
-                match send_plain_tx_rpc(&ep.rpc_url, &raw, timeout).await {
+                match send_plain_tx_pooled(&clients[i % clients.len()], &raw).await {
                     Ok(_) => {
-                        txs_succeeded += 1;
+                        txs_submitted += 1;
                         bundles_accepted += 1;
                     }
                     Err(_) => bundles_failed += 1,
                 }
             }
+            start
         }
         Mode::Sedna => {
             let variant = match args.variant {
@@ -172,9 +185,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             let mut client = SednaClient::new(endpoints, [args.seed; 32], cfg)?;
-            let expiry = head.saturating_add(args.expiry_window);
+            let start = Instant::now();
 
             for i in 0..args.count {
+                if i > 0 && i % 32 == 0 {
+                    if let Ok(latest) = block_number_rpc(&head_url, timeout).await {
+                        head = head.max(latest);
+                    }
+                }
+                let expiry = head.saturating_add(args.expiry_window);
                 let nonce = args.start_nonce + i as u64;
                 let raw = sign_eip1559(
                     &evm_sk,
@@ -186,12 +205,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let n = client.eligible_count();
                 let byz = args.byzantine.unwrap_or_else(|| n.saturating_sub(1) / 3);
                 let Some(plan) = client.plan_for_payload(raw.len(), byz) else {
-                    return Err(format!(
-                        "no certified Sedna plan for payload={} B with n={n}, f={byz}",
-                        raw.len()
-                    )
-                    .into());
+                    break;
                 };
+                txs_attempted += 1;
                 let sigma = derive_sigma(&sedna_sk, nonce, &raw);
                 let report = client
                     .disseminate_round(&sedna_sk, &raw, nonce, expiry, sigma, &plan, 1)
@@ -203,13 +219,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if report.accepted.len() * plan.symbols_per_lane
                     >= usize::from(plan.decode_threshold)
                 {
-                    txs_succeeded += 1;
+                    txs_submitted += 1;
                 }
                 let newly = client.observe_and_ratchet(&report.contacted, &report.accepted);
                 excluded_lanes += newly.len();
             }
+            start
         }
-    }
+    };
 
     let elapsed = start.elapsed();
     let secs = elapsed.as_secs_f64().max(1e-9);
@@ -218,24 +235,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Mode::Sedna => "sedna",
             Mode::Plain => "plain",
         },
-        txs_attempted: args.count,
-        txs_succeeded,
+        txs_attempted,
+        txs_submitted,
         bundles_sent,
         bundles_accepted,
         bundles_failed,
         total_wire_bytes,
         excluded_lanes,
         elapsed_ms: elapsed.as_millis(),
-        effective_tps: txs_succeeded as f64 / secs,
+        submission_tps: txs_submitted as f64 / secs,
     };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
         println!(
-            "mode={} txs={}/{} bundles={}/{} (failed={}) wire={} B excluded={} elapsed={}ms tps={:.1}",
+            "mode={} txs={}/{} bundles={}/{} (failed={}) wire={} B excluded={} elapsed={}ms submission_tps={:.1}",
             summary.mode,
-            summary.txs_succeeded,
+            summary.txs_submitted,
             summary.txs_attempted,
             summary.bundles_accepted,
             summary.bundles_sent,
@@ -243,7 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             summary.total_wire_bytes,
             summary.excluded_lanes,
             summary.elapsed_ms,
-            summary.effective_tps
+            summary.submission_tps
         );
     }
     Ok(())

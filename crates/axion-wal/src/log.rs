@@ -45,6 +45,7 @@ impl Log {
             .map_err(|e| invalid(format!("{}: in use: {e}", dir.display())))?;
         let mut segments = read_segments(dir)?;
         if let Some(index) = replacement_index(dir)? {
+            successor(index)?;
             install_replacement(dir, index, &segments)?;
             segments.clear();
             segments.push(index);
@@ -64,8 +65,8 @@ impl Log {
                         path.display()
                     )));
                 }
+                (at, expect) = (end, successor(index)?);
                 records.push((index, record.to_vec()));
-                (at, expect) = (end, index + 1);
             }
             let last = i + 1 == segments.len();
             if at != bytes.len() && !last {
@@ -118,9 +119,9 @@ impl Log {
         self.next.and(self.segments.first().copied())
     }
 
-    /// Appends the record `index`, the one after the newest, or any index
-    /// if the log is empty. It is durable once `sync` returns. Reopen the log
-    /// after an append, sync, or segment removal fails.
+    /// Appends the record `index`, which must have a successor and follow
+    /// the newest record if the log is nonempty. It is durable once `sync`
+    /// returns. Reopen the log after an append, sync, or segment removal fails.
     pub fn append(&mut self, index: u64, record: &[u8]) -> Result<()> {
         self.usable()?;
         if self.next.is_some_and(|n| n != index) {
@@ -131,11 +132,13 @@ impl Log {
         }
         let len =
             u32::try_from(record.len()).map_err(|_| invalid("record of 4 GiB or more".into()))?;
-        let written = self.write(index, len, record);
-        if written.is_err() {
+        let next = successor(index)?;
+        if let Err(err) = self.write(index, len, record) {
             self.failed.store(true, Relaxed);
+            return Err(err);
         }
-        written
+        self.next = Some(next);
+        Ok(())
     }
 
     /// Whether the next append starts a new segment, syncing the full one.
@@ -164,7 +167,6 @@ impl Log {
         let mut file: &File = self.file.as_deref().expect("a segment is open");
         file.write_all(&frame(index, len, record))?;
         self.written += HEADER as u64 + u64::from(len);
-        self.next = Some(index + 1);
         Ok(())
     }
 
@@ -196,7 +198,7 @@ impl Log {
         self.remove_segments(drop)
     }
 
-    /// Deletes every record, so the next append may have any index.
+    /// Deletes every record, so the next append may have any index with a successor.
     /// Reopen the log first if an append, sync, or segment removal failed.
     pub fn clear(&mut self) -> Result<()> {
         self.usable()?;
@@ -286,6 +288,12 @@ fn usable(failed: &AtomicBool, dir: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn successor(index: u64) -> Result<u64> {
+    index
+        .checked_add(1)
+        .ok_or_else(|| invalid("record index has no successor".into()))
 }
 
 fn segment(dir: &Path, first: u64) -> PathBuf {
@@ -443,6 +451,38 @@ mod tests {
     }
 
     #[test]
+    fn append_requires_a_successor_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::open(dir.path(), 1).unwrap();
+        let err = log.append(u64::MAX, b"first").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(log.next(), None);
+        assert!(read_segments(dir.path()).unwrap().is_empty());
+
+        log.append(u64::MAX - 1, b"last").unwrap();
+        let err = log.append(u64::MAX, b"overflow").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!segment(dir.path(), u64::MAX).exists());
+        log.sync().unwrap();
+        drop(log);
+
+        let (log, records) = Log::open(dir.path(), 1).unwrap();
+        assert_eq!(log.next(), Some(u64::MAX));
+        assert_eq!(records, [(u64::MAX - 1, b"last".to_vec())]);
+    }
+
+    #[test]
+    fn refuses_a_record_without_a_successor_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = segment(dir.path(), u64::MAX);
+        let bytes = frame(u64::MAX, 1, b"x");
+        fs::write(&path, &bytes).unwrap();
+        let err = Log::open(dir.path(), 1).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
     fn a_replacement_requires_a_successor_index() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, _) = Log::open(dir.path(), 1).unwrap();
@@ -458,6 +498,19 @@ mod tests {
 
         let (_, records) = Log::open(dir.path(), 1).unwrap();
         assert_eq!(records, [(0, b"first".to_vec()), (1, b"second".to_vec())]);
+    }
+
+    #[test]
+    fn refuses_a_replacement_without_a_successor_before_removing_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = segment(dir.path(), 0);
+        let bytes = frame(0, 1, b"x");
+        fs::write(&path, &bytes).unwrap();
+        stage_replacement(dir.path(), &frame(u64::MAX, 1, b"y")).unwrap();
+
+        let err = Log::open(dir.path(), 1).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

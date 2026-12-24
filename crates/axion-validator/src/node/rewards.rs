@@ -195,17 +195,20 @@ impl Queue {
     }
 
     pub(super) fn ready(&self, next: u64, space: Budget) -> bool {
-        self.own.ready(next, space) || self.relay.ready(next, space.relay())
+        self.own.ready(next, space) || self.relay.ready(next, space)
     }
 
     pub(super) fn pack(&mut self, next: u64, space: Budget) -> Vec<Vec<u8>> {
-        // Each queue takes the earliest deadlines first. Relays cannot
-        // consume the space for both local votes before they arrive.
+        // Serve both reservations in deadline order, then offer remaining
+        // space to local votes first. A new member with no local votes
+        // can relay both duties of a departed member in one block.
         let mut out = Vec::new();
         self.own.take(next, true, &mut out, space.local());
         self.relay.take(next, false, &mut out, space.relay());
         let spare = space.after(&out);
         self.own.take(next, true, &mut out, spare);
+        let spare = space.after(&out);
+        self.relay.take(next, false, &mut out, spare);
         out
     }
 }
@@ -434,6 +437,25 @@ mod tests {
         let waiting = queue.relay.waiting.len();
         queue.enqueue_relay(app(1), vec![1]).unwrap();
         assert_eq!(queue.relay.waiting.len(), waiting);
+    }
+
+    #[test]
+    fn reward_relay_can_send_both_large_votes_at_handover_in_one_road() {
+        let mut queue = Queue::default();
+        // The successor had no duties on road 42. With grace one, both
+        // source votes must fit on road 43, even with a pending block.
+        let record = vec![1; MAX_RECORD_BYTES];
+        let space = Budget::FULL.after(std::slice::from_ref(&record));
+        for view in [None, Some(0)] {
+            queue
+                .enqueue_relay((42, [2; 32], view), record.clone())
+                .unwrap();
+        }
+        assert!(queue.ready(43, space));
+        let records = queue.pack(43, space);
+        assert_eq!(records, [record.clone(), record]);
+        assert!(axion_p2p::rewards::valid_frame(&records));
+        assert!(!queue.ready(43, Budget::FULL));
     }
 
     #[test]

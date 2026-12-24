@@ -380,7 +380,7 @@ impl Block<'_> {
         if !self.pq_active {
             return Ok(Ok(()));
         }
-        if !self.memory.registry_written() {
+        if !self.memory.registry_written_before(tx) {
             reads.push(Read::RegistryUnwritten);
             return Ok(Ok(()));
         }

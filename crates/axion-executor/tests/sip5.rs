@@ -1095,30 +1095,47 @@ fn live_authorization_rejects_transactions_after_rotation_in_same_block() {
     let other_new_key = pq(ML_DSA_65, 4);
 
     let stm_revm: &'static BlockStm = Box::leak(Box::new(BlockStm {
+        workers: std::num::NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
         interpreter: Interpreter::Revm,
         ..BlockStm::default()
     }));
     let stm_evm2: &'static BlockStm = Box::leak(Box::new(BlockStm {
+        workers: std::num::NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
         interpreter: Interpreter::Evm2,
         ..BlockStm::default()
     }));
     let engines: [&'static dyn Engine; 4] = [&Sequential, &Evm2Sequential, stm_revm, stm_evm2];
     for engine in engines {
-        // 1 & 3: rotation invalidates later old-key transfer and interrupts an old-key batch.
+        // 1: rotation invalidates a later old-key transfer at the next executable nonce.
         let mut chain = Chain::with(engine, |_| {});
         chain.bind_genesis(sender, &old_key, 1);
         let rotate = rotation(sender, &old_key, 1, sender, &new_key, 1, None).encode();
         let after = pq_transfer(sender, &old_key, None, 2, recipient);
-        let batch: Vec<_> = pq_batch(sender, &old_key, 3, 3, recipient)
-            .into_iter()
-            .map(|tx| tx.encode())
-            .collect();
-        let txs = [vec![rotate.clone(), after], batch].concat();
-        let output = chain.block(txs);
+        let output = chain.block(vec![rotate.clone(), after]);
         assert_eq!(output.receipts.len(), 1);
         assert_eq!(output.receipts[0].tx_hash, keccak256(&rotate).0);
         assert!(output.receipts[0].status);
-        assert_eq!(output.rejected.len(), 4);
+        assert_eq!(output.rejected.len(), 1);
+        assert_eq!(chain.state.nonce(&sender.into_array()).unwrap(), 2);
+        assert_eq!(chain.balance(recipient), U256::ZERO);
+
+        // 3: rotation interrupts an old-key batch starting at the next executable nonce.
+        let mut chain = Chain::with(engine, |_| {});
+        chain.bind_genesis(sender, &old_key, 1);
+        let rotate = rotation(sender, &old_key, 1, sender, &new_key, 1, None).encode();
+        let batch: Vec<_> = pq_batch(sender, &old_key, 2, 3, recipient)
+            .into_iter()
+            .map(|tx| tx.encode())
+            .collect();
+        let output = chain.block([vec![rotate.clone()], batch].concat());
+        assert_eq!(output.receipts.len(), 1);
+        assert_eq!(output.receipts[0].tx_hash, keccak256(&rotate).0);
+        assert!(output.receipts[0].status);
+        assert_eq!(output.rejected.len(), 3);
         assert_eq!(chain.state.nonce(&sender.into_array()).unwrap(), 2);
         assert_eq!(chain.balance(recipient), U256::ZERO);
 

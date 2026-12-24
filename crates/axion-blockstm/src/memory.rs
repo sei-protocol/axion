@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use alloy_primitives::{Address, B256, U256};
@@ -149,9 +149,9 @@ pub(crate) struct Memory<'a> {
     written: Vec<Mutex<HashSet<Location, Fx>>>,
     /// Whether any transaction wiped storage; until then slot reads skip it.
     resets: AtomicBool,
-    /// Whether any transaction wrote to the SIP-5 registry; until then live
-    /// authorization checks skip per-slot lookups.
-    registry_written: AtomicBool,
+    /// Lowest transaction index that wrote to the SIP-5 registry (`usize::MAX`
+    /// while unwritten); earlier transactions skip per-slot live-auth lookups.
+    first_registry_writer: AtomicUsize,
     code: RwLock<HashMap<B256, Bytecode>>,
     coinbase: Address,
     /// The fee each transaction credits to the coinbase. Kept apart from
@@ -173,7 +173,7 @@ impl<'a> Memory<'a> {
             shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
             written: (0..len).map(|_| Mutex::default()).collect(),
             resets: AtomicBool::new(false),
-            registry_written: AtomicBool::new(false),
+            first_registry_writer: AtomicUsize::new(usize::MAX),
             code: RwLock::default(),
             coinbase,
             fees: (0..len).map(|_| Mutex::new(Fee::None)).collect(),
@@ -274,8 +274,8 @@ impl<'a> Memory<'a> {
         Ok((with_credit(info, credit)?, false))
     }
 
-    pub(crate) fn registry_written(&self) -> bool {
-        self.registry_written.load(Ordering::SeqCst)
+    pub(crate) fn registry_written_before(&self, tx: usize) -> bool {
+        self.first_registry_writer.load(Ordering::SeqCst) < tx
     }
 
     pub(crate) fn pre_storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
@@ -445,7 +445,7 @@ impl<'a> Memory<'a> {
                 Read::UnwrittenSlot { address, slot } => {
                     self.written_slot(*address, *slot, tx).map(|w| w.is_none())
                 }
-                Read::RegistryUnwritten => Ok(!self.registry_written.load(Ordering::SeqCst)),
+                Read::RegistryUnwritten => Ok(!self.registry_written_before(tx)),
             };
             match same {
                 Ok(true) => {}
@@ -489,7 +489,7 @@ impl<'a> Memory<'a> {
         if next.iter().any(|location| {
             matches!(location, Location::Slot(address, _) if *address == axion_evm_tx::PQ_REGISTRY)
         }) {
-            self.registry_written.store(true, Ordering::SeqCst);
+            self.first_registry_writer.fetch_min(tx, Ordering::SeqCst);
         }
         for stale in written.difference(&next) {
             let mut shard = self.shard(stale).write().unwrap_or_else(|e| e.into_inner());

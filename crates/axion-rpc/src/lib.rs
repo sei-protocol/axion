@@ -1427,6 +1427,7 @@ mod tests {
                 timestamp,
                 native: Arc::default(),
                 included: None,
+                relay: None,
                 #[cfg(feature = "pq")]
                 history_error: None,
             })

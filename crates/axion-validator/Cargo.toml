@@ -10,9 +10,7 @@ pq = ["axion-p2p/pq"]
 
 [dependencies]
 alloy-primitives.workspace = true
-base64 = "=0.22.1"
 prost = "=0.13.5"
-serde_json.workspace = true
 axion-crypto = { path = "../axion-crypto" }
 axion-p2p = { path = "../axion-p2p" }
 axion-wal = { path = "../axion-wal" }

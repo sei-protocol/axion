@@ -47,11 +47,10 @@ type input struct {
 	// Cut says that txs are the transactions of the lane blocks, not yet in
 	// canonical order.
 	Cut bool `json:"cut,omitempty"`
-	// Autobahn is the autobahn.json whose custom precompiles run the block.
+	// Autobahn is the sei-chain fixture config whose custom precompiles run the block.
 	Autobahn string `json:"autobahn,omitempty"`
-	// AutobahnConfig is an autobahn.json that a node either starts from or
-	// refuses; such a case has no block.
-	AutobahnConfig string `json:"autobahn_config,omitempty"`
+	// Genesis is the Axion-native genesis.json encoding the same chain for axion-parity.
+	Genesis string `json:"genesis,omitempty"`
 }
 
 type blockCtx struct {

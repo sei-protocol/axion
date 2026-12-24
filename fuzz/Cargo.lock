@@ -1134,9 +1134,7 @@ dependencies = [
  "axion-crypto",
  "axion-p2p",
  "axion-wal",
- "base64",
  "prost",
- "serde_json",
  "tokio",
  "tracing",
 ]

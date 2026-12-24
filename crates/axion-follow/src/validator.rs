@@ -57,7 +57,6 @@ pub struct Options {
     /// The address this member advertises in its handshake.
     pub addr: String,
     pub evm_rpc: String,
-    pub genesis: PathBuf,
     pub params: ConsensusParams,
     pub lane_votes_to_owner: bool,
     pub tick: Duration,
@@ -65,11 +64,8 @@ pub struct Options {
     pub served_mib: usize,
     pub served_roads: u64,
     pub served_disk_gib: u64,
-    /// When true, `key` is loaded as PKCS#8 PEM rather than legacy seid JSON.
-    pub pem_keys: bool,
-    /// Pre-parsed genesis timestamp from native `genesis.json` (avoids re-parsing
-    /// with the stricter CometBFT UTC-Z parser).
-    pub genesis_time: Option<Timestamp>,
+    /// Pre-parsed genesis timestamp from native `genesis.json`.
+    pub genesis_time: Timestamp,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -84,12 +80,8 @@ pub async fn start(
     start: u64,
     peers: &[Peer],
 ) -> std::result::Result<(Arc<Node>, JoinHandle<String>), String> {
-    let key = if opts.pem_keys {
-        axion_validator::key::load_pem(&opts.key)
-    } else {
-        axion_validator::key::load(&opts.key)
-    }
-    .map_err(|e| format!("{}: {e}", opts.key.display()))?;
+    let key = axion_validator::key::load_pem(&opts.key)
+        .map_err(|e| format!("{}: {e}", opts.key.display()))?;
     let epoch = epochs
         .epoch(start)
         .ok_or_else(|| format!("no committee for road {start}"))?;
@@ -98,12 +90,7 @@ pub async fn start(
     }
     #[cfg(feature = "pq")]
     axion_p2p::hot::check_signer(&key)?;
-    let genesis = match opts.genesis_time.clone() {
-        Some(t) => t,
-        None => {
-            genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?
-        }
-    };
+    let genesis = opts.genesis_time.clone();
     let node = Node::open(Config {
         seed: key,
         dir: dir.to_owned(),
@@ -512,43 +499,6 @@ fn limits(params: ConsensusParams) -> Limits {
     }
 }
 
-/// The `genesis_time` of a CometBFT genesis file, an RFC 3339 UTC time.
-pub(crate) fn genesis_time(path: &Path) -> Result<Timestamp> {
-    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
-    let time = doc["genesis_time"]
-        .as_str()
-        .ok_or_else(|| invalid("no genesis_time"))?;
-    parse_time(time).ok_or_else(|| invalid(format!("bad genesis_time {time}")))
-}
-
-fn parse_time(s: &str) -> Option<Timestamp> {
-    let s = s.strip_suffix('Z')?;
-    let (date, time) = s.split_once('T')?;
-    let mut d = date.splitn(3, '-').map(str::parse::<i64>);
-    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
-    let mut t = hms.splitn(3, ':').map(str::parse::<i64>);
-    let (h, min, sec) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let nanos = format!("{frac:0<9}").parse::<i32>().ok()?;
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(Timestamp {
-        seconds: Some(days * 86_400 + h * 3600 + min * 60 + sec),
-        nanos: Some(nanos),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::SystemTime;
@@ -850,18 +800,5 @@ mod tests {
         assert_eq!(advertised("v-3:26656", &seed), want);
         assert_eq!(advertised(&want, &seed), want);
         assert_eq!(advertised(&format!("{id}@v-3:26656"), &seed), want);
-    }
-
-    #[test]
-    fn parses_rfc3339_utc() {
-        let t = parse_time("2026-11-15T10:44:21.5Z").unwrap();
-        assert_eq!(
-            (t.seconds, t.nanos),
-            (Some(1_794_739_461), Some(500_000_000))
-        );
-        let t = parse_time("1970-01-01T00:00:00Z").unwrap();
-        assert_eq!((t.seconds, t.nanos), (Some(0), Some(0)));
-        assert!(parse_time("2026-13-01T00:00:00Z").is_none());
-        assert!(parse_time("2026-11-15T10:44:21").is_none());
     }
 }

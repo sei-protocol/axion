@@ -1,58 +1,7 @@
-//! Startup tests check configuration, activation and allocation validation,
-//! including the identity key persisted across restarts.
+//! Startup tests check allocation validation and the identity key persisted
+//! across restarts.
 
 use super::*;
-
-#[test]
-fn batch_activation_requires_explicit_support() {
-    assert_eq!(h_batch(b"{}").unwrap(), None);
-    let height = h_batch(br#"{"h_batch":0}"#);
-    #[cfg(feature = "pq")]
-    assert_eq!(height.unwrap(), Some(0));
-    #[cfg(not(feature = "pq"))]
-    assert!(height.unwrap_err().to_string().contains("--features pq"));
-}
-
-#[cfg(not(feature = "pq"))]
-#[test]
-fn refuses_pq_consensus_before_loading_validators() {
-    for config in [
-        r#"{"pq_consensus":"mldsa65"}"#,
-        r#"{"pq_consensus_schedule":[[1,"shake192f"]]}"#,
-    ] {
-        let err = load(config.as_bytes(), 1).err().unwrap();
-        assert!(err.to_string().contains("--features pq"));
-    }
-}
-
-#[cfg(feature = "pq")]
-#[test]
-fn pq_consensus_only_moves_forward() {
-    use serde_json::json;
-    use Scheme::{MlDsa65, MlDsa87, Shake192f};
-    let initial = json!("mldsa65");
-    let fixed = schedule(&initial, &Value::Null).unwrap();
-    assert_eq!(fixed.required().collect::<Vec<_>>(), [MlDsa65, Shake192f]);
-    assert!(!fixed.uses_shake());
-    let steps = schedule(&initial, &json!([[3, "mldsa87"], [5, "shake192f"]])).unwrap();
-    assert_eq!(
-        [0, 2, 3, 4, 5, u64::MAX].map(|e| steps.at(e)),
-        [MlDsa65, MlDsa65, MlDsa87, MlDsa87, Shake192f, Shake192f]
-    );
-    assert!(schedule(&Value::Null, &json!([[1, "shake192f"]])).is_err());
-    for bad in [
-        json!("mldsa87"),
-        json!([[0, "shake192f"]]),
-        json!([[3, "mldsa87"], [2, "shake192f"]]),
-        json!([[1, "shake192f"], [2, "mldsa65"]]),
-        json!([[2, "mldsa65"]]),
-        json!([[1, "unknown"]]),
-        json!([["1", "mldsa87"]]),
-        json!([[1, "shake192f", 1]]),
-    ] {
-        assert!(schedule(&initial, &bad).is_err(), "{bad}");
-    }
-}
 
 #[test]
 fn resumes_only_a_state_that_started_with_the_alloc() {
@@ -97,48 +46,6 @@ fn refuses_an_empty_start_past_the_alloc() {
 }
 
 #[test]
-fn rejects_bad_configs() {
-    let v = |key: &str, node: &str| {
-        format!(
-            r#"{{"validator_key":"validator:ed25519:public:{key}","node_key":"node:ed25519:public:{node}","address":"a:1"}}"#
-        )
-    };
-    let (k1, k2, n1, n2) = (
-        "11".repeat(32),
-        "22".repeat(32),
-        "aa".repeat(32),
-        "bb".repeat(32),
-    );
-    let load = |json: &str| load(json.as_bytes(), 1);
-    let (_, peers, _) = load(&format!(
-        r#"{{"validators":[{},{}]}}"#,
-        v(&k1, &n1),
-        v(&k2, &n2)
-    ))
-    .unwrap();
-    assert_eq!(peers.len(), 2);
-    assert_eq!(peers[0].validator_key, [0x11; 32]);
-    assert_eq!(peers[0].node_key, [0xaa; 32]);
-    assert_eq!(peers[1].validator_key, [0x22; 32]);
-    assert_eq!(peers[1].node_key, [0xbb; 32]);
-    for bad in [
-        format!(r#"{{"validators":[{},{}]}}"#, v(&k1, &k1), v(&k1, &k2)),
-        format!(r#"{{"validators":[{}]}}"#, v(&k1[2..], &k1)),
-        format!(r#"{{"validators":[{}]}}"#, v(&k1, &"zz".repeat(32))),
-        format!(r#"{{"validators":[{}]}}"#, v(&k1, &k1).replace("node:", "")),
-        format!(
-            r#"{{"validators":[{}]}}"#,
-            v(&k1, &k1).replace(r#","address":"a:1""#, "")
-        ),
-        r#"{"validators":[]}"#.into(),
-        "{}".into(),
-        "not json".into(),
-    ] {
-        assert!(load(&bad).is_err(), "{bad}");
-    }
-}
-
-#[test]
 fn node_key_survives_restarts() {
     let dir = env::temp_dir().join(format!("axion-follow-key-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -147,16 +54,4 @@ fn node_key_survives_restarts() {
     fs::write(dir.join("node_key"), [1; 31]).unwrap();
     assert!(crate::keys::seed(Some(&dir)).is_err());
     fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn keys_need_their_prefix() {
-    let k = Value::from(format!("node:ed25519:public:{}", "ab".repeat(32)));
-    assert_eq!(key(&k, "node:ed25519:public:").unwrap(), [0xab; 32]);
-    assert!(key(&k, "validator:ed25519:public:").is_err());
-    assert!(key(
-        &Value::from("node:ed25519:public:ab"),
-        "node:ed25519:public:"
-    )
-    .is_err());
 }

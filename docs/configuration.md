@@ -57,10 +57,15 @@ address and dates with the network's values.
 ```
 
 Use a nonzero DAO address distinct from the fee collector and all protocol
-escrows, including when changing it through governance. The protocol checks
-only for zero. With default accounting, using the collector leaves base
-fees in the next tip split.
-Using an escrow mixes DAO funds with the balance backing outstanding claims.
+escrows, both at genesis and in governance updates. The protocol checks
+only for zero. Choosing an escrow mixes DAO funds with the balance backing
+outstanding claims.
+
+If the DAO is the fee collector, default accounting includes retained base
+fees in the next tip split. With `track_collected_fees` enabled, base fees,
+the DAO tip share and allocation dust stay in the collector outside the tip
+counter. Later settlements cannot recover those funds, even after governance
+corrects the DAO address.
 
 Delegators may set a withdrawal address by default. Omit the schedule for
 fee-only rewards. A schedule holds at most 64 ordered, non-overlapping

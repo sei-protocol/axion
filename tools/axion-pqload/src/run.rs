@@ -908,7 +908,8 @@ async fn step(
             return Err("signed batch exceeds the RPC request size limit".into());
         }
         unit.bytes = raw.len();
-        let raws = axion_pq_auth::tx::decode_batch(raw).unwrap_or_else(|| vec![raw.clone()]);
+        let batch = axion_pq_auth::tx::decode_batch(raw);
+        let raws = batch.as_deref().unwrap_or(std::slice::from_ref(raw));
         if raws.len() != unit.txs.len() {
             return Err("the kept transactions are another step's".into());
         }

@@ -721,9 +721,6 @@ fn verify_sip9(challenge: &Challenge, params: &Sip9Params<'_>, raw: &[u8]) -> Re
     if msg.network_id != params.network_id {
         return Err(invalid("network_id mismatch"));
     }
-    if msg.epoch != params.epoch {
-        return Err(invalid("epoch mismatch"));
-    }
     let local_node_key = ed25519::public(params.node_seed);
     if msg.node_auth_key == local_node_key {
         return Err(invalid(
@@ -1066,5 +1063,57 @@ mod tests {
             .await
             .unwrap();
         assert!(read_sip9_frame(&mut conn.reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sip9_allows_peer_from_different_epoch_to_connect() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let challenge = [0x42u8; 32];
+        let c_spki = b"client-spki-epoch";
+        let s_spki = b"server-spki-epoch";
+        let c_seed = [1u8; 32];
+        let s_seed = [2u8; 32];
+        let v_seed = [3u8; 32];
+        let c_conn = SecretConnection::sealed_below(a, challenge);
+        let s_conn = SecretConnection::sealed_below(b, challenge);
+
+        // Follower still in epoch 0 dials validator already in epoch 2 (e.g. catch-up / fresh sync).
+        let c_params = Sip9Params {
+            role: Role::Client,
+            network_id: b"sei-pacific-1",
+            epoch: 0,
+            plane: crate::tls::Plane::Sync,
+            client_spki: c_spki,
+            server_spki: s_spki,
+            node_seed: &c_seed,
+            self_addr: None,
+            validator: None,
+            pex_addrs: &[],
+        };
+        let s_params = Sip9Params {
+            role: Role::Server,
+            network_id: b"sei-pacific-1",
+            epoch: 2,
+            plane: crate::tls::Plane::Sync,
+            client_spki: c_spki,
+            server_spki: s_spki,
+            node_seed: &s_seed,
+            self_addr: None,
+            validator: Some(Validator {
+                seed: &v_seed,
+                evm_rpc: "",
+            }),
+            pex_addrs: &[],
+        };
+        let (c_res, s_res) = tokio::join!(
+            handshake_tls(c_conn, &c_params),
+            handshake_tls(s_conn, &s_params),
+        );
+        let (_, c_saw) = c_res.expect("behind follower should connect to ahead validator");
+        let (_, s_saw) = s_res.expect("ahead validator should accept behind follower");
+        assert_eq!(c_saw.epoch, 2);
+        assert_eq!(c_saw.validator_id, Some(ed25519::public(&v_seed)));
+        assert_eq!(s_saw.epoch, 0);
+        assert_eq!(s_saw.validator_id, None);
     }
 }

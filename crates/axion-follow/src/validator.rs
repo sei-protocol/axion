@@ -388,14 +388,30 @@ impl Me {
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<Option<(Conn, Option<AuxPlanes>, Remote)>> {
+    ) -> Result<
+        Option<(
+            Conn,
+            Option<AuxPlanes>,
+            Remote,
+            Option<tokio::sync::OwnedSemaphorePermit>,
+        )>,
+    > {
         if tls::enabled() {
             return self.take_tls(io, from, admitted).await;
         }
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
         let (conn, remote) = self.handshake(conn).await?;
-        Ok(Some((conn, None, remote)))
+        let outsider = match self.member(&remote) {
+            Ok(_) => None,
+            Err(_) => Some(
+                self.outsiders
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| invalid("too many nodes outside the committee are connected"))?,
+            ),
+        };
+        Ok(Some((conn, None, remote, outsider)))
     }
 
     async fn take_tls(
@@ -403,7 +419,14 @@ impl Me {
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<Option<(Conn, Option<AuxPlanes>, Remote)>> {
+    ) -> Result<
+        Option<(
+            Conn,
+            Option<AuxPlanes>,
+            Remote,
+            Option<tokio::sync::OwnedSemaphorePermit>,
+        )>,
+    > {
         let epoch = self.current_epoch();
         let (conn, plane, peer_rpk) = tls::accept(io, &self.tls_id, None).await?;
         let (mut conn, remote) = self
@@ -445,18 +468,17 @@ impl Me {
             conn.writer.flush().await?;
             let (bulk, sync) = tokio::try_join!(bulk_rx, sync_rx)
                 .map_err(|_| invalid("the control connection did not receive bulk and sync"))?;
-            if self.current_epoch() != epoch {
-                return Err(invalid("admission epoch changed during pairing"));
-            }
             let peer = remote.to_peer();
-            if self.member(&peer).is_err() && self.outsiders.available_permits() == 0 {
-                return Err(invalid(
-                    "too many nodes outside the committee are connected",
-                ));
-            }
+            let outsider =
+                match self.member(&peer) {
+                    Ok(_) => None,
+                    Err(_) => Some(self.outsiders.clone().try_acquire_owned().map_err(|_| {
+                        invalid("too many nodes outside the committee are connected")
+                    })?),
+                };
             conn.writer.write(&[0x01]).await?;
             conn.writer.flush().await?;
-            return Ok(Some((conn, Some((bulk, sync)), peer)));
+            return Ok(Some((conn, Some((bulk, sync)), peer, outsider)));
         }
         let mut of: Challenge = [0u8; 32];
         conn.reader.read_exact(&mut of).await?;
@@ -508,17 +530,11 @@ impl Me {
                     let mut handshaking = Some(handshaking);
                     let taken = me.take(io, from, &mut handshaking);
                     let taken = tokio::time::timeout(DIAL_TIMEOUT, taken).await;
-                    let Some((conn, bulk, remote)) = timed_out(taken)? else {
+                    let Some((conn, bulk, remote, _outsider)) = timed_out(taken)? else {
                         return Ok(());
                     };
                     drop(handshaking);
                     let member = me.member(&remote).ok();
-                    let _outsider = match member {
-                        Some(_) => None,
-                        None => Some(me.outsiders.clone().try_acquire_owned().map_err(|_| {
-                            invalid("too many nodes outside the committee are connected")
-                        })?),
-                    };
                     let mux = Mux::new(server_config());
                     match member {
                         Some(key) => {
@@ -787,7 +803,7 @@ mod tests {
         drop(dup);
         let (_sync, taken) = tokio::join!(dial(Plane::Sync, [3; 32], [3; 32], of), take());
         assert!(matches!(taken, Ok(None)));
-        let (_, aux, remote) = control.await.unwrap().unwrap().unwrap();
+        let (_, aux, remote, _) = control.await.unwrap().unwrap().unwrap();
         let mut ready = [0u8; 1];
         conn.reader.read_exact(&mut ready).await.unwrap();
         assert_eq!(ready[0], 0x01);

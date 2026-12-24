@@ -34,7 +34,7 @@ By default, Axion derives each hot key from the Ed25519 validator seed. To use a
 mldsa44 = "/keys/hot-44.pem"
 ```
 
-This example keeps the seed-derived SHAKE backup. You can also configure `mldsa65`, `mldsa87` or `shake192f` when required by the committee. For an independent SHAKE backup, generate a separate signing key. Never install the offline root as a hot key. Keep private PEM files out of the public certificate directory.
+This example keeps the seed-derived SHAKE backup. You can also configure `mldsa65`, `mldsa87` or `shake192f` when required by the committee. For an independent SHAKE backup, generate a separate signing key. Never copy an offline root to a validator. Startup rejects a configured SHAKE key whose public key matches any PQ root in genesis. Keep private PEM files out of the public certificate directory.
 
 At startup the validator checks every scheduled key and the SHAKE backup against the selected certificates. A missing or invalid file, an unused scheme, or a mismatch stops startup. Only omitted schemes use the validator seed. The validator identity stays the same.
 
@@ -43,7 +43,7 @@ At startup the validator checks every scheduled key and the SHAKE backup against
 1. Obtain the validator identity with `axion key pubkey validator.pem`. For the example above, use `axion key pubkey /keys/hot-44.pem` to get the hot public key. For a seed-derived key, use `axion key hot-pubkey validator.pem --scheme mldsa44` instead. Take only the public values to the offline root.
 2. Certify that hot public key with the offline root key (`axion key cert --root-key root.pem --validator-key <validator-64-hex> --hot-scheme mldsa44 --hot-pubkey <hot-pub-hex> --serial N`, or `--hot-key <hot.pem>` when certifying a PEM directly).
 3. Repeat for every scheduled scheme and the `shake192f` backup, even when no switch is planned.
-4. Install the certificates in `axion.toml` or the certificate directory described below, then restart the node.
+4. Before starting the network, distribute the same public certificates to every validator and follower. Install them in `axion.toml` or the certificate directory described below. Keep each private hot key on its signing validator.
 
 Each `axion key cert` invocation prints a complete TOML snippet. In `axion.toml`, write the `[pq.hot_certs]` header only once and group each validator's certificate hex strings in a single array. For an ML-DSA-44 validator with a SHAKE backup, replace the placeholders with the hex values from both snippets.
 
@@ -55,7 +55,7 @@ Each `axion key cert` invocation prints a complete TOML snippet. In `axion.toml`
 ]
 ```
 
-Axion selects the highest valid serial per scheme. This setting chooses local signing material at startup. It does not schedule a change of key or retain older public keys for historical verification.
+**Live key replacement within a scheme is unsupported.** This includes switching from a seed-derived key to an independent key for the same scheme. Each verifier selects the highest valid serial per validator and scheme once at startup. During a rolling restart, nodes with different certificates reject signatures from the other key. A higher serial sets no activation epoch, and Axion does not retain the old public key for historical verification.
 
 ### Certificate lookup at startup
 

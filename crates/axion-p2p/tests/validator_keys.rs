@@ -44,11 +44,13 @@ fn independent_hot_key_signs_votes_and_both_validator_handshakes() {
     );
     assert!(hot::install_signer(&seed, bad).is_err());
     assert!(hot::check_signer(&seed).is_err());
+    let msg = b"vote";
+    let sig = hot::sign(0, &seed, msg);
+    assert!(!hot::verify(0, &validator, msg, &sig));
 
     // Only the primary has an override. The backup is still seed-derived.
     hot::install_signer(&seed, primary()).unwrap();
     hot::check_signer(&seed).unwrap();
-    let msg = b"vote";
     let sig = hot::sign(0, &seed, msg);
     assert!(hot::verify(0, &validator, msg, &sig));
     let tag = b"SEI_GIGA_VALIDATOR_HANDSHAKE_V1";

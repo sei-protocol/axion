@@ -18,6 +18,7 @@ pub(crate) const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 #[cfg(feature = "pq")]
 pub(crate) fn load_hot_keys(
     paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    pq_roots: &[[u8; axion_pq::root::PUBLIC_LEN]],
 ) -> Result<std::collections::HashMap<axion_pq::hot::Scheme, axion_pq::hot::Key>, String> {
     use axion_pq::hot::Scheme;
 
@@ -32,6 +33,14 @@ pub(crate) fn load_hot_keys(
                 "validator.hot_keys.{name}: wrong key scheme in {}",
                 path.display()
             ));
+        }
+        if scheme == Scheme::Shake192f {
+            let public = key.public();
+            if pq_roots.iter().any(|root| public == *root) {
+                return Err(
+                    "validator.hot_keys.shake192f must not reuse a genesis PQ root key".into(),
+                );
+            }
         }
         keys.insert(scheme, key);
     }
@@ -159,7 +168,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hot.pem");
-        let load = |name: &str| load_hot_keys(&BTreeMap::from([(name.to_owned(), path.clone())]));
+        let root = axion_pq::root::Key::from_seed(&[8; 32]).public();
+        let load =
+            |name: &str| load_hot_keys(&BTreeMap::from([(name.to_owned(), path.clone())]), &[root]);
         assert!(load("mldsa65").is_err());
         let seed = [7; 32];
         fs::write(&path, pem::encode_ed25519(&seed)).unwrap();
@@ -182,6 +193,9 @@ mod tests {
             load("shake192f").unwrap()[&Scheme::Shake192f].public(),
             shake.public()
         );
+        let paths = BTreeMap::from([("shake192f".to_owned(), path)]);
+        assert!(load_hot_keys(&paths, &[root, shake.public()])
+            .is_err_and(|e| e.contains("genesis PQ root")));
     }
 
     fn seid_key_json(

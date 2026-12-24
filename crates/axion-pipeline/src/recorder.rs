@@ -675,6 +675,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn finds_an_older_transaction_after_skipping_the_head() {
+        use axion_storage::history::tests::road;
+
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let _let_go = LetGo(history);
+        let older = Arc::new(road(1));
+        let head = Arc::new(road(2));
+        recorder.push(older.clone(), 0).unwrap();
+        recorder.push(head.clone(), 0).unwrap();
+
+        let hash = older.receipts[1].tx_hash;
+        assert!(head.receipts.iter().all(|r| r.tx_hash != hash));
+        let (found, index) = recorder.tx_except(&hash, Some(&head)).unwrap();
+        assert!(Arc::ptr_eq(&found, &older));
+        assert_eq!(index, 1);
+    }
+
     /// A writer that ends while a road is being indexed still lets the
     /// indexer end, so stopping the recorder returns.
     #[test]

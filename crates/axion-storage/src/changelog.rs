@@ -41,6 +41,8 @@ const MIN_SNAPSHOT: u64 = 64 << 20;
 const FRAME_ROWS: usize = 100_000;
 /// A frame's payload length, save and check.
 const HEADER: usize = 4 + 8 + 8;
+/// The least of a file that a disk writes at once.
+const SECTOR: usize = 512;
 const DELETED: u8 = u8::MAX;
 
 pub type ChangelogStore = Split<ChangelogState, RedbHistory>;
@@ -128,7 +130,10 @@ impl ChangelogState {
         let tips = Log::open(dir, TIPS, tips, 0)?;
         let (mut logs, mut maps) = (Vec::new(), Vec::new());
         for (i, (map, extent, snapshot)) in read.into_iter().enumerate() {
-            let log = Log::open(&dir.join(format!("s{i}")), LOG, extent, snapshot)?;
+            let dir = dir.join(format!("s{i}"));
+            fs::create_dir_all(&dir)?;
+            let log = Log::open(&dir, LOG, extent, snapshot)?;
+            File::open(dir)?.sync_all()?;
             logs.push(Mutex::new(log));
             maps.push(RwLock::new(map));
         }
@@ -319,7 +324,6 @@ impl Log {
     /// Opens the log `name` in `dir` at the end of what it keeps, dropping
     /// an unfinished or damaged tail.
     fn open(dir: &Path, name: &str, extent: Extent, snapshot: u64) -> Result<Self> {
-        fs::create_dir_all(dir)?;
         let path = dir.join(name);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let Extent { kept, len } = extent;
@@ -333,7 +337,6 @@ impl Log {
             file.set_len(kept)?;
             file.sync_all()?;
         }
-        File::open(dir)?.sync_all()?;
         Ok(Self {
             dir: dir.into(),
             file,
@@ -473,7 +476,7 @@ fn read_shard(dir: &Path, committed: u64) -> Result<(Map, Extent, u64)> {
     }
     // Damage is safe to drop only in the save after `committed`.
     let committed_after = next.is_some_and(|seq| seq <= committed);
-    if kept == end && (committed_after || !interrupted(&bytes, end, committed + 1)) {
+    if committed_after || !interrupted(&bytes, end, committed + 1) {
         return Err(format!("{}: corrupt frame at byte {end}", dir.display()).into());
     }
     let extent = Extent {
@@ -533,13 +536,18 @@ fn following(bytes: &[u8], at: usize) -> Option<u64> {
 }
 
 /// Whether the damaged frame at `at` may be one that save `seq` was
-/// interrupted writing: it names `seq`, less any bytes that never reached
-/// the disk and so read as zero.
+/// interrupted writing: its header names `seq`, except in a sector that never
+/// reached the disk and so reads as zero.
 fn interrupted(bytes: &[u8], at: usize, seq: u64) -> bool {
-    bytes.get(at + 4..at + 12).is_none_or(|named| {
-        let mut both = named.iter().zip(seq.to_le_bytes());
-        both.all(|(named, byte)| *named == 0 || *named == byte)
-    })
+    let found = &bytes[at..bytes.len().min(at + HEADER)];
+    let mut named = [0; HEADER];
+    named[..found.len()].copy_from_slice(found);
+    named[4..12].copy_from_slice(&seq.to_le_bytes());
+    let (first, second) = found.split_at(found.len().min(SECTOR - at % SECTOR));
+    let (named_first, named_second) = named.split_at(first.len());
+    [(first, named_first), (second, named_second)]
+        .iter()
+        .all(|(found, named)| named.starts_with(found) || found.iter().all(|&b| b == 0))
 }
 
 /// Appends a row, or its deletion for `None`.
@@ -791,7 +799,7 @@ mod tests {
         }
         let log = dir.join(format!("s{}", shard(&keys[0]))).join(LOG);
         let mut file = OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(&frame(2, b"torn")[..10]).unwrap();
+        file.write_all(&frame(3, b"torn")[..10]).unwrap();
         let state = ChangelogState::open(&dir).unwrap();
         assert_eq!(state.load().unwrap().unwrap().0, 7);
         assert_eq!(state.rows.get(&keys[0]).unwrap(), Some(row(1)));
@@ -945,14 +953,20 @@ mod tests {
 
     #[test]
     fn refuses_a_corrupt_last_committed_frame() {
-        for interrupted in [false, true] {
-            let dir = dir(&format!("corrupt-last-{interrupted}"));
+        // Save 256 differs from the one after it only by a byte that is zero.
+        for (seq, interrupted) in [(4, false), (4, true), (256, false), (256, true)] {
+            let dir = dir(&format!("corrupt-last-{seq}-{interrupted}"));
             let key = save_twice(&dir);
+            {
+                let state = ChangelogState::open(&dir).unwrap();
+                state.pending.store(seq, SeqCst);
+                save(&state, 9, &[(key.clone(), Some(row(3)))]);
+            }
             let (path, mut bytes, at) = interrupt(&dir, &key);
             if !interrupted {
                 bytes.truncate(at);
             }
-            let last = frames(&bytes).0[0].2;
+            let last = frames(&bytes).0[1].2;
             bytes[last + HEADER] ^= 1;
             fs::write(&path, &bytes).unwrap();
 
@@ -967,18 +981,38 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_torn_frame_two_saves_ahead_of_the_tips() {
+        let dir = dir("torn-ahead");
+        let key = save_twice(&dir);
+        let (path, mut bytes, at) = interrupt(&dir, &key);
+        bytes.truncate(at + HEADER);
+        fs::write(&path, &bytes).unwrap();
+        let tips = fs::read(dir.join(TIPS)).unwrap();
+        fs::write(dir.join(TIPS), &tips[..tips.len() - 1]).unwrap();
+
+        assert!(ChangelogState::open(&dir).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn tells_an_interrupted_frame_by_the_save_it_names() {
-        let whole = frame(0x0102, b"rows");
-        let zeroed = |range: std::ops::Range<usize>| {
-            let mut bytes = whole.clone();
-            bytes[range].fill(0);
-            bytes
+        // The header starts `before` bytes ahead of the end of a sector.
+        let interrupted = |seq, before: usize, lost: std::ops::Range<usize>, len| {
+            let mut bytes = vec![0; SECTOR - before];
+            bytes.extend(&frame(seq, b"rows")[..len]);
+            bytes[SECTOR - before..][lost].fill(0);
+            interrupted(&bytes, SECTOR - before, 0x0101)
         };
-        for bytes in [&whole, &zeroed(0..5), &zeroed(5..24), &whole[..11].to_vec()] {
-            assert!(interrupted(bytes, 0, 0x0102), "{bytes:?}");
+        for before in 1..=SECTOR {
+            let split = before.min(HEADER);
+            assert!(interrupted(0x0101, before, 0..0, 24), "{before}");
+            assert!(interrupted(0x0101, before, 0..split, 24), "{before}");
+            assert!(interrupted(0x0101, before, split..24, 24), "{before}");
+            assert!(interrupted(0x0101, before, 0..0, 5), "{before}");
+            assert!(!interrupted(0x0100, before, 0..0, 24), "{before}");
+            assert!(!interrupted(0x0102, before, 0..0, 24), "{before}");
         }
-        assert!(!interrupted(&frame(0x0101, b"rows"), 0, 0x0102));
-        assert!(!interrupted(&frame(0x0103, b"rows"), 0, 0x0102));
     }
 
     #[test]

@@ -1087,7 +1087,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(msg_hash(MsgKind::Proposal, &msg(&rp))),
-            "2704cf5575e3e97b5129d36fea7e447fd492b570dfe59f96085528e8df4c2c53"
+            "b8d8a3bc5c90d96fced96ed002d5794e2767d271a96b57903f4c4b3cfe365dfa"
         );
         for c in &net.committed {
             assert_eq!(header(&c[0]), msg(&p).header.as_ref().unwrap());

@@ -485,6 +485,29 @@ mod tests {
         assert!(ed25519::verify(&voter, Some(TAG), &hash, &sig));
     }
 
+    /// A lane block of another chain is refused as such, whether or not its
+    /// signature is valid.
+    #[test]
+    fn checks_the_chain_id_of_lane_blocks_before_signatures() {
+        let key = [1; 32];
+        let mut lanes = Lanes::new(713715, key, [(id(&key), 0)]).unwrap();
+        let block = lanes.produce(payload(0), 0).unwrap();
+        Lanes::check(713715, block.clone()).unwrap();
+
+        let refused = |chain_id, block| {
+            let error = Lanes::check(chain_id, block).err().unwrap();
+            assert!(!error.bad_signature);
+            assert!(error.to_string().contains("chain ID"), "{error}");
+        };
+        refused(713716, block.clone());
+        for chain_id in [None, Some(0), Some(713716)] {
+            let mut other = block.clone();
+            let header = other.msg.as_mut().unwrap().header.as_mut().unwrap();
+            header.chain_id = chain_id;
+            refused(713715, other);
+        }
+    }
+
     #[test]
     fn a_lane_holds_at_most_blocks_per_lane() {
         let a = [1; 32];

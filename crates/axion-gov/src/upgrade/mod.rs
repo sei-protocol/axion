@@ -15,7 +15,7 @@ use axion_engine::{NativeCall, NativeOutcome, NativeState};
 
 use crate::abi::{self, Token};
 
-pub use begin::{begin_block, begin_block_with_version, Halt};
+pub use begin::{begin_block, Halt};
 pub use plan::*;
 #[cfg(feature = "zero-downtime-upgrades")]
 pub use protocol::*;

@@ -53,16 +53,6 @@ pub fn begin_block(
     block: u64,
     replay: bool,
 ) -> Result<Vec<String>, Halt> {
-    begin_block_with_version(upgrades, state, block, replay, 0)
-}
-
-pub fn begin_block_with_version(
-    upgrades: &Upgrades,
-    state: &mut dyn NativeState,
-    block: u64,
-    replay: bool,
-    protocol_version: u64,
-) -> Result<Vec<String>, Halt> {
     let plan = match scheduled_plan(state) {
         Ok(plan) => plan,
         Err(error) => return clear_undecodable(state, &error),
@@ -77,7 +67,7 @@ pub fn begin_block_with_version(
     let failures = check_last_applied(upgrades, state, replay)?;
     match plan {
         Some(plan) if !replay && upgrades.has_handler(&plan.name) => {
-            check_early_binary(state, plan, failures, protocol_version)
+            check_early_binary(state, plan, failures)
         }
         _ => Ok(failures),
     }
@@ -94,7 +84,6 @@ fn check_early_binary(
     state: &mut dyn NativeState,
     mut plan: Plan,
     mut failures: Vec<String>,
-    protocol_version: u64,
 ) -> Result<Vec<String>, Halt> {
     match super::plan::plan_info(state) {
         Ok(info) => plan.info = info,
@@ -106,12 +95,6 @@ fn check_early_binary(
         }
     }
     if !plan.is_minor_release() {
-        #[cfg(feature = "zero-downtime-upgrades")]
-        if protocol_version >= 1 {
-            return Ok(failures);
-        }
-        #[cfg(not(feature = "zero-downtime-upgrades"))]
-        let _ = protocol_version;
         return Err(Halt::UpdatedBeforeTrigger(plan.name));
     }
     Ok(failures)

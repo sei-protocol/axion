@@ -86,19 +86,8 @@ impl Governance {
         }
     }
 
-    fn begin_block_at(
-        &self,
-        env: &Env,
-        state: &mut dyn NativeState,
-        protocol_version: u64,
-    ) -> Result<(), HookError> {
-        let notices = upgrade::begin_block_with_version(
-            &self.upgrades,
-            state,
-            env.number,
-            false,
-            protocol_version,
-        )?;
+    fn run_begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+        let notices = upgrade::begin_block(&self.upgrades, state, env.number, false)?;
         for notice in notices {
             eprintln!("block {}: upgrade: {notice}", env.number);
         }
@@ -225,7 +214,7 @@ impl Natives for BlockGovernance<'_> {
     }
 
     fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.inner.begin_block_at(env, state, self.protocol_version)
+        self.inner.run_begin_block(env, state)
     }
 
     fn needs_tip_total(&self) -> bool {
@@ -321,7 +310,7 @@ impl Natives for Governance {
     }
 
     fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.begin_block_at(env, state, 0)
+        self.run_begin_block(env, state)
     }
 
     fn needs_tip_total(&self) -> bool {

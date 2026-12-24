@@ -1564,12 +1564,22 @@ fn zero_downtime_v1_to_v2_end_to_end() {
         "vote(uint64,int32)",
         &[Token::Uint(U256::from(2)), Token::Uint(U256::from(1))],
     );
+    // Road 7: validator 3 also signals for plan 1 (4/4 = 100% >= 80%) right before
+    // submitting the cancellation, so reusing stale plan 1 signals WOULD activate
+    // replacement plan 2 at road 12 if plan_id scoping were broken.
+    let sig1_v3 = gov_call(
+        "signalSupport(uint64,uint64)",
+        &[Token::Uint(U256::from(1)), Token::Uint(U256::from(2))],
+    );
     run_road(
         &network,
         &mut state,
         &mut tip,
         7,
-        vec![next_tx_val(0, axion_gov::gov::ADDRESS, deposit, &cancel1)],
+        vec![
+            next_tx_val(3, axion_gov::upgrade::ADDRESS, 0, &sig1_v3),
+            next_tx_val(0, axion_gov::gov::ADDRESS, deposit, &cancel1),
+        ],
     )
     .expect("road 7");
     let votes2: Vec<Vec<u8>> = (0..4)
@@ -1651,7 +1661,8 @@ fn zero_downtime_v1_to_v2_end_to_end() {
 
     // Epoch 4 (heights 25..=30) is still v1: an un-upgraded binary (max=1) still executes cleanly!
     let mut lagging_binary = network.clone();
-    lagging_binary.supported_protocol_versions = (0, 1);
+    lagging_binary.supported_protocol_versions =
+        crate::epochs::SupportedProtocolVersions::new(0, 1);
     for h in 25..=30 {
         run_road(&lagging_binary, &mut state, &mut tip, h, vec![]).expect("epoch 4 on lagging");
     }

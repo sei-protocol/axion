@@ -360,18 +360,14 @@ fn open_chain(
     saves.saved = first_road - 1;
     saves.checked = first_road - 1;
     #[cfg(feature = "zero-downtime-upgrades")]
-    let epochs = {
-        let reg = Registry::with_params_and_protocol_version(
-            genesis.clone(),
-            params,
-            network.genesis_protocol_version,
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-        let (min_v, max_v) = network.supported_protocol_versions;
-        reg.set_supported_protocol_versions(min_v, max_v);
-        reg
-    };
+    let epochs = Registry::with_params_and_protocol_version(
+        genesis.clone(),
+        params,
+        network.genesis_protocol_version,
+        network.supported_protocol_versions.clone(),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
     #[cfg(not(feature = "zero-downtime-upgrades"))]
     let epochs = Registry::with_params(genesis.clone(), params, None).map_err(|e| e.to_string())?;
     let mut chain = Chain {
@@ -431,11 +427,10 @@ fn open_chain(
                 genesis,
                 params,
                 chain.network.genesis_protocol_version,
+                chain.network.supported_protocol_versions.clone(),
                 Some(dir),
             )
             .map_err(|e| at(&e))?;
-            let (min_v, max_v) = chain.network.supported_protocol_versions;
-            chain.epochs.set_supported_protocol_versions(min_v, max_v);
         }
         #[cfg(not(feature = "zero-downtime-upgrades"))]
         {

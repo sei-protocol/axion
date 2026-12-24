@@ -73,9 +73,9 @@ pub struct Network {
     /// Genesis `protocol_version` (`0` = legacy, `1` = zero-downtime upgrades opt-in).
     #[cfg(feature = "zero-downtime-upgrades")]
     pub genesis_protocol_version: u64,
-    /// Inclusive `[V_min, V_max]` protocol version range supported by this binary.
+    /// Shared `[V_min, V_max]` protocol version range supported by this binary.
     #[cfg(feature = "zero-downtime-upgrades")]
-    pub supported_protocol_versions: (u64, u64),
+    pub supported_protocol_versions: crate::epochs::SupportedProtocolVersions,
     /// Genesis hash signed by reward contributors on a participating chain.
     pub reward_domain: Option<Hash>,
 }
@@ -147,10 +147,7 @@ impl Network {
             #[cfg(feature = "zero-downtime-upgrades")]
             genesis_protocol_version: 0,
             #[cfg(feature = "zero-downtime-upgrades")]
-            supported_protocol_versions: (
-                crate::epochs::SUPPORTED_PROTOCOL_VERSION_MIN,
-                crate::epochs::SUPPORTED_PROTOCOL_VERSION_MAX,
-            ),
+            supported_protocol_versions: crate::epochs::SupportedProtocolVersions::compiled(),
             reward_domain: None,
         }
     }
@@ -496,8 +493,9 @@ fn plan_on(
                     network.genesis_protocol_version,
                 )
                 .map_err(|e| internal(e.to_string()))?;
-            let (min_v, max_v) = network.supported_protocol_versions;
-            crate::epochs::check_protocol_version_range(v, min_v, max_v)
+            network
+                .supported_protocol_versions
+                .check(v)
                 .map_err(|e| internal(e.to_string()))?;
             (v, next_v)
         }

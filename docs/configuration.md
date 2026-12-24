@@ -254,9 +254,16 @@ and can publish evidence without transactions. On a participating validator,
 call `sei_getRewardEvidence` with a road as a hex quantity (for example,
 `["0x2a"]`) to retrieve its signed records. Pass each returned hex string as
 the sole argument to `sei_submitRewardEvidence` on a serving validator.
-This allows relay after a committee change. Admission is fee-free and
+This allows relay after a committee change. Each validator queues up to
+256 public records, with at most four waiting per source signer across all
+roads. Packing or expiry releases those slots. Admission is fee-free and
 does not guarantee inclusion. Unsealed queues are local and volatile.
 Only evidence in committed payloads affects rewards.
+
+Snapshot proofs include every certified lane block, including records
+beyond the scoring budget. A valid multi-block cut can exceed the 46 MiB
+proof limit. In that case the node skips that snapshot and keeps the prior
+one. The limit does not affect road validity or credit.
 
 Measure inclusion delay, signing and verification cost, and execution
 throughput under the intended committee and signature scheme before

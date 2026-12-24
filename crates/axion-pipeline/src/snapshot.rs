@@ -58,8 +58,10 @@ impl Read for OpenOnRead {
 const PROOF_MAGIC: &[u8] = b"SEISSP";
 const PROOF_VERSION: u8 = 1;
 const MAX_MANIFEST: u64 = 16 << 20;
-// Allow 30 MiB for 100 lanes of up to 288 KiB of participation records
-// plus framing, on top of the original 16 MiB proof budget.
+// Snapshot I/O budget, not a consensus limit. Add room for one 288 KiB
+// evidence allocation per lane across 100 lanes, plus framing. A proof
+// contains every certified block before execution's per-lane selection.
+// A multi-block cut can exceed this budget and skip a snapshot.
 pub(super) const MAX_PROOF: u64 = (16 + 30) << 20;
 const MAX_CHUNK: u64 = 128 << 20;
 /// The largest zstd window, 8 MiB, as a power of two.

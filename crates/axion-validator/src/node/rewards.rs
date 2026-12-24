@@ -40,6 +40,9 @@ pub(super) fn check_enabled(block: &SignedBlock, enabled: bool) -> Result<()> {
 /// after sealing consume no more lane capacity.
 const MAX_VIEWS: usize = 3;
 const MAX_WAITING_RELAY: usize = 256;
+// One complete opportunity per signer can wait for relay. A long grace
+// period must not let one member occupy the public queue across roads.
+const MAX_WAITING_PER_SIGNER: usize = MAX_VIEWS + 1;
 type Id = (u64, Hash, Option<u64>);
 
 #[derive(Default)]
@@ -173,6 +176,24 @@ impl Budget {
 }
 
 impl Queue {
+    fn enqueue_relay(&mut self, id: Id, bytes: Vec<u8>) -> Result<()> {
+        // Use the authenticated source key, independent of who submitted
+        // the proof. Packing and expiry free space even while the duplicate
+        // marker remains. The scan is bounded by MAX_WAITING_RELAY.
+        if !self.relay.records.contains_key(&id)
+            && self
+                .relay
+                .waiting
+                .iter()
+                .filter(|other| other.1 == id.1)
+                .count()
+                >= MAX_WAITING_PER_SIGNER
+        {
+            return Err(other("reward relay capacity for this signer exceeded"));
+        }
+        self.relay.enqueue(id, bytes, MAX_WAITING_RELAY)
+    }
+
     pub(super) fn ready(&self, next: u64, space: Budget) -> bool {
         self.own.ready(next, space) || self.relay.ready(next, space.relay())
     }
@@ -362,7 +383,7 @@ impl Node {
         if verified.key == self.key {
             q.own.enqueue(id, bytes, usize::MAX)
         } else {
-            q.relay.enqueue(id, bytes, MAX_WAITING_RELAY)
+            q.enqueue_relay(id, bytes)
         }
     }
 }
@@ -394,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn reward_relay_limits_each_signer_across_roads_until_packed_or_expired() {
+        let mut queue = Queue::default();
+        let app = |road| (road, [1; 32], None);
+        let n = MAX_WAITING_PER_SIGNER as u64;
+        for road in 0..n {
+            queue.enqueue_relay(app(road), vec![1]).unwrap();
+        }
+        queue.enqueue_relay(app(0), vec![1]).unwrap();
+        assert!(queue.enqueue_relay(app(n), vec![1]).is_err());
+        queue.enqueue_relay((n, [2; 32], Some(0)), vec![2]).unwrap();
+        assert_eq!(queue.relay.waiting.len(), MAX_WAITING_PER_SIGNER + 1);
+        queue.relay.expire(1);
+        queue.enqueue_relay(app(n), vec![1]).unwrap();
+        assert!(queue.enqueue_relay(app(n + 1), vec![1]).is_err());
+        assert!(!queue.pack(n + 1, Budget::FULL).is_empty());
+        queue.enqueue_relay(app(n + 1), vec![1]).unwrap();
+        let waiting = queue.relay.waiting.len();
+        queue.enqueue_relay(app(1), vec![1]).unwrap();
+        assert_eq!(queue.relay.waiting.len(), waiting);
+    }
+
+    #[test]
     fn relay_capacity_and_priority_are_independent_of_local_demand() {
         let mut queue = Queue::default();
         for road in (0..10).rev() {
@@ -402,12 +445,7 @@ mod tests {
                 .enqueue((road, [1; 32], None), vec![road as u8], usize::MAX)
                 .unwrap();
             queue
-                .relay
-                .enqueue(
-                    (road, [2; 32], None),
-                    vec![road as u8 + 100],
-                    MAX_WAITING_RELAY,
-                )
+                .enqueue_relay((road, [road as u8 + 2; 32], None), vec![road as u8 + 100])
                 .unwrap();
         }
         let records = queue.pack(10, Budget::FULL);
@@ -419,12 +457,7 @@ mod tests {
                 .enqueue((road, [1; 32], None), vec![1; MAX_RECORD_BYTES], usize::MAX)
                 .unwrap();
             queue
-                .relay
-                .enqueue(
-                    (road, [2; 32], None),
-                    vec![2; MAX_RECORD_BYTES],
-                    MAX_WAITING_RELAY,
-                )
+                .enqueue_relay((road, [2; 32], None), vec![2; MAX_RECORD_BYTES])
                 .unwrap();
         }
         let records = queue.pack(2, Budget::FULL);

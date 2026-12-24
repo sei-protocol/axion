@@ -126,20 +126,42 @@ impl Cert {
         }
     }
 
-    /// The hot key `validator` signs with: that of the certificate with the
-    /// highest serial among those of `certs` that `root` signed for it in
-    /// `scheme`. A certificate that does not verify is passed over, so
-    /// nobody but the root key retires a hot key. Callers select certificates
-    /// at startup; this does not replace an installed key.
+    /// The unique hot key at the highest valid serial, or `None` if absent
+    /// or ambiguous. Use [`Self::try_newest`] to diagnose a conflict.
     pub fn newest<'a>(
         certs: impl IntoIterator<Item = &'a Cert>,
         root: &[u8; root::PUBLIC_LEN],
         validator: &[u8; 32],
         scheme: Scheme,
     ) -> Option<Public> {
+        Self::try_newest(certs, root, validator, scheme)
+            .ok()
+            .flatten()
+    }
+
+    /// Select the newest key certified by this root for this validator and
+    /// scheme. If the highest valid serial names distinct keys, return that
+    /// serial as an error. Never break ties by input order or fall back to
+    /// an older serial on conflict.
+    pub fn try_newest<'a>(
+        certs: impl IntoIterator<Item = &'a Cert>,
+        root: &[u8; root::PUBLIC_LEN],
+        validator: &[u8; 32],
+        scheme: Scheme,
+    ) -> Result<Option<Public>, u64> {
         let mut certs: Vec<&Cert> = certs.into_iter().filter(|c| c.scheme == scheme).collect();
         certs.sort_by_key(|c| std::cmp::Reverse(c.serial));
-        certs.into_iter().find_map(|c| c.verify(root, validator))
+        let mut candidates = certs.into_iter();
+        let Some((cert, key)) = candidates.find_map(|c| c.verify(root, validator).map(|k| (c, k)))
+        else {
+            return Ok(None);
+        };
+        for other in candidates.take_while(|c| c.serial == cert.serial) {
+            if other.hot != cert.hot && other.verify(root, validator).is_some() {
+                return Err(cert.serial);
+            }
+        }
+        Ok(Some(key))
     }
 
     /// `scheme || serial || hot key || root signature`.
@@ -383,6 +405,28 @@ mod tests {
         let mut short = cert.encode();
         short.pop();
         assert_eq!(Cert::decode(&short), None);
+    }
+
+    #[test]
+    fn only_conflicts_at_the_highest_valid_serial_are_fatal() {
+        let (seed, root) = ([7; 32], root::Key::from_seed(&[8; 32]));
+        let (validator, scheme) = (ed25519::public(&seed), Scheme::MlDsa65);
+        let first = Cert::issue(&root, &seed, scheme, 1);
+        let a = Cert::issue(&root, &seed, scheme, 2);
+        let other = Cert::issue(&root, &[9; 32], scheme, 2);
+        let b = Cert::certify(&root, &validator, scheme, 2, other.hot.clone());
+        let newer = Cert::issue(&root, &seed, scheme, 3);
+        let select = |certs: &[&Cert]| {
+            Cert::try_newest(certs.iter().copied(), &root.public(), &validator, scheme)
+                .map(|key| key.map(|k| k.bytes().to_vec()))
+        };
+        assert_eq!(select(&[&first, &a, &b]), Err(2));
+        assert_eq!(select(&[&b, &a, &first]), Err(2));
+        assert!(Cert::newest([&a, &b], &root.public(), &validator, scheme).is_none());
+        assert_eq!(select(&[&a, &a, &other]), Ok(Some(a.hot.clone())));
+        assert_eq!(select(&[&other, &a]), Ok(Some(a.hot.clone())));
+        assert_eq!(select(&[&a, &b, &newer]), Ok(Some(newer.hot.clone())));
+        assert_eq!(select(&[&other]), Ok(None));
     }
 
     #[test]

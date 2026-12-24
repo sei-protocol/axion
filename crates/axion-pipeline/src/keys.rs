@@ -97,12 +97,19 @@ pub fn install_hot_keys_from_genesis(genesis: &NativeGenesis, hot_certs: &[Vec<u
             ))
         })?;
         for scheme in schedule.required() {
-            let hot = Cert::newest(&certs, &root, &v.validator_key, scheme).ok_or_else(|| {
-                invalid(format!(
-                    "no valid pq_hot_cert for {scheme:?} on {}",
-                    hex::encode(v.validator_key)
-                ))
-            })?;
+            let hot = Cert::try_newest(&certs, &root, &v.validator_key, scheme)
+                .map_err(|serial| {
+                    invalid(format!(
+                        "conflicting pq_hot_cert keys for {scheme:?} on {} at serial {serial}",
+                        hex::encode(v.validator_key)
+                    ))
+                })?
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "no valid pq_hot_cert for {scheme:?} on {}",
+                        hex::encode(v.validator_key)
+                    ))
+                })?;
             keys.push((v.validator_key, hot));
         }
     }

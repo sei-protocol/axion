@@ -158,6 +158,15 @@ is collected, any dust from rounding those individual F1 claims goes to
 that epoch's DAO. New entrants cannot delay the transfer. Staking's
 projected committee updates never pay rewards.
 
+For large exit histories, the deferred distribution precompile exposes
+`exitedRewardValidators(address,bytes)`, returning `(address[],bytes)`.
+Start with an empty key. Each page scans at most 100 checkpoints, omitting
+live delegations. Pass the returned key back unchanged until it is empty,
+even if a page contains no operators. As with staking, mutations can reorder
+the set. Restart pagination after withdrawals or stake changes. Use
+`delegationRewards(address,address)` to quote each operator individually.
+The existing `rewards(address)` still requests the full list.
+
 ## Node roles
 
 `--role` (or `[node].role` in `axion.toml`) checks a node's configuration and sets how much block history it keeps:

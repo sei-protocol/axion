@@ -113,7 +113,7 @@ impl Content {
             Content::Text(_) => Ok(()),
             Content::Upgrade(c) => upgrade::check(state, number, &plan(&c.plan)?),
             Content::Cancel(c) => upgrade::check_cancel(state, upgrade_name(&c.name)?),
-            Content::Params(c) => params::check(state, &changes(&c.changes)),
+            Content::Params(c) => params::check_proposal_values(state, &changes(&c.changes)),
         }
     }
 

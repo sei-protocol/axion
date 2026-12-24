@@ -2,7 +2,7 @@
 //! delegation sequences follow sei-chain's distribution call tests.
 mod common;
 
-use alloy_primitives::{address, keccak256, Address, B256, U256};
+use alloy_primitives::{address, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::SolValue;
 use axion_engine::{BlockFees, Env, NativeCall, NativeOutcome, NativeState, Natives, SpecId};
 use axion_gov::distribution::{self, ADDRESS, FEE_COLLECTOR};
@@ -24,6 +24,7 @@ const MULTIPLE: &str = "withdrawMultipleDelegationRewards(address[])";
 const COMMISSION: &str = "withdrawValidatorCommission()";
 const OWED: &str = "delegationRewards(address,address)";
 const OUTSTANDING: &str = "validatorOutstandingRewards(address)";
+const EXITED: &str = "exitedRewardValidators(address,bytes)";
 
 fn sei(n: u64) -> U256 {
     U256::from(n) * POWER_REDUCTION
@@ -187,6 +188,14 @@ impl Chain {
         self.call(Address::ZERO, sig, args)
     }
 
+    fn exits(&mut self, key: &[u8]) -> NativeOutcome {
+        let mut data = abi::selector(EXITED).to_vec();
+        data.extend((ALICE, Bytes::copy_from_slice(key)).abi_encode_params());
+        let mut call = request(&self.env, Address::ZERO, &data);
+        call.read_only = true;
+        self.contracts.run(&call, &mut self.state)
+    }
+
     fn delegate(&mut self, validator: Address, amount: u64) {
         self.stage(ALICE, input("delegate(address)", validator), sei(amount));
     }
@@ -247,16 +256,18 @@ fn deferred_dao_is_separate_from_protocol_balances_at_genesis_and_on_rotation() 
         );
         let mut call = request(&h.env, ALICE, &data);
         call.address = gov::ADDRESS;
+        let reason = "the deferred DAO cannot be the fee collector or an escrow";
         assert_eq!(
             h.contracts.run(&call, &mut h.state),
-            Revert(abi::revert("the deferred DAO cannot be the fee collector or an escrow").into())
+            Revert(abi::revert(reason).into())
         );
-        let change = params::Change {
+        let changes = [params::Change {
             subspace: b"distribution".to_vec(),
             key: b"daoaddress".to_vec(),
             value,
-        };
-        assert!(params::apply(&mut h.state, &[change]).is_err());
+        }];
+        assert_eq!(params::check(&mut h.state, &changes), Err(reason.into()));
+        assert_eq!(params::apply(&mut h.state, &changes), Err(reason.into()));
         assert_eq!(params::read_distribution(&mut h.state).dao_address, DAO);
     }
     assert!(matches!(
@@ -334,6 +345,10 @@ fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
         output(true)
     );
     assert_eq!(direct.balance(payee), sei(100));
+    assert_eq!(
+        h.exits(&[]),
+        Return((vec![VAL1], Bytes::new()).abi_encode_params().into())
+    );
     for _ in 0..2 {
         assert_eq!(
             h.query("rewards(address)", ALICE),
@@ -349,6 +364,14 @@ fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
     assert_eq!(h.state.balance(ALICE), U256::ZERO);
     assert_eq!(h.query(OUTSTANDING, VAL1), output(sei(100)));
     assert_eq!(
+        h.exits(&[]),
+        Return(
+            (Vec::<Address>::new(), Bytes::new())
+                .abi_encode_params()
+                .into()
+        )
+    );
+    assert_eq!(
         h.query("rewards(address)", ALICE),
         output((Vec::<(Address, U256)>::new(), U256::ZERO))
     );
@@ -359,6 +382,57 @@ fn deferred_rewards_follow_the_exiting_owner_across_multiple_changes() {
     assert_eq!(h.call(CAROL, WITHDRAW, VAL1), output(true));
     assert_eq!(h.state.balance(CAROL), sei(100));
     assert_eq!(h.state.balance(payee), sei(100));
+}
+
+#[test]
+fn exited_operators_page_over_checkpoints_even_when_a_whole_page_is_live() {
+    use axion_gov::distribution::storage::{DistributionStore, StartingInfo};
+    use axion_gov::solstorage::{address_key, Set};
+    let mut legacy = Chain::new();
+    assert_eq!(
+        legacy
+            .contracts
+            .required_gas(ADDRESS, &abi::selector(EXITED)),
+        3_000
+    );
+    assert_eq!(
+        legacy.exits(&[]),
+        Halt("unknown distribution method".into())
+    );
+    let mut h = Chain::start(deferred_contracts());
+    let set = Set {
+        base: map_address(slot(22), ALICE),
+    };
+    let mut st = DistributionStore::new(&mut h.state);
+    for i in 1..=100u8 {
+        let op = Address::repeat_byte(i);
+        set.add(&mut st.s, address_key(op));
+        st.set_starting_info(
+            op,
+            ALICE,
+            StartingInfo {
+                previous_period: 1,
+                ..Default::default()
+            },
+        );
+    }
+    set.add(&mut st.s, address_key(VAL1));
+    let next = 100u64.to_be_bytes();
+    assert_eq!(
+        h.exits(&[]),
+        Return(
+            (Vec::<Address>::new(), Bytes::copy_from_slice(&next))
+                .abi_encode_params()
+                .into()
+        )
+    );
+    assert_eq!(
+        h.exits(&next),
+        Return((vec![VAL1], Bytes::new()).abi_encode_params().into())
+    );
+    for bad in [&[1][..], &u64::MAX.to_be_bytes()] {
+        assert_eq!(h.exits(bad), Halt("invalid page key".into()));
+    }
 }
 
 #[test]

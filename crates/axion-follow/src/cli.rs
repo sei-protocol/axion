@@ -25,14 +25,15 @@ pub fn version_string() -> &'static str {
         _ => "dev",
     };
     static ONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    #[cfg(feature = "pq")]
-    {
-        ONCE.get_or_init(|| format!("{} ({SHA}, pq)", env!("CARGO_PKG_VERSION")))
-    }
-    #[cfg(not(feature = "pq"))]
-    {
-        ONCE.get_or_init(|| format!("{} ({SHA})", env!("CARGO_PKG_VERSION")))
-    }
+    ONCE.get_or_init(|| {
+        let fees = if cfg!(feature = "legacy-fees") {
+            ", legacy-fees"
+        } else {
+            ""
+        };
+        let pq = if cfg!(feature = "pq") { ", pq" } else { "" };
+        format!("{} ({SHA}{fees}{pq})", env!("CARGO_PKG_VERSION"))
+    })
 }
 
 #[derive(Debug, Parser)]
@@ -1286,10 +1287,29 @@ fn run_snapshot(
     }
 }
 
+/// All native genesis consumers use this policy, including offline commands
+/// and the devnet translator. Never rewrite the network's consensus rules.
+pub(crate) fn parse_genesis(bytes: &[u8]) -> Result<Genesis, String> {
+    let genesis = Genesis::from_bytes(bytes)?;
+    if cfg!(feature = "legacy-fees")
+        && genesis.evm_distribution.as_ref().is_some_and(|d| {
+            d.track_collected_fees || d.settlement_offset.is_some() || d.production_window.is_some()
+        })
+    {
+        return Err("this genesis requires tracked fees. Rebuild axion without legacy-fees".into());
+    }
+    Ok(genesis)
+}
+
+pub(crate) fn load_genesis(path: &Path) -> Result<Genesis, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_genesis(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn run_genesis(cmd: GenesisCmd, json: bool) -> Result<ExitCode, CliErr> {
     match cmd {
         GenesisCmd::Validate { path } => {
-            let genesis = Genesis::from_path(&path).map_err(CliErr::config)?;
+            let genesis = load_genesis(&path).map_err(CliErr::config)?;
             let hash = format!("0x{}", hex::encode(genesis.hash()));
             if json {
                 let out = serde_json::json!({
@@ -1311,7 +1331,7 @@ fn run_genesis(cmd: GenesisCmd, json: bool) -> Result<ExitCode, CliErr> {
             Ok(ExitCode::SUCCESS)
         }
         GenesisCmd::Hash { path } => {
-            let genesis = Genesis::from_path(&path).map_err(CliErr::config)?;
+            let genesis = load_genesis(&path).map_err(CliErr::config)?;
             let hash = format!("0x{}", hex::encode(genesis.hash()));
             if json {
                 println!("{}", serde_json::json!({ "hash": hash }));

@@ -7,6 +7,7 @@ use axion_storage::history::tests::road;
 
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
+    use axion_gov::{distribution, params, Governance};
     use axion_p2p::secret::SecretConnection;
     let mut v = Validators::new(1);
     v.start(0).await;
@@ -30,22 +31,45 @@ async fn decodes_roads_while_fetching_ahead() {
     let follower = Follower::new(client, v.epochs.clone(), 1).await.unwrap();
     let (roads_tx, mut roads_rx) = mpsc::channel(1);
     let saved_rows: SavedRows = Arc::new(Mutex::new(None));
+    let mut network = Network::giga_testnet_0(1);
+    let gov = Governance::new(Default::default(), Default::default(), Default::default())
+        .with_distribution(distribution::Genesis {
+            params: params::Distribution {
+                dao_address: Address::repeat_byte(7),
+                withdraw_addr_enabled: true,
+            },
+            release_schedule: vec![],
+            track_collected_fees: true,
+            settlement_offset: Some(0),
+            production_window: Some(2),
+        });
+    network.governance = Some(Arc::new(gov));
     let decoder = tokio::spawn(decode_roads(
         follower,
-        Network::giga_testnet_0(1),
-        None,
+        network,
+        Some(2),
         Arc::new(Senders::default()),
         recoverer(false).unwrap(),
         saved_rows,
         roads_tx,
     ));
     for want in 1..=4 {
-        let (decoded, _, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
+        let (decoded, proof, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(decoded.block().height, want);
+        // Even roads carry snapshot proofs. The same producer metadata
+        // must reach execution on ordinary roads, even if decoding drops
+        // every transaction in the synthetic validator's payload.
+        let producers = decoded.producers().unwrap();
+        if let Some((_, blocks)) = proof {
+            assert_eq!(producers.len(), usize::from(!blocks.is_empty()));
+        }
+        if !decoded.block().txs.is_empty() || !producers.is_empty() {
+            assert_eq!(producers, [key]);
+        }
     }
     drop(roads_rx);
     tokio::time::timeout(Duration::from_secs(5), decoder)

@@ -302,10 +302,57 @@ impl Node {
         }
     }
 
+    /// Stagger idle members by their position in the sorted committee. A
+    /// missed tick can be retried later in the same window. The last window
+    /// of an epoch may be shorter than the configured width.
+    fn idle_due(&self, st: &State) -> bool {
+        let Some(width) = self.production_window else {
+            return false;
+        };
+        let epoch = &st.epoch;
+        let road = st.consensus.index();
+        if !(epoch.first_road..epoch.next_road).contains(&road) {
+            return false;
+        }
+        let elapsed = (road - epoch.first_road) % width;
+        let start = road - elapsed;
+        let length = width.min(epoch.next_road - start);
+        let members = epoch.committee.members();
+        let Ok(rank) = members.binary_search_by_key(&self.key, |m| m.key) else {
+            return false;
+        };
+        if elapsed < rank as u64 % length {
+            return false;
+        }
+
+        // A signed block pending from any window can still advance this
+        // lane. Both frontiers are restored from the logs on restart.
+        let committed = st.tally.lanes.get(&self.key).map_or(0, |(first, _)| *first);
+        if st.lanes.next(&self.key) != Some(committed) {
+            return false;
+        }
+        if elapsed == 0 {
+            return true;
+        }
+        // Compare the prefix at the first road's start with the current one.
+        // Skip the retry if catch-up or pruning left a gap in our history.
+        if elapsed > st.qcs.len() as u64 {
+            return false;
+        }
+        let qc = &st.qcs[st.qcs.len() - elapsed as usize];
+        let Some(header) = qc.vote.as_ref().and_then(|v| v.header.as_ref()) else {
+            return false;
+        };
+        header.index == Some(start)
+            && header.epoch_index == Some(epoch.index)
+            && lane_range(Some(header), (self.key, members[rank].joined))
+                .is_ok_and(|(first, _, _)| first == committed)
+    }
+
     /// A view change can trigger a proposal but only a tick seals a lane block.
     /// Acquire the blocks lock under the state lock to preserve append order,
     /// then release state before writing. Neither lock crosses the sync await.
-    fn produce_lane_block(
+    pub(super) fn produce_lane_block(
         &self,
         ticked: bool,
         available_since: &mut Option<Instant>,
@@ -335,10 +382,15 @@ impl Node {
         }
         // Time waiting for lane capacity does not fill a partial block.
         let since = available_since.get_or_insert_with(Instant::now);
-        let payload = self.lock_mempool().seal_ready(
-            since.elapsed() >= st.pace.interval,
-            st.tally.limits.buffer(),
-        );
+        let payload = {
+            let mut pool = self.lock_mempool();
+            let buffer = st.tally.limits.buffer();
+            if pool.is_empty() && self.idle_due(st) {
+                pool.seal_idle(buffer)
+            } else {
+                pool.seal_ready(since.elapsed() >= st.pace.interval, buffer)
+            }
+        };
         let Some(payload) = payload else {
             return Ok(None);
         };
@@ -359,7 +411,7 @@ impl Node {
 
     /// Build a proposal from the lane certificates available under the state lock.
     /// The caller handles the local vote before queuing the proposal for broadcast.
-    fn proposal(&self, st: &mut State) -> Result<Option<autobahn::FullProposal>> {
+    pub(super) fn proposal(&self, st: &mut State) -> Result<Option<autobahn::FullProposal>> {
         let (mut cuts, tip_votes) = if hot::enabled() {
             let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
             st.tips.cuts(&st.epoch, &st.lanes, first)

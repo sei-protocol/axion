@@ -352,7 +352,7 @@ fn load_dev_genesis(path: &Path) -> Result<serde_json::Value, CliErr> {
     let val: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|e| CliErr::config(format!("{}: {e}", path.display())))?;
     if val.get("version").is_some() && val.get("evm_chain_id").is_some() {
-        let native = axion_giga::genesis::Genesis::from_bytes(&raw)
+        let native = crate::cli::parse_genesis(&raw)
             .map_err(|e| CliErr::config(format!("{}: {e}", path.display())))?;
         let mut alloc = Vec::with_capacity(native.evm_alloc.accounts.len());
         for (addr, acct) in &native.evm_alloc.accounts {

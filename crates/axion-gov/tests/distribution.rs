@@ -68,6 +68,7 @@ fn contracts() -> Governance {
             release_schedule: Vec::new(),
             track_collected_fees: false,
             settlement_offset: None,
+            production_window: None,
         })
 }
 

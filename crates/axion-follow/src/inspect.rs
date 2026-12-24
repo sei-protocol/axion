@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use axion_giga::genesis::Genesis;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -464,7 +463,7 @@ pub(crate) fn run_committee(opts: CommitteeOpts) -> Result<ExitCode, CliErr> {
     if opts.timeout_secs == 0 {
         return Err(CliErr::config("timeout must be greater than 0"));
     }
-    let genesis = Genesis::from_path(&opts.genesis).map_err(CliErr::config)?;
+    let genesis = crate::cli::load_genesis(&opts.genesis).map_err(CliErr::config)?;
     let n = genesis.validators.len();
     let quorum = (2 * n) / 3 + 1;
 

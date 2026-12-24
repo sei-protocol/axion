@@ -157,6 +157,8 @@ impl Natives for Governance {
             let mut store = distribution::storage::DistributionStore::new(state);
             if store.tracks_collected_fees() != genesis.track_collected_fees
                 || store.settlement_offset() != genesis.settlement_offset
+                || (genesis.settlement_offset.is_some()
+                    && store.production_window() != genesis.production_window)
             {
                 return Err("distribution fee tracking differs from genesis".into());
             }

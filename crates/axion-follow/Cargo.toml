@@ -11,6 +11,7 @@ path = "src/bin/axion.rs"
 
 [features]
 default = ["tui"]
+legacy-fees = []
 tui = ["dep:ratatui", "dep:crossterm"]
 pq = [
     "dep:axion-pq",

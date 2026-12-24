@@ -121,7 +121,7 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         profile::check_temp_dir(&std::env::temp_dir())?;
     }
 
-    let native = axion_giga::genesis::Genesis::from_path(genesis_path)?;
+    let native = crate::cli::load_genesis(genesis_path)?;
     #[cfg(feature = "pq")]
     {
         let mut hot_certs = axion_pipeline::keys::HotCerts::default();
@@ -207,6 +207,7 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         evm_rpc: v.evm_rpc,
         params,
         lane_votes_to_owner: false,
+        production_window: network.production_window(),
         tick: flags.tick,
         mempool: flags.mempool,
         served_mib: flags.served_mib,

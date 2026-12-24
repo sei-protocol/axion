@@ -500,6 +500,23 @@ impl Node {
         mempool.insert_batch(txs, executed, balance)
     }
 
+    /// Deterministic 32-bit Sedna lane identifier derived from this validator's
+    /// Ed25519 public key.
+    #[cfg(feature = "sedna")]
+    pub fn sedna_lane_id(&self) -> u32 {
+        u32::from_be_bytes([self.key[0], self.key[1], self.key[2], self.key[3]])
+    }
+
+    /// Queues a verified Sedna bundle directly on this validator's lane.
+    #[cfg(feature = "sedna")]
+    pub fn submit_sedna(&self, raw: Vec<u8>, next: u64) -> std::result::Result<(), Refused> {
+        let mut mempool = self.lock_mempool();
+        if mempool.stale(next) {
+            return Err(Refused::Stale);
+        }
+        mempool.insert_sedna(raw)
+    }
+
     /// The next nonce of `sender`, whose nonce is `executed` in the state that
     /// executed the roads below `next`, counting its transactions in this
     /// member's lane. `None` if that state is older than the pool's.

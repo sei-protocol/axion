@@ -1,0 +1,151 @@
+//! GF(256) arithmetic with AES reduction polynomial `x^8 + x^4 + x^3 + x + 1`
+//! (`0x11b`) and primitive generator `0x03`, plus Gaussian elimination.
+
+use std::sync::OnceLock;
+
+use crate::codec::CodecError;
+
+struct Tables {
+    exp: [u8; 510],
+    log: [u8; 256],
+}
+
+fn tables() -> &'static Tables {
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut exp = [0u8; 510];
+        let mut log = [0u8; 256];
+        let mut x: u8 = 1;
+        for i in 0..255usize {
+            exp[i] = x;
+            exp[i + 255] = x;
+            log[usize::from(x)] = i as u8;
+            // Multiply by primitive element 0x03 = (x + 1) mod 0x11b.
+            let x2 = (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 };
+            x ^= x2;
+        }
+        Tables { exp, log }
+    })
+}
+
+#[inline]
+pub fn mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let t = tables();
+    t.exp[usize::from(t.log[usize::from(a)]) + usize::from(t.log[usize::from(b)])]
+}
+
+#[inline]
+pub fn inv(a: u8) -> u8 {
+    debug_assert_ne!(a, 0);
+    let t = tables();
+    t.exp[255 - usize::from(t.log[usize::from(a)])]
+}
+
+/// `dst[i] ^= mul(factor, src[i])`.
+pub fn add_scaled_row(dst: &mut [u8], src: &[u8], factor: u8) {
+    debug_assert_eq!(dst.len(), src.len());
+    if factor == 0 {
+        return;
+    }
+    if factor == 1 {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d ^= s;
+        }
+        return;
+    }
+    let t = tables();
+    let lf = usize::from(t.log[usize::from(factor)]);
+    for (d, &s) in dst.iter_mut().zip(src) {
+        if s != 0 {
+            *d ^= t.exp[lf + usize::from(t.log[usize::from(s)])];
+        }
+    }
+}
+
+/// `dst[i] = mul(factor, dst[i])`.
+pub fn scale_row(dst: &mut [u8], factor: u8) {
+    if factor == 1 {
+        return;
+    }
+    if factor == 0 {
+        dst.fill(0);
+        return;
+    }
+    let t = tables();
+    let lf = usize::from(t.log[usize::from(factor)]);
+    for d in dst.iter_mut() {
+        if *d != 0 {
+            *d = t.exp[lf + usize::from(t.log[usize::from(*d)])];
+        }
+    }
+}
+
+/// Solves `A * X = B` over GF(256) where `A` has `m >= k` rows and `k` columns,
+/// and `B` has `m` rows of width `symbol_len`. Returns the `k` solution rows or
+/// `CodecError::Underdetermined` when `rank(A) < k`.
+pub fn solve(
+    mut a: Vec<Vec<u8>>,
+    mut b: Vec<Vec<u8>>,
+    k: usize,
+) -> Result<Vec<Vec<u8>>, CodecError> {
+    let m = a.len();
+    if m < k {
+        return Err(CodecError::Underdetermined);
+    }
+    for (pivot_row, col) in (0..k).enumerate() {
+        let Some(found) = (pivot_row..m).find(|&r| a[r][col] != 0) else {
+            return Err(CodecError::Underdetermined);
+        };
+        a.swap(pivot_row, found);
+        b.swap(pivot_row, found);
+
+        let inv_pivot = inv(a[pivot_row][col]);
+        if inv_pivot != 1 {
+            scale_row(&mut a[pivot_row][col..k], inv_pivot);
+            scale_row(&mut b[pivot_row], inv_pivot);
+        }
+
+        let (head_a, tail_a) = a.split_at_mut(pivot_row + 1);
+        let (head_b, tail_b) = b.split_at_mut(pivot_row + 1);
+        let (piv_a_full, above_a) = head_a.split_last_mut().unwrap();
+        let (piv_b, above_b) = head_b.split_last_mut().unwrap();
+        let piv_a = &piv_a_full[col..k];
+
+        for (row_a, row_b) in above_a.iter_mut().zip(above_b.iter_mut()) {
+            let f = row_a[col];
+            if f != 0 {
+                add_scaled_row(&mut row_a[col..k], piv_a, f);
+                add_scaled_row(row_b, piv_b, f);
+            }
+        }
+        for (row_a, row_b) in tail_a.iter_mut().zip(tail_b.iter_mut()) {
+            let f = row_a[col];
+            if f != 0 {
+                add_scaled_row(&mut row_a[col..k], piv_a, f);
+                add_scaled_row(row_b, piv_b, f);
+            }
+        }
+    }
+
+    b.truncate(k);
+    Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_inverses_cover_all_nonzero_elements() {
+        let mut seen = [false; 256];
+        for a in 1u8..=255 {
+            let ia = inv(a);
+            assert_eq!(mul(a, ia), 1, "inverse failed for {a}");
+            seen[usize::from(ia)] = true;
+        }
+        assert!(seen[1..].iter().all(|&s| s));
+    }
+}

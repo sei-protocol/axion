@@ -314,6 +314,13 @@ pub trait Chain: Send + Sync + 'static {
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
+    /// Takes a raw Sedna coded bundle directly for this node's lane and
+    /// returns its 32-byte `txID`.
+    #[cfg(feature = "sedna")]
+    fn submit_sedna(&self, _raw: Vec<u8>) -> Result<[u8; 32], String> {
+        Err("sedna bundle submission is not enabled on this node".into())
+    }
+
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
         None

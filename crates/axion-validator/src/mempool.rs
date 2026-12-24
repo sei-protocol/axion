@@ -279,6 +279,9 @@ pub struct Mempool {
     /// A per-pool fingerprint for recognizing resubmissions.
     #[cfg(feature = "pq")]
     prints: RandomState,
+    /// Verified Sedna coded bundles queued for this validator's lane (FIFO).
+    #[cfg(feature = "sedna")]
+    sedna_queue: VecDeque<Vec<u8>>,
 }
 
 impl Mempool {
@@ -307,7 +310,22 @@ impl Mempool {
             replaces: false,
             #[cfg(feature = "pq")]
             prints: RandomState::new(),
+            #[cfg(feature = "sedna")]
+            sedna_queue: VecDeque::new(),
         }
+    }
+
+    /// Queues a verified Sedna bundle for this validator's lane.
+    #[cfg(feature = "sedna")]
+    pub fn insert_sedna(&mut self, raw: Vec<u8>) -> Result<(), Refused> {
+        if self.queue.len() + self.sedna_queue.len() >= self.capacity {
+            return Err(Refused::Full);
+        }
+        if raw.len() > MAX_TXS_BYTES {
+            return Err(Refused::TooLarge);
+        }
+        self.sedna_queue.push_back(raw);
+        Ok(())
     }
 
     /// The queued transactions replacements have taken out since the pool
@@ -1005,7 +1023,12 @@ impl Mempool {
             return None;
         }
         let n = self.count();
-        (n > 0 && (elapsed || n < self.queue.len())).then(|| self.seal_count(SystemTime::now(), n))
+        #[cfg(feature = "sedna")]
+        let has_sedna = !self.sedna_queue.is_empty();
+        #[cfg(not(feature = "sedna"))]
+        let has_sedna = false;
+        ((n > 0 || has_sedna) && (elapsed || n < self.queue.len()))
+            .then(|| self.seal_count(SystemTime::now(), n))
     }
 
     fn seal_count(&mut self, now: SystemTime, count: usize) -> Payload {
@@ -1023,14 +1046,35 @@ impl Mempool {
         let since = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
+        let total_gas_wanted: u64 = txs.iter().map(|t| t.gas_wanted).sum();
+        let total_gas_estimated: u64 = txs.iter().map(|t| t.gas_estimated).sum();
+        #[cfg_attr(not(feature = "sedna"), allow(unused_mut))]
+        let mut raw_txs: Vec<Vec<u8>> = txs.into_iter().map(|t| t.raw).collect();
+
+        #[cfg(feature = "sedna")]
+        {
+            let max_txs = self.limits.txs.min(MAX_TXS);
+            let mut used_bytes: usize = raw_txs.iter().map(Vec::len).sum();
+            while let Some(front) = self.sedna_queue.front() {
+                if raw_txs.len() >= max_txs
+                    || used_bytes.saturating_add(front.len()) > MAX_TXS_BYTES
+                {
+                    break;
+                }
+                let raw = self.sedna_queue.pop_front().unwrap();
+                used_bytes += raw.len();
+                raw_txs.push(raw);
+            }
+        }
+
         Payload {
             created_at: Some(Timestamp {
                 seconds: Some(since.as_secs() as i64),
                 nanos: Some(since.subsec_nanos() as i32),
             }),
-            total_gas_wanted: Some(txs.iter().map(|t| t.gas_wanted).sum()),
-            total_gas_estimated: Some(txs.iter().map(|t| t.gas_estimated).sum()),
-            txs: txs.into_iter().map(|t| t.raw).collect(),
+            total_gas_wanted: Some(total_gas_wanted),
+            total_gas_estimated: Some(total_gas_estimated),
+            txs: raw_txs,
         }
     }
 }

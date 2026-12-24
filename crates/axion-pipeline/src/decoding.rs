@@ -215,15 +215,26 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
             }
         }
     }));
+    #[cfg(feature = "sedna")]
+    let sedna = Arc::new(Mutex::new(axion_sedna::Accumulator::new(0)));
     while let Some(block) = fetched_rx.recv().await {
         let decoded = match block {
             Ok((block, lanes, proving, created, received, span)) => {
+                #[cfg(feature = "sedna")]
+                let mut block = block;
                 let (network, senders) = (network.clone(), senders.clone());
                 let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
                 let queue = roads.clone();
+                #[cfg(feature = "sedna")]
+                let sedna_acc = Arc::clone(&sedna);
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
+                    #[cfg(feature = "sedna")]
+                    recoverer.install(|| {
+                        let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
+                        resolve_sedna_road(&mut acc, &mut block, &lanes);
+                    });
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     let decoded = decode_apart(&recoverer, &network, block, &take);
                     report_dropped(decoded.block().height, decoded.dropped(), &lanes);
@@ -259,6 +270,64 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
             return;
         }
     }
+}
+
+/// Partitions `block.txs` into plain EVM transactions and `0x7e`-prefixed
+/// Sedna bundles, ingests the bundles into `acc` in finalized `(lane, pos)`
+/// order, and appends newly reconstructed EVM payloads back into `block.txs`
+/// so they flow into Axion's standard SIP-6 `Cut::order`.
+#[cfg(feature = "sedna")]
+pub fn resolve_sedna_road(
+    acc: &mut axion_sedna::Accumulator,
+    block: &mut Block,
+    lanes: &[(LaneId, usize)],
+) -> axion_sedna::RoadOutcome {
+    if !block
+        .txs
+        .iter()
+        .any(|raw| axion_sedna::is_sedna_bundle(raw))
+    {
+        return axion_sedna::RoadOutcome::default();
+    }
+
+    let mut plain = Vec::with_capacity(block.txs.len());
+    let mut bundles: Vec<(u32, Vec<u8>)> = Vec::new();
+
+    let mut lane_cursor = 0usize;
+    let mut lane_remaining = lanes.first().map_or(0, |(_, n)| *n);
+
+    for raw in std::mem::take(&mut block.txs) {
+        while lane_remaining == 0 && lane_cursor + 1 < lanes.len() {
+            lane_cursor += 1;
+            lane_remaining = lanes[lane_cursor].1;
+        }
+        let lane_id = lanes
+            .get(lane_cursor)
+            .and_then(|(l, _)| l.validator.as_ref())
+            .and_then(|k| k.ed25519.as_deref())
+            .filter(|k| k.len() >= 4)
+            .map_or(lane_cursor as u32, |k| {
+                u32::from_be_bytes([k[0], k[1], k[2], k[3]])
+            });
+        lane_remaining = lane_remaining.saturating_sub(1);
+
+        if axion_sedna::is_sedna_bundle(&raw) {
+            bundles.push((lane_id, raw));
+        } else {
+            plain.push(raw);
+        }
+    }
+
+    let refs: Vec<(u32, &[u8])> = bundles
+        .iter()
+        .map(|(lane, raw)| (*lane, raw.as_slice()))
+        .collect();
+    let outcome = acc.ingest_road(block.height, &refs);
+    for decoded in &outcome.decoded {
+        plain.push(decoded.payload.clone());
+    }
+    block.txs = plain;
+    outcome
 }
 
 /// Aborts a task when dropped.

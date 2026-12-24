@@ -201,6 +201,28 @@ impl axion_rpc::Chain for Chain {
             None => Arc::new(NoNatives),
         }
     }
+
+    #[cfg(feature = "sedna")]
+    fn submit_sedna(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
+        let Some(validator) = &self.validator else {
+            return Err("not a committee member".into());
+        };
+        let bundle =
+            axion_sedna::Bundle::decode(&raw).map_err(|e| format!("invalid bundle: {e}"))?;
+        bundle
+            .verify_crypto()
+            .map_err(|e| format!("invalid bundle signature: {e}"))?;
+        // TODO(sedna-fees): Check sender EVM balance >= fee_per_byte * raw.len()
+        // and a network min_fee_per_byte floor here once real fee accounting lands.
+        let lane = validator.sedna_lane_id();
+        bundle
+            .check_accounting(Some(lane), self.next, 0)
+            .map_err(|e| format!("bundle rejected: {e}"))?;
+        validator
+            .submit_sedna(raw, self.next)
+            .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
+        Ok(bundle.tx_id)
+    }
 }
 
 impl Chain {

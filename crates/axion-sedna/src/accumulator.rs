@@ -1,0 +1,286 @@
+//! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
+
+use std::collections::{BTreeMap, HashMap};
+
+use rayon::prelude::*;
+
+use crate::bundle::{self, Bundle, PreHeader, SIGMA_LEN};
+use crate::codec::{self, CodecError};
+
+/// One transaction payload reconstructed and commitment-verified at `height`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPayload {
+    pub tx_id: [u8; 32],
+    pub height: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Summary of ingesting all Sedna bundles from one finalized road block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoadOutcome {
+    /// Payloads decoded at this height, ordered deterministically by `tx_id`.
+    /// Callers may feed these straight into SIP-6 canonical ordering (`Cut::order`).
+    pub decoded: Vec<DecodedPayload>,
+    /// Finalized bundles that failed decoding or `Ver = 1` and were dropped.
+    pub dropped_invalid: usize,
+    /// Verified finalized bundles processed (charged bandwidth fees in full spec).
+    pub verified_bundles: usize,
+    /// Total serialized bytes of verified finalized bundles.
+    pub verified_bytes: usize,
+    /// Pending transactions pruned because their expiry height elapsed.
+    pub expired: usize,
+}
+
+enum EntryState {
+    Pending {
+        pre: PreHeader,
+        commitment: [u8; 32],
+        /// First verified symbol per index `j` in `(height, lane, position)` order.
+        symbols: BTreeMap<u32, Vec<u8>>,
+        // TODO(sedna-phase2-pivot-k): Record the first `κ` distinct bundles
+        // (proposer lane + bundle bytes) that form the decoding prefix so
+        // PIVOT-K can split the pivotal bounty evenly among them
+        // (arXiv:2603.17614v1 §5).
+    },
+    /// Already decoded (or failed commitment check) and kept until `expiry` so
+    /// late/duplicate bundles cannot re-trigger execution.
+    Closed,
+}
+
+struct Entry {
+    expiry: u64,
+    state: EntryState,
+}
+
+/// Deterministic Sedna state machine held alongside chain execution state.
+#[derive(Default)]
+pub struct Accumulator {
+    entries: HashMap<[u8; 32], Entry>,
+    min_fee_per_byte: u64,
+}
+
+impl Accumulator {
+    pub fn new(min_fee_per_byte: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            min_fee_per_byte,
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| matches!(e.state, EntryState::Pending { .. }))
+            .count()
+    }
+
+    /// Ingests all Sedna bundles from finalized road `height`.
+    ///
+    /// `bundles` MUST be supplied in deterministic `(lane, intra_block_position)`
+    /// order so per-`(txID, j)` deduplication matches every other validator
+    /// (§4 Deduplication order, §5.1 Lemma 1).
+    ///
+    /// Deliberate Autobahn deviation from §5.1 Lemma 1: bundles with `Ver = 0`
+    /// are deterministically dropped here rather than invalidating the finalized
+    /// road block, matching `sei-chain` / `specs#71` so a single Byzantine lane
+    /// proposer cannot halt finality.
+    pub fn ingest_road(&mut self, height: u64, bundles: &[(u32, &[u8])]) -> RoadOutcome {
+        let mut outcome = RoadOutcome::default();
+        let mut ready_candidates: Vec<[u8; 32]> = Vec::new();
+
+        // Verify bundles in parallel while preserving exact `(lane, position)`
+        // order for deterministic per-`(txID, j)` deduplication below.
+        let min_fee = self.min_fee_per_byte;
+        let verified: Vec<Option<(usize, Bundle)>> = bundles
+            .par_iter()
+            .map(|&(lane, raw)| {
+                let b = Bundle::decode(raw).ok()?;
+                b.verify_crypto().ok()?;
+                b.check_accounting(Some(lane), height, min_fee).ok()?;
+                Some((raw.len(), b))
+            })
+            .collect();
+
+        for item in verified {
+            let Some((raw_len, b)) = item else {
+                outcome.dropped_invalid += 1;
+                continue;
+            };
+
+            outcome.verified_bundles += 1;
+            outcome.verified_bytes += raw_len;
+
+            // TODO(sedna-fees): Aggregate `b.header.pre.fee_per_byte * raw_len`
+            // per sender into a pre-execution debit map and deduct once per unique
+            // sender from FlatKV before EVM execution (even for duplicates or
+            // late bundles after `Closed`, per paper §4–5).
+
+            let entry = self.entries.entry(b.tx_id).or_insert_with(|| Entry {
+                expiry: b.header.pre.expiry,
+                state: EntryState::Pending {
+                    pre: b.header.pre,
+                    commitment: b.header.commitment,
+                    symbols: BTreeMap::new(),
+                },
+            });
+
+            if let EntryState::Pending { pre, symbols, .. } = &mut entry.state {
+                let max_symbols = usize::from(pre.decode_threshold).saturating_add(64);
+                let mut added = false;
+                for (j, y) in b.symbols {
+                    if symbols.len() >= max_symbols {
+                        break;
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(slot) = symbols.entry(j) {
+                        slot.insert(y);
+                        added = true;
+                    }
+                }
+                if added && symbols.len() >= usize::from(pre.decode_threshold) {
+                    ready_candidates.push(b.tx_id);
+                }
+            }
+        }
+
+        // Deduplicate candidates in deterministic `tx_id` order and decode in parallel.
+        ready_candidates.sort_unstable();
+        ready_candidates.dedup();
+
+        enum DecodeOutcome {
+            Verified(Vec<u8>),
+            BadCommitment,
+            Underdetermined,
+            Fatal,
+        }
+
+        let decoded_results: Vec<([u8; 32], DecodeOutcome)> = ready_candidates
+            .par_iter()
+            .filter_map(|&tx_id| {
+                let EntryState::Pending {
+                    pre,
+                    commitment,
+                    symbols,
+                } = &self.entries.get(&tx_id)?.state
+                else {
+                    return None;
+                };
+                let msg_len = SIGMA_LEN + pre.payload_len as usize;
+                let pairs: Vec<(u32, &[u8])> =
+                    symbols.iter().map(|(&j, y)| (j, y.as_slice())).collect();
+                let res = match codec::decode(
+                    pre.variant,
+                    msg_len,
+                    usize::from(pre.symbol_len),
+                    &pairs,
+                ) {
+                    Ok(msg) => {
+                        let sigma: [u8; SIGMA_LEN] = msg[..SIGMA_LEN].try_into().unwrap();
+                        let payload = msg[SIGMA_LEN..].to_vec();
+                        if bundle::commit(&sigma, &payload) == *commitment {
+                            DecodeOutcome::Verified(payload)
+                        } else {
+                            DecodeOutcome::BadCommitment
+                        }
+                    }
+                    Err(CodecError::Underdetermined) => DecodeOutcome::Underdetermined,
+                    Err(_) => DecodeOutcome::Fatal,
+                };
+                Some((tx_id, res))
+            })
+            .collect();
+
+        for (tx_id, res) in decoded_results {
+            let Some(entry) = self.entries.get_mut(&tx_id) else {
+                continue;
+            };
+            match res {
+                DecodeOutcome::Verified(payload) => {
+                    outcome.decoded.push(DecodedPayload {
+                        tx_id,
+                        height,
+                        payload,
+                    });
+                    entry.state = EntryState::Closed;
+                }
+                DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {
+                    // Full-rank decode failed commitment check (malicious sender): close.
+                    entry.state = EntryState::Closed;
+                }
+                DecodeOutcome::Underdetermined => {
+                    // Residual `δ_code`: keep symbols and retry on the next height
+                    // when additional verified symbols arrive (§4–5 Def 2).
+                }
+            }
+        }
+
+        // Prune expired entries at the end of `height`.
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.expiry > height);
+        outcome.expired = before - self.entries.len();
+
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+    use crate::bundle::{build_bundles, SendParams};
+    use crate::codec::Variant;
+
+    #[test]
+    fn decodes_across_two_heights_and_ignores_duplicates() {
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let payload = b"evm-tx-payload-spanning-two-roads".repeat(16);
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 5,
+            symbol_len: 128,
+            decode_threshold: 6,
+            symbols_per_lane: 2,
+            lanes: &[0, 1, 2, 3, 4],
+            sigma: [5u8; SIGMA_LEN],
+        };
+        let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        let raw: Vec<(u32, Vec<u8>)> = bundles.iter().map(|b| (b.lane, b.encode())).collect();
+
+        let mut acc = Accumulator::new(1);
+
+        // Height 1: only 2 lanes (4 symbols < 6) + a garbage bundle.
+        let r1 = acc.ingest_road(
+            1,
+            &[
+                (raw[0].0, raw[0].1.as_slice()),
+                (raw[1].0, raw[1].1.as_slice()),
+                (0, &[bundle::BUNDLE_TYPE_BYTE, 1, 2, 3]),
+            ],
+        );
+        assert!(r1.decoded.is_empty());
+        assert_eq!(r1.verified_bundles, 2);
+        assert_eq!(r1.dropped_invalid, 1);
+        assert_eq!(acc.pending_count(), 1);
+
+        // Height 2: duplicate lane 0 + lane 2 (reaches 6 distinct symbols -> decodes!).
+        let r2 = acc.ingest_road(
+            2,
+            &[
+                (raw[0].0, raw[0].1.as_slice()),
+                (raw[2].0, raw[2].1.as_slice()),
+            ],
+        );
+        assert_eq!(r2.decoded.len(), 1);
+        assert_eq!(r2.decoded[0].tx_id, tx_id);
+        assert_eq!(r2.decoded[0].height, 2);
+        assert_eq!(r2.decoded[0].payload, payload);
+        assert_eq!(acc.pending_count(), 0);
+
+        // Height 3: late bundle from lane 3 must NOT re-emit the decoded tx.
+        let r3 = acc.ingest_road(3, &[(raw[3].0, raw[3].1.as_slice())]);
+        assert!(r3.decoded.is_empty());
+        assert_eq!(r3.verified_bundles, 1);
+    }
+}

@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 pq = ["dep:axion-pq-auth", "axion-evm-tx/pq"]
+sedna = []
 fuzzing = []
 
 [dependencies]

@@ -1,0 +1,20 @@
+//! Sedna verifiable coded transaction dissemination for Autobahn lanes
+//! (arXiv:2512.17045v2).
+
+pub mod accumulator;
+pub mod bundle;
+pub mod codec;
+pub mod gf256;
+pub mod planner;
+
+pub use accumulator::{Accumulator, DecodedPayload, RoadOutcome};
+pub use bundle::{
+    build_bundles, commit, compute_tx_id, is_sedna_bundle, Bundle, BundleError, PreHeader,
+    PubHeader, SendParams, BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE, MAX_PAYLOAD_LEN,
+    MAX_SYMBOLS_PER_BUNDLE, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+};
+pub use codec::{CodecError, Variant};
+pub use planner::{
+    early_decode_prob, hypergeom_lt, plan_mds, plan_naive, plan_rateless, MdsPlan, NaivePlan,
+    RatelessPlan,
+};

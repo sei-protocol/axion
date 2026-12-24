@@ -556,6 +556,19 @@ pub(crate) fn register<C: Chain>(
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
         send_transaction(&rpc, &params).await
     })?;
+    #[cfg(feature = "sedna")]
+    module.register_async_method("sedna_sendBundle", |params, rpc, _| async move {
+        let given = args(&params);
+        let raw = arg(&given, 0)?;
+        let size = text(raw)?.len() / 2;
+        if size > MAX_RAW_TX {
+            let refusal = format!("oversized data: bundle size {size}, limit {MAX_RAW_TX}");
+            return Err(failed(refusal));
+        }
+        let raw = bytes(raw)?;
+        let tx_id = rpc.chain().submit_sedna(raw).map_err(failed)?;
+        Ok::<_, ErrorObjectOwned>(data(&tx_id))
+    })?;
     #[cfg(feature = "pq")]
     module.register_async_method("sei_sendRawTransactionBatch", |params, rpc, _| async move {
         let given = args(&params);

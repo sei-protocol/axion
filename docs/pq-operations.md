@@ -33,6 +33,10 @@ To issue or rotate a hot-key certificate without changing genesis:
 
 Certify every scheduled scheme and the SHAKE backup even when no switch is planned. Axion selects the highest valid serial per scheme.
 
+### Certificate lookup at startup
+
+For larger committees, use `[pq].hot_certs_dir` and name each validator's bundle `<validator-64-hex>.hex` (Ed25519 public key without `0x`). Use one hex certificate per line. The node uses the first component of each filename or the key in `[pq.hot_certs]` to choose which validator to try first. It always verifies the certificate against the genesis root. Existing filenames still work. Unlabelled or misplaced certificates require additional checks and can still supersede older certificates.
+
 ## Schedule a scheme switch
 
 Set `pq_consensus` to `mldsa44` (`0x01`), `mldsa65` (`0x08`), `mldsa87` (`0x09`) or `shake192f` (`0x0b`). For example, with `mldsa65` and `pq_consensus_schedule: [[5, "shake192f"]]`, votes, road proposals and certificates from epochs 0–4 keep using ML-DSA-65. Epoch 5 and later use SHAKE. Handshakes and signed lane blocks have no epoch and use the last scheduled scheme from startup. Schedules that use SHAKE support at most 40 validators.

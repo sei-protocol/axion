@@ -116,21 +116,28 @@ mod tests {
     }
 
     #[test]
-    fn recovery_rejects_the_unpaid_checkpoint_format_even_at_the_same_height() {
+    fn recovery_rejects_older_sedna_checkpoints_even_at_the_same_height() {
         let mut network = Network::giga_testnet_0(30_000_000);
         network.sedna_height = Some(1);
-        let mut state = FlatState::new();
-        state
-            .apply_store(
-                crate::block::SEDNA_STORE,
-                1,
-                &[Write {
-                    key: crate::block::SEDNA_ACTIVATION.to_vec(),
-                    value: Some(1u64.to_be_bytes().to_vec()),
-                }],
-            )
-            .unwrap();
-        assert!(network.check_sedna_state(&state, 2).is_err());
+        let height = 1u64.to_be_bytes();
+        for (prefix, compatible) in [
+            (b"".as_slice(), false),
+            (b"sedna-height-v2".as_slice(), false),
+            (b"sedna-height-v3".as_slice(), true),
+        ] {
+            let mut state = FlatState::new();
+            state
+                .apply_store(
+                    crate::block::SEDNA_STORE,
+                    1,
+                    &[Write {
+                        key: crate::block::SEDNA_ACTIVATION.to_vec(),
+                        value: Some([prefix, &height].concat()),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(network.check_sedna_state(&state, 2).is_ok(), compatible);
+        }
     }
 
     #[test]

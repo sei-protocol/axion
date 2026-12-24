@@ -286,13 +286,17 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     fn pair(nonce: u64, expiry: u64) -> ([u8; 32], [Vec<u8>; 2]) {
+        pair_with_bounty(nonce, expiry, 0)
+    }
+
+    fn pair_with_bounty(nonce: u64, expiry: u64, bounty: u64) -> ([u8; 32], [Vec<u8>; 2]) {
         let params = SendParams {
             variant: Variant::Mds,
             nonce,
             expiry,
             fee_per_byte: 1,
             gas_limit: 21_000,
-            bounty: 0,
+            bounty,
             symbol_len: 128,
             decode_threshold: 2,
             symbols_per_lane: 1,
@@ -381,6 +385,8 @@ mod tests {
         let out = acc.ingest_road(2, &[([0; 32], &b[0]), ([0; 32], &c[0]), ([1; 32], &a[1])]);
         assert_eq!(out.dropped_capacity, 1);
         assert_eq!(out.decoded[0].tx_id, id);
+        assert_eq!(out.decoded[0].pivotal_shares, [([0; 32], 1), ([1; 32], 1)]);
+        assert!(out.decoded[0].pivotal_payouts.is_empty());
         assert_eq!(acc.pending_count(), 1);
         assert_eq!(acc.expiry[&8].symbols, 0);
         acc.take_changes();
@@ -447,7 +453,7 @@ mod tests {
 
     #[test]
     fn full_store_completion_respects_decode_budget_and_restart() {
-        let mut pairs = [pair(1, 8), pair(2, 8)];
+        let mut pairs = [pair_with_bounty(1, 8, 101), pair_with_bounty(2, 8, 101)];
         pairs.sort_by_key(|(id, _)| *id);
         let initial: Vec<_> = pairs
             .iter()
@@ -477,6 +483,11 @@ mod tests {
         assert_eq!(result, restored.ingest_road(2, &finish));
         assert_eq!(result.decoded.len(), 1);
         assert_eq!(result.decoded[0].tx_id, pairs[0].0);
+        // One retained row and one scratch row each earn half the rounded bounty.
+        let shares = [([0; 32], 1), ([1; 32], 1)];
+        let payouts = [([0; 32], 50), ([1; 32], 50)];
+        assert_eq!(result.decoded[0].pivotal_shares, shares);
+        assert_eq!(result.decoded[0].pivotal_payouts, payouts);
         assert_eq!(result.dropped_capacity, 1);
         assert!(!live.has_deferred());
         let changes = live.take_changes();
@@ -495,6 +506,9 @@ mod tests {
         let retry = again.ingest_road(3, &finish[1..]);
         assert_eq!(retry, live.ingest_road(3, &finish[1..]));
         assert_eq!(retry.decoded[0].tx_id, pairs[1].0);
+        // Space is available for the second row on retry. Attribution is identical.
+        assert_eq!(retry.decoded[0].pivotal_shares, shares);
+        assert_eq!(retry.decoded[0].pivotal_payouts, payouts);
         assert_eq!(again.capacity.free_symbol_bytes, 2 * ROW_BYTES);
     }
 

@@ -809,4 +809,28 @@ fn junk_0x7e_envelope_does_not_read_parent_state() {
     assert_eq!(result.dropped_invalid, 1);
     assert_eq!(result.verified_bundles, 0);
     assert_eq!(acc.pending_count(), 0);
+
+    // A full road leaves a transaction ready for the next gas budget.
+    let raw = fixture(&network, 21_000);
+    let refs: Vec<_> = (1..=3)
+        .zip(&raw)
+        .map(|(i, bytes)| (lane_key(i), bytes.as_slice()))
+        .collect();
+    acc.ingest_paid_road(1, &refs, 0, |_| Ok(Some(Default::default())))
+        .unwrap();
+    assert!(acc.has_deferred());
+    let underpriced = priced_fixture(&network, 21_000, 2, 1).remove(0);
+    let (_, outcome) = resolve_sedna_road(
+        &network,
+        road(2, vec![vec![BUNDLE_TYPE_BYTE], underpriced]),
+        &mut vec![(lane_id_for(lane_key(1)), 2)],
+        &mut acc,
+        &NoParentRead,
+        &|_| None,
+    )
+    .unwrap();
+    assert_eq!(outcome.dropped_invalid, 2);
+    assert_eq!(outcome.verified_bundles, 0);
+    assert_eq!(outcome.decoded.len(), 1);
+    assert!(!acc.has_deferred());
 }

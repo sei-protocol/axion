@@ -92,8 +92,8 @@ pub struct PreHeader {
     pub fee_per_byte: u64,
     /// Reserve the entire transaction limit on every lane that might complete it.
     pub gas_limit: u64,
-    /// PIVOT-K bounty budget `B` split uniformly across the first `K` pivotal
-    /// symbols upon valid decode (arXiv:2603.17614v1 §5).
+    /// Declared PIVOT-K bounty budget `B` (arXiv:2603.17614v1 §5).
+    /// Signing this amount does not reserve funds or authorize a transfer.
     pub bounty: u64,
     pub payload_len: u32,
     pub symbol_len: u16,
@@ -489,8 +489,8 @@ pub struct SendParams<'a> {
     pub fee_per_byte: u64,
     /// Reserve the entire transaction limit on every lane that might complete it.
     pub gas_limit: u64,
-    /// Optional PIVOT-K bounty budget `B` split uniformly across the first `K`
-    /// pivotal symbols upon valid decode (arXiv:2603.17614v1 §5).
+    /// Declared PIVOT-K budget. Use zero to disable provisional payouts.
+    /// Funding and settlement are separate from bandwidth fees.
     pub bounty: u64,
     pub symbol_len: u16,
     pub decode_threshold: u16,

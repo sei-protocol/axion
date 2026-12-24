@@ -74,7 +74,7 @@ impl SenderRatchet {
         self.round = self.round.saturating_add(1);
         for i in 0..take {
             let rem = pool.len() - i;
-            let pick = i + (stream_u64(&self.seed, round, i as u64) as usize % rem);
+            let pick = i + (stream_u64(&self.seed, round, i as u64) % rem as u64) as usize;
             pool.swap(i, pick);
         }
         pool.truncate(take);
@@ -103,23 +103,26 @@ impl SenderRatchet {
         Ok((tx_id, bundles))
     }
 
-    /// Updates `E_{t+1}` after slot `t` finalizes (Section 7):
+    /// Updates `E_{t+1}` after slot `t` finalizes and returns newly excluded lanes.
     ///
-    /// `E_{t+1} = E_t \ {l in contacted : l not in redeemed}` (once `l` reaches
-    /// `max_misses` consecutive unredeemed contacts). Returns newly excluded lanes.
+    /// Call once per slot with the tickets actually sent from [`Self::build_round`]
+    /// and the (proposing lane, wire bytes) pairs accepted on-chain for that slot.
+    /// A lane may receive fresh symbols for the same transaction in multiple
+    /// rounds. Only the exact signed bundle issued this round counts as redeemed.
     pub fn observe_finalized(
         &mut self,
-        contacted: &[LaneKey],
-        redeemed: &[LaneKey],
+        issued: &[Bundle],
+        finalized: &[(LaneKey, &[u8])],
     ) -> Vec<LaneKey> {
         let mut seen = BTreeSet::new();
-        let redeemed_set: BTreeSet<LaneKey> = redeemed.iter().copied().collect();
+        let redeemed: BTreeSet<_> = finalized.iter().copied().collect();
         let mut newly_excluded = Vec::new();
-        for &lane in contacted {
+        for ticket in issued {
+            let lane = ticket.lane;
             if !seen.insert(lane) {
                 continue;
             }
-            if redeemed_set.contains(&lane) {
+            if redeemed.contains(&(lane, ticket.encode().as_slice())) {
                 self.misses.remove(&lane);
                 continue;
             }
@@ -204,15 +207,43 @@ mod tests {
         (0..n).map(|i| [i as u8; 32]).collect()
     }
 
+    fn issue(ratchet: &mut SenderRatchet, count: usize) -> ([u8; 32], Vec<Bundle>) {
+        let sk = SigningKey::from_bytes(&[55u8; 32]);
+        let base = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 1_200,
+            symbol_len: 64,
+            decode_threshold: 12,
+            symbols_per_lane: 2,
+            lanes: &[],
+            sigma: [9u8; SIGMA_LEN],
+        };
+        ratchet
+            .build_round(&sk, &base, &[0xcd; 512], count)
+            .unwrap()
+    }
+
     #[test]
     fn strict_ratchet_excludes_non_redeeming_lanes_permanently() {
         let lanes = committee(10);
         let mut ratchet = SenderRatchet::new(&lanes, [0x42; 32]);
-        let contacted = ratchet.sample_lanes(4);
-        assert_eq!(contacted.len(), 4);
+        let (_, issued) = issue(&mut ratchet, 4);
+        let contacted: Vec<_> = issued.iter().map(|b| b.lane).collect();
+        // Keep the same sample on 32-bit and 64-bit senders.
+        assert_eq!(contacted, [lanes[5], lanes[2], lanes[8], lanes[4]]);
 
-        // First two redeem; last two withhold.
-        let excluded = ratchet.observe_finalized(&contacted, &contacted[..2]);
+        // First two redeem, last two withhold.
+        let first = issued[0].encode();
+        let second = issued[1].encode();
+        let finalized = [
+            (contacted[0], first.as_slice()),
+            (contacted[1], second.as_slice()),
+        ];
+        let excluded = ratchet.observe_finalized(&issued, &finalized);
         assert_eq!(excluded, contacted[2..]);
         assert_eq!(ratchet.eligible().len(), 8);
         assert!(ratchet.excluded().contains(&contacted[2]));
@@ -227,64 +258,78 @@ mod tests {
 
     #[test]
     fn jitter_tolerance_requires_consecutive_misses() {
-        let lanes = committee(6);
+        let lanes = committee(1);
         let mut ratchet = SenderRatchet::with_jitter_tolerance(&lanes, [7; 32], 2);
         let target = lanes[0];
 
-        // Duplicate contacted entries in a single slot count as at most one miss.
-        assert!(ratchet.observe_finalized(&[target, target], &[]).is_empty());
-        assert_eq!(ratchet.eligible().len(), 6);
+        // Duplicate contacts in a single slot count as at most one miss.
+        let (_, mut issued) = issue(&mut ratchet, 1);
+        issued.push(issued[0].clone());
+        assert!(ratchet.observe_finalized(&issued, &[]).is_empty());
+        assert_eq!(ratchet.eligible(), lanes);
 
-        // Redemption resets the miss counter.
-        assert!(ratchet.observe_finalized(&[target], &[target]).is_empty());
-        assert!(ratchet.observe_finalized(&[target], &[]).is_empty());
-        assert_eq!(ratchet.eligible().len(), 6);
+        // Only a successful redemption resets the miss counter.
+        let (_, issued) = issue(&mut ratchet, 1);
+        let raw = issued[0].encode();
+        let finalized = [(target, raw.as_slice())];
+        assert!(ratchet.observe_finalized(&issued, &finalized).is_empty());
+        let (_, issued) = issue(&mut ratchet, 1);
+        assert!(ratchet.observe_finalized(&issued, &[]).is_empty());
+        assert_eq!(ratchet.eligible(), lanes);
 
-        // Second consecutive miss excludes the lane.
-        assert_eq!(ratchet.observe_finalized(&[target], &[]), vec![target]);
-        assert_eq!(ratchet.eligible().len(), 5);
+        let (_, issued) = issue(&mut ratchet, 1);
+        assert_eq!(ratchet.observe_finalized(&issued, &[]), vec![target]);
+        assert!(ratchet.eligible().is_empty());
+    }
+
+    #[test]
+    fn stale_corrupt_or_misplaced_tickets_do_not_reset_misses() {
+        let lanes = committee(1);
+        let mut ratchet = SenderRatchet::with_jitter_tolerance(&lanes, [7; 32], 2);
+        let (id, previous) = issue(&mut ratchet, 1);
+        assert!(ratchet.observe_finalized(&previous, &[]).is_empty());
+
+        let (next_id, issued) = issue(&mut ratchet, 1);
+        assert_eq!(id, next_id);
+        assert_eq!(previous[0].lane, issued[0].lane);
+        assert_ne!(previous[0].symbols[0].0, issued[0].symbols[0].0);
+
+        let stale = previous[0].encode();
+        let mut corrupt = issued[0].clone();
+        corrupt.bundle_sig[0] ^= 1;
+        let invalid = corrupt.encode();
+        let current = issued[0].encode();
+        let finalized = [
+            (lanes[0], stale.as_slice()),
+            (lanes[0], invalid.as_slice()),
+            ([1; 32], current.as_slice()),
+        ];
+        assert_eq!(ratchet.observe_finalized(&issued, &finalized), lanes);
     }
 
     #[test]
     fn multi_slot_ratchet_burns_cartel_cover_and_decodes_with_pivot_k() {
-        let sk = SigningKey::from_bytes(&[55u8; 32]);
         let lanes = committee(40);
         // 13 cartel lanes (beta = 13/40 < 1/3) withhold every bundle addressed to them.
         let cartel: BTreeSet<LaneKey> = lanes[..13].iter().copied().collect();
-
-        let payload = vec![0xcd; 512];
-        let base = SendParams {
-            variant: Variant::Rateless,
-            nonce: 1,
-            expiry: 20,
-            fee_per_byte: 1,
-            gas_limit: 21_000,
-            bounty: 1_200,
-            symbol_len: 64,
-            decode_threshold: 12,
-            symbols_per_lane: 2,
-            lanes: &[],
-            sigma: [9u8; SIGMA_LEN],
-        };
 
         let mut ratchet = SenderRatchet::new(&lanes, [0xaa; 32]);
         let mut acc = Accumulator::new(0);
         let mut decoded = None;
 
         for slot in 1u64..=4 {
-            let (tx_id, bundles) = ratchet.build_round(&sk, &base, &payload, 6).unwrap();
-            let contacted: Vec<LaneKey> = bundles.iter().map(|b| b.lane).collect();
-            let finalized: Vec<(LaneKey, Vec<u8>)> = bundles
+            let (tx_id, bundles) = issue(&mut ratchet, 6);
+            let mut finalized: Vec<(LaneKey, Vec<u8>)> = bundles
                 .iter()
                 .filter(|b| !cartel.contains(&b.lane))
                 .map(|b| (b.lane, b.encode()))
                 .collect();
-            let redeemed: Vec<LaneKey> = finalized.iter().map(|(l, _)| *l).collect();
-            ratchet.observe_finalized(&contacted, &redeemed);
-
+            finalized.sort_unstable_by_key(|(lane, _)| *lane);
             let refs: Vec<(LaneKey, &[u8])> =
                 finalized.iter().map(|(l, r)| (*l, r.as_slice())).collect();
             let out = acc.ingest_road(slot, &refs);
+            assert_eq!(out.verified_bundles, refs.len());
+            ratchet.observe_finalized(&bundles, &refs);
             if let Some(d) = out.decoded.into_iter().next() {
                 assert_eq!(d.tx_id, tx_id);
                 decoded = Some(d);
@@ -293,7 +338,7 @@ mod tests {
         }
 
         let dec = decoded.expect("ratchet must decode within 4 slots");
-        assert_eq!(dec.payload, payload);
+        assert_eq!(dec.payload, [0xcd; 512]);
         // Every PIVOT-K bounty recipient is an honest lane and total payout == bounty.
         assert!(dec.pivotal_payouts.iter().all(|(l, _)| !cartel.contains(l)));
         let total_paid: u64 = dec.pivotal_payouts.iter().map(|(_, p)| *p).sum();

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, U256};
-use axion_engine::{Natives, NoNatives, Receipt, SpecId, StateReadError};
+use axion_engine::{ForkSchedule, Natives, NoNatives, Receipt, StateReadError};
 use axion_evm_tx::{decode_with, DecodedTx, Path, Signed, TxError};
 use axion_flat_state::FlatState;
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
@@ -278,7 +278,7 @@ impl From<Block> for BlockRef<'_> {
 /// The chain an RPC server reads, and where it sends transactions.
 pub trait Chain: Send + Sync + 'static {
     fn chain_id(&self) -> u64;
-    fn spec(&self) -> SpecId;
+    fn forks(&self) -> ForkSchedule;
     fn gas_limit(&self) -> u64;
     /// The most gas a lane block lets a transaction declare, and so the most
     /// an `eth_call` runs with. `eth_estimateGas` also stays within the
@@ -654,7 +654,7 @@ mod tests {
     use crate::eth::pending_member;
     use crate::filters::pending_filter_args;
     use alloy_primitives::{keccak256, Bytes};
-    use axion_engine::{Log, NativeCall, NativeOutcome, NativeState, Receipt, SpecId};
+    use axion_engine::{ForkSchedule, Log, NativeCall, NativeOutcome, NativeState, Receipt};
     use axion_evm_tx::decode;
     use jsonrpsee::types::Params;
     use serde_json::json;
@@ -668,9 +668,10 @@ mod tests {
 
     struct TestChain {
         chain_id: u64,
-        spec: SpecId,
+        forks: ForkSchedule,
         state: FlatState,
         number: u64,
+        timestamp: u64,
         native: Arc<TestNative>,
         included: Option<Block>,
         relay: Option<Arc<dyn RewardRelay>>,
@@ -706,8 +707,8 @@ mod tests {
         fn chain_id(&self) -> u64 {
             self.chain_id
         }
-        fn spec(&self) -> SpecId {
-            self.spec
+        fn forks(&self) -> ForkSchedule {
+            self.forks
         }
 
         fn gas_limit(&self) -> u64 {
@@ -718,8 +719,8 @@ mod tests {
             Head {
                 number: self.number,
                 hash: [0; 32],
-                timestamp: 0,
-                time_nanos: 0,
+                timestamp: self.timestamp,
+                time_nanos: self.timestamp.saturating_mul(1_000_000_000),
             }
         }
 
@@ -831,9 +832,10 @@ mod tests {
     fn test_rpc(state: FlatState) -> Arc<Rpc<TestChain>> {
         Rpc::new(TestChain {
             chain_id: 1,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             state,
             number: 0,
+            timestamp: 0,
             native: Arc::default(),
             included: None,
             relay: None,
@@ -1390,5 +1392,89 @@ mod tests {
             let empty = encoding::block_json(&block, full);
             assert_eq!(empty["transactions"], json!([]));
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_call_and_estimate_use_fork_schedule() {
+        let clz_addr = [0xf1; 20];
+        // PUSH1 1, CLZ (0x1e), PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+        let clz_code = vec![
+            0x60, 0x01, 0x1e, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let mut state = FlatState::new();
+        state
+            .apply(
+                0,
+                &[
+                    axion_state_layout::flat::Write {
+                        key: axion_state_layout::code_key(&clz_addr).to_vec(),
+                        value: Some(clz_code.clone()),
+                    },
+                    axion_state_layout::flat::Write {
+                        key: axion_state_layout::code_hash_key(&clz_addr).to_vec(),
+                        value: Some(alloy_primitives::keccak256(&clz_code).to_vec()),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let make = |forks: ForkSchedule, timestamp: u64| {
+            Rpc::new(TestChain {
+                chain_id: 1,
+                forks,
+                state: state.clone(),
+                number: 1,
+                timestamp,
+                native: Arc::default(),
+                included: None,
+                #[cfg(feature = "pq")]
+                history_error: None,
+            })
+        };
+
+        let staged = ForkSchedule {
+            osaka_time: Some(1_000),
+            sei_amsterdam_time: Some(2_000),
+        };
+        let to = format!("0x{}", hex::encode(clz_addr));
+
+        let pre = make(staged, 999);
+        let pre_res: Result<Value, _> = module(pre)
+            .unwrap()
+            .call("eth_call", (json!({"to": to}), "latest"))
+            .await;
+        assert!(pre_res.is_err(), "CLZ must fail before osaka_time");
+
+        let post = make(staged, 1_000);
+        let post_res: Value = module(post)
+            .unwrap()
+            .call("eth_call", (json!({"to": to}), "latest"))
+            .await
+            .expect("CLZ must succeed at osaka_time");
+        assert_eq!(
+            post_res,
+            json!(format!("0x{:064x}", 255u64)),
+            "CLZ(1) == 255 at osaka_time"
+        );
+
+        let est_pre: Result<Value, _> = module(make(staged, 999))
+            .unwrap()
+            .call("eth_estimateGas", (json!({"to": to}), "latest"))
+            .await;
+        assert!(
+            est_pre.is_err(),
+            "estimateGas on CLZ must fail before osaka_time"
+        );
+
+        let est_post: Value = module(make(staged, 1_000))
+            .unwrap()
+            .call("eth_estimateGas", (json!({"to": to}), "latest"))
+            .await
+            .expect("estimateGas on CLZ must succeed at osaka_time");
+        assert!(est_post.is_string());
+
+        // Pre-Osaka (unscheduled) call gas cap is 10M; scheduled Osaka raises it to 16,777,216.
+        assert_eq!(ForkSchedule::PRAGUE.call_gas_cap(), 10_000_000);
+        assert_eq!(staged.call_gas_cap(), 16_777_216);
     }
 }

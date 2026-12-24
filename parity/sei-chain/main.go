@@ -39,9 +39,11 @@ type tcase struct {
 }
 
 type input struct {
-	ChainID  uint64    `json:"chain_id"`
-	Fork     string    `json:"fork"`
-	Context  blockCtx  `json:"context"`
+	ChainID          uint64    `json:"chain_id"`
+	Fork             string    `json:"fork"`
+	OsakaTime        *uint64   `json:"osaka_time,omitempty"`
+	SeiAmsterdamTime *uint64   `json:"sei_amsterdam_time,omitempty"`
+	Context          blockCtx  `json:"context"`
 	PreState []account `json:"pre_state"`
 	Txs      []string  `json:"txs"`
 	// Cut says that txs are the transactions of the lane blocks, not yet in
@@ -134,6 +136,7 @@ func main() {
 		}
 	}
 	cases = append(cases, generate(*seed, *count)...)
+	cases = append(cases, forkScheduleCases()...)
 	cases = append(cases, stakingCases(*seed, *stakingChains)...)
 	cases = append(cases, firstBlockCase())
 	for i := range cases {
@@ -162,8 +165,24 @@ type readOnlyStore struct{ *evmonly.MemoryStore }
 func (readOnlyStore) CommitStateChanges(int64, *gigatypes.StateChangeSet) error { return nil }
 
 func run(in input) (*output, error) {
-	if in.Fork != "sei-amsterdam" {
-		return nil, fmt.Errorf("unsupported fork %q", in.Fork)
+	chainCfg := evmonly.DefaultChainConfig()
+	chainCfg.ChainID = new(big.Int).SetUint64(in.ChainID)
+	if in.OsakaTime != nil || in.SeiAmsterdamTime != nil {
+		chainCfg.OsakaTime = in.OsakaTime
+		chainCfg.SeiAmsterdamTime = in.SeiAmsterdamTime
+	} else {
+		switch in.Fork {
+		case "prague":
+			chainCfg.OsakaTime = nil
+			chainCfg.SeiAmsterdamTime = nil
+		case "osaka":
+			zero := uint64(0)
+			chainCfg.OsakaTime = &zero
+			chainCfg.SeiAmsterdamTime = nil
+		case "sei-amsterdam":
+		default:
+			return nil, fmt.Errorf("unsupported fork %q", in.Fork)
+		}
 	}
 	state := evmonly.NewMemoryState()
 	addresses := map[common.Address]map[common.Hash]struct{}{}
@@ -196,7 +215,10 @@ func run(in input) (*output, error) {
 		txs[i] = raw
 	}
 	receipts := evmonly.NewMemoryReceiptStore()
-	cfg := evmonly.Config{DisableGasPriceCheck: true}
+	cfg := evmonly.Config{
+		ChainConfig:          chainCfg,
+		DisableGasPriceCheck: true,
+	}
 	opts := []evmonly.Option{
 		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
 		evmonly.WithReceiptStore(receipts),

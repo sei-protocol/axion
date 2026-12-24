@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use axion_engine::{Natives, NoNatives, SpecId, StateReadError};
+use axion_engine::{ForkSchedule, Natives, NoNatives, StateReadError};
 use axion_executor::FlatState;
 use axion_rpc::{Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup};
 use tracing::error;
@@ -43,8 +43,8 @@ impl axion_rpc::Chain for Chain {
         self.network.evm.chain_id
     }
 
-    fn spec(&self) -> SpecId {
-        self.network.evm.spec
+    fn forks(&self) -> ForkSchedule {
+        self.network.evm.forks
     }
 
     fn gas_limit(&self) -> u64 {
@@ -203,6 +203,8 @@ impl axion_rpc::Chain for Chain {
 
     fn admission(&self) -> Option<Arc<dyn axion_rpc::Admission>> {
         self.published.reset(&self.state, self.next);
+        self.published
+            .set_timestamp(self.head.as_ref().map_or(0, |road| road.timestamp));
         Some(Arc::new(self.gate()))
     }
 

@@ -13,8 +13,7 @@ use axion_engine::{
     Natives, NoNatives, Sequential, MAX_INPUT,
 };
 use axion_executor::{
-    execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, Row, Rows, SpecId,
-    StateReadError,
+    execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, Row, Rows, StateReadError,
 };
 use axion_state_layout::{balance_key, flat, storage_key};
 use axion_types::{BlockContext, OrderedBlock};
@@ -150,7 +149,7 @@ fn run(engine: &dyn Engine) -> (BlockOutput, FlatState) {
     let (mut state, block) = case();
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let output =
@@ -175,7 +174,7 @@ fn a_failed_state_read_cannot_apply_a_block() {
     let (_, block) = case();
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let stm = BlockStm {
@@ -315,7 +314,7 @@ fn run_undo(engine: &dyn Engine, natives: &Undo) -> (BlockOutput, FlatState) {
         .collect();
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let output =
@@ -345,7 +344,7 @@ fn a_native_takes_no_more_input_than_the_limit() {
     ];
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     for engine in [&Sequential as &dyn Engine, &axion_engine::Evm2Sequential] {
@@ -437,7 +436,7 @@ fn repeated_native_payouts_preserve_the_cold_escrows_starting_balance() {
     let sender = address(&SigningKey::from_slice(&[2; 32]).unwrap());
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let run = |engine: &dyn Engine| {
@@ -516,7 +515,7 @@ fn native_balance_overflow_halts_all_engines() {
         .collect();
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let blockstm = BlockStm {

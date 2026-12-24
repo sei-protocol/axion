@@ -39,7 +39,7 @@ pub(super) fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, HashedRoad) {
     };
     let env = Env {
         chain_id: chain.network.evm.chain_id,
-        spec: chain.network.evm.spec,
+        spec: chain.network.evm.spec_at(1_700_000_000),
         number: due.height - 1,
         timestamp: 1_700_000_000,
         time_nanos: 1_700_000_000_000_000_000,

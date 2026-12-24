@@ -25,7 +25,9 @@ pub mod pq;
 
 use axion_flat_state::{diff_writes, FlatStateError, WithAbsent};
 
-pub use axion_engine::{Log, NoNatives, Receipt, Refusal, Rejection, SpecId, StateReadError};
+pub use axion_engine::{
+    ForkSchedule, Log, NoNatives, Receipt, Refusal, Rejection, SpecId, StateReadError,
+};
 pub use axion_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 pub use axion_flat_state::{
     Absent, FlatState, Layer, Pending, Row, RowChange, Rows, View, Visit, VisitError,
@@ -40,9 +42,17 @@ const PARALLEL_TXS: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainSpec {
     pub chain_id: u64,
-    pub spec: SpecId,
+    pub forks: ForkSchedule,
     /// The height from which a batch is authorized: never, when `None`.
     pub h_batch: Option<u64>,
+}
+
+impl ChainSpec {
+    /// Resolves the active EVM fork for a block at `timestamp` (Unix seconds).
+    #[inline]
+    pub const fn spec_at(&self, timestamp: u64) -> SpecId {
+        self.forks.spec_at(timestamp)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,7 +572,7 @@ fn environment(context: &BlockContext, chain: &ChainSpec) -> Result<Env, BlockEr
     }
     Ok(Env {
         chain_id: chain.chain_id,
-        spec: chain.spec,
+        spec: chain.spec_at(context.timestamp),
         number: context.number,
         timestamp: context.timestamp,
         time_nanos: context.time_nanos,

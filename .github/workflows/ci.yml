@@ -56,6 +56,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -81,6 +82,10 @@ jobs:
 
       - name: Check the axion CLI binary
         run: cargo check --locked -p axion-follow --bin axion ${{ matrix.features }}
+
+      - name: Check axion-bud no_std build on wasm32
+        if: matrix.name == 'check'
+        run: cargo check --locked -p axion-bud --no-default-features --target wasm32-unknown-unknown
 
       - name: Check classical admission with a PQ decoder
         if: matrix.name == 'check-pq'

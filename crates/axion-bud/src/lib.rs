@@ -193,6 +193,7 @@ impl Budlet<'_> {
             .checked_add(self.key.len())
             .and_then(|n| n.checked_add(self.value.len()))
             .and_then(|n| n.checked_add(self.previous.len()))
+            .filter(|&n| n <= isize::MAX as usize)
             .ok_or(BudError::FieldTooLarge)?;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&key_len.to_be_bytes());
@@ -469,6 +470,9 @@ impl BudTree {
         let Ok(idx) = budlets.binary_search_by(|b| b.key.cmp(key)) else {
             return Ok(None);
         };
+        if budlets[idx].leaf_hash()? != self.levels[0][idx] {
+            return Err(BudError::BudHashMismatch);
+        }
         let siblings = self.siblings(idx as u64)?;
         Ok(Some(BudProof {
             budlet: budlets[idx].to_owned(),
@@ -479,6 +483,8 @@ impl BudTree {
     }
 
     /// Builds a [`BudProof`] for `key` from owned budlets using the retained tree levels.
+    ///
+    /// `budlets` must be the same strictly ascending slice used to construct `self`.
     pub fn prove_owned(
         &self,
         budlets: &[OwnedBudlet],
@@ -493,6 +499,9 @@ impl BudTree {
         let Ok(idx) = budlets.binary_search_by(|b| b.key.as_slice().cmp(key)) else {
             return Ok(None);
         };
+        if budlets[idx].as_budlet().leaf_hash()? != self.levels[0][idx] {
+            return Err(BudError::BudHashMismatch);
+        }
         let siblings = self.siblings(idx as u64)?;
         Ok(Some(BudProof {
             budlet: budlets[idx].clone(),
@@ -528,10 +537,11 @@ fn hash_next_level(prev: &[Hash]) -> Vec<Hash> {
     let out_len = pairs + usize::from(has_odd);
     #[cfg(feature = "rayon")]
     if pairs >= PARALLEL_LEAVES {
-        let mut out: Vec<Hash> = (0..pairs)
+        let mut out = Vec::with_capacity(out_len);
+        (0..pairs)
             .into_par_iter()
             .map(|i| inner_hash(&prev[2 * i], &prev[2 * i + 1]))
-            .collect();
+            .collect_into_vec(&mut out);
         if has_odd {
             out.push(prev[prev.len() - 1]);
         }
@@ -627,6 +637,7 @@ impl BudProof {
             .checked_add(budlet_bytes.len())
             .and_then(|n| n.checked_add(16))
             .and_then(|n| n.checked_add(self.siblings.len().checked_mul(32)?))
+            .filter(|&n| n <= isize::MAX as usize)
             .ok_or(BudError::FieldTooLarge)?;
         let mut out = Vec::with_capacity(total);
         out.push(BUD_PROOF_VERSION);
@@ -788,11 +799,18 @@ impl BudStateProof {
     }
 
     /// Returns the proven BUD payload of `key` at `height`, or `None` if
-    /// `height` lies outside `[not_modified_since, block_height]`.
+    /// `height` is not proven by this state proof.
+    ///
+    /// When `previous` is empty and `not_modified_since == 0` (the pre-tombstone
+    /// sentinel for an absent prior row), no historical height below
+    /// `block_height` is claimed because a deleted-and-recreated key carries the
+    /// same sentinel.
     pub fn value_at(&self, height: u64) -> Option<&[u8]> {
         if height == self.app_hash_data.height {
             Some(&self.bud_proof.budlet.value)
-        } else if height >= self.bud_proof.budlet.not_modified_since
+        } else if (!self.bud_proof.budlet.previous.is_empty()
+            || self.bud_proof.budlet.not_modified_since > 0)
+            && height >= self.bud_proof.budlet.not_modified_since
             && height < self.app_hash_data.height
         {
             Some(&self.bud_proof.budlet.previous)
@@ -927,5 +945,73 @@ mod tests {
             let proof = tree.prove_owned(&owned, &owned[idx].key).unwrap().unwrap();
             assert_eq!(proof.verify(&tree.bud_hash()), Ok(true));
         }
+    }
+
+    #[test]
+    fn state_proof_zero_sentinel_does_not_claim_prior_absence() {
+        // Key written at height 1, deleted at height 5, recreated at height 10:
+        // without FlatKV tombstones, the recreate budlet has previous=[] and not_modified_since=0.
+        let b = [Budlet {
+            key: b"recreated",
+            value: &[0, 0x99],
+            previous: &[],
+            not_modified_since: 0,
+        }];
+        let tree = BudTree::from_budlets(&b).unwrap();
+        let proof = tree.prove(&b, b"recreated").unwrap().unwrap();
+        let ah = AppHashData {
+            chain_id: 713715,
+            height: 10,
+            block_hash: [0x11; 32],
+            state_hash: [0x22; 32],
+            bud_hash: tree.bud_hash(),
+            receipt_hash: [0x44; 32],
+            previous: [0x55; 32],
+        };
+        let sp = BudStateProof::new(ah, proof).unwrap();
+        assert_eq!(sp.value_at(10), Some(&[0, 0x99][..]));
+        assert_eq!(sp.value_at(9), None);
+        assert_eq!(sp.value_at(5), None);
+        assert_eq!(sp.value_at(1), None);
+        assert_eq!(sp.value_at(0), None);
+    }
+
+    #[test]
+    fn prove_rejects_mismatched_budlets_slice() {
+        let block_a = [
+            Budlet {
+                key: b"k1",
+                value: &[0, 1],
+                previous: &[],
+                not_modified_since: 0,
+            },
+            Budlet {
+                key: b"k2",
+                value: &[0, 2],
+                previous: &[],
+                not_modified_since: 0,
+            },
+        ];
+        let block_b = [
+            Budlet {
+                key: b"k1",
+                value: &[0, 9],
+                previous: &[],
+                not_modified_since: 0,
+            },
+            Budlet {
+                key: b"k2",
+                value: &[0, 8],
+                previous: &[],
+                not_modified_since: 0,
+            },
+        ];
+        let tree = BudTree::from_budlets(&block_a).unwrap();
+        assert_eq!(tree.prove(&block_b, b"k1"), Err(BudError::BudHashMismatch));
+        let owned_b: Vec<OwnedBudlet> = block_b.iter().map(Budlet::to_owned).collect();
+        assert_eq!(
+            tree.prove_owned(&owned_b, b"k1"),
+            Err(BudError::BudHashMismatch)
+        );
     }
 }

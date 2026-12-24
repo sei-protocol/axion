@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Stdout};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -158,24 +159,28 @@ pub(crate) async fn run_tui(
     let (tx, mut rx) = mpsc::channel::<StatusSnapshot>(4);
     let refresh_now = Arc::new(Notify::new());
     let poller_notify = Arc::clone(&refresh_now);
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let poller_paused = Arc::clone(&paused_flag);
 
     let poller = tokio::spawn(async move {
         let mut prev: Option<PrevSample> = None;
         loop {
-            let now = Instant::now();
-            let snap = collect_status_snapshot(
-                &metrics,
-                rpc.as_deref(),
-                timeout,
-                prev.as_ref().map(|p| (p, now)),
-            )
-            .await;
-            prev = Some(PrevSample {
-                at: now,
-                snapshot: snap.clone(),
-            });
-            if tx.send(snap).await.is_err() {
-                break;
+            if !poller_paused.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                let snap = collect_status_snapshot(
+                    &metrics,
+                    rpc.as_deref(),
+                    timeout,
+                    prev.as_ref().map(|p| (p, now)),
+                )
+                .await;
+                prev = Some(PrevSample {
+                    at: now,
+                    snapshot: snap.clone(),
+                });
+                if tx.send(snap).await.is_err() {
+                    break;
+                }
             }
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
@@ -235,9 +240,16 @@ pub(crate) async fn run_tui(
                                 break;
                             }
                         }
-                        KeyCode::Char('p') => state.paused = !state.paused,
+                        KeyCode::Char('p') => {
+                            state.paused = !state.paused;
+                            paused_flag.store(state.paused, Ordering::Relaxed);
+                            if !state.paused {
+                                refresh_now.notify_one();
+                            }
+                        }
                         KeyCode::Char('r') => {
                             state.paused = false;
+                            paused_flag.store(false, Ordering::Relaxed);
                             refresh_now.notify_one();
                         }
                         KeyCode::Char('?') => state.show_help = !state.show_help,
@@ -429,7 +441,12 @@ fn draw_overview(
     pal: &Palette,
 ) {
     let narrow = area.width < 100;
-    let show_sparks = area.height >= 20 && !state.tx_history.is_empty();
+    let show_sparks = !state.tx_history.is_empty()
+        && if narrow {
+            area.height >= 32
+        } else {
+            area.height >= 24
+        };
 
     let rows = if !snap.healthy {
         Layout::default()
@@ -1012,8 +1029,19 @@ mod tests {
             state.tab = tab;
             let frame = render_to_string(&state, 120, 32);
             assert!(frame.contains("AXION"));
-            let narrow = render_to_string(&state, 72, 20);
+            let narrow = render_to_string(&state, 80, 24);
             assert!(narrow.contains("AXION"));
+            if tab == Tab::Overview {
+                assert!(
+                    narrow.contains("lag_roads"),
+                    "80x24 overview hid lag:\n{narrow}"
+                );
+                assert!(narrow.contains("rss="), "80x24 overview hid rss:\n{narrow}");
+                assert!(
+                    narrow.contains("disk"),
+                    "80x24 overview hid disk:\n{narrow}"
+                );
+            }
         }
     }
 }

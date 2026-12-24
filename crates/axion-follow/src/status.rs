@@ -45,6 +45,19 @@ pub(crate) struct StatusSnapshot {
     pub commit: Option<String>,
     pub actors_down: Vec<String>,
     pub restarted: bool,
+    // Legacy top-level keys kept for backwards compatibility with scripts reading old `--json status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_road: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_road: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roads_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub txs_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpc_chain_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpc_block_number: Option<String>,
     pub height: HeightStatus,
     pub throughput: ThroughputStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,6 +462,26 @@ async fn fetch_rpc_status(addr: &str, timeout: Duration) -> RpcStatus {
         if let Some(Ok(v)) = results.get(4) {
             out.gas_price = v.as_str().map(ToOwned::to_owned);
         }
+    } else {
+        // Fallback for proxies/gateways that reject JSON-RPC batch arrays.
+        let chain_call = [("eth_chainId", serde_json::json!([]))];
+        let blk_call = [("eth_blockNumber", serde_json::json!([]))];
+        let (chain_res, blk_res) = tokio::join!(
+            json_rpc_batch(addr, &chain_call, timeout),
+            json_rpc_batch(addr, &blk_call, timeout),
+        );
+        if let Ok(r) = chain_res {
+            out.reachable = true;
+            if let Some(Ok(v)) = r.first() {
+                out.chain_id = v.as_str().map(ToOwned::to_owned);
+            }
+        }
+        if let Ok(r) = blk_res {
+            out.reachable = true;
+            if let Some(Ok(v)) = r.first() {
+                out.block_number = v.as_str().map(ToOwned::to_owned);
+            }
+        }
     }
     out
 }
@@ -504,10 +537,10 @@ pub(crate) fn build_snapshot(
         app_road: m.get_u64("axion_validator_app_road"),
         room: m.get_u64("axion_validator_room"),
         latency_p50_ms: m
-            .histogram_quantile("axion_latency_seconds", &[], 0.50)
+            .histogram_quantile("axion_latency_seconds", &[("stage", "execute")], 0.50)
             .map(|s| s * 1000.0),
         latency_p95_ms: m
-            .histogram_quantile("axion_latency_seconds", &[], 0.95)
+            .histogram_quantile("axion_latency_seconds", &[("stage", "execute")], 0.95)
             .map(|s| s * 1000.0),
         r2e_p50_ms: m
             .histogram_quantile("axion_receive_to_execute_seconds", &[], 0.50)
@@ -516,10 +549,10 @@ pub(crate) fn build_snapshot(
             .histogram_quantile("axion_receive_to_execute_seconds", &[], 0.95)
             .map(|s| s * 1000.0),
         commit_p50_ms: m
-            .histogram_quantile("axion_validator_commit_seconds", &[], 0.50)
+            .histogram_quantile("axion_validator_commit_interval_seconds", &[], 0.50)
             .map(|s| s * 1000.0),
         commit_p95_ms: m
-            .histogram_quantile("axion_validator_commit_seconds", &[], 0.95)
+            .histogram_quantile("axion_validator_commit_interval_seconds", &[], 0.95)
             .map(|s| s * 1000.0),
     };
 
@@ -552,9 +585,9 @@ pub(crate) fn build_snapshot(
             senders: m.get_u64("axion_validator_mempool_senders"),
             sealed_blocks: m.get_u64("axion_validator_mempool_sealed_blocks"),
             finalised_txs: m.get_u64("axion_validator_mempool_finalised_txs"),
-            admitted_total: m.get_u64("axion_validator_admitted_txs_total"),
+            admitted_total: m.get_u64("axion_validator_admitted_total"),
             admitted_per_s: None,
-            refused_total: m.get_u64("axion_admission_refused_total"),
+            refused_total: m.sum("axion_refused_total").map(|v| v as u64),
             in_flight_by_stage,
         })
     } else {
@@ -642,10 +675,10 @@ pub(crate) fn build_snapshot(
     let mut tx_bytes: Option<u64> = None;
     for s in m.samples("axion_p2p_message_bytes_total") {
         match s.labels.get("direction").map(String::as_str) {
-            Some("in") | Some("recv") => {
+            Some("received") | Some("in") | Some("recv") => {
                 rx_bytes = Some(rx_bytes.unwrap_or(0).saturating_add(s.value as u64));
             }
-            Some("out") | Some("send") => {
+            Some("sent") | Some("out") | Some("send") => {
                 tx_bytes = Some(tx_bytes.unwrap_or(0).saturating_add(s.value as u64));
             }
             _ => {}
@@ -730,6 +763,9 @@ pub(crate) fn build_snapshot(
         rpc.errors_total = m.sum("axion_rpc_errors_total").map(|v| v as u64);
     }
 
+    let rpc_chain_id = rpc_status.as_ref().and_then(|r| r.chain_id.clone());
+    let rpc_block_number = rpc_status.as_ref().and_then(|r| r.block_number.clone());
+
     StatusSnapshot {
         timestamp_ms,
         metrics: metrics_addr.to_owned(),
@@ -741,6 +777,12 @@ pub(crate) fn build_snapshot(
         commit,
         actors_down,
         restarted: false,
+        next_road: height.next_road,
+        checked_road: height.checked_road,
+        roads_total: throughput.roads_total,
+        txs_total: throughput.txs_total,
+        rpc_chain_id,
+        rpc_block_number,
         height,
         throughput,
         mempool,
@@ -825,16 +867,24 @@ pub(crate) fn apply_rates(curr: &mut StatusSnapshot, prev: &PrevSample, now: Ins
     curr.restarted = restarted;
 }
 
+fn sanitize_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 pub(crate) fn render_one_shot_text(s: &StatusSnapshot) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "metrics:      {}", s.metrics);
+    let _ = writeln!(out, "metrics:      {}", sanitize_text(&s.metrics));
     let _ = writeln!(out, "healthy:      {}", s.healthy);
     let _ = writeln!(out, "ready:        {}", s.ready);
-    let _ = writeln!(out, "role:         {}", s.role);
+    let _ = writeln!(out, "role:         {}", sanitize_text(&s.role));
     if let Some(ref ver) = s.version {
+        let ver = sanitize_text(ver);
         match &s.commit {
             Some(c) if !c.is_empty() => {
+                let c = sanitize_text(c);
                 let _ = writeln!(out, "build:        {ver} ({c})");
             }
             _ => {
@@ -843,7 +893,8 @@ pub(crate) fn render_one_shot_text(s: &StatusSnapshot) -> String {
         }
     }
     if !s.actors_down.is_empty() {
-        let _ = writeln!(out, "actors_down:  {}", s.actors_down.join(", "));
+        let actors: Vec<String> = s.actors_down.iter().map(|a| sanitize_text(a)).collect();
+        let _ = writeln!(out, "actors_down:  {}", actors.join(", "));
     }
 
     if let Some(r) = s.height.next_road {
@@ -1031,5 +1082,41 @@ mod tests {
         apply_rates(&mut s3, &prev2, t0 + Duration::from_secs(4));
         assert!(s3.restarted);
         assert!(s3.throughput.tx_per_s.is_none());
+    }
+
+    #[test]
+    fn parses_real_exporter_labels_and_sanitizes_control_chars() {
+        let body = r#"
+axion_build_info{version="0.2.0\nINJECT",commit="dead\x1bbeef"} 1
+axion_latency_seconds_bucket{stage="receive",le="0.01"} 100
+axion_latency_seconds_bucket{stage="receive",le="+Inf"} 100
+axion_latency_seconds_bucket{stage="execute",le="0.01"} 0
+axion_latency_seconds_bucket{stage="execute",le="0.05"} 100
+axion_latency_seconds_bucket{stage="execute",le="+Inf"} 100
+axion_validator_road 10
+axion_validator_admitted_total 42
+axion_refused_total{reason="full"} 3
+axion_validator_commit_interval_seconds_bucket{le="0.2"} 50
+axion_validator_commit_interval_seconds_bucket{le="+Inf"} 100
+axion_p2p_message_bytes_total{direction="received",kind="block"} 1024
+axion_p2p_message_bytes_total{direction="sent",kind="vote"} 2048
+"#;
+        let m = PrometheusMetrics::parse(body);
+        let snap = build_snapshot(1000, "127.0.0.1:9090", true, true, None, &m, None);
+        // execute stage p50 must be ~30ms (not polluted by receive stage's 5ms).
+        let p50 = snap.height.latency_p50_ms.unwrap();
+        assert!(
+            p50 > 20.0 && p50 < 40.0,
+            "expected execute p50 ~30ms, got {p50}"
+        );
+        assert!(snap.height.commit_p50_ms.is_some());
+        let mp = snap.mempool.as_ref().unwrap();
+        assert_eq!(mp.admitted_total, Some(42));
+        assert_eq!(mp.refused_total, Some(3));
+        assert_eq!(snap.peers.wire_rx_bytes_total, Some(1024));
+        assert_eq!(snap.peers.wire_tx_bytes_total, Some(2048));
+        let rendered = render_one_shot_text(&snap);
+        assert!(!rendered.contains("INJECT\n") || !rendered.lines().any(|l| l == "INJECT"));
+        assert!(!rendered.contains('\x1b'));
     }
 }

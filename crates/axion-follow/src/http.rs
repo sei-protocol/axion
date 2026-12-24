@@ -279,19 +279,30 @@ pub(crate) async fn json_rpc_batch(
     } else {
         &base_path
     };
-    let req_items: Vec<Value> = calls
-        .iter()
-        .enumerate()
-        .map(|(idx, (method, params))| {
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": (idx + 1) as u64,
-                "method": method,
-                "params": params,
-            })
+    let single = calls.len() == 1;
+    let payload = if single {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1u64,
+            "method": calls[0].0,
+            "params": calls[0].1,
         })
-        .collect();
-    let payload = Value::Array(req_items).to_string();
+        .to_string()
+    } else {
+        let req_items: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, (method, params))| {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": (idx + 1) as u64,
+                    "method": method,
+                    "params": params,
+                })
+            })
+            .collect();
+        Value::Array(req_items).to_string()
+    };
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
@@ -301,11 +312,17 @@ pub(crate) async fn json_rpc_batch(
     if status != 200 {
         return Err(format!("HTTP {status}"));
     }
-    let parsed: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid JSON-RPC batch response: {e}"))?;
-    let items = parsed
-        .as_array()
-        .ok_or_else(|| "JSON-RPC batch response was not an array".to_owned())?;
+    let parsed: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON-RPC response: {e}"))?;
+    let single_vec;
+    let items: &[Value] = if single && parsed.is_object() {
+        single_vec = [parsed];
+        &single_vec
+    } else {
+        parsed
+            .as_array()
+            .ok_or_else(|| "JSON-RPC batch response was not an array".to_owned())?
+    };
     let mut out: Vec<Result<Value, String>> = (0..calls.len())
         .map(|_| Err("missing item in JSON-RPC batch response".to_owned()))
         .collect();
@@ -424,11 +441,14 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
         if chunk_len == 0 {
             break;
         }
-        if input.len() < chunk_len + 2 {
+        let needed = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| "chunk length overflow".to_owned())?;
+        if input.len() < needed {
             return Err("truncated chunked HTTP body".to_owned());
         }
         out.extend_from_slice(&input[..chunk_len]);
-        input = &input[chunk_len + 2..];
+        input = &input[needed..];
     }
     Ok(out)
 }
@@ -471,6 +491,7 @@ axion_road_latency_seconds_bucket{le="+Inf"} 100
     fn decodes_chunked_body() {
         let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(body).unwrap(), b"hello world");
+        assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n").is_err());
     }
 
     #[test]

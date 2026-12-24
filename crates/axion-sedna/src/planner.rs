@@ -276,7 +276,7 @@ pub fn plan_rateless_with_gas(
         {
             continue;
         }
-        for s in 1..=k_req.min(MAX_SYMBOLS_PER_BUNDLE) {
+        for s in 1..=MAX_SYMBOLS_PER_BUNDLE.min(MDS_SYMBOLS) {
             let lanes_needed = k_req.div_ceil(s);
             if lanes_needed > honest {
                 continue;
@@ -305,6 +305,9 @@ pub fn plan_rateless_with_gas(
                     }
                     break;
                 }
+            }
+            if s > k_req {
+                break;
             }
         }
     }
@@ -359,6 +362,7 @@ mod tests {
                 expiry: 1,
                 fee_per_byte: 1,
                 gas_limit,
+                bounty: 0,
                 symbol_len: width.try_into().unwrap(),
                 decode_threshold: threshold.try_into().unwrap(),
                 symbols_per_lane: rows,
@@ -534,5 +538,35 @@ mod tests {
         assert!(mds.total_bytes < naive.total_bytes);
         assert!(rtl.total_bytes < naive.total_bytes);
         assert!(rtl.early_decode_prob < naive.early_decode_prob);
+    }
+
+    #[test]
+    fn rateless_planner_allows_symbols_per_lane_above_threshold_for_gas_reservation() {
+        // For payload=64, sym_len=64, k_req=2, a 2-symbol bundle is 444 B
+        // (max 56,832 gas), so 100,000 gas requires s > k_req within the
+        // certified Vandermonde prefix.
+        let plan = plan_rateless_with_gas(20, 4, 1e-3, 1e-5, 0.05, 64, 100_000, &[64]).unwrap();
+        assert!(plan.symbols_per_lane > plan.decode_threshold);
+        assert!(plan.lanes * plan.symbols_per_lane <= MDS_SYMBOLS);
+        let lanes: Vec<_> = (0..plan.lanes).map(|i| [i as u8; 32]).collect();
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 5,
+            fee_per_byte: 1,
+            gas_limit: 100_000,
+            bounty: 0,
+            symbol_len: plan.symbol_len.try_into().unwrap(),
+            decode_threshold: plan.decode_threshold.try_into().unwrap(),
+            symbols_per_lane: plan.symbols_per_lane,
+            lanes: &lanes,
+            sigma: [5; SIGMA_LEN],
+        };
+        let (_, bundles) =
+            build_bundles(&SigningKey::from_bytes(&[3; 32]), &params, &[0xaa; 64]).unwrap();
+        assert_eq!(bundles.len(), plan.lanes);
+        for b in bundles {
+            b.check_accounting(Some(b.lane), 1, 1).unwrap();
+        }
     }
 }

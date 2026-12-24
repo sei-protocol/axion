@@ -779,3 +779,34 @@ fn underpriced_and_unfunded_bundles_are_dropped_even_on_testnet() {
         assert!(acc.take_changes().is_empty());
     }
 }
+
+#[test]
+fn junk_0x7e_envelope_does_not_read_parent_state() {
+    struct NoParentRead;
+    impl axion_pipeline::decoding::SednaLedger for NoParentRead {
+        fn read_parent<T>(
+            &self,
+            _: u64,
+            _: impl FnOnce(&FlatState) -> Result<T, String>,
+        ) -> Result<T, String> {
+            Err("unexpected parent state read for junk 0x7e road".into())
+        }
+    }
+
+    let network = active_network(30_000_000);
+    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let junk = vec![0x7e, 0xff, 0x00];
+    let mut lanes = vec![(lane_id_for(lane_key(1)), 1)];
+    let (_, result) = resolve_sedna_road(
+        &network,
+        road(1, vec![junk]),
+        &mut lanes,
+        &mut acc,
+        &NoParentRead,
+        &|_| None,
+    )
+    .expect("junk 0x7e should bypass parent reads");
+    assert_eq!(result.dropped_invalid, 1);
+    assert_eq!(result.verified_bundles, 0);
+    assert_eq!(acc.pending_count(), 0);
+}

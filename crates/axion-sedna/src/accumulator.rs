@@ -296,14 +296,129 @@ impl Accumulator {
                 _ => *item = None,
             }
         }
-        candidates.par_iter_mut().for_each(|item| {
-            if item
-                .as_ref()
-                .is_some_and(|(b, _)| b.verify_signatures().is_err())
-            {
+        // Verify signatures in parallel waves bounded by each payer's remaining
+        // balance in finalized order. Once verified inclusions exhaust a
+        // deposit, later distinct bundles for that deposit are never verified,
+        // while an invalid signature never displaces a later funded inclusion.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SigState {
+            Pending,
+            Verified,
+            Failed,
+        }
+        let mut sig_state: Vec<SigState> = candidates
+            .iter()
+            .map(|c| {
+                if c.is_some() {
+                    SigState::Pending
+                } else {
+                    SigState::Failed
+                }
+            })
+            .collect();
+        let mut by_payer: HashMap<[u8; 20], Vec<usize>> = HashMap::new();
+        let mut zero_fee = Vec::new();
+        for &index in &order {
+            let Some((_, payment)) = &candidates[index] else {
+                continue;
+            };
+            if payment.amount == 0 {
+                zero_fee.push(index);
+            } else {
+                by_payer.entry(payment.payer).or_default().push(index);
+            }
+        }
+        if !zero_fee.is_empty() {
+            zero_fee.sort_unstable();
+            zero_fee.dedup();
+            let results: Vec<(usize, bool)> = zero_fee
+                .par_iter()
+                .map(|&index| {
+                    let ok = candidates[index]
+                        .as_ref()
+                        .is_some_and(|(b, _)| b.verify_signatures().is_ok());
+                    (index, ok)
+                })
+                .collect();
+            for (index, ok) in results {
+                sig_state[index] = if ok {
+                    SigState::Verified
+                } else {
+                    candidates[index] = None;
+                    SigState::Failed
+                };
+            }
+        }
+        let mut active_payers: Vec<Vec<usize>> = by_payer.into_values().collect();
+        let mut queued = vec![false; candidates.len()];
+        let mut batch = Vec::new();
+        while !active_payers.is_empty() {
+            batch.clear();
+            queued.fill(false);
+            let mut next_active = Vec::new();
+            for list in active_payers {
+                let mut spent = 0u128;
+                let mut picked = false;
+                for &index in &list {
+                    let Some((_, payment)) = &candidates[index] else {
+                        continue;
+                    };
+                    match sig_state[index] {
+                        SigState::Failed => continue,
+                        SigState::Verified => {
+                            if payment.amount <= payment.balance.saturating_sub(spent) {
+                                spent += payment.amount;
+                            }
+                        }
+                        SigState::Pending => {
+                            if payment.amount > payment.balance.saturating_sub(spent) {
+                                continue;
+                            }
+                            spent += payment.amount;
+                            if !queued[index] {
+                                queued[index] = true;
+                                batch.push(index);
+                                picked = true;
+                            }
+                        }
+                    }
+                }
+                if picked {
+                    next_active.push(list);
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let results: Vec<(usize, bool)> = batch
+                .par_iter()
+                .map(|&index| {
+                    let ok = candidates[index]
+                        .as_ref()
+                        .is_some_and(|(b, _)| b.verify_signatures().is_ok());
+                    (index, ok)
+                })
+                .collect();
+            let mut any_failed = false;
+            for (index, ok) in results {
+                sig_state[index] = if ok {
+                    SigState::Verified
+                } else {
+                    candidates[index] = None;
+                    any_failed = true;
+                    SigState::Failed
+                };
+            }
+            if !any_failed {
+                break;
+            }
+            active_payers = next_active;
+        }
+        for (item, state) in candidates.iter_mut().zip(sig_state) {
+            if state != SigState::Verified {
                 *item = None;
             }
-        });
+        }
         self.dirty.clear();
         self.dirty_symbols.clear();
         self.deleted_slots.clear();
@@ -837,5 +952,81 @@ mod tests {
             dec.pivotal_payouts,
             vec![(lanes[0], 20), (lanes[1], 20), (lanes[2], 10)]
         );
+    }
+
+    #[test]
+    fn deposit_verification_bounds_valid_flood_without_displacing_after_invalid_sig() {
+        let sk = SigningKey::from_bytes(&[29u8; 32]);
+        let lanes: [LaneKey; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let params = SendParams {
+            variant: Variant::Mds,
+            nonce: 1,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 0,
+            symbol_len: 64,
+            decode_threshold: 2,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [6u8; SIGMA_LEN],
+        };
+        let (_, bundles) = build_bundles(&sk, &params, &[0x11; 64]).unwrap();
+        let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
+
+        // Balance covers only 1 inclusion: later distinct bundles sharing the
+        // deposit are not included (and skipped after wave 1 exhausts balance).
+        let mut acc = Accumulator::new(1);
+        let out = acc
+            .ingest_paid_road(
+                1,
+                &[
+                    (lanes[0], &raw[0]),
+                    (lanes[1], &raw[1]),
+                    (lanes[2], &raw[2]),
+                    (lanes[3], &raw[3]),
+                ],
+                u64::MAX,
+                |_| {
+                    Ok(Some(FeeQuote {
+                        payer: [0xaa; 20],
+                        amount: 10,
+                        balance: 10,
+                    }))
+                },
+            )
+            .unwrap();
+        assert_eq!(out.verified_bundles, 1);
+        assert_eq!(out.dropped_invalid, 3);
+        assert_eq!(out.fees, BTreeMap::from([([0xaa; 20], 10)]));
+
+        // An invalid-signature bundle before a valid bundle must not displace
+        // the funded valid bundle in wave 2.
+        let mut forged = bundles[0].clone();
+        forged.bundle_sig[0] ^= 1;
+        let forged_raw = forged.encode();
+        let mut acc = Accumulator::new(1);
+        let out = acc
+            .ingest_paid_road(
+                1,
+                &[
+                    (lanes[0], &forged_raw),
+                    (lanes[1], &raw[1]),
+                    (lanes[2], &raw[2]),
+                ],
+                u64::MAX,
+                |_| {
+                    Ok(Some(FeeQuote {
+                        payer: [0xbb; 20],
+                        amount: 10,
+                        balance: 10,
+                    }))
+                },
+            )
+            .unwrap();
+        assert_eq!(out.verified_bundles, 1);
+        assert_eq!(out.dropped_invalid, 2);
+        assert_eq!(out.fees, BTreeMap::from([([0xbb; 20], 10)]));
+        assert_eq!(acc.pending_count(), 1);
     }
 }

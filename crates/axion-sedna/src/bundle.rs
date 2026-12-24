@@ -423,7 +423,7 @@ impl Bundle {
         self.verify_signatures()
     }
 
-    pub(crate) fn check_id(&self) -> Result<(), BundleError> {
+    pub fn check_id(&self) -> Result<(), BundleError> {
         let expected_id = compute_tx_id(&self.header.pre, &self.header.commitment);
         if expected_id != self.tx_id {
             return Err(BundleError::TxIdMismatch);
@@ -605,6 +605,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 64,
             decode_threshold: 1,
             symbols_per_lane: 1,
@@ -622,6 +623,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 1,
             gas_limit: 21_000,
+            bounty: 0,
             payload_len: u32::from(k) * u32::from(width) - SIGMA_LEN as u32,
             symbol_len: width,
             decode_threshold: k,
@@ -653,11 +655,11 @@ mod tests {
     fn reservation_scales_with_serialized_bundle_bytes() {
         let sk = SigningKey::from_bytes(&[7; 32]);
         let mut params = single_symbol();
-        let max = 368 * MAX_GAS_PER_BYTE;
+        let max = 376 * MAX_GAS_PER_BYTE;
         params.gas_limit = max;
         let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
         let b = &mut bundles[0];
-        assert_eq!(b.encode().len(), 368);
+        assert_eq!(b.encode().len(), 376);
         b.check_accounting(Some(b.lane), 1, 1).unwrap();
         for gas in [max + 1, 50_000_000] {
             let error = BundleError::ExcessiveGasReservation { gas, max };

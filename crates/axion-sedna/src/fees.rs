@@ -59,6 +59,7 @@ mod tests {
             expiry: 10,
             fee_per_byte: 100,
             gas_limit: 21_000,
+            bounty: 0,
             symbol_len: 64,
             decode_threshold: 1,
             symbols_per_lane: 1,

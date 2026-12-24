@@ -906,6 +906,55 @@ async fn tick_lane(node: &Node) -> Option<axion_p2p::autobahn::Payload> {
     Some(block.msg.unwrap().payload.unwrap())
 }
 
+/// Commit a signed road when this node leads the view and holds a quorum.
+fn commit_lane_road(node: &Node, include_lane: bool) {
+    let mut st = node.lock();
+    let proposal = if include_lane {
+        node.proposal(&mut st).unwrap().unwrap()
+    } else {
+        st.consensus
+            .propose(SystemTime::now(), &HashMap::new())
+            .unwrap()
+            .unwrap()
+    };
+    let step = st.consensus.on_proposal(proposal).unwrap();
+    let qc = step.committed.as_ref().unwrap();
+    verify_commit_qc(qc, &st.epoch).unwrap();
+    assert_eq!(extends(qc, node.key), include_lane);
+    node.apply_consensus_step(&mut st, step).unwrap();
+}
+
+#[tokio::test]
+async fn idle_lane_seals_once_at_its_nonzero_slot() {
+    // Rank one leads the first two windows and can commit without a peer.
+    let mut net = Net::with_epochs(6);
+    let mut members = net.epochs.1.members()[..2].to_vec();
+    members[1].weight = 4;
+    let i = net
+        .seeds
+        .iter()
+        .position(|s| ed25519::public(s) == members[1].key)
+        .unwrap();
+    net.epochs = Arc::new(Every(6, Committee::new(members).unwrap()));
+    let node = Node::open_with_production_window(net.config(i), Some(3)).unwrap();
+
+    // The second window starts with a nonzero committed lane prefix.
+    for start in [0, 3] {
+        assert_eq!(node.index(), start);
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, false);
+
+        assert_eq!(node.index(), start + 1);
+        assert!(tick_lane(&node).await.unwrap().txs.is_empty());
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, true);
+
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, false);
+    }
+    assert_eq!(node.stats().lane_blocks.load(Relaxed), 2);
+}
+
 #[tokio::test]
 async fn idle_lanes_are_staggered_even_in_a_short_epoch() {
     let net = Net::with_epochs(3);
@@ -933,22 +982,6 @@ async fn idle_lanes_resume_from_signed_blocks_and_committed_ranges() {
     };
     net.epochs = Arc::new(Every(3, Committee::new(vec![member]).unwrap()));
     let open = || Node::open_with_production_window(net.config(0), Some(2)).unwrap();
-    let commit = |node: &Node, include_lane: bool| {
-        let mut st = node.lock();
-        let proposal = if include_lane {
-            node.proposal(&mut st).unwrap().unwrap()
-        } else {
-            st.consensus
-                .propose(SystemTime::now(), &HashMap::new())
-                .unwrap()
-                .unwrap()
-        };
-        let step = st.consensus.on_proposal(proposal).unwrap();
-        let qc = step.committed.as_ref().unwrap();
-        verify_commit_qc(qc, &st.epoch).unwrap();
-        assert_eq!(extends(qc, node.key), include_lane);
-        node.apply_consensus_step(&mut st, step).unwrap();
-    };
 
     let node = open();
     let payload = tick_lane(&node).await.unwrap();
@@ -961,26 +994,26 @@ async fn idle_lanes_resume_from_signed_blocks_and_committed_ranges() {
     let node = open();
     assert_eq!(node.index(), 0);
     assert!(tick_lane(&node).await.is_none());
-    commit(&node, true);
+    commit_lane_road(&node, true);
     drop(node);
 
     let node = open();
     assert_eq!(node.index(), 1);
     assert!(tick_lane(&node).await.is_none());
-    commit(&node, false);
+    commit_lane_road(&node, false);
     // Road 2 forms a one-road final window. Leave the block pending
     // across the epoch boundary and include it under the next committee.
     assert!(tick_lane(&node).await.unwrap().txs.is_empty());
-    commit(&node, false);
+    commit_lane_road(&node, false);
     assert_eq!(node.index(), 3);
     assert!(tick_lane(&node).await.is_none());
-    commit(&node, true);
+    commit_lane_road(&node, true);
     assert!(tick_lane(&node).await.is_none());
-    commit(&node, false);
+    commit_lane_road(&node, false);
 
     // Seal the final short window. The schedule resets at the next epoch.
     assert!(tick_lane(&node).await.unwrap().txs.is_empty());
-    commit(&node, true);
+    commit_lane_road(&node, true);
     assert_eq!(node.index(), 6);
 
     // A transaction wins over an idle seal and satisfies the full window.
@@ -992,9 +1025,9 @@ async fn idle_lanes_resume_from_signed_blocks_and_committed_ranges() {
     };
     node.submit(tx, 0, U256::ZERO, node.index(), false).unwrap();
     assert_eq!(tick_lane(&node).await.unwrap().txs, vec![vec![1]]);
-    commit(&node, true);
+    commit_lane_road(&node, true);
     assert!(tick_lane(&node).await.is_none());
-    commit(&node, false);
+    commit_lane_road(&node, false);
     assert!(tick_lane(&node).await.unwrap().txs.is_empty());
 }
 

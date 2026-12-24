@@ -966,6 +966,93 @@ fn distribution_network(
 }
 
 #[test]
+fn production_keeps_the_retiring_committee_until_its_settlement() {
+    use axion_gov::{
+        abi::Token,
+        distribution,
+        solstorage::{map_u64, map_word, slot},
+        staking::{self, POWER_REDUCTION},
+    };
+
+    // One seat, initially backed by 1 SEI. A second operator creates a
+    // validator with 2 SEI in epoch 0. Its staged delegation takes effect
+    // at the end of epoch 1, as projected by the registry at road 3.
+    let (mut network, incumbent, _) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
+    gov.distribution.as_mut().unwrap().production_window = Some(2);
+    let params = &mut gov.staking.as_mut().unwrap().params;
+    params.max_validators = 1;
+    params.create_validator_enabled = true;
+    let old = network.epochs.as_ref().unwrap().weights[0].0;
+    let new = axion_crypto::ed25519_pubkey_from_seed(&[2; 32]);
+    let signer = SigningKey::from_slice(&[2; 32]).unwrap();
+    let point = signer.verifying_key().to_encoded_point(false);
+    let entrant = Address::from_word(keccak256(&point.as_bytes()[1..]));
+    let funds = POWER_REDUCTION * U256::from(3);
+    network.alloc = Some(Arc::new(Alloc::from_balances(
+        1,
+        [(incumbent, funds), (entrant, funds)],
+    )));
+    let create = gov_call(
+        "createValidator(bytes32,(string,string,string,string,string),uint256,uint256,uint256,uint256)",
+        &[
+            Token::Uint(U256::from_be_bytes(new)),
+            Token::Tuple(["entrant", "", "", "", ""].map(Token::String).into()),
+            Token::Uint(U256::ZERO),
+            Token::Uint(U256::ZERO),
+            Token::Uint(U256::ZERO),
+            Token::Uint(POWER_REDUCTION),
+        ],
+    );
+    let mut state = FlatState::new();
+    let mut tip = Tip::default();
+    for height in 1..=8 {
+        let mut txs = Vec::new();
+        if height == 2 {
+            txs.push(legacy_from(
+                2,
+                0,
+                TxKind::Call(staking::ADDRESS),
+                5_000_000,
+                2_000_000_000_000_000_000,
+                &create,
+            ));
+        }
+        if height == 7 {
+            state = FlatState::from_entries(state.entries());
+            let stale = decode(&network, test_block(height, vec![])).with_producers(vec![old]);
+            assert!(plan(&Sequential, &state, &network, &tip, stale).is_err());
+        }
+        let producer = if height < 7 { old } else { new };
+        let block = decode(&network, test_block(height, txs)).with_producers(vec![producer]);
+        let planned = plan(&Sequential, &state, &network, &tip, block).unwrap();
+        let result = commit(&mut state, &network, &tip, planned).unwrap();
+        tip = result.tip;
+        if height == 2 {
+            assert!(result.output.receipts[0].status);
+        }
+        if height == 3 {
+            let registry = crate::epochs::read(state.view()).unwrap().unwrap();
+            assert_eq!(registry.epochs()[1].members[0].key, old);
+            assert_eq!(registry.epochs()[2].members[0].key, new);
+        }
+        if height >= 7 {
+            let entry = |epoch, key: [u8; 32]| {
+                let at = map_word(map_u64(slot(26), epoch), key.into());
+                let word = state
+                    .storage(&distribution::ADDRESS.into_array(), &at.to_be_bytes())
+                    .unwrap();
+                U256::from_be_bytes(word).as_limbs()[0]
+            };
+            assert_eq!(entry(1, old), if height == 7 { 2 } else { 0 });
+            assert_eq!(entry(1, new), 0);
+            assert_eq!(entry(2, old), 0);
+            assert_eq!(entry(2, new), 1);
+        }
+    }
+}
+
+#[test]
 fn production_windows_follow_canonical_roads_across_restart_without_changing_rewards() {
     use axion_gov::{
         abi::Token,

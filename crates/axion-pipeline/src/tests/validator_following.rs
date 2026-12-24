@@ -23,12 +23,25 @@ fn reward_relay_keeps_source_committee_after_a_checked_checkpoint() {
     // Epochs 0 and 1 are pinned. Exercise the first prunable committee.
     for score in [false, true] {
         let mut chain = production_chain(axion_p2p::ed25519::public(&[1; 32]), score);
-        let last = 3 * chain.network.epochs.as_ref().unwrap().params.epoch_length;
+        let params = chain.network.epochs.as_ref().unwrap().params;
+        let last = 3 * params.epoch_length;
+        let genesis = Genesis {
+            committee: chain.epochs.epoch(1).unwrap().committee,
+            first_road: 1,
+            length: params.epoch_length,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Registry::with_params(genesis.clone(), params, Some(dir.path())).unwrap();
+        chain.epochs = open();
         chain.epochs.reach(last - 1, 1).unwrap();
-        for height in [last, last + GRACE - 1, last + GRACE + 1] {
+        for height in [last, last + GRACE - 1, last + GRACE] {
             chain.hashes.checked = height;
             chain.head = Some(Arc::new(road(height)));
             chain.hand_off().unwrap();
+            // Repeat startup's restore and pruning step at the saved head.
+            drop(chain.epochs);
+            chain.epochs = open();
+            chain.reach_epochs(height).unwrap();
             assert_eq!(
                 chain.epochs.epoch(last).is_some(),
                 score && height < last + GRACE

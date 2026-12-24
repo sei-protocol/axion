@@ -421,10 +421,7 @@ fn open_chain(
             .epochs
             .check(chain.hashes.checked + 1)
             .map_err(|e| at(&e))?;
-        chain
-            .epochs
-            .reach(chain.next - 1, chain.hashes.checked + 1)
-            .map_err(|e| at(&e))?;
+        chain.reach_epochs(chain.next - 1).map_err(|e| at(&e))?;
         if let Some((dir, chain_id)) = flags.snapshots.as_ref().zip(snapshot_chain_id) {
             let producer = snapshot::Producer::new(
                 dir.clone(),

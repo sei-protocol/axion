@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
+use std::iter;
 use std::ops::Bound::{Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -423,7 +424,7 @@ fn read_tips(dir: &Path) -> Result<(Option<Committed>, Extent)> {
     let (found, end) = frames(&bytes);
     // A later whole tip proves this isn't a torn tail. Rolling back here
     // would also truncate the shards to an earlier save.
-    if following(&bytes, end).is_some() {
+    if following(&bytes, end).next().is_some() {
         return Err(format!("{}: corrupt frame at byte {end}", path.display()).into());
     }
     let last = found
@@ -455,8 +456,8 @@ fn read_shard(dir: &Path, committed: u64) -> Result<(Map, Extent, u64)> {
     }
     let bytes = read(&dir.join(LOG))?;
     let (found, end) = frames(&bytes);
-    let next = following(&bytes, end);
-    let newest = next.max(found.last().map(|(seq, ..)| *seq));
+    let other = following(&bytes, end).find(|&seq| seq != committed + 1);
+    let newest = other.max(found.last().map(|(seq, ..)| *seq));
     if let Some(seq) = newest.filter(|&seq| seq > committed + 1) {
         return Err(format!(
             "{}: holds save {seq}, but the last whole tip is of save {committed}",
@@ -475,7 +476,7 @@ fn read_shard(dir: &Path, committed: u64) -> Result<(Map, Extent, u64)> {
         kept = end;
     }
     // Damage is safe to drop only in the save after `committed`.
-    let committed_after = next.is_some_and(|seq| seq <= committed);
+    let committed_after = other.is_some_and(|seq| seq <= committed);
     if committed_after || !interrupted(&bytes, end, committed + 1) {
         return Err(format!("{}: corrupt frame at byte {end}", dir.display()).into());
     }
@@ -529,10 +530,16 @@ fn frames(bytes: &[u8]) -> (Vec<Frame<'_>>, usize) {
     (found, at)
 }
 
-/// The save of the whole frame right after the damaged one at `at`, if any.
-fn following(bytes: &[u8], at: usize) -> Option<u64> {
-    let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().unwrap()) as usize;
-    frame_at(bytes, at + HEADER + len).map(|(seq, ..)| seq)
+/// The saves of the whole frames right after the damaged one at `at`.
+fn following(bytes: &[u8], at: usize) -> impl Iterator<Item = u64> + '_ {
+    let len = bytes.get(at..at + 4);
+    let len = len.map(|len| u32::from_le_bytes(len.try_into().unwrap()) as usize);
+    let mut next = len.map(|len| at + HEADER + len);
+    iter::from_fn(move || {
+        let (seq, _, end) = frame_at(bytes, next?)?;
+        next = Some(end);
+        Some(seq)
+    })
 }
 
 /// Whether the damaged frame at `at` may be one that save `seq` was
@@ -981,17 +988,24 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_torn_frame_two_saves_ahead_of_the_tips() {
-        let dir = dir("torn-ahead");
+    fn refuses_a_lost_tip_that_a_damaged_save_hides() {
+        let dir = dir("hidden-ahead");
         let key = save_twice(&dir);
-        let (path, mut bytes, at) = interrupt(&dir, &key);
-        bytes.truncate(at + HEADER);
-        fs::write(&path, &bytes).unwrap();
+        let (path, saved, at) = interrupt(&dir, &key);
         let tips = fs::read(dir.join(TIPS)).unwrap();
         fs::write(dir.join(TIPS), &tips[..tips.len() - 1]).unwrap();
 
-        assert!(ChangelogState::open(&dir).is_err());
-        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let torn = saved[..at + HEADER].to_vec();
+        let last = frames(&saved).0[0].2;
+        let mut damaged = saved[..at].to_vec();
+        damaged.extend_from_slice(&saved[last..at]);
+        damaged.extend_from_slice(&saved[at..]);
+        damaged[last + HEADER] ^= 1;
+        for bytes in [torn, damaged] {
+            fs::write(&path, &bytes).unwrap();
+            assert!(ChangelogState::open(&dir).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

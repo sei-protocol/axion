@@ -1131,13 +1131,14 @@ fn wide_fees_and_balances_execute_identically_across_all_engines() {
     assert_eq!(plan.receipts.len(), 1);
     assert_eq!(plan.receipts[0].effective_gas_price, U256::from(110));
     assert!(plan.receipts[0].status);
+    assert_eq!(plan.gas_used, 50_300);
     assert_balances(
         &plan,
         &typed_sender,
         huge_balance,
         &recipient,
         U256::ONE,
-        plan.gas_used,
+        50_300,
         U256::from(110),
     );
 }

@@ -281,11 +281,12 @@ pub struct Sip9Peer {
 }
 
 impl Sip9Peer {
-    /// Checks exact equality of the SIP-9 §4 identity tuple
-    /// `(network_id, epoch, node_key, validator_id)`.
+    /// Checks exact equality of the SIP-9 §4 peer identity
+    /// `(network_id, node_key, validator_id)` across Control/Bulk/Sync planes.
+    /// `epoch` is intentionally excluded so a peer crossing an epoch boundary
+    /// between Control and auxiliary handshakes does not fail pairing.
     pub fn same_identity(&self, other: &Self) -> bool {
         self.network_id == other.network_id
-            && self.epoch == other.epoch
             && self.node_key == other.node_key
             && self.validator_id == other.validator_id
     }
@@ -690,7 +691,7 @@ fn build_sip9_msg(challenge: &Challenge, params: &Sip9Params<'_>) -> Result<Sip9
     let validator_signature = params
         .validator
         .as_ref()
-        .map(|v| hot::sign_context(params.epoch, v.seed, SIP9_VALIDATOR_CONTEXT, &transcript));
+        .map(|v| hot::sign_context(u64::MAX, v.seed, SIP9_VALIDATOR_CONTEXT, &transcript));
 
     let mut pex_addrs = Vec::with_capacity(params.pex_addrs.len().min(MAX_PEX_ADDRS));
     for addr in params.pex_addrs.iter().take(MAX_PEX_ADDRS) {
@@ -757,10 +758,10 @@ fn verify_sip9(challenge: &Challenge, params: &Sip9Params<'_>, raw: &[u8]) -> Re
                     return Err(invalid("self-connection: peer claimed local validator_id"));
                 }
             }
-            if sig.len() != hot::signature_len(msg.epoch) {
+            if sig.len() != hot::signature_len(u64::MAX) {
                 return Err(invalid("validator_signature length mismatch"));
             }
-            if !hot::verify_context(msg.epoch, &key, SIP9_VALIDATOR_CONTEXT, &transcript, &sig) {
+            if !hot::verify_context(u64::MAX, &key, SIP9_VALIDATOR_CONTEXT, &transcript, &sig) {
                 return Err(invalid("bad SIP-9 validator_signature"));
             }
             Some(key)

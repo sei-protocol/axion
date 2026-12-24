@@ -165,8 +165,10 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
         .expect("classical TLS without claim");
     run.abort();
 
-    // Install PQ hot keys for both committee members.
-    let schedule = Schedule::new(vec![(0, Scheme::MlDsa65)]).unwrap();
+    // Install PQ hot keys with a multi-epoch schedule (MlDsa65 at epoch 0,
+    // Shake192f at epoch 1) so tests verify that validator handshakes always
+    // use the final scheduled scheme and cannot be downgraded via peer epoch.
+    let schedule = Schedule::new(vec![(0, Scheme::MlDsa65), (1, Scheme::Shake192f)]).unwrap();
     let keys = [val_a, val_b].into_iter().flat_map(|seed| {
         let member = ed25519::public(&seed);
         [Scheme::MlDsa65, Scheme::Shake192f].map(move |scheme| {

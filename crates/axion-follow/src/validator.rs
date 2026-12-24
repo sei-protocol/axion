@@ -230,6 +230,13 @@ type Conn = SecretConnection<Io>;
 /// Bulk and sync auxiliary connections paired with a TLS control connection.
 type AuxPlanes = (Conn, Conn);
 
+/// Admission decision computed once during `take` / `take_tls` so committee
+/// changes between admission and serving cannot bypass outsider limits.
+enum Admitted {
+    Member([u8; 32]),
+    Outsider(tokio::sync::OwnedSemaphorePermit),
+}
+
 /// Who opened a control connection, and where its bulk and sync connections go.
 struct Unpaired {
     who: Sip9Peer,
@@ -388,30 +395,28 @@ impl Me {
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<
-        Option<(
-            Conn,
-            Option<AuxPlanes>,
-            Remote,
-            Option<tokio::sync::OwnedSemaphorePermit>,
-        )>,
-    > {
+    ) -> Result<Option<(Conn, Option<AuxPlanes>, Admitted)>> {
         if tls::enabled() {
             return self.take_tls(io, from, admitted).await;
         }
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
         let (conn, remote) = self.handshake(conn).await?;
-        let outsider = match self.member(&remote) {
-            Ok(_) => None,
-            Err(_) => Some(
-                self.outsiders
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| invalid("too many nodes outside the committee are connected"))?,
-            ),
-        };
-        Ok(Some((conn, None, remote, outsider)))
+        let role = self.admit_role(&remote)?;
+        Ok(Some((conn, None, role)))
+    }
+
+    fn admit_role(&self, remote: &Remote) -> Result<Admitted> {
+        match self.member(remote) {
+            Ok(key) => Ok(Admitted::Member(key)),
+            Err(_) => {
+                let permit =
+                    self.outsiders.clone().try_acquire_owned().map_err(|_| {
+                        invalid("too many nodes outside the committee are connected")
+                    })?;
+                Ok(Admitted::Outsider(permit))
+            }
+        }
     }
 
     async fn take_tls(
@@ -419,14 +424,7 @@ impl Me {
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<
-        Option<(
-            Conn,
-            Option<AuxPlanes>,
-            Remote,
-            Option<tokio::sync::OwnedSemaphorePermit>,
-        )>,
-    > {
+    ) -> Result<Option<(Conn, Option<AuxPlanes>, Admitted)>> {
         let epoch = self.current_epoch();
         let (conn, plane, peer_rpk) = tls::accept(io, &self.tls_id, None).await?;
         let (mut conn, remote) = self
@@ -469,16 +467,10 @@ impl Me {
             let (bulk, sync) = tokio::try_join!(bulk_rx, sync_rx)
                 .map_err(|_| invalid("the control connection did not receive bulk and sync"))?;
             let peer = remote.to_peer();
-            let outsider =
-                match self.member(&peer) {
-                    Ok(_) => None,
-                    Err(_) => Some(self.outsiders.clone().try_acquire_owned().map_err(|_| {
-                        invalid("too many nodes outside the committee are connected")
-                    })?),
-                };
+            let role = self.admit_role(&peer)?;
             conn.writer.write(&[0x01]).await?;
             conn.writer.flush().await?;
-            return Ok(Some((conn, Some((bulk, sync)), peer, outsider)));
+            return Ok(Some((conn, Some((bulk, sync)), role)));
         }
         let mut of: Challenge = [0u8; 32];
         conn.reader.read_exact(&mut of).await?;
@@ -530,18 +522,17 @@ impl Me {
                     let mut handshaking = Some(handshaking);
                     let taken = me.take(io, from, &mut handshaking);
                     let taken = tokio::time::timeout(DIAL_TIMEOUT, taken).await;
-                    let Some((conn, bulk, remote, _outsider)) = timed_out(taken)? else {
+                    let Some((conn, bulk, role)) = timed_out(taken)? else {
                         return Ok(());
                     };
                     drop(handshaking);
-                    let member = me.member(&remote).ok();
                     let mux = Mux::new(server_config());
-                    match member {
-                        Some(key) => {
+                    match role {
+                        Admitted::Member(key) => {
                             let transport = drive_mux(&mux, conn, bulk);
                             node::serve_with_transport(&mux, key, me.node.clone(), transport).await
                         }
-                        None => {
+                        Admitted::Outsider(_permit) => {
                             let run = run_mux(&mux, conn, bulk);
                             let r = node::serve_node(&mux, me.node.clone()).await;
                             run.abort();
@@ -803,12 +794,12 @@ mod tests {
         drop(dup);
         let (_sync, taken) = tokio::join!(dial(Plane::Sync, [3; 32], [3; 32], of), take());
         assert!(matches!(taken, Ok(None)));
-        let (_, aux, remote, _) = control.await.unwrap().unwrap().unwrap();
+        let (_, aux, role) = control.await.unwrap().unwrap().unwrap();
         let mut ready = [0u8; 1];
         conn.reader.read_exact(&mut ready).await.unwrap();
         assert_eq!(ready[0], 0x01);
         assert!(aux.is_some());
-        assert_eq!(remote.node_key, ed25519::public(&[3; 32]));
+        assert!(matches!(role, Admitted::Outsider(_)));
         assert!(me.unpaired.lock().unwrap().is_empty());
         assert!(me.waiting.is_empty());
 

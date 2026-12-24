@@ -217,7 +217,10 @@ impl Chain {
                 return Some((BlockRef::Borrowed(head), index));
             }
         }
-        let (road, index) = self.recorder.as_ref()?.tx(hash)?;
+        let (road, index) = self
+            .recorder
+            .as_ref()?
+            .tx_except(hash, self.head.as_deref())?;
         (road.number < self.next).then_some((BlockRef::Shared(road), index))
     }
 

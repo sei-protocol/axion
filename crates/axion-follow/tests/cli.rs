@@ -1369,3 +1369,221 @@ fn peers_road_tx_and_committee_commands() {
     m_srv.join().unwrap();
     r_srv.join().unwrap();
 }
+
+#[test]
+fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // 1. Live AppHash comparison: matching peer passes, mismatched peer fails.
+    let spawn_apphash_srv = |hash: &'static str, stop: Arc<AtomicBool>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req = [0u8; 1024];
+                        if let Ok(n) = stream.read(&mut req) {
+                            let head = String::from_utf8_lossy(&req[..n]);
+                            let body = if head.starts_with("GET /metrics ") {
+                                "axion_checked_road 5\n".to_owned()
+                            } else {
+                                format!("{hash}\n")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, handle)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let hash_a = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hash_b = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (local_m, h1) = spawn_apphash_srv(hash_a, Arc::clone(&stop));
+    let (good_peer_m, h2) = spawn_apphash_srv(hash_a, Arc::clone(&stop));
+    let (bad_peer_m, h3) = spawn_apphash_srv(hash_b, Arc::clone(&stop));
+
+    let ok = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--metrics",
+            &local_m.to_string(),
+            "--peer-metrics",
+            &good_peer_m.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(doc["match"], true);
+    assert_eq!(doc["apphash"]["height"], 5);
+
+    let bad = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--metrics",
+            &local_m.to_string(),
+            "--peer-metrics",
+            &bad_peer_m.to_string(),
+            "--height",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_doc: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_doc["match"], false);
+
+    stop.store(true, Ordering::Relaxed);
+    h1.join().unwrap();
+    h2.join().unwrap();
+    h3.join().unwrap();
+
+    // 2. Offline verification refuses clearly when state/lock is held.
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let lock_path = state_dir.join("lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let locked = axion()
+        .args([
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    let stderr = String::from_utf8_lossy(&locked.stderr);
+    assert!(
+        stderr.contains("locked by a running node"),
+        "expected clear lock refusal, got: {stderr}"
+    );
+    drop(lock_file);
+
+    // 3. Offline verification on a populated changelog store recomputes matching LtHash.
+    let pop_dir = tempfile::tempdir().unwrap();
+    {
+        use axion_giga::block::Tip;
+        use axion_lthash::LtHash;
+        use axion_state_layout::flat::Database;
+        use axion_storage::{Backend, Retention};
+        let store = Backend::Changelog
+            .open(pop_dir.path(), Retention::ALL)
+            .unwrap();
+        let mut lattice = LtHash::new();
+        let row = (Database::Account, b"v1".to_vec());
+        lattice.update(b"k1", None, Some(&row.1));
+        let tip = Tip {
+            app_hash: [0x11; 32],
+            block_hash: [0x22; 32],
+            legacy_hash: [0; 32],
+        };
+        let changes = [(b"k1".as_slice(), Some(&row))];
+        store
+            .save(
+                (2, 1, &tip),
+                &mut std::iter::empty(),
+                &mut changes.into_iter(),
+                &lattice,
+            )
+            .unwrap();
+    }
+    let verified = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            pop_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let vdoc: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(vdoc["match"], true);
+    assert_eq!(vdoc["rows_scanned"], 1);
+
+    // 4. Offline verification detects a corrupted/mismatched stored LtHash and exits non-zero.
+    let bad_dir = tempfile::tempdir().unwrap();
+    {
+        use axion_giga::block::Tip;
+        use axion_lthash::LtHash;
+        use axion_state_layout::flat::Database;
+        use axion_storage::{Backend, Retention};
+        let store = Backend::Changelog
+            .open(bad_dir.path(), Retention::ALL)
+            .unwrap();
+        let mut wrong_lattice = LtHash::new();
+        wrong_lattice.update(b"k1", None, Some(b"DIFFERENT"));
+        let row = (Database::Account, b"v1".to_vec());
+        let tip = Tip {
+            app_hash: [0x11; 32],
+            block_hash: [0x22; 32],
+            legacy_hash: [0; 32],
+        };
+        let changes = [(b"k1".as_slice(), Some(&row))];
+        store
+            .save(
+                (2, 1, &tip),
+                &mut std::iter::empty(),
+                &mut changes.into_iter(),
+                &wrong_lattice,
+            )
+            .unwrap();
+    }
+    let bad_out = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            bad_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bdoc: serde_json::Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bdoc["match"], false);
+    assert_ne!(bdoc["stored_state_hash"], bdoc["recomputed_state_hash"]);
+}

@@ -44,6 +44,7 @@ axion-crypto = { path = "../axion-crypto" }
 axion-engine = { path = "../axion-engine" }
 axion-executor = { path = "../axion-executor" }
 axion-giga = { path = "../axion-giga" }
+axion-lthash = { path = "../axion-lthash" }
 axion-node = { path = "../axion-node" }
 axion-p2p = { path = "../axion-p2p" }
 axion-pipeline = { path = "../axion-pipeline" }

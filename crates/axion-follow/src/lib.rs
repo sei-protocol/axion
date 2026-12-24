@@ -29,6 +29,7 @@ mod inspect;
 mod key;
 mod ops;
 mod startup;
+mod state_verify;
 mod status;
 #[cfg(feature = "tui")]
 mod status_tui;

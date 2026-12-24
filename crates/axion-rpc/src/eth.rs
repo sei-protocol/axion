@@ -570,8 +570,18 @@ pub(crate) fn register<C: Chain>(
             let refusal = format!("oversized data: bundle size {size}, limit {MAX_RAW_TX}");
             return Err(failed(refusal));
         }
+        let permit = Arc::clone(&rpc.sedna_verifiers)
+            .try_acquire_owned()
+            .map_err(|_| failed("Sedna verification busy"))?;
         let raw = bytes(raw)?;
-        let tx_id = rpc.chain().submit_sedna(raw).map_err(failed)?;
+        let tx_id = tokio::task::spawn_blocking(move || {
+            // Cancellation of the RPC must not free a running worker's slot.
+            let _permit = permit;
+            C::submit_sedna(&rpc, raw)
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))?
+        .map_err(failed)?;
         Ok::<_, ErrorObjectOwned>(data(&tx_id))
     })?;
     #[cfg(feature = "pq")]

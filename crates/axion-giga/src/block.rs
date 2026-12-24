@@ -41,6 +41,12 @@ pub fn missing_account_balance() -> U256 {
 pub const SEDNA_STORE: &str = "sedna";
 pub const SEDNA_ACTIVATION: &[u8] = b"activation";
 
+/// Bind genesis, local stores and imported snapshots to the same rules.
+/// The unpaid prototype had a different ready queue and stored only height.
+pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
+    [b"sedna-height-v2".as_slice(), &height.to_be_bytes()].concat()
+}
+
 /// What a network fixes for every block.
 #[derive(Debug, Clone)]
 pub struct Network {
@@ -78,7 +84,8 @@ impl Network {
         match (expected, row) {
             (None, None) => {}
             (Some(first), Some(row))
-                if row.1.get(value_header(0).len()..) == Some(first.to_be_bytes().as_slice()) => {}
+                if row.1.get(value_header(0).len()..)
+                    == Some(sedna_activation_marker(first).as_slice()) => {}
             _ => return Err("Sedna activation mismatch in restored state".into()),
         }
         if self.sedna_height.is_some() {
@@ -396,7 +403,7 @@ fn plan_on(
             if network.sedna_height == Some(block.height) {
                 road.changes.push(Write {
                     key: SEDNA_ACTIVATION.to_vec(),
-                    value: Some(block.height.to_be_bytes().to_vec()),
+                    value: Some(sedna_activation_marker(block.height)),
                 });
             }
         }

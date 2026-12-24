@@ -798,8 +798,7 @@ impl Genesis {
 
         // Preserve the exact v1 hash of chains that never enable Sedna.
         if let Some(height) = self.sedna_height {
-            h.update(b"sedna-height-v1");
-            h.update(height.to_be_bytes());
+            h.update(crate::block::sedna_activation_marker(height));
         }
 
         // PQ

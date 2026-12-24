@@ -116,6 +116,24 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_the_unpaid_checkpoint_format_even_at_the_same_height() {
+        let mut network = Network::giga_testnet_0(30_000_000);
+        network.sedna_height = Some(1);
+        let mut state = FlatState::new();
+        state
+            .apply_store(
+                crate::block::SEDNA_STORE,
+                1,
+                &[Write {
+                    key: crate::block::SEDNA_ACTIVATION.to_vec(),
+                    value: Some(1u64.to_be_bytes().to_vec()),
+                }],
+            )
+            .unwrap();
+        assert!(network.check_sedna_state(&state, 2).is_err());
+    }
+
+    #[test]
     fn bundle_only_roads_settle_once_on_the_correct_parent() {
         let mut network = Network::giga_testnet_0(30_000_000);
         network.sedna_height = Some(1);

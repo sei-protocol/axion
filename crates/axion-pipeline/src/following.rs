@@ -520,7 +520,7 @@ async fn sedna_loads_unsaved_activation_and_reads_the_index_off_the_runtime() {
             8,
             &[Write {
                 key: SEDNA_ACTIVATION.to_vec(),
-                value: Some(8u64.to_be_bytes().to_vec()),
+                value: Some(axion_giga::block::sedna_activation_marker(8)),
             }],
         )
         .unwrap();

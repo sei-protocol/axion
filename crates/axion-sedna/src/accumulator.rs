@@ -10,6 +10,9 @@ pub const MAX_RETAINED_IDS: usize = 262_144;
 /// Maximum total bytes of retained symbols and their serialized indices. Per-entry metadata
 /// and the expiry index are bounded separately by `MAX_RETAINED_IDS`.
 pub const MAX_RETAINED_SYMBOL_BYTES: usize = 256 * 1024 * 1024;
+/// Bound the deletion work concentrated at one expiry, including closed IDs.
+/// Each expiry additionally needs at most 512 pages of 16 IDs.
+pub const MAX_EXPIRY_ROWS: usize = 8192;
 
 mod checkpoint;
 pub use checkpoint::Change;
@@ -119,6 +122,18 @@ impl Capacity {
     }
 }
 
+#[derive(Default)]
+struct ExpiryBucket {
+    ids: Vec<[u8; 32]>,
+    symbols: usize,
+}
+
+impl ExpiryBucket {
+    fn fits(&self, additional_rows: usize) -> bool {
+        self.ids.len() + self.symbols + additional_rows <= MAX_EXPIRY_ROWS
+    }
+}
+
 /// Deterministic Sedna state machine held alongside chain execution state.
 pub struct Accumulator {
     entries: HashMap<[u8; 32], Entry>,
@@ -128,7 +143,7 @@ pub struct Accumulator {
     min_fee_per_byte: u64,
     decode_ops_budget: u64,
     // Append in consensus order, rewriting only new and expired pages.
-    expiry: BTreeMap<u64, Vec<[u8; 32]>>,
+    expiry: BTreeMap<u64, ExpiryBucket>,
     dirty: BTreeSet<[u8; 32]>,
     /// Newly appended `(tx_id, start_slot..end_slot)` symbol rows for this road.
     dirty_symbols: Vec<([u8; 32], std::ops::Range<u16>)>,
@@ -216,8 +231,8 @@ impl Accumulator {
             .par_iter()
             .map(|&(lane, raw)| {
                 let b = Bundle::decode(raw).ok()?;
-                b.verify_crypto().ok()?;
                 b.check_accounting(Some(lane), height, min_fee).ok()?;
+                b.verify_crypto().ok()?;
                 Some((raw.len(), b))
             })
             .collect();
@@ -285,7 +300,11 @@ impl Accumulator {
                 outcome.dropped_capacity += 1;
                 continue;
             }
-            if !self.capacity.charge(incoming.len() * row_bytes(&pre)) {
+            let bucket = self.expiry.entry(pre.expiry).or_default();
+            let new_id = matches!(&slot, hash_map::Entry::Vacant(_));
+            if !bucket.fits(incoming.len() + usize::from(new_id))
+                || !self.capacity.charge(incoming.len() * row_bytes(&pre))
+            {
                 let can_finish = matches!(&slot, hash_map::Entry::Occupied(s)
                     if s.get().ready_since.is_none())
                     && existing + incoming.len() >= usize::from(pre.decode_threshold);
@@ -299,8 +318,9 @@ impl Accumulator {
                 }
                 continue;
             }
+            bucket.symbols += incoming.len();
             let entry = slot.or_insert_with(|| {
-                let ids = self.expiry.entry(pre.expiry).or_default();
+                let ids = &mut bucket.ids;
                 self.pages
                     .insert((pre.expiry, ids.len() / checkpoint::PAGE));
                 ids.push(b.tx_id);
@@ -448,9 +468,16 @@ impl Accumulator {
             }
             self.capacity.free_symbol_bytes += entry.retained_bytes();
             if let EntryState::Pending {
-                persisted_slots, ..
+                pre,
+                symbols,
+                persisted_slots,
+                ..
             } = &entry.state
             {
+                self.expiry
+                    .get_mut(&pre.expiry)
+                    .expect("indexed entry")
+                    .symbols -= symbols.len();
                 if *persisted_slots > 0 {
                     self.deleted_slots.insert(tx_id, *persisted_slots);
                 }
@@ -494,7 +521,7 @@ impl Accumulator {
             .first_key_value()
             .is_some_and(|(&h, _)| h <= height)
         {
-            let (expiry, ids) = self.expiry.pop_first().unwrap();
+            let (expiry, ExpiryBucket { ids, .. }) = self.expiry.pop_first().unwrap();
             self.pages
                 .extend((0..ids.len().div_ceil(checkpoint::PAGE)).map(|page| (expiry, page)));
             expired += ids.len();

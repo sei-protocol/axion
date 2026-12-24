@@ -82,7 +82,7 @@ fn compare_naive_mds_rateless() {
                     let params = SendParams {
                         variant: Variant::Mds,
                         nonce,
-                        expiry: 100,
+                        expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
                         fee_per_byte: 1,
                         gas_limit: 21_000,
                         symbol_len: mds.share_bytes as u16,
@@ -107,6 +107,7 @@ fn compare_naive_mds_rateless() {
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();
+                assert_eq!(out.dropped_capacity, 0);
                 assert_eq!(out.decoded.len(), TX_COUNT);
 
                 let ovh = mds.total_bytes as f64 / payload_len as f64;
@@ -137,7 +138,7 @@ fn compare_naive_mds_rateless() {
                     let params = SendParams {
                         variant: Variant::Rateless,
                         nonce,
-                        expiry: 100,
+                        expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
                         fee_per_byte: 1,
                         gas_limit: 21_000,
                         symbol_len: rtl.symbol_len as u16,
@@ -162,6 +163,7 @@ fn compare_naive_mds_rateless() {
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();
+                assert_eq!(out.dropped_capacity, 0);
                 assert_eq!(out.decoded.len(), TX_COUNT);
 
                 let ovh = rtl.total_bytes as f64 / payload_len as f64;

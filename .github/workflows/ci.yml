@@ -94,6 +94,12 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace ${{ matrix.features }}
 
+      - name: Test Sedna with the PQ decoder
+        if: matrix.name == 'check-pq'
+        run: >-
+          cargo nextest run -p axion-pipeline -p axion-validator -p axion-giga -p axion-rpc
+          --features pq,sedna -E 'binary(sedna_road) | test(sedna) | test(genesis::)'
+
       - name: Test in-memory snapshot seed import
         if: matrix.name == 'check'
         run: cargo test -p axion-pipeline --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact

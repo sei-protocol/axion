@@ -520,6 +520,22 @@ impl Node {
         self.key
     }
 
+    /// Returns true for a pending exact retry. A fresh bundle still
+    /// needs verification and a final capacity check at insertion.
+    #[cfg(feature = "sedna")]
+    pub fn check_sedna(
+        &self,
+        raw: &Vec<u8>,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+    ) -> std::result::Result<bool, Refused> {
+        if !self.is_member(&self.key) {
+            return Err(Refused::NotMember);
+        }
+        self.lock_mempool().check_sedna(raw, next, expiry, gas)
+    }
+
     /// Queues a verified Sedna bundle directly on this validator's lane.
     #[cfg(feature = "sedna")]
     pub fn submit_sedna(

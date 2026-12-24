@@ -194,10 +194,9 @@ pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) ->
         out.extend_from_slice(b"epoch-params");
         out.extend_from_slice(&epochs.params.encode());
     }
-    // Bind the store to the exact activation road on Sedna networks.
+    // Bind the store to both the rules and activation road on Sedna networks.
     if let Some(height) = network.sedna_height {
-        out.extend_from_slice(b"sedna-height-v1");
-        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&axion_giga::block::sedna_activation_marker(height));
     }
     // A state from before app hashes committed to the chain ID chains on
     // hashes no current seid signs.

@@ -324,19 +324,7 @@ impl SednaPending {
     const MAX_BUNDLES: usize = 1_024;
     const MAX_BYTES: usize = 8 << 20;
 
-    /// Charge the retained buffer, including any spare allocation. Exact
-    /// retries are successful even when neither quota has room.
-    fn insert(
-        &mut self,
-        raw: Vec<u8>,
-        payment: &SednaPayment,
-    ) -> Result<Option<Arc<Vec<u8>>>, Refused> {
-        if self.raws.contains(&raw) {
-            return Ok(None);
-        }
-        if self.raws.len() >= self.capacity || raw.capacity() > Self::MAX_BYTES - self.bytes {
-            return Err(Refused::Full);
-        }
+    fn reserve(&mut self, raw: Vec<u8>, payment: &SednaPayment) -> Result<Arc<Vec<u8>>, Refused> {
         if payment.fee == 0 {
             return Err(Refused::Funds { want: U256::ONE });
         }
@@ -355,7 +343,7 @@ impl SednaPending {
         let raw = Arc::new(raw);
         self.raws.insert(Arc::clone(&raw));
         self.bytes += raw.capacity();
-        Ok(Some(raw))
+        Ok(raw)
     }
 
     fn remove(&mut self, bundle: &Bundle) {
@@ -485,16 +473,16 @@ impl Mempool {
         }
     }
 
-    /// Queues a verified Sedna bundle once while it is pending on this lane.
+    /// Preflight never reserves space. Only an exact pending retry can
+    /// skip verification, even when the queue is full.
     #[cfg(feature = "sedna")]
-    pub fn insert_sedna(
+    pub(crate) fn check_sedna(
         &mut self,
-        raw: Vec<u8>,
+        raw: &Vec<u8>,
         next: u64,
         expiry: u64,
         gas: u64,
-        payment: SednaPayment,
-    ) -> Result<(), Refused> {
+    ) -> Result<bool, Refused> {
         if next < self.sedna_next {
             return Err(Refused::Stale);
         }
@@ -509,16 +497,41 @@ impl Mempool {
         {
             return Err(Refused::TooLarge);
         }
-        if let Some(raw) = self.sedna_pending.insert(raw, &payment)? {
-            self.sedna_queue.push_back(Bundle {
-                raw,
-                expiry,
-                gas,
-                payer: payment.payer,
-                fee: payment.fee,
-            });
-            self.ids += 1;
+        let pending = &self.sedna_pending;
+        if pending.raws.contains(raw) {
+            return Ok(true);
         }
+        // Charge the retained buffer, including any spare allocation.
+        if pending.raws.len() >= pending.capacity
+            || raw.capacity() > SednaPending::MAX_BYTES - pending.bytes
+        {
+            return Err(Refused::Full);
+        }
+        Ok(false)
+    }
+
+    /// Queues a verified Sedna bundle once while it is pending on this lane.
+    #[cfg(feature = "sedna")]
+    pub fn insert_sedna(
+        &mut self,
+        raw: Vec<u8>,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+        payment: SednaPayment,
+    ) -> Result<(), Refused> {
+        if self.check_sedna(&raw, next, expiry, gas)? {
+            return Ok(());
+        }
+        let raw = self.sedna_pending.reserve(raw, &payment)?;
+        self.sedna_queue.push_back(Bundle {
+            raw,
+            expiry,
+            gas,
+            payer: payment.payer,
+            fee: payment.fee,
+        });
+        self.ids += 1;
         Ok(())
     }
 
@@ -1443,6 +1456,18 @@ mod tests {
                 gas_wanted: u64::MAX,
                 gas_estimated: u64::MAX,
             }
+        }
+
+        #[test]
+        fn preflight_never_reserves_and_insertion_rechecks_capacity() {
+            let mut pool = Mempool::new(limits(1), 1);
+            let first = vec![1];
+            let second = vec![2];
+            assert_eq!(pool.check_sedna(&first, 1, 5, 1), Ok(false));
+            pool.insert_test_bundle(second.clone(), 1, 5, 1).unwrap();
+            assert_eq!(pool.check_sedna(&second, 1, 5, 1), Ok(true));
+            assert_eq!(pool.check_sedna(&first, 1, 5, 1), Err(Refused::Full));
+            assert_eq!(pool.insert_test_bundle(first, 1, 5, 1), Err(Refused::Full));
         }
 
         #[test]

@@ -163,7 +163,8 @@ impl Accumulator {
                 + self.deleted_slots.len(),
         );
         for (expiry, page) in std::mem::take(&mut self.pages) {
-            let value = self.expiry.get(&expiry).map(|ids| {
+            let value = self.expiry.get(&expiry).map(|bucket| {
+                let ids = &bucket.ids;
                 let start = page * PAGE;
                 ids[start..ids.len().min(start + PAGE)].concat()
             });
@@ -240,10 +241,18 @@ impl Accumulator {
                 if bytes.len() / 32 > acc.capacity.max_ids - acc.entries.len() {
                     return Err("Sedna checkpoint exceeds retained ID limit".into());
                 }
-                let ids = acc.expiry.entry(expiry).or_default();
+                let bucket = acc.expiry.entry(expiry).or_default();
                 for &id in bytes.as_chunks::<32>().0 {
                     let row = read(&entry_key(&id))?.ok_or("missing Sedna entry")?;
                     let entry = Entry::decode(&id, expiry, &row, &mut read)?;
+                    let slots = match &entry.state {
+                        EntryState::Pending { symbols, .. } => symbols.len(),
+                        EntryState::Closed => 0,
+                    };
+                    if !bucket.fits(1 + slots) {
+                        return Err("Sedna checkpoint exceeds per-expiry row limit".into());
+                    }
+                    bucket.symbols += slots;
                     if !acc.capacity.charge(entry.retained_bytes()) {
                         return Err("Sedna checkpoint exceeds symbol byte limit".into());
                     }
@@ -256,7 +265,7 @@ impl Accumulator {
                     if acc.entries.insert(id, entry).is_some() {
                         return Err("duplicate Sedna expiry index entry".into());
                     }
-                    ids.push(id);
+                    bucket.ids.push(id);
                 }
                 if bytes.len() < PAGE * 32 {
                     break;
@@ -293,6 +302,51 @@ mod tests {
     }
 
     const ROW_BYTES: usize = 128 + 4;
+
+    #[test]
+    fn expiry_quota_counts_closed_ids_and_symbol_rows_across_restart() {
+        use crate::accumulator::MAX_EXPIRY_ROWS;
+
+        let (id, a) = pair(1, 8);
+        let (_, b) = pair(2, 8);
+        let (_, c) = pair(3, 9);
+        let mut seed = Accumulator::default();
+        seed.ingest_road(1, &[([0; 32], &a[0])]);
+        let mut rows: BTreeMap<_, _> = seed
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        // Fill the remaining space at this expiry with closed IDs.
+        for n in 1..MAX_EXPIRY_ROWS - 1 {
+            let mut closed = [0; 32];
+            closed[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            rows.entry(index_key(8, n / PAGE))
+                .or_default()
+                .extend(closed);
+            rows.insert(entry_key(&closed), vec![0]);
+        }
+        let mut acc = Accumulator::restore(0, 2, |k| Ok(rows.get(k).cloned())).unwrap();
+        let out = acc.ingest_road(2, &[([0; 32], &b[0]), ([0; 32], &c[0]), ([1; 32], &a[1])]);
+        assert_eq!(out.dropped_capacity, 1);
+        assert_eq!(out.decoded[0].tx_id, id);
+        assert_eq!(acc.pending_count(), 1);
+        assert_eq!(acc.expiry[&8].symbols, 0);
+        acc.take_changes();
+        assert_eq!(acc.prune_expired(8), MAX_EXPIRY_ROWS - 1);
+        assert_eq!(
+            acc.take_changes().len(),
+            MAX_EXPIRY_ROWS - 1 + MAX_EXPIRY_ROWS.div_ceil(PAGE)
+        );
+
+        // One more ID in the original checkpoint would exceed the quota.
+        rows.get_mut(&index_key(8, (MAX_EXPIRY_ROWS - 1) / PAGE))
+            .unwrap()
+            .extend([255; 32]);
+        rows.insert(entry_key(&[255; 32]), vec![0]);
+        assert!(Accumulator::restore(0, 2, |k| Ok(rows.get(k).cloned()))
+            .is_err_and(|e| e.contains("per-expiry")));
+    }
 
     #[test]
     fn charge_only_stored_rows_and_release_bytes_exactly_once() {

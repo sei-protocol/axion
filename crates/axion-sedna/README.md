@@ -24,13 +24,15 @@ The minimum unit price is one wei. Admission uses the maximum scheduled upcoming
 4. A rank-deficient solve waits for additional distinct rows, with at most 16 rows beyond the signed threshold. Unlike the retry rule in Definition 2, a failed commitment or fatal decode closes the ID permanently through expiry. A successful decode also closes it, even if EVM admission later fails. No withholding rewards or adaptive repair incentives are implemented.
 5. Expiry is an Axion extension. Admissible expiry ranges from the current road through 1,000 roads ahead. Prune after processing the expiry road. Closed IDs count towards 262,144 retained IDs. Distinct stored symbol bytes plus four bytes per index count towards 256 MiB. When full, at most 128 KiB of already verified bundle input per road can temporarily finish existing entries. Temporary rows participate in normal scheduling, never persist and are discarded if the solve cannot run or lacks rank.
 
+Each expiry height can hold at most 8,192 transaction and symbol rows combined, plus up to 512 index pages. Closing an ID releases its symbol slots and keeps its transaction row charged until expiry. The temporary completion allowance also applies at this limit. Restore reconstructs the counts and rejects overfull checkpoints.
+
 ## Checkpoints and AppHash
 
 Keys below are logical keys under the `sedna/` store. Slashes shown between fields below denote concatenation only when part of a quoted prefix. Integer fields use big-endian encoding.
 
 | Key components | Value |
 | --- | --- |
-| `activation` | First active road, u64 |
+| `activation` | ASCII `sedna-height-v2` followed by the first active road, u64. Genesis and local store fingerprints use the same marker. The previous height-only row is rejected. |
 | `index/` + expiry u64 + page u64 | Up to 16 concatenated 32-byte IDs in insertion order. Pages start at zero. |
 | `tx/` + ID | Tag 0 alone for closed. Tag 1 for pending or tag 2 for deferred, followed for tag 2 only by ready road u64, lane turn u32 and position u32. Both live tags then carry the 73-byte pre-header, 32-byte commitment and u16 slot count. |
 | `sym/` + ID + slot u16 | Symbol index u32 followed by the symbol bytes. Slots start at zero in arrival order. |

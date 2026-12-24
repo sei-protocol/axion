@@ -221,7 +221,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     txs_submitted += 1;
                 }
-                let newly = client.observe_and_ratchet(&report.contacted, &report.accepted);
+                let newly = client.observe_report(&report);
                 excluded_lanes += newly.len();
             }
             start

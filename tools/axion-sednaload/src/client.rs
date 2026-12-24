@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axion_sedna::{
-    build_bundles_from, plan_mds, plan_rateless, Bundle, LaneKey, SendParams, SenderRatchet,
-    Variant, SIGMA_LEN,
+    build_bundles_from, plan_mds_with_gas, plan_rateless_with_gas, Bundle, LaneKey, SendParams,
+    SenderRatchet, Variant, SIGMA_LEN,
 };
 use ed25519_dalek::SigningKey;
 use jsonrpsee::core::client::ClientT;
@@ -69,6 +69,7 @@ pub struct RoundPlan {
 #[derive(Debug, Clone)]
 pub struct RoundReport {
     pub tx_id: [u8; 32],
+    pub issued: Vec<Bundle>,
     pub contacted: Vec<LaneKey>,
     pub accepted: Vec<LaneKey>,
     pub failed: Vec<(LaneKey, String)>,
@@ -129,13 +130,14 @@ impl SednaClient {
         }
         match self.config.variant {
             Variant::Rateless => {
-                let p = plan_rateless(
+                let p = plan_rateless_with_gas(
                     n,
                     byzantine,
                     self.config.epsilon,
                     0.0,
                     0.05,
                     payload_len,
+                    self.config.gas_limit,
                     &[64, 128, 256, 512, 1024],
                 )?;
                 Some(RoundPlan {
@@ -148,7 +150,13 @@ impl SednaClient {
                 })
             }
             Variant::Mds => {
-                let p = plan_mds(n, byzantine, self.config.epsilon, payload_len)?;
+                let p = plan_mds_with_gas(
+                    n,
+                    byzantine,
+                    self.config.epsilon,
+                    payload_len,
+                    self.config.gas_limit,
+                )?;
                 Some(RoundPlan {
                     variant: Variant::Mds,
                     lanes: p.lanes,
@@ -197,7 +205,7 @@ impl SednaClient {
         let mut total_wire_bytes = 0usize;
         let mut tasks = JoinSet::new();
 
-        for bundle in bundles {
+        for bundle in &bundles {
             let lane = bundle.lane;
             let raw = bundle.encode();
             total_wire_bytes = total_wire_bytes.saturating_add(raw.len());
@@ -229,6 +237,7 @@ impl SednaClient {
 
         Ok(RoundReport {
             tx_id,
+            issued: bundles,
             contacted,
             accepted,
             failed,
@@ -240,10 +249,26 @@ impl SednaClient {
     /// and returns any newly excluded lanes.
     pub fn observe_and_ratchet(
         &mut self,
-        contacted: &[LaneKey],
-        redeemed: &[LaneKey],
+        issued: &[Bundle],
+        finalized: &[(LaneKey, &[u8])],
     ) -> Vec<LaneKey> {
-        self.ratchet.observe_finalized(contacted, redeemed)
+        self.ratchet.observe_finalized(issued, finalized)
+    }
+
+    /// RPC-level liveness fallback that treats RPC-accepted tickets from
+    /// `report` as redeemed when on-chain lane-bundle inspection is unavailable.
+    pub fn observe_report(&mut self, report: &RoundReport) -> Vec<LaneKey> {
+        let accepted_wire: Vec<(LaneKey, Vec<u8>)> = report
+            .issued
+            .iter()
+            .filter(|b| report.accepted.binary_search(&b.lane).is_ok())
+            .map(|b| (b.lane, b.encode()))
+            .collect();
+        let accepted_refs: Vec<(LaneKey, &[u8])> = accepted_wire
+            .iter()
+            .map(|(lane, raw)| (*lane, raw.as_slice()))
+            .collect();
+        self.observe_and_ratchet(&report.issued, &accepted_refs)
     }
 
     /// Disseminates `payload` and, if `observer_rpc` and `evm_tx_hash` are
@@ -282,8 +307,7 @@ impl SednaClient {
             let emitted =
                 u32::try_from(report.contacted.len() * plan.symbols_per_lane).unwrap_or(u32::MAX);
             next_j = next_j.saturating_add(emitted);
-            // RPC-level liveness fallback when on-chain redemption is unavailable.
-            let newly_excluded = self.observe_and_ratchet(&report.contacted, &report.accepted);
+            let newly_excluded = self.observe_report(&report);
             excluded_lanes.extend(newly_excluded);
             rounds.push(report);
 

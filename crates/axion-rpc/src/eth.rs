@@ -471,7 +471,7 @@ pub(crate) fn register<C: Chain>(
             Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
             None if pending => {
                 let sender = address(arg(&args, 0)?)?;
-                let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", args.clone());
+                let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", || args.clone());
                 let owner = asked.await.transpose()?;
                 let local = transaction_count_of(rpc, args).await?;
                 // This node may hold transactions sent while the owner
@@ -608,9 +608,9 @@ async fn send_batch<C: Chain>(
     raw: Vec<u8>,
 ) -> Result<Arc<Sent>, ErrorObjectOwned> {
     let sent = Sent::decode(&raw).map_err(invalid)?;
-    let send = vec![data(&raw)];
+    let send = || vec![data(&raw)];
     let taken = match &rpc.forward {
-        Some(client) => relay(client, "eth_sendRawTransaction", send).await?,
+        Some(client) => relay(client, "eth_sendRawTransaction", send()).await?,
         None => {
             let refusal = match &rpc.admission {
                 Some(admission) => admission.refusal(),
@@ -768,7 +768,7 @@ async fn submit_local<C: Chain>(rpc: &Arc<Rpc<C>>, raw: Vec<u8>) -> RpcResult {
     };
     let (raw, hash) = match decoded {
         Ok(tx) => {
-            let args = vec![data(tx.raw())];
+            let args = || vec![data(tx.raw())];
             if let Some(answer) = rpc
                 .ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args)
                 .await

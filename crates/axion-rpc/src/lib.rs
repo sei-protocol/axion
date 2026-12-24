@@ -518,10 +518,10 @@ impl<C: Chain> Rpc<C> {
         &self,
         sender: &[u8; 20],
         method: &str,
-        args: Vec<Value>,
+        args: impl FnOnce() -> Vec<Value>,
     ) -> Option<RpcResult> {
         let (url, owner) = self.owner(sender)?;
-        match owner.request(method, args).await {
+        match owner.request(method, args()).await {
             Ok(value) => Some(Ok(value)),
             Err(ClientError::Call(error)) => Some(Err(error)),
             Err(e) => {
@@ -796,6 +796,17 @@ mod tests {
             #[cfg(feature = "pq")]
             history_error: None,
         })
+    }
+
+    #[tokio::test]
+    async fn local_requests_skip_owner_arguments() {
+        let rpc = test_rpc(FlatState::new());
+        let answer = rpc
+            .ask_owner(&[0; 20], "eth_sendRawTransaction", || {
+                panic!("built forwarding arguments for a local request")
+            })
+            .await;
+        assert!(answer.is_none());
     }
 
     #[tokio::test]

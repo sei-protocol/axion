@@ -29,9 +29,8 @@ pub const POOLS: [&str; 13] = [
     "other",
 ];
 
-/// The index in [`POOLS`] of a thread named `name`, as `/proc` shows it: cut
-/// to 15 bytes.
-fn pool(name: &str) -> usize {
+/// The pool of a thread by its ID and name from `/proc` (cut to 15 bytes).
+fn pool(tid: &str, name: &str) -> usize {
     let pool = match name {
         n if n.starts_with("exec-") => "exec",
         n if n.starts_with("seal-") => "seal",
@@ -44,7 +43,9 @@ fn pool(name: &str) -> usize {
         "save" | "drop-layer" => "save",
         "snapshot" => "snapshot",
         "disk" => "disk",
-        "axion-follow" => "main",
+        // Unnamed workers can inherit the executable name. Only the main
+        // thread has the process ID as its thread ID.
+        "axion" | "axion-follow" if tid.parse() == Ok(std::process::id()) => "main",
         _ => "other",
     };
     POOLS
@@ -68,10 +69,11 @@ fn listed(tasks: &Path) -> Option<Vec<u32>> {
 fn stat(task: &Path) -> Option<(u64, usize, u64)> {
     let stat = fs::read_to_string(task.join("stat")).ok()?;
     // The name sits in parentheses and may hold any byte, ")" included.
-    let (name, rest) = stat.split_once(" (")?.1.rsplit_once(") ")?;
+    let (tid, rest) = stat.split_once(" (")?;
+    let (name, rest) = rest.rsplit_once(") ")?;
     let fields: Vec<&str> = rest.split_whitespace().take(20).collect();
     let field = |i: usize| fields.get(i)?.parse::<u64>().ok();
-    Some((field(19)?, pool(name), field(11)? + field(12)?))
+    Some((field(19)?, pool(tid, name), field(11)? + field(12)?))
 }
 
 /// CPU seconds the process's threads have run, by pool, counting each thread
@@ -179,9 +181,23 @@ mod tests {
     }
 
     #[test]
+    fn only_the_main_thread_counts_as_main() {
+        let pid = std::process::id();
+        for name in ["axion", "axion-follow"] {
+            let dir = tempfile::tempdir().unwrap();
+            task(dir.path(), pid, name, 100, 0);
+            task(dir.path(), pid + 1, name, 30, 0);
+            let cpu = ThreadCpu::new();
+            let sample = cpu.sample(dir.path());
+            assert_eq!(seconds(sample, "main"), 1.0, "{name}");
+            assert_eq!(seconds(sample, "other"), 0.3, "{name}");
+            assert_eq!(seconds(cpu.sample(dir.path()), "main"), 1.0, "{name}");
+        }
+    }
+
+    #[test]
     fn counts_threads_by_pool() {
         let dir = tempfile::tempdir().unwrap();
-        task(dir.path(), 10, "axion-follow", 100, 0);
         task(dir.path(), 11, "exec-0", 150, 50);
         task(dir.path(), 12, "exec-15", 100, 0);
         task(dir.path(), 13, "tokio-runtime-w", 20, 30);
@@ -189,7 +205,6 @@ mod tests {
         task(dir.path(), 15, "a) b", 7, 0);
         let cpu = ThreadCpu::new();
         let first = cpu.sample(dir.path());
-        assert_eq!(seconds(first, "main"), 1.0);
         assert_eq!(seconds(first, "exec"), 3.0);
         assert_eq!(seconds(first, "tokio"), 0.5);
         assert_eq!(seconds(first, "admission"), 0.1);
@@ -200,7 +215,6 @@ mod tests {
         task(dir.path(), 11, "exec-0", 250, 50);
         let second = cpu.sample(dir.path());
         assert_eq!(seconds(second, "exec"), 4.0);
-        assert_eq!(seconds(second, "main"), 1.0);
     }
 
     #[test]

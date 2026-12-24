@@ -77,30 +77,33 @@ fn unauthorized(
     // proof field, so its signing hash identifies its entire envelope.
     let followers =
         axion_evm_tx::Followers::new(txs, &params, env.number, slot).map_err(EngineError::State)?;
-    let mut units = Vec::with_capacity(txs.len());
-    for (i, tx) in txs.iter().enumerate() {
-        let Some(lead) = axion_evm_tx::batch_member(tx) else {
-            units.push(vec![i]);
-            continue;
-        };
-        if !lead.leads() {
-            continue;
-        }
-        let mut unit = vec![i];
-        for j in followers.indices(lead) {
-            if ordered && j <= unit[unit.len() - 1] {
-                break;
+    let units: Vec<Vec<usize>> = txs
+        .par_iter()
+        .enumerate()
+        .filter_map(|(i, tx)| {
+            let Some(lead) = axion_evm_tx::batch_member(tx) else {
+                return Some(vec![i]);
+            };
+            if !lead.leads() {
+                return None;
             }
-            unit.push(j);
-        }
-        units.push(unit);
-    }
+            let mut unit = Vec::with_capacity(1 + lead.leaves.len() / 32);
+            unit.push(i);
+            for j in followers.indices(lead) {
+                if ordered && j <= unit[unit.len() - 1] {
+                    break;
+                }
+                unit.push(j);
+            }
+            Some(unit)
+        })
+        .collect();
     // Three passes, so that a unit's signatures are verified only once its
     // bytes are counted, and the bytes of a failed signature stay counted:
     // what verifies no signature, in parallel; the budget, in block order;
     // the signatures of what fits, in parallel.
     let members: Vec<Vec<&DecodedTx>> = units
-        .iter()
+        .par_iter()
         .map(|unit| unit.iter().map(|&i| &txs[i]).collect())
         .collect();
     let batches = axion_evm_tx::batches_at(h_batch, env.number);

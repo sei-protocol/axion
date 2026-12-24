@@ -485,47 +485,53 @@ fn plan_input(
     let ended = axion_engine::end_block(&env, &over, natives, &[]).map_err(BlockError::Engine)?;
     output.changes = axion_engine::merge(changes, ended);
 
-    // Positions count refusals too. Receipt indices count only executed transactions.
-    let cumulative_gas = output
-        .outcomes
-        .iter()
-        .scan(0u64, |cumulative, outcome| {
-            if let Outcome::Executed(result) = outcome {
-                *cumulative = cumulative.saturating_add(result.tx_gas_used());
-            }
-            Some(*cumulative)
-        })
-        .collect::<Vec<_>>();
-    let cumulative = cumulative_gas.last().copied().unwrap_or(0);
-    let executed: Vec<_> = output
-        .outcomes
-        .iter()
-        .enumerate()
-        .filter_map(|(position, outcome)| match outcome {
-            Outcome::Executed(result) => Some((position, result)),
-            Outcome::Rejected(_) => None,
-        })
-        .collect();
-    let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
-        let tx = &decoded[position];
-        let effective = effective_gas_price(tx, env.base_fee);
-        receipt(
-            tx,
-            index as u64,
-            cumulative_gas[position],
-            effective,
-            result,
-        )
-    };
-    let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
-        executed.iter().enumerate().map(to_receipt).collect()
-    } else {
-        executed.par_iter().enumerate().map(to_receipt).collect()
-    };
-    let txs = executed.iter().map(|&(position, _)| position).collect();
-    let mut rejected = rejected(decoded, &output.outcomes);
+    let ((receipts, txs, cumulative, mut rejected), writes) = rayon::join(
+        || {
+            // Positions count refusals too. Receipt indices count only executed transactions.
+            let cumulative_gas = output
+                .outcomes
+                .iter()
+                .scan(0u64, |cumulative, outcome| {
+                    if let Outcome::Executed(result) = outcome {
+                        *cumulative = cumulative.saturating_add(result.tx_gas_used());
+                    }
+                    Some(*cumulative)
+                })
+                .collect::<Vec<_>>();
+            let cumulative = cumulative_gas.last().copied().unwrap_or(0);
+            let executed: Vec<_> = output
+                .outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(position, outcome)| match outcome {
+                    Outcome::Executed(result) => Some((position, result)),
+                    Outcome::Rejected(_) => None,
+                })
+                .collect();
+            let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
+                let tx = &decoded[position];
+                let effective = effective_gas_price(tx, env.base_fee);
+                receipt(
+                    tx,
+                    index as u64,
+                    cumulative_gas[position],
+                    effective,
+                    result,
+                )
+            };
+            let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
+                executed.iter().enumerate().map(to_receipt).collect()
+            } else {
+                executed.par_iter().enumerate().map(to_receipt).collect()
+            };
+            let txs = executed.iter().map(|&(position, _)| position).collect();
+            let rejected = rejected(decoded, &output.outcomes);
+            (receipts, txs, cumulative, rejected)
+        },
+        || diff_writes(state, absent, &output.changes),
+    );
+    let writes = writes?;
     rejected.append(&mut denied);
-    let writes = diff_writes(state, absent, &output.changes)?;
     rayon::spawn(move || drop(output));
     Ok(Planned {
         receipts,

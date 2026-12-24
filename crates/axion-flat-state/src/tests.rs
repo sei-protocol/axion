@@ -278,3 +278,67 @@ fn stages_onto_as_in_one_go() {
     let staged = other.view().stage(2, &[("evm", &evm)]).expect("other");
     assert!(view.stage_onto(staged, 2, &[("misc", &misc)]).is_err());
 }
+
+#[test]
+fn apply_pending_with_rejects_overlap_and_hands_off_revision() {
+    let addr = [9; 20];
+    let mut state =
+        FlatState::with_account(1, addr, U256::from(10), 1, vec![0x60], []).expect("state");
+    let mut sequential = state.clone();
+
+    let evm = vec![flat::Write {
+        key: balance_key(&[1; 20]).to_vec(),
+        value: Some(vec![1; 32]),
+    }];
+    let extra_writes = vec![flat::Write {
+        key: b"cursor".to_vec(),
+        value: Some(vec![2; 8]),
+    }];
+    let follow_up = vec![flat::Write {
+        key: balance_key(&[2; 20]).to_vec(),
+        value: Some(vec![3; 32]),
+    }];
+
+    // Duplicate-row rejection leaves the state untouched.
+    let before_checksum = state.checksum();
+    let before_entries = state.entries();
+    let p_dup = state.view().stage(2, &[("evm", &evm)]).expect("p_dup");
+    let e_dup = state.view().stage(2, &[("evm", &evm)]).expect("e_dup");
+    assert!(state.apply_pending_with(p_dup, e_dup).is_err());
+    assert_eq!(state.checksum(), before_checksum);
+    assert_eq!(state.entries(), before_entries);
+
+    // Stage `pending` and disjoint `extra` on `state`, plus a child on `after(pending)`
+    // that only touches rows disjoint from `extra`.
+    let pending = state.view().stage(2, &[("evm", &evm)]).expect("pending");
+    let extra = state
+        .view()
+        .stage(2, &[("misc", &extra_writes)])
+        .expect("extra");
+    let next = state
+        .after(&pending)
+        .expect("after")
+        .stage(3, &[("evm", &follow_up)])
+        .expect("next");
+
+    state
+        .apply_pending_with(pending, extra)
+        .expect("apply_pending_with");
+
+    // Sequential reference: apply `evm`, then `extra_writes`, then `follow_up`.
+    let seq_p = sequential.view().stage(2, &[("evm", &evm)]).expect("seq_p");
+    sequential.apply_pending(seq_p).expect("seq apply p");
+    let seq_e = sequential
+        .view()
+        .stage(2, &[("misc", &extra_writes)])
+        .expect("seq_e");
+    sequential.apply_pending(seq_e).expect("seq apply e");
+    assert_eq!(state.checksum(), sequential.checksum());
+    assert_eq!(state.entries(), sequential.entries());
+
+    // Revision hand-off: `next` staged on `after(pending)` applies cleanly.
+    state.apply_pending(next).expect("apply next");
+    sequential.apply(3, &follow_up).expect("seq follow_up");
+    assert_eq!(state.checksum(), sequential.checksum());
+    assert_eq!(state.entries(), sequential.entries());
+}

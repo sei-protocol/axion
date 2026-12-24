@@ -253,3 +253,106 @@ async fn admits_transactions_while_a_road_holds_the_chain() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admits_signed_wide_fee_tx_at_exact_cost_and_rejects_one_wei_short() {
+    use alloy_primitives::U256;
+    use axion_validator::mempool::Limits;
+    use axion_validator::node::{Config, Node};
+    use jsonrpsee::core::client::ClientT;
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use serde_json::json;
+
+    // Signed EIP-1559 tx on chain 713_715: nonce 0, gas 21_000, maxFeePerGas 2^128,
+    // maxPriorityFeePerGas 1, value 1.
+    let wide = alloy_primitives::hex!("02f876830ae3f380019101000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a0b148ebe446041ceff8739d1d99982d723762ca02f37bb55711e548644534fc74a0715ee9103d4129acf0ad9fe2c77a1a79345f443a08973127b44de69d4c71a1f2");
+    let sender = alloy_primitives::hex!("2f2965c66227deda47c5815a5487637874ff4a4c");
+    let exact = U256::from(21_000u64) * (U256::ONE << 128) + U256::ONE;
+    let short = exact - U256::ONE;
+    let raw_hex = alloy_primitives::hex::encode_prefixed(wide);
+    let tx_hash = alloy_primitives::hex::encode_prefixed(alloy_primitives::keccak256(wide));
+    let from = alloy_primitives::hex::encode_prefixed(sender);
+
+    let open = |balance: U256, tag: &str| {
+        let mut chain = chain();
+        chain.network.gas_limit = 30_000_000;
+        let write = Write {
+            key: balance_key(&sender).to_vec(),
+            value: Some(balance.to_be_bytes::<32>().to_vec()),
+        };
+        chain.state.apply(8, &[write]).unwrap();
+        let dir = env::temp_dir().join(format!("axion-wide-admit-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        chain.validator = Some(
+            Node::open(Config {
+                seed: [1; 32],
+                dir: dir.clone(),
+                epochs: Arc::new(chain.epochs.clone()),
+                start: chain.next,
+                genesis: axion_p2p::autobahn::Timestamp {
+                    seconds: Some(0),
+                    nanos: Some(0),
+                },
+                view_timeout: Duration::from_secs(2),
+                lane_votes_to_owner: false,
+                limits: Limits {
+                    txs: 100,
+                    gas_wanted: u64::MAX,
+                    gas_estimated: u64::MAX,
+                },
+                mempool: 100,
+                tick: Duration::from_millis(20),
+                road_interval: Duration::ZERO,
+                served_bytes: 1,
+                served_disk_roads: 1,
+                served_disk_bytes: 1,
+            })
+            .unwrap(),
+        );
+        (Rpc::new(chain), dir)
+    };
+
+    // 1 wei short of full-width 256-bit cost is rejected end-to-end through RPC/admission.
+    let (rpc_short, dir_short) = open(short, "short");
+    let (addr_short, srv_short) = axion_rpc::serve(rpc_short, ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client_short = HttpClientBuilder::default()
+        .build(format!("http://{addr_short}"))
+        .unwrap();
+    let err = client_short
+        .request::<Value, _>("eth_sendRawTransaction", rpc_params![raw_hex.clone()])
+        .await
+        .unwrap_err()
+        .to_string();
+    let want = format!("have {short} want {exact}");
+    assert!(err.contains(&want), "{err}");
+    drop(srv_short);
+    fs::remove_dir_all(&dir_short).unwrap();
+
+    // Funded at exact 256-bit cost is decoded, admitted to the mempool, and reflected in
+    // the pending nonce.
+    let (rpc_exact, dir_exact) = open(exact, "exact");
+    let node = rpc_exact.chain().validator.clone().unwrap();
+    let (addr_exact, srv_exact) = axion_rpc::serve(rpc_exact, ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client_exact = HttpClientBuilder::default()
+        .build(format!("http://{addr_exact}"))
+        .unwrap();
+    let res = client_exact
+        .request::<Value, _>("eth_sendRawTransaction", rpc_params![raw_hex])
+        .await
+        .unwrap();
+    assert_eq!(res, json!(tx_hash));
+    assert_eq!(node.mempool_counts(), (1, 1));
+    let pending_nonce = client_exact
+        .request::<Value, _>("eth_getTransactionCount", rpc_params![from, "pending"])
+        .await
+        .unwrap();
+    assert_eq!(pending_nonce, json!("0x1"));
+    drop(srv_exact);
+    drop(node);
+    fs::remove_dir_all(&dir_exact).unwrap();
+}

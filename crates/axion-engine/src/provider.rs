@@ -7,8 +7,8 @@ use revm::{
     context_interface::journaled_state::{account::JournaledAccountTr, JournalCheckpoint},
     handler::{EthPrecompiles, PrecompileProvider},
     interpreter::{CallInputs, CallScheme, Gas, InstructionResult, InterpreterResult},
-    primitives::{hardfork::SpecId, AddressSet},
-    state::Bytecode,
+    primitives::{hardfork::SpecId, AddressMap, AddressSet},
+    state::{AccountInfo, Bytecode, EvmState},
 };
 
 use axion_evm_tx::DecodedTx;
@@ -31,6 +31,7 @@ pub struct Provider<'a> {
     natives: &'a dyn Natives,
     env: &'a Env,
     warm: AddressSet,
+    cold_originals: AddressMap<AccountInfo>,
     registry_tx: bool,
 }
 
@@ -41,6 +42,7 @@ impl<'a> Provider<'a> {
             natives,
             env,
             warm: AddressSet::default(),
+            cold_originals: AddressMap::default(),
             registry_tx: false,
         };
         provider.warm_all();
@@ -55,7 +57,20 @@ impl<'a> Provider<'a> {
 
     /// Says which transaction runs next. Call it before every one.
     pub fn begin_tx(&mut self, tx: &DecodedTx) {
+        self.cold_originals.clear();
         self.registry_tx = tx.is_registry();
+    }
+
+    /// Native access leaves a cold account cold. On its next load revm
+    /// resets the original info to its current value, as if a new transaction
+    /// had begun. Restore the transaction's actual starting point for balance
+    /// conservation and Block-STM's write comparison.
+    pub fn restore_originals(&mut self, state: &mut EvmState) {
+        for (address, original) in self.cold_originals.drain() {
+            if let Some(account) = state.get_mut(&address) {
+                *account.original_info_mut() = original;
+            }
+        }
     }
 
     fn native(&self, address: &Address) -> bool {
@@ -100,6 +115,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
         let delegate_call = inputs.scheme == CallScheme::DelegateCall;
         let call_code = inputs.scheme == CallScheme::CallCode;
         let mut state = JournalState::new(context, inputs.is_static, Some(gas.remaining()));
+        state.cold_originals = Some(&mut self.cold_originals);
         if !inputs.is_static {
             state.materialize(address);
         }
@@ -162,6 +178,7 @@ impl std::error::Error for Failure {}
 /// from it; without, as at the start or end of a block, it is free.
 pub struct JournalState<'c, CTX: ContextTr> {
     context: &'c mut CTX,
+    cold_originals: Option<&'c mut AddressMap<AccountInfo>>,
     read_only: bool,
     gas: Option<u64>,
     refund: i64,
@@ -173,6 +190,7 @@ impl<'c, CTX: ContextTr> JournalState<'c, CTX> {
     pub fn new(context: &'c mut CTX, read_only: bool, gas: Option<u64>) -> Self {
         Self {
             context,
+            cold_originals: None,
             read_only,
             gas,
             refund: 0,
@@ -231,6 +249,14 @@ impl<'c, CTX: ContextTr> JournalState<'c, CTX> {
             Ok(mut account) => {
                 let result = f(&mut account.data);
                 if account.is_cold {
+                    if let Some(originals) = &mut self.cold_originals {
+                        let loaded = account.data.account();
+                        if loaded.is_touched() {
+                            originals
+                                .entry(address)
+                                .or_insert_with(|| loaded.original_info());
+                        }
+                    }
                     account.data.unsafe_mark_cold();
                 }
                 Ok(result)

@@ -758,7 +758,8 @@ impl Engine for Sequential {
             evm.precompiles.begin_tx(tx);
             evm.ctx.set_tx(tx_env(tx));
             let result = TxHandler::new(tx.surcharge(), true).run(&mut evm);
-            let state = evm.finalize();
+            let mut state = evm.finalize();
+            evm.precompiles.restore_originals(&mut state);
             let outcome = match result {
                 Ok(result) => ExecResultAndState::new(result, state),
                 Err(EVMError::Transaction(error)) => {

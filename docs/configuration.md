@@ -253,7 +253,9 @@ Each lane can contribute up to eight records and 288 KiB per road, with a
 and can publish evidence without transactions. On a participating validator,
 call `sei_getRewardEvidence` with a road as a hex quantity (for example,
 `["0x2a"]`) to retrieve its signed records. Pass each returned hex string as
-the sole argument to `sei_submitRewardEvidence` on a serving validator.
+the sole argument to `sei_submitRewardEvidence` on a serving validator,
+in the returned order. When available, the app vote comes first and the
+commit from the locally certified view precedes other commit views.
 This allows relay after a committee change. Each validator queues up to
 256 public records, with at most four waiting per source signer across all
 roads. Packing or expiry releases those slots. Admission is fee-free and

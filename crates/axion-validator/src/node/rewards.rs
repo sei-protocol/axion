@@ -87,6 +87,21 @@ impl Votes {
         Ok(())
     }
 
+    // Relayers submit one record at a time. Keep the app vote first, then
+    // the certified view, even after we have packed our own copy.
+    fn for_relay(&self, road: u64, key: Hash) -> Vec<Vec<u8>> {
+        let certified = self.certified.get(&road).copied();
+        let mut records: Vec<_> = self
+            .records
+            .range((road, key, None)..=(road, key, Some(u64::MAX)))
+            .collect();
+        records.sort_by_key(|(id, _)| id.2.is_some() && id.2 != certified);
+        records
+            .into_iter()
+            .map(|(_, bytes)| bytes.clone())
+            .collect()
+    }
+
     fn first(&self) -> Option<Id> {
         let &id = self.waiting.first()?;
         if id.2.is_some() {
@@ -450,12 +465,7 @@ impl Node {
         if road >= next || next - road > rewards.config.grace {
             return Err(other("reward road outside evidence window"));
         }
-        let q = rewards.queue(next);
-        Ok(q.own
-            .records
-            .range((road, self.key, None)..=(road, self.key, Some(u64::MAX)))
-            .map(|(_, bytes)| bytes.clone())
-            .collect())
+        Ok(rewards.queue(next).own.for_relay(road, self.key))
     }
 
     /// Any caller may relay a proof. The source committee authenticates it,
@@ -633,9 +643,12 @@ mod tests {
             records: 2,
             ..Budget::FULL
         };
+        assert_eq!(queue.own.for_relay(42, key).concat(), [0, 5, 1, 9]);
         assert_eq!(queue.pack(43, space).concat(), [0, 5]);
         assert_eq!(queue.pack(43, space).concat(), [1, 9]);
+        assert_eq!(queue.own.for_relay(42, key).concat(), [0, 5, 1, 9]);
         queue.own.expire(43);
+        assert!(queue.own.for_relay(42, key).is_empty());
         assert!(queue.own.certified.is_empty());
     }
 

@@ -181,6 +181,46 @@ pub const SUPPORTED_PROTOCOL_VERSION_MIN: u64 = 0;
 #[cfg(feature = "zero-downtime-upgrades")]
 pub const SUPPORTED_PROTOCOL_VERSION_MAX: u64 = 2;
 
+/// Shared `[V_min, V_max]` protocol version range read by both execution and
+/// consensus epoch admission so the two cannot drift out of sync.
+#[cfg(feature = "zero-downtime-upgrades")]
+#[derive(Clone, Debug)]
+pub struct SupportedProtocolVersions(std::sync::Arc<std::sync::RwLock<(u64, u64)>>);
+
+#[cfg(feature = "zero-downtime-upgrades")]
+impl SupportedProtocolVersions {
+    /// Compiled-in `[SUPPORTED_PROTOCOL_VERSION_MIN, SUPPORTED_PROTOCOL_VERSION_MAX]`.
+    pub fn compiled() -> Self {
+        Self::new(
+            SUPPORTED_PROTOCOL_VERSION_MIN,
+            SUPPORTED_PROTOCOL_VERSION_MAX,
+        )
+    }
+
+    pub fn new(min: u64, max: u64) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new((min, max))))
+    }
+
+    pub fn range(&self) -> (u64, u64) {
+        *self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set(&self, min: u64, max: u64) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (min, max);
+    }
+
+    pub fn check(&self, version: u64) -> Result<(), EpochError> {
+        let (min_v, max_v) = self.range();
+        check_protocol_version_range(version, min_v, max_v)
+    }
+}
+
 /// Checks Chapter 06 §6.4 dual-path version range: halts when the active epoch's
 /// `protocol_version` is outside `min..=max`, and never halts solely because `max > active`.
 #[cfg(feature = "zero-downtime-upgrades")]
@@ -448,15 +488,16 @@ impl EpochParams {
         genesis_protocol_version: u64,
     ) -> Result<(u64, u64), EpochError> {
         let Some(registry) = read(view)? else {
-            return Ok((genesis_protocol_version, genesis_protocol_version));
+            if road == self.first_road {
+                return Ok((genesis_protocol_version, genesis_protocol_version));
+            }
+            return Err(error(format!(
+                "missing epoch registry for road {road} (first road {})",
+                self.first_road
+            )));
         };
-        let Some(active_ep) = registry
-            .epochs()
-            .iter()
-            .find(|e| (e.first_road..e.next_road).contains(&road))
-        else {
-            let newest = registry.newest().protocol_version;
-            return Ok((newest, newest));
+        let Some(active_ep) = registry.epoch_at(road) else {
+            return Err(error(format!("epoch registry does not cover road {road}")));
         };
         let next = registry
             .epochs()
@@ -621,11 +662,16 @@ impl Registry {
                 #[cfg(feature = "zero-downtime-upgrades")]
                 if e.protocol_version < prev.protocol_version
                     || e.protocol_version > prev.protocol_version.saturating_add(1)
+                    || (prev.protocol_version == 0 && e.protocol_version > 0)
                 {
                     return Err(error(format!(
                         "epoch {} protocol_version {} invalid after {}",
                         e.index, e.protocol_version, prev.protocol_version
                     )));
+                }
+                #[cfg(feature = "zero-downtime-upgrades")]
+                if e.index == 1 && e.protocol_version != prev.protocol_version {
+                    return Err(error("epoch 1 protocol_version differs from epoch 0"));
                 }
                 // Epochs 0 and 1 are both derived from genesis params; governance updates
                 // can only affect epoch 2 onward.
@@ -1162,19 +1208,32 @@ mod tests {
 
         // Encoding field 6 when protocol_version > 0 round-trips and stays monotonic.
         e0.protocol_version = 1;
-        e1.protocol_version = 2;
-        let v_row = Registry::new(vec![e0.clone(), e1.clone()])
+        e1.protocol_version = 1;
+        let mut e2 = Epoch::new(e0.params, 2, 200, 300, e0.members.clone());
+        e2.protocol_version = 2;
+        let v_row = Registry::new(vec![e0.clone(), e1.clone(), e2.clone()])
             .unwrap()
             .encode();
         let decoded = Registry::decode(&v_row).unwrap();
         assert_eq!(decoded.epochs()[0].protocol_version, 1);
-        assert_eq!(decoded.epochs()[1].protocol_version, 2);
+        assert_eq!(decoded.epochs()[1].protocol_version, 1);
+        assert_eq!(decoded.epochs()[2].protocol_version, 2);
 
-        // Step > 1 and decreasing versions are rejected.
-        e1.protocol_version = 3;
-        assert!(Registry::new(vec![e0.clone(), e1.clone()]).is_err());
-        e1.protocol_version = 0;
-        assert!(Registry::new(vec![e0, e1]).is_err());
+        // Epoch 1 differing from epoch 0, 0 -> 1 step, step > 1, and decreasing versions are rejected.
+        let mut e1_bad = e1.clone();
+        e1_bad.protocol_version = 2;
+        assert!(Registry::new(vec![e0.clone(), e1_bad]).is_err());
+        let mut e0_v0 = e0.clone();
+        let mut e1_v0 = e1.clone();
+        let mut e2_v1 = e2.clone();
+        e0_v0.protocol_version = 0;
+        e1_v0.protocol_version = 0;
+        e2_v1.protocol_version = 1;
+        assert!(Registry::new(vec![e0_v0, e1_v0, e2_v1]).is_err());
+        e2.protocol_version = 3;
+        assert!(Registry::new(vec![e0.clone(), e1.clone(), e2.clone()]).is_err());
+        e2.protocol_version = 0;
+        assert!(Registry::new(vec![e0, e1, e2]).is_err());
 
         // Dual-path version range check (§6.4): max > active is allowed, active > max halts.
         assert!(check_protocol_version_range(1, 1, 2).is_ok());
@@ -1239,5 +1298,18 @@ mod tests {
                 .unwrap(),
             (2, 2)
         );
+        // Uncovered road and missing registry beyond first_road fail closed.
+        assert!(ep
+            .active_and_next_protocol_versions(state.view(), 100, 1)
+            .is_err());
+        let empty = axion_executor::FlatState::new();
+        assert_eq!(
+            ep.active_and_next_protocol_versions(empty.view(), 1, 1)
+                .unwrap(),
+            (1, 1)
+        );
+        assert!(ep
+            .active_and_next_protocol_versions(empty.view(), 2, 1)
+            .is_err());
     }
 }

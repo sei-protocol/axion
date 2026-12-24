@@ -58,7 +58,7 @@ struct Inner {
     params: ConsensusParams,
     epochs: RwLock<BTreeMap<u64, StoredEpoch>>,
     #[cfg(feature = "zero-downtime-upgrades")]
-    supported_versions: RwLock<(u64, u64)>,
+    supported_versions: axion_giga::epochs::SupportedProtocolVersions,
     slot: Option<Mutex<Slot>>,
 }
 
@@ -83,26 +83,37 @@ impl Registry {
             params,
             #[cfg(feature = "zero-downtime-upgrades")]
             0,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            axion_giga::epochs::SupportedProtocolVersions::compiled(),
             dir,
         )
     }
 
-    /// Load saved committees with an explicit genesis `protocol_version` so
-    /// epochs `0` and `1` (and state-sync trust anchors) match a `v >= 1` chain.
+    /// Load saved committees with an explicit genesis `protocol_version` and
+    /// shared `[V_min, V_max]` range so execution and consensus read from one place.
     #[cfg(feature = "zero-downtime-upgrades")]
     pub fn with_params_and_protocol_version(
         genesis: Genesis,
         params: ConsensusParams,
         genesis_protocol_version: u64,
+        supported_versions: axion_giga::epochs::SupportedProtocolVersions,
         dir: Option<&Path>,
     ) -> Result<Self> {
-        Self::with_params_inner(genesis, params, genesis_protocol_version, dir)
+        Self::with_params_inner(
+            genesis,
+            params,
+            genesis_protocol_version,
+            supported_versions,
+            dir,
+        )
     }
 
     fn with_params_inner(
         genesis: Genesis,
         params: ConsensusParams,
         #[cfg(feature = "zero-downtime-upgrades")] genesis_protocol_version: u64,
+        #[cfg(feature = "zero-downtime-upgrades")]
+        supported_versions: axion_giga::epochs::SupportedProtocolVersions,
         dir: Option<&Path>,
     ) -> Result<Self> {
         params.validate()?;
@@ -167,10 +178,7 @@ impl Registry {
             params,
             epochs: RwLock::new(epochs),
             #[cfg(feature = "zero-downtime-upgrades")]
-            supported_versions: RwLock::new((
-                axion_giga::epochs::SUPPORTED_PROTOCOL_VERSION_MIN,
-                axion_giga::epochs::SUPPORTED_PROTOCOL_VERSION_MAX,
-            )),
+            supported_versions,
             slot,
         }));
         registry.persist(
@@ -369,43 +377,24 @@ impl Registry {
             .into());
         }
         #[cfg(feature = "zero-downtime-upgrades")]
-        {
-            let (min_v, max_v) = *self
-                .0
+        if let Some(entry) = epochs.get(&first) {
+            self.0
                 .supported_versions
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = epochs.get(&first) {
-                axion_giga::epochs::check_protocol_version_range(
-                    entry.protocol_version,
-                    min_v,
-                    max_v,
-                )
+                .check(entry.protocol_version)
                 .map_err(|e| e.to_string())?;
-            }
         }
         Ok(())
     }
 
-    /// Overrides the supported `[V_min, V_max]` protocol version range used to gate
-    /// epoch admission and consensus signing/voting.
+    /// Overrides the shared `[V_min, V_max]` protocol version range.
     #[cfg(feature = "zero-downtime-upgrades")]
     pub fn set_supported_protocol_versions(&self, min: u64, max: u64) {
-        *self
-            .0
-            .supported_versions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = (min, max);
+        self.0.supported_versions.set(min, max);
     }
 
     #[cfg(feature = "zero-downtime-upgrades")]
     fn version_supported(&self, version: u64) -> bool {
-        let (min_v, max_v) = *self
-            .0
-            .supported_versions
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        axion_giga::epochs::check_protocol_version_range(version, min_v, max_v).is_ok()
+        self.0.supported_versions.check(version).is_ok()
     }
 
     fn persist(&self, epochs: &BTreeMap<u64, StoredEpoch>) -> Result<()> {
@@ -959,10 +948,12 @@ mod tests {
             .with_newest_protocol_version(2)
             .unwrap();
 
+        let supported = axion_giga::epochs::SupportedProtocolVersions::compiled();
         let r = Registry::with_params_and_protocol_version(
             genesis(1, 1),
             params.params,
             1,
+            supported.clone(),
             Some(dir.path()),
         )
         .unwrap();
@@ -985,6 +976,7 @@ mod tests {
             genesis(1, 1),
             params.params,
             1,
+            supported.clone(),
             Some(dir.path()),
         )
         .unwrap();
@@ -998,7 +990,7 @@ mod tests {
         // Lagging binary (max supported = 1) MUST still pass restart check during epoch 1
         // (preserving the grace window before epoch 2 starts), refuse epoch 2 for consensus
         // voting, and fail restart check once resuming at epoch 2.
-        reopened.set_supported_protocol_versions(0, 1);
+        supported.set(0, 1);
         assert!(reopened.epoch(1 + LENGTH).is_some());
         assert!(reopened.check(1 + LENGTH).is_ok());
         assert!(reopened.epoch(1 + 2 * LENGTH).is_none());
@@ -1006,7 +998,7 @@ mod tests {
         assert!(reopened.check(1 + 2 * LENGTH).is_err());
 
         // Upgraded binary (max supported = 2) admits epoch 2 and passes restart check.
-        reopened.set_supported_protocol_versions(0, 2);
+        supported.set(0, 2);
         assert!(reopened.epoch(1 + 2 * LENGTH).is_some());
         assert!(reopened.check(1 + 2 * LENGTH).is_ok());
     }

@@ -36,7 +36,6 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use prost::Message;
 use rustls_platform_verifier::BuilderVerifierExt;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 const MANIFEST_ID_FILE: &str = "manifest.id";
@@ -136,12 +135,17 @@ pub async fn fetch_snapshot(
     params: &Params,
 ) -> Result<FetchReport> {
     let mut seen = std::collections::HashSet::new();
-    let mirrors: Vec<String> = config
-        .mirrors
-        .iter()
-        .map(|u| u.trim().trim_end_matches('/').to_owned())
-        .filter(|u| !u.is_empty() && seen.insert(u.clone()))
-        .collect();
+    let mut mirrors = Vec::new();
+    for raw in &config.mirrors {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = mirror_dedup_key(trimmed)?;
+        if seen.insert(key) {
+            mirrors.push(trimmed.to_owned());
+        }
+    }
     if mirrors.is_empty() {
         return Err("at least one mirror URL is required".into());
     }
@@ -156,11 +160,6 @@ pub async fn fetch_snapshot(
         )
         .into());
     }
-    for m in &mirrors {
-        if !m.starts_with("http://") && !m.starts_with("https://") {
-            return Err(format!("mirror URL must use http:// or https://: {m}").into());
-        }
-    }
 
     // Fail fast on expired trust anchors before making any network calls.
     anchor.check_age(now_secs)?;
@@ -174,9 +173,9 @@ pub async fn fetch_snapshot(
         None => agree_manifest_id(&client, &mirrors, road, config.min_agreement, timeout).await?,
     };
 
-    // 2. Fetch and decode proof.pb, trying agreeing mirrors first.
-    let (proof_bytes, proof) = fetch_proof(&client, &preferred_mirrors, road, timeout).await?;
-    let (certified_app_hash, _proved) = certify(anchor, &proof, road)?;
+    // 2. Fetch, decode, and certify proof.pb, trying agreeing mirrors first and failing over.
+    let (proof_bytes, certified_app_hash) =
+        fetch_proof(&client, &preferred_mirrors, road, anchor, timeout).await?;
 
     // 3. Fetch, verify, and parse the manifest BEFORE downloading any chunks.
     let manifest_max_wire = max_compressed_len(params.max_manifest);
@@ -208,7 +207,6 @@ pub async fn fetch_snapshot(
     let chunks_total = chunks.len();
 
     let concurrency = config.concurrency.clamp(1, MAX_CONCURRENCY);
-    let sem = Arc::new(Semaphore::new(concurrency));
     let client = Arc::new(client);
     let mirrors_arc = Arc::new(preferred_mirrors);
     let objects_arc = Arc::new(objects_root.clone());
@@ -218,11 +216,16 @@ pub async fn fetch_snapshot(
 
     let mut set = JoinSet::new();
     for (idx, chunk_ref) in chunks.into_iter().enumerate() {
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| format!("download semaphore closed: {e}"))?;
+        // Bound in-flight tasks and abort immediately if an earlier chunk failed.
+        while set.len() >= concurrency {
+            if let Some(res) = set.join_next().await {
+                check_task_result(res, &mut set)?;
+            }
+        }
+        while let Some(res) = set.try_join_next() {
+            check_task_result(res, &mut set)?;
+        }
+
         let client = client.clone();
         let mirrors = mirrors_arc.clone();
         let objects = objects_arc.clone();
@@ -231,7 +234,6 @@ pub async fn fetch_snapshot(
         let bytes_downloaded = bytes_downloaded.clone();
 
         set.spawn(async move {
-            let _permit = permit;
             let path = object_path(&objects, &chunk_ref.id);
             let check_path = path.clone();
             let check_ref = chunk_ref.clone();
@@ -262,30 +264,23 @@ pub async fn fetch_snapshot(
     }
 
     while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                set.abort_all();
-                return Err(e.into());
-            }
-            Err(e) => {
-                set.abort_all();
-                return Err(format!("chunk download task failed: {e}").into());
-            }
-        }
+        check_task_result(res, &mut set)?;
     }
 
-    // 5. Write verified manifest object, proof.pb, and finally manifest.id marker.
+    // 5. Write verified manifest object, remove any stale marker, then proof.pb and manifest.id.
     write_atomic(&object_path(&objects_root, &manifest_id), &manifest_wire)?;
     sync_object_shards(&objects_root, &manifest_id, &manifest)?;
     create_dir(staging_dir)?;
+    let marker_path = staging_dir.join(MANIFEST_ID_FILE);
+    match fs::remove_file(&marker_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     write_atomic(&staging_dir.join(PROOF_FILE), &proof_bytes)?;
     let dir = File::open(staging_dir)?;
     dir.sync_all()?;
-    write_atomic(
-        &staging_dir.join(MANIFEST_ID_FILE),
-        hex::encode(manifest_id).as_bytes(),
-    )?;
+    write_atomic(&marker_path, hex::encode(manifest_id).as_bytes())?;
     dir.sync_all()?;
 
     Ok(FetchReport {
@@ -362,8 +357,13 @@ async fn agree_manifest_id(
 
     match winner {
         Some((id, idxs)) => {
-            let agreeing = idxs.into_iter().map(|i| mirrors[i].clone()).collect();
-            Ok((id, agreeing))
+            let mut ordered: Vec<String> = idxs.iter().map(|&i| mirrors[i].clone()).collect();
+            for (i, m) in mirrors.iter().enumerate() {
+                if !idxs.contains(&i) {
+                    ordered.push(m.clone());
+                }
+            }
+            Ok((id, ordered))
         }
         None => Err(format!(
             "fewer than {min_agreement} mirror(s) agreed on manifest.id for road {road} (errors: {})",
@@ -377,25 +377,65 @@ async fn agree_manifest_id(
     }
 }
 
+fn check_task_result(
+    res: std::result::Result<std::result::Result<(), String>, tokio::task::JoinError>,
+    set: &mut JoinSet<std::result::Result<(), String>>,
+) -> Result<()> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            set.abort_all();
+            Err(e.into())
+        }
+        Err(e) => {
+            set.abort_all();
+            Err(format!("chunk download task failed: {e}").into())
+        }
+    }
+}
+
+fn mirror_dedup_key(url: &str) -> Result<(String, String, u16, String)> {
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|e| format!("invalid mirror URL {url}: {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s == "http" || s == "https")
+        .ok_or_else(|| format!("mirror URL must use http:// or https://: {url}"))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("mirror URL missing host: {url}"))?
+        .to_ascii_lowercase();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = uri.port_u16().unwrap_or(default_port);
+    let path = uri.path().trim_end_matches('/').to_owned();
+    Ok((scheme, host, port, path))
+}
+
 async fn fetch_proof(
     client: &HttpClient,
     mirrors: &[String],
     road: u64,
+    anchor: &TrustAnchor,
     timeout: Duration,
-) -> Result<(Vec<u8>, StateSyncProof)> {
+) -> Result<(Vec<u8>, [u8; 32])> {
     let mut last_err = None;
     for mirror in mirrors {
         let url = format!("{mirror}/{SNAPSHOTS_DIR}/{road:020}/{PROOF_FILE}");
         match get_bounded(client, &url, MAX_PROOF_BYTES, timeout).await {
             Ok(bytes) => match StateSyncProof::decode(bytes.as_slice()) {
-                Ok(proof) => return Ok((bytes, proof)),
+                Ok(proof) => match certify(anchor, &proof, road) {
+                    Ok((certified_app_hash, _proved)) => return Ok((bytes, certified_app_hash)),
+                    Err(e) => last_err = Some(format!("{mirror}: proof failed certification: {e}")),
+                },
                 Err(e) => last_err = Some(format!("{mirror}: invalid proof.pb: {e}")),
             },
             Err(e) => last_err = Some(format!("{mirror}: {e}")),
         }
     }
     Err(last_err
-        .unwrap_or_else(|| "no mirror served proof.pb".to_owned())
+        .unwrap_or_else(|| "no mirror served a valid proof.pb".to_owned())
         .into())
 }
 

@@ -1229,5 +1229,13 @@ mod tests {
 
         block.receipts[0].tx_hash = [0; 32];
         assert_ne!(transaction_json(&block, 0)["from"], sender);
+
+        block.txs.clear();
+        block.receipts.clear();
+        block.gas_used = 0;
+        for full in [false, true] {
+            let empty = encoding::block_json(&block, full);
+            assert_eq!(empty["transactions"], json!([]));
+        }
     }
 }

@@ -120,6 +120,10 @@ jobs:
         if: matrix.name == 'check'
         run: cargo test -p axion-pipeline --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
 
+      - name: Test off-by-default multi-ALPN negotiation
+        if: matrix.name == 'check'
+        run: cargo test --locked -p axion-p2p --lib --features axion-multi-alpn multi_alpn
+
       # An optimized build once refused every signature that a debug build took.
       - name: Run the signature tests optimized
         if: matrix.name == 'check-pq'

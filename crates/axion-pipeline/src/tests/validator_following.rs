@@ -11,8 +11,52 @@ async fn decodes_roads_while_fetching_ahead() {
     check_decoded_roads(true).await;
 }
 
+fn production_chain(key: [u8; 32], epochs: Registry) -> Chain {
+    let operator = "0x1111111111111111111111111111111111111111";
+    let stake = "1000000000000000000";
+    let doc = serde_json::json!({
+        "version": 1, "chain_id": "axion-test-1", "evm_chain_id": 1328,
+        "genesis_time": "2026-01-01T00:00:00Z", "block_gas_limit": 30000000,
+        "epoch": {"max_gas": 30000000},
+        "validators": [{
+            "validator_key": format!("0x{}", hex::encode(key)), "evm_voter": operator,
+            "evm_stake": {"operator": operator, "self_delegation": stake, "min_self_delegation": "1"}
+        }],
+        "evm_alloc": {(operator): {"balance": stake}},
+        "evm_governance": {"params": {
+            "voting_period_ns": 60_000_000_000u64, "expedited_voting_period_ns": 30_000_000_000u64,
+            "max_deposit_period_ns": 60_000_000_000u64,
+            "min_deposit": stake, "min_expedited_deposit": "2000000000000000000",
+            "quorum": 334_000_000_000_000_000u64, "threshold": 500_000_000_000_000_000u64,
+            "veto_threshold": 334_000_000_000_000_000u64, "expedited_quorum": 400_000_000_000_000_000u64,
+            "expedited_threshold": 667_000_000_000_000_000u64
+        }},
+        "evm_staking": {},
+        "evm_distribution": {
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "track_collected_fees": true, "settlement_offset": 0, "production_window": 1
+        }
+    });
+    let genesis = axion_giga::genesis::Genesis::from_bytes(doc.to_string().as_bytes()).unwrap();
+    let (network, _, _) =
+        crate::genesis::network_from_genesis(&genesis, 1, governance::RELEASE_NAMES, vec![], false)
+            .unwrap();
+    Chain {
+        network,
+        epochs,
+        started: 1,
+        next: 1,
+        tip: Tip::default(),
+        hashes: AppHashTracker::default(),
+        ..chain()
+    }
+}
+
 async fn check_decoded_roads(idle: bool) {
-    use axion_gov::{distribution, params, Governance};
+    use axion_gov::{
+        distribution,
+        solstorage::{map_u64, map_word, slot},
+    };
     use axion_p2p::secret::SecretConnection;
     let mut v = Validators::new(1);
     v.start_member_nodes(0, Some(1), !idle).await;
@@ -36,22 +80,10 @@ async fn check_decoded_roads(idle: bool) {
     let follower = Follower::new(client, v.epochs.clone(), 1).await.unwrap();
     let (roads_tx, mut roads_rx) = mpsc::channel(1);
     let saved_rows: SavedRows = Arc::new(Mutex::new(None));
-    let mut network = Network::giga_testnet_0(1);
-    let gov = Governance::new(Default::default(), Default::default(), Default::default())
-        .with_distribution(distribution::Genesis {
-            params: params::Distribution {
-                dao_address: Address::repeat_byte(7),
-                withdraw_addr_enabled: true,
-            },
-            release_schedule: vec![],
-            track_collected_fees: true,
-            settlement_offset: Some(0),
-            production_window: Some(1),
-        });
-    network.governance = Some(Arc::new(gov));
+    let mut chain = production_chain(key, v.epochs.clone());
     let decoder = tokio::spawn(decode_roads(
         follower,
-        network,
+        chain.network.clone(),
         Some(2),
         Arc::new(Senders::default()),
         recoverer(false).unwrap(),
@@ -59,6 +91,8 @@ async fn check_decoded_roads(idle: bool) {
         roads_tx,
     ));
     let mut ordinary_advance = false;
+    let mut credits = 0;
+    let mut last = 0;
     for want in 1..=4 {
         let (decoded, proof, created, _) =
             tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
@@ -84,7 +118,27 @@ async fn check_decoded_roads(idle: bool) {
             assert!(producers.is_empty());
         } else {
             assert_eq!(producers, [key]);
+            credits += 1;
+            last = want;
         }
+        // Commit the follower's actual decoded road. Each road is one
+        // window, even when the validator advanced without transactions.
+        let (sealed, _) = chain.hash_and_execute_next(chain.execute_road(decoded), None);
+        chain.apply_road(sealed).unwrap();
+        let stored = |at: U256| {
+            U256::from_be_bytes(
+                chain
+                    .state
+                    .storage(&distribution::ADDRESS.into_array(), &at.to_be_bytes())
+                    .unwrap(),
+            )
+        };
+        let source = map_u64(slot(26), 0);
+        assert_eq!(stored(source), U256::from_limbs([want, want, 0, 0]));
+        assert_eq!(
+            stored(map_word(source, key.into())),
+            U256::from_limbs([credits, last, 1, 0])
+        );
     }
     assert!(ordinary_advance);
     drop(roads_rx);

@@ -924,9 +924,8 @@ fn commit_lane_road(node: &Node, include_lane: bool) {
     node.apply_consensus_step(&mut st, step).unwrap();
 }
 
-#[tokio::test]
-async fn idle_lane_seals_once_at_its_nonzero_slot() {
-    // Rank one leads the first two windows and can commit without a peer.
+// Rank one leads all six roads and can commit without a peer.
+fn rank_one_leader(window: u64) -> (Net, Arc<Node>) {
     let mut net = Net::with_epochs(6);
     let mut members = net.epochs.1.members()[..2].to_vec();
     members[1].weight = 4;
@@ -936,8 +935,13 @@ async fn idle_lane_seals_once_at_its_nonzero_slot() {
         .position(|s| ed25519::public(s) == members[1].key)
         .unwrap();
     net.epochs = Arc::new(Every(6, Committee::new(members).unwrap()));
-    let node = Node::open_with_production_window(net.config(i), Some(3)).unwrap();
+    let node = Node::open_with_production_window(net.config(i), Some(window)).unwrap();
+    (net, node)
+}
 
+#[tokio::test]
+async fn idle_lane_seals_once_at_its_nonzero_slot() {
+    let (_net, node) = rank_one_leader(3);
     // The second window starts with a nonzero committed lane prefix.
     for start in [0, 3] {
         assert_eq!(node.index(), start);
@@ -956,6 +960,21 @@ async fn idle_lane_seals_once_at_its_nonzero_slot() {
 }
 
 #[tokio::test]
+async fn idle_lane_leaves_a_road_for_inclusion_in_each_window() {
+    let (_net, node) = rank_one_leader(2);
+    // Delay every inclusion by one road. Scheduling rank one at the last
+    // slot would move its credit into the next window and suppress a seal.
+    for start in [0, 2, 4] {
+        assert_eq!(node.index(), start);
+        assert!(tick_lane(&node).await.unwrap().txs.is_empty());
+        commit_lane_road(&node, false);
+        assert!(tick_lane(&node).await.is_none());
+        commit_lane_road(&node, true);
+    }
+    assert_eq!(node.stats().lane_blocks.load(Relaxed), 3);
+}
+
+#[tokio::test]
 async fn idle_lanes_are_staggered_even_in_a_short_epoch() {
     let net = Net::with_epochs(3);
     assert!(Node::open_with_production_window(net.config(0), Some(0)).is_err());
@@ -965,7 +984,7 @@ async fn idle_lanes_are_staggered_even_in_a_short_epoch() {
         let node = Node::open_with_production_window(cfg, Some(8)).unwrap();
         let members = net.epochs.1.members();
         let rank = members.iter().position(|m| m.key == node.key).unwrap();
-        assert_eq!(tick_lane(&node).await.is_some(), rank.is_multiple_of(3));
+        assert_eq!(tick_lane(&node).await.is_some(), rank.is_multiple_of(2));
         assert!(tick_lane(&node).await.is_none());
     }
 }

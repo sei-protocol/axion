@@ -200,8 +200,10 @@ certificate has no effect. Axion retains the counters in application state
 through settlement and clears them with the source snapshot.
 
 An idle validator can seal an empty lane block on its scheduled turn.
-Its zero-based committee rank modulo the actual window length determines
-the earliest road. Existing signing, capacity and availability checks apply.
+For a window of `L` roads, the earliest road has zero-based offset
+`committee_rank % max(1, L - 1)` using the zero-based rank. This leaves
+one road for inclusion when possible. A single-road window has no such
+margin. Existing signing, capacity and availability checks apply.
 The validator skips a new idle seal while a lane block awaits inclusion
 or after its lane has advanced in that window. If it cannot reconstruct
 the start of a window after catch-up, it skips the idle retry.

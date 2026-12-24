@@ -321,7 +321,10 @@ impl Node {
         let Ok(rank) = members.binary_search_by_key(&self.key, |m| m.key) else {
             return false;
         };
-        if elapsed < rank as u64 % length {
+        // A block sealed on the last road may only be certified in the
+        // next window. Leave one road for inclusion whenever possible.
+        let slots = (length - 1).max(1);
+        if elapsed < rank as u64 % slots {
             return false;
         }
 

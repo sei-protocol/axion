@@ -413,9 +413,9 @@ pub trait Engine: Sync {
 
 /// Geth's effective gas price: `min(fee_cap, base_fee + tip)`, or the gas price of a legacy tx.
 pub fn effective_gas_price(tx: &DecodedTx, base_fee: U256) -> U256 {
-    let fee_cap = U256::from(tx.max_fee_per_gas());
-    match tx.max_priority_fee_per_gas() {
-        Some(tip) => base_fee.saturating_add(U256::from(tip)).min(fee_cap),
+    let fee_cap = tx.fee_cap();
+    match tx.tip_cap() {
+        Some(tip) => base_fee.saturating_add(tip).min(fee_cap),
         None => fee_cap,
     }
 }
@@ -603,8 +603,14 @@ pub fn tx_gas_cap(spec: SpecId) -> u64 {
 /// Why a block at `env` rejects `tx` before charging it gas, apart from its
 /// nonce, its sender's code and the gas earlier transactions use.
 pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
-    if env.needs_wide_base_fee() && U256::from(tx.max_fee_per_gas()) < env.base_fee {
-        return Err(InvalidTransaction::GasPriceLessThanBasefee);
+    if env.spec.is_enabled_in(SpecId::LONDON) {
+        let fee_cap = tx.fee_cap();
+        if tx.tip_cap().is_some_and(|tip| tip > fee_cap) {
+            return Err(InvalidTransaction::PriorityFeeGreaterThanMaxFee);
+        }
+        if fee_cap < env.base_fee {
+            return Err(InvalidTransaction::GasPriceLessThanBasefee);
+        }
     }
     let context = Context::mainnet()
         .with_cfg(env.cfg())
@@ -612,6 +618,12 @@ pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
         .with_tx(unsigned_env(tx));
     validate_tx_env(context, env.spec)?;
     initial_gas(tx, env.spec).map(|_| ())
+}
+
+/// Whether executing `txs` at `env` needs 256-bit fee arithmetic, which
+/// `revm` (64-bit base fee, 128-bit gas fee product) cannot represent.
+pub fn needs_wide_engine(env: &Env, txs: &[DecodedTx]) -> bool {
+    env.needs_wide_base_fee() || txs.iter().any(DecodedTx::needs_wide_fees)
 }
 
 /// Runs `tx` on top of `state` in `env` and discards its effects, as `eth_call` does.
@@ -687,8 +699,8 @@ impl Engine for Sequential {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
-        // Revm's block environment stores the base fee as a u64.
-        if env.needs_wide_base_fee() {
+        // Revm stores the base fee as u64 and multiplies gas_limit * gas_price in u128.
+        if needs_wide_engine(env, txs) {
             return Evm2Sequential.execute(env, txs, state, natives);
         }
         let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);

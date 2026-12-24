@@ -92,7 +92,117 @@ func generate(seed int64, count int) []tcase {
 		}
 		cases[i] = tcase{Name: fmt.Sprintf("generated/%d/%d", seed, i), Input: in}
 	}
-	return cases
+	return append(cases, wideCases()...)
+}
+
+// wideCases returns deterministic blocks with balances, gas*fee products, and
+// transaction costs above 2^128 wei. Effective gas prices stay below 2^96 so
+// receipt_hash and AppHash are compared alongside post-state and receipts.
+func wideCases() []tcase {
+	signer := ethtypes.LatestSignerForChainID(big.NewInt(chainID))
+	key, err := crypto.ToECDSA(crypto.Keccak256([]byte("parity/wide/sender")))
+	if err != nil {
+		panic(err)
+	}
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+
+	pow2 := func(n uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), n) }
+	u128Max := new(big.Int).Sub(pow2(128), big.NewInt(1))
+	hugeBalance := pow2(200)
+	feeCap128 := pow2(128)
+	feeCap130 := pow2(130)
+	wideCost := new(big.Int).Add(new(big.Int).Mul(big.NewInt(21_000), feeCap128), pow2(129))
+
+	sign := func(tx ethtypes.TxData) string {
+		raw, err := ethtypes.MustSignNewTx(key, signer, tx).MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		return hexutil.Encode(raw)
+	}
+
+	mkCase := func(name string, number uint64, baseFee, balance *big.Int, cut bool, txs ...string) tcase {
+		return tcase{
+			Name: name,
+			Input: input{
+				ChainID: chainID,
+				Fork:    "sei-amsterdam",
+				Context: blockCtx{
+					Number:     number,
+					Timestamp:  1_700_000_000 + number,
+					GasLimit:   30_000_000,
+					Coinbase:   "0x00000000000000000000000000000000000000cc",
+					BaseFee:    common.BigToHash(baseFee).Hex(),
+					Prevrandao: common.BigToHash(big.NewInt(int64(number))).Hex(),
+					ParentHash: common.BigToHash(big.NewInt(int64(number - 1))).Hex(),
+				},
+				PreState: []account{{
+					Address: strings.ToLower(addr.Hex()),
+					Balance: balance.String(),
+					Nonce:   0,
+					Code:    "0x",
+				}},
+				Txs: txs,
+				Cut: cut,
+			},
+		}
+	}
+
+	return []tcase{
+		// gas_limit * u128::MAX > 2^128 with balance > 2^128: Revm and Evm2 must agree with sei-chain.
+		mkCase("wide/gas_times_u128_max", 2, big.NewInt(10), hugeBalance, false,
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: big.NewInt(1), GasFeeCap: u128Max,
+				Gas: 21_000, To: &recipient, Value: big.NewInt(7),
+			}),
+		),
+		// fee_cap = 2^128, tip = 100, base_fee = 10, balance > 2^128: executes with effective_gas_price = 110.
+		mkCase("wide/fee_cap_above_128", 3, big.NewInt(10), hugeBalance, false,
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: big.NewInt(100), GasFeeCap: feeCap128,
+				Gas: 21_000, To: &recipient, Value: pow2(129),
+			}),
+		),
+		// Exact 256-bit cost boundary: balance == gas * 2^128 + 2^129 executes; balance - 1 is rejected.
+		mkCase("wide/cost_exact_balance", 4, big.NewInt(10), wideCost, false,
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: big.NewInt(1), GasFeeCap: feeCap128,
+				Gas: 21_000, To: &recipient, Value: pow2(129),
+			}),
+		),
+		mkCase("wide/cost_one_wei_short", 5, big.NewInt(10), new(big.Int).Sub(wideCost, big.NewInt(1)), false,
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: big.NewInt(1), GasFeeCap: feeCap128,
+				Gas: 21_000, To: &recipient, Value: pow2(129),
+			}),
+		),
+		// Wide base_fee = 2^95 (> u64::MAX), fee_cap = 2^128, tip = 2^95 - 1 -> effective_gas_price = 2^96 - 1.
+		mkCase("wide/base_fee_and_fee_cap", 6, pow2(95), hugeBalance, false,
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: new(big.Int).Sub(pow2(95), big.NewInt(1)), GasFeeCap: feeCap128,
+				Gas: 21_000, To: &recipient, Value: big.NewInt(1),
+			}),
+		),
+		// Cut nonce conflict: wide-fee tx outbids narrow-fee tx and executes when funded above 2^128.
+		mkCase("wide/cut_nonce_conflict_funded", 7, big.NewInt(10), hugeBalance, true,
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: big.NewInt(5), GasFeeCap: big.NewInt(100),
+				Gas: 21_000, To: &recipient, Value: big.NewInt(1),
+			}),
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: big.NewInt(50), GasFeeCap: feeCap130,
+				Gas: 21_000, To: &recipient, Value: big.NewInt(2),
+			}),
+		),
+		// tip_cap > fee_cap when both exceed 2^128 is rejected.
+		mkCase("wide/tip_above_fee_cap", 8, big.NewInt(10), hugeBalance, false,
+			sign(&ethtypes.DynamicFeeTx{
+				ChainID: big.NewInt(chainID), Nonce: 0, GasTipCap: feeCap130, GasFeeCap: feeCap128,
+				Gas: 21_000, To: &recipient, Value: big.NewInt(1),
+			}),
+		),
+	}
 }
 
 // randomTx returns nil instead of a transaction meant to apply that might not

@@ -509,13 +509,14 @@ fn check_evm_only_with(engine: &dyn Engine, case: &Value) -> Result<(), String> 
     }
     for account in expected_accounts {
         let address = fixed_hex(&account["address"], "post-state address")?;
-        let expected_balance = account["balance"]
-            .as_str()
-            .ok_or("post-state balance missing")?
-            .parse::<u128>()
-            .map_err(|e| e.to_string())?;
-        if state.balance(&address).map_err(|e| e.to_string())?
-            != alloy_primitives::U256::from(expected_balance)
+        let expected_balance = alloy_primitives::U256::from_str_radix(
+            account["balance"]
+                .as_str()
+                .ok_or("post-state balance missing")?,
+            10,
+        )
+        .map_err(|e| e.to_string())?;
+        if state.balance(&address).map_err(|e| e.to_string())? != expected_balance
             || state.nonce(&address).map_err(|e| e.to_string())?
                 != account["nonce"].as_u64().ok_or("post-state nonce")?
             || state.code(&address).map_err(|e| e.to_string())? != hex_value(&account["code"])?

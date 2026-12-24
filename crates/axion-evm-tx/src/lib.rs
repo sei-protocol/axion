@@ -75,11 +75,6 @@ pub struct DecodedTx {
 }
 
 /// The fee caps per gas of a classical transaction, one of them above 128 bits.
-///
-/// Such a transaction never runs, since its tip cap exceeds its fee cap or it
-/// costs more than any balance of the chain, but it is a transaction of its
-/// block, so it can win a nonce from one that would run. The genesis file does
-/// not enforce the bound on balances: `21000 * 2^128` wei, about `7e42`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WideFees {
     pub fee_cap: U256,
@@ -137,9 +132,6 @@ pub static RECOVERED: [Recovered; 4] = [
 /// [`decode`], taking the sender from `known` by transaction hash instead
 /// of recovering it when `known` has one. A sender `known` returns must be
 /// the one recovered from the transaction with that hash.
-///
-/// Only a committed transaction ([`Path::Follow`] and [`Path::Block`]) may
-/// have [`WideFees`].
 pub fn decode_with(
     raw: &[u8],
     path: Path,
@@ -183,10 +175,12 @@ pub fn decode_with(
             tx
         }
         Err(error) => {
-            let committed = matches!(path, Path::Follow | Path::Block);
-            let (mut tx, signed) = committed.then(|| wide(raw)).flatten().ok_or(error)?;
+            let (mut tx, signed) = wide(raw).ok_or(error)?;
             tx.check_cost()?;
-            tx.sender = recover(&|| recover_signer(tx.tx.signature(), signed))?;
+            tx.sender = match known(&tx.hash) {
+                Some(sender) => sender,
+                None => recover(&|| recover_signer(tx.tx.signature(), signed))?,
+            };
             tx
         }
     };
@@ -412,13 +406,26 @@ impl DecodedTx {
         }
     }
 
-    /// Checks that the cost at the fee cap fits in 256 bits.
-    fn check_cost(&self) -> Result<(), TxError> {
+    /// The maximum cost at the fee cap (`gas_limit * fee_cap + value`), or
+    /// `None` if it exceeds 256 bits.
+    pub fn cost(&self) -> Option<U256> {
         self.fee_cap()
             .checked_mul(U256::from(self.gas_limit()))
             .and_then(|fee| fee.checked_add(self.value()))
-            .map(|_| ())
-            .ok_or(TxError::Cost)
+    }
+
+    /// Whether the transaction's fees or gas cost exceed 128 bits, so an
+    /// engine whose fee arithmetic is 128-bit cannot execute it.
+    pub fn needs_wide_fees(&self) -> bool {
+        self.wide.is_some()
+            || u128::from(self.gas_limit())
+                .checked_mul(self.max_fee_per_gas())
+                .is_none()
+    }
+
+    /// Checks that the cost at the fee cap fits in 256 bits.
+    fn check_cost(&self) -> Result<(), TxError> {
+        self.cost().map(|_| ()).ok_or(TxError::Cost)
     }
 
     /// Whether the transaction is replay protected: false only for a legacy

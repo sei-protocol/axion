@@ -174,10 +174,10 @@ impl Node {
                 hash: tx.hash,
                 sender: tx.sender,
                 nonce: tx.nonce(),
-                tip: Some(U256::from(
-                    tx.max_priority_fee_per_gas()
-                        .map_or(tx.max_fee_per_gas(), |tip| tip.min(tx.max_fee_per_gas())),
-                )),
+                tip: Some({
+                    let cap = tx.fee_cap();
+                    tx.tip_cap().map_or(cap, |tip| tip.min(cap))
+                }),
             })
             .collect::<Vec<_>>();
         let state = &self.state;
@@ -327,10 +327,7 @@ impl Chain for Node {
             .state
             .balance(&tx.sender)
             .map_err(|_| "reading the state database")?;
-        let cost = U256::from(tx.gas_limit())
-            .checked_mul(U256::from(tx.max_fee_per_gas()))
-            .and_then(|fee| fee.checked_add(tx.value()))
-            .ok_or("transaction cost overflow")?;
+        let cost = tx.cost().ok_or("transaction cost overflow")?;
         if cost > balance {
             return Err("insufficient balance".to_owned());
         }

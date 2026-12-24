@@ -865,7 +865,7 @@ fn a_fee_above_128_bits_wins_its_nonce_and_never_runs() {
     let second = hex!("02f865830ae3f301010a8252089400000000000000000000000000000000000000a10180c080a00857d9a54921948d808caa6dddb6c977c88676e472c264e289efa49313776aa4a0121a579fcc3dbc3c45f434122c1e26ef88bf9b914ff4ee16df1a2e9b381b9bb0").to_vec();
     let wide = hex!("02f876830ae3f380019101000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a0b148ebe446041ceff8739d1d99982d723762ca02f37bb55711e548644534fc74a0715ee9103d4129acf0ad9fe2c77a1a79345f443a08973127b44de69d4c71a1f2").to_vec();
     let sender = hex!("2f2965c66227deda47c5815a5487637874ff4a4c");
-    assert!(decode(&wide).is_err(), "admission takes no such fee");
+    assert_eq!(decode(&wide).unwrap().fee_cap(), U256::ONE << 128);
     let tx = &decode_block(std::slice::from_ref(&wide), &CHAIN).txs[0];
     assert_eq!((tx.sender, tx.hash), (sender, keccak256(&wide).0));
     assert_eq!(tx.fee_cap(), U256::ONE << 128);
@@ -901,6 +901,130 @@ fn a_fee_above_128_bits_wins_its_nonce_and_never_runs() {
     let rejected = plan(&[lower, higher.clone()]);
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0].hash, keccak256(&higher).0);
+}
+
+#[test]
+fn wide_fees_and_balances_execute_identically_across_all_engines() {
+    use axion_blockstm::{BlockStm, Interpreter};
+    use axion_engine::{check_tx, effective_gas_price, Evm2Sequential};
+
+    let wide = hex!("02f876830ae3f380019101000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a0b148ebe446041ceff8739d1d99982d723762ca02f37bb55711e548644534fc74a0715ee9103d4129acf0ad9fe2c77a1a79345f443a08973127b44de69d4c71a1f2").to_vec();
+    let higher = hex!("02f887830ae3f3809102000000000000000000000000000000009104000000000000000000000000000000008252089400000000000000000000000000000000000000a10180c080a04c04164440381ca97d4ffb86e39908c0d6a9e0c2ad81644fb8a0b3cb375fb7ada07029c8aac089559b4cd805aa38618408d0e448b781208d7e31633153a9ab53b5").to_vec();
+    let wide_sender = hex!("2f2965c66227deda47c5815a5487637874ff4a4c");
+
+    // gas_limit * max_fee_per_gas > 2^128 while max_fee_per_gas <= u128::MAX.
+    let to = Address::from([0xbb; 20]);
+    let (u128_max_raw, u128_max_sender) = sign(TxEip1559 {
+        chain_id: CHAIN.chain_id,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: u128::MAX,
+        max_priority_fee_per_gas: 1,
+        to: TxKind::Call(to),
+        value: U256::from(7),
+        access_list: Default::default(),
+        input: Bytes::new(),
+    });
+
+    let huge_balance = U256::ONE << 200;
+    let exact_wide_cost = U256::from(21_000u64) * (U256::ONE << 128) + U256::ONE;
+
+    let workers = std::num::NonZeroUsize::new(2).unwrap();
+    let revm_stm = BlockStm {
+        workers,
+        min_txs: 1,
+        min_gas: 0,
+        interpreter: Interpreter::Revm,
+    };
+    let evm2_stm = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..revm_stm
+    };
+    let engines: [&dyn Engine; 4] = [&Sequential, &Evm2Sequential, &revm_stm, &evm2_stm];
+
+    let run = |sender: [u8; 20], balance: U256, base_fee: U256, raw: &[u8]| {
+        let state = FlatState::with_account(0, sender, balance, 0, Vec::new(), []).unwrap();
+        let block = OrderedBlock {
+            context: wide_fee_context(base_fee.to_be_bytes()),
+            txs: vec![raw.to_vec()],
+        };
+        let plans: Vec<_> = engines
+            .iter()
+            .map(|engine| {
+                plan_block(*engine, &NoNatives, &state, &|_| None, &block, &CHAIN).unwrap()
+            })
+            .collect();
+        for plan in &plans[1..] {
+            assert_eq!(plan.receipts, plans[0].receipts);
+            assert_eq!(plan.writes, plans[0].writes);
+            assert_eq!(plan.rejected.len(), plans[0].rejected.len());
+            assert_eq!(plan.gas_used, plans[0].gas_used);
+        }
+        plans.into_iter().next().unwrap()
+    };
+
+    // 1. gas * u128::MAX > 2^128 with balance > 2^128 executes on all engines.
+    let plan = run(u128_max_sender, huge_balance, U256::from(10), &u128_max_raw);
+    assert_eq!(plan.receipts.len(), 1);
+    assert_eq!(plan.receipts[0].effective_gas_price, U256::from(11));
+    assert_eq!(plan.gas_used, 21_000);
+
+    // 2. fee_cap = 2^128, tip = 1, base_fee = 10 executes with effective_gas_price = 11.
+    let plan = run(wide_sender, huge_balance, U256::from(10), &wide);
+    assert_eq!(plan.receipts.len(), 1);
+    assert_eq!(plan.receipts[0].effective_gas_price, U256::from(11));
+
+    // 3. fee_cap = 2^128 == base_fee executes with effective_gas_price = 2^128.
+    let plan = run(wide_sender, huge_balance, U256::ONE << 128, &wide);
+    assert_eq!(plan.receipts.len(), 1);
+    assert_eq!(plan.receipts[0].effective_gas_price, U256::ONE << 128);
+
+    // 4. fee_cap = 2^130, tip = 2^129, base_fee = 10 charges effective_gas_price = 2^129 + 10.
+    let plan = run(wide_sender, huge_balance, U256::from(10), &higher);
+    assert_eq!(plan.receipts.len(), 1);
+    assert_eq!(
+        plan.receipts[0].effective_gas_price,
+        (U256::ONE << 129) + U256::from(10)
+    );
+
+    // 5. Balance 1 wei short of gas * 2^128 + value is rejected; exact cost executes.
+    let plan = run(
+        wide_sender,
+        exact_wide_cost - U256::ONE,
+        U256::from(10),
+        &wide,
+    );
+    assert_eq!((plan.receipts.len(), plan.rejected.len()), (0, 1));
+    let plan = run(wide_sender, exact_wide_cost, U256::from(10), &wide);
+    assert_eq!((plan.receipts.len(), plan.rejected.len()), (1, 0));
+
+    // 6. base_fee = 2^128 + 1 > fee_cap = 2^128 is rejected by check_tx and all engines.
+    let wide_decoded = decode(&wide).unwrap();
+    let base_above = (U256::ONE << 128) + U256::ONE;
+    let env_above = Env {
+        spec: CHAIN.spec,
+        number: 1,
+        timestamp: 1,
+        time_nanos: 1_000_000_000,
+        gas_limit: 30_000_000,
+        chain_id: CHAIN.chain_id,
+        coinbase: Address::ZERO,
+        base_fee: base_above,
+        prevrandao: B256::ZERO,
+        parent_hash: B256::ZERO,
+        epoch: None,
+        closing_epoch: None,
+    };
+    assert!(check_tx(&env_above, &wide_decoded).is_err());
+    let plan = run(wide_sender, huge_balance, base_above, &wide);
+    assert_eq!((plan.receipts.len(), plan.rejected.len()), (0, 1));
+
+    // 7. effective_gas_price uses 256-bit fee_cap and tip_cap.
+    let higher_decoded = decode(&higher).unwrap();
+    assert_eq!(
+        effective_gas_price(&higher_decoded, U256::from(10)),
+        (U256::ONE << 129) + U256::from(10)
+    );
 }
 
 #[test]

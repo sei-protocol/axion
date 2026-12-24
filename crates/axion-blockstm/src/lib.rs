@@ -105,7 +105,7 @@ impl Engine for BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
-        if self.interpreter == Interpreter::Revm && env.needs_wide_base_fee() {
+        if self.interpreter == Interpreter::Revm && axion_engine::needs_wide_engine(env, txs) {
             return Self {
                 interpreter: Interpreter::Evm2,
                 ..*self

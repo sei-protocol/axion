@@ -208,6 +208,26 @@ impl Queue {
             });
     }
 
+    fn enqueue_verified(
+        &mut self,
+        local_key: Hash,
+        id: Id,
+        bytes: Vec<u8>,
+        certified: Option<u64>,
+    ) -> Result<()> {
+        let votes = if id.1 == local_key {
+            self.own.enqueue(id, bytes, usize::MAX)?;
+            &mut self.own
+        } else {
+            self.enqueue_relay(id, bytes)?;
+            &mut self.relay
+        };
+        if let Some(view) = certified {
+            votes.certified.insert(id.0, view);
+        }
+        Ok(())
+    }
+
     fn enqueue_relay(&mut self, id: Id, bytes: Vec<u8>) -> Result<()> {
         // Use the authenticated source key, independent of who submitted
         // the proof. Packing and expiry free space even while the duplicate
@@ -454,15 +474,9 @@ impl Node {
             None
         };
         let id = (road, verified.key, verified.view);
-        let mut q = rewards.queue(next);
-        if verified.key == self.key {
-            if let Some(view) = certified {
-                q.own.certified.insert(road, view);
-            }
-            q.own.enqueue(id, bytes, usize::MAX)
-        } else {
-            q.enqueue_relay(id, bytes)
-        }
+        rewards
+            .queue(next)
+            .enqueue_verified(self.key, id, bytes, certified)
     }
 }
 
@@ -571,6 +585,33 @@ mod tests {
         assert_eq!(queue.pack(43, space).concat(), [1, 9]);
         queue.own.expire(43);
         assert!(queue.own.certified.is_empty());
+    }
+
+    #[test]
+    fn reward_relay_uses_the_last_slot_for_the_departed_signers_certified_view() {
+        let mut queue = Queue::default();
+        let successor = [1; 32];
+        let departed = [2; 32];
+        for view in [1, 5, 9] {
+            queue
+                .enqueue_verified(
+                    successor,
+                    (42, departed, Some(view)),
+                    vec![view as u8],
+                    Some(5),
+                )
+                .unwrap();
+        }
+        queue.reserve_for(successor, 43..43);
+        let last = Budget {
+            records: 1,
+            ..Budget::FULL
+        };
+        assert!(queue.ready(43, last));
+        assert_eq!(queue.pack(43, last), [vec![5]]);
+        assert_eq!(queue.pack(43, Budget::FULL).concat(), [1, 9]);
+        queue.relay.expire(43);
+        assert!(queue.relay.certified.is_empty());
     }
 
     #[test]

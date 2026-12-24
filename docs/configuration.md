@@ -56,11 +56,21 @@ address and dates with the network's values.
 }
 ```
 
-The DAO address must be nonzero. Delegators may set a withdrawal address by
-default. Omit the schedule for fee-only rewards. A schedule holds at most 64
-ordered, non-overlapping periods with RFC 3339 timestamps and hex amounts in wei.
+Use a nonzero DAO address distinct from the fee collector and all protocol
+escrows, including when changing it through governance. The protocol checks
+only for zero. Using the collector leaves base fees in the next tip split.
+Using an escrow mixes DAO funds with the balance backing outstanding claims.
+
+Delegators may set a withdrawal address by default. Omit the schedule for
+fee-only rewards. A schedule holds at most 64 ordered, non-overlapping
+periods with RFC 3339 timestamps and hex amounts in wei.
 Periods that ended before the first block are skipped. A period already in
 progress releases its full amount over the remaining time.
+
+Leave room for fees when sizing releases. One epoch close can cross several
+periods. If their combined mint plus the collector balance exceeds
+`2^256 - 1` wei, the closing block fails. The mint cursor rolls back, so
+retrying the same block cannot resolve the overflow.
 
 Each block sends base fees to the epoch's DAO. At epoch close the DAO takes
 half the remaining collector balance rounded down. The other half and the

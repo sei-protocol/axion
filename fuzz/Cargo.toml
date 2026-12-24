@@ -15,6 +15,7 @@ arbitrary = { version = "=1.5.0", features = ["derive"] }
 libfuzzer-sys = "=0.4.10"
 hex = "=0.4.3"
 prost = "=0.13.5"
+axion-bud = { path = "../crates/axion-bud" }
 axion-evm-tx = { path = "../crates/axion-evm-tx" }
 axion-pipeline = { path = "../crates/axion-pipeline", features = ["fuzzing"] }
 axion-p2p = { path = "../crates/axion-p2p" }
@@ -78,6 +79,27 @@ bench = false
 [[bin]]
 name = "snapshot_import"
 path = "fuzz_targets/snapshot_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_budlet_decode"
+path = "fuzz_targets/bud_budlet_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_proof_decode"
+path = "fuzz_targets/bud_proof_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_state_proof_decode"
+path = "fuzz_targets/bud_state_proof_decode.rs"
 test = false
 doc = false
 bench = false

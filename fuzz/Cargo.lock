@@ -907,6 +907,7 @@ name = "axion-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "axion-bud",
  "axion-evm-tx",
  "axion-p2p",
  "axion-pipeline",

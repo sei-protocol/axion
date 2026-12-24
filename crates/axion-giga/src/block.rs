@@ -263,24 +263,33 @@ fn plan_on(
     parent_base_fees: Option<&[U256]>,
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
+    let epoch_registry = match &network.epochs {
+        Some(_) => crate::epochs::read(state).map_err(|e| internal(e.to_string()))?,
+        None => None,
+    };
     // A programmatically assembled network need not have gone through
-    // genesis validation. Check its actual schedule before executing a road.
+    // genesis validation. Check the active epoch's length before executing a road.
     if let Some(d) = network
         .governance
         .as_ref()
         .and_then(|gov| gov.distribution.as_ref())
     {
-        let length = network.epochs.as_ref().map_or(0, |e| e.params.epoch_length);
+        let length = epoch_registry
+            .as_ref()
+            .and_then(|r| {
+                r.epochs()
+                    .iter()
+                    .find(|e| (e.first_road..e.next_road).contains(&block.height))
+            })
+            .map(|e| e.params.epoch_length)
+            .or_else(|| network.epochs.as_ref().map(|e| e.params.epoch_length))
+            .unwrap_or(0);
         d.validate_epoch_length(length)
             .map_err(|e| ExecuteError::Invalid(BlockError::Internal(e)))?;
     }
     let scheduled = match parent_base_fees {
         Some(fees) => fees.to_vec(),
         None => scheduled_base_fees(state)?,
-    };
-    let epoch_registry = match &network.epochs {
-        Some(_) => crate::epochs::read(state).map_err(|e| internal(e.to_string()))?,
-        None => None,
     };
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];

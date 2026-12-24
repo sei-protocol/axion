@@ -396,8 +396,24 @@ fn check_deferred_dao(updates: &[Update]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn check_deferred_changes(changes: &[Change]) -> Result<(), String> {
-    check_deferred_dao(&resolve(changes)?)
+fn check_deferred_autobahn(updates: &[Update], offset: u64) -> Result<(), String> {
+    for update in updates {
+        if std::ptr::eq(update.subspace, &AUTOBAHN)
+            && update.subspace.params[update.index].key == "epoch_length"
+            && update.value.saturating_to::<u64>() <= offset
+        {
+            return Err(format!(
+                "{INVALID}: autobahn: epoch_length must exceed settlement_offset {offset}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_deferred_changes(changes: &[Change], offset: u64) -> Result<(), String> {
+    let updates = resolve(changes)?;
+    check_deferred_dao(&updates)?;
+    check_deferred_autobahn(&updates, offset)
 }
 
 /// Checks `changes` against the current values.
@@ -408,11 +424,11 @@ pub fn check(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), Stri
 pub fn apply(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
     let updates = plan(state, changes)?;
     // Recheck at execution even for proposals loaded from a snapshot.
-    if crate::distribution::storage::DistributionStore::new(state)
-        .settlement_offset()
-        .is_some()
+    if let Some(offset) =
+        crate::distribution::storage::DistributionStore::new(state).settlement_offset()
     {
         check_deferred_dao(&updates)?;
+        check_deferred_autobahn(&updates, offset)?;
     }
     let mut store = store(state);
     for update in updates {

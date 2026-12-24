@@ -476,3 +476,30 @@ fn autobahn_params_storage_validation_and_queries() {
     a.max_txs = 1_500;
     assert_eq!(params::read_autobahn(&mut state), a);
 }
+
+#[test]
+fn autobahn_epoch_length_must_exceed_deferred_settlement_offset() {
+    let mut state = MemState::default();
+    let dist_genesis = axion_gov::distribution::Genesis {
+        track_collected_fees: true,
+        settlement_offset: Some(10),
+        params: axion_gov::params::Distribution {
+            dao_address: Address::repeat_byte(0x11),
+            withdraw_addr_enabled: true,
+        },
+        release_schedule: vec![],
+    };
+    axion_gov::distribution::write_genesis(&mut state, &dist_genesis, 0).unwrap();
+    params::write_autobahn(&mut state, &Autobahn::genesis()).unwrap();
+
+    for bad in [1u64, 10] {
+        let change = subspace_change("autobahn", "epoch_length", U256::from(bad));
+        assert!(
+            params::apply(&mut state, &[change]).is_err(),
+            "epoch_length={bad} <= settlement_offset=10 must be rejected"
+        );
+    }
+    let ok = subspace_change("autobahn", "epoch_length", U256::from(11u64));
+    params::apply(&mut state, &[ok]).unwrap();
+    assert_eq!(params::read_autobahn(&mut state).epoch_length, 11);
+}

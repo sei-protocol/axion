@@ -114,12 +114,11 @@ impl Natives for Governance {
     }
 
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-        let deferred = self
-            .distribution
-            .as_ref()
-            .is_some_and(|d| d.settlement_offset.is_some());
+        let settlement_offset = self.distribution.as_ref().and_then(|d| d.settlement_offset);
         match call.address {
-            gov::ADDRESS => gov::run_with_settlement(&self.electorate, call, state, deferred),
+            gov::ADDRESS => {
+                gov::run_with_settlement(&self.electorate, call, state, settlement_offset)
+            }
             params::ADDRESS if !params::has_gov(state) => {
                 NativeOutcome::Halt("params start after the first block".into())
             }
@@ -132,7 +131,7 @@ impl Natives for Governance {
                 self.distribution.is_some(),
             ),
             distribution::ADDRESS if self.distribution.is_some() => {
-                distribution::run_with_settlement(call, state, deferred)
+                distribution::run_with_settlement(call, state, settlement_offset.is_some())
             }
             _ => NativeOutcome::Halt("unknown governance contract".into()),
         }

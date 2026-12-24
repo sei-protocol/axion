@@ -82,21 +82,20 @@ struct Snapshot {
 
 /// CPU seconds `pid` has used.
 fn cpu_seconds(pid: &str) -> f64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    // The fields after the command name, which may hold spaces.
-    let fields: Vec<&str> = stat
-        .rsplit(')')
-        .next()
-        .unwrap_or_default()
-        .split(' ')
-        .collect();
-    let ticks = |i: usize| {
-        fields
-            .get(i)
-            .and_then(|f| f.parse::<f64>().ok())
-            .unwrap_or(0.0)
-    };
-    (ticks(12) + ticks(13)) / CLK_TCK
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+    cpu_ticks(&stat).unwrap_or_default() as f64 / CLK_TCK
+}
+
+fn cpu_ticks(stat: &[u8]) -> Option<u64> {
+    // The command name can contain ')' and non-UTF-8 bytes. The suffix starts
+    // at field 3, so skip 11 fields to reach utime and stime (14 and 15).
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace();
+    let user = fields.nth(11)?.parse::<u64>().ok()?;
+    let system = fields.next()?.parse::<u64>().ok()?;
+    user.checked_add(system)
 }
 
 /// The bytes the `PQRACE` chain counted: every packet to or from a
@@ -909,7 +908,8 @@ async fn step(
             return Err("signed batch exceeds the RPC request size limit".into());
         }
         unit.bytes = raw.len();
-        let raws = axion_pq_auth::tx::decode_batch(raw).unwrap_or_else(|| vec![raw.clone()]);
+        let batch = axion_pq_auth::tx::decode_batch(raw);
+        let raws = batch.as_deref().unwrap_or(std::slice::from_ref(raw));
         if raws.len() != unit.txs.len() {
             return Err("the kept transactions are another step's".into());
         }
@@ -1085,7 +1085,7 @@ async fn step(
         .map(|(kind, now)| {
             let was = before.wire.get(kind).copied().unwrap_or_default();
             let (msgs, bytes) = (now[0] - was[0], now[1] - was[1]);
-            let per_tx = (in_window > 0).then(|| bytes as f64 / in_window as f64);
+            let per_tx = (in_window > 0).then_some(bytes as f64 / in_window as f64);
             (
                 kind.to_string(),
                 json!({ "msgs": msgs, "bytes": bytes, "bytes_per_tx": per_tx }),
@@ -1106,7 +1106,7 @@ async fn step(
         "finality_p50_ms": percentile(&latencies, 0.50),
         "finality_p99_ms": percentile(&latencies, 0.99),
         "validator_cores": cores,
-        "validator_cores_per_10k_tps": (per_sec > 0.0).then(|| cores / per_sec * 1e4),
+        "validator_cores_per_10k_tps": (per_sec > 0.0).then_some(cores / per_sec * 1e4),
         "follower_cores": (after.cpu.1 - before.cpu.1) / took,
         "verify_cores": verify_cores,
         "verify_wall_cores": (after.verify[0] - before.verify[0]) / took,
@@ -1128,6 +1128,13 @@ async fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_cpu_ticks_with_a_truncated_process_name() {
+        let stat = b"42 (axion) worker\xc3) R 4 5 6 7 8 9 10 11 12 13 120 30 16";
+        assert_eq!(cpu_ticks(stat), Some(150));
+        assert_eq!(cpu_ticks(b"42 (axion) R 4"), None);
+    }
 
     #[test]
     fn only_batched_maker_steps_need_a_duration_in_the_cache_key() {

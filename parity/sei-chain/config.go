@@ -69,11 +69,12 @@ func newAutobahnValidator(
 // genesis fields that the node reads from genesis.json.
 type autobahnFile struct {
 	config.AutobahnFileConfig
-	EVMChainID    uint64                            `json:"evm_chain_id"`
-	EVMAlloc      map[common.Address]genesisAccount `json:"evm_alloc,omitempty"`
-	Validators    []autobahnValidator               `json:"validators"`
-	EVMGovernance utils.Option[evmGovernance]       `json:"evm_governance,omitzero"`
-	EVMStaking    utils.Option[evmStaking]          `json:"evm_staking,omitzero"`
+	EVMChainID      uint64                              `json:"evm_chain_id"`
+	EVMAlloc        map[common.Address]genesisAccount   `json:"evm_alloc,omitempty"`
+	Validators      []autobahnValidator                 `json:"validators"`
+	EVMGovernance   utils.Option[evmGovernance]         `json:"evm_governance,omitzero"`
+	EVMStaking      utils.Option[evmStaking]            `json:"evm_staking,omitzero"`
+	EVMDistribution utils.Option[types.EVMDistribution] `json:"evm_distribution,omitzero"`
 }
 
 func newAutobahnFile(
@@ -116,11 +117,12 @@ func validateAutobahn(fc *autobahnFile) error {
 		return errors.New("autobahn config sets no evm_alloc")
 	}
 	params := types.AutobahnParams{
-		EVMChainID:    utils.Some(jsonutil.Uint64(fc.EVMChainID)),
-		EVMAlloc:      fc.EVMAlloc,
-		Validators:    genesisValidators,
-		EVMGovernance: fc.EVMGovernance,
-		EVMStaking:    fc.EVMStaking,
+		EVMChainID:      utils.Some(jsonutil.Uint64(fc.EVMChainID)),
+		EVMAlloc:        fc.EVMAlloc,
+		Validators:      genesisValidators,
+		EVMGovernance:   fc.EVMGovernance,
+		EVMStaking:      fc.EVMStaking,
+		EVMDistribution: fc.EVMDistribution,
 	}
 	return params.Validate()
 }
@@ -170,11 +172,29 @@ func genesisAlloc(fc *autobahnFile) map[common.Address]evmonly.GenesisAccount {
 	return accounts
 }
 
-func newGovRegistry(params gov.Params, startingID uint64, electorate gov.GenesisElectorate,
+func newGovRegistry(fc *autobahnFile, params gov.Params, startingID uint64, electorate gov.GenesisElectorate,
 	upgrades evmonlyapp.GovUpgrades, genesis utils.Option[staking.Genesis],
-) precompiles.Registry {
-	// The staking fixture has no distribution, and no consensus genesis to write at the first block.
-	return evmonlyapp.NewGovRegistry(params, startingID, electorate, upgrades, genesis, utils.None[distribution.Genesis](), nil)
+) (precompiles.Registry, error) {
+	rewards := utils.None[distribution.Genesis]()
+	if d, ok := fc.EVMDistribution.Get(); ok {
+		// As in sei-tendermint/node's evmOnlyDistributionGenesis. The
+		// AutobahnParams validation above already requires evm_staking.
+		g := distribution.Genesis{Params: d.Params()}
+		for _, p := range d.TokenReleaseSchedule {
+			start, end, err := p.UnixNano()
+			if err != nil {
+				return nil, err
+			}
+			g.ReleaseSchedule = append(g.ReleaseSchedule, distribution.ReleasePeriod{
+				StartTime: start, EndTime: end, Amount: (*uint256.Int)(&p.Amount).ToBig(),
+			})
+		}
+		if err := g.Validate(); err != nil {
+			return nil, err
+		}
+		rewards = utils.Some(g)
+	}
+	return evmonlyapp.NewGovRegistry(params, startingID, electorate, upgrades, genesis, rewards, nil), nil
 }
 
 func loadReceipt(receipts *evmonly.MemoryReceiptStore, hash common.Hash) (storedReceipt, error) {

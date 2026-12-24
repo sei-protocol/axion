@@ -24,6 +24,16 @@ snapshots. The runner is built under `sei-tendermint/internal` for that, since
 the node's registry is internal to sei-tendermint. The fixture uses equal voter
 weights; it does not test stake-weighted governance or full application hashes.
 
+On `main`, every other staking chain also enables `evm_distribution` and
+uses the fee collector as coinbase. Transactions pay a 1 gwei base fee and
+a 2 gwei tip. These chains alternate between two scheduled releases with a
+gap and tips alone. A funded account delegates to two validators, queries
+rewards and submits a withdrawal that fails on its second validator. The
+following block must pay both rewards. The comparison covers the DAO,
+collector and escrow balances, the delegator's payout, logs and reward
+records. The minting chains redirect payouts, while the others disable
+withdraw-address changes. The `g2` profile keeps all chains staking-only.
+
 Every case runs under Sei Amsterdam (`sei-amsterdam`). Axion fixes that fork at
 genesis, so it has no counterpart of the `osaka_time` and `sei_amsterdam_time`
 fields of sei-chain's `ChainConfig`.

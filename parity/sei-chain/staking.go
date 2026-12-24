@@ -28,8 +28,10 @@ import (
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/tcp"
 )
 
-// stakingBlockSeconds is the time between the blocks of a staking chain.
-const stakingBlockSeconds = 600
+const (
+	stakingStart        = 1_700_000_000
+	stakingBlockSeconds = 600
+)
 
 var seiWei = new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 
@@ -77,8 +79,8 @@ func customPrecompiles(fc *autobahnFile) (precompiles.Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newGovRegistry(params, governance.StartingProposalID, electorate,
-		evmonlyapp.GovUpgrades{Applied: governance.AppliedUpgrades}, genesis), nil
+	return newGovRegistry(fc, params, governance.StartingProposalID, electorate,
+		evmonlyapp.GovUpgrades{Applied: governance.AppliedUpgrades}, genesis)
 }
 
 // stakingGenesis is sei-tendermint/node's evmOnlyStakingGenesis.
@@ -241,7 +243,7 @@ func marshalAutobahn(fc *autobahnFile) []byte {
 }
 
 // marshalNativeGenesis renders fc as an Axion-native strict genesis.json.
-func marshalNativeGenesis(fc *autobahnFile) string {
+func marshalNativeGenesis(fc *autobahnFile, rewards *distributionCase) string {
 	validators := make([]map[string]any, 0, len(fc.Validators))
 	for _, v := range fc.Validators {
 		pk := strings.TrimPrefix(v.ValidatorKey.String(), "validator:ed25519:public:")
@@ -260,11 +262,12 @@ func marshalNativeGenesis(fc *autobahnFile) string {
 		}
 		validators = append(validators, entry)
 	}
-	alloc := make(map[string]any, len(fc.EVMAlloc))
-	for addr, a := range fc.EVMAlloc {
+	accounts := genesisAlloc(fc)
+	alloc := make(map[string]any, len(accounts))
+	for addr, a := range accounts {
 		acct := map[string]any{}
-		if b, ok := a.Balance.Get(); ok {
-			acct["balance"] = b.String()
+		if a.Balance != nil {
+			acct["balance"] = a.Balance.Hex()
 		}
 		if a.Nonce != 0 {
 			acct["nonce"] = uint64(a.Nonce)
@@ -285,7 +288,7 @@ func marshalNativeGenesis(fc *autobahnFile) string {
 		"version":         1,
 		"chain_id":        "axion-parity-1",
 		"evm_chain_id":    fc.EVMChainID,
-		"genesis_time":    "2026-01-01T00:00:00Z",
+		"genesis_time":    time.Unix(stakingStart, 0).UTC(),
 		"initial_height":  1,
 		"block_gas_limit": 30_000_000,
 		"epoch": map[string]any{
@@ -327,22 +330,35 @@ func marshalNativeGenesis(fc *autobahnFile) string {
 			if err != nil {
 				panic(err)
 			}
+			// Generated chains use the default create_validator_enabled
+			// (false). The g2 API has no such field.
 			st["params"] = map[string]any{
 				"unbonding_time_ns":                      p.UnbondingTime,
 				"max_validators":                         p.MaxValidators,
 				"max_entries":                            p.MaxEntries,
 				"max_voting_power_ratio":                 p.MaxVotingPowerRatio.String(),
 				"max_voting_power_enforcement_threshold": p.MaxVotingPowerEnforcementThreshold.String(),
-				"create_validator_enabled":               p.CreateValidatorEnabled,
 			}
 		}
 		doc["evm_staking"] = st
+	}
+	if rewards != nil {
+		doc["evm_distribution"] = rewards.genesis
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		panic(err)
 	}
 	return string(raw)
+}
+
+// Configured by the main profile only. Both clients accept the same
+// evm_distribution JSON, including the default for withdraw_addr_enabled.
+type distributionCase struct {
+	genesis  any
+	coinbase common.Address
+	txs      map[uint64][]*ethtypes.DynamicFeeTx
+	claimAt  uint64
 }
 
 // stakingCases returns chains of blocks that run EVM-only staking, each
@@ -368,19 +384,26 @@ func stakingChain(seed int64, c int) []tcase {
 	fc := stakingConfig(name, operators, stakes, delegators)
 	params := staking.DefaultParams()
 	params.UnbondingTime = uint64(2 * stakingBlockSeconds * time.Second)
-	switch r.Intn(3) {
+	setup := r.Intn(3)
+	epochLength := uint64(2 + r.Intn(3))
+	blocks := 4*epochLength + uint64(r.Intn(6))
+	rewards := configureDistribution(fc, c, epochLength, operators, delegators[0].addr)
+	switch setup {
 	case 0:
 		// Default params.
 	case 1:
-		params.MaxVotingPowerRatio = big.NewInt(600_000_000_000_000_000)
-		params.MaxVotingPowerEnforcementThreshold = new(big.Int)
+		// Leave both of the scripted delegations below the enforcement threshold.
+		if rewards == nil {
+			params.MaxVotingPowerRatio = big.NewInt(600_000_000_000_000_000)
+			params.MaxVotingPowerEnforcementThreshold = new(big.Int)
+		}
 		fc.EVMStaking = utils.Some(evmStaking{Params: utils.Some(newEVMStakingParams(params))})
 	default:
 		params.MaxValidators = uint32(len(operators))
 		fc.EVMStaking = utils.Some(evmStaking{Params: utils.Some(newEVMStakingParams(params))})
 	}
 	raw := marshalAutobahn(fc)
-	nativeGenesis := marshalNativeGenesis(fc)
+	nativeGenesis := marshalNativeGenesis(fc, rewards)
 	if _, err := loadAutobahn(string(raw)); err != nil {
 		panic(fmt.Errorf("staking chain %s: %w", name, err))
 	}
@@ -393,13 +416,16 @@ func stakingChain(seed int64, c int) []tcase {
 		pre = append(pre, account{Address: strings.ToLower(addr.Hex()), Balance: balance, Nonce: a.Nonce, Code: "0x", Storage: []slot{}})
 	}
 	callers := append(append([]stakingAccount{}, operators...), delegators...)
+	if rewards != nil {
+		// Keep the claimant's delegations and the two validators' self
+		// delegations intact until the scripted withdrawals.
+		callers = append(append([]stakingAccount{}, operators[2:]...), delegators[1:]...)
+	}
 	targets := []common.Address{stakingContract}
 	for _, op := range operators {
 		targets = append(targets, op.addr)
 	}
 	signer := ethtypes.LatestSignerForChainID(big.NewInt(chainID))
-	epochLength := uint64(2 + r.Intn(3))
-	blocks := 4*epochLength + uint64(r.Intn(6))
 	var cases []tcase
 	for number := uint64(1); number <= blocks; number++ {
 		nonces := map[common.Address]uint64{}
@@ -409,7 +435,7 @@ func stakingChain(seed int64, c int) []tcase {
 		epoch := (number - 1) / epochLength
 		ctx := blockCtx{
 			Number:     number,
-			Timestamp:  1_700_000_000 + number*stakingBlockSeconds,
+			Timestamp:  stakingStart + number*stakingBlockSeconds,
 			GasLimit:   30_000_000,
 			Coinbase:   "0x00000000000000000000000000000000000000fe",
 			BaseFee:    common.Hash{}.Hex(),
@@ -420,15 +446,37 @@ func stakingChain(seed int64, c int) []tcase {
 		if number%epochLength == 0 {
 			ctx.ClosingEpoch = &epoch
 		}
+		if rewards != nil {
+			ctx.Coinbase = rewards.coinbase.Hex()
+			ctx.BaseFee = common.BigToHash(big.NewInt(1_000_000_000)).Hex()
+		}
 		in := input{ChainID: chainID, Fork: "sei-amsterdam", Context: ctx, PreState: pre, Txs: []string{}, Autobahn: string(raw), Genesis: nativeGenesis}
 		if number == 1 {
 			// The first block has no parent, and sets up evm_alloc itself.
 			in.Context.ParentHash = common.Hash{}.Hex()
 			in.PreState = []account{}
 		}
+		appendTx := func(from stakingAccount, tx *ethtypes.DynamicFeeTx) {
+			tx.ChainID, tx.Nonce = big.NewInt(chainID), nonces[from.addr]
+			tx.GasTipCap, tx.GasFeeCap = new(big.Int), big.NewInt(1)
+			if rewards != nil {
+				tx.GasTipCap, tx.GasFeeCap = big.NewInt(2_000_000_000), big.NewInt(3_000_000_000)
+			}
+			raw, err := ethtypes.MustSignNewTx(from.key, signer, tx).MarshalBinary()
+			if err != nil {
+				panic(err)
+			}
+			in.Txs = append(in.Txs, hexutil.Encode(raw))
+			nonces[from.addr]++
+		}
+		if rewards != nil {
+			for _, tx := range rewards.txs[number] {
+				appendTx(delegators[0], tx)
+			}
+		}
 		for range r.Intn(5) {
 			from := callers[r.Intn(len(callers))]
-			tx := &ethtypes.DynamicFeeTx{ChainID: big.NewInt(chainID), Nonce: nonces[from.addr], GasTipCap: new(big.Int), GasFeeCap: big.NewInt(1), Gas: 2_000_000, To: &staking.Address}
+			tx := &ethtypes.DynamicFeeTx{Gas: 2_000_000, To: &staking.Address}
 			pick := func() common.Address { return targets[r.Intn(len(targets))] }
 			amount := sei(1 + int64(r.Intn(15)))
 			if r.Intn(8) == 0 {
@@ -449,12 +497,7 @@ func stakingChain(seed int64, c int) []tcase {
 			if err != nil {
 				panic(err)
 			}
-			raw, err := ethtypes.MustSignNewTx(from.key, signer, tx).MarshalBinary()
-			if err != nil {
-				panic(err)
-			}
-			in.Txs = append(in.Txs, hexutil.Encode(raw))
-			nonces[from.addr]++
+			appendTx(from, tx)
 		}
 		o, err := run(in)
 		if err != nil {
@@ -462,6 +505,17 @@ func stakingChain(seed int64, c int) []tcase {
 		}
 		if !o.Valid {
 			panic(fmt.Errorf("staking chain %s block %d is invalid: %s", name, number, o.Error))
+		}
+		if rewards != nil && number == rewards.claimAt {
+			claim := o.Receipts[0]
+			if claim == nil || claim.Status != 1 || len(claim.Logs) != 2 {
+				panic(fmt.Errorf("staking chain %s block %d: expected two withdrawals", name, number))
+			}
+			for _, event := range claim.Logs {
+				if common.HexToHash(event.Data) == (common.Hash{}) {
+					panic(fmt.Errorf("staking chain %s block %d: empty reward", name, number))
+				}
+			}
 		}
 		cases = append(cases, tcase{Name: fmt.Sprintf("staking/%s/%d", name, number), Input: in, Output: o})
 		pre = o.PostState

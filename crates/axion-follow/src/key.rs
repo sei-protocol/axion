@@ -1,4 +1,4 @@
-//! Key import helper for `axion key import-seid`.
+//! Validator hot keys and legacy Ed25519 key import.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -10,6 +10,77 @@ use base64::Engine;
 
 const PRIV_KEY_TYPE: &str = "tendermint/PrivKeyEd25519";
 const PUB_KEY_TYPE: &str = "tendermint/PubKeyEd25519";
+
+/// Maximum size of a key file read by the CLI or validator.
+pub(crate) const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read only explicitly configured keys. The signer derives omitted schemes.
+#[cfg(feature = "pq")]
+pub(crate) fn load_hot_keys(
+    paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    pq_roots: &[[u8; axion_pq::root::PUBLIC_LEN]],
+) -> Result<std::collections::HashMap<axion_pq::hot::Scheme, axion_pq::hot::Key>, String> {
+    use axion_pq::hot::Scheme;
+
+    let mut keys = std::collections::HashMap::new();
+    for (name, path) in paths {
+        let scheme = Scheme::parse(name)
+            .ok_or_else(|| format!("unknown validator.hot_keys scheme {name:?}"))?;
+        let key = load_hot_key(path)
+            .map_err(|e| format!("validator.hot_keys.{name} ({}): {e}", path.display()))?;
+        if key.scheme() != scheme {
+            return Err(format!(
+                "validator.hot_keys.{name}: wrong key scheme in {}",
+                path.display()
+            ));
+        }
+        if scheme == Scheme::Shake192f {
+            let public = key.public();
+            if pq_roots.iter().any(|root| public == *root) {
+                return Err(
+                    "validator.hot_keys.shake192f must not reuse a genesis PQ root key".into(),
+                );
+            }
+        }
+        keys.insert(scheme, key);
+    }
+    Ok(keys)
+}
+
+#[cfg(feature = "pq")]
+fn load_hot_key(path: &Path) -> Result<axion_pq::hot::Key, String> {
+    use axion_crypto::pem::{self, KeyKind};
+    use axion_pq::hot::{Key, Scheme};
+    use std::io::Read;
+
+    let mut raw = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_KEY_FILE_BYTES + 1).read_to_string(&mut raw))
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err("hot key file exceeds 64 KiB".into());
+    }
+    let (kind, secret) = pem::decode(&raw)?;
+    let scheme = match kind {
+        KeyKind::Ed25519 => return Err("expected a PQ hot key, got Ed25519".into()),
+        KeyKind::MlDsa44 => Scheme::MlDsa44,
+        KeyKind::MlDsa65 => Scheme::MlDsa65,
+        KeyKind::MlDsa87 => Scheme::MlDsa87,
+        KeyKind::SlhDsaShake192f => {
+            let secret = secret
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid SHAKE-192f key length")?;
+            return Key::from_shake192f_bytes(secret).map_err(String::from);
+        }
+    };
+    // ML-DSA PEMs already contain the signing seed.
+    let seed = secret
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid ML-DSA seed length")?;
+    Ok(Key::from_seed(scheme, seed))
+}
 
 /// Converts a legacy seid Ed25519 JSON key (`priv_validator_key.json` or
 /// `node_key.json`) into PKCS#8 PEM, verifying key consistency.
@@ -87,6 +158,45 @@ pub(crate) fn write_pem_0600(path: &Path, pem: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn validator_hot_keys_use_the_pem_signing_material() {
+        use axion_crypto::pem::{self, KeyKind};
+        use axion_pq::hot::{Key, Scheme};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hot.pem");
+        let root = axion_pq::root::Key::from_seed(&[8; 32]).public();
+        let load =
+            |name: &str| load_hot_keys(&BTreeMap::from([(name.to_owned(), path.clone())]), &[root]);
+        assert!(load("mldsa65").is_err());
+        let seed = [7; 32];
+        fs::write(&path, pem::encode_ed25519(&seed)).unwrap();
+        assert!(load("mldsa65").is_err());
+        for (name, kind, scheme) in [
+            ("mldsa44", KeyKind::MlDsa44, Scheme::MlDsa44),
+            ("mldsa65", KeyKind::MlDsa65, Scheme::MlDsa65),
+            ("mldsa87", KeyKind::MlDsa87, Scheme::MlDsa87),
+        ] {
+            fs::write(&path, pem::encode_mldsa(kind, &seed).unwrap()).unwrap();
+            assert_eq!(
+                load(name).unwrap()[&scheme].public(),
+                Key::from_seed(scheme, &seed).public()
+            );
+        }
+        assert!(load("mldsa44").is_err());
+        let shake = axion_pq::root::Key::from_seed(&seed);
+        fs::write(&path, pem::encode_slh_dsa_shake_192f(&shake.secret_bytes())).unwrap();
+        assert_eq!(
+            load("shake192f").unwrap()[&Scheme::Shake192f].public(),
+            shake.public()
+        );
+        let paths = BTreeMap::from([("shake192f".to_owned(), path)]);
+        assert!(load_hot_keys(&paths, &[root, shake.public()])
+            .is_err_and(|e| e.contains("genesis PQ root")));
+    }
 
     fn seid_key_json(
         seed: &[u8; 32],

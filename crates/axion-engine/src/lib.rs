@@ -48,7 +48,7 @@ mod provider;
 pub use evm2::Evm2Sequential;
 pub use hooks::{begin_block, end_block, merge, Overlay};
 pub use natives::{
-    HookError, NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT,
+    BlockFees, HookError, NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT,
 };
 pub use provider::{JournalState, Provider};
 
@@ -703,6 +703,9 @@ impl Engine for Sequential {
         if needs_wide_engine(env, txs) {
             return Evm2Sequential.execute(env, txs, state, natives);
         }
+        let pq_active =
+            axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
+                .map_err(EngineError::State)?;
         let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
@@ -717,10 +720,46 @@ impl Engine for Sequential {
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
+            if pq_active
+                && evm
+                    .ctx
+                    .journaled_state
+                    .db()
+                    .cache
+                    .accounts
+                    .get(&axion_evm_tx::PQ_REGISTRY)
+                    .is_some_and(|a| !a.storage.is_empty())
+            {
+                let db = evm.ctx.journaled_state.db();
+                let verdict = axion_evm_tx::live_authorization(
+                    tx,
+                    env.number,
+                    |slot, need_value| {
+                        let written = db
+                            .cache
+                            .accounts
+                            .get(&axion_evm_tx::PQ_REGISTRY)
+                            .and_then(|a| a.storage.get(&slot).copied());
+                        if written.is_some() || !need_value {
+                            Ok(written)
+                        } else {
+                            state.storage(axion_evm_tx::PQ_REGISTRY, slot).map(Some)
+                        }
+                    },
+                    |slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot),
+                )
+                .map_err(EngineError::State)?;
+                if let Err(reason) = verdict {
+                    interrupted.reject(tx);
+                    outcomes.push(Outcome::Rejected(Refusal::Unauthorized(reason)));
+                    continue;
+                }
+            }
             evm.precompiles.begin_tx(tx);
             evm.ctx.set_tx(tx_env(tx));
             let result = TxHandler::new(tx.surcharge(), true).run(&mut evm);
-            let state = evm.finalize();
+            let mut state = evm.finalize();
+            evm.precompiles.restore_originals(&mut state);
             let outcome = match result {
                 Ok(result) => ExecResultAndState::new(result, state),
                 Err(EVMError::Transaction(error)) => {

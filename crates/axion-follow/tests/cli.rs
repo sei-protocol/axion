@@ -320,6 +320,20 @@ fn key_gen_show_pubkey_import_and_cert() {
             .unwrap();
         assert_eq!(cert_out.status.code(), Some(3));
         assert!(String::from_utf8_lossy(&cert_out.stderr).contains(PQ_ERR));
+        for scheme in ["mldsa44", "mldsa65", "mldsa87", "shake192f"] {
+            let hp = axion()
+                .args([
+                    "key",
+                    "hot-pubkey",
+                    ed_path.to_str().unwrap(),
+                    "--scheme",
+                    scheme,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(hp.status.code(), Some(3));
+            assert!(String::from_utf8_lossy(&hp.stderr).contains(PQ_ERR));
+        }
     }
 
     #[cfg(feature = "pq")]
@@ -431,6 +445,106 @@ fn key_gen_show_pubkey_import_and_cert() {
         assert!(String::from_utf8(offline_cert.stdout)
             .unwrap()
             .contains("[pq.hot_certs]"));
+
+        // Seed-derived PQ hot public key for every PQ scheme, wired into `axion key cert`.
+        let ed_raw = fs::read_to_string(&ed_path).unwrap();
+        let ed_seed = axion_crypto::pem::decode_ed25519(&ed_raw).unwrap();
+        for (scheme_str, scheme_enum) in [
+            ("mldsa44", axion_pq::hot::Scheme::MlDsa44),
+            ("mldsa65", axion_pq::hot::Scheme::MlDsa65),
+            ("mldsa87", axion_pq::hot::Scheme::MlDsa87),
+            ("shake192f", axion_pq::hot::Scheme::Shake192f),
+        ] {
+            let expected = hex::encode(axion_p2p::hot::hot_key(scheme_enum, &ed_seed).public());
+            let hp = axion()
+                .args([
+                    "key",
+                    "hot-pubkey",
+                    ed_path.to_str().unwrap(),
+                    "--scheme",
+                    scheme_str,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                hp.status.success(),
+                "{scheme_str}: {}",
+                String::from_utf8_lossy(&hp.stderr)
+            );
+            let got = String::from_utf8(hp.stdout).unwrap().trim().to_owned();
+            assert_eq!(got, expected);
+
+            let hp_json = axion()
+                .args([
+                    "--json",
+                    "key",
+                    "hot-pubkey",
+                    ed_path.to_str().unwrap(),
+                    "--scheme",
+                    scheme_str,
+                ])
+                .output()
+                .unwrap();
+            assert!(hp_json.status.success());
+            let doc: serde_json::Value = serde_json::from_slice(&hp_json.stdout).unwrap();
+            assert_eq!(doc["validator_key"], pk_hex);
+            assert_eq!(doc["scheme"], scheme_str);
+            assert_eq!(doc["hot_pubkey"], expected);
+        }
+
+        // Certify the seed-derived mldsa65 hot public key using the offline root key.
+        let derived_mldsa65 = axion()
+            .args([
+                "key",
+                "hot-pubkey",
+                ed_path.to_str().unwrap(),
+                "--scheme",
+                "mldsa65",
+            ])
+            .output()
+            .unwrap();
+        let derived_hex = String::from_utf8(derived_mldsa65.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let derived_cert = axion()
+            .args([
+                "key",
+                "cert",
+                "--root-key",
+                root_path.to_str().unwrap(),
+                "--hot-scheme",
+                "mldsa65",
+                "--hot-pubkey",
+                &derived_hex,
+                "--validator-key",
+                &pk_hex,
+                "--serial",
+                "4",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            derived_cert.status.success(),
+            "{}",
+            String::from_utf8_lossy(&derived_cert.stderr)
+        );
+        assert!(String::from_utf8(derived_cert.stdout)
+            .unwrap()
+            .contains("[pq.hot_certs]"));
+
+        // Reject non-Ed25519 PEM passed to `axion key hot-pubkey`.
+        let bad_pem = axion()
+            .args([
+                "key",
+                "hot-pubkey",
+                root_path.to_str().unwrap(),
+                "--scheme",
+                "mldsa65",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad_pem.status.code(), Some(3));
     }
 }
 
@@ -573,22 +687,21 @@ fn status_queries_metrics_and_rpc_endpoints() {
     let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let rpc_addr = rpc_listener.local_addr().unwrap();
     let rpc_thread = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut stream, _) = rpc_listener.accept().unwrap();
-            let mut req = [0u8; 1024];
-            let n = stream.read(&mut req).unwrap();
-            let body = String::from_utf8_lossy(&req[..n]);
-            let json = if body.contains("eth_chainId") {
-                r#"{"jsonrpc":"2.0","id":1,"result":"0xae3f3"}"#
-            } else {
-                r#"{"jsonrpc":"2.0","id":1,"result":"0x80"}"#
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
-                json.len()
-            );
-            stream.write_all(resp.as_bytes()).unwrap();
-        }
+        let (mut stream, _) = rpc_listener.accept().unwrap();
+        let mut req = [0u8; 4096];
+        let _ = stream.read(&mut req).unwrap();
+        let json = r#"[
+            {"jsonrpc":"2.0","id":1,"result":"0xae3f3"},
+            {"jsonrpc":"2.0","id":2,"result":"0x80"},
+            {"jsonrpc":"2.0","id":3,"result":false},
+            {"jsonrpc":"2.0","id":4,"result":"0x3"},
+            {"jsonrpc":"2.0","id":5,"result":"0x3b9aca00"}
+        ]"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+            json.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
     });
 
     let out = axion()
@@ -610,15 +723,115 @@ fn status_queries_metrics_and_rpc_endpoints() {
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["healthy"], true);
     assert_eq!(doc["ready"], true);
-    assert_eq!(doc["next_road"], 42);
-    assert_eq!(doc["checked_road"], 41);
-    assert_eq!(doc["roads_total"], 40);
-    assert_eq!(doc["txs_total"], 99);
-    assert_eq!(doc["rpc_chain_id"], "0xae3f3");
-    assert_eq!(doc["rpc_block_number"], "0x80");
+    assert_eq!(doc["height"]["next_road"], 42);
+    assert_eq!(doc["height"]["checked_road"], 41);
+    assert_eq!(doc["height"]["lag"], 1);
+    assert_eq!(doc["throughput"]["roads_total"], 40);
+    assert_eq!(doc["throughput"]["txs_total"], 99);
+    assert_eq!(doc["rpc"]["chain_id"], "0xae3f3");
+    assert_eq!(doc["rpc"]["block_number"], "0x80");
+    assert_eq!(doc["rpc"]["syncing"], false);
 
     metrics_thread.join().unwrap();
     rpc_thread.join().unwrap();
+}
+
+#[test]
+fn status_watch_degrades_cleanly_when_piped() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        let resp = if head.starts_with("GET /healthz ")
+                            || head.starts_with("GET /readyz ")
+                        {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n".to_owned()
+                        } else {
+                            let body =
+                                "axion_next_road 7\naxion_checked_road 7\naxion_txs_total 50\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Piped plain watch must emit clean non-ANSI lines.
+    let mut child = axion()
+        .args([
+            "status",
+            "--metrics",
+            &addr.to_string(),
+            "--watch",
+            "--interval",
+            "250ms",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(line.contains("state=READY"), "line={line:?}");
+    assert!(line.contains("road=7"), "line={line:?}");
+    assert!(
+        !line.contains('\x1b'),
+        "unexpected ANSI escape in piped watch: {line:?}"
+    );
+
+    // Piped --json --watch must emit valid NDJSON.
+    let mut child = axion()
+        .args([
+            "--json",
+            "status",
+            "--metrics",
+            &addr.to_string(),
+            "--watch",
+            "--interval",
+            "250ms",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut json_line = String::new();
+    reader.read_line(&mut json_line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let doc: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["height"]["next_road"], 7);
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
 }
 
 #[test]
@@ -778,11 +991,16 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
             .unwrap();
     }
 
-    // Inspect reports initialized tip and first_history_road == 1.
-    let insp = axion()
-        .args(["--json", "db", "inspect", "--data", data.to_str().unwrap()])
-        .output()
-        .unwrap();
+    // Supplying the directory through --home must not force the node's redb default.
+    let home_db = || {
+        let mut cmd = axion();
+        cmd.env_clear()
+            .arg("--home")
+            .arg(dir.path())
+            .args(["--json", "db"]);
+        cmd
+    };
+    let insp = home_db().arg("inspect").output().unwrap();
     assert!(
         insp.status.success(),
         "{}",
@@ -795,18 +1013,7 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
     assert_eq!(doc["first_history_road"], 1);
 
     // Prune keeping the latest 3 roads (8, 9, 10): older roads 1..=7 must be deleted.
-    let prune = axion()
-        .args([
-            "--json",
-            "db",
-            "prune",
-            "--data",
-            data.to_str().unwrap(),
-            "--keep",
-            "3",
-        ])
-        .output()
-        .unwrap();
+    let prune = home_db().args(["prune", "--keep", "3"]).output().unwrap();
     assert!(
         prune.status.success(),
         "{}",
@@ -825,6 +1032,21 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
     let adoc: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(adoc["next_road"], 11);
     assert_eq!(adoc["first_history_road"], 8);
+
+    // An explicit backend still takes precedence over auto-detection.
+    write_file(
+        &dir.path().join("axion.toml"),
+        "[storage]\nstore = \"redb\"\n",
+    );
+    let mut configured = home_db();
+    configured.arg("inspect");
+    let wrong = configured.output().unwrap();
+    assert_eq!(wrong.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("no redb store found"));
+    configured.env("AXION_STORE", "changelog");
+    assert!(configured.output().unwrap().status.success());
+    configured.args(["--store", "redb"]);
+    assert_eq!(configured.output().unwrap().status.code(), Some(3));
 
     // Non-existent data dir exits 3.
     let missing = axion()
@@ -913,4 +1135,592 @@ fn genesis_rejects_empty_alloc_and_classical_rejects_pq_genesis() {
             String::from_utf8_lossy(&pq_out.stderr)
         );
     }
+}
+#[test]
+fn status_rejects_offline_with_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = axion()
+        .args([
+            "status",
+            "--offline",
+            "--data",
+            dir.path().to_str().unwrap(),
+            "--watch",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--offline cannot be combined with --watch"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn peers_road_tx_and_committee_commands() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // 1. Mock metrics server serving /metrics and /apphash/10.
+    let m_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m_listener.set_nonblocking(true).unwrap();
+    let m_addr = m_listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_m = Arc::clone(&stop);
+    let m_srv = std::thread::spawn(move || {
+        while !stop_m.load(Ordering::Relaxed) {
+            match m_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        let body = if head.starts_with("GET /apphash/10 ") {
+                            "0xdeadbeef00000000000000000000000000000000000000000000000000000000\n"
+                                .to_owned()
+                        } else {
+                            "axion_validator_epoch 2\n\
+                             axion_validator_peer_connected{peer=\"v1\"} 1\n\
+                             axion_validator_peer_quiet_seconds{peer=\"v1\"} 0.4\n\
+                             axion_validator_peer_messages_total{peer=\"v1\",kind=\"vote\"} 12\n\
+                             axion_validator_peer_connected{peer=\"v2\"} 0\n\
+                             axion_validator_peer_closed_total{reason=\"timeout\"} 5\n\
+                             axion_p2p_message_bytes_total{direction=\"received\",kind=\"block\"} 1024\n\
+                             axion_p2p_message_bytes_total{direction=\"sent\",kind=\"vote\"} 2048\n"
+                                .to_owned()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Mock JSON-RPC server serving road + tx batch queries.
+    let r_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    r_listener.set_nonblocking(true).unwrap();
+    let r_addr = r_listener.local_addr().unwrap();
+    let stop_r = Arc::clone(&stop);
+    let tx_hash = format!("0x{}", "11".repeat(32));
+    let tx_hash_srv = tx_hash.clone();
+    let r_srv = std::thread::spawn(move || {
+        while !stop_r.load(Ordering::Relaxed) {
+            match r_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 4096];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let body = String::from_utf8_lossy(&req[..n]);
+                        let json = if body.contains("eth_getBlockByNumber")
+                            && body.contains("eth_getBlockReceipts")
+                        {
+                            format!(
+                                r#"[{{"jsonrpc":"2.0","id":1,"result":{{"number":"0xa","hash":"0xaa","parentHash":"0x99","stateRoot":"0xbb","timestamp":"0x64","gasUsed":"0x5208","gasLimit":"0x1c9c380","transactions":["{tx_hash_srv}"]}}}},{{"jsonrpc":"2.0","id":2,"result":[{{"transactionHash":"{tx_hash_srv}","status":"0x1","gasUsed":"0x5208","logs":[]}}]}}]"#
+                            )
+                        } else if body.contains("eth_getBlockByNumber") {
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0xa","hash":"0xaa","parentHash":"0x99","stateRoot":"0xbb","timestamp":"0x64","gasUsed":"0x5208","gasLimit":"0x1c9c380","transactions":["{tx_hash_srv}"]}}}}"#
+                            )
+                        } else if body.contains("eth_getBlockReceipts") {
+                            // Verify symbolic `latest` pinned receipts to concrete "0xa".
+                            assert!(
+                                body.contains("\"0xa\""),
+                                "expected receipts pinned to 0xa, got: {body}"
+                            );
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":1,"result":[{{"transactionHash":"{tx_hash_srv}","status":"0x1","gasUsed":"0x5208","logs":[]}}]}}"#
+                            )
+                        } else {
+                            format!(
+                                r#"[{{"jsonrpc":"2.0","id":1,"result":{{"hash":"{tx_hash_srv}","blockNumber":"0xa","from":"0x11","to":"0x22","nonce":"0x1","value":"0x0","gas":"0x5208","type":"0x2"}}}},{{"jsonrpc":"2.0","id":2,"result":{{"transactionHash":"{tx_hash_srv}","blockNumber":"0xa","status":"0x1","gasUsed":"0x5208","logs":[]}}}}]"#
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+                            json.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // `axion --json peers`
+    let peers_out = axion()
+        .args(["--json", "peers", "--metrics", &m_addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        peers_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&peers_out.stderr)
+    );
+    let peers_doc: serde_json::Value = serde_json::from_slice(&peers_out.stdout).unwrap();
+    assert_eq!(peers_doc["connected"], 1);
+    assert_eq!(peers_doc["total"], 2);
+    assert_eq!(peers_doc["closed_total"], 5);
+    assert_eq!(peers_doc["wire_rx_bytes"], 1024);
+    assert_eq!(peers_doc["wire_tx_bytes"], 2048);
+
+    // `axion --json road latest --receipts` (two-call path pinning receipts to 0xa)
+    let latest_out = axion()
+        .args([
+            "--json",
+            "road",
+            "latest",
+            "--rpc",
+            &r_addr.to_string(),
+            "--receipts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        latest_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&latest_out.stderr)
+    );
+    let latest_doc: serde_json::Value = serde_json::from_slice(&latest_out.stdout).unwrap();
+    assert_eq!(latest_doc["height"], 10);
+    assert_eq!(latest_doc["receipts"].as_array().unwrap().len(), 1);
+
+    // `axion --json road 10 --receipts`
+    let road_out = axion()
+        .args([
+            "--json",
+            "road",
+            "10",
+            "--rpc",
+            &r_addr.to_string(),
+            "--metrics",
+            &m_addr.to_string(),
+            "--receipts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        road_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&road_out.stderr)
+    );
+    let road_doc: serde_json::Value = serde_json::from_slice(&road_out.stdout).unwrap();
+    assert_eq!(road_doc["height"], 10);
+    assert_eq!(
+        road_doc["app_hash"],
+        "0xdeadbeef00000000000000000000000000000000000000000000000000000000"
+    );
+    assert_eq!(road_doc["receipts"].as_array().unwrap().len(), 1);
+
+    // `axion --json tx <hash>`
+    let tx_out = axion()
+        .args(["--json", "tx", &tx_hash, "--rpc", &r_addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        tx_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tx_out.stderr)
+    );
+    let tx_doc: serde_json::Value = serde_json::from_slice(&tx_out.stdout).unwrap();
+    assert_eq!(tx_doc["hash"], tx_hash);
+    assert_eq!(tx_doc["receipt"]["status"], "0x1");
+
+    // `axion --json committee`
+    let dir = tempfile::tempdir().unwrap();
+    let gen_path = dir.path().join("genesis.json");
+    std::fs::write(&gen_path, minimal_genesis_json(false)).unwrap();
+    let comm_out = axion()
+        .args([
+            "--json",
+            "committee",
+            "--genesis",
+            gen_path.to_str().unwrap(),
+            "--metrics",
+            &m_addr.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        comm_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&comm_out.stderr)
+    );
+    let comm_doc: serde_json::Value = serde_json::from_slice(&comm_out.stdout).unwrap();
+    assert_eq!(comm_doc["committee_size"], 1);
+    assert_eq!(comm_doc["quorum"], 1);
+    assert_eq!(comm_doc["epoch"], 2);
+
+    stop.store(true, Ordering::Relaxed);
+    m_srv.join().unwrap();
+    r_srv.join().unwrap();
+}
+
+#[test]
+fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // 1. Live AppHash comparison: matching peer passes, mismatched peer fails.
+    let spawn_apphash_srv = |hash: &'static str, stop: Arc<AtomicBool>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req = [0u8; 1024];
+                        if let Ok(n) = stream.read(&mut req) {
+                            let head = String::from_utf8_lossy(&req[..n]);
+                            let body = if head.starts_with("GET /metrics ") {
+                                "axion_checked_road 5\n".to_owned()
+                            } else {
+                                format!("{hash}\n")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, handle)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let hash_a = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hash_b = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (local_m, h1) = spawn_apphash_srv(hash_a, Arc::clone(&stop));
+    let (good_peer_m, h2) = spawn_apphash_srv(hash_a, Arc::clone(&stop));
+    let (bad_peer_m, h3) = spawn_apphash_srv(hash_b, Arc::clone(&stop));
+
+    let ok = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--metrics",
+            &local_m.to_string(),
+            "--peer-metrics",
+            &good_peer_m.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(doc["match"], true);
+    assert_eq!(doc["apphash"]["height"], 5);
+
+    let bad = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--metrics",
+            &local_m.to_string(),
+            "--peer-metrics",
+            &bad_peer_m.to_string(),
+            "--height",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_doc: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_doc["match"], false);
+
+    stop.store(true, Ordering::Relaxed);
+    h1.join().unwrap();
+    h2.join().unwrap();
+    h3.join().unwrap();
+
+    // 2. Offline verification refuses clearly when state/lock is held.
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let lock_path = state_dir.join("lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let locked = axion()
+        .args([
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    let stderr = String::from_utf8_lossy(&locked.stderr);
+    assert!(
+        stderr.contains("locked by a running node"),
+        "expected clear lock refusal, got: {stderr}"
+    );
+    drop(lock_file);
+
+    // 3. Offline verification on a populated changelog store recomputes matching LtHash.
+    let pop_dir = tempfile::tempdir().unwrap();
+    {
+        use axion_giga::block::Tip;
+        use axion_lthash::LtHash;
+        use axion_state_layout::flat::Database;
+        use axion_storage::{Backend, Retention};
+        let store = Backend::Changelog
+            .open(pop_dir.path(), Retention::ALL)
+            .unwrap();
+        let mut lattice = LtHash::new();
+        let row = (Database::Account, b"v1".to_vec());
+        lattice.update(b"k1", None, Some(&row.1));
+        let tip = Tip {
+            app_hash: [0x11; 32],
+            block_hash: [0x22; 32],
+            legacy_hash: [0; 32],
+        };
+        let changes = [(b"k1".as_slice(), Some(&row))];
+        store
+            .save(
+                (2, 1, &tip),
+                &mut std::iter::empty(),
+                &mut changes.into_iter(),
+                &lattice,
+            )
+            .unwrap();
+    }
+    let verified = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            pop_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let vdoc: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(vdoc["match"], true);
+    assert_eq!(vdoc["rows_scanned"], 1);
+
+    // 4. Offline verification detects a corrupted/mismatched stored LtHash and exits non-zero.
+    let bad_dir = tempfile::tempdir().unwrap();
+    {
+        use axion_giga::block::Tip;
+        use axion_lthash::LtHash;
+        use axion_state_layout::flat::Database;
+        use axion_storage::{Backend, Retention};
+        let store = Backend::Changelog
+            .open(bad_dir.path(), Retention::ALL)
+            .unwrap();
+        let mut wrong_lattice = LtHash::new();
+        wrong_lattice.update(b"k1", None, Some(b"DIFFERENT"));
+        let row = (Database::Account, b"v1".to_vec());
+        let tip = Tip {
+            app_hash: [0x11; 32],
+            block_hash: [0x22; 32],
+            legacy_hash: [0; 32],
+        };
+        let changes = [(b"k1".as_slice(), Some(&row))];
+        store
+            .save(
+                (2, 1, &tip),
+                &mut std::iter::empty(),
+                &mut changes.into_iter(),
+                &wrong_lattice,
+            )
+            .unwrap();
+    }
+    let bad_out = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            bad_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bdoc: serde_json::Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bdoc["match"], false);
+    assert_ne!(bdoc["stored_state_hash"], bdoc["recomputed_state_hash"]);
+}
+
+#[test]
+fn mempool_metrics_and_debug_profile_commands() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let scrapes = Arc::new(AtomicU64::new(0));
+    let scrapes_c = Arc::clone(&scrapes);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut req) {
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        if head.starts_with("GET /debug/pprof/profile") {
+                            let body = b"worker;execute;evm 42\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let n = scrapes_c.fetch_add(1, Ordering::Relaxed);
+                            let txs = 100 + n * 50;
+                            let body = format!(
+                                "axion_validator_mempool_txs 12\n\
+                                 axion_validator_mempool_senders 4\n\
+                                 axion_validator_admitted_total {txs}\n\
+                                 axion_refused_total 2\n\
+                                 axion_txs_rejected_total{{reason=\"nonce\"}} 3\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. axion mempool
+    let mp = axion()
+        .args(["--json", "mempool", "--metrics", &addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        mp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mp.stderr)
+    );
+    let mp_doc: serde_json::Value = serde_json::from_slice(&mp.stdout).unwrap();
+    assert_eq!(mp_doc["txs"], 12);
+    assert_eq!(mp_doc["senders"], 4);
+    assert_eq!(mp_doc["refused_total"], 2);
+    assert_eq!(mp_doc["rejected_total"], 3);
+    assert_eq!(mp_doc["rejected_by_reason"]["nonce"], 3);
+
+    // 2. axion metrics --filter --diff
+    let met = axion()
+        .args([
+            "--json",
+            "metrics",
+            "--metrics",
+            &addr.to_string(),
+            "--filter",
+            "admitted",
+            "--diff",
+            "250ms",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        met.status.success(),
+        "{}",
+        String::from_utf8_lossy(&met.stderr)
+    );
+    let met_doc: serde_json::Value = serde_json::from_slice(&met.stdout).unwrap();
+    assert_eq!(met_doc["changed"], 1);
+    assert_eq!(met_doc["deltas"][0]["delta"], 50.0);
+
+    // 3. axion debug profile
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("cpu.folded");
+    let prof = axion()
+        .args([
+            "--json",
+            "debug",
+            "profile",
+            "--metrics",
+            &addr.to_string(),
+            "--seconds",
+            "1",
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prof.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prof.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&out_file).unwrap(),
+        b"worker;execute;evm 42\n"
+    );
+    let prof_doc: serde_json::Value = serde_json::from_slice(&prof.stdout).unwrap();
+    assert_eq!(prof_doc["format"], "folded");
+
+    // 4. Reject --seconds above server cap (60s) with config exit code 3.
+    let bad_secs = axion()
+        .args(["debug", "profile", "--seconds", "61"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_secs.status.code(), Some(3));
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
 }

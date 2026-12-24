@@ -6,7 +6,8 @@ use std::fmt;
 
 use alloy_primitives::{Address, Bloom, B256, U256};
 use axion_engine::{
-    effective_gas_price, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState, Sequential,
+    effective_gas_price, BlockFees, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState,
+    Sequential,
 };
 use axion_evm_tx::{check_chain_id, decode_with, TxError};
 use axion_state_layout::flat;
@@ -482,51 +483,64 @@ fn plan_input(
             "engine returned the wrong number of outcomes".to_owned(),
         ));
     }
-    let ended = axion_engine::end_block(&env, &over, natives, &[]).map_err(BlockError::Engine)?;
+    // Only final executions get receipts and pay fees. A charged revert
+    // contributes its post-refund gas just like a successful execution.
+    let mut executed = Vec::with_capacity(decoded.len());
+    let mut gas_used = 0u64;
+    let mut tips = U256::ZERO;
+    let mut prices = natives
+        .needs_tip_total()
+        .then(|| Vec::with_capacity(decoded.len()));
+    for (position, outcome) in output.outcomes.iter().enumerate() {
+        let Outcome::Executed(result) = outcome else {
+            continue;
+        };
+        let gas = result.tx_gas_used();
+        gas_used = gas_used
+            .checked_add(gas)
+            .ok_or_else(|| BlockError::Internal("cumulative receipt gas overflow".into()))?;
+        if let Some(prices) = &mut prices {
+            let price = effective_gas_price(&decoded[position], env.base_fee);
+            let tip = price.checked_sub(env.base_fee).ok_or_else(|| {
+                BlockError::Internal("executed transaction below base fee".into())
+            })?;
+            tips = tip
+                .checked_mul(U256::from(gas))
+                .and_then(|amount| tips.checked_add(amount))
+                .ok_or_else(|| BlockError::Internal("block tip total overflow".into()))?;
+            prices.push(price);
+        }
+        executed.push((position, result, gas_used));
+    }
+    let fees = BlockFees {
+        gas_used,
+        tips: prices.as_ref().map(|_| tips),
+    };
+    let ended =
+        axion_engine::end_block(&env, &over, natives, &[], fees).map_err(BlockError::Engine)?;
     output.changes = axion_engine::merge(changes, ended);
 
-    let ((receipts, txs, cumulative, mut rejected), writes) = rayon::join(
+    let ((receipts, txs, mut rejected), writes) = rayon::join(
         || {
-            // Positions count refusals too. Receipt indices count only executed transactions.
-            let cumulative_gas = output
-                .outcomes
-                .iter()
-                .scan(0u64, |cumulative, outcome| {
-                    if let Outcome::Executed(result) = outcome {
-                        *cumulative = cumulative.saturating_add(result.tx_gas_used());
-                    }
-                    Some(*cumulative)
-                })
-                .collect::<Vec<_>>();
-            let cumulative = cumulative_gas.last().copied().unwrap_or(0);
-            let executed: Vec<_> = output
-                .outcomes
-                .iter()
-                .enumerate()
-                .filter_map(|(position, outcome)| match outcome {
-                    Outcome::Executed(result) => Some((position, result)),
-                    Outcome::Rejected(_) => None,
-                })
-                .collect();
-            let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
-                let tx = &decoded[position];
-                let effective = effective_gas_price(tx, env.base_fee);
-                receipt(
-                    tx,
-                    index as u64,
-                    cumulative_gas[position],
-                    effective,
-                    result,
-                )
-            };
+            let to_receipt =
+                |(index, &(position, result, cumulative)): (usize, &(usize, _, u64))| {
+                    let tx = &decoded[position];
+                    // Without tip accounting, pricing stays in the parallel receipt
+                    // pass. Otherwise reuse the exact price used in the block sum.
+                    let effective = match &prices {
+                        Some(prices) => prices[index],
+                        None => effective_gas_price(tx, env.base_fee),
+                    };
+                    receipt(tx, index as u64, cumulative, effective, result)
+                };
             let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
                 executed.iter().enumerate().map(to_receipt).collect()
             } else {
                 executed.par_iter().enumerate().map(to_receipt).collect()
             };
-            let txs = executed.iter().map(|&(position, _)| position).collect();
+            let txs = executed.iter().map(|&(position, _, _)| position).collect();
             let rejected = rejected(decoded, &output.outcomes);
-            (receipts, txs, cumulative, rejected)
+            (receipts, txs, rejected)
         },
         || diff_writes(state, absent, &output.changes),
     );
@@ -536,7 +550,7 @@ fn plan_input(
     Ok(Planned {
         receipts,
         txs,
-        gas_used: cumulative,
+        gas_used,
         writes,
         rejected,
     })

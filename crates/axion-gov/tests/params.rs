@@ -309,3 +309,50 @@ fn param_reads_staking() {
         );
     }
 }
+
+#[test]
+fn distribution_packs_the_address_and_can_only_start_at_genesis() {
+    let mut state = governed();
+    let addr = Address::repeat_byte(0xa5);
+    let dao = U256::from_be_slice(addr.as_slice());
+    let change_dao = |n| subspace_change("distribution", "daoaddress", n);
+    assert_eq!(
+        params::apply(&mut state, &[change_dao(dao)]),
+        Err("param subspace's params are not written: distribution".into())
+    );
+    assert!(!params::has_distribution(&mut state));
+    let mut d = params::Distribution {
+        dao_address: Address::ZERO,
+        withdraw_addr_enabled: true,
+    };
+    assert!(params::write_distribution(&mut state, &d).is_err());
+    d.dao_address = addr;
+    params::write_distribution(&mut state, &d).unwrap();
+    assert!(params::has_distribution(&mut state));
+    assert!(params::write_distribution(&mut state, &d).is_err());
+    assert_eq!(
+        state.storage(params::ADDRESS, U256::from(37)),
+        (dao << 8) | U256::ONE
+    );
+    let input = param_call("distribution", "daoaddress");
+    let want = abi::encode(&[Token::Bytes(&dao.to_be_bytes::<32>())]);
+    assert_eq!(
+        run(&mut state, &input, 0),
+        NativeOutcome::Return(want.into())
+    );
+    assert!(params::apply(&mut state, &[change_dao(U256::ZERO)]).is_err());
+    assert!(params::check_changes(&[change_dao(U256::ONE << 160)]).is_err());
+    assert_eq!(params::read_distribution(&mut state), d);
+    params::apply(
+        &mut state,
+        &[subspace_change(
+            "distribution",
+            "withdrawaddrenabled",
+            U256::ZERO,
+        )],
+    )
+    .unwrap();
+    d.withdraw_addr_enabled = false;
+    assert_eq!(params::read_distribution(&mut state), d);
+    assert_eq!(state.storage(params::ADDRESS, U256::from(37)), dao << 8);
+}

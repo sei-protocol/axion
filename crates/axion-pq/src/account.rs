@@ -34,8 +34,8 @@ pub struct Scheme {
     pub public_len: usize,
     pub signature_len: usize,
     /// SIP-5 `G_pq_verify`, matching the specs chapter 05 scheme table.
-    /// ML-DSA-65, ML-DSA-87 and SLH-DSA-SHAKE-192f follow ~50,000 gas per
-    /// 44 microseconds of verification; ML-DSA-44 keeps the spec's 40,000.
+    /// ML-DSA-44 uses SIP-5's 50,000; ML-DSA-65, ML-DSA-87 and
+    /// SLH-DSA-SHAKE-192f follow ~50,000 gas per 44 microseconds of verification.
     pub verify_gas: u64,
 }
 
@@ -46,7 +46,7 @@ pub const SCHEMES: &[Scheme] = &[
         name: "ML-DSA-44",
         public_len: 1312,
         signature_len: 2420,
-        verify_gas: 40_000,
+        verify_gas: 50_000,
     },
     Scheme {
         id: ML_DSA_65,
@@ -103,16 +103,22 @@ pub const fn lengths(alg: u8) -> Option<(usize, usize)> {
     }
 }
 
-/// Whether `sig` is `alg`'s signature by `pk` over `msg`.
+/// Whether `sig` is `alg`'s signature by `pk` over `msg` under [`CONTEXT`].
 pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    if lengths(alg) != Some((pk.len(), sig.len())) {
+    verify_with_context(alg, pk, CONTEXT, msg, sig)
+}
+
+/// Whether `sig` is `alg`'s pure signature by `pk` over `msg` under FIPS 204/205
+/// context `ctx`.
+pub fn verify_with_context(alg: u8, pk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if ctx.len() > u8::MAX as usize || lengths(alg) != Some((pk.len(), sig.len())) {
         return false;
     }
     match alg {
-        ML_DSA_87 => verify_ml_dsa_87(pk, msg, sig),
-        ML_DSA_65 => verify_ml_dsa_65(pk, msg, sig),
-        ML_DSA_44 => verify_ml_dsa_44(pk, msg, sig),
-        SLH_DSA_SHAKE_192F => verify_slh_dsa_shake_192f(pk, msg, sig),
+        ML_DSA_87 => verify_ml_dsa_87(pk, ctx, msg, sig),
+        ML_DSA_65 => verify_ml_dsa_65(pk, ctx, msg, sig),
+        ML_DSA_44 => verify_ml_dsa_44(pk, ctx, msg, sig),
+        SLH_DSA_SHAKE_192F => verify_slh_dsa_shake_192f(pk, ctx, msg, sig),
         _ => false,
     }
 }
@@ -124,7 +130,7 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 // large reuses the register the row was in. The release run of these tests
 // in CI is what notices.
 #[inline(never)]
-fn verify_ml_dsa_87(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+fn verify_ml_dsa_87(pk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     // libcrux verifies in under half the time fips204 takes, with AVX2 or
     // NEON where the processor has it.
     use libcrux_ml_dsa::ml_dsa_87::{verify, MLDSA87Signature, MLDSA87VerificationKey};
@@ -132,38 +138,38 @@ fn verify_ml_dsa_87(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         return false;
     };
     let (pk, sig) = (MLDSA87VerificationKey::new(pk), MLDSA87Signature::new(sig));
-    verify(&pk, msg, CONTEXT, &sig).is_ok()
+    verify(&pk, msg, ctx, &sig).is_ok()
 }
 
 #[inline(never)]
-fn verify_ml_dsa_65(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+fn verify_ml_dsa_65(pk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
     let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
         return false;
     };
     let (pk, sig) = (MLDSA65VerificationKey::new(pk), MLDSA65Signature::new(sig));
-    verify(&pk, msg, CONTEXT, &sig).is_ok()
+    verify(&pk, msg, ctx, &sig).is_ok()
 }
 
 #[inline(never)]
-fn verify_ml_dsa_44(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+fn verify_ml_dsa_44(pk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     use libcrux_ml_dsa::ml_dsa_44::{verify, MLDSA44Signature, MLDSA44VerificationKey};
     let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
         return false;
     };
     let (pk, sig) = (MLDSA44VerificationKey::new(pk), MLDSA44Signature::new(sig));
-    verify(&pk, msg, CONTEXT, &sig).is_ok()
+    verify(&pk, msg, ctx, &sig).is_ok()
 }
 
 #[inline(never)]
-fn verify_slh_dsa_shake_192f(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+fn verify_slh_dsa_shake_192f(pk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let (Ok(pk), Ok(sig)) = (
         slh_dsa::VerifyingKey::<Shake192f>::try_from(pk),
         slh_dsa::Signature::<Shake192f>::try_from(sig),
     ) else {
         return false;
     };
-    pk.try_verify_with_context(msg, CONTEXT, &sig).is_ok()
+    pk.try_verify_with_context(msg, ctx, &sig).is_ok()
 }
 
 /// An account signing key, for tests and the load generator.
@@ -225,23 +231,28 @@ impl Key {
         }
     }
 
-    /// The deterministic signature over `msg`.
+    /// The deterministic signature over `msg` under [`CONTEXT`].
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.sign_with_context(CONTEXT, msg)
+    }
+
+    /// The deterministic pure signature over `msg` under FIPS 204/205 context `ctx`.
+    pub fn sign_with_context(&self, ctx: &[u8], msg: &[u8]) -> Vec<u8> {
         match self {
             Self::MlDsa87(sk, _) => sk
-                .try_sign_with_seed(&[0; 32], msg, CONTEXT)
+                .try_sign_with_seed(&[0; 32], msg, ctx)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
             Self::MlDsa65(sk, _) => sk
-                .try_sign_with_seed(&[0; 32], msg, CONTEXT)
+                .try_sign_with_seed(&[0; 32], msg, ctx)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
             Self::MlDsa44(sk, _) => sk
-                .try_sign_with_seed(&[0; 32], msg, CONTEXT)
+                .try_sign_with_seed(&[0; 32], msg, ctx)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
             Self::Shake192f(sk) => sk
-                .try_sign_with_context(msg, CONTEXT, None)
+                .try_sign_with_context(msg, ctx, None)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
         }

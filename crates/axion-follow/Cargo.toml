@@ -10,6 +10,8 @@ name = "axion"
 path = "src/bin/axion.rs"
 
 [features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
 pq = [
     "dep:axion-pq",
     "dep:axion-pq-auth",
@@ -33,8 +35,10 @@ base64 = "=0.22.1"
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true
+crossterm = { workspace = true, optional = true }
 hex.workspace = true
 mimalloc = "=0.1.52"
+ratatui = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -45,6 +49,7 @@ axion-crypto = { path = "../axion-crypto" }
 axion-engine = { path = "../axion-engine" }
 axion-executor = { path = "../axion-executor" }
 axion-giga = { path = "../axion-giga" }
+axion-lthash = { path = "../axion-lthash" }
 axion-node = { path = "../axion-node" }
 axion-p2p = { path = "../axion-p2p" }
 axion-pipeline = { path = "../axion-pipeline" }

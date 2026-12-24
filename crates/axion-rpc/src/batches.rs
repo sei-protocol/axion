@@ -9,7 +9,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use alloy_primitives::keccak256;
 use axion_evm_tx::DecodedTx;
 
 /// The batches remembered: at most 512 MiB, were each as large as a raw
@@ -41,7 +40,7 @@ impl Sent {
             return Err("not one whole batch".into());
         }
         Ok(Self {
-            hashes: raws.iter().map(|raw| keccak256(raw).0).collect(),
+            hashes: txs.iter().map(|tx| tx.hash).collect(),
             raws,
             sender: txs[0].sender,
             first_nonce: txs[0].nonce(),

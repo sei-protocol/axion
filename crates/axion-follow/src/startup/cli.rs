@@ -68,6 +68,8 @@ pub(super) struct Flags {
 /// The flags that make the node a committee member.
 pub(super) struct ValidatorFlags {
     pub(super) key: PathBuf,
+    #[cfg(feature = "pq")]
+    pub(super) hot_keys: std::collections::BTreeMap<String, PathBuf>,
     pub(super) listen: String,
     pub(super) addr: String,
     pub(super) evm_rpc: String,
@@ -89,6 +91,8 @@ impl Flags {
                 Some(v) => (
                     Some(ValidatorFlags {
                         key: v.key.clone(),
+                        #[cfg(feature = "pq")]
+                        hot_keys: v.hot_keys.clone(),
                         listen: v.listen.clone(),
                         addr: v.addr.clone(),
                         evm_rpc: v.evm_rpc.clone(),

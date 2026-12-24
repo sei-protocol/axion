@@ -76,6 +76,17 @@ impl Worker for Evm2Worker<'_> {
         }
         self.view.tx.set(tx);
         self.view.reads.borrow_mut().clear();
+        let live = block.check_live_authorization(tx, &mut self.view.reads.borrow_mut())?;
+        if let Err(reason) = live {
+            let reads = self.view.reads.take();
+            return Ok((
+                Run {
+                    outcome: Outcome::Rejected(Refusal::Unauthorized(reason)),
+                    reads,
+                },
+                Vec::new(),
+            ));
+        }
         self.balance_overflow.set(false);
         self.registry_tx.set(decoded.is_registry());
         // Reads cached for another transaction may be stale for this one.

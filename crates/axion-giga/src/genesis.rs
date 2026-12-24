@@ -4,8 +4,7 @@
 //! deprecated sei-chain fields `min_road_block_interval`, `lane_block_interval`,
 //! and unimplemented `lane_vote_routing`), rejects duplicate JSON object keys
 //! anywhere in the document, requires numeric JSON numbers for integer fields,
-//! requires explicit `block_gas_limit` and `epoch.max_gas` with no fallback,
-//! and rejects the reserved `evm_distribution` field until implemented.
+//! and requires explicit `block_gas_limit` and `epoch.max_gas` with no fallback.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -16,7 +15,7 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use axion_gov::gov::{Electorate, Genesis as GovGenesis};
 use axion_gov::params::{self, Gov};
 use axion_gov::staking::{self, GenesisValidator as StakingValidator};
-use axion_gov::{upgrade, Governance};
+use axion_gov::{distribution, upgrade, Governance};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -52,6 +51,7 @@ pub struct Genesis {
     pub evm_alloc: Alloc,
     pub evm_governance: Option<EvmGovernance>,
     pub evm_staking: Option<EvmStaking>,
+    pub evm_distribution: Option<distribution::Genesis>,
     pub pq: Option<PqGenesis>,
 }
 
@@ -113,7 +113,7 @@ struct RawGenesis {
     #[serde(default)]
     evm_staking: Option<RawStaking>,
     #[serde(default)]
-    evm_distribution: Option<serde_json::Value>,
+    evm_distribution: Option<RawDistribution>,
     #[serde(default)]
     pq: Option<RawPq>,
 }
@@ -274,6 +274,89 @@ struct RawStakingParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawDistribution {
+    dao_address: String,
+    #[serde(default)]
+    track_collected_fees: bool,
+    #[serde(default)]
+    settlement_offset: Option<u64>,
+    #[serde(default = "withdraw_enabled")]
+    withdraw_addr_enabled: bool,
+    #[serde(default)]
+    token_release_schedule: Vec<RawReleasePeriod>,
+}
+
+fn withdraw_enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReleasePeriod {
+    start_time: String,
+    end_time: String,
+    #[serde(default)]
+    amount: String,
+}
+
+// The reference genesis uses hexutil.U256. An omitted or empty amount is
+// zero, and leading zeroes do not count toward the 256-bit bound.
+fn release_amount(s: &str) -> Result<U256, String> {
+    if s.is_empty() {
+        return Ok(U256::ZERO);
+    }
+    let digits = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .filter(|hex| !hex.is_empty())
+        .ok_or_else(|| "expected a 0x-prefixed amount in wei".to_owned())?;
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Ok(U256::ZERO);
+    }
+    if significant.len() > 64 || !significant.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid uint256 amount".into());
+    }
+    U256::from_str_radix(significant, 16).map_err(|e| e.to_string())
+}
+
+impl RawDistribution {
+    fn validate(self, epoch_length: u64) -> Result<distribution::Genesis, String> {
+        fn nanos(s: &str) -> Result<u64, String> {
+            let t = parse_rfc3339(s)?;
+            let ns = i128::from(t.seconds) * 1_000_000_000 + i128::from(t.nanos);
+            if !(0..=i128::from(i64::MAX)).contains(&ns) {
+                return Err(format!("{s} is outside 1970 to 2262"));
+            }
+            Ok(ns as u64)
+        }
+        let mut release_schedule = Vec::new();
+        for (i, p) in self.token_release_schedule.into_iter().enumerate() {
+            release_schedule.push(distribution::ReleasePeriod {
+                start_time: nanos(&p.start_time)
+                    .map_err(|e| format!("period {i} start_time: {e}"))?,
+                end_time: nanos(&p.end_time).map_err(|e| format!("period {i} end_time: {e}"))?,
+                amount: release_amount(&p.amount).map_err(|e| format!("period {i} amount: {e}"))?,
+            });
+        }
+        let genesis = distribution::Genesis {
+            track_collected_fees: self.track_collected_fees,
+            settlement_offset: self.settlement_offset,
+            params: params::Distribution {
+                dao_address: parse_address(&self.dao_address)
+                    .map_err(|e| format!("dao_address: {e}"))?,
+                withdraw_addr_enabled: self.withdraw_addr_enabled,
+            },
+            release_schedule,
+        };
+        genesis.validate()?;
+        genesis.validate_epoch_length(epoch_length)?;
+        Ok(genesis)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(not(feature = "pq"), allow(dead_code))]
 struct RawPq {
     #[serde(default)]
@@ -322,9 +405,6 @@ impl Genesis {
         }
         if raw.block_gas_limit == 0 {
             return Err("block_gas_limit must be positive".into());
-        }
-        if raw.evm_distribution.is_some() {
-            return Err("evm_distribution is reserved and not yet implemented in Axion".into());
         }
 
         let lanes = LaneLimits::new(raw.epoch.lane_range_cap, raw.epoch.lane_buffer_cap)
@@ -545,6 +625,15 @@ impl Genesis {
             }
         };
 
+        if raw.evm_distribution.is_some() && evm_staking.is_none() {
+            return Err("evm_distribution requires evm_staking".into());
+        }
+        let evm_distribution = raw
+            .evm_distribution
+            .map(|d| d.validate(epoch.epoch_length))
+            .transpose()
+            .map_err(|e| format!("evm_distribution: {e}"))?;
+
         let pq = match raw.pq {
             Some(rpq) => {
                 #[cfg(not(feature = "pq"))]
@@ -603,6 +692,7 @@ impl Genesis {
             evm_alloc,
             evm_governance,
             evm_staking,
+            evm_distribution,
             pq,
         })
     }
@@ -729,6 +819,26 @@ impl Genesis {
             None => h.update([0]),
         }
 
+        // An optional trailing extension preserves the genesis hashes of
+        // existing networks, including those with a PQ schedule.
+        if let Some(d) = &self.evm_distribution {
+            put_str(&mut h, "evm_distribution");
+            h.update(d.params.dao_address.as_slice());
+            h.update([u8::from(d.params.withdraw_addr_enabled)]);
+            h.update((d.release_schedule.len() as u64).to_be_bytes());
+            for period in &d.release_schedule {
+                h.update(period.start_time.to_be_bytes());
+                h.update(period.end_time.to_be_bytes());
+                h.update(period.amount.to_be_bytes::<32>());
+            }
+            if d.track_collected_fees {
+                put_str(&mut h, "track_collected_fees");
+            }
+            if let Some(offset) = d.settlement_offset {
+                put_str(&mut h, "settlement_offset");
+                h.update(offset.to_be_bytes());
+            }
+        }
         h.finalize().into()
     }
 
@@ -740,6 +850,10 @@ impl Genesis {
         skip_heights: Vec<u64>,
         test_upgrades: bool,
     ) -> Result<Option<Governance>, String> {
+        if let Some(d) = &self.evm_distribution {
+            d.validate()?;
+            d.validate_epoch_length(self.epoch.epoch_length)?;
+        }
         let Some(g) = self.evm_governance.as_ref() else {
             return Ok(None);
         };
@@ -781,10 +895,14 @@ impl Genesis {
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                Ok(Some(gov.with_staking(staking::Genesis {
+                let mut gov = gov.with_staking(staking::Genesis {
                     params: s.params.clone(),
                     validators,
-                })))
+                });
+                if let Some(d) = &self.evm_distribution {
+                    gov = gov.with_distribution(d.clone());
+                }
+                Ok(Some(gov))
             }
             None => Ok(Some(gov)),
         }
@@ -886,14 +1004,29 @@ fn parse_u256(s: &str) -> Result<U256, String> {
     }
 }
 
-/// Rejects positional JSON arrays for any struct field and rejects the reserved
-/// `evm_distribution` key even when its value is `null`.
+/// Rejects positional JSON arrays for any struct field.
 fn check_object_shapes(val: &serde_json::Value) -> Result<(), String> {
     let root = val
         .as_object()
         .ok_or_else(|| "genesis root must be a JSON object".to_string())?;
-    if root.contains_key("evm_distribution") {
-        return Err("evm_distribution is reserved and not yet implemented in Axion".into());
+    if let Some(value) = root.get("evm_distribution") {
+        let d = value
+            .as_object()
+            .ok_or("evm_distribution must be a JSON object")?;
+        if d.get("settlement_offset").is_some_and(|v| !v.is_u64()) {
+            return Err("evm_distribution.settlement_offset must be a nonnegative integer".into());
+        }
+        if let Some(schedule) = d.get("token_release_schedule") {
+            let periods = schedule
+                .as_array()
+                .ok_or("token_release_schedule must be an array")?;
+            if periods.len() > distribution::mint::MAX_RELEASE_PERIODS {
+                return Err("too many token release periods".into());
+            }
+            if periods.iter().any(|p| !p.is_object()) {
+                return Err("each token release period must be a JSON object".into());
+            }
+        }
     }
     if root.get("sedna_height").is_some_and(|v| !v.is_u64()) {
         return Err("sedna_height must be an unsigned integer when present".into());
@@ -1310,13 +1443,151 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reserved_evm_distribution() {
-        let with_dist = minimal_json().replace(
-            r#""evm_chain_id": 1328,"#,
-            r#""evm_chain_id": 1328, "evm_distribution": {},"#,
+    fn distribution_release_amounts_are_hex_quantities() {
+        assert_eq!(release_amount("").unwrap(), U256::ZERO);
+        assert_eq!(release_amount("0x0").unwrap(), U256::ZERO);
+        assert_eq!(
+            release_amount(&format!("0x{}ff", "0".repeat(65))).unwrap(),
+            U256::from(255)
         );
-        let err = Genesis::from_bytes(with_dist.as_bytes()).unwrap_err();
-        assert!(err.contains("evm_distribution is reserved"), "got {err}");
+        assert_eq!(
+            release_amount(&format!("0x{}", "f".repeat(64))).unwrap(),
+            U256::MAX
+        );
+        assert!(release_amount(&format!("0x1{}", "0".repeat(64))).is_err());
+        assert!(release_amount("0x").is_err());
+    }
+
+    #[test]
+    fn distribution_requires_staking_and_a_valid_release_schedule() {
+        use serde_json::json;
+        let dao = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let mut simple: serde_json::Value = serde_json::from_str(minimal_json()).unwrap();
+        simple["evm_distribution"] = json!({"dao_address": dao});
+        assert!(Genesis::from_bytes(&serde_json::to_vec(&simple).unwrap())
+            .unwrap_err()
+            .contains("requires evm_staking"));
+        let mut doc = full_fixture();
+        let p = json!({"start_time":"2026-01-01T00:00:00Z","end_time":"2026-02-01T00:00:00Z","amount":"0x1"});
+        for bad in [
+            json!({}),
+            json!({"dao_address": "0x0000000000000000000000000000000000000000"}),
+            json!({"dao_address":dao,"extra":true}),
+            json!({"dao_address":dao,"track_collected_fees":null}),
+            json!({"dao_address":dao,"track_collected_fees":"true"}),
+            json!({"dao_address":dao,"token_release_schedule":[p,p]}),
+            json!({"dao_address":dao,"token_release_schedule":[["2026-01-01T00:00:00Z","2026-02-01T00:00:00Z","1"]]}),
+            json!({"dao_address":dao,"token_release_schedule":vec![p.clone();65]}),
+        ] {
+            doc["evm_distribution"] = bad;
+            assert!(Genesis::from_bytes(&serde_json::to_vec(&doc).unwrap()).is_err());
+        }
+        for (field, bad) in [
+            ("start_time", "1969-01-01T00:00:00Z"),
+            ("end_time", "2262-04-11T23:47:16.854775808Z"),
+            ("amount", "-1"),
+            ("amount", "100"),
+            ("start_time", "2026-02-01T00:00:00Z"),
+        ] {
+            doc["evm_distribution"] = json!({"dao_address":dao,"token_release_schedule":[p]});
+            doc["evm_distribution"]["token_release_schedule"][0][field] = json!(bad);
+            assert!(
+                Genesis::from_bytes(&serde_json::to_vec(&doc).unwrap()).is_err(),
+                "{field} = {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_settlement_requires_tracking_and_a_road_in_the_next_epoch() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        doc["epoch"]["epoch_length"] = json!(3);
+        doc["evm_distribution"] = json!({
+            "dao_address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "settlement_offset": 0
+        });
+        let parse = |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap());
+        assert!(parse(&doc).unwrap_err().contains("track_collected_fees"));
+        doc["evm_distribution"]["track_collected_fees"] = json!(true);
+        let first = parse(&doc).unwrap();
+        let gov = first.build_governance("", vec![], false).unwrap().unwrap();
+        assert_eq!(gov.distribution.unwrap().settlement_offset, Some(0));
+        doc["evm_distribution"]["settlement_offset"] = json!(2);
+        let mut last = parse(&doc).unwrap();
+        assert_ne!(first.hash(), last.hash());
+        // A typed genesis can change after parsing.
+        last.epoch.epoch_length = 2;
+        assert!(last
+            .build_governance("", vec![], false)
+            .unwrap_err()
+            .contains("settlement_offset"));
+        for bad in [
+            json!(3),
+            json!(u64::MAX),
+            json!(-1),
+            json!(null),
+            json!("0"),
+            json!(0.5),
+        ] {
+            doc["evm_distribution"]["settlement_offset"] = bad;
+            assert!(parse(&doc).unwrap_err().contains("settlement_offset"));
+        }
+        doc["evm_distribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("settlement_offset");
+        assert_ne!(first.hash(), parse(&doc).unwrap().hash());
+    }
+
+    #[test]
+    fn genesis_binds_normalised_distribution_fields() {
+        use serde_json::json;
+        let mut doc = full_fixture();
+        let parse =
+            |v: &serde_json::Value| Genesis::from_bytes(&serde_json::to_vec(v).unwrap()).unwrap();
+        let old = parse(&doc);
+        doc["evm_distribution"] =
+            json!({"dao_address":"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"});
+        let plain = parse(&doc);
+        assert_ne!(old.hash(), plain.hash());
+        let gov = plain.build_governance("", vec![], false).unwrap().unwrap();
+        assert_eq!(gov.distribution, plain.evm_distribution);
+        assert!(gov.distribution.unwrap().params.withdraw_addr_enabled);
+        doc["evm_distribution"]["track_collected_fees"] = json!(true);
+        let tracked = parse(&doc);
+        assert_ne!(plain.hash(), tracked.hash());
+        let gov = tracked
+            .build_governance("", vec![], false)
+            .unwrap()
+            .unwrap();
+        assert!(gov.distribution.unwrap().track_collected_fees);
+        doc["evm_distribution"]["track_collected_fees"] = json!(false);
+        assert_eq!(plain.hash(), parse(&doc).hash());
+        doc["evm_distribution"]["withdraw_addr_enabled"] = json!(true);
+        doc["evm_distribution"]["token_release_schedule"] = json!([]);
+        assert_eq!(plain.hash(), parse(&doc).hash());
+        doc["evm_distribution"]["token_release_schedule"] = json!([{"start_time":"2026-01-01T00:00:00Z","end_time":"2026-01-02T00:00:00Z","amount":"0x100"}]);
+        let enabled = parse(&doc);
+        assert_ne!(plain.hash(), enabled.hash());
+        doc["evm_distribution"]["token_release_schedule"][0]["start_time"] =
+            json!("2026-01-01T02:00:00+02:00");
+        assert_eq!(enabled.hash(), parse(&doc).hash());
+        for (key, value) in [
+            ("start_time", "2026-01-01T00:00:00.000000001Z"),
+            ("end_time", "2026-01-03T00:00:00Z"),
+            ("amount", "0x101"),
+        ] {
+            let mut changed = doc.clone();
+            changed["evm_distribution"]["token_release_schedule"][0][key] = json!(value);
+            assert_ne!(enabled.hash(), parse(&changed).hash());
+        }
+        doc["evm_distribution"]["withdraw_addr_enabled"] = json!(false);
+        assert_ne!(enabled.hash(), parse(&doc).hash());
+        doc["evm_distribution"]["withdraw_addr_enabled"] = json!(true);
+        doc["evm_distribution"]["dao_address"] =
+            json!("0xdddddddddddddddddddddddddddddddddddddddd");
+        assert_ne!(enabled.hash(), parse(&doc).hash());
     }
 
     #[test]

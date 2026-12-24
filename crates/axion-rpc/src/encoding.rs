@@ -128,7 +128,7 @@ pub(crate) fn gas_price_quote(scheduled: U256) -> U256 {
 }
 
 pub(crate) fn quantity(value: impl std::fmt::LowerHex) -> Value {
-    json!(format!("{value:#x}"))
+    Value::String(format!("{value:#x}"))
 }
 
 pub(crate) fn data(bytes: &[u8]) -> Value {
@@ -354,7 +354,7 @@ pub(crate) fn block_json(block: &Block, full: bool) -> Value {
             *out |= bits;
         }
     }
-    json!({
+    let mut result = json!({
         "number": quantity(block.number),
         "hash": data(&block.hash),
         "parentHash": data(&block.parent_hash),
@@ -374,17 +374,28 @@ pub(crate) fn block_json(block: &Block, full: bool) -> Value {
         "timestamp": quantity(block.timestamp),
         "baseFeePerGas": quantity(block.base_fee()),
         "mixHash": data(&block.mix_hash),
-        "transactions": (0..block.receipts.len())
-            .map(|index| {
+        "transactions": [],
+        "uncles": [],
+    });
+    if block.receipts.is_empty() {
+        return result;
+    }
+    // Move the values into the response. Passing them through json! copies them.
+    result["transactions"] = Value::Array(
+        block
+            .receipts
+            .iter()
+            .enumerate()
+            .map(|(index, receipt)| {
                 if full {
                     transaction_json(block, index)
                 } else {
-                    data(&block.receipts[index].tx_hash)
+                    data(&receipt.tx_hash)
                 }
             })
-            .collect::<Vec<_>>(),
-        "uncles": [],
-    })
+            .collect(),
+    );
+    result
 }
 
 /// The receipts of `block`, as `eth_getBlockReceipts` answers, written
@@ -534,10 +545,11 @@ impl serde::Serialize for Written {
 }
 
 pub(crate) fn receipt_json(block: &Block, index: usize) -> Value {
-    let first_log = block.receipts[..index]
-        .iter()
-        .map(|r| r.logs.len())
-        .sum::<usize>();
+    let first_log = if block.receipts[index].logs.is_empty() {
+        0
+    } else {
+        block.receipts[..index].iter().map(|r| r.logs.len()).sum()
+    };
     let mut out = String::new();
     write_receipt(&mut out, block, index, first_log);
     serde_json::from_str(&out).expect("a receipt is JSON")

@@ -16,7 +16,7 @@ use crate::config::{
     self, ConfigFile, HistorySpec, LogFormat, LogLevel, ResolvedConfig, Role, StoreBackend,
     TlsSigAlg, Transport, ValidatorLayer, CONFIG_EXIT_CODE,
 };
-use crate::key::{import_seid_json, write_pem_0600};
+use crate::key::{import_seid_json, write_pem_0600, MAX_KEY_FILE_BYTES};
 
 /// Version string printed by `axion --version`.
 pub fn version_string() -> &'static str {
@@ -112,12 +112,102 @@ pub enum Command {
         /// Node metrics/health address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
         #[arg(long)]
         metrics: Option<String>,
-        /// Optional JSON-RPC address (host:port) to query eth_chainId and eth_blockNumber.
+        /// Optional JSON-RPC address (host:port) to query eth_chainId, eth_blockNumber, and syncing state.
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Stream live status in an interactive TUI dashboard (or plain lines/NDJSON when piped).
+        #[arg(short, long)]
+        watch: bool,
+        /// Refresh interval for --watch (e.g. 500ms, 1s, 2s; minimum 250ms).
+        #[arg(long, default_value = "1s")]
+        interval: String,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+        /// Inspect a stopped node's local data directory read-only instead of querying HTTP.
+        #[arg(long)]
+        offline: bool,
+        /// Data directory for --offline inspection (defaults to <home>/data).
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// Show connected validator P2P peers, quiet times, and message counts.
+    Peers {
+        /// Node metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Inspect an Axion road (EVM block) by height or tag, with optional receipts and AppHash.
+    Road {
+        /// Road height (decimal, 0x-hex, or latest).
+        height: String,
+        /// JSON-RPC address (host:port; defaults to axion.toml rpc.listen or 127.0.0.1:8545).
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Optional metrics address (host:port) to also fetch /apphash/<height>.
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Include per-transaction receipt summaries via eth_getBlockReceipts.
+        #[arg(long)]
+        receipts: bool,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Inspect an EVM transaction and its receipt by hash.
+    Tx {
+        /// 32-byte transaction hash (0x-prefixed or raw hex).
+        hash: String,
+        /// JSON-RPC address (host:port; defaults to axion.toml rpc.listen or 127.0.0.1:8545).
         #[arg(long)]
         rpc: Option<String>,
         /// Per-request timeout in seconds.
         #[arg(long, default_value_t = 5)]
         timeout: u64,
+    },
+    /// Show validator committee keys from genesis.json, enriched with live leader stats when reachable.
+    Committee {
+        /// Path to genesis.json (defaults to <home>/genesis.json or axion.toml node.genesis).
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        /// Optional metrics address (host:port) for live epoch and leader commit/timeout counts.
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Show live validator mempool depth, admission/refusal counters, and in-flight lanes.
+    Mempool {
+        /// Metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Dump or diff Prometheus metrics from /metrics with optional substring filtering.
+    Metrics {
+        /// Metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Case-insensitive substring filter applied to metric series names.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Scrape twice separated by this duration (e.g. 5s, 500ms) and print deltas/rates.
+        #[arg(long)]
+        diff: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+    /// Live node debugging helpers (CPU profiling).
+    Debug {
+        #[command(subcommand)]
+        cmd: DebugCmd,
     },
     /// Inspect or validate effective axion.toml configuration.
     Config {
@@ -138,6 +228,11 @@ pub enum Command {
     Db {
         #[command(subcommand)]
         cmd: DbCmd,
+    },
+    /// Verify local state hashes against a peer or recompute offline from disk.
+    State {
+        #[command(subcommand)]
+        cmd: StateCmd,
     },
     /// Inspect, restore, or import Axion state snapshots and FlatKV dumps.
     Snapshot {
@@ -293,6 +388,59 @@ pub struct NodeArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum DebugCmd {
+    /// Capture a folded-stack CPU profile (for flamegraph.pl/inferno/speedscope) from /debug/pprof/profile on loopback.
+    Profile {
+        /// Metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Profile capture duration in seconds (1..=60).
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+        /// Output file path (defaults to axion-cpu-<timestamp>.folded; fails if file already exists).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Extra HTTP timeout margin in seconds beyond --seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StateCmd {
+    /// Compare local AppHash/stateRoot against a peer, or recompute the state hash offline from disk.
+    Verify {
+        /// Recompute the full LtHash state commitment offline from the local DB to detect disk corruption.
+        #[arg(long, conflicts_with_all = ["height", "peer_metrics", "peer_rpc"])]
+        offline: bool,
+        /// Local data directory for --offline verification (defaults to <home>/data or axion.toml).
+        #[arg(long, requires = "offline")]
+        data: Option<PathBuf>,
+        /// Storage backend override for --offline: redb or changelog.
+        #[arg(long, requires = "offline")]
+        store: Option<StoreBackend>,
+        /// Height to compare in live mode (defaults to local node's latest checked road / head).
+        #[arg(long)]
+        height: Option<u64>,
+        /// Local metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Loopback-tunneled peer metrics address (host:port) for /apphash/<height> comparison (e.g. via ssh -L; use --peer-rpc for direct remote peers).
+        #[arg(long)]
+        peer_metrics: Option<String>,
+        /// Local JSON-RPC address (host:port; defaults to axion.toml rpc.listen or 127.0.0.1:8545).
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Peer JSON-RPC address (host:port) to compare block hash and stateRoot against.
+        #[arg(long)]
+        peer_rpc: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum DbCmd {
     /// Inspect saved state tip, history range, and disk usage of a data directory.
     Inspect {
@@ -414,6 +562,35 @@ impl KeyScheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PqScheme {
+    Mldsa44,
+    Mldsa65,
+    Mldsa87,
+    Shake192f,
+}
+
+#[cfg(feature = "pq")]
+impl PqScheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mldsa44 => "mldsa44",
+            Self::Mldsa65 => "mldsa65",
+            Self::Mldsa87 => "mldsa87",
+            Self::Shake192f => "shake192f",
+        }
+    }
+
+    fn to_hot_scheme(self) -> axion_pq::hot::Scheme {
+        match self {
+            Self::Mldsa44 => axion_pq::hot::Scheme::MlDsa44,
+            Self::Mldsa65 => axion_pq::hot::Scheme::MlDsa65,
+            Self::Mldsa87 => axion_pq::hot::Scheme::MlDsa87,
+            Self::Shake192f => axion_pq::hot::Scheme::Shake192f,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum KeyCmd {
     /// Generate a new PKCS#8 PEM private key.
@@ -427,13 +604,21 @@ pub enum KeyCmd {
     },
     /// Display scheme and public key metadata for a PKCS#8 PEM key file.
     Show {
-        /// Path to PKCS#8 PEM key file.
+        /// Path to a PKCS#8 PEM key file. For ML-DSA, use the seed-only format.
         path: PathBuf,
     },
     /// Print the raw hex public key for a PKCS#8 PEM key file.
     Pubkey {
-        /// Path to PKCS#8 PEM key file.
+        /// Path to a PKCS#8 PEM key file. For ML-DSA, use the seed-only format.
         path: PathBuf,
+    },
+    /// Print a validator's seed-derived PQ hot public key for `axion key cert` (requires --features pq).
+    HotPubkey {
+        /// Path to validator Ed25519 PKCS#8 PEM key file.
+        path: PathBuf,
+        /// Target PQ hot-key scheme: mldsa44, mldsa65, mldsa87, or shake192f.
+        #[arg(long, value_enum)]
+        scheme: PqScheme,
     },
     /// Convert a legacy seid Ed25519 JSON key to PKCS#8 PEM.
     ImportSeid {
@@ -448,7 +633,7 @@ pub enum KeyCmd {
         /// Path to SLH-DSA-SHAKE-192f root private key (PKCS#8 PEM).
         #[arg(long)]
         root_key: PathBuf,
-        /// Path to hot private key (ML-DSA-44/65/87 or SLH-DSA-SHAKE-192f PKCS#8 PEM).
+        /// Path to a PKCS#8 PEM hot key (seed-only ML-DSA-44/65/87 or SLH-DSA-SHAKE-192f).
         #[arg(long, conflicts_with_all = ["hot_scheme", "hot_pubkey"])]
         hot_key: Option<PathBuf>,
         /// Hot key PQ scheme for offline-root certification (requires --hot-pubkey).
@@ -466,9 +651,10 @@ pub enum KeyCmd {
     },
 }
 
+#[derive(Debug)]
 pub(crate) struct CliErr {
     code: u8,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl CliErr {
@@ -573,10 +759,26 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
         Command::Status {
             metrics,
             rpc,
+            watch,
+            interval,
             timeout,
+            offline,
+            data,
         } => {
-            let need_cfg = cli.config.is_some()
-                || (cli.home.is_some() && (metrics.is_none() || rpc.is_none()));
+            let interval_ms = crate::status::parse_interval_ms(&interval)?;
+            let offline_data = if offline {
+                Some(
+                    data.or_else(|| cli.home.as_ref().map(|h| h.join("data")))
+                        .ok_or_else(|| {
+                            CliErr::config("--offline requires --data <dir> or --home <dir>")
+                        })?,
+                )
+            } else {
+                None
+            };
+            let need_cfg = !offline
+                && (cli.config.is_some()
+                    || (cli.home.is_some() && (metrics.is_none() || rpc.is_none())));
             let (cfg_metrics, cfg_rpc) = if need_cfg {
                 let has_file = cli.config.is_some()
                     || cli
@@ -608,9 +810,152 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 .or(cfg_metrics)
                 .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
             let rpc = rpc.or(cfg_rpc);
-            crate::ops::run_status(crate::ops::StatusOpts {
+            crate::status::run_status(crate::status::StatusOpts {
                 metrics,
                 rpc,
+                watch,
+                interval_ms,
+                timeout_secs: timeout,
+                json: cli.json,
+                offline_data,
+            })
+        }
+        Command::Peers { metrics, timeout } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let metrics = metrics
+                .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+            let configured_peers = resolved.map(|r| r.p2p.peers).unwrap_or_default();
+            crate::inspect::run_peers(crate::inspect::PeersOpts {
+                metrics,
+                configured_peers,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Road {
+            height,
+            rpc,
+            metrics,
+            receipts,
+            timeout,
+        } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let rpc_overridden = rpc.is_some();
+            let rpc = rpc
+                .or_else(|| {
+                    resolved
+                        .as_ref()
+                        .and_then(|r| r.rpc.listen.map(|a| a.to_string()))
+                })
+                .unwrap_or_else(|| "127.0.0.1:8545".to_owned());
+            let metrics = metrics.or_else(|| {
+                if rpc_overridden {
+                    None
+                } else {
+                    resolved.and_then(|r| r.metrics.listen)
+                }
+            });
+            crate::inspect::run_road(crate::inspect::RoadOpts {
+                height,
+                rpc,
+                metrics,
+                receipts,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Tx { hash, rpc, timeout } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let rpc = rpc
+                .or_else(|| {
+                    resolved
+                        .as_ref()
+                        .and_then(|r| r.rpc.listen.map(|a| a.to_string()))
+                })
+                .unwrap_or_else(|| "127.0.0.1:8545".to_owned());
+            crate::inspect::run_tx(crate::inspect::TxOpts {
+                hash,
+                rpc,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Mempool { metrics, timeout } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let metrics = metrics
+                .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+            crate::ops_extra::run_mempool(crate::ops_extra::MempoolOpts {
+                metrics,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Metrics {
+            metrics,
+            filter,
+            diff,
+            timeout,
+        } => {
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let metrics = metrics
+                .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+            crate::ops_extra::run_metrics(crate::ops_extra::MetricsOpts {
+                metrics,
+                filter,
+                diff,
+                timeout_secs: timeout,
+                json: cli.json,
+            })
+        }
+        Command::Debug { cmd } => match cmd {
+            DebugCmd::Profile {
+                metrics,
+                seconds,
+                out,
+                timeout,
+            } => {
+                let resolved =
+                    resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+                let metrics = metrics
+                    .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                    .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+                crate::ops_extra::run_debug_profile(crate::ops_extra::DebugProfileOpts {
+                    metrics,
+                    seconds,
+                    out,
+                    timeout_secs: timeout,
+                    json: cli.json,
+                })
+            }
+        },
+        Command::Committee {
+            genesis,
+            metrics,
+            timeout,
+        } => {
+            let home_genesis = cli.home.as_ref().map(|h| h.join("genesis.json"));
+            let resolved =
+                resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+            let genesis_path = genesis
+                .or_else(|| resolved.as_ref().map(|r| r.node.genesis.clone()))
+                .or(home_genesis)
+                .ok_or_else(|| {
+                    CliErr::config(
+                        "committee requires --genesis <path>, --home <dir>, or --config <file>",
+                    )
+                })?;
+            let metrics = metrics.or_else(|| resolved.and_then(|r| r.metrics.listen));
+            crate::inspect::run_committee(crate::inspect::CommitteeOpts {
+                genesis: genesis_path,
+                metrics,
                 timeout_secs: timeout,
                 json: cli.json,
             })
@@ -625,6 +970,48 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
             cmd,
             cli.json,
         ),
+        Command::State { cmd } => match cmd {
+            StateCmd::Verify {
+                offline,
+                data,
+                store,
+                height,
+                metrics,
+                peer_metrics,
+                rpc,
+                peer_rpc,
+                timeout,
+            } => {
+                let home_data = cli.home.as_ref().map(|h| h.join("data"));
+                let resolved =
+                    resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+                let data = data
+                    .or_else(|| resolved.as_ref().and_then(|r| r.node.data.clone()))
+                    .or(home_data);
+                let metrics = metrics
+                    .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                    .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+                let rpc = rpc
+                    .or_else(|| {
+                        resolved
+                            .as_ref()
+                            .and_then(|r| r.rpc.listen.map(|a| a.to_string()))
+                    })
+                    .unwrap_or_else(|| "127.0.0.1:8545".to_owned());
+                crate::state_verify::run_state_verify(crate::state_verify::StateVerifyOpts {
+                    offline,
+                    data,
+                    store,
+                    height,
+                    metrics,
+                    peer_metrics,
+                    rpc,
+                    peer_rpc,
+                    timeout_secs: timeout,
+                    json: cli.json,
+                })
+            }
+        },
         Command::Snapshot { cmd } => run_snapshot(
             cli.home,
             cli.config,
@@ -644,8 +1031,46 @@ fn load_and_resolve(
     config_path: Option<PathBuf>,
     log_level: Option<LogLevel>,
     log_format: Option<LogFormat>,
-    mut cli_layer: ConfigFile,
+    cli_layer: ConfigFile,
 ) -> Result<ResolvedConfig, CliErr> {
+    load_and_resolve_with_store(home, config_path, log_level, log_format, cli_layer)
+        .map(|(resolved, _)| resolved)
+}
+
+fn resolve_optional_config(
+    home: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    log_level: Option<LogLevel>,
+    log_format: Option<LogFormat>,
+) -> Result<Option<ResolvedConfig>, CliErr> {
+    let has_file = config_path.is_some()
+        || home
+            .as_ref()
+            .map(|h| h.join("axion.toml").try_exists())
+            .transpose()
+            .map_err(|e| CliErr::config(e.to_string()))?
+            .unwrap_or(false);
+    if !has_file {
+        return Ok(None);
+    }
+    load_and_resolve(
+        home,
+        config_path,
+        log_level,
+        log_format,
+        ConfigFile::default(),
+    )
+    .map(Some)
+}
+
+/// Offline database commands auto-detect the store unless one was explicitly selected.
+fn load_and_resolve_with_store(
+    home: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    log_level: Option<LogLevel>,
+    log_format: Option<LogFormat>,
+    mut cli_layer: ConfigFile,
+) -> Result<(ResolvedConfig, Option<StoreBackend>), CliErr> {
     if log_level.is_some() {
         cli_layer.logging.level = log_level;
     }
@@ -669,7 +1094,13 @@ fn load_and_resolve(
         },
     };
     let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
-    config::resolve(home, file, env, cli_layer).map_err(|e| CliErr::config(e.to_string()))
+    let explicit_store = cli_layer.storage.store.is_some()
+        || env.storage.store.is_some()
+        || file.storage.store.is_some();
+    let resolved =
+        config::resolve(home, file, env, cli_layer).map_err(|e| CliErr::config(e.to_string()))?;
+    let store = explicit_store.then_some(resolved.storage.store);
+    Ok((resolved, store))
 }
 
 fn run_node(
@@ -751,6 +1182,7 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
 
     let v = ValidatorLayer {
         key: args.validator_key,
+        hot_keys: None,
         listen: args.validator_listen,
         addr: args.validator_addr,
         evm_rpc: args.evm_rpc,
@@ -785,7 +1217,7 @@ fn run_db(
     let (data, store) = if let Some(d) = data_arg {
         (d, store_arg)
     } else if config_path.is_some() || home.is_some() {
-        let resolved = load_and_resolve(
+        let (resolved, configured_store) = load_and_resolve_with_store(
             home,
             config_path,
             log_level,
@@ -796,7 +1228,7 @@ fn run_db(
             .node
             .data
             .ok_or_else(|| CliErr::config("pass --data or set [node].data / --home"))?;
-        (d, store_arg.or(Some(resolved.storage.store)))
+        (d, store_arg.or(configured_store))
     } else {
         return Err(CliErr::config(
             "pass --data <dir> (or --home / --config with [node].data)",
@@ -929,6 +1361,7 @@ fn run_key(cmd: KeyCmd, json: bool) -> Result<ExitCode, CliErr> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        KeyCmd::HotPubkey { path, scheme } => run_key_hot_pubkey(&path, scheme, json),
         KeyCmd::ImportSeid { path, out } => {
             let raw = read_bounded(&path, MAX_KEY_FILE_BYTES)?;
             let pem = import_seid_json(&raw)
@@ -954,9 +1387,6 @@ fn run_key(cmd: KeyCmd, json: bool) -> Result<ExitCode, CliErr> {
         ),
     }
 }
-
-/// Maximum key file size accepted by `axion key` subcommands (64 KiB).
-const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, CliErr> {
     let file = File::open(path).map_err(|e| CliErr::runtime(format!("{}: {e}", path.display())))?;
@@ -1057,6 +1487,34 @@ fn inspect_pem_file(path: &Path) -> Result<(KeyScheme, Vec<u8>), CliErr> {
             Ok((KeyScheme::Shake192f, key.public().to_vec()))
         }
     }
+}
+
+#[cfg(not(feature = "pq"))]
+fn run_key_hot_pubkey(_path: &Path, _scheme: PqScheme, _json: bool) -> Result<ExitCode, CliErr> {
+    Err(CliErr::pq_unsupported())
+}
+
+#[cfg(feature = "pq")]
+fn run_key_hot_pubkey(path: &Path, scheme: PqScheme, json: bool) -> Result<ExitCode, CliErr> {
+    let raw = read_bounded_utf8(path, MAX_KEY_FILE_BYTES)?;
+    let seed = pem::decode_ed25519(&raw)
+        .map_err(|e| CliErr::config(format!("{}: {e}", path.display())))?;
+    let hot = axion_p2p::hot::hot_key(scheme.to_hot_scheme(), &seed);
+    let hot_hex = hex::encode(hot.public());
+    if json {
+        let validator_hex = hex::encode(axion_crypto::ed25519_pubkey_from_seed(&seed));
+        println!(
+            "{}",
+            serde_json::json!({
+                "validator_key": validator_hex,
+                "scheme": scheme.as_str(),
+                "hot_pubkey": hot_hex,
+            })
+        );
+    } else {
+        println!("{hot_hex}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(not(feature = "pq"))]

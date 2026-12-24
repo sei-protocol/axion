@@ -194,6 +194,14 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
     let params = native.epoch;
     let validator = flags.validator.take().map(|v| validator::Options {
         key: v.key,
+        #[cfg(feature = "pq")]
+        hot_keys: v.hot_keys,
+        #[cfg(feature = "pq")]
+        pq_roots: native
+            .validators
+            .iter()
+            .filter_map(|v| v.pq_root_key)
+            .collect(),
         listen: v.listen,
         addr: v.addr,
         evm_rpc: v.evm_rpc,
@@ -521,7 +529,16 @@ async fn start_services(
     if let (Some(opts), Some(dir)) = (&validator, &flags.data) {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
-        let (node, running) = validator::start(opts, &dir, seed, epochs, chain.next, peers).await?;
+        let (node, running) = validator::start(
+            opts,
+            &dir,
+            seed,
+            epochs,
+            chain.next,
+            peers,
+            chain.network.evm.chain_id.to_string(),
+        )
+        .await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
         chain.vote_unchecked();

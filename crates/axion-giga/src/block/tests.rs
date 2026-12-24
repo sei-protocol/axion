@@ -1,7 +1,7 @@
 use super::*;
 use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::{address, hex, Signature, TxKind};
+use alloy_primitives::{address, hex, Address, Signature, TxKind};
 use axion_blockstm::{BlockStm, Interpreter};
 use axion_engine::{Engine, Sequential};
 use k256::ecdsa::SigningKey;
@@ -860,4 +860,285 @@ fn needs_the_upgrade_it_has_no_handler_for() {
     .expect("ungoverned");
     let upgraded = governed(&with_name("v9.9"));
     execute(&Sequential, &mut state, &upgraded, &tip, halted).expect("upgraded");
+}
+
+#[test]
+fn distribution_across_an_epoch_matches_on_all_engines() {
+    check_distribution(false, None);
+}
+
+#[test]
+fn distribution_tracks_fees_across_restarts_and_leaves_plain_deposits_alone() {
+    check_distribution(true, None);
+}
+
+#[test]
+fn deferred_rewards_are_claimable_on_the_settlement_road_after_restart() {
+    // Offset two settles one pool and closes the next on the same road.
+    for offset in 0..3 {
+        check_distribution(true, Some(offset));
+    }
+}
+
+#[test]
+fn deferred_settlement_checks_the_effective_epoch_before_the_first_road() {
+    let (mut network, ..) = distribution_network(true, Some(2), U256::ZERO, U256::ZERO);
+    Arc::make_mut(network.epochs.as_mut().unwrap())
+        .params
+        .epoch_length = 2;
+    for epochs in [network.epochs.take(), None] {
+        network.epochs = epochs;
+        let mut state = FlatState::new();
+        let result = execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &Tip::default(),
+            test_block(1, vec![]),
+        );
+        assert!(matches!(
+            result,
+            Err(ExecuteError::Invalid(BlockError::Internal(e))) if e.contains("settlement_offset")
+        ));
+        assert!(state.is_empty());
+    }
+}
+
+fn distribution_network(
+    track_collected_fees: bool,
+    settlement_offset: Option<u64>,
+    opening: U256,
+    reserve_deposit: U256,
+) -> (Network, Address, Address) {
+    use alloy_primitives::B256;
+    use axion_gov::{distribution, params, staking};
+
+    let operator = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
+    let dao = Address::repeat_byte(0xd0);
+    let sei = staking::POWER_REDUCTION;
+    let key = axion_crypto::ed25519_pubkey_from_seed(&[1; 32]);
+    let mut network = governed(crate::governance::RELEASE_NAMES);
+    let gov = Arc::try_unwrap(network.governance.take().unwrap()).unwrap();
+    let gov = gov
+        .with_staking(staking::Genesis {
+            params: staking::default_params(),
+            validators: vec![staking::GenesisValidator {
+                operator,
+                consensus_pubkey: B256::from(key),
+                self_delegation: sei,
+                min_self_delegation: sei,
+            }],
+        })
+        .with_distribution(distribution::Genesis {
+            track_collected_fees,
+            settlement_offset,
+            params: params::Distribution {
+                dao_address: dao,
+                withdraw_addr_enabled: true,
+            },
+            release_schedule: vec![distribution::ReleasePeriod {
+                start_time: test_block(1, vec![]).time_nanos,
+                end_time: test_block(3, vec![]).time_nanos,
+                amount: sei,
+            }],
+        });
+    network.governance = Some(Arc::new(gov));
+    network.initial_height = Some(1);
+    network.missing_account_balance = None;
+    let mut balances = vec![
+        (operator, sei * U256::from(3)),
+        (distribution::FEE_COLLECTOR, opening),
+    ];
+    if settlement_offset.is_some() {
+        balances.push((distribution::pending_escrow(), reserve_deposit));
+    }
+    network.alloc = Some(Arc::new(Alloc::from_balances(1, balances)));
+    network.epochs = Some(Arc::new(EpochParams {
+        first_road: 1,
+        params: crate::epochs::ConsensusParams {
+            epoch_length: 3,
+            ..Default::default()
+        },
+        weights: vec![(key, 1)],
+    }));
+    (network, operator, dao)
+}
+
+fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>) {
+    use axion_gov::{abi::Token, distribution, staking};
+
+    let opening = U256::from(17);
+    let deposit = 24;
+    let unrelated = opening + U256::from(deposit);
+    let reserve_deposit = U256::from(19);
+    let sei = staking::POWER_REDUCTION;
+    let (network, operator, dao) = distribution_network(
+        track_collected_fees,
+        settlement_offset,
+        opening,
+        reserve_deposit,
+    );
+    let tipped = |nonce, tip: u128, to, input| {
+        let tx = TxLegacy {
+            chain_id: Some(713_715),
+            nonce,
+            gas_price: 1_000_000_000 + tip,
+            gas_limit: 1_000_000,
+            to,
+            value: U256::ZERO,
+            input,
+        };
+        let signature = sign(&tx, 1);
+        let mut raw = Vec::new();
+        TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    };
+    // The JUMPDEST makes both reverting creations pay odd tips. Splitting
+    // each road separately would give the DAO one wei too little.
+    let revert = |nonce, tip| tipped(nonce, tip, TxKind::Create, hex!("5b60006000fd").into());
+    let first = revert(1, 1);
+    let transfer = legacy(
+        0,
+        TxKind::Call(distribution::FEE_COLLECTOR),
+        21_000,
+        deposit,
+        "",
+    );
+    let claim = gov_call(
+        "withdrawDelegationRewards(address)",
+        &[Token::Uint(operator.into_word().into())],
+    );
+    let withdraw = |height| {
+        test_block(
+            height,
+            vec![tipped(
+                height - 1,
+                2,
+                TxKind::Call(distribution::ADDRESS),
+                hex::decode(&claim).unwrap().into(),
+            )],
+        )
+    };
+    let mut blocks = vec![
+        test_block(1, vec![transfer, legacy_transfer_from(2, 0)]),
+        test_block(2, vec![first.clone(), first]),
+        test_block(3, vec![revert(2, 3)]),
+        withdraw(4),
+    ];
+    if settlement_offset.is_some() {
+        // Repeated withdrawals before and after maturity must pay zero.
+        blocks.extend((5..=9).map(withdraw));
+    } else {
+        blocks.extend([test_block(5, vec![]), test_block(6, vec![])]);
+    }
+    let run = |engine: &dyn Engine, restart: bool| {
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let mut hashes = Vec::new();
+        // The reference path splits the entire balance on the first close.
+        let retained = if track_collected_fees {
+            unrelated
+        } else {
+            U256::ZERO
+        };
+        let mut tips = unrelated - retained;
+        let mut expected_dao = U256::ZERO;
+        let mut expected_escrow = U256::ZERO;
+        let mut pending = U256::ZERO;
+        let base_fee = U256::from(1_000_000_000);
+        for block in blocks.clone() {
+            let height = block.height;
+            let settles = height > 3 && settlement_offset == Some((height - 1) % 3);
+            if restart && (height == 3 || settles) {
+                state = FlatState::from_entries(state.entries());
+            }
+            if settles {
+                assert!(!pending.is_zero());
+                expected_escrow += pending;
+                pending = U256::ZERO;
+            }
+            let before = state.balance(&operator.into_array()).unwrap();
+            let result = execute(engine, &mut state, &network, &tip, block).unwrap();
+            tip = result.tip;
+            hashes.push(tip);
+            let out = result.output;
+            let balance = |a: Address| state.balance(&a.into_array()).unwrap();
+            assert_eq!(
+                out.receipts.len(),
+                usize::from(height <= 4 || settlement_offset.is_some())
+            );
+            if height == 2 {
+                assert_eq!(
+                    result.removed[axion_ordering::Removal::Duplicate as usize],
+                    1
+                );
+            }
+            if let Some(receipt) = out.receipts.first() {
+                assert_eq!(receipt.status, !matches!(height, 2 | 3));
+                assert_eq!(receipt.gas_used, out.gas_used);
+                let gas = U256::from(receipt.gas_used);
+                let charge = gas * receipt.effective_gas_price;
+                expected_dao += gas * base_fee;
+                tips += charge - gas * base_fee;
+                match height {
+                    1 => {
+                        assert_eq!(out.rejected.len(), 1);
+                        assert_eq!(receipt.gas_used, 21_000);
+                    }
+                    2 | 3 => {
+                        assert_eq!(receipt.gas_used % 2, 1);
+                        assert_eq!(balance(operator), before - charge);
+                    }
+                    4..=9 => {
+                        // This must be an F1 withdrawal, even on the first
+                        // eligible road. An automatic payment would fail here.
+                        assert_eq!(receipt.logs.len(), 1);
+                        assert_eq!(receipt.logs[0].data, expected_escrow.to_be_bytes::<32>());
+                        assert_eq!(balance(operator), before + expected_escrow - charge);
+                        expected_escrow = U256::ZERO;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if height % 3 == 0 {
+                expected_dao += tips >> 1;
+                let mint = if height == 3 { sei } else { U256::ZERO };
+                let pool = mint + tips - (tips >> 1);
+                if settlement_offset.is_some() {
+                    assert!(pending.is_zero());
+                    pending = pool;
+                } else {
+                    expected_escrow += pool;
+                }
+                tips = U256::ZERO;
+            }
+            if settlement_offset.is_some() {
+                assert_eq!(
+                    balance(distribution::pending_escrow()),
+                    reserve_deposit + pending
+                );
+            }
+            assert_eq!(balance(dao), expected_dao);
+            assert_eq!(balance(distribution::escrow()), expected_escrow);
+            assert_eq!(balance(distribution::FEE_COLLECTOR), retained + tips);
+        }
+        hashes
+    };
+    let expected = run(&Sequential, false);
+    assert_eq!(run(&axion_engine::Evm2Sequential, true), expected);
+    let stm = BlockStm {
+        min_txs: 0,
+        min_gas: 0,
+        ..BlockStm::default()
+    };
+    assert_eq!(run(&stm, true), expected);
+    assert_eq!(
+        run(
+            &BlockStm {
+                interpreter: Interpreter::Evm2,
+                ..stm
+            },
+            true
+        ),
+        expected
+    );
 }

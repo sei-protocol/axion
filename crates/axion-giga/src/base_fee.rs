@@ -3,12 +3,12 @@
 
 use std::cmp::Ordering;
 
-use alloy_primitives::{hex, U256, U512};
+use alloy_primitives::{U256, U512};
 use axion_executor::{StateReadError, View};
 use axion_gov::params::{self, Evm};
 
 /// `COINBASE` of every road, which every fee is paid to.
-pub const FEE_COLLECTOR: [u8; 20] = hex!("27f7b8b8b5a4e71e8e9aa671f4e4031e3773303f");
+pub const FEE_COLLECTOR: [u8; 20] = axion_gov::distribution::FEE_COLLECTOR.into_array();
 
 const ONE: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 

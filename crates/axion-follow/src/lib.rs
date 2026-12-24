@@ -24,9 +24,16 @@ use tracing_subscriber::Layer as _;
 pub mod cli;
 pub mod config;
 mod db_snap;
+pub(crate) mod http;
+mod inspect;
 mod key;
 mod ops;
+mod ops_extra;
 mod startup;
+mod state_verify;
+mod status;
+#[cfg(feature = "tui")]
+mod status_tui;
 mod validator;
 
 /// Validates `RUST_LOG` (when set and non-empty) using the same `Targets` parser

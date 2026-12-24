@@ -13,7 +13,7 @@ use revm::{
     DatabaseCommit,
 };
 
-use crate::natives::{NativeState, Natives};
+use crate::natives::{BlockFees, NativeState, Natives};
 use crate::provider::{Failure, JournalState};
 use crate::{
     cache_changes, evm, AccountChange, EngineError, Env, HookError, NativeEvm, PreState, StateDb,
@@ -41,6 +41,7 @@ pub fn end_block(
     state: &dyn PreState,
     natives: &dyn Natives,
     charges: &[(Address, U256)],
+    fees: BlockFees,
 ) -> Result<Changes, EngineError> {
     hook(env, state, natives, false, |natives, state| {
         for &(payer, charge) in charges {
@@ -49,7 +50,7 @@ pub fn end_block(
                 state.add_balance(env.coinbase, paid);
             }
         }
-        natives.end_block(env, state)
+        natives.end_block(env, state, fees)
     })
 }
 

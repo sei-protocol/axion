@@ -64,7 +64,14 @@ pub fn delegate(
     from: Address,
 ) -> Result<U256, String> {
     check_delegation(block, bonded_power, params, v, amount)?;
-    let (shares, _) = st.delegation(delegator, op);
+    let (shares, found) = st.delegation(delegator, op);
+    if found {
+        st.hooks
+            .before_delegation_shares_modified(st.s.state, block.number, delegator, op)?;
+    } else {
+        st.hooks
+            .before_delegation_created(st.s.state, block.number, delegator, op)?;
+    }
     let dst = escrow_of(v.status)?;
     let from = if from.is_zero() {
         escrow_of(token_src)?
@@ -74,6 +81,8 @@ pub fn delegate(
     transfer(st.s.state, from, dst, amount)?;
     let issued = st.add_tokens_from_delegation(op, v, amount)?;
     st.set_delegation(delegator, op, shares.wrapping_add(issued));
+    st.hooks
+        .after_delegation_modified(st.s.state, block.number, delegator, op)?;
     Ok(issued)
 }
 
@@ -200,6 +209,7 @@ pub fn check_redelegation_entries(
 /// Removes `shares` of `delegator`'s delegation to `op`, and `op` itself once
 /// it is vacant, and returns the tokens they were worth.
 fn unbond(
+    block: Block,
     st: &mut StakingStore<'_>,
     delegator: Address,
     op: Address,
@@ -209,6 +219,8 @@ fn unbond(
     if !found {
         return Err(ERR_NO_DELEGATION.into());
     }
+    st.hooks
+        .before_delegation_shares_modified(st.s.state, block.number, delegator, op)?;
     let Some(remaining) = delegated.checked_sub(shares) else {
         return Err(format!("{ERR_NOT_ENOUGH_SHARES}: {delegated}"));
     };
@@ -217,6 +229,10 @@ fn unbond(
         st.remove_delegation(delegator, op);
     } else {
         st.set_delegation(delegator, op, remaining);
+        // Restart this delegation at the exchange rate before the burn,
+        // matching the order of sei-chain's unbond.
+        st.hooks
+            .after_delegation_modified(st.s.state, block.number, delegator, op)?;
     }
     let amount = st.remove_delegation_shares(op, &mut v, shares)?;
     remove_if_vacant(st, op, &v)?;
@@ -234,7 +250,7 @@ pub fn undelegate(
     shares: U256,
 ) -> Result<(U256, u64), String> {
     let v = validator(st, op, ERR_NO_VALIDATOR_FOUND)?;
-    let amount = unbond(st, delegator, op, shares)?;
+    let amount = unbond(block, st, delegator, op, shares)?;
     if v.bonded() {
         transfer(st.s.state, bonded_escrow(), not_bonded_escrow(), amount)?;
     }
@@ -271,7 +287,7 @@ pub fn redelegate(
 ) -> Result<(U256, u64), String> {
     let (src_validator, mut dst_validator) =
         check_redelegation(st, delegator, src, dst, &StagedDelegation::default())?;
-    let amount = unbond(st, delegator, src, shares)?;
+    let amount = unbond(block, st, delegator, src, shares)?;
     if amount.is_zero() {
         return Err(ERR_TINY_REDELEGATION_AMOUNT.into());
     }
@@ -376,7 +392,8 @@ pub fn remove_validator(
     st.clear_pending_commission(op);
     st.set_validator_by_pubkey(v.consensus_pubkey, Address::ZERO);
     StakingStore::validator_set().remove(&mut st.s, address_key(op));
-    st.delete_validator(op).map_err(|e| e.0)
+    st.delete_validator(op).map_err(|e| e.0)?;
+    st.hooks.after_validator_removed(st.s.state, op)
 }
 
 fn validator(st: &mut StakingStore<'_>, op: Address, missing: &str) -> Result<Validator, String> {

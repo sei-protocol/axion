@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
 
+pub use axion_state_layout::registry::DEPRECATIONS;
 use axion_state_layout::registry::{
-    ParameterWords, ADMIN, ALLOWED, DEPRECATE_NOTICE, DEPRECATIONS, DEPRECATION_SLOTS,
-    MAX_AUTH_BYTES, MAX_PROBES,
+    ParameterWords, ADMIN, ALLOWED, DEPRECATE_NOTICE, DEPRECATION_SLOTS, MAX_AUTH_BYTES, MAX_PROBES,
 };
 
 use crate::{lengths, scheme, ML_DSA_65, NO_CUTOFF, SCHEMES, SLH_DSA_SHAKE_192F};
@@ -196,7 +196,10 @@ pub fn slot(address: Address, i: u64) -> U256 {
 }
 
 fn base(address: Address) -> U256 {
-    keccak256([address.as_slice(), b"SEI_PQ_BINDING"].concat()).into()
+    let mut buf = [0u8; 34];
+    buf[..20].copy_from_slice(address.as_slice());
+    buf[20..].copy_from_slice(b"SEI_PQ_BINDING");
+    keccak256(buf).into()
 }
 
 impl Binding {

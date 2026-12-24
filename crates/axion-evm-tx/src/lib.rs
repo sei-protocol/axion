@@ -17,8 +17,26 @@ use axion_pq_auth::tx::{Authorization, Tx as PqTx};
 pub use pq::*;
 
 #[cfg(not(feature = "pq"))]
+pub const PQ_REGISTRY: Address = Address::ZERO;
+
+#[cfg(not(feature = "pq"))]
 pub fn batch_of(_: &DecodedTx) -> Option<u64> {
     None
+}
+
+#[cfg(not(feature = "pq"))]
+pub fn pq_active<E>(_: impl FnMut(U256) -> Result<U256, E>) -> Result<bool, E> {
+    Ok(false)
+}
+
+#[cfg(not(feature = "pq"))]
+pub fn live_authorization<E>(
+    _: &DecodedTx,
+    _: u64,
+    _: impl FnMut(U256, bool) -> Result<Option<U256>, E>,
+    _: impl FnMut(U256) -> Result<U256, E>,
+) -> Result<Result<(), &'static str>, E> {
+    Ok(Ok(()))
 }
 
 /// Why a raw transaction failed to decode or is invalid at every height.

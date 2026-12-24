@@ -9,12 +9,11 @@ use axion_p2p::autobahn::{
     lane_proposal_hash, Block, BlockHeader, Hash, LaneId, LaneVote, Payload, SignedBlock,
     SignedLaneVote,
 };
-use axion_p2p::ed25519;
 use axion_p2p::giga;
 use axion_p2p::hot;
 use axion_p2p::verify::{block_header_hash, lane_vote_hash, verify_block};
 
-use crate::signature;
+use crate::Signer;
 
 /// Even with a larger epoch buffer, the tip proofs for all lanes together
 /// must fit a single PQ consensus RPC.
@@ -100,8 +99,7 @@ impl Lane {
 
 pub struct Lanes {
     buffer: u64,
-    seed: [u8; 32],
-    key: [u8; 32],
+    signer: Signer,
     lanes: HashMap<[u8; 32], Lane>,
 }
 
@@ -136,8 +134,7 @@ impl Lanes {
         }
         Ok(Self {
             buffer: axion_p2p::verify::LaneLimits::default().buffer(),
-            key: ed25519::public(&seed),
-            seed,
+            signer: Signer::new(seed),
             lanes: map,
         })
     }
@@ -189,17 +186,15 @@ impl Lanes {
     ) -> Option<SignedBlock> {
         let lane = self
             .lanes
-            .get_mut(&self.key)
+            .get_mut(&self.signer.key)
             .filter(|lane| lane.id == *id)?;
         let i = usize::try_from(number.checked_sub(lane.first)?).ok()?;
         let (_, block) = lane.blocks.get_mut(i)?;
         let msg = block.msg.as_ref()?;
         block.epoch_index = Some(epoch);
-        block.sig = signature(
-            epoch,
-            &self.seed,
-            &lane_proposal_hash(msg, block.epoch_index),
-        );
+        block.sig = self
+            .signer
+            .signature(epoch, &lane_proposal_hash(msg, block.epoch_index));
         Some(block.clone())
     }
 
@@ -207,14 +202,14 @@ impl Lanes {
     /// the block's parent is known.
     pub fn has_capacity(&self) -> bool {
         self.lanes
-            .get(&self.key)
+            .get(&self.signer.key)
             .is_some_and(|l| (l.blocks.len() as u64) < self.buffer && l.parent().is_some())
     }
 
     /// Signs `payload` as the next block on this member's own lane and holds it.
     /// The caller must persist the block before sending it.
     pub fn produce(&mut self, payload: Payload, epoch: u64) -> Result<SignedBlock> {
-        let Some(lane) = self.lanes.get_mut(&self.key) else {
+        let Some(lane) = self.lanes.get_mut(&self.signer.key) else {
             return err("this validator has no lane in the committee");
         };
         if lane.blocks.len() as u64 >= self.buffer {
@@ -236,7 +231,9 @@ impl Lanes {
         };
         verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
         let epoch_index = hot::enabled().then_some(epoch);
-        let sig = signature(epoch, &self.seed, &lane_proposal_hash(&block, epoch_index));
+        let sig = self
+            .signer
+            .signature(epoch, &lane_proposal_hash(&block, epoch_index));
         let signed = SignedBlock {
             msg: Some(block),
             sig,
@@ -385,7 +382,7 @@ impl Lanes {
                 sig: if hot::enabled() {
                     None
                 } else {
-                    signature(epoch, &self.seed, &lane_vote_hash(&vote))
+                    self.signer.signature(epoch, &lane_vote_hash(&vote))
                 },
                 msg: Some(vote),
             }),
@@ -399,6 +396,7 @@ impl Lanes {
 mod tests {
     use super::*;
     use axion_p2p::autobahn::{PublicKey, Timestamp};
+    use axion_p2p::ed25519;
     use axion_p2p::verify::TAG;
 
     fn id(seed: &[u8; 32]) -> LaneId {
@@ -461,14 +459,12 @@ mod tests {
 
         let header = blocks[2].msg.as_ref().unwrap().header.as_ref().unwrap();
         let vote = peer.vote(header, 0).lane_vote.unwrap();
-        let sig: [u8; 64] = vote.sig.unwrap().sig.unwrap().try_into().unwrap();
+        let signature = vote.sig.unwrap();
+        let voter = ed25519::public(&b);
+        assert_eq!(signature.key.unwrap().ed25519.unwrap(), voter);
+        let sig: [u8; 64] = signature.sig.unwrap().try_into().unwrap();
         let hash = lane_vote_hash(vote.msg.as_ref().unwrap());
-        assert!(ed25519::verify(
-            &ed25519::public(&b),
-            Some(TAG),
-            &hash,
-            &sig
-        ));
+        assert!(ed25519::verify(&voter, Some(TAG), &hash, &sig));
     }
 
     #[test]

@@ -66,6 +66,13 @@ enum Signing {
 }
 
 impl Key {
+    /// Load the full SLH-DSA-SHAKE-192f private key carried in a PKCS#8 file.
+    pub fn from_shake192f_bytes(secret: &[u8; 96]) -> Result<Self, &'static str> {
+        axion_slh::Signer::from_bytes(secret)
+            .map(|key| Self(Signing::Slh(key)))
+            .ok_or("invalid SLH-DSA-SHAKE-192f secret key")
+    }
+
     pub fn from_seed(scheme: Scheme, seed: &[u8; 32]) -> Self {
         let algorithm = match scheme {
             Scheme::MlDsa44 => &ML_DSA_44_SIGNING,
@@ -110,10 +117,15 @@ impl Key {
     }
 
     pub fn sign_consensus(&self, msg: &[u8]) -> Vec<u8> {
+        self.sign_with_context(account::CONTEXT, msg)
+    }
+
+    /// Pure ML-DSA / SLH-DSA signature over `msg` using FIPS 204/205 context `ctx`.
+    pub fn sign_with_context(&self, ctx: &[u8], msg: &[u8]) -> Vec<u8> {
         match &self.0 {
-            Signing::Ml(_, _, key) => key.sign(msg),
+            Signing::Ml(_, _, key) => key.sign_with_context(ctx, msg),
             Signing::Slh(key) => key
-                .sign_with_context(msg, account::CONTEXT)
+                .sign_with_context(msg, ctx)
                 .expect("the context is under 256 bytes"),
         }
     }
@@ -172,6 +184,11 @@ impl Public {
                 .is_ok_and(|sig| key.try_verify_with_context(&message, &[], &sig).is_ok()),
         }
     }
+    /// Verifies a pure ML-DSA / SLH-DSA signature over `msg` under FIPS 204/205
+    /// context `ctx`.
+    pub fn verify_with_context(&self, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        account::verify_with_context(self.scheme as u8, &self.bytes, ctx, msg, sig)
+    }
 }
 
 impl std::fmt::Debug for Public {
@@ -183,6 +200,22 @@ impl std::fmt::Debug for Public {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_an_independent_shake192f_key() {
+        let sk = slh_dsa::SigningKey::<slh_dsa::Shake192f>::slh_keygen_internal(
+            &[1; 24], &[2; 24], &[3; 24],
+        );
+        let mut secret: [u8; 96] = sk.to_bytes().into();
+        let key = Key::from_shake192f_bytes(&secret).unwrap();
+        assert_eq!(key.public(), secret[48..]);
+        let public = Public::new(Scheme::Shake192f, &key.public()).unwrap();
+        let sig = key.sign_consensus(b"vote");
+        assert!(public.verify_with_context(account::CONTEXT, b"vote", &sig));
+
+        secret[95] ^= 1;
+        assert!(Key::from_shake192f_bytes(&secret).is_err());
+    }
 
     #[test]
     fn signs_under_a_tag_at_the_exact_lengths() {

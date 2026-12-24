@@ -324,8 +324,8 @@ impl Mux {
         let result = async {
             self.handshake(&mut reader, &mut writer).await?;
             tokio::try_join!(
-                self.run_recv(&mut reader),
-                self.run_recv(&mut bulk_reader),
+                self.run_recv_some(&mut reader, |kind| !is_bulk(Some(kind))),
+                self.run_recv_some(&mut bulk_reader, |kind| is_bulk(Some(kind))),
                 self.run_send_some(&mut writer, |kind| !is_bulk(kind)),
                 self.run_send_some(&mut bulk_writer, is_bulk),
             )
@@ -361,9 +361,10 @@ impl Mux {
         let result = async {
             self.handshake(&mut reader, &mut writer).await?;
             tokio::try_join!(
-                self.run_recv(&mut reader),
-                self.run_recv(&mut bulk_reader),
-                self.run_recv(&mut sync_reader),
+                self.run_recv_some(&mut reader, |kind| !is_bulk(Some(kind))
+                    && !is_sync(Some(kind))),
+                self.run_recv_some(&mut bulk_reader, |kind| is_bulk(Some(kind))),
+                self.run_recv_some(&mut sync_reader, |kind| is_sync(Some(kind))),
                 self.run_send_some(&mut writer, |kind| !is_bulk(kind) && !is_sync(kind)),
                 self.run_send_some(&mut bulk_writer, is_bulk),
                 self.run_send_some(&mut sync_writer, is_sync),
@@ -437,6 +438,14 @@ impl Mux {
     }
 
     async fn run_recv<R: AsyncRead + Unpin>(&self, reader: &mut Reader<R>) -> Result<()> {
+        self.run_recv_some(reader, |_| true).await
+    }
+
+    async fn run_recv_some<R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut Reader<R>,
+        allowed: impl Fn(Kind) -> bool,
+    ) -> Result<()> {
         loop {
             let mut size = [0];
             reader.read_exact(&mut size).await?;
@@ -445,7 +454,7 @@ impl Mux {
             let h = Header::decode(raw.as_slice()).map_err(invalid)?;
             let id = h.id ^ 1;
             let payload_size = h.payload_size.unwrap_or(0);
-            self.recv_header(id, &h, payload_size)?;
+            self.recv_header(id, &h, payload_size, &allowed)?;
             if payload_size > 0 {
                 let mut payload = vec![0; payload_size as usize];
                 reader.read_exact(&mut payload).await?;
@@ -477,13 +486,22 @@ impl Mux {
     }
 
     /// Applies a frame's OPEN and RESIZE parts and checks its payload fits.
-    fn recv_header(&self, id: u64, h: &Header, payload_size: u64) -> Result<()> {
+    fn recv_header(
+        &self,
+        id: u64,
+        h: &Header,
+        payload_size: u64,
+        allowed: &impl Fn(Kind) -> bool,
+    ) -> Result<()> {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let kind = h.kind.unwrap_or_default();
         if !inner.streams.contains_key(&id) {
             if is_connect(id) || h.kind.is_none() || inner.draining.contains_key(&id) {
                 return Err(invalid(format!("frame for unknown stream {id}")));
+            }
+            if !allowed(kind) {
+                return Err(invalid(format!("stream kind {kind} on wrong plane")));
             }
             let left = inner
                 .accepts_left
@@ -500,6 +518,9 @@ impl Mux {
             );
         }
         let s = inner.streams.get_mut(&id).unwrap();
+        if !allowed(s.kind) {
+            return Err(invalid(format!("stream kind {} on wrong plane", s.kind)));
+        }
         if h.kind.is_some() && s.kind != kind {
             return Err(invalid("stream kind mismatch"));
         }
@@ -1084,8 +1105,64 @@ mod tests {
             kind: Some(7),
             ..Default::default()
         };
-        assert!(client.recv_header(c.id, &open, 0).is_err());
+        assert!(client.recv_header(c.id, &open, 0, &|_| true).is_err());
         assert_eq!(c.recv().await.unwrap(), b"unread");
+    }
+
+    #[test]
+    fn recv_header_rejects_stream_kind_on_wrong_plane() {
+        let mux = Mux::new(Config {
+            frame_size: 1024,
+            kinds: BTreeMap::from([
+                (
+                    1,
+                    KindConfig {
+                        max_connects: 1,
+                        max_accepts: 1,
+                    },
+                ),
+                (
+                    9,
+                    KindConfig {
+                        max_connects: 2,
+                        max_accepts: 2,
+                    },
+                ),
+            ]),
+        });
+        mux.lock().accepts_left.insert(1, 1);
+        mux.lock().accepts_left.insert(9, 2);
+
+        let bulk_open = Header {
+            id: 0,
+            kind: Some(1),
+            max_msg_size: Some(1024),
+            ..Default::default()
+        };
+        // Control plane rejects Bulk kind 1.
+        assert!(mux
+            .recv_header(1, &bulk_open, 0, &|k| !crate::giga::BULK_KINDS.contains(&k)
+                && !crate::giga::SYNC_KINDS.contains(&k))
+            .is_err());
+
+        let sync9_open = Header {
+            id: 2,
+            kind: Some(9),
+            max_msg_size: Some(1024),
+            ..Default::default()
+        };
+        // Control and Bulk reject Sync kind 9; Sync accepts it.
+        assert!(mux
+            .recv_header(3, &sync9_open, 0, &|k| !crate::giga::BULK_KINDS
+                .contains(&k)
+                && !crate::giga::SYNC_KINDS.contains(&k))
+            .is_err());
+        assert!(mux
+            .recv_header(3, &sync9_open, 0, &|k| crate::giga::BULK_KINDS.contains(&k))
+            .is_err());
+        assert!(mux
+            .recv_header(3, &sync9_open, 0, &|k| crate::giga::SYNC_KINDS.contains(&k))
+            .is_ok());
     }
 
     #[test]

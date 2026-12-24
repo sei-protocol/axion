@@ -897,14 +897,20 @@ impl Metrics {
     }
 }
 
+/// The process name can end in a partial UTF-8 character. Decode only the
+/// numeric field we need from /proc/self/status.
+fn status_field(status: &[u8], name: &[u8]) -> Option<u64> {
+    let value = status
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(name))?;
+    let text = std::str::from_utf8(value).ok()?;
+    text.split_whitespace().next()?.parse().ok()
+}
+
 /// The process's threads, resident memory and open files, as far as `/proc`
 /// says, read at scrape time.
 fn process() -> Vec<(&'static str, &'static str, u64)> {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let field = |name: &str| {
-        let line = status.lines().find_map(|l| l.strip_prefix(name))?;
-        line.split_whitespace().next()?.parse::<u64>().ok()
-    };
+    let status = std::fs::read("/proc/self/status").unwrap_or_default();
     let limits = std::fs::read_to_string("/proc/self/limits").unwrap_or_default();
     let max_fds = limits
         .lines()
@@ -913,11 +919,15 @@ fn process() -> Vec<(&'static str, &'static str, u64)> {
     // Reading the directory holds one more open, which isn't counted.
     let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count().saturating_sub(1) as u64);
     [
-        ("threads", "Threads in the process.", field("Threads:")),
+        (
+            "threads",
+            "Threads in the process.",
+            status_field(&status, b"Threads:"),
+        ),
         (
             "resident_bytes",
             "Memory the process holds resident.",
-            field("VmRSS:").map(|kib| kib << 10),
+            status_field(&status, b"VmRSS:").map(|kib| kib << 10),
         ),
         ("open_fds", "Files the process holds open.", fds.ok()),
         (
@@ -1539,7 +1549,7 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
          # TYPE axion_validator_peer_quiet_seconds gauge\n",
     );
     for (key, h) in heard {
-        let peer: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let peer = hex::encode(key);
         for (kind, n) in KINDS.iter().zip(h.messages) {
             messages += &format!(
                 "axion_validator_peer_messages_total{{peer=\"{peer}\",kind=\"{kind}\"}} {n}\n"
@@ -2140,6 +2150,14 @@ mod tests {
         ] {
             assert!(rendered.contains(row), "{row}");
         }
+    }
+
+    #[test]
+    fn reads_process_fields_with_a_truncated_name() {
+        let status = b"Name:\taxion-12345678\xc3\nVmRSS:\t  4096 kB\nThreads:\t12\n";
+        assert_eq!(status_field(status, b"Threads:"), Some(12));
+        assert_eq!(status_field(status, b"VmRSS:"), Some(4096));
+        assert_eq!(status_field(b"Threads:\tbad\n", b"Threads:"), None);
     }
 
     #[test]

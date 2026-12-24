@@ -202,6 +202,65 @@ fn records_queued_roads_in_one_write_and_serves_them_meanwhile() {
 }
 
 #[test]
+fn resuming_requires_the_same_fee_accounting() {
+    use axion_gov::{distribution, params, Governance};
+
+    let committee = Committee::new(vec![Member {
+        key: [1; 32],
+        joined: 0,
+        weight: 1,
+    }])
+    .unwrap();
+    let network = Network::giga_testnet_0(30_000_000);
+    let legacy = fingerprint(&committee, 1, &network);
+    let followed = |d: &distribution::Genesis| {
+        let mut network = network.clone();
+        let gov = Governance::new(Default::default(), Default::default(), Default::default())
+            .with_distribution(d.clone());
+        network.governance = Some(Arc::new(gov));
+        fingerprint(&committee, 1, &network)
+    };
+    let mut d = distribution::Genesis {
+        track_collected_fees: false,
+        settlement_offset: None,
+        params: params::Distribution {
+            dao_address: Address::repeat_byte(7),
+            withdraw_addr_enabled: true,
+        },
+        release_schedule: vec![distribution::ReleasePeriod {
+            start_time: 1,
+            end_time: 3,
+            amount: U256::from(100),
+        }],
+    };
+    assert_eq!(followed(&d), legacy);
+    d.track_collected_fees = true;
+    let tracked = followed(&d);
+    let dir = tempfile::tempdir().unwrap();
+    let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
+    store.check_committee(&tracked, true).unwrap();
+    drop(store);
+
+    let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
+    store.check_committee(&followed(&d), false).unwrap();
+    assert!(store.check_committee(&legacy, false).is_err());
+    let mut deferred = d.clone();
+    deferred.settlement_offset = Some(0);
+    let first = followed(&deferred);
+    assert!(store.check_committee(&first, false).is_err());
+    deferred.settlement_offset = Some(1);
+    assert_ne!(followed(&deferred), first);
+    let mut changed = d.clone();
+    changed.params.dao_address = Address::repeat_byte(8);
+    assert_ne!(followed(&changed), tracked);
+    let mut changed = d.clone();
+    changed.params.withdraw_addr_enabled = false;
+    assert_ne!(followed(&changed), tracked);
+    d.release_schedule[0].amount += U256::ONE;
+    assert_ne!(followed(&d), tracked);
+}
+
+#[test]
 fn keeps_the_committee_its_state_followed() {
     let dir = env::temp_dir().join(format!("axion-follow-committee-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();

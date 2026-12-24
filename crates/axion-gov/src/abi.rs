@@ -37,6 +37,13 @@ pub fn word_at(output: &[u8], at: usize) -> Result<usize, String> {
 /// The `string` or `bytes` whose offset is the word at `at` of `output`, as
 /// go-ethereum's `lengthPrefixPointsTo` finds it.
 pub fn length_prefixed(output: &[u8], at: usize) -> Result<Vec<u8>, String> {
+    let (start, length) = length_prefix(output, at)?;
+    Ok(output[start..start + length].to_vec())
+}
+
+/// The payload start and length from a dynamic ABI argument. For arrays the
+/// length counts elements, so the caller also checks the encoded byte size.
+pub(crate) fn length_prefix(output: &[u8], at: usize) -> Result<(usize, usize), String> {
     let len = U512::from(output.len());
     let offset_end = U512::from(U256::from_be_slice(&output[at..at + 32])) + U512::from(32);
     if offset_end > len {
@@ -58,7 +65,7 @@ pub fn length_prefixed(output: &[u8], at: usize) -> Result<Vec<u8>, String> {
             "abi: cannot marshal in to go type: length insufficient {len} require {total}"
         ));
     }
-    Ok(output[start..total.to::<usize>()].to_vec())
+    Ok((start, length.to::<usize>()))
 }
 
 /// The dynamic tuple whose offset is the word at `at` of `output`, as

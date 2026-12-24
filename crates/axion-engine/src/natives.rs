@@ -65,6 +65,17 @@ pub trait NativeState {
     fn revert_to(&mut self, snapshot: usize);
 }
 
+/// Final charges for one executed block, including charged reverts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockFees {
+    /// Cumulative receipt gas after refunds. The base charge is this times
+    /// the block's base fee.
+    pub gas_used: u64,
+    /// Collected tips in wei. Absent when the network does not request the
+    /// sum, and zero on an empty block when it does.
+    pub tips: Option<U256>,
+}
+
 /// The native contracts of a network, and what they run around each block.
 pub trait Natives: Sync {
     /// The addresses, in ascending order.
@@ -86,8 +97,17 @@ pub trait Natives: Sync {
     fn begin_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {
         Ok(())
     }
+    /// Whether to total the block's tips for the end-block hook.
+    fn needs_tip_total(&self) -> bool {
+        false
+    }
     /// Runs after the block's transactions, free of gas.
-    fn end_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {
+    fn end_block(
+        &self,
+        _env: &Env,
+        _state: &mut dyn NativeState,
+        _fees: BlockFees,
+    ) -> Result<(), HookError> {
         Ok(())
     }
 }

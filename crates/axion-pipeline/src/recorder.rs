@@ -212,7 +212,21 @@ impl Recorder {
     /// road stays queued until its transactions are indexed, so the history
     /// finds every transaction this does not.
     pub fn tx(&self, hash: &[u8; 32]) -> Option<(Arc<Road>, usize)> {
-        self.find(|road| road.receipts.iter().position(|r| r.tx_hash == *hash))
+        self.tx_except(hash, None)
+    }
+
+    /// Skip the exact road the caller already scanned, even if it is still queued.
+    pub(super) fn tx_except(
+        &self,
+        hash: &[u8; 32],
+        scanned: Option<&Road>,
+    ) -> Option<(Arc<Road>, usize)> {
+        self.find(|road| {
+            if scanned.is_some_and(|head| std::ptr::eq(head, road)) {
+                return None;
+            }
+            road.receipts.iter().position(|r| r.tx_hash == *hash)
+        })
     }
 
     fn find<T>(&self, matches: impl Fn(&Road) -> Option<T>) -> Option<(Arc<Road>, T)> {
@@ -651,10 +665,33 @@ mod tests {
         recorder.push(road.clone(), 0).unwrap();
         let by_number = recorder.road(1).unwrap();
         let by_hash = recorder.road_by_hash(&road.hash).unwrap();
-        let (by_tx, _) = recorder.tx(&road.receipts[0].tx_hash).unwrap();
+        let hash = &road.receipts[0].tx_hash;
+        let (by_tx, _) = recorder.tx(hash).unwrap();
+        assert!(recorder.tx_except(hash, Some(&road)).is_none());
+        let copy = (*road).clone();
+        assert!(recorder.tx_except(hash, Some(&copy)).is_some());
         for served in [by_number, by_hash, by_tx] {
             assert!(Arc::ptr_eq(&served, &road));
         }
+    }
+
+    #[test]
+    fn finds_an_older_transaction_after_skipping_the_head() {
+        use axion_storage::history::tests::road;
+
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let _let_go = LetGo(history);
+        let older = Arc::new(road(1));
+        let head = Arc::new(road(2));
+        recorder.push(older.clone(), 0).unwrap();
+        recorder.push(head.clone(), 0).unwrap();
+
+        let hash = older.receipts[1].tx_hash;
+        assert!(head.receipts.iter().all(|r| r.tx_hash != hash));
+        let (found, index) = recorder.tx_except(&hash, Some(&head)).unwrap();
+        assert!(Arc::ptr_eq(&found, &older));
+        assert_eq!(index, 1);
     }
 
     /// A writer that ends while a road is being indexed still lets the

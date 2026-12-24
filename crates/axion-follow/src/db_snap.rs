@@ -282,7 +282,7 @@ fn parse_hash32(s: &str) -> Result<[u8; 32], CliErr> {
         .map_err(|_| CliErr::config("app_hash must be 32 bytes (64 hex chars)"))
 }
 
-fn resolve_existing_backend(
+pub(crate) fn resolve_existing_backend(
     data: &Path,
     explicit: Option<StoreBackend>,
 ) -> Result<(Backend, &'static str), CliErr> {

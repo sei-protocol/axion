@@ -412,6 +412,8 @@ pub struct StorageLayer {
 #[serde(default, deny_unknown_fields)]
 pub struct ValidatorLayer {
     pub key: Option<PathBuf>,
+    /// Locally held PKCS#8 signing keys by PQ scheme.
+    pub hot_keys: Option<BTreeMap<String, PathBuf>>,
     pub listen: Option<String>,
     pub addr: Option<String>,
     pub evm_rpc: Option<String>,
@@ -424,10 +426,7 @@ pub struct ValidatorLayer {
 
 impl ValidatorLayer {
     fn is_empty(&self) -> bool {
-        self.key.is_none()
-            && self.listen.is_none()
-            && self.addr.is_none()
-            && self.evm_rpc.is_none()
+        !self.has_identity_fields()
             && self.tick_ms.is_none()
             && self.mempool_txs.is_none()
             && self.served_mib.is_none()
@@ -436,7 +435,11 @@ impl ValidatorLayer {
     }
 
     fn has_identity_fields(&self) -> bool {
-        self.key.is_some() || self.listen.is_some() || self.addr.is_some() || self.evm_rpc.is_some()
+        self.key.is_some()
+            || self.hot_keys.is_some()
+            || self.listen.is_some()
+            || self.addr.is_some()
+            || self.evm_rpc.is_some()
     }
 }
 
@@ -548,6 +551,9 @@ impl ConfigFile {
         if let Some(ov) = overlay.validator {
             let v = self.validator.get_or_insert_with(ValidatorLayer::default);
             take!(v.key, ov.key);
+            if let Some(keys) = ov.hot_keys {
+                v.hot_keys.get_or_insert_default().extend(keys);
+            }
             take!(v.listen, ov.listen);
             take!(v.addr, ov.addr);
             take!(v.evm_rpc, ov.evm_rpc);
@@ -657,6 +663,7 @@ impl ConfigFile {
 
         let v = ValidatorLayer {
             key: get("AXION_VALIDATOR_KEY").map(PathBuf::from),
+            hot_keys: None,
             listen: get("AXION_VALIDATOR_LISTEN"),
             addr: get("AXION_VALIDATOR_ADDR"),
             evm_rpc: get("AXION_EVM_RPC"),
@@ -779,6 +786,8 @@ impl StorageConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValidatorConfig {
     pub key: PathBuf,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hot_keys: BTreeMap<String, PathBuf>,
     pub listen: String,
     pub addr: String,
     pub evm_rpc: String,
@@ -1085,6 +1094,25 @@ fn resolve_validator(
     let Some(v) = layer else {
         return Ok(None);
     };
+    #[cfg(not(feature = "pq"))]
+    if v.hot_keys.is_some() {
+        return Err(ConfigError::PqUnsupported);
+    }
+    #[cfg(feature = "pq")]
+    if let Some(keys) = &v.hot_keys {
+        for (name, path) in keys {
+            if axion_pq::hot::Scheme::parse(name).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "unknown validator.hot_keys scheme {name:?}"
+                )));
+            }
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "validator.hot_keys.{name} requires a PEM path"
+                )));
+            }
+        }
+    }
     let tick_ms = require_positive_u64(
         "validator.tick_ms",
         v.tick_ms.unwrap_or(validator::TICK.as_millis() as u64),
@@ -1125,6 +1153,7 @@ fn resolve_validator(
     }
     Ok(Some(ValidatorConfig {
         key,
+        hot_keys: v.hot_keys.unwrap_or_default(),
         listen,
         addr,
         evm_rpc,
@@ -1305,6 +1334,7 @@ mempool_txs = 120000
         assert_eq!(cfg.storage.history, HistorySpec::Roads(VALIDATOR_HISTORY));
         assert!(!cfg.storage.prune_history);
         let v = cfg.validator.unwrap();
+        assert!(v.hot_keys.is_empty());
         assert_eq!(v.tick_ms, 10);
         assert_eq!(v.mempool_txs, 120_000);
         assert_eq!(v.served_mib, validator::SERVED_MIB);
@@ -1409,28 +1439,69 @@ format = "text"
     }
 
     #[test]
+    fn validator_hot_keys_follow_the_pq_feature_gate() {
+        let file = ConfigFile::parse_toml(&format!(
+            "{}\n[validator.hot_keys]\nmldsa65 = '/keys/hot.pem'",
+            validator_toml()
+        ))
+        .unwrap();
+        let overlay = ConfigFile::parse_toml("[validator]\ntick_ms = 20").unwrap();
+        let result = resolve(None, file, overlay, ConfigFile::default());
+        #[cfg(not(feature = "pq"))]
+        assert!(matches!(result, Err(ConfigError::PqUnsupported)));
+        #[cfg(feature = "pq")]
+        {
+            let v = result.unwrap().validator.unwrap();
+            assert_eq!(v.tick_ms, 20);
+            assert_eq!(v.hot_keys["mldsa65"], Path::new("/keys/hot.pem"));
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn rejects_invalid_or_unattached_validator_hot_keys() {
+        for entry in ["mldsa66 = '/key.pem'", "shake192f = ''"] {
+            let raw = format!("{}\n[validator.hot_keys]\n{entry}", validator_toml());
+            let file = ConfigFile::parse_toml(&raw).unwrap();
+            let err =
+                resolve(None, file, ConfigFile::default(), ConfigFile::default()).unwrap_err();
+            assert!(err.to_string().contains("validator.hot_keys"), "{err}");
+        }
+        let file = ConfigFile::parse_toml("[validator.hot_keys]\nmldsa44 = '/key.pem'").unwrap();
+        assert!(resolve(
+            Some("/h".into()),
+            file,
+            ConfigFile::default(),
+            ConfigFile::default()
+        )
+        .is_err());
+    }
+
+    #[test]
     fn pq_section_behavior_matches_feature_gate() {
         let pubkey_hex = "ab".repeat(32);
         #[cfg(feature = "pq")]
-        let cert_hex = {
-            let scheme = axion_pq::hot::Scheme::MlDsa44;
-            let cert = axion_p2p::hot::Cert {
-                scheme,
-                serial: 1,
-                hot: vec![0x11; scheme.public_len()],
-                sig: vec![0x22; axion_pq::root::SIGNATURE_LEN],
-            };
-            hex::encode(cert.encode())
+        let [primary, backup] = {
+            use axion_pq::hot::Scheme;
+            [Scheme::MlDsa44, Scheme::Shake192f].map(|scheme| {
+                let cert = axion_p2p::hot::Cert {
+                    scheme,
+                    serial: 1,
+                    hot: vec![0x11; scheme.public_len()],
+                    sig: vec![0x22; axion_pq::root::SIGNATURE_LEN],
+                };
+                hex::encode(cert.encode())
+            })
         };
         #[cfg(not(feature = "pq"))]
-        let cert_hex = "deadbeef".to_owned();
+        let [primary, backup] = ["deadbeef", "cafef00d"];
 
         let raw = format!(
             r#"
 [pq]
 slh_sign_threads = 0
 [pq.hot_certs]
-"{pubkey_hex}" = ["{cert_hex}"]
+"{pubkey_hex}" = ["{primary}", "{backup}"]
 "#
         );
         let file = ConfigFile::parse_toml(&raw).unwrap();
@@ -1451,7 +1522,7 @@ slh_sign_threads = 0
             let cfg = res.unwrap();
             let pq = cfg.pq.unwrap();
             assert_eq!(pq.slh_sign_threads, Some(0));
-            assert_eq!(pq.hot_certs[&pubkey_hex], vec![cert_hex]);
+            assert_eq!(pq.hot_certs[&pubkey_hex], [primary, backup]);
 
             // Malformed hot-key certificate hex must fail validation, not be dropped silently.
             let bad = ConfigFile::parse_toml(&format!(

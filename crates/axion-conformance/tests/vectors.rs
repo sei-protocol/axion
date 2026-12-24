@@ -2,8 +2,8 @@ use alloy_primitives::{keccak256, Address, B256, U256};
 use axion_conformance::{evm_only_input, fixed_hex, hex_value};
 use axion_crypto::{evm_address, public_keys};
 use axion_engine::{
-    Engine, Env, Evm2Sequential, HookError, NativeCall, NativeOutcome, NativeState, Natives,
-    NoNatives, Sequential,
+    BlockFees, Engine, Env, Evm2Sequential, HookError, NativeCall, NativeOutcome, NativeState,
+    Natives, NoNatives, Sequential,
 };
 use axion_executor::{execute_block_over, ChainSpec, FlatState, Log, SpecId};
 use axion_giga::apphash::{
@@ -1765,7 +1765,12 @@ impl Natives for StakingOnly {
         }
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+    fn end_block(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        _: BlockFees,
+    ) -> Result<(), HookError> {
         let block = staking::Block {
             number: env.number,
             now: env.time_nanos,

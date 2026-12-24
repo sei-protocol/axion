@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, error::Error, fmt};
 
 use alloy_primitives::{keccak256, Address, Bytes, U256};
 use axion_engine::{
-    Env, HookError, NativeCall, NativeOutcome, NativeState, Natives, HISTORY_STORAGE_ADDRESS,
-    HISTORY_STORAGE_CODE,
+    BlockFees, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives,
+    HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE,
 };
 
 /// Why an `evm_alloc` could not be validated.
@@ -203,8 +203,17 @@ impl Natives for Genesis<'_> {
         self.natives.begin_block(env, state)
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.natives.end_block(env, state)
+    fn needs_tip_total(&self) -> bool {
+        self.natives.needs_tip_total()
+    }
+
+    fn end_block(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        fees: BlockFees,
+    ) -> Result<(), HookError> {
+        self.natives.end_block(env, state, fees)
     }
 }
 

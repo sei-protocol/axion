@@ -23,11 +23,140 @@ Key subcommands:
 - `axion dev` — run a single-node devnet without consensus.
 - `axion config show|validate` — inspect or validate effective configuration.
 - `axion genesis validate|hash` — validate or hash a native `genesis.json`.
-- `axion key gen|show|pubkey|import-seid|cert` — manage PKCS#8 PEM keys (and PQ hot-key certs when built with `--features pq`).
+- `axion key gen|show|pubkey|hot-pubkey|import-seid|cert` — manage PKCS#8 PEM keys (and PQ hot-key certs when built with `--features pq`).
 - `axion db inspect|prune` — inspect tip/history/disk usage or prune offline history.
 - `axion snapshot inspect|restore|import` — inspect chapter 04 state-sync manifests, restore snapshots, or import FlatKV dumps.
 - `axion status` — probe `/healthz`, `/readyz`, `/metrics`, and optional JSON-RPC.
 - `axion completions <shell>` and `axion man --out-dir <dir>` — generate shell completions and man pages.
+
+## Staking rewards at genesis
+
+On a new Giga chain with `evm_governance` and `evm_staking`, add
+`evm_distribution` to the top level of `genesis.json` to enable the
+distribution precompile at `0x1007`. Omit the field to leave distribution
+disabled. Adding it changes the genesis hash. This setting cannot migrate a
+running staking chain or initialise rewards through a governance proposal.
+
+The following fragment releases one SEI over a day. Replace the example DAO
+address and dates with the network's values.
+
+```json
+{
+  "evm_distribution": {
+    "dao_address": "0x00000000000000000000000000000000000da0da",
+    "withdraw_addr_enabled": true,
+    "token_release_schedule": [
+      {
+        "start_time": "2027-01-01T00:00:00Z",
+        "end_time": "2027-01-02T00:00:00Z",
+        "amount": "0xde0b6b3a7640000"
+      }
+    ]
+  }
+}
+```
+
+Use a nonzero DAO address distinct from the fee collector and all protocol
+escrows, both at genesis and in governance updates. Immediate settlement
+checks only for zero. Deferred settlement also rejects the collector and
+protocol escrows. Choosing an escrow mixes DAO funds with the balance
+backing outstanding claims.
+
+If the DAO is the fee collector, default accounting includes retained base
+fees in the next tip split. With immediate tracked settlement, base fees,
+the DAO tip share and allocation dust stay in the collector outside the tip
+counter. Later settlements cannot recover those funds, even after governance
+corrects the DAO address.
+
+Delegators may set a withdrawal address by default. Omit the schedule for
+fee-only rewards. A schedule holds at most 64 ordered, non-overlapping
+periods with RFC 3339 timestamps and hex amounts in wei.
+Periods that ended before the first block are skipped. A period already in
+progress releases its full amount over the remaining time.
+
+Leave room for fees when sizing releases. One epoch close can cross several
+periods. With immediate settlement their combined mint plus the epoch tips
+must fit in 256 bits. With deferred settlement the mint plus the reward
+share of tips must fit. Every recipient must have room for its credit.
+The mint cursor rolls back on failure, so retrying the same block cannot
+resolve an overflow.
+
+Each block credits base fees to the DAO fixed for the epoch. Governance
+changes to the address take effect for the following epoch. The collector
+remains the block coinbase. Neither crediting the DAO nor distributing
+rewards calls the recipient's code.
+
+### Fee accounting
+
+The optional `evm_distribution.track_collected_fees` boolean selects how
+Axion measures tips. Choose it at genesis. Changing it changes the genesis
+hash and is incompatible with stores and distribution snapshots from the
+other mode.
+
+- **Omitted or false** preserves sei-chain behaviour. At epoch close the
+  entire collector balance after base fees counts as tips, including direct
+  transfers. Use this setting for networks shared with sei-chain.
+- **True** enables Axion's receipt-based accounting. Each executed
+  transaction contributes its final gas used after refunds times the
+  difference between its effective gas price and the block base fee.
+  Charged reverts count. Refusals and discarded duplicates contribute
+  nothing. Direct transfers and the opening collector balance remain in
+  the collector, outside the split.
+
+At epoch close, the DAO receives half of the aggregate tips rounded down.
+For example, 41 one-wei tips give the DAO 20 wei and leave 21 wei for
+rewards. The scheduled release joins the reward share once. Unless a
+settlement offset is set, both modes allocate by bonded voting power at
+this close, before pending staking changes. Rounding dust goes to the DAO.
+
+**Tracked mode halts the node on a settlement error.** Insufficient
+collector funds or a missing reward record for even one bonded validator
+will stop execution. The balances, reward records and mint cursor roll
+back together so two epochs cannot share a pool. Restarting from the same
+state repeats the failure. A fault in committed state requires a coordinated
+fix before the chain can advance.
+
+### Deferred rewards
+
+An Axion-only genesis can set `evm_distribution.settlement_offset` together
+with `track_collected_fees` set to `true`. The offset must be an integer
+from zero through `epoch.epoch_length - 1`. Omit it for immediate settlement.
+Zero selects the first road of the **next** epoch. Changing the offset
+changes the genesis hash and invalidates stores and snapshots from the old
+configuration.
+
+Each epoch starts with a snapshot of the bonded operators, exact stake in
+wei, total delegation shares and commission rates. Epoch zero uses the
+genesis validators because staking installs its first bonded set at the
+end of the first road.
+All validators receive full participation credit in this mode. There is
+no evidence scoring yet.
+
+At close, the DAO receives its tip share. The remaining tips and scheduled
+release go to a separate pending escrow. Direct deposits do not increase
+the pool. For a closing road
+numbered 999 and an offset of 4, settlement runs before the transactions
+of road 1004, regardless of execution lag. A settlement on the last road
+finishes before that road can close the next pool.
+
+Settlement credits each validator with the pool times its source stake
+divided by total source stake, rounded down once. Remainders go to the
+source DAO. The existing F1 commission and delegation rules then apply.
+Only settled funds can be withdrawn. A change at the boundary preserves
+the first pre-change stake, including zero for a new position. Unchanged
+positions use the cumulative F1 ratio. If a slash intervenes, the source
+increment is recorded separately and uses the frozen share exchange rate.
+This accounting is tested with synthetic events. Axion does not yet produce
+slash events. A withdrawal while payment is pending leaves the source
+entitlement intact.
+
+An exited owner can still use `rewards(address)` and
+`withdrawDelegationRewards(address)` with the original operator, even
+after validator removal. Later stake changes collect matured claims
+automatically. Once the last changed position with positive source stake
+is collected, any dust from rounding those individual F1 claims goes to
+that epoch's DAO. New entrants cannot delay the transfer. Staking's
+projected committee updates never pay rewards.
 
 ## Node roles
 
@@ -67,6 +196,8 @@ Common flags:
 | `--cpu-profile` | off | Serves CPU profiles on `/debug/pprof/profile` to loopback callers. |
 
 Validator flags (for `--role validator`): `--validator-key`, `--validator-listen`, `--validator-addr`, `--evm-rpc`, `--tick-ms` (default 50), `--mempool-txs` (default 10,000), `--served-mib` (4096), `--served-roads` (65,536), and `--served-disk-gib` (32).
+
+With `--features pq`, the optional [validator hot key settings](pq-operations.md#choose-the-validators-signing-keys) in `[validator.hot_keys]` map scheme names to local PKCS#8 PEM paths. Public certificates remain in `[pq.hot_certs]` or `[pq].hot_certs_dir`.
 
 Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex>`.
 

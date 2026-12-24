@@ -1,24 +1,26 @@
-//! TLS 1.3 under a peer connection, in place of the SecretConnection's own
-//! sealing, with post-quantum algorithms alone: ML-KEM-1024, configurable
-//! ML-DSA-65 or ML-DSA-87 (default), and AES-256-GCM with SHA-384.
+//! SIP-9 TLS 1.3 transport under a peer connection, in place of
+//! SecretConnection's own sealing, with post-quantum algorithms alone:
+//! ML-KEM-1024, configurable ML-DSA-65 or ML-DSA-87 (default), and
+//! AES-256-GCM with SHA-384.
 //!
 //! Each node derives a persistent RFC 7250 raw public key from its node seed
-//! and authenticates mutually (mTLS) during the TLS 1.3 handshake. Callers
-//! may pin the peer's expected raw public key so mismatches fail inside the
-//! TLS handshake itself. The existing node/validator challenge handshake
-//! still runs on top over a challenge exported from the TLS session.
+//! and authenticates mutually (mTLS) during a fresh, non-resumable TLS 1.3
+//! handshake. Callers may pin the peer's expected raw public key so mismatches
+//! fail inside the TLS handshake itself. The SIP-9 session-proof handshake runs
+//! on top using the RFC 9266 `tls-exporter` channel binding.
 //!
 //! A peer opens three connections, one for each [`Plane`], so a lost segment
 //! of a lane block never blocks a vote, and follower catch-up never contends
 //! with live validator lane dissemination.
 
+use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Result};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::AlwaysResolvesClientRawPublicKeys;
+use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
 use rustls::crypto::aws_lc_rs::{self, sign::any_supported_type};
 use rustls::crypto::{verify_tls13_signature_with_raw_key, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{
@@ -26,23 +28,57 @@ use rustls::pki_types::{
     UnixTime,
 };
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::AlwaysResolvesServerRawPublicKeys;
+use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
 use rustls::sign::CertifiedKey;
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig,
     SignatureScheme,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, BufStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufStream, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::secret::{Challenge, SecretConnection};
 
-// The labels and server name keep the client's former name, Seth: they are on
-// the wire and under node identities, so renaming them is a protocol change.
-const CHALLENGE_LABEL: &[u8] = b"SETH_GIGA_TLS_CHALLENGE_V1";
-const IDENTITY_DOMAIN: &[u8] = b"SETH_GIGA_TLS_IDENTITY_V1";
+const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
+const IDENTITY_DOMAIN: &[u8] = b"SEI_GIGA_TLS_IDENTITY_V1";
+const SERVER_NAME: &str = "sei-giga";
+
+const TLS_RECORD_HANDSHAKE: u8 = 0x16;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;
+const TLS_VERSION_13: u16 = 0x0304;
+const CIPHER_AES_256_GCM_SHA384: u16 = 0x1302;
+const GROUP_MLKEM1024: u16 = 0x0202;
+const MLKEM1024_KEY_SHARE_LEN: usize = 1568;
+const CERT_TYPE_RAW_PUBLIC_KEY: u8 = 2;
+
+const EXT_SUPPORTED_GROUPS: u16 = 10;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
+const EXT_ALPN: u16 = 16;
+const EXT_CLIENT_CERT_TYPE: u16 = 19;
+const EXT_SERVER_CERT_TYPE: u16 = 20;
+const EXT_PRE_SHARED_KEY: u16 = 41;
+const EXT_EARLY_DATA: u16 = 42;
+const EXT_SUPPORTED_VERSIONS: u16 = 43;
+const EXT_POST_HANDSHAKE_AUTH: u16 = 49;
+const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50;
+const EXT_KEY_SHARE: u16 = 51;
+
+// RFC 9881 canonical DER SPKI headers (absent AlgorithmIdentifier parameters,
+// BIT STRING with 0 unused bits).
+const SPKI_HEADER_ML_DSA_65: [u8; 22] = [
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+];
+const SPKI_LEN_ML_DSA_65: usize = 1974;
+
+const SPKI_HEADER_ML_DSA_87: [u8; 22] = [
+    0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
+];
+const SPKI_LEN_ML_DSA_87: usize = 2614;
 
 /// What a connection carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +92,24 @@ pub enum Plane {
 }
 
 impl Plane {
-    fn alpn(self) -> &'static [u8] {
+    /// The SIP-9 ALPN protocol identifier for this plane.
+    pub fn alpn(self) -> &'static [u8] {
         match self {
             Self::Control => b"sei-giga-control/2",
             Self::Bulk => b"sei-giga-bulk/2",
             Self::Sync => b"sei-giga-sync/2",
+        }
+    }
+
+    fn from_alpn(alpn: &[u8]) -> Option<Self> {
+        if alpn == Self::Control.alpn() {
+            Some(Self::Control)
+        } else if alpn == Self::Bulk.alpn() {
+            Some(Self::Bulk)
+        } else if alpn == Self::Sync.alpn() {
+            Some(Self::Sync)
+        } else {
+            None
         }
     }
 }
@@ -91,6 +140,13 @@ impl SigAlg {
         }
     }
 
+    fn wire_code(self) -> u16 {
+        match self {
+            Self::MlDsa65 => 0x0905,
+            Self::MlDsa87 => 0x0906,
+        }
+    }
+
     fn signing_alg(self) -> &'static ::aws_lc_rs::signature::PqdsaSigningAlgorithm {
         match self {
             Self::MlDsa65 => &::aws_lc_rs::signature::ML_DSA_65_SIGNING,
@@ -102,6 +158,17 @@ impl SigAlg {
         match self {
             Self::MlDsa65 => b"ml-dsa-65",
             Self::MlDsa87 => b"ml-dsa-87",
+        }
+    }
+
+    fn is_canonical_spki(self, spki: &[u8]) -> bool {
+        match self {
+            Self::MlDsa65 => {
+                spki.len() == SPKI_LEN_ML_DSA_65 && spki.starts_with(&SPKI_HEADER_ML_DSA_65)
+            }
+            Self::MlDsa87 => {
+                spki.len() == SPKI_LEN_ML_DSA_87 && spki.starts_with(&SPKI_HEADER_ML_DSA_87)
+            }
         }
     }
 }
@@ -175,10 +242,60 @@ pub fn sig_alg() -> SigAlg {
     })
 }
 
+/// A `TcpStream` preceded by buffered ClientHello bytes already inspected by
+/// the server before handing the stream to `rustls`.
+pub struct PrefixedTcp {
+    prefix: Vec<u8>,
+    pos: usize,
+    io: TcpStream,
+}
+
+impl PrefixedTcp {
+    fn new(io: TcpStream, prefix: Vec<u8>) -> Self {
+        Self { prefix, pos: 0, io }
+    }
+}
+
+impl AsyncRead for PrefixedTcp {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let avail = &this.prefix[this.pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            this.pos += n;
+            if this.pos == this.prefix.len() {
+                this.prefix = Vec::new();
+                this.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedTcp {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
 /// A peer socket, plain or under TLS.
 pub enum Io {
     Tcp(TcpStream),
-    Tls(Box<BufStream<TlsStream<TcpStream>>>),
+    Tls(Box<BufStream<TlsStream<PrefixedTcp>>>),
 }
 
 impl AsyncRead for Io {
@@ -221,15 +338,31 @@ fn other(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::new(ErrorKind::InvalidData, e)
 }
 
-/// Verifies a peer's RFC 7250 raw public key and optional exact key pin.
+/// Verifies a peer's canonical RFC 7250 / RFC 9881 raw public key and optional
+/// exact SPKI pin.
 #[derive(Debug)]
 struct RpkVerifier {
+    alg: SigAlg,
     algs: WebPkiSupportedAlgorithms,
     pin: Option<Vec<u8>>,
 }
 
 impl RpkVerifier {
-    fn check_pin(&self, end_entity: &CertificateDer<'_>) -> std::result::Result<(), rustls::Error> {
+    fn check_rpk(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> std::result::Result<(), rustls::Error> {
+        if !intermediates.is_empty() {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::BadEncoding,
+            ));
+        }
+        if !self.alg.is_canonical_spki(end_entity.as_ref()) {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::BadEncoding,
+            ));
+        }
         if let Some(expected) = &self.pin {
             if end_entity.as_ref() != expected.as_slice() {
                 return Err(rustls::Error::InvalidCertificate(
@@ -245,12 +378,12 @@ impl ServerCertVerifier for RpkVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        self.check_pin(end_entity)?;
+        self.check_rpk(end_entity, intermediates)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -290,10 +423,10 @@ impl ClientCertVerifier for RpkVerifier {
     fn verify_client_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _: UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
-        self.check_pin(end_entity)?;
+        self.check_rpk(end_entity, intermediates)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -368,7 +501,7 @@ pub struct Identity {
 
 impl Identity {
     /// Deterministically derives a persistent TLS identity from the node's
-    /// 32-byte `seed` and configured signature algorithm `alg`.
+    /// 32-byte `seed` and configured signature algorithm `alg` per SIP-9 §2.
     pub fn from_seed(seed: &[u8; 32], alg: SigAlg) -> Result<Self> {
         let provider = provider_for(alg)?;
         let mut hasher = Sha256::new();
@@ -387,11 +520,14 @@ impl Identity {
             .public_key()
             .ok_or_else(|| other("no public key for the TLS key"))?;
         let rpk = public.to_vec();
+        if !alg.is_canonical_spki(&rpk) {
+            return Err(other("derived TLS raw public key is not canonical SPKI"));
+        }
         let certified = Arc::new(CertifiedKey::new(
             vec![CertificateDer::from(rpk.clone())],
             key,
         ));
-        let server = build_server_config(&provider, &certified, None)?;
+        let server = build_server_config(&provider, alg, &certified, None)?;
         Ok(Self {
             alg,
             rpk,
@@ -414,10 +550,12 @@ impl Identity {
 
 fn build_server_config(
     provider: &Arc<rustls::crypto::CryptoProvider>,
+    alg: SigAlg,
     certified: &Arc<CertifiedKey>,
     pin: Option<&[u8]>,
 ) -> Result<Arc<ServerConfig>> {
     let verifier = Arc::new(RpkVerifier {
+        alg,
         algs: provider.signature_verification_algorithms,
         pin: pin.map(<[u8]>::to_vec),
     });
@@ -433,16 +571,21 @@ fn build_server_config(
         Plane::Bulk.alpn().to_vec(),
         Plane::Sync.alpn().to_vec(),
     ];
+    server.send_tls13_tickets = 0;
+    server.session_storage = Arc::new(NoServerSessionStorage {});
+    server.max_early_data_size = 0;
     Ok(Arc::new(server))
 }
 
 fn build_client_config(
     provider: &Arc<rustls::crypto::CryptoProvider>,
+    alg: SigAlg,
     certified: &Arc<CertifiedKey>,
     plane: Plane,
     pin: Option<&[u8]>,
 ) -> Result<Arc<ClientConfig>> {
     let verifier = Arc::new(RpkVerifier {
+        alg,
         algs: provider.signature_verification_algorithms,
         pin: pin.map(<[u8]>::to_vec),
     });
@@ -455,21 +598,245 @@ fn build_client_config(
             certified.clone(),
         )));
     client.alpn_protocols = vec![plane.alpn().to_vec()];
+    client.resumption = Resumption::disabled();
+    client.enable_early_data = false;
     Ok(Arc::new(client))
 }
 
-/// Opens a mutually authenticated TLS 1.3 session to the peer that accepted
-/// `io`, for `plane`, optionally pinning the peer's expected raw public key.
-/// Returns the wrapped connection and the peer's verified raw public key.
+/// Reads the initial TLS ClientHello record(s) from `io`, enforces SIP-9 §2
+/// and §6 strict offer rules, and returns the exact raw bytes to replay into
+/// `rustls`.
+async fn read_and_validate_client_hello(io: &mut TcpStream, alg: SigAlg) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(2048);
+    let mut handshake = Vec::with_capacity(2048);
+    let mut expected_msg_len: Option<usize> = None;
+
+    loop {
+        let mut hdr = [0u8; 5];
+        io.read_exact(&mut hdr).await?;
+        if hdr[0] != TLS_RECORD_HANDSHAKE {
+            return Err(other("expected TLS handshake record"));
+        }
+        let rec_ver = u16::from_be_bytes([hdr[1], hdr[2]]);
+        if rec_ver != 0x0301 && rec_ver != 0x0303 {
+            return Err(other("unexpected TLS record legacy version"));
+        }
+        let rec_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+        if rec_len == 0 || raw.len() + 5 + rec_len > MAX_CLIENT_HELLO_BYTES {
+            return Err(other("ClientHello record length out of range"));
+        }
+        raw.extend_from_slice(&hdr);
+        let start = raw.len();
+        raw.resize(start + rec_len, 0);
+        io.read_exact(&mut raw[start..]).await?;
+        handshake.extend_from_slice(&raw[start..]);
+
+        if expected_msg_len.is_none() && handshake.len() >= 4 {
+            if handshake[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+                return Err(other("expected TLS ClientHello"));
+            }
+            let len = (usize::from(handshake[1]) << 16)
+                | (usize::from(handshake[2]) << 8)
+                | usize::from(handshake[3]);
+            if len == 0 || 4 + len > MAX_CLIENT_HELLO_BYTES {
+                return Err(other("ClientHello length out of range"));
+            }
+            expected_msg_len = Some(4 + len);
+        }
+        if let Some(total) = expected_msg_len {
+            if handshake.len() >= total {
+                validate_client_hello_body(&handshake[4..total], alg)?;
+                return Ok(raw);
+            }
+        }
+    }
+}
+
+fn take_bytes<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    if buf.len() < n {
+        return Err(other("truncated ClientHello"));
+    }
+    let (head, tail) = buf.split_at(n);
+    *buf = tail;
+    Ok(head)
+}
+
+fn take_u8(buf: &mut &[u8]) -> Result<u8> {
+    Ok(take_bytes(buf, 1)?[0])
+}
+
+fn take_u16(buf: &mut &[u8]) -> Result<u16> {
+    let b = take_bytes(buf, 2)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn take_vec_u8<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = usize::from(take_u8(buf)?);
+    take_bytes(buf, len)
+}
+
+fn take_vec_u16<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = usize::from(take_u16(buf)?);
+    take_bytes(buf, len)
+}
+
+/// Validates a parsed ClientHello body against SIP-9 §2 and §6:
+/// exact single version, cipher suite, group, key share, signature scheme,
+/// raw-public-key cert types, and single valid plane ALPN.
+fn validate_client_hello_body(mut body: &[u8], alg: SigAlg) -> Result<()> {
+    let legacy_version = take_u16(&mut body)?;
+    if legacy_version != 0x0303 {
+        return Err(other("ClientHello legacy_version must be 0x0303"));
+    }
+    let _random = take_bytes(&mut body, 32)?;
+    let _session_id = take_vec_u8(&mut body)?;
+
+    let suites = take_vec_u16(&mut body)?;
+    if suites != CIPHER_AES_256_GCM_SHA384.to_be_bytes() {
+        return Err(other("ClientHello must offer only TLS_AES_256_GCM_SHA384"));
+    }
+
+    let compression = take_vec_u8(&mut body)?;
+    if compression != [0x00] {
+        return Err(other("ClientHello legacy_compression_methods must be [0]"));
+    }
+
+    let mut exts = take_vec_u16(&mut body)?;
+    if !body.is_empty() {
+        return Err(other("trailing bytes after ClientHello extensions"));
+    }
+
+    let mut seen = HashSet::new();
+    let mut has_versions = false;
+    let mut has_groups = false;
+    let mut has_key_share = false;
+    let mut has_sig_algs = false;
+    let mut has_client_cert_type = false;
+    let mut has_server_cert_type = false;
+    let mut has_alpn = false;
+
+    let want_sig = alg.wire_code().to_be_bytes();
+
+    while !exts.is_empty() {
+        let ext_type = take_u16(&mut exts)?;
+        let mut ext_data = take_vec_u16(&mut exts)?;
+        if !seen.insert(ext_type) {
+            return Err(other("duplicate ClientHello extension"));
+        }
+        match ext_type {
+            EXT_SUPPORTED_VERSIONS => {
+                let list = take_vec_u8(&mut ext_data)?;
+                if !ext_data.is_empty() || list != TLS_VERSION_13.to_be_bytes() {
+                    return Err(other("ClientHello must offer only TLS 1.3"));
+                }
+                has_versions = true;
+            }
+            EXT_SUPPORTED_GROUPS => {
+                let list = take_vec_u16(&mut ext_data)?;
+                if !ext_data.is_empty() || list != GROUP_MLKEM1024.to_be_bytes() {
+                    return Err(other("ClientHello must offer only MLKEM1024"));
+                }
+                has_groups = true;
+            }
+            EXT_KEY_SHARE => {
+                let mut shares = take_vec_u16(&mut ext_data)?;
+                if !ext_data.is_empty() {
+                    return Err(other("malformed key_share extension"));
+                }
+                let group = take_u16(&mut shares)?;
+                let share = take_vec_u16(&mut shares)?;
+                if !shares.is_empty()
+                    || group != GROUP_MLKEM1024
+                    || share.len() != MLKEM1024_KEY_SHARE_LEN
+                {
+                    return Err(other("ClientHello must offer one MLKEM1024 key share"));
+                }
+                has_key_share = true;
+            }
+            EXT_SIGNATURE_ALGORITHMS => {
+                let list = take_vec_u16(&mut ext_data)?;
+                if !ext_data.is_empty() || list != want_sig {
+                    return Err(other(
+                        "ClientHello must offer only the configured ML-DSA scheme",
+                    ));
+                }
+                has_sig_algs = true;
+            }
+            EXT_SIGNATURE_ALGORITHMS_CERT => {
+                let list = take_vec_u16(&mut ext_data)?;
+                if !ext_data.is_empty() || list != want_sig {
+                    return Err(other(
+                        "ClientHello signature_algorithms_cert must match configured ML-DSA scheme",
+                    ));
+                }
+            }
+            EXT_CLIENT_CERT_TYPE => {
+                let list = take_vec_u8(&mut ext_data)?;
+                if !ext_data.is_empty() || list != [CERT_TYPE_RAW_PUBLIC_KEY] {
+                    return Err(other(
+                        "ClientHello client_certificate_type must offer only RawPublicKey",
+                    ));
+                }
+                has_client_cert_type = true;
+            }
+            EXT_SERVER_CERT_TYPE => {
+                let list = take_vec_u8(&mut ext_data)?;
+                if !ext_data.is_empty() || list != [CERT_TYPE_RAW_PUBLIC_KEY] {
+                    return Err(other(
+                        "ClientHello server_certificate_type must offer only RawPublicKey",
+                    ));
+                }
+                has_server_cert_type = true;
+            }
+            EXT_ALPN => {
+                let mut list = take_vec_u16(&mut ext_data)?;
+                if !ext_data.is_empty() {
+                    return Err(other("malformed ALPN extension"));
+                }
+                let proto = take_vec_u8(&mut list)?;
+                if !list.is_empty() || Plane::from_alpn(proto).is_none() {
+                    return Err(other("ClientHello must offer exactly one SIP-9 plane ALPN"));
+                }
+                has_alpn = true;
+            }
+            EXT_PRE_SHARED_KEY | EXT_EARLY_DATA | EXT_POST_HANDSHAKE_AUTH => {
+                return Err(other(
+                    "ClientHello must not offer PSK, early data, or post-handshake auth",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if !(has_versions
+        && has_groups
+        && has_key_share
+        && has_sig_algs
+        && has_client_cert_type
+        && has_server_cert_type
+        && has_alpn)
+    {
+        return Err(other("ClientHello missing required SIP-9 extension"));
+    }
+    Ok(())
+}
+
+/// Opens a mutually authenticated SIP-9 TLS 1.3 session to the peer that
+/// accepted `io`, for `plane`, optionally pinning the peer's expected raw
+/// public key. Returns the wrapped connection (whose `challenge` is the
+/// RFC 9266 `tls-exporter` channel binding) and the peer's verified raw
+/// public key.
 pub async fn connect(
     io: TcpStream,
     plane: Plane,
     local: &Identity,
     pin: Option<&[u8]>,
 ) -> Result<(SecretConnection<Io>, Vec<u8>)> {
-    let config = build_client_config(&local.provider, &local.certified, plane, pin)?;
-    let name = ServerName::try_from("seth").map_err(other)?;
-    let tls = TlsConnector::from(config).connect(name, io).await?;
+    let config = build_client_config(&local.provider, local.alg, &local.certified, plane, pin)?;
+    let name = ServerName::try_from(SERVER_NAME).map_err(other)?;
+    let tls = TlsConnector::from(config)
+        .connect(name, PrefixedTcp::new(io, Vec::new()))
+        .await?;
     let peer_rpk = tls
         .get_ref()
         .1
@@ -480,30 +847,35 @@ pub async fn connect(
     let challenge = tls
         .get_ref()
         .1
-        .export_keying_material([0; 32], CHALLENGE_LABEL, None)
+        .export_keying_material([0; 32], CHANNEL_BINDING_LABEL, Some(b""))
         .map_err(other)?;
     Ok((wrap(TlsStream::Client(tls), challenge), peer_rpk))
 }
 
-/// Takes a mutually authenticated TLS 1.3 session the peer that dialled `io`
-/// opens, returning the connection, the plane it named, and its verified raw
-/// public key.
+/// Takes a mutually authenticated SIP-9 TLS 1.3 session the peer that dialled
+/// `io` opens, enforcing strict ClientHello rules, and returning the
+/// connection, the plane it named, and its verified raw public key.
 pub async fn accept(
-    io: TcpStream,
+    mut io: TcpStream,
     local: &Identity,
     pin: Option<&[u8]>,
 ) -> Result<(SecretConnection<Io>, Plane, Vec<u8>)> {
+    let prefix = read_and_validate_client_hello(&mut io, local.alg).await?;
     let server = match pin {
-        Some(expected) => build_server_config(&local.provider, &local.certified, Some(expected))?,
+        Some(expected) => {
+            build_server_config(&local.provider, local.alg, &local.certified, Some(expected))?
+        }
         None => local.server.clone(),
     };
-    let tls = TlsAcceptor::from(server).accept(io).await?;
-    let plane = match tls.get_ref().1.alpn_protocol() {
-        Some(p) if p == Plane::Control.alpn() => Plane::Control,
-        Some(p) if p == Plane::Bulk.alpn() => Plane::Bulk,
-        Some(p) if p == Plane::Sync.alpn() => Plane::Sync,
-        _ => return Err(other("the peer names no plane")),
-    };
+    let tls = TlsAcceptor::from(server)
+        .accept(PrefixedTcp::new(io, prefix))
+        .await?;
+    let plane = tls
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .and_then(Plane::from_alpn)
+        .ok_or_else(|| other("the peer names no plane"))?;
     let peer_rpk = tls
         .get_ref()
         .1
@@ -514,12 +886,12 @@ pub async fn accept(
     let challenge = tls
         .get_ref()
         .1
-        .export_keying_material([0; 32], CHALLENGE_LABEL, None)
+        .export_keying_material([0; 32], CHANNEL_BINDING_LABEL, Some(b""))
         .map_err(other)?;
     Ok((wrap(TlsStream::Server(tls), challenge), plane, peer_rpk))
 }
 
-fn wrap(tls: TlsStream<TcpStream>, challenge: Challenge) -> SecretConnection<Io> {
+fn wrap(tls: TlsStream<PrefixedTcp>, challenge: Challenge) -> SecretConnection<Io> {
     SecretConnection::sealed_below(
         Io::Tls(Box::new(BufStream::with_capacity(64 << 10, 16 << 10, tls))),
         challenge,
@@ -537,6 +909,38 @@ mod tests {
         assert_eq!(Plane::Control.alpn(), b"sei-giga-control/2");
         assert_eq!(Plane::Bulk.alpn(), b"sei-giga-bulk/2");
         assert_eq!(Plane::Sync.alpn(), b"sei-giga-sync/2");
+    }
+
+    #[test]
+    fn sip9_spki_fingerprints_match_encoding_check() {
+        let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let id87 = Identity::from_seed(&seed, SigAlg::MlDsa87).unwrap();
+        let id65 = Identity::from_seed(&seed, SigAlg::MlDsa65).unwrap();
+        assert_eq!(id87.rpk().len(), SPKI_LEN_ML_DSA_87);
+        assert_eq!(id65.rpk().len(), SPKI_LEN_ML_DSA_65);
+        assert_eq!(
+            hex::encode(Sha256::digest(id87.rpk())),
+            "b4809ea6787ba2d4d58ec5d54080481865989515d578a07ea05372f9fd23a2ce"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(id65.rpk())),
+            "605f852011ab34786070599b9dca38206aaecd79d04fea260b7485680ef7fa42"
+        );
+    }
+
+    #[test]
+    fn canonical_spki_check_rejects_malformed_keys() {
+        let id = Identity::from_seed(&[9; 32], SigAlg::MlDsa87).unwrap();
+        assert!(SigAlg::MlDsa87.is_canonical_spki(id.rpk()));
+        assert!(!SigAlg::MlDsa65.is_canonical_spki(id.rpk()));
+
+        let mut trailing = id.rpk().to_vec();
+        trailing.push(0);
+        assert!(!SigAlg::MlDsa87.is_canonical_spki(&trailing));
+
+        let mut bad_unused_bits = id.rpk().to_vec();
+        bad_unused_bits[21] = 1;
+        assert!(!SigAlg::MlDsa87.is_canonical_spki(&bad_unused_bits));
     }
 
     #[test]
@@ -573,22 +977,30 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let accepted = tokio::spawn({
-                let server = server_id.server.clone();
+                let server_id = server_id.clone();
                 async move {
-                    let (io, _) = listener.accept().await.unwrap();
-                    TlsAcceptor::from(server).accept(io).await.unwrap()
+                    let (mut io, _) = listener.accept().await.unwrap();
+                    let prefix = read_and_validate_client_hello(&mut io, alg).await.unwrap();
+                    TlsAcceptor::from(server_id.server)
+                        .accept(PrefixedTcp::new(io, prefix))
+                        .await
+                        .unwrap()
                 }
             });
             let config = build_client_config(
                 &client_id.provider,
+                client_id.alg,
                 &client_id.certified,
                 Plane::Control,
                 Some(server_id.rpk()),
             )
             .unwrap();
             let io = TcpStream::connect(addr).await.unwrap();
-            let name = ServerName::try_from("seth").unwrap();
-            let tls = TlsConnector::from(config).connect(name, io).await.unwrap();
+            let name = ServerName::try_from(SERVER_NAME).unwrap();
+            let tls = TlsConnector::from(config)
+                .connect(name, PrefixedTcp::new(io, Vec::new()))
+                .await
+                .unwrap();
             let srv = accepted.await.unwrap();
             let session = tls.get_ref().1;
             assert_eq!(
@@ -642,9 +1054,33 @@ mod tests {
             assert_eq!(dialled.challenge, accepted.challenge);
             challenges.push(dialled.challenge);
             let seeds = ([1; 32], [2; 32]);
+            let c_params = crate::handshake::Sip9Params {
+                role: crate::handshake::Role::Client,
+                network_id: b"pacific-1",
+                epoch: 0,
+                plane,
+                client_spki: client_id.rpk(),
+                server_spki: &s_rpk,
+                node_seed: &seeds.0,
+                self_addr: None,
+                validator: None,
+                pex_addrs: &[],
+            };
+            let s_params = crate::handshake::Sip9Params {
+                role: crate::handshake::Role::Server,
+                network_id: b"pacific-1",
+                epoch: 0,
+                plane,
+                client_spki: &c_rpk,
+                server_spki: server_id.rpk(),
+                node_seed: &seeds.1,
+                self_addr: None,
+                validator: None,
+                pex_addrs: &[],
+            };
             let (a, b) = tokio::join!(
-                crate::handshake::handshake_over(dialled, &seeds.0, None),
-                crate::handshake::handshake_over(accepted, &seeds.1, None)
+                crate::handshake::handshake_tls(dialled, &c_params),
+                crate::handshake::handshake_tls(accepted, &s_params)
             );
             assert_eq!(a.unwrap().1.node_key, crate::ed25519::public(&seeds.1));
             assert_eq!(b.unwrap().1.node_key, crate::ed25519::public(&seeds.0));
@@ -704,6 +1140,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_client_hello_rejects_extra_options_and_multiple_alpns() {
+        let server_id = Identity::from_seed(&[2; 32], SigAlg::MlDsa87).unwrap();
+        let client_id = Identity::from_seed(&[1; 32], SigAlg::MlDsa87).unwrap();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Multiple ALPNs offered by an otherwise valid client must be rejected.
+        let accepted = tokio::spawn({
+            let server_id = server_id.clone();
+            let listener = listener.clone();
+            async move {
+                let (io, _) = listener.accept().await.unwrap();
+                accept(io, &server_id, None).await.is_err()
+            }
+        });
+        let mut multi_alpn = build_client_config(
+            &client_id.provider,
+            client_id.alg,
+            &client_id.certified,
+            Plane::Control,
+            None,
+        )
+        .unwrap()
+        .as_ref()
+        .clone();
+        multi_alpn.alpn_protocols =
+            vec![Plane::Control.alpn().to_vec(), Plane::Bulk.alpn().to_vec()];
+        let io = TcpStream::connect(addr).await.unwrap();
+        let dialled = TlsConnector::from(Arc::new(multi_alpn))
+            .connect(
+                ServerName::try_from(SERVER_NAME).unwrap(),
+                PrefixedTcp::new(io, Vec::new()),
+            )
+            .await;
+        assert!(dialled.is_err());
+        assert!(accepted.await.unwrap());
+
+        // 2. Extra cipher suite offered alongside AES-256-GCM-SHA384 must be rejected.
+        let accepted = tokio::spawn({
+            let server_id = server_id.clone();
+            let listener = listener.clone();
+            async move {
+                let (io, _) = listener.accept().await.unwrap();
+                accept(io, &server_id, None).await.is_err()
+            }
+        });
+        let mut extra_provider = (*client_id.provider).clone();
+        extra_provider
+            .cipher_suites
+            .push(aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256);
+        let extra_cfg = build_client_config(
+            &Arc::new(extra_provider),
+            client_id.alg,
+            &client_id.certified,
+            Plane::Control,
+            None,
+        )
+        .unwrap();
+        let io = TcpStream::connect(addr).await.unwrap();
+        let dialled = TlsConnector::from(extra_cfg)
+            .connect(
+                ServerName::try_from(SERVER_NAME).unwrap(),
+                PrefixedTcp::new(io, Vec::new()),
+            )
+            .await;
+        assert!(dialled.is_err());
+        assert!(accepted.await.unwrap());
+
+        // 3. Extra classical kx group alongside MLKEM1024 must be rejected.
+        let accepted = tokio::spawn({
+            let server_id = server_id.clone();
+            let listener = listener.clone();
+            async move {
+                let (io, _) = listener.accept().await.unwrap();
+                accept(io, &server_id, None).await.is_err()
+            }
+        });
+        let mut extra_kx = (*client_id.provider).clone();
+        extra_kx.kx_groups.push(aws_lc_rs::kx_group::X25519);
+        let extra_kx_cfg = build_client_config(
+            &Arc::new(extra_kx),
+            client_id.alg,
+            &client_id.certified,
+            Plane::Control,
+            None,
+        )
+        .unwrap();
+        let io = TcpStream::connect(addr).await.unwrap();
+        let dialled = TlsConnector::from(extra_kx_cfg)
+            .connect(
+                ServerName::try_from(SERVER_NAME).unwrap(),
+                PrefixedTcp::new(io, Vec::new()),
+            )
+            .await;
+        assert!(dialled.is_err());
+        assert!(accepted.await.unwrap());
+    }
+
+    #[tokio::test]
     async fn mismatched_sig_algs_and_classical_peers_are_refused() {
         let server_id = Identity::from_seed(&[2; 32], SigAlg::MlDsa87).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -728,10 +1263,10 @@ mod tests {
 
         // Classical X25519 / X25519MLKEM768 client fails.
         let accepted = tokio::spawn({
-            let server = server_id.server.clone();
+            let server_id = server_id.clone();
             async move {
                 let (io, _) = listener.accept().await.unwrap();
-                TlsAcceptor::from(server).accept(io).await.is_err()
+                accept(io, &server_id, None).await.is_err()
             }
         });
         let provider = Arc::new(rustls::crypto::CryptoProvider {
@@ -746,14 +1281,17 @@ mod tests {
             .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(RpkVerifier {
+                alg: SigAlg::MlDsa87,
                 algs: provider.signature_verification_algorithms,
                 pin: None,
             }))
             .with_no_client_auth();
         config.alpn_protocols = vec![Plane::Control.alpn().to_vec()];
         let io = TcpStream::connect(addr).await.unwrap();
-        let name = ServerName::try_from("seth").unwrap();
-        let dialled = TlsConnector::from(Arc::new(config)).connect(name, io).await;
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        let dialled = TlsConnector::from(Arc::new(config))
+            .connect(name, PrefixedTcp::new(io, Vec::new()))
+            .await;
         assert!(dialled.is_err());
         assert!(accepted.await.unwrap());
     }

@@ -121,18 +121,32 @@ start() {
     return 1
 }
 
+build_baseline() {
+    local commit
+    commit=$(git rev-parse --verify --quiet --end-of-options "${baseline_ref}^{commit}") || {
+        echo "Cannot resolve BASELINE_REF=$baseline_ref to a commit." >&2
+        exit 1
+    }
+    if [ ! -d "$work/baseline" ]; then
+        git worktree add --detach "$work/baseline" "$commit"
+    elif [ ! -e "$work/baseline/.git" ] || [ "$(git -C "$work/baseline" rev-parse HEAD)" != "$commit" ]; then
+        echo "$work/baseline does not match BASELINE_REF=$baseline_ref ($commit). Use a fresh PQ_RACE_DIR." >&2
+        exit 1
+    fi
+    (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p axion-follow)
+    node=$work/baseline-target/release/axion
+    if [ ! -x "$node" ]; then
+        echo "BASELINE_REF=$baseline_ref did not build the axion CLI binary ($node); use a ref with native config support" >&2
+        exit 1
+    fi
+}
+
 read -r -a names <<<"$workloads"
 for variant in $variants; do
     batch=()
     if [ "$variant" = classical ]; then
         auth=classical consensus=classical prefix=RATES
-        [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
-        (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p axion-follow)
-        node=$work/baseline-target/release/axion
-        if [ ! -x "$node" ]; then
-            echo "BASELINE_REF=$baseline_ref did not build the axion CLI binary ($node); use a ref with native config support" >&2
-            exit 1
-        fi
+        node=
     else
         case $variant in
         sip5) auth=mldsa87 prefix=RATES ;;
@@ -155,6 +169,9 @@ for variant in $variants; do
             # A result already there is kept: remove it, or PQ_RACE_DIR, to
             # measure again.
             [ -f "$out" ] && continue
+            if [ "$variant" = classical ] && [ -z "$node" ]; then
+                build_baseline
+            fi
             # Each workload has a network of its own, whose chain data goes
             # once it is measured: a run writes tens of gigabytes.
             rm -rf "$net"

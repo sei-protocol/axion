@@ -34,8 +34,8 @@ pub struct Scheme {
     pub public_len: usize,
     pub signature_len: usize,
     /// SIP-5 `G_pq_verify`, matching the specs chapter 05 scheme table.
-    /// ML-DSA-65, ML-DSA-87 and SLH-DSA-SHAKE-192f follow ~50,000 gas per
-    /// 44 microseconds of verification; ML-DSA-44 keeps the spec's 40,000.
+    /// ML-DSA-44 uses SIP-5's 50,000; ML-DSA-65, ML-DSA-87 and
+    /// SLH-DSA-SHAKE-192f follow ~50,000 gas per 44 microseconds of verification.
     pub verify_gas: u64,
 }
 
@@ -46,7 +46,7 @@ pub const SCHEMES: &[Scheme] = &[
         name: "ML-DSA-44",
         public_len: 1312,
         signature_len: 2420,
-        verify_gas: 40_000,
+        verify_gas: 50_000,
     },
     Scheme {
         id: ML_DSA_65,

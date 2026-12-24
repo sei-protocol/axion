@@ -1061,13 +1061,97 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
     );
     // A unit that does not fit is not verified, and leaves the block's
     // room to a later, smaller one.
-    let batch = encode(&pq_batch(a, &keys[0].1, 1, 200, b));
-    assert!(batch.iter().map(|tx| bytes(tx)).sum::<u64>() > 2 * each);
-    let txs = [batch, vec![lone(1, 5), lone(2, 2)]].concat();
-    let output = chain.block(txs.clone());
-    let mut want = vec![FULL; 200];
-    want.extend([None, None]);
+    let mut tight = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block = each + 100;
+    });
+    for (owner, key) in &keys {
+        tight.bind_genesis(address(owner), key, 1);
+    }
+    let batch = encode(&pq_batch(
+        a,
+        &keys[0].1,
+        1,
+        u64::from(axion_pq_auth::MAX_BATCH),
+        b,
+    ));
+    assert!(batch.iter().map(|tx| bytes(tx)).sum::<u64>() > each + 100);
+    let txs = [batch, vec![lone(1, 1)]].concat();
+    let output = tight.block(txs.clone());
+    let mut want = vec![FULL; usize::from(axion_pq_auth::MAX_BATCH)];
+    want.push(None);
     assert_eq!(refused(&txs, &output), want);
+}
+
+#[test]
+fn live_authorization_rejects_transactions_after_rotation_in_same_block() {
+    let owner = classical(1);
+    let recipient = address(&classical(2));
+    let other_owner = classical(3);
+    let sender = address(&owner);
+    let other = address(&other_owner);
+    let old_key = pq(ML_DSA_65, 1);
+    let new_key = pq(ML_DSA_65, 2);
+    let other_key = pq(ML_DSA_65, 3);
+    let other_new_key = pq(ML_DSA_65, 4);
+
+    let stm_revm: &'static BlockStm = Box::leak(Box::new(BlockStm {
+        interpreter: Interpreter::Revm,
+        ..BlockStm::default()
+    }));
+    let stm_evm2: &'static BlockStm = Box::leak(Box::new(BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..BlockStm::default()
+    }));
+    let engines: [&'static dyn Engine; 4] = [&Sequential, &Evm2Sequential, stm_revm, stm_evm2];
+    for engine in engines {
+        // 1 & 3: rotation invalidates later old-key transfer and interrupts an old-key batch.
+        let mut chain = Chain::with(engine, |_| {});
+        chain.bind_genesis(sender, &old_key, 1);
+        let rotate = rotation(sender, &old_key, 1, sender, &new_key, 1, None).encode();
+        let after = pq_transfer(sender, &old_key, None, 2, recipient);
+        let batch: Vec<_> = pq_batch(sender, &old_key, 3, 3, recipient)
+            .into_iter()
+            .map(|tx| tx.encode())
+            .collect();
+        let txs = [vec![rotate.clone(), after], batch].concat();
+        let output = chain.block(txs);
+        assert_eq!(output.receipts.len(), 1);
+        assert_eq!(output.receipts[0].tx_hash, keccak256(&rotate).0);
+        assert!(output.receipts[0].status);
+        assert_eq!(output.rejected.len(), 4);
+        assert_eq!(chain.state.nonce(&sender.into_array()).unwrap(), 2);
+        assert_eq!(chain.balance(recipient), U256::ZERO);
+
+        // 2: rotation back to the same key bytes (migration_nonce 0 -> 1) still invalidates.
+        let mut chain = Chain::with(engine, |_| {});
+        chain.bind_genesis(sender, &old_key, 1);
+        let same_key_rotate = rotation(sender, &old_key, 1, sender, &old_key, 1, None).encode();
+        let after = pq_transfer(sender, &old_key, None, 2, recipient);
+        let output = chain.block(vec![same_key_rotate.clone(), after]);
+        assert_eq!(output.receipts.len(), 1);
+        assert_eq!(output.receipts[0].tx_hash, keccak256(&same_key_rotate).0);
+        assert_eq!(output.rejected.len(), 1);
+        assert_eq!(chain.state.nonce(&sender.into_array()).unwrap(), 2);
+
+        // 4: PQ tuple authority rotates earlier in the block.
+        let mut chain = Chain::with(engine, |_| {});
+        chain.bind_genesis(sender, &old_key, 1);
+        chain.bind_genesis(other, &other_key, 1);
+        let rotate_auth = rotation(other, &other_key, 1, other, &other_new_key, 1, None).encode();
+        let tuple = pq_tuple(other, &other_key, 2, recipient);
+        let mut with_tuple =
+            match Tx::decode(&pq_transfer(sender, &old_key, None, 1, recipient)).unwrap() {
+                Tx::Auth(tx) => tx,
+                _ => unreachable!(),
+            };
+        with_tuple.authorization_list = vec![tx::Authorization::Pq(tuple)];
+        with_tuple.pq_signature = old_key.sign(with_tuple.message().as_slice()).into();
+        let output = chain.block(vec![rotate_auth.clone(), with_tuple.encode()]);
+        assert_eq!(output.receipts.len(), 1);
+        assert_eq!(output.receipts[0].tx_hash, keccak256(&rotate_auth).0);
+        assert_eq!(output.rejected.len(), 1);
+        assert_eq!(chain.state.nonce(&sender.into_array()).unwrap(), 1);
+    }
 }
 
 #[test]

@@ -1108,6 +1108,9 @@ impl Engine for Evm2Sequential {
         let mut evm =
             Evm::new_with_execution_config(exec_cfg, spec_id, block, registry, db, precompiles);
 
+        let pq_active =
+            axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
+                .map_err(EngineError::State)?;
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
         let mut interrupted = crate::InterruptedBatches::default();
@@ -1121,6 +1124,39 @@ impl Engine for Evm2Sequential {
                 interrupted.reject(tx);
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
+            }
+            if pq_active
+                && evm
+                    .state()
+                    .overlay_db()
+                    .cache
+                    .storage
+                    .get(&axion_evm_tx::PQ_REGISTRY)
+                    .is_some_and(|s| !s.slots.is_empty())
+            {
+                let cache = &evm.state().overlay_db().cache;
+                let verdict = axion_evm_tx::live_authorization(
+                    tx,
+                    env.number,
+                    |slot, need_value| {
+                        let written = cache
+                            .storage
+                            .get(&axion_evm_tx::PQ_REGISTRY)
+                            .and_then(|s| s.slots.get(&slot).copied());
+                        if written.is_some() || !need_value {
+                            Ok(written)
+                        } else {
+                            state.storage(axion_evm_tx::PQ_REGISTRY, slot).map(Some)
+                        }
+                    },
+                    |slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot),
+                )
+                .map_err(EngineError::State)?;
+                if let Err(reason) = verdict {
+                    interrupted.reject(tx);
+                    outcomes.push(Outcome::Rejected(Refusal::Unauthorized(reason)));
+                    continue;
+                }
             }
             let is_create = tx.to().is_none();
             registry_tx.set(tx.is_registry());

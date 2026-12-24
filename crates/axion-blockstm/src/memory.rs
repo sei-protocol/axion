@@ -81,6 +81,11 @@ pub(crate) enum Read {
         value: U256,
         from_pre: bool,
     },
+    UnwrittenSlot {
+        address: Address,
+        slot: U256,
+    },
+    RegistryUnwritten,
 }
 
 /// The entries of one location, sorted by writer. Most locations have one.
@@ -144,6 +149,9 @@ pub(crate) struct Memory<'a> {
     written: Vec<Mutex<HashSet<Location, Fx>>>,
     /// Whether any transaction wiped storage; until then slot reads skip it.
     resets: AtomicBool,
+    /// Whether any transaction wrote to the SIP-5 registry; until then live
+    /// authorization checks skip per-slot lookups.
+    registry_written: AtomicBool,
     code: RwLock<HashMap<B256, Bytecode>>,
     coinbase: Address,
     /// The fee each transaction credits to the coinbase. Kept apart from
@@ -165,6 +173,7 @@ impl<'a> Memory<'a> {
             shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
             written: (0..len).map(|_| Mutex::default()).collect(),
             resets: AtomicBool::new(false),
+            registry_written: AtomicBool::new(false),
             code: RwLock::default(),
             coinbase,
             fees: (0..len).map(|_| Mutex::new(Fee::None)).collect(),
@@ -251,6 +260,39 @@ impl<'a> Memory<'a> {
         Ok((with_credit(info, credit)?, false))
     }
 
+    pub(crate) fn registry_written(&self) -> bool {
+        self.registry_written.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn pre_storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        self.pre.storage(address, slot)
+    }
+
+    pub(crate) fn written_slot(
+        &self,
+        address: Address,
+        slot: U256,
+        tx: usize,
+    ) -> Result<Option<U256>, MemoryError> {
+        let written = self.latest(Location::Slot(address, slot), tx, |entry| match entry {
+            Entry::Slot(value) => Some(*value),
+            _ => None,
+        })?;
+        let reset = if self.resets.load(Ordering::SeqCst) {
+            self.latest(Location::Reset(address), tx, |_| ())?
+                .map(|(writer, _)| writer)
+        } else {
+            None
+        };
+        match (written, reset) {
+            (Some((writer, Some(value))), reset) if reset.is_none_or(|r| writer >= r) => {
+                Ok(Some(value))
+            }
+            (_, Some(_)) => Ok(Some(U256::ZERO)),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn storage(
         &self,
         address: Address,
@@ -310,7 +352,9 @@ impl<'a> Memory<'a> {
         for read in reads {
             let kind = match read {
                 Read::Account { .. } => ConflictKind::Account,
-                Read::Slot { .. } => ConflictKind::Slot,
+                Read::Slot { .. } | Read::UnwrittenSlot { .. } | Read::RegistryUnwritten => {
+                    ConflictKind::Slot
+                }
             };
             let same = match read {
                 Read::Account {
@@ -384,6 +428,10 @@ impl<'a> Memory<'a> {
                         }
                     }
                 }
+                Read::UnwrittenSlot { address, slot } => {
+                    self.written_slot(*address, *slot, tx).map(|w| w.is_none())
+                }
+                Read::RegistryUnwritten => Ok(!self.registry_written.load(Ordering::SeqCst)),
             };
             match same {
                 Ok(true) => {}
@@ -423,6 +471,11 @@ impl<'a> Memory<'a> {
             .any(|location| matches!(location, Location::Reset(_)))
         {
             self.resets.store(true, Ordering::SeqCst);
+        }
+        if next.iter().any(|location| {
+            matches!(location, Location::Slot(address, _) if *address == axion_evm_tx::PQ_REGISTRY)
+        }) {
+            self.registry_written.store(true, Ordering::SeqCst);
         }
         for stale in written.difference(&next) {
             let mut shard = self.shard(stale).write().unwrap_or_else(|e| e.into_inner());

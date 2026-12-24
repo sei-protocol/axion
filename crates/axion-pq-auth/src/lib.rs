@@ -33,8 +33,8 @@ pub const PQ_BATCH_TYPE: u8 = 0x75;
 /// Relayed transactions decode but cannot yet be authorized.
 pub const PQ_RELAY_TX_TYPE: u8 = 0x76;
 pub const PQ_RELAY_TYPE: u8 = 0x77;
-/// PIN: the most transactions one signature authorizes.
-pub const MAX_BATCH: u16 = 256;
+/// The most transactions one signature authorizes (SIP-8).
+pub const MAX_BATCH: u16 = 16;
 
 pub fn is_transaction_type(ty: u8) -> bool {
     matches!(

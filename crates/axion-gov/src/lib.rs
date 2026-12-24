@@ -70,6 +70,181 @@ impl Governance {
         self.validator_creation_disabled = true;
         self
     }
+
+    /// Binds this governance instance to the active epoch's `protocol_version`
+    /// and the already-committed `next_protocol_version` of `current_epoch + 1`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn for_protocol_version(
+        &self,
+        protocol_version: u64,
+        next_protocol_version: u64,
+    ) -> BlockGovernance<'_> {
+        BlockGovernance {
+            inner: self,
+            protocol_version,
+            next_protocol_version,
+        }
+    }
+
+    fn begin_block_at(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        protocol_version: u64,
+    ) -> Result<(), HookError> {
+        let notices = upgrade::begin_block_with_version(
+            &self.upgrades,
+            state,
+            env.number,
+            false,
+            protocol_version,
+        )?;
+        for notice in notices {
+            eprintln!("block {}: upgrade: {notice}", env.number);
+        }
+        // Gov writes its genesis at the end of the chain's first block, so a
+        // block that begins before gov has params is the first.
+        if let Some(genesis) = &self.distribution {
+            if self.staking.is_none() {
+                return Err("evm_distribution requires evm_staking".into());
+            }
+            if !params::has_gov(state) && !params::has_distribution(state) {
+                distribution::write_genesis(state, genesis, env.time_nanos)?;
+            }
+            // An imported snapshot may have been produced under different
+            // rules even when the local store was just created.
+            let mut store = distribution::storage::DistributionStore::new(state);
+            if store.tracks_collected_fees() != genesis.track_collected_fees
+                || store.settlement_offset() != genesis.settlement_offset
+                || (genesis.settlement_offset.is_some()
+                    && store.production_window() != genesis.production_window)
+                || (genesis.production_window.is_some()
+                    && store.participation()? != genesis.participation)
+            {
+                return Err("distribution fee tracking differs from genesis".into());
+            }
+        }
+        if let Some(genesis) = &self.staking {
+            if !params::has_gov(state) && !params::has_staking(state) {
+                staking::write_genesis_with_distribution(
+                    staking_block(env),
+                    state,
+                    genesis,
+                    self.distribution.is_some(),
+                )?;
+            }
+            if let Some(offset) = self.distribution.as_ref().and_then(|d| d.settlement_offset) {
+                distribution::storage::DistributionStore::new(state)
+                    .begin_deferred(env, genesis, offset)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn end_block_at(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        fees: BlockFees,
+        protocol_version: u64,
+    ) -> Result<(), HookError> {
+        gov::write_genesis(state, &self.genesis, env.number)?;
+        let current_epoch = env.epoch.unwrap_or(0);
+        for failure in gov::end_block_with_protocol(
+            &self.electorate,
+            state,
+            env.number,
+            env.time_nanos,
+            current_epoch,
+            protocol_version,
+        ) {
+            let kind = if failure.degraded {
+                "over stored data"
+            } else {
+                ""
+            };
+            log_failure(env.number, "gov", kind, failure.message);
+        }
+        // Settle against the bonded set that served this epoch, before staking
+        // applies staged changes and runs the distribution hooks.
+        if self.needs_tip_total() {
+            distribution::end_block_collected(state, env, fees)?;
+        } else if self.distribution.is_some() {
+            for failure in distribution::end_block(state, env, fees.gas_used)? {
+                log_failure(env.number, "distribution", "over stored data", failure);
+            }
+        }
+        if self.staking.is_some() {
+            for failure in staking::end_block_with_distribution(
+                state,
+                staking_block(env),
+                self.distribution.is_some(),
+            )? {
+                log_failure(env.number, "staking", "", failure);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+pub struct BlockGovernance<'a> {
+    inner: &'a Governance,
+    protocol_version: u64,
+    next_protocol_version: u64,
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+impl Natives for BlockGovernance<'_> {
+    fn addresses(&self) -> &[Address] {
+        self.inner.addresses()
+    }
+
+    fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
+        if self.protocol_version == 0 {
+            if address == upgrade::ADDRESS && upgrade::is_zero_downtime_method(input) {
+                return upgrade::UNKNOWN_METHOD_GAS;
+            }
+            if address == gov::ADDRESS && gov::is_zero_downtime_method(input) {
+                return gov::UNKNOWN_METHOD_GAS;
+            }
+        }
+        self.inner.required_gas(address, input)
+    }
+
+    fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+        if self.protocol_version == 0 {
+            if call.address == upgrade::ADDRESS && upgrade::is_zero_downtime_method(call.input) {
+                return NativeOutcome::Halt("unknown upgrade method".into());
+            }
+            if call.address == gov::ADDRESS && gov::is_zero_downtime_method(call.input) {
+                return NativeOutcome::Halt("unknown gov method".into());
+            }
+        }
+        self.inner.run(call, state)
+    }
+
+    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+        self.inner.begin_block_at(env, state, self.protocol_version)
+    }
+
+    fn needs_tip_total(&self) -> bool {
+        self.inner.needs_tip_total()
+    }
+
+    fn end_block(
+        &self,
+        env: &Env,
+        state: &mut dyn NativeState,
+        fees: BlockFees,
+    ) -> Result<(), HookError> {
+        let ref_version = if self.protocol_version == 0 {
+            0
+        } else {
+            self.next_protocol_version
+        };
+        self.inner.end_block_at(env, state, fees, ref_version)
+    }
 }
 
 /// The block staking's hooks see.
@@ -146,47 +321,7 @@ impl Natives for Governance {
     }
 
     fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        let notices = upgrade::begin_block(&self.upgrades, state, env.number, false)?;
-        for notice in notices {
-            eprintln!("block {}: upgrade: {notice}", env.number);
-        }
-        // Gov writes its genesis at the end of the chain's first block, so a
-        // block that begins before gov has params is the first.
-        if let Some(genesis) = &self.distribution {
-            if self.staking.is_none() {
-                return Err("evm_distribution requires evm_staking".into());
-            }
-            if !params::has_gov(state) && !params::has_distribution(state) {
-                distribution::write_genesis(state, genesis, env.time_nanos)?;
-            }
-            // An imported snapshot may have been produced under different
-            // rules even when the local store was just created.
-            let mut store = distribution::storage::DistributionStore::new(state);
-            if store.tracks_collected_fees() != genesis.track_collected_fees
-                || store.settlement_offset() != genesis.settlement_offset
-                || (genesis.settlement_offset.is_some()
-                    && store.production_window() != genesis.production_window)
-                || (genesis.production_window.is_some()
-                    && store.participation()? != genesis.participation)
-            {
-                return Err("distribution fee tracking differs from genesis".into());
-            }
-        }
-        if let Some(genesis) = &self.staking {
-            if !params::has_gov(state) && !params::has_staking(state) {
-                staking::write_genesis_with_distribution(
-                    staking_block(env),
-                    state,
-                    genesis,
-                    self.distribution.is_some(),
-                )?;
-            }
-            if let Some(offset) = self.distribution.as_ref().and_then(|d| d.settlement_offset) {
-                distribution::storage::DistributionStore::new(state)
-                    .begin_deferred(env, genesis, offset)?;
-            }
-        }
-        Ok(())
+        self.begin_block_at(env, state, 0)
     }
 
     fn needs_tip_total(&self) -> bool {
@@ -201,33 +336,6 @@ impl Natives for Governance {
         state: &mut dyn NativeState,
         fees: BlockFees,
     ) -> Result<(), HookError> {
-        gov::write_genesis(state, &self.genesis, env.number)?;
-        for failure in gov::end_block(&self.electorate, state, env.number, env.time_nanos) {
-            let kind = if failure.degraded {
-                "over stored data"
-            } else {
-                ""
-            };
-            log_failure(env.number, "gov", kind, failure.message);
-        }
-        // Settle against the bonded set that served this epoch, before staking
-        // applies staged changes and runs the distribution hooks.
-        if self.needs_tip_total() {
-            distribution::end_block_collected(state, env, fees)?;
-        } else if self.distribution.is_some() {
-            for failure in distribution::end_block(state, env, fees.gas_used)? {
-                log_failure(env.number, "distribution", "over stored data", failure);
-            }
-        }
-        if self.staking.is_some() {
-            for failure in staking::end_block_with_distribution(
-                state,
-                staking_block(env),
-                self.distribution.is_some(),
-            )? {
-                log_failure(env.number, "staking", "", failure);
-            }
-        }
-        Ok(())
+        self.end_block_at(env, state, fees, 0)
     }
 }

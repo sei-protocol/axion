@@ -27,10 +27,16 @@ struct StoredEpoch {
     next_road: u64,
     params: ConsensusParams,
     committee: Committee,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    protocol_version: u64,
 }
 
 impl StoredEpoch {
     fn same(&self, other: &Self) -> bool {
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if self.protocol_version != other.protocol_version {
+            return false;
+        }
         self.first_road == other.first_road
             && self.next_road == other.next_road
             && self.params == other.params
@@ -51,6 +57,8 @@ struct Inner {
     first_road: u64,
     params: ConsensusParams,
     epochs: RwLock<BTreeMap<u64, StoredEpoch>>,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    supported_versions: RwLock<(u64, u64)>,
     slot: Option<Mutex<Slot>>,
 }
 
@@ -68,6 +76,33 @@ impl Registry {
     pub fn with_params(
         genesis: Genesis,
         params: ConsensusParams,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::with_params_inner(
+            genesis,
+            params,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            0,
+            dir,
+        )
+    }
+
+    /// Load saved committees with an explicit genesis `protocol_version` so
+    /// epochs `0` and `1` (and state-sync trust anchors) match a `v >= 1` chain.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn with_params_and_protocol_version(
+        genesis: Genesis,
+        params: ConsensusParams,
+        genesis_protocol_version: u64,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::with_params_inner(genesis, params, genesis_protocol_version, dir)
+    }
+
+    fn with_params_inner(
+        genesis: Genesis,
+        params: ConsensusParams,
+        #[cfg(feature = "zero-downtime-upgrades")] genesis_protocol_version: u64,
         dir: Option<&Path>,
     ) -> Result<Self> {
         params.validate()?;
@@ -89,6 +124,8 @@ impl Registry {
                     next_road: e0_next,
                     params,
                     committee: genesis.committee.clone(),
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: genesis_protocol_version,
                 },
             ),
             (
@@ -98,6 +135,8 @@ impl Registry {
                     next_road: e1_next,
                     params,
                     committee: genesis.committee,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: genesis_protocol_version,
                 },
             ),
         ]);
@@ -127,6 +166,11 @@ impl Registry {
             first_road: genesis.first_road,
             params,
             epochs: RwLock::new(epochs),
+            #[cfg(feature = "zero-downtime-upgrades")]
+            supported_versions: RwLock::new((
+                axion_giga::epochs::SUPPORTED_PROTOCOL_VERSION_MIN,
+                axion_giga::epochs::SUPPORTED_PROTOCOL_VERSION_MAX,
+            )),
             slot,
         }));
         registry.persist(
@@ -162,6 +206,8 @@ impl Registry {
                     first_road: entry.first_road,
                     next_road: entry.next_road,
                     members,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: entry.protocol_version,
                 }
             })
             .collect()
@@ -216,6 +262,8 @@ impl Registry {
                         next_road: end,
                         params: latest_entry.params,
                         committee: latest_entry.committee.clone(),
+                        #[cfg(feature = "zero-downtime-upgrades")]
+                        protocol_version: latest_entry.protocol_version,
                     },
                 );
             }
@@ -250,6 +298,8 @@ impl Registry {
                     next_road: e.next_road,
                     params: e.params,
                     committee: Committee::new(members.collect())?,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: e.protocol_version,
                 },
             );
         }
@@ -318,13 +368,57 @@ impl Registry {
             )
             .into());
         }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        {
+            let (min_v, max_v) = *self
+                .0
+                .supported_versions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = epochs.get(&first) {
+                axion_giga::epochs::check_protocol_version_range(
+                    entry.protocol_version,
+                    min_v,
+                    max_v,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
+    }
+
+    /// Overrides the supported `[V_min, V_max]` protocol version range used to gate
+    /// epoch admission and consensus signing/voting.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn set_supported_protocol_versions(&self, min: u64, max: u64) {
+        *self
+            .0
+            .supported_versions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = (min, max);
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    fn version_supported(&self, version: u64) -> bool {
+        let (min_v, max_v) = *self
+            .0
+            .supported_versions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        axion_giga::epochs::check_protocol_version_range(version, min_v, max_v).is_ok()
     }
 
     fn persist(&self, epochs: &BTreeMap<u64, StoredEpoch>) -> Result<()> {
         let Some(slot) = &self.0.slot else {
             return Ok(());
         };
+        #[cfg(feature = "zero-downtime-upgrades")]
+        let record = if epochs.values().any(|e| e.protocol_version != 0) {
+            encode_v3(self.0.first_road, epochs)
+        } else {
+            encode_v2(self.0.first_road, epochs)
+        };
+        #[cfg(not(feature = "zero-downtime-upgrades"))]
         let record = encode_v2(self.0.first_road, epochs);
         Ok(slot
             .lock()
@@ -349,9 +443,17 @@ impl Epochs for Ahead<'_> {
             .iter()
             .find(|(_, e)| (e.first_road..e.next_road).contains(&road))
         {
+            #[cfg(feature = "zero-downtime-upgrades")]
+            if !self.0.version_supported(entry.protocol_version) {
+                return None;
+            }
             return Some(entry.to_epoch(index));
         }
         let (&latest, entry) = epochs.last_key_value()?;
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if !self.0.version_supported(entry.protocol_version) {
+            return None;
+        }
         if road < entry.next_road {
             return None;
         }
@@ -372,10 +474,14 @@ impl Epochs for Ahead<'_> {
 impl Epochs for Registry {
     fn epoch(&self, road: u64) -> Option<Epoch> {
         let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
-        epochs
+        let (&index, entry) = epochs
             .iter()
-            .find(|(_, e)| (e.first_road..e.next_road).contains(&road))
-            .map(|(&index, entry)| entry.to_epoch(index))
+            .find(|(_, e)| (e.first_road..e.next_road).contains(&road))?;
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if !self.version_supported(entry.protocol_version) {
+            return None;
+        }
+        Some(entry.to_epoch(index))
     }
 }
 
@@ -421,6 +527,28 @@ fn encode_v2(first_road: u64, epochs: &BTreeMap<u64, StoredEpoch>) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "zero-downtime-upgrades")]
+fn encode_v3(first_road: u64, epochs: &BTreeMap<u64, StoredEpoch>) -> Vec<u8> {
+    let mut out = b"epoch-params-v3".to_vec();
+    out.extend_from_slice(&first_road.to_be_bytes());
+    for (index, entry) in epochs {
+        out.extend_from_slice(&index.to_be_bytes());
+        out.extend_from_slice(&entry.first_road.to_be_bytes());
+        out.extend_from_slice(&entry.next_road.to_be_bytes());
+        out.extend_from_slice(&entry.protocol_version.to_be_bytes());
+        let params = entry.params.encode();
+        out.extend_from_slice(&(params.len() as u32).to_be_bytes());
+        out.extend_from_slice(&params);
+        out.extend_from_slice(&(entry.committee.members().len() as u32).to_be_bytes());
+        for m in entry.committee.members() {
+            out.extend_from_slice(&m.key);
+            out.extend_from_slice(&m.joined.to_be_bytes());
+            out.extend_from_slice(&m.weight.to_be_bytes());
+        }
+    }
+    out
+}
+
 fn decode_record(
     record: &[u8],
     genesis_params: ConsensusParams,
@@ -436,13 +564,34 @@ fn decode_record(
     let u64_of = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
     let u32_of = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
 
-    if let Some(mut body) = record.strip_prefix(b"epoch-params-v2") {
+    let (mut body, has_protocol_version) =
+        if let Some(body) = record.strip_prefix(b"epoch-params-v3") {
+            #[cfg(not(feature = "zero-downtime-upgrades"))]
+            {
+                let _ = body;
+                return Err("saved epoch record requires zero-downtime-upgrades feature".into());
+            }
+            #[cfg(feature = "zero-downtime-upgrades")]
+            (Some(body), true)
+        } else {
+            (record.strip_prefix(b"epoch-params-v2"), false)
+        };
+
+    if let Some(mut body) = body.take() {
         let first_road = u64_of(take(&mut body, 8)?);
         let mut epochs = BTreeMap::new();
         while !body.is_empty() {
             let index = u64_of(take(&mut body, 8)?);
             let e_first = u64_of(take(&mut body, 8)?);
             let e_next = u64_of(take(&mut body, 8)?);
+            #[cfg(feature = "zero-downtime-upgrades")]
+            let protocol_version = if has_protocol_version {
+                u64_of(take(&mut body, 8)?)
+            } else {
+                0
+            };
+            #[cfg(not(feature = "zero-downtime-upgrades"))]
+            let _ = has_protocol_version;
             let plen = u32_of(take(&mut body, 4)?) as usize;
             let params = ConsensusParams::decode(take(&mut body, plen)?)?;
             params.validate()?;
@@ -468,6 +617,8 @@ fn decode_record(
                     next_road: e_next,
                     params,
                     committee: Committee::new(members)?,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version,
                 },
             );
         }
@@ -518,6 +669,8 @@ fn decode_record(
                 next_road: e_next,
                 params: genesis_params,
                 committee: Committee::new(members)?,
+                #[cfg(feature = "zero-downtime-upgrades")]
+                protocol_version: 0,
             },
         );
     }
@@ -644,6 +797,8 @@ mod tests {
                 next_road: 5 + 4 * LENGTH,
                 params: r.0.params,
                 committee: committee(7),
+                #[cfg(feature = "zero-downtime-upgrades")]
+                protocol_version: 0,
             },
         );
         r.persist(&saved).unwrap();
@@ -782,5 +937,77 @@ mod tests {
             (e3.index, e3.first_road, e3.next_road),
             (3, 1 + 2 * LENGTH + 50_000, 1 + 2 * LENGTH + 100_000)
         );
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    #[test]
+    fn persists_protocol_version_across_restart_state_sync_and_gates_voting() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = axion_giga::epochs::EpochParams {
+            first_road: 1,
+            params: ConsensusParams {
+                epoch_length: LENGTH,
+                ..Default::default()
+            },
+            weights: vec![([1; 32], 1)],
+        };
+        let gen = params.genesis_with_protocol_version(1).unwrap();
+        let giga_row = params
+            .after(Some(gen.clone()), LENGTH, || Ok(vec![([1; 32], 1)]))
+            .unwrap()
+            .unwrap()
+            .with_newest_protocol_version(2)
+            .unwrap();
+
+        let r = Registry::with_params_and_protocol_version(
+            genesis(1, 1),
+            params.params,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
+        // Before any row is recorded, genesis trust-anchor snapshots already carry v1.
+        assert_eq!(
+            r.snapshot_epochs()
+                .iter()
+                .map(|e| e.protocol_version)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        assert_eq!(r.snapshot_epochs(), gen.epochs());
+
+        r.record(&giga_row).unwrap();
+        drop(r);
+
+        // Reopen across restart: protocol_version MUST survive on disk and in
+        // Chapter 04 state-sync trust-anchor snapshots (section 4.5 step A2).
+        let reopened = Registry::with_params_and_protocol_version(
+            genesis(1, 1),
+            params.params,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
+        let snap = reopened.snapshot_epochs();
+        assert_eq!(
+            snap.iter().map(|e| e.protocol_version).collect::<Vec<_>>(),
+            vec![1, 1, 2]
+        );
+        assert_eq!(snap, giga_row.epochs());
+
+        // Lagging binary (max supported = 1) MUST still pass restart check during epoch 1
+        // (preserving the grace window before epoch 2 starts), refuse epoch 2 for consensus
+        // voting, and fail restart check once resuming at epoch 2.
+        reopened.set_supported_protocol_versions(0, 1);
+        assert!(reopened.epoch(1 + LENGTH).is_some());
+        assert!(reopened.check(1 + LENGTH).is_ok());
+        assert!(reopened.epoch(1 + 2 * LENGTH).is_none());
+        assert!(Ahead(&reopened).epoch(1 + 2 * LENGTH).is_none());
+        assert!(reopened.check(1 + 2 * LENGTH).is_err());
+
+        // Upgraded binary (max supported = 2) admits epoch 2 and passes restart check.
+        reopened.set_supported_protocol_versions(0, 2);
+        assert!(reopened.epoch(1 + 2 * LENGTH).is_some());
+        assert!(reopened.check(1 + 2 * LENGTH).is_ok());
     }
 }

@@ -43,6 +43,17 @@ pub fn end_block(
     number: u64,
     now: u64,
 ) -> Vec<Failure> {
+    end_block_with_protocol(electorate, g, number, now, 0, 0)
+}
+
+pub fn end_block_with_protocol(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+    number: u64,
+    now: u64,
+    current_epoch: u64,
+    active_version: u64,
+) -> Vec<Failure> {
     let mut failures = Vec::new();
     drain(
         g,
@@ -57,7 +68,18 @@ pub fn end_block(
         now,
         &mut failures,
         &mut |g, id, end, budget, failures| {
-            end_voting(electorate, g, number, now, id, end, budget, failures)
+            end_voting(
+                electorate,
+                g,
+                number,
+                now,
+                current_epoch,
+                active_version,
+                id,
+                end,
+                budget,
+                failures,
+            )
         },
     );
     failures
@@ -146,6 +168,8 @@ fn end_voting(
     g: &mut GovStore<'_>,
     number: u64,
     now: u64,
+    current_epoch: u64,
+    active_version: u64,
     id: u64,
     end: u64,
     budget: &mut u64,
@@ -170,7 +194,7 @@ fn end_voting(
     }
     if outcome.passes {
         prop.status = STATUS_PASSED;
-        if let Err(error) = content::execute(g, number, id) {
+        if let Err(error) = content::execute(g, number, current_epoch, active_version, id) {
             prop.status = STATUS_FAILED;
             failures.push(Failure {
                 degraded: error.degraded,

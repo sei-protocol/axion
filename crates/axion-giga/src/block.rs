@@ -70,6 +70,12 @@ pub struct Network {
     /// The epochs of an Autobahn network, whose registry row its roads
     /// write, or `None` for a chain that writes none.
     pub epochs: Option<Arc<EpochParams>>,
+    /// Genesis `protocol_version` (`0` = legacy, `1` = zero-downtime upgrades opt-in).
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub genesis_protocol_version: u64,
+    /// Inclusive `[V_min, V_max]` protocol version range supported by this binary.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub supported_protocol_versions: (u64, u64),
     /// Genesis hash signed by reward contributors on a participating chain.
     pub reward_domain: Option<Hash>,
 }
@@ -138,6 +144,13 @@ impl Network {
             sedna_height: None,
             alloc: None,
             epochs: None,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            genesis_protocol_version: 0,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            supported_protocol_versions: (
+                crate::epochs::SUPPORTED_PROTOCOL_VERSION_MIN,
+                crate::epochs::SUPPORTED_PROTOCOL_VERSION_MAX,
+            ),
             reward_domain: None,
         }
     }
@@ -473,6 +486,35 @@ fn plan_on(
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let (active_protocol_version, next_protocol_version) = match &network.epochs {
+        Some(params) => {
+            let (v, next_v) = params
+                .active_and_next_protocol_versions(
+                    state,
+                    block.height,
+                    network.genesis_protocol_version,
+                )
+                .map_err(|e| internal(e.to_string()))?;
+            let (min_v, max_v) = network.supported_protocol_versions;
+            crate::epochs::check_protocol_version_range(v, min_v, max_v)
+                .map_err(|e| internal(e.to_string()))?;
+            (v, next_v)
+        }
+        None => (0, 0),
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let block_gov = network
+        .governance
+        .as_deref()
+        .map(|g| g.for_protocol_version(active_protocol_version, next_protocol_version));
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let base_natives: &dyn Natives = match &block_gov {
+        Some(g) => g,
+        None => &NoNatives,
+    };
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let base_natives: &dyn Natives = network.natives();
     let (production, participation) = activities(
         network,
         epoch_registry.as_ref(),
@@ -489,13 +531,13 @@ fn plan_on(
             .alloc
             .as_deref()
             .filter(|a| a.height == block.height),
-        natives: network.natives(),
+        natives: base_natives,
     };
     let natives =
         if genesis.protocol_accounts || genesis.alloc.is_some() || genesis.production.is_some() {
             &genesis as &dyn Natives
         } else {
-            network.natives()
+            base_natives
         };
     #[cfg(feature = "sedna")]
     let charged = sedna::Charge::new(natives, state, &sedna.fees)?;
@@ -506,7 +548,8 @@ fn plan_on(
         &charged
     };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
-    let (planned, removed) = plan_cut(
+    #[allow(unused_mut)]
+    let (mut planned, removed) = plan_cut(
         engine,
         natives,
         state,
@@ -520,16 +563,33 @@ fn plan_on(
     // Stage writes for the next road to read while this one is being hashed.
     // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
     // `apply` so `legacy_hash` overlaps with the next road's execution.
-    let staged = state.stage(block.height, &[("evm", &planned.writes)]);
-    let misc = misc_writes(network, &block);
-    let epochs = epoch_writes(
-        network,
-        state,
-        epoch_registry,
-        block.height,
-        &planned.writes,
-    )?;
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let (epochs, staged) = {
+        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+        let epochs = epoch_writes(
+            network,
+            state,
+            epoch_registry,
+            block.height,
+            &planned.writes,
+        )?;
+        (epochs, staged)
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let (epochs, staged) = {
+        let (epochs, upgrade_clears) = epoch_writes(
+            network,
+            state,
+            epoch_registry,
+            block.height,
+            &planned.writes,
+        )?;
+        planned.writes.extend(upgrade_clears);
+        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+        (epochs, staged)
+    };
     let epoch_written = !epochs.is_empty();
+    let misc = misc_writes(network, &block);
     let pending = staged
         .and_then(|staged| {
             state.stage_onto(
@@ -767,6 +827,7 @@ fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
 
 /// The new committee and epoch params depend on staking and governance changes
 /// made by this very block.
+#[cfg(not(feature = "zero-downtime-upgrades"))]
 fn epoch_writes(
     network: &Network,
     state: View<'_>,
@@ -804,6 +865,129 @@ fn epoch_writes(
             .collect(),
         None => Vec::new(),
     })
+}
+
+/// The new committee and epoch params depend on staking and governance changes
+/// made by this very block.
+/// Returns `(epoch_store_writes, evm_upgrade_slot_clears)`.
+#[cfg(feature = "zero-downtime-upgrades")]
+fn epoch_writes(
+    network: &Network,
+    state: View<'_>,
+    before: Option<Registry>,
+    height: u64,
+    writes: &[Write],
+) -> Result<(Vec<Write>, Vec<Write>), ExecuteError> {
+    let Some(params) = &network.epochs else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let closing = match before.as_ref() {
+        Some(reg) => reg
+            .epochs()
+            .iter()
+            .any(|e| e.next_road.checked_sub(1) == Some(height)),
+        None => params.closing_epoch(height).is_some(),
+    };
+    let Some(registry) = params
+        .registry_on_with_params(
+            before,
+            height,
+            network.genesis_protocol_version,
+            |slot| {
+                storage_after(
+                    state,
+                    writes,
+                    axion_gov::staking::ADDRESS.into_array(),
+                    slot,
+                )
+                .map(U256::from_be_bytes)
+            },
+            || {
+                let stored = axion_gov::params::read_autobahn_with(|slot| {
+                    storage_after(state, writes, axion_gov::params::ADDRESS.into_array(), slot)
+                })?;
+                stored.map(ConsensusParams::from_autobahn).transpose()
+            },
+        )
+        .map_err(|e| internal(e.to_string()))?
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut evm_clears = Vec::new();
+    let registry = if closing {
+        let upgrade_addr = axion_gov::upgrade::ADDRESS.into_array();
+        let read_u64 = |slot: U256| -> Result<u64, ExecuteError> {
+            storage_after(state, writes, upgrade_addr, slot)
+                .map(|b| U256::from_be_bytes(b).as_limbs()[0])
+                .map_err(|e| internal(e.to_string()))
+        };
+        let pending = axion_gov::upgrade::PendingProtocolUpgrade {
+            plan_id: read_u64(U256::from(axion_gov::upgrade::SLOT_PENDING_PLAN_ID))?,
+            version: read_u64(U256::from(axion_gov::upgrade::SLOT_PENDING_VERSION))?,
+            earliest_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EARLIEST_EPOCH))?,
+            expiry_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EXPIRY_EPOCH))?,
+            min_readiness_bps: read_u64(U256::from(axion_gov::upgrade::SLOT_MIN_READINESS_BPS))?,
+        };
+        let newest = registry
+            .epochs()
+            .last()
+            .ok_or_else(|| internal("empty epoch registry".to_owned()))?;
+        let current_version = newest.protocol_version;
+        let target_epoch = newest.index;
+        let weights: Vec<([u8; 32], u64)> =
+            newest.members.iter().map(|m| (m.key, m.weight)).collect();
+        let plan_id = pending.plan_id;
+        let mut signal_err: Option<ExecuteError> = None;
+        let outcome = axion_gov::upgrade::evaluate_readiness_pure(
+            current_version,
+            target_epoch,
+            pending,
+            &weights,
+            |key| match read_u64(axion_gov::upgrade::validator_signal_slot(plan_id, key)) {
+                Ok(v) => v,
+                Err(e) => {
+                    if signal_err.is_none() {
+                        signal_err = Some(e);
+                    }
+                    0
+                }
+            },
+        );
+        if let Some(err) = signal_err {
+            return Err(err);
+        }
+        if outcome.cleared {
+            for slot_num in [
+                axion_gov::upgrade::SLOT_PENDING_VERSION,
+                axion_gov::upgrade::SLOT_EARLIEST_EPOCH,
+                axion_gov::upgrade::SLOT_EXPIRY_EPOCH,
+                axion_gov::upgrade::SLOT_MIN_READINESS_BPS,
+                axion_gov::upgrade::SLOT_PENDING_PLAN_ID,
+            ] {
+                let slot = U256::from(slot_num).to_be_bytes::<32>();
+                evm_clears.push(Write {
+                    key: storage_key(&upgrade_addr, &slot).to_vec(),
+                    value: None,
+                });
+            }
+        }
+        if outcome.activated {
+            registry
+                .with_newest_protocol_version(outcome.next_version)
+                .map_err(|e| internal(e.to_string()))?
+        } else {
+            registry
+        }
+    } else {
+        registry
+    };
+    Ok((
+        vec![Write {
+            key: EPOCH_KEY.to_vec(),
+            value: Some(registry.encode()),
+        }],
+        evm_clears,
+    ))
 }
 
 /// `address`'s storage `slot` once the block whose EVM writes are `writes` has

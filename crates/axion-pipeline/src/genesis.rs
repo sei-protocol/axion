@@ -180,6 +180,10 @@ pub fn network_from_genesis(
         genesis.epoch,
         &committee,
     )));
+    #[cfg(feature = "zero-downtime-upgrades")]
+    {
+        network.genesis_protocol_version = genesis.protocol_version;
+    }
     Ok((network, committee, alloc))
 }
 

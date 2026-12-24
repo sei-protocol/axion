@@ -39,7 +39,7 @@ const WEI_PER_USEI: u64 = 1_000_000_000_000;
 const PAGE_LIMIT: u64 = 100;
 const PAGE_KEY_LENGTH: usize = 8;
 
-const UNKNOWN_METHOD_GAS: u64 = 3_000;
+pub(crate) const UNKNOWN_METHOD_GAS: u64 = 3_000;
 const TRANSACTION_GAS: u64 = 2_000;
 const TRANSACTION_BYTE_GAS: u64 = 30;
 const QUERY_GAS: u64 = 1_000;
@@ -128,6 +128,25 @@ pub fn end_block(
     end::end_block(electorate, &mut GovStore::new(state), number, now)
 }
 
+/// Runs gov's end block with the active epoch and protocol version for Chapter 06 proposals.
+pub fn end_block_with_protocol(
+    electorate: &Electorate,
+    state: &mut dyn NativeState,
+    number: u64,
+    now: u64,
+    current_epoch: u64,
+    active_version: u64,
+) -> Vec<Failure> {
+    end::end_block_with_protocol(
+        electorate,
+        &mut GovStore::new(state),
+        number,
+        now,
+        current_epoch,
+        active_version,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
     Vote,
@@ -137,6 +156,10 @@ enum Method {
     SubmitParamChange,
     SubmitUpgrade,
     SubmitCancel,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    SubmitProtocolUpgrade,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    SubmitCancelProtocolUpgrade,
     Proposal,
     Proposals,
     GetVote,
@@ -157,6 +180,10 @@ static METHODS: LazyLock<Vec<([u8; 4], Method)>> = LazyLock::new(|| {
         ("submitParamChangeProposal(string,string,bool,(string,string,bytes)[])", Method::SubmitParamChange),
         ("submitSoftwareUpgradeProposal(string,string,bool,(string,uint64,string))", Method::SubmitUpgrade),
         ("submitCancelSoftwareUpgradeProposal(string,string,bool,string)", Method::SubmitCancel),
+        #[cfg(feature = "zero-downtime-upgrades")]
+        ("submitProtocolUpgradeProposal(string,string,bool,uint64,uint64,uint64,uint64)", Method::SubmitProtocolUpgrade),
+        #[cfg(feature = "zero-downtime-upgrades")]
+        ("submitCancelProtocolUpgradeProposal(string,string,bool,uint64)", Method::SubmitCancelProtocolUpgrade),
         ("proposal(uint64)", Method::Proposal),
         ("proposals(int32,address,address,bytes)", Method::Proposals),
         ("getVote(uint64,address)", Method::GetVote),
@@ -201,8 +228,25 @@ impl Method {
         matches!(
             self,
             Deposit | SubmitText | SubmitParamChange | SubmitUpgrade | SubmitCancel
-        )
+        ) || {
+            #[cfg(feature = "zero-downtime-upgrades")]
+            {
+                matches!(self, SubmitProtocolUpgrade | SubmitCancelProtocolUpgrade)
+            }
+            #[cfg(not(feature = "zero-downtime-upgrades"))]
+            {
+                false
+            }
+        }
     }
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+pub(crate) fn is_zero_downtime_method(input: &[u8]) -> bool {
+    matches!(
+        method(input),
+        Some(Method::SubmitProtocolUpgrade | Method::SubmitCancelProtocolUpgrade)
+    )
 }
 
 pub fn required_gas(input: &[u8]) -> u64 {
@@ -425,6 +469,63 @@ fn dispatch(
                     title,
                     description,
                     name,
+                    isExpedited: is_expedited,
+                }),
+            )
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        Method::SubmitProtocolUpgrade => {
+            let (
+                title,
+                description,
+                is_expedited,
+                version,
+                earliest_epoch,
+                expiry_epoch,
+                min_readiness_bps,
+            ) = decode::<(
+                sol_data::Bytes,
+                sol_data::Bytes,
+                Bool,
+                Uint<64>,
+                Uint<64>,
+                Uint<64>,
+                Uint<64>,
+            )>(args)?;
+            content::check_text(&title, &description).map_err(revert)?;
+            upgrade::validate_protocol_upgrade_basic(
+                version,
+                earliest_epoch,
+                expiry_epoch,
+                min_readiness_bps,
+            )
+            .map_err(revert)?;
+            submit(
+                &ctx,
+                &mut g,
+                Content::ProtocolUpgrade(ProtocolUpgradeContent {
+                    title,
+                    description,
+                    version,
+                    earliestEpoch: earliest_epoch,
+                    expiryEpoch: expiry_epoch,
+                    minReadinessBps: min_readiness_bps,
+                    isExpedited: is_expedited,
+                }),
+            )
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        Method::SubmitCancelProtocolUpgrade => {
+            let (title, description, is_expedited, plan_id) =
+                decode::<(sol_data::Bytes, sol_data::Bytes, Bool, Uint<64>)>(args)?;
+            content::check_text(&title, &description).map_err(revert)?;
+            submit(
+                &ctx,
+                &mut g,
+                Content::CancelProtocolUpgrade(CancelProtocolUpgradeContent {
+                    title,
+                    description,
+                    planId: plan_id,
                     isExpedited: is_expedited,
                 }),
             )

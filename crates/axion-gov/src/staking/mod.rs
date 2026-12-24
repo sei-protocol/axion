@@ -11,6 +11,8 @@ pub mod staged;
 pub mod storage;
 mod validator;
 
+#[cfg(feature = "zero-downtime-upgrades")]
+use alloy_primitives::B256;
 use alloy_primitives::{address, keccak256, Address, U256};
 use axion_engine::NativeState;
 
@@ -54,6 +56,13 @@ pub fn bonded_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValida
 /// set does not add up.
 pub fn epoch_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValidator>, String> {
     storage::StakingStore::new(state).epoch_validators()
+}
+
+/// The 32-byte consensus key registered for validator operator `op`, or zero
+/// when `op` is not a registered validator.
+#[cfg(feature = "zero-downtime-upgrades")]
+pub fn consensus_pubkey(state: &mut dyn NativeState, op: Address) -> B256 {
+    storage::StakingStore::new(state).consensus_pubkey(op)
 }
 
 /// Writes `p` as the params precompile's staking params and as the params

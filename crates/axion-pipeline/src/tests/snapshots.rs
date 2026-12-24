@@ -249,13 +249,9 @@ fn follows_on_from_the_snapshot_it_wrote() {
     }
     let store = Backend::Redb.open(&data, Retention::ALL).unwrap();
     source.store = Some(Arc::from(store));
-    let producer = snapshot::Producer::new(
-        snapshots.clone(),
-        "test".into(),
-        50,
-        (1, DEFAULT_EPOCH_LENGTH),
-    )
-    .unwrap();
+    let producer =
+        snapshot::Producer::new(snapshots.clone(), "test".into(), 50, source.epochs.clone())
+            .unwrap();
     source.snapshots = Some(producer);
     let (qc, blocks) = (proof.commit_qc.clone().unwrap(), proof.lane_blocks.clone());
     source.snapshots.as_mut().unwrap().verified(150, qc, blocks);

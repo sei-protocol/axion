@@ -450,11 +450,7 @@ fn plan_on(
     {
         let length = epoch_registry
             .as_ref()
-            .and_then(|r| {
-                r.epochs()
-                    .iter()
-                    .find(|e| (e.first_road..e.next_road).contains(&block.height))
-            })
+            .and_then(|r| r.epoch_at(block.height))
             .map(|e| e.params.epoch_length)
             .or_else(|| network.epochs.as_ref().map(|e| e.params.epoch_length))
             .unwrap_or(0);
@@ -479,7 +475,7 @@ fn plan_on(
         .map(AccountInfo::from_balance);
     let (production, participation) = activities(
         network,
-        state,
+        epoch_registry.as_ref(),
         &block,
         parent_app_hash,
         producers.as_deref(),
@@ -569,7 +565,7 @@ type Activities<'a> = (
 /// or application certificate, whose selection of signers can vary by node.
 fn activities<'a>(
     network: &Network,
-    state: View<'_>,
+    registry: Option<&Registry>,
     block: &Block,
     parent_app_hash: Option<Hash>,
     producers: Option<&'a [[u8; 32]]>,
@@ -594,34 +590,22 @@ fn activities<'a>(
         .epochs
         .as_ref()
         .ok_or_else(|| internal("missing production epochs".into()))?;
-    let road_in_epoch = height
-        .checked_sub(epochs.first_road)
-        .and_then(|n| n.checked_rem(epochs.params.epoch_length))
+    // Only the first road runs before the registry is written. Production
+    // and evidence must use the same schedule as the block context.
+    let genesis;
+    let registry = match registry {
+        Some(row) => row,
+        None if height == epochs.first_road => {
+            genesis = epochs.genesis().map_err(|e| internal(e.to_string()))?;
+            &genesis
+        }
+        None => return Err(internal("missing production registry".into())),
+    };
+    let epoch = registry
+        .epoch_at(height)
         .ok_or_else(|| internal("production road outside the epoch schedule".into()))?;
-    let registry = if road_in_epoch == 0 || evidence.as_ref().is_some_and(|v| !v.is_empty()) {
-        Some(if height == epochs.first_road {
-            epochs.genesis().map_err(|e| internal(e.to_string()))?
-        } else {
-            crate::epochs::read(state)
-                .map_err(|e| internal(e.to_string()))?
-                .ok_or_else(|| internal("missing production registry".into()))?
-        })
-    } else {
-        None
-    };
-    let members = if road_in_epoch == 0 {
-        let epoch = registry
-            .as_ref()
-            .and_then(|r| {
-                r.epochs()
-                    .iter()
-                    .find(|e| e.first_road == height && Some(e.index) == epochs.epoch_of(height))
-            })
-            .ok_or_else(|| internal("missing production committee".into()))?;
-        Some(&epoch.members)
-    } else {
-        None
-    };
+    let road_in_epoch = height - epoch.first_road;
+    let members = (road_in_epoch == 0).then_some(&epoch.members);
     let production = axion_gov::distribution::Production {
         road_in_epoch,
         committee: members.map(|ms| ms.iter().map(|m| m.key).collect()),
@@ -634,8 +618,8 @@ fn activities<'a>(
         let parent_app_hash = parent_app_hash
             .ok_or_else(|| internal("participation requires the sealed parent app hash".into()))?;
         let votes = verify_evidence(
-            registry.as_ref(),
-            epochs,
+            registry,
+            epochs.first_road,
             height,
             params.evidence_grace,
             domain,
@@ -660,8 +644,8 @@ fn activities<'a>(
 /// The registry retained in application state includes the previous
 /// committee at rollover. Both signatures use the source epoch's keys.
 fn verify_evidence(
-    registry: Option<&crate::epochs::Registry>,
-    epochs: &EpochParams,
+    registry: &Registry,
+    first_road: u64,
     height: u64,
     grace: u64,
     domain: Hash,
@@ -682,15 +666,16 @@ fn verify_evidence(
         else {
             continue;
         };
-        let Some(index) = epochs.epoch_of(road) else {
-            continue;
-        };
-        if sources.contains_key(&index) || record.epoch() != Some(index) {
+        if road < first_road {
             continue;
         }
         let epoch = registry
-            .and_then(|r| r.epochs().iter().find(|e| e.index == index))
+            .epoch_at(road)
             .ok_or_else(|| internal("missing reward source committee".into()))?;
+        let index = epoch.index;
+        if sources.contains_key(&index) || record.epoch() != Some(index) {
+            continue;
+        }
         let members = epoch
             .members
             .iter()

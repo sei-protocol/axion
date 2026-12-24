@@ -394,7 +394,6 @@ fn open_chain(
     };
 
     let resumed = if let Some(dir) = &flags.data {
-        let epoch_length = params.epoch_length;
         let snapshot_every = flags.snapshot_every;
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
@@ -428,13 +427,13 @@ fn open_chain(
                 dir.clone(),
                 chain_id,
                 snapshot_every,
-                (first_road, epoch_length),
+                chain.epochs.clone(),
             );
             chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         if let Some(dir) = &flags.state_sync_snapshots {
             let producer =
-                state_sync::Producer::new(dir.clone(), snapshot_every, (first_road, epoch_length));
+                state_sync::Producer::new(dir.clone(), snapshot_every, chain.epochs.clone());
             chain.state_sync = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         let store: Arc<dyn Store> = Arc::from(store);

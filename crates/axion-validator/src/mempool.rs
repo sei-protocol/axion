@@ -1293,8 +1293,7 @@ impl Mempool {
 
     /// Idle blocks occupy the same buffer slots as blocks with transactions.
     pub(crate) fn seal_idle(&mut self, buffer: u64) -> Option<Payload> {
-        (self.is_empty() && self.has_seal_capacity(buffer))
-            .then(|| self.seal_count(SystemTime::now(), 0))
+        (self.is_empty() && self.has_seal_capacity(buffer)).then(|| self.seal(SystemTime::now()))
     }
 
     /// Seal early only when the next transaction would exceed a limit.

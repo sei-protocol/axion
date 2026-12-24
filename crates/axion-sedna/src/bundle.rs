@@ -20,6 +20,11 @@ pub const SIGMA_LEN: usize = 32;
 /// Maximum payload size accepted in a Sedna bundle (128 KiB, matching RPC cap).
 pub const MAX_PAYLOAD_LEN: u32 = 128 * 1024;
 
+/// Serialized bundle limit including its header and symbol metadata.
+pub const MAX_BUNDLE_LEN: usize = 128 * 1024;
+/// Cap excess work independently of the u16 wire field.
+pub const MAX_DECODE_OVERHEAD: usize = 32;
+
 /// Maximum symbols allowed in a single addressed bundle.
 pub const MAX_SYMBOLS_PER_BUNDLE: usize = 512;
 
@@ -31,12 +36,8 @@ pub const MIN_SYMBOL_LEN: u16 = 64;
 /// height, bounding pending accumulator memory against far-future expiries.
 pub const MAX_EXPIRY_WINDOW: u64 = 1_000;
 
-/// Maximum extra symbols `decode_threshold` may request above `k_src`,
-/// bounding GF(256) Gaussian elimination work per transaction.
-pub const MAX_DECODE_OVERHEAD: usize = 32;
-
 /// Fixed byte length of `PreHeader` (`H_pre`).
-pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2;
+pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2 + 8;
 
 /// Fixed byte overhead of a serialized bundle excluding symbol payloads
 /// (`M_h`: type byte + txID + lane + pre-header + commitment + 2 sigs + count).
@@ -53,6 +54,8 @@ pub struct PreHeader {
     pub nonce: u64,
     pub expiry: u64,
     pub fee_per_byte: u64,
+    /// Reserve the entire transaction limit on every lane that might complete it.
+    pub gas_limit: u64,
     pub payload_len: u32,
     pub symbol_len: u16,
     pub decode_threshold: u16,
@@ -69,6 +72,7 @@ impl PreHeader {
         out[57..61].copy_from_slice(&self.payload_len.to_be_bytes());
         out[61..63].copy_from_slice(&self.symbol_len.to_be_bytes());
         out[63..65].copy_from_slice(&self.decode_threshold.to_be_bytes());
+        out[65..73].copy_from_slice(&self.gas_limit.to_be_bytes());
         out
     }
 
@@ -85,6 +89,10 @@ impl PreHeader {
         let payload_len = u32::from_be_bytes(bytes[57..61].try_into().unwrap());
         let symbol_len = u16::from_be_bytes(bytes[61..63].try_into().unwrap());
         let decode_threshold = u16::from_be_bytes(bytes[63..65].try_into().unwrap());
+        let gas_limit = u64::from_be_bytes(bytes[65..73].try_into().unwrap());
+        if gas_limit == 0 {
+            return Err(BundleError::InvalidGasLimit);
+        }
         if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
             return Err(BundleError::InvalidPayloadLen(payload_len));
         }
@@ -100,14 +108,18 @@ impl PreHeader {
                 k_src,
             });
         }
-        let max_threshold = k_src.saturating_add(MAX_DECODE_OVERHEAD);
-        if usize::from(decode_threshold) > max_threshold {
+        let mut max = k_src + MAX_DECODE_OVERHEAD;
+        if variant == Variant::Mds {
+            max = max.min(codec::MDS_SYMBOLS);
+        }
+        if usize::from(decode_threshold) > max {
             return Err(BundleError::ThresholdAboveLimit {
                 threshold: decode_threshold,
-                max: max_threshold,
+                max,
             });
         }
         Ok(Self {
+            gas_limit,
             variant,
             sender,
             nonce,
@@ -145,8 +157,10 @@ pub enum BundleError {
     TrailingBytes,
     InvalidPayloadLen(u32),
     InvalidSymbolLen,
-    ThresholdBelowSourceBlocks { threshold: u16, k_src: usize },
+    InvalidGasLimit,
     ThresholdAboveLimit { threshold: u16, max: usize },
+    OversizedBundle,
+    ThresholdBelowSourceBlocks { threshold: u16, k_src: usize },
     EmptySymbols,
     TooManySymbols(usize),
     UnsortedOrDuplicateIndex(u32),
@@ -167,12 +181,16 @@ impl fmt::Display for BundleError {
             Self::Truncated => write!(f, "truncated Sedna bundle"),
             Self::TrailingBytes => write!(f, "trailing bytes after Sedna bundle"),
             Self::InvalidPayloadLen(n) => write!(f, "invalid Sedna payload length {n}"),
-            Self::InvalidSymbolLen => write!(f, "Sedna symbol length is zero"),
-            Self::ThresholdBelowSourceBlocks { threshold, k_src } => {
-                write!(f, "decode threshold {threshold} < source blocks {k_src}")
-            }
+            Self::InvalidGasLimit => write!(f, "zero Sedna gas limit"),
             Self::ThresholdAboveLimit { threshold, max } => {
                 write!(f, "decode threshold {threshold} exceeds max {max}")
+            }
+            Self::OversizedBundle => write!(f, "encoded bundle exceeds size limit"),
+            Self::InvalidSymbolLen => {
+                write!(f, "Sedna symbol length is below {MIN_SYMBOL_LEN} bytes")
+            }
+            Self::ThresholdBelowSourceBlocks { threshold, k_src } => {
+                write!(f, "decode threshold {threshold} < source blocks {k_src}")
             }
             Self::EmptySymbols => write!(f, "Sedna bundle carries no symbols"),
             Self::TooManySymbols(n) => write!(f, "Sedna bundle symbol count {n} exceeds cap"),
@@ -262,6 +280,9 @@ impl Bundle {
         if raw.first() != Some(&BUNDLE_TYPE_BYTE) {
             return Err(BundleError::NotSednaBundle);
         }
+        if raw.len() > MAX_BUNDLE_LEN {
+            return Err(BundleError::OversizedBundle);
+        }
         if raw.len() < BUNDLE_HEADER_OVERHEAD {
             return Err(BundleError::Truncated);
         }
@@ -301,6 +322,9 @@ impl Bundle {
             at += 4;
             if j == 0 || j <= prev_j {
                 return Err(BundleError::UnsortedOrDuplicateIndex(j));
+            }
+            if pre.variant == Variant::Mds && j > codec::MDS_SYMBOLS as u32 {
+                return Err(BundleError::Codec(CodecError::InvalidSymbolIndex(j)));
             }
             prev_j = j;
             symbols.push((j, raw[at..at + sym_len].to_vec()));
@@ -381,6 +405,8 @@ pub struct SendParams<'a> {
     pub nonce: u64,
     pub expiry: u64,
     pub fee_per_byte: u64,
+    /// Reserve the entire transaction limit on every lane that might complete it.
+    pub gas_limit: u64,
     pub symbol_len: u16,
     pub decode_threshold: u16,
     pub symbols_per_lane: usize,
@@ -411,25 +437,13 @@ pub fn build_bundles(
         return Err(BundleError::TooManySymbols(params.symbols_per_lane));
     }
 
+    let width = SYMBOL_META_OVERHEAD + usize::from(params.symbol_len);
+    if BUNDLE_HEADER_OVERHEAD + params.symbols_per_lane * width > MAX_BUNDLE_LEN {
+        return Err(BundleError::OversizedBundle);
+    }
     let mut msg = Vec::with_capacity(SIGMA_LEN + payload.len());
     msg.extend_from_slice(&params.sigma);
     msg.extend_from_slice(payload);
-
-    let k_src = codec::source_blocks(params.variant, msg.len(), usize::from(params.symbol_len))
-        .map_err(BundleError::Codec)?;
-    if usize::from(params.decode_threshold) < k_src {
-        return Err(BundleError::ThresholdBelowSourceBlocks {
-            threshold: params.decode_threshold,
-            k_src,
-        });
-    }
-    let max_threshold = k_src.saturating_add(MAX_DECODE_OVERHEAD);
-    if usize::from(params.decode_threshold) > max_threshold {
-        return Err(BundleError::ThresholdAboveLimit {
-            threshold: params.decode_threshold,
-            max: max_threshold,
-        });
-    }
 
     let pre = PreHeader {
         variant: params.variant,
@@ -437,10 +451,13 @@ pub fn build_bundles(
         nonce: params.nonce,
         expiry: params.expiry,
         fee_per_byte: params.fee_per_byte,
+        gas_limit: params.gas_limit,
         payload_len,
         symbol_len: params.symbol_len,
         decode_threshold: params.decode_threshold,
     };
+    // Keep sender and receiver acceptance criteria identical.
+    PreHeader::decode(&pre.encode())?;
     let commitment = commit(&params.sigma, payload);
     let tx_id = compute_tx_id(&pre, &commitment);
     let header_sig = sk.sign(&tx_id).to_bytes();
@@ -490,6 +507,7 @@ mod tests {
             nonce: 42,
             expiry: 100,
             fee_per_byte: 10,
+            gas_limit: 21_000,
             symbol_len: 128,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -498,6 +516,12 @@ mod tests {
         };
         let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
         assert_eq!(bundles.len(), 5);
+        let mut pre = bundles[0].header.pre;
+        pre.gas_limit = 0;
+        assert_eq!(
+            PreHeader::decode(&pre.encode()),
+            Err(BundleError::InvalidGasLimit)
+        );
         for b in &bundles {
             let raw = b.encode();
             assert!(is_sedna_bundle(&raw));
@@ -517,6 +541,7 @@ mod tests {
             nonce: 1,
             expiry: 10,
             fee_per_byte: 1,
+            gas_limit: 21_000,
             symbol_len: 64,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -530,7 +555,6 @@ mod tests {
             Err(BundleError::BundleSignatureInvalid)
         );
     }
-
     #[test]
     fn oversized_decode_threshold_is_rejected() {
         let pre = PreHeader {
@@ -539,6 +563,7 @@ mod tests {
             nonce: 1,
             expiry: 100,
             fee_per_byte: 1,
+            gas_limit: 21_000,
             payload_len: 100,
             symbol_len: 64,
             decode_threshold: 4000,

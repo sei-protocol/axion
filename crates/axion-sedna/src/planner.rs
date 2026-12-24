@@ -2,9 +2,10 @@
 //! (Theorems 3–5) and adversarial early-decode probability (Lemma 7).
 
 use crate::bundle::{
-    BUNDLE_HEADER_OVERHEAD, MAX_DECODE_OVERHEAD, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+    BUNDLE_HEADER_OVERHEAD, MAX_BUNDLE_LEN, MAX_DECODE_OVERHEAD, MAX_PAYLOAD_LEN,
+    MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
-use crate::codec::MAX_SOURCE_BLOCKS;
+use crate::codec::{self, Variant, MDS_SYMBOLS};
 
 /// Optimal naive-replication plan (Theorem 3).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,7 +27,7 @@ pub struct MdsPlan {
     pub early_decode_prob: f64,
 }
 
-/// Optimal rateless plan (Theorem 5).
+/// Minimum cost within the supported first-round rateless configurations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RatelessPlan {
     pub lanes: usize,
@@ -34,7 +35,11 @@ pub struct RatelessPlan {
     pub symbol_len: usize,
     pub decode_threshold: usize,
     pub total_bytes: usize,
+    /// Probability of missing the inclusion threshold when every sampled
+    /// honest lane publishes and the remaining lanes withhold.
     pub failure_prob: f64,
+    /// Probability that the sampled controlled lanes can reconstruct the
+    /// complete coded message, irrespective of the inclusion threshold.
     pub early_decode_prob: f64,
 }
 
@@ -61,7 +66,9 @@ pub fn hypergeom_lt(n: usize, good: usize, m: usize, threshold: usize) -> f64 {
         let log_p = log_choose(good, k) + log_choose(bad, m - k) - log_denom;
         sum += log_p.exp();
     }
-    sum.clamp(0.0, 1.0)
+    // The event has nonempty support here. Underflow must not make a
+    // positive risk pass a zero failure budget.
+    sum.clamp(f64::from_bits(1), 1.0)
 }
 
 /// `Pr[A >= threshold]` for `A ~ Hypergeom(n, c_e, m)` (Lemma 7).
@@ -72,7 +79,12 @@ pub fn early_decode_prob(n: usize, c_e: usize, m: usize, threshold: usize) -> f6
     if threshold > m || threshold > c_e {
         return 0.0;
     }
-    (1.0 - hypergeom_lt(n, c_e, m, threshold)).clamp(0.0, 1.0)
+    // Count honest lanes directly to avoid losing tiny upper tails to
+    // cancellation when the lower tail rounds to one.
+    if c_e > n || m > n {
+        return 0.0;
+    }
+    hypergeom_lt(n, n - c_e, m, m - threshold + 1)
 }
 
 fn log_choose(n: usize, k: usize) -> f64 {
@@ -109,7 +121,7 @@ fn lgamma(x: f64) -> f64 {
 
 /// Minimum-bandwidth naive replication plan (Theorem 3).
 pub fn plan_naive(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<NaivePlan> {
-    if n == 0 || c_e >= n || delta <= 0.0 {
+    if c_e >= n || !(0.0..1.0).contains(&delta) || payload_len == 0 {
         return None;
     }
     let honest = n - c_e;
@@ -118,7 +130,7 @@ pub fn plan_naive(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Optio
         if p_fail <= delta {
             return Some(NaivePlan {
                 lanes: m,
-                total_bytes: m * payload_len,
+                total_bytes: m.checked_mul(payload_len)?,
                 failure_prob: p_fail,
                 early_decode_prob: early_decode_prob(n, c_e, m, 1),
             });
@@ -129,19 +141,30 @@ pub fn plan_naive(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Optio
 
 /// Minimum-bandwidth fixed-rate MDS plan (Theorem 4).
 pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<MdsPlan> {
-    if n == 0 || c_e >= n || delta <= 0.0 {
+    if c_e >= n
+        || !(0.0..1.0).contains(&delta)
+        || !(1..=MAX_PAYLOAD_LEN as usize).contains(&payload_len)
+    {
         return None;
     }
     let honest = n - c_e;
     let msg_len = SIGMA_LEN + payload_len;
     let mut best: Option<MdsPlan> = None;
-    for k in 1..=honest.min(255) {
+    for k in 1..=honest.min(MDS_SYMBOLS) {
         let share_bytes = msg_len.div_ceil(k);
-        if share_bytes < usize::from(MIN_SYMBOL_LEN) {
+        // Rounding can make several candidate k values describe the same
+        // symbol size. Use the source count the wire codec will actually see.
+        if share_bytes < usize::from(MIN_SYMBOL_LEN)
+            || share_bytes > u16::MAX as usize
+            || msg_len.div_ceil(share_bytes) != k
+        {
             continue;
         }
         let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + share_bytes;
-        for m in k..=n.min(255) {
+        if per_lane > MAX_BUNDLE_LEN {
+            continue;
+        }
+        for m in k..=n.min(MDS_SYMBOLS) {
             let p_fail = hypergeom_lt(n, honest, m, k);
             if p_fail <= delta {
                 let total_bytes = m * per_lane;
@@ -162,7 +185,14 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
     best
 }
 
-/// Minimum-bandwidth rateless plan (Theorem 5).
+/// Plan the first submission to distinct, uniformly sampled lanes (Theorem 5).
+///
+/// Only sequential indices 1 through `m * s` within the Vandermonde prefix
+/// are certified. Any `k_src` such rows suffice for reconstruction, although
+/// the accumulator waits for `K`. We reserve `delta_code` of the caller's
+/// budget but the actual residual coding failure in this prefix is zero.
+/// Returns `None` if no supported configuration fits. Further repair symbols
+/// are available to the sender without any claimed random-matrix guarantee.
 pub fn plan_rateless(
     n: usize,
     c_e: usize,
@@ -173,7 +203,13 @@ pub fn plan_rateless(
     symbol_lens: &[usize],
 ) -> Option<RatelessPlan> {
     let budget = delta - delta_code;
-    if n == 0 || c_e >= n || budget <= 0.0 {
+    if c_e >= n
+        || !(0.0..1.0).contains(&delta)
+        || !(0.0..=delta).contains(&delta_code)
+        || !epsilon.is_finite()
+        || epsilon < 0.0
+        || !(1..=MAX_PAYLOAD_LEN as usize).contains(&payload_len)
+    {
         return None;
     }
     let honest = n - c_e;
@@ -181,24 +217,27 @@ pub fn plan_rateless(
     let mut best: Option<RatelessPlan> = None;
 
     for &sym_len in symbol_lens {
-        if sym_len < usize::from(MIN_SYMBOL_LEN) {
+        if sym_len < usize::from(MIN_SYMBOL_LEN) || sym_len > u16::MAX as usize {
             continue;
         }
-        let k_src = msg_len.div_ceil(sym_len);
-        if k_src > MAX_SOURCE_BLOCKS {
+        let Ok(k_src) = codec::source_blocks(Variant::Rateless, msg_len, sym_len) else {
+            continue;
+        };
+        // Apply the overhead to message bytes before rounding to symbols.
+        let k_req = ((1.0 + epsilon) * msg_len as f64 / sym_len as f64).ceil() as usize;
+        if k_req > MDS_SYMBOLS || k_req > k_src + MAX_DECODE_OVERHEAD {
             continue;
         }
-        let k_req = (((1.0 + epsilon) * (k_src as f64)).ceil() as usize).max(k_src);
-        if k_req > k_src.saturating_add(MAX_DECODE_OVERHEAD) {
-            continue;
-        }
-        for s in 1..=k_req {
+        for s in 1..=k_req.min(MAX_SYMBOLS_PER_BUNDLE) {
             let lanes_needed = k_req.div_ceil(s);
             if lanes_needed > honest {
                 continue;
             }
             let per_lane = BUNDLE_HEADER_OVERHEAD + s * (SYMBOL_META_OVERHEAD + sym_len);
-            for m in lanes_needed..=n {
+            if per_lane > MAX_BUNDLE_LEN {
+                break;
+            }
+            for m in lanes_needed..=n.min(MDS_SYMBOLS / s) {
                 let p_fail = hypergeom_lt(n, honest, m, lanes_needed);
                 if p_fail <= budget {
                     let total_bytes = m * per_lane;
@@ -209,8 +248,8 @@ pub fn plan_rateless(
                             symbol_len: sym_len,
                             decode_threshold: k_req,
                             total_bytes,
-                            failure_prob: p_fail + delta_code,
-                            early_decode_prob: early_decode_prob(n, c_e, m, lanes_needed),
+                            failure_prob: p_fail,
+                            early_decode_prob: early_decode_prob(n, c_e, m, k_src.div_ceil(s)),
                         });
                     }
                     break;
@@ -223,7 +262,114 @@ pub fn plan_rateless(
 
 #[cfg(test)]
 mod tests {
+    use crate::bundle::{build_bundles, Bundle, SendParams};
+    use ed25519_dalek::SigningKey;
+
     use super::*;
+
+    const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024];
+
+    #[test]
+    fn first_round_decodes_previously_rank_deficient_subset() {
+        let plan = plan_rateless(19, 6, 1e-6, 1e-7, 0.05, 12_000, SYMBOL_LENS).unwrap();
+        assert_eq!(
+            (
+                plan.lanes,
+                plan.symbols_per_lane,
+                plan.symbol_len,
+                plan.decode_threshold
+            ),
+            (19, 1, 1024, 13)
+        );
+        assert_eq!(plan.failure_prob, 0.0);
+        assert_eq!(plan.total_bytes, 19 * (272 + 4 + 1024));
+        // These 13 rows had rank 11 for 12 source blocks before the MDS prefix.
+        let indices = [1, 2, 3, 6, 9, 10, 11, 12, 13, 14, 16, 17, 18];
+        let msg: Vec<u8> = (0..12_000 + SIGMA_LEN).map(|i| (i % 251) as u8).collect();
+        let symbols = indices
+            .map(|j| codec::encode_symbol(Variant::Rateless, &msg, plan.symbol_len, j).unwrap());
+        let pairs: Vec<_> = indices
+            .into_iter()
+            .zip(symbols.iter().map(Vec::as_slice))
+            .collect();
+        assert_eq!(
+            codec::decode(Variant::Rateless, msg.len(), plan.symbol_len, &pairs).unwrap(),
+            msg
+        );
+    }
+
+    #[test]
+    fn reconstruction_can_precede_inclusion() {
+        let plan = plan_rateless(16, 5, 1e-6, 1e-7, 0.05, 224, SYMBOL_LENS).unwrap();
+        assert_eq!(
+            (
+                plan.lanes,
+                plan.symbols_per_lane,
+                plan.symbol_len,
+                plan.decode_threshold
+            ),
+            (8, 1, 128, 3)
+        );
+        // Two symbols suffice, although validators wait for three.
+        assert!((plan.early_decode_prob - 0.8589743589743589).abs() < 1e-12);
+        assert!(early_decode_prob(100, 20, 20, 20) > 0.0);
+    }
+
+    #[test]
+    fn threshold_rounds_once_after_applying_overhead() {
+        // S = 288 bytes, so ceil(1.05 * S / 128) = 3.
+        let plan = plan_rateless(16, 5, 1e-6, 1e-7, 0.05, 256, &[128]).unwrap();
+        assert_eq!(plan.decode_threshold, 3);
+    }
+
+    #[test]
+    fn planner_skips_unencodable_candidates_and_builds_the_selected_plan() {
+        let payload = vec![0xab; 65_536];
+        let plan = plan_rateless(100, 33, 1e-6, 1e-7, 0.05, payload.len(), SYMBOL_LENS).unwrap();
+        // The old 128-byte choice requires 513 source blocks including sigma.
+        assert!(plan.symbol_len > 128);
+        let lanes: Vec<_> = (0..plan.lanes as u32).collect();
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 0,
+            expiry: 1,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: plan.symbol_len.try_into().unwrap(),
+            decode_threshold: plan.decode_threshold.try_into().unwrap(),
+            symbols_per_lane: plan.symbols_per_lane,
+            lanes: &lanes,
+            sigma: [1; SIGMA_LEN],
+        };
+        let (_, bundles) =
+            build_bundles(&SigningKey::from_bytes(&[2; 32]), &params, &payload).unwrap();
+        assert_eq!(bundles.len(), plan.lanes);
+        let raw = bundles[0].encode();
+        assert!(raw.len() <= MAX_BUNDLE_LEN);
+        assert_eq!(raw.len() * plan.lanes, plan.total_bytes);
+        assert_eq!(Bundle::decode(&raw).unwrap(), bundles[0]);
+    }
+
+    #[test]
+    fn unsupported_plans_are_declined() {
+        // The codec supports 256 blocks, but its MDS guarantee ends at 255.
+        assert!(plan_rateless(40, 13, 1e-6, 1e-7, 0.0, 256 * 128 - SIGMA_LEN, &[128]).is_none());
+        assert!(plan_rateless(40, 13, 1e-6, 1e-7, 0.0, 1, &[0, 65536]).is_none());
+        assert!(plan_rateless(40, 13, 1e-6, 1e-7, 1.0, 100 * 128 - SIGMA_LEN, &[128]).is_none());
+        assert!(plan_mds(1, 0, 1e-6, 65536).is_none());
+        assert!(plan_mds(40, 13, 1e-6, MAX_PAYLOAD_LEN as usize + 1).is_none());
+    }
+
+    #[test]
+    fn all_benchmark_cases_and_max_payload_have_certified_plans() {
+        for (n, c_e) in [(40, 13), (100, 33)] {
+            for payload in [256, 1024, 4096, 16_384, MAX_PAYLOAD_LEN as usize] {
+                let plan = plan_rateless(n, c_e, 1e-6, 1e-7, 0.05, payload, SYMBOL_LENS).unwrap();
+                assert!(plan.lanes * plan.symbols_per_lane <= MDS_SYMBOLS);
+                assert!(plan.failure_prob <= 1e-6);
+            }
+        }
+    }
 
     #[test]
     fn coded_plans_beat_naive_for_4kib_payload() {

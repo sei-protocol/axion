@@ -33,13 +33,13 @@ async fn decodes_roads_while_fetching_ahead() {
     let decoder = tokio::spawn(decode_roads(
         follower,
         Network::giga_testnet_0(1),
+        #[cfg(feature = "sedna")]
+        axion_sedna::Accumulator::new(0),
         None,
         Arc::new(Senders::default()),
         recoverer(false).unwrap(),
         saved_rows,
         roads_tx,
-        #[cfg(feature = "sedna")]
-        1,
     ));
     for want in 1..=4 {
         let (decoded, _, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())

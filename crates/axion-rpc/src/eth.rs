@@ -560,7 +560,12 @@ pub(crate) fn register<C: Chain>(
     module.register_async_method("sedna_sendBundle", |params, rpc, _| async move {
         let given = args(&params);
         let raw = arg(&given, 0)?;
-        let size = text(raw)?.len() / 2;
+        let encoded = text(raw)?;
+        let size = encoded
+            .strip_prefix("0x")
+            .unwrap_or(encoded)
+            .len()
+            .div_ceil(2);
         if size > MAX_RAW_TX {
             let refusal = format!("oversized data: bundle size {size}, limit {MAX_RAW_TX}");
             return Err(failed(refusal));

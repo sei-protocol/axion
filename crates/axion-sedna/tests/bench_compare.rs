@@ -73,6 +73,7 @@ fn compare_naive_mds_rateless() {
                         nonce,
                         expiry: 100,
                         fee_per_byte: 1,
+                        gas_limit: 21_000,
                         symbol_len: mds.share_bytes as u16,
                         decode_threshold: mds.threshold as u16,
                         symbols_per_lane: 1,
@@ -114,7 +115,7 @@ fn compare_naive_mds_rateless() {
                 );
             }
 
-            // 3. Sedna Rateless (main paper protocol)
+            // 3. Rateless first round (the certified Vandermonde prefix).
             if let Some(rtl) = plan_rateless(n, c_e, delta, 1e-7, 0.05, payload_len, SYMBOL_LENS) {
                 let lanes: Vec<u32> = (0..rtl.lanes as u32).collect();
                 let t_enc = Instant::now();
@@ -125,6 +126,7 @@ fn compare_naive_mds_rateless() {
                         nonce,
                         expiry: 100,
                         fee_per_byte: 1,
+                        gas_limit: 21_000,
                         symbol_len: rtl.symbol_len as u16,
                         decode_threshold: rtl.decode_threshold as u16,
                         symbols_per_lane: rtl.symbols_per_lane,
@@ -183,6 +185,7 @@ fn bench_poa_verify_cost() {
         nonce: 1,
         expiry: 100,
         fee_per_byte: 1,
+        gas_limit: 21_000,
         symbol_len: 128,
         decode_threshold: 10,
         symbols_per_lane: 2,

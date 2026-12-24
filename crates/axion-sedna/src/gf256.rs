@@ -95,8 +95,27 @@ pub fn solve(
     if m < k {
         return Err(CodecError::Underdetermined);
     }
+    // Start with a square system. Reduce surplus rows in their original order
+    // only if a pivot is missing. This keeps the same first-pivot tie breaking
+    // as eager elimination, even for inconsistent symbol values.
+    let mut active = k;
     for (pivot_row, col) in (0..k).enumerate() {
-        let Some(found) = (pivot_row..m).find(|&r| a[r][col] != 0) else {
+        let mut found = (pivot_row..active).find(|&r| a[r][col] != 0);
+        while found.is_none() && active < m {
+            let (prev_a, extra_a) = a.split_at_mut(active);
+            let (prev_b, extra_b) = b.split_at_mut(active);
+            // The pivot columns of the reduced prefix form an identity matrix.
+            for i in 0..col {
+                let factor = extra_a[0][i];
+                if factor != 0 {
+                    add_scaled_row(&mut extra_a[0][i..k], &prev_a[i][i..k], factor);
+                    add_scaled_row(&mut extra_b[0], &prev_b[i], factor);
+                }
+            }
+            found = (extra_a[0][col] != 0).then_some(active);
+            active += 1;
+        }
+        let Some(found) = found else {
             return Err(CodecError::Underdetermined);
         };
         a.swap(pivot_row, found);
@@ -108,8 +127,8 @@ pub fn solve(
             scale_row(&mut b[pivot_row], inv_pivot);
         }
 
-        let (head_a, tail_a) = a.split_at_mut(pivot_row + 1);
-        let (head_b, tail_b) = b.split_at_mut(pivot_row + 1);
+        let (head_a, tail_a) = a[..active].split_at_mut(pivot_row + 1);
+        let (head_b, tail_b) = b[..active].split_at_mut(pivot_row + 1);
         let (piv_a_full, above_a) = head_a.split_last_mut().unwrap();
         let (piv_b, above_b) = head_b.split_last_mut().unwrap();
         let piv_a = &piv_a_full[col..k];
@@ -149,5 +168,26 @@ mod tests {
             seen[usize::from(ia)] = true;
         }
         assert!(seen[1..].iter().all(|&s| s));
+    }
+
+    #[test]
+    fn dependent_rows_are_skipped_in_order_until_a_pivot_is_found() {
+        let rows = vec![
+            vec![1, 1, 0],
+            vec![0, 1, 0],
+            vec![1, 0, 0],
+            vec![1, 1, 0],
+            vec![1, 1, 1],
+            vec![0, 0, 1], // Inconsistent surplus row must not change the result.
+        ];
+        let values = vec![vec![3], vec![2], vec![1], vec![3], vec![7], vec![99]];
+        assert_eq!(
+            solve(rows[..4].to_vec(), values[..4].to_vec(), 3),
+            Err(CodecError::Underdetermined)
+        );
+        assert_eq!(
+            solve(rows, values, 3).unwrap(),
+            vec![vec![1], vec![2], vec![4]]
+        );
     }
 }

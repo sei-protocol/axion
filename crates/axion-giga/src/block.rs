@@ -34,6 +34,10 @@ pub fn missing_account_balance() -> U256 {
     U256::from(1) << 200
 }
 
+/// Separate misc rows, included in state and BUD hashes but not the EVM lattice.
+pub const SEDNA_STORE: &str = "sedna";
+pub const SEDNA_ACTIVATION: &[u8] = b"activation";
+
 /// What a network fixes for every block.
 #[derive(Debug, Clone)]
 pub struct Network {
@@ -48,6 +52,8 @@ pub struct Network {
     /// The height whose block sets up the protocol accounts, or `None` for a
     /// chain this node did not see start.
     pub initial_height: Option<u64>,
+    /// First road with Sedna semantics. Absent on existing networks.
+    pub sedna_height: Option<u64>,
     /// The balances a network with `evm_alloc` credits at its initial height.
     pub alloc: Option<Arc<Alloc>>,
     /// The epochs of an Autobahn network, whose registry row its roads
@@ -56,6 +62,28 @@ pub struct Network {
 }
 
 impl Network {
+    pub fn sedna_active(&self, height: u64) -> bool {
+        self.sedna_height.is_some_and(|first| height >= first)
+    }
+
+    /// Check imported snapshots as well as locally saved heads. A snapshot
+    /// taken since activation must carry this network's activation row.
+    pub fn check_sedna_state(&self, state: &FlatState, next: u64) -> Result<(), String> {
+        let key = physical_key(SEDNA_STORE, SEDNA_ACTIVATION).1;
+        let row = state.row(&key).map_err(|e| e.to_string())?;
+        let expected = self.sedna_height.filter(|&first| first < next);
+        match (expected, row) {
+            (None, None) => {}
+            (Some(first), Some(row))
+                if row.1.get(value_header(0).len()..) == Some(first.to_be_bytes().as_slice()) => {}
+            _ => return Err("Sedna activation mismatch in restored state".into()),
+        }
+        if self.sedna_height.is_some() {
+            axion_executor::require_classical_state(state.view()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// The native contracts every block runs with.
     pub fn natives(&self) -> &dyn Natives {
         match &self.governance {
@@ -76,6 +104,7 @@ impl Network {
             gas_limit,
             governance: None,
             initial_height: None,
+            sedna_height: None,
             alloc: None,
             epochs: None,
         }
@@ -161,9 +190,45 @@ pub fn execute(
 pub struct Decoded {
     block: Block,
     txs: DecodedTxs,
+    #[cfg(feature = "sedna")]
+    sedna: Option<Vec<Write>>,
 }
 
 impl Decoded {
+    /// Each reconstructed envelope occupies a position at the end of the
+    /// compacted block. Check its signed reservation after normal EVM decoding
+    /// so sender recovery runs once and receipt positions stay aligned.
+    #[cfg(feature = "sedna")]
+    pub fn with_sedna(mut self, changes: Vec<Write>, gas_limits: &[u64]) -> Self {
+        self.sedna = Some(changes);
+        if gas_limits.is_empty() {
+            return self;
+        }
+        let first = self.block.txs.len() - gas_limits.len();
+        let mut refused = Vec::new();
+        let mut dropped = self.txs.dropped.iter().map(|d| d.index).peekable();
+        let mut positions = (0..self.block.txs.len()).filter(|i| dropped.next_if_eq(i).is_none());
+        self.txs.txs.retain(|tx| {
+            let index = positions
+                .next()
+                .expect("one position per decoded transaction");
+            if index < first || tx.gas_limit() <= gas_limits[index - first] {
+                return true;
+            }
+            refused.push(Dropped {
+                index,
+                tx_hash: Some(tx.hash),
+                reason: axion_executor::InvalidTx::Ethereum("exceeds Sedna gas reservation".into()),
+            });
+            false
+        });
+        if !refused.is_empty() {
+            self.txs.dropped.extend(refused);
+            self.txs.dropped.sort_unstable_by_key(|d| d.index);
+        }
+        self
+    }
+
     pub fn block(&self) -> &Block {
         &self.block
     }
@@ -199,7 +264,12 @@ pub fn decode_with(
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> Decoded {
     let txs = decode_block_with(&block.txs, &network.evm, Path::Follow, known);
-    Decoded { block, txs }
+    Decoded {
+        block,
+        txs,
+        #[cfg(feature = "sedna")]
+        sedna: None,
+    }
 }
 
 /// A block executed on a state without changing it, and the rows it changes.
@@ -258,8 +328,36 @@ fn plan_on(
     network: &Network,
     parent_hash: &Hash,
     parent_base_fees: Option<&[U256]>,
-    Decoded { block, txs }: Decoded,
+    Decoded {
+        block,
+        txs,
+        #[cfg(feature = "sedna")]
+        sedna,
+    }: Decoded,
 ) -> Result<Plan, ExecuteError> {
+    #[cfg(feature = "sedna")]
+    let resolved = sedna.is_some();
+    #[cfg(not(feature = "sedna"))]
+    let resolved = false;
+    if network.sedna_active(block.height) != resolved {
+        return Err(internal(
+            "road decoder does not match Sedna activation".into(),
+        ));
+    }
+    #[cfg(feature = "sedna")]
+    let sedna = {
+        let mut rows = sedna.unwrap_or_default();
+        if resolved {
+            axion_executor::require_classical_state(state).map_err(ExecuteError::Invalid)?;
+            if network.sedna_height == Some(block.height) {
+                rows.push(Write {
+                    key: SEDNA_ACTIVATION.to_vec(),
+                    value: Some(block.height.to_be_bytes().to_vec()),
+                });
+            }
+        }
+        rows
+    };
     let scheduled = match parent_base_fees {
         Some(fees) => fees.to_vec(),
         None => scheduled_base_fees(state)?,
@@ -306,7 +404,12 @@ fn plan_on(
             state.stage_onto(
                 staged,
                 block.height,
-                &[(CURSOR_STORE, &misc), (EPOCH_STORE, &epochs)],
+                &[
+                    (CURSOR_STORE, &misc),
+                    (EPOCH_STORE, &epochs),
+                    #[cfg(feature = "sedna")]
+                    (SEDNA_STORE, &sedna),
+                ],
             )
         })
         .map_err(|error| ExecuteError::Apply(error.into()))?;
@@ -513,6 +616,19 @@ pub fn seal(
             let new = new.as_ref().map(|(_, value)| value.as_slice());
             let old = old.as_ref().map(|(_, value)| value.as_slice());
             lattice.update(&key, new, old);
+        }
+    }
+    #[cfg(feature = "sedna")]
+    if network.sedna_active(plan.height) {
+        let prefix = b"sedna/".as_slice();
+        let start = changes.partition_point(|(key, _, _)| key.as_slice() < prefix);
+        for (key, old, new) in changes[start..]
+            .iter()
+            .take_while(|(key, _, _)| key.starts_with(prefix))
+        {
+            let new = new.as_ref().map(|(_, value)| value.as_slice());
+            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            lattice.update(key, new, old);
         }
     }
     let evm_lattice = lattice.checksum();

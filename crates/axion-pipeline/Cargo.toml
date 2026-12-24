@@ -17,6 +17,7 @@ pq = [
     "axion-p2p/pq",
 ]
 sedna = [
+    "axion-giga/sedna",
     "dep:axion-sedna",
     "axion-rpc/sedna",
     "axion-validator/sedna",

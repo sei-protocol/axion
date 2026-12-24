@@ -103,6 +103,37 @@ impl Limits {
     }
 }
 
+/// A prefix of each queue that fits in one lane block. Count a bundle as
+/// one transaction, charging its gas against both limits.
+#[derive(Clone, Copy, Default)]
+struct BlockPlan {
+    txs: usize,
+    bundles: usize,
+    bytes: usize,
+    wanted: u64,
+    estimated: u64,
+}
+
+impl BlockPlan {
+    fn add(&mut self, limits: Limits, bytes: usize, wanted: u64, estimated: u64) -> bool {
+        let (Some(bytes), Some(wanted), Some(estimated)) = (
+            self.bytes.checked_add(bytes),
+            self.wanted.checked_add(wanted),
+            self.estimated.checked_add(estimated),
+        ) else {
+            return false;
+        };
+        if !limits.fits(self.txs + 1, bytes, wanted, estimated) {
+            return false;
+        }
+        self.txs += 1;
+        self.bytes = bytes;
+        self.wanted = wanted;
+        self.estimated = estimated;
+        true
+    }
+}
+
 /// Why the pool refused a transaction.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -131,6 +162,12 @@ pub enum Refused {
     MidBatch,
     /// The same bytes are still pending in this lane.
     Known,
+    /// This node has no lane in the current committee.
+    #[cfg(feature = "sedna")]
+    NotMember,
+    /// No road left to execute can include the bundle.
+    #[cfg(feature = "sedna")]
+    Expired,
 }
 
 /// The nonces a sender has in the pool or in lane blocks not yet executed.
@@ -241,6 +278,23 @@ struct Finalised {
     after: u64,
 }
 
+#[cfg(feature = "sedna")]
+struct Bundle {
+    raw: Vec<u8>,
+    expiry: u64,
+    gas: u64,
+}
+
+/// Keep both queues' entries together until this lane block is finalised
+/// or returned to the pool. Only ordinary transactions have pending nonces.
+struct Sealed {
+    txs: Vec<(Tx, u64)>,
+    #[cfg(feature = "sedna")]
+    bundles: Vec<Bundle>,
+    #[cfg(feature = "sedna")]
+    sedna_first: bool,
+}
+
 pub struct Mempool {
     limits: Limits,
     capacity: usize,
@@ -248,7 +302,7 @@ pub struct Mempool {
     pending: HashMap<[u8; 20], Pending>,
     /// Each transaction, with its sender's pending record, in each sealed
     /// lane block not yet finalised, oldest first.
-    sealed: VecDeque<Vec<(Tx, u64)>>,
+    sealed: VecDeque<Sealed>,
     /// One road per local lane block between finality and execution.
     awaiting_execution: VecDeque<u64>,
     /// Finalised transactions not yet executed, oldest first.
@@ -281,10 +335,13 @@ pub struct Mempool {
     prints: RandomState,
     /// Verified Sedna coded bundles queued for this validator's lane (FIFO).
     #[cfg(feature = "sedna")]
-    sedna_queue: VecDeque<Vec<u8>>,
-    /// Sedna bundles sealed into each unfinalised lane block, parallel to `sealed`.
+    sedna_queue: VecDeque<Bundle>,
+    /// First road still eligible, including the latest admission view.
     #[cfg(feature = "sedna")]
-    sealed_sedna: VecDeque<Vec<Vec<u8>>>,
+    sedna_next: u64,
+    /// Which queue has first claim when both have work.
+    #[cfg(feature = "sedna")]
+    sedna_first: bool,
 }
 
 impl Mempool {
@@ -316,21 +373,46 @@ impl Mempool {
             #[cfg(feature = "sedna")]
             sedna_queue: VecDeque::new(),
             #[cfg(feature = "sedna")]
-            sealed_sedna: VecDeque::new(),
+            sedna_next: 0,
+            #[cfg(feature = "sedna")]
+            sedna_first: false,
         }
     }
 
     /// Queues a verified Sedna bundle for this validator's lane.
     #[cfg(feature = "sedna")]
-    pub fn insert_sedna(&mut self, raw: Vec<u8>) -> Result<(), Refused> {
-        if self.queue.len() + self.sedna_queue.len() >= self.capacity {
+    pub fn insert_sedna(
+        &mut self,
+        raw: Vec<u8>,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+    ) -> Result<(), Refused> {
+        if next < self.sedna_next {
+            return Err(Refused::Stale);
+        }
+        self.expire_sedna(next);
+        if expiry < next {
+            return Err(Refused::Expired);
+        }
+        if self.len() >= self.capacity {
             return Err(Refused::Full);
         }
-        if raw.len() > MAX_TXS_BYTES {
+        if !self.limits.fits(1, raw.len(), gas, gas) {
             return Err(Refused::TooLarge);
         }
-        self.sedna_queue.push_back(raw);
+        self.sedna_queue.push_back(Bundle { raw, expiry, gas });
+        self.ids += 1;
         Ok(())
+    }
+
+    #[cfg(feature = "sedna")]
+    fn expire_sedna(&mut self, next: u64) {
+        if next > self.sedna_next {
+            self.sedna_next = next;
+            // Expiries need not follow arrival order.
+            self.sedna_queue.retain(|bundle| bundle.expiry >= next);
+        }
     }
 
     /// The queued transactions replacements have taken out since the pool
@@ -357,11 +439,14 @@ impl Mempool {
     }
 
     pub fn len(&self) -> usize {
-        self.queue.len()
+        let len = self.queue.len();
+        #[cfg(feature = "sedna")]
+        let len = len + self.sedna_queue.len();
+        len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.len() == 0
     }
 
     /// The senders with pending transactions, the sealed lane blocks not yet
@@ -442,7 +527,7 @@ impl Mempool {
         }
         let owed = self.pending.get(&sender).map_or(U256::ZERO, |p| p.owed);
         self.check_batch(&txs, owed, balance)?;
-        if self.queue.len() + txs.len() > self.capacity {
+        if self.len() + txs.len() > self.capacity {
             return Err(Refused::Full);
         }
         #[cfg(feature = "pq")]
@@ -490,6 +575,7 @@ impl Mempool {
                 return Err(Refused::Underpriced { want });
             }
         }
+        let full = self.len() >= self.capacity;
         // The sender is looked up once, with the rule of `next_nonce`.
         let entry = match self.pending.entry(tx.sender) {
             Entry::Occupied(p) if p.get().next <= executed => {
@@ -532,7 +618,7 @@ impl Mempool {
                 })
             }
         };
-        if self.queue.len() >= self.capacity {
+        if full {
             return Err(Refused::Full);
         }
         let p = entry.or_insert_with(|| {
@@ -613,7 +699,7 @@ impl Mempool {
         let remaining = owed.saturating_sub(cost);
         self.check_batch(&txs, remaining, balance)?;
         let end = first.checked_add(txs.len() as u64).ok_or(Refused::Sender)?;
-        if self.queue.len() - goes + txs.len() > self.capacity {
+        if self.len() - goes + txs.len() > self.capacity {
             return Err(Refused::Full);
         }
         // Leave the price and expiry of any older gap beyond `next` alone.
@@ -756,14 +842,10 @@ impl Mempool {
         let Some(block) = self.sealed.pop_front() else {
             return;
         };
-        #[cfg(feature = "sedna")]
-        {
-            let _ = self.sealed_sedna.pop_front();
-        }
         if road >= self.executed_below {
             self.awaiting_execution.push_back(road);
         }
-        for (tx, id) in block {
+        for (tx, id) in block.txs {
             let p = self.pending.get_mut(&tx.sender);
             let Some(p) = p.filter(|p| p.id == id && p.first == tx.nonce) else {
                 continue;
@@ -851,6 +933,8 @@ impl Mempool {
         }
         result?;
         self.executed_below = self.executed_below.max(road + 1);
+        #[cfg(feature = "sedna")]
+        self.expire_sedna(self.executed_below);
         while self.awaiting_execution.front().is_some_and(|&r| r <= road) {
             self.awaiting_execution.pop_front();
         }
@@ -879,7 +963,7 @@ impl Mempool {
         pays: impl Fn(&[u8; 20], &[u8; 32]) -> Result<bool, E>,
         gas_limited: impl Fn(&[u8; 20], u64) -> bool,
     ) -> Result<(), E> {
-        let blocks = self.sealed.iter_mut().flatten();
+        let blocks = self.sealed.iter_mut().flat_map(|block| &mut block.txs);
         let finalised = self.finalised.iter_mut().map(|f| (&mut f.tx, f.id));
         for (tx, id) in finalised.chain(blocks.map(|(tx, id)| (tx, *id))) {
             if let Some(r) = restarted.get_mut(&tx.sender).filter(|r| r.id == id) {
@@ -979,39 +1063,61 @@ impl Mempool {
 
     /// Whether the queued transactions already fill a block.
     pub fn is_full(&self) -> bool {
-        let count = self.count();
-        count < self.queue.len() || count == self.limits.txs.min(MAX_TXS)
+        let count = self.plan().txs;
+        count < self.len() || count == self.limits.txs.min(MAX_TXS)
     }
 
-    /// How many queued transactions, in order, fit in one block.
-    fn count(&self) -> usize {
-        let (mut bytes, mut wanted, mut estimated) = (0, 0u64, 0u64);
-        for (i, tx) in self.queue.iter().enumerate() {
-            bytes += tx.raw.len();
-            let sums = (
-                wanted.checked_add(tx.gas_wanted),
-                estimated.checked_add(tx.gas_estimated),
-            );
-            let fits = match sums {
-                (Some(w), Some(e)) => {
-                    (wanted, estimated) = (w, e);
-                    self.limits.fits(i + 1, bytes, wanted, estimated)
-                }
-                _ => false,
-            };
-            if !fits {
-                // A batch that does not fit whole waits for the next block.
-                return i - usize::from(tx.batch.before).min(i);
+    /// Give each FIFO first claim on alternate contested blocks. Either
+    /// queue's head may need a whole block, including a whole signed batch.
+    fn plan(&self) -> BlockPlan {
+        let mut plan = BlockPlan::default();
+        #[cfg(feature = "sedna")]
+        if self.sedna_first {
+            self.plan_bundles(&mut plan);
+        }
+
+        // Commit a batch's bytes and gas only if every transaction fits.
+        let mut candidate = plan;
+        for tx in &self.queue {
+            if !candidate.add(self.limits, tx.raw.len(), tx.gas_wanted, tx.gas_estimated) {
+                break;
+            }
+            if tx.batch.after == 0 {
+                plan = candidate;
             }
         }
-        self.queue.len()
+
+        #[cfg(feature = "sedna")]
+        if !self.sedna_first {
+            self.plan_bundles(&mut plan);
+        }
+        plan
+    }
+
+    #[cfg(feature = "sedna")]
+    fn plan_bundles(&self, plan: &mut BlockPlan) {
+        for bundle in &self.sedna_queue {
+            if !plan.add(self.limits, bundle.raw.len(), bundle.gas, bundle.gas) {
+                break;
+            }
+            plan.bundles += 1;
+        }
     }
 
     /// Puts the transactions of every sealed lane block back at the head of
     /// the queue, in order, for a lane that will not finalise them.
     pub fn unseal(&mut self) {
         for block in self.sealed.drain(..).rev() {
-            for (tx, id) in block.into_iter().rev() {
+            #[cfg(feature = "sedna")]
+            {
+                self.sedna_first = block.sedna_first;
+                for bundle in block.bundles.into_iter().rev() {
+                    if bundle.expiry >= self.sedna_next {
+                        self.sedna_queue.push_front(bundle);
+                    }
+                }
+            }
+            for (tx, id) in block.txs.into_iter().rev() {
                 if let Some(_pending) = self.pending.get_mut(&tx.sender).filter(|p| p.id == id) {
                     #[cfg(feature = "pq")]
                     _pending.mark_sealed(tx.nonce, false);
@@ -1019,17 +1125,11 @@ impl Mempool {
                 }
             }
         }
-        #[cfg(feature = "sedna")]
-        for block in self.sealed_sedna.drain(..).rev() {
-            for raw in block.into_iter().rev() {
-                self.sedna_queue.push_front(raw);
-            }
-        }
     }
 
-    /// Takes the next block's worth of transactions, in arrival order.
+    /// Takes the next block's worth of transactions, in order within each queue.
     pub fn seal(&mut self, now: SystemTime) -> Payload {
-        self.seal_count(now, self.count())
+        self.seal_plan(now, self.plan())
     }
 
     /// Seal early only when the next transaction would exceed a limit.
@@ -1037,61 +1137,55 @@ impl Mempool {
         if (self.sealed.len() + self.awaiting_execution.len()) as u64 >= buffer {
             return None;
         }
-        let n = self.count();
-        #[cfg(feature = "sedna")]
-        let has_sedna = !self.sedna_queue.is_empty();
-        #[cfg(not(feature = "sedna"))]
-        let has_sedna = false;
-        ((n > 0 || has_sedna) && (elapsed || n < self.queue.len()))
-            .then(|| self.seal_count(SystemTime::now(), n))
+        let plan = self.plan();
+        (plan.txs > 0 && (elapsed || plan.txs < self.len()))
+            .then(|| self.seal_plan(SystemTime::now(), plan))
     }
 
-    fn seal_count(&mut self, now: SystemTime, count: usize) -> Payload {
-        let txs: Vec<Tx> = self.queue.drain(..count).collect();
-        let pending = &mut self.pending;
-        let held = txs.iter().map(|t| {
-            let Some(p) = pending.get_mut(&t.sender) else {
-                return (t.clone(), 0);
-            };
-            #[cfg(feature = "pq")]
-            p.mark_sealed(t.nonce, true);
-            (t.clone(), p.id)
+    fn seal_plan(&mut self, now: SystemTime, plan: BlockPlan) -> Payload {
+        #[cfg(feature = "sedna")]
+        let sedna_first = self.sedna_first;
+        #[cfg(feature = "sedna")]
+        if !self.queue.is_empty() && !self.sedna_queue.is_empty() {
+            self.sedna_first = !self.sedna_first;
+        }
+        let mut raw_txs = Vec::with_capacity(plan.txs);
+        let mut txs = Vec::with_capacity(plan.txs - plan.bundles);
+        for tx in self.queue.drain(..plan.txs - plan.bundles) {
+            let id = self.pending.get_mut(&tx.sender).map_or(0, |p| {
+                #[cfg(feature = "pq")]
+                p.mark_sealed(tx.nonce, true);
+                p.id
+            });
+            raw_txs.push(tx.raw.clone());
+            txs.push((tx, id));
+        }
+        #[cfg(feature = "sedna")]
+        let bundles = self
+            .sedna_queue
+            .drain(..plan.bundles)
+            .inspect(|bundle| {
+                raw_txs.push(bundle.raw.clone());
+            })
+            .collect();
+        self.sealed.push_back(Sealed {
+            txs,
+            #[cfg(feature = "sedna")]
+            bundles,
+            #[cfg(feature = "sedna")]
+            sedna_first,
         });
-        self.sealed.push_back(held.collect());
         let since = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
-        let total_gas_wanted: u64 = txs.iter().map(|t| t.gas_wanted).sum();
-        let total_gas_estimated: u64 = txs.iter().map(|t| t.gas_estimated).sum();
-        #[cfg_attr(not(feature = "sedna"), allow(unused_mut))]
-        let mut raw_txs: Vec<Vec<u8>> = txs.into_iter().map(|t| t.raw).collect();
-
-        #[cfg(feature = "sedna")]
-        {
-            let max_txs = self.limits.txs.min(MAX_TXS);
-            let mut used_bytes: usize = raw_txs.iter().map(Vec::len).sum();
-            let mut sealed_bundles = Vec::new();
-            while let Some(front) = self.sedna_queue.front() {
-                if raw_txs.len() >= max_txs
-                    || used_bytes.saturating_add(front.len()) > MAX_TXS_BYTES
-                {
-                    break;
-                }
-                let raw = self.sedna_queue.pop_front().unwrap();
-                used_bytes += raw.len();
-                sealed_bundles.push(raw.clone());
-                raw_txs.push(raw);
-            }
-            self.sealed_sedna.push_back(sealed_bundles);
-        }
 
         Payload {
             created_at: Some(Timestamp {
                 seconds: Some(since.as_secs() as i64),
                 nanos: Some(since.subsec_nanos() as i32),
             }),
-            total_gas_wanted: Some(total_gas_wanted),
-            total_gas_estimated: Some(total_gas_estimated),
+            total_gas_wanted: Some(plan.wanted),
+            total_gas_estimated: Some(plan.estimated),
             txs: raw_txs,
         }
     }
@@ -1152,6 +1246,150 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sedna")]
+    mod sedna {
+        use super::*;
+
+        fn limits(txs: usize) -> Limits {
+            Limits {
+                txs,
+                gas_wanted: u64::MAX,
+                gas_estimated: u64::MAX,
+            }
+        }
+
+        #[test]
+        fn capacity_and_metrics_cover_both_queues() {
+            let mut pool = Mempool::new(limits(2), 2);
+            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
+            assert!(!pool.is_empty());
+            assert_eq!(
+                pool.insert_batch(batch(1, 0, 2), 0, U256::ZERO),
+                Err(Refused::Full)
+            );
+            assert_eq!(pool.next_nonce(&[1; 20], 0), 0);
+            pool.insert(from(1, 0), 0, U256::ZERO).unwrap();
+            assert_eq!(pool.insert(from(1, 1), 0, U256::ZERO), Err(Refused::Full));
+            assert_eq!(pool.insert_sedna(vec![2], 0, 5, 1), Err(Refused::Full));
+            assert_eq!((pool.len(), pool.admitted()), (2, 2));
+            assert!(pool.is_full());
+            assert!(pool.seal_ready(false, 1).is_none());
+            assert_eq!(pool.seal_ready(true, 1).unwrap().txs, [vec![0], vec![1]]);
+            assert!(pool.is_empty());
+            pool.unseal();
+            assert_eq!((pool.len(), pool.admitted()), (2, 2));
+        }
+
+        #[test]
+        fn contested_blocks_advance_both_queues_without_splitting_batches() {
+            let mut pool = Mempool::new(limits(2), 12);
+            for i in 0..3 {
+                let mut txs = batch(1, 2 * i, 2);
+                for tx in &mut txs {
+                    tx.raw = vec![tx.nonce as u8];
+                }
+                pool.insert_batch(txs, 0, U256::ZERO).unwrap();
+                for id in [10 + 2 * i, 11 + 2 * i] {
+                    pool.insert_sedna(vec![id as u8], 0, 5, 1).unwrap();
+                }
+            }
+            for id in [0, 10, 2, 12, 4, 14] {
+                let block = pool.seal_ready(pool.len() == 2, 6).unwrap();
+                assert_eq!(block.txs, [vec![id], vec![id + 1]]);
+            }
+            assert!(pool.is_empty());
+        }
+
+        #[test]
+        fn expiry_is_inclusive_and_unseal_restores_only_live_unfinalised_bundles() {
+            let mut pool = Mempool::new(limits(1), 4);
+            assert_eq!(pool.insert_sedna(vec![0], 5, 4, 1), Err(Refused::Expired));
+            for (id, expiry) in [(1, 5), (2, 7), (3, 5), (4, 5)] {
+                pool.insert_sedna(vec![id], 5, expiry, 1).unwrap();
+            }
+            for id in 1..=3 {
+                assert_eq!(pool.seal_ready(false, 3).unwrap().txs, [vec![id]]);
+            }
+            pool.finalise(5);
+            pool.executed(5, |_| unreachable!());
+            assert!(pool.is_empty());
+            assert_eq!(pool.insert_sedna(vec![5], 5, 8, 1), Err(Refused::Stale));
+            pool.insert_sedna(vec![5], 6, 6, 1).unwrap();
+            pool.unseal();
+            assert_eq!((pool.len(), pool.admitted()), (2, 5));
+            assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![2]]);
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![5]]);
+        }
+
+        #[test]
+        fn admission_prunes_expired_bundles_behind_a_live_head() {
+            let mut pool = Mempool::new(limits(2), 2);
+            pool.insert_sedna(vec![1], 1, 4, 1).unwrap();
+            pool.insert_sedna(vec![2], 1, 1, 1).unwrap();
+            pool.insert_sedna(vec![3], 2, 2, 1).unwrap();
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1], vec![3]]);
+        }
+
+        #[test]
+        fn mixed_gas_charges_only_complete_batches_and_checks_both_limits() {
+            for (wanted, estimated) in [(60_000, 70_000), (70_000, 60_000)] {
+                let mut pool = Mempool::new(
+                    Limits {
+                        txs: 4,
+                        gas_wanted: wanted,
+                        gas_estimated: estimated,
+                    },
+                    5,
+                );
+                assert_eq!(
+                    pool.insert_sedna(vec![1], 0, 9, 60_001),
+                    Err(Refused::TooLarge)
+                );
+                let ordinary = Tx {
+                    gas_estimated: 20_000,
+                    ..tx(1, 21_000)
+                };
+                pool.insert(ordinary, 0, U256::ZERO).unwrap();
+                pool.insert_batch(batch(1, 0, 2), 0, U256::ZERO).unwrap();
+                pool.insert_sedna(vec![1], 0, 9, 39_000).unwrap();
+                pool.insert_sedna(vec![2], 0, 9, 2_000).unwrap();
+                let first = pool.seal_ready(false, 2).unwrap();
+                assert_eq!(first.txs, [vec![0], vec![1]]);
+                assert_eq!(first.total_gas_wanted, Some(60_000));
+                assert_eq!(first.total_gas_estimated, Some(59_000));
+                let second = pool.seal_ready(true, 2).unwrap();
+                assert_eq!(second.txs, [vec![0], vec![0], vec![2]]);
+                assert_eq!(second.total_gas_wanted, Some(44_000));
+                assert_eq!(second.total_gas_estimated, Some(44_000));
+            }
+        }
+
+        #[test]
+        fn bundles_obey_byte_count_and_overflow_limits() {
+            let mut pool = Mempool::new(limits(0), 2);
+            assert_eq!(pool.insert_sedna(vec![1], 0, 1, 1), Err(Refused::TooLarge));
+            let mut pool = Mempool::new(limits(3), 3);
+            assert_eq!(
+                pool.insert_sedna(vec![0; MAX_TXS_BYTES + 1], 0, 1, 1),
+                Err(Refused::TooLarge)
+            );
+            pool.insert(tx(1, 1), 0, U256::ZERO).unwrap();
+            pool.insert_sedna(vec![0; MAX_TXS_BYTES], 0, 1, 1).unwrap();
+            assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![0]]);
+            assert_eq!(pool.len(), 1);
+
+            let mut pool = Mempool::new(limits(3), 3);
+            pool.insert(tx(1, 1), 0, U256::ZERO).unwrap();
+            pool.insert_sedna(vec![1], 0, 1, u64::MAX).unwrap();
+            pool.insert_sedna(vec![2], 0, 1, 1).unwrap();
+            for gas in [1, u64::MAX, 1] {
+                let block = pool.seal_ready(pool.len() == 1, 3).unwrap();
+                assert_eq!(block.total_gas_wanted, Some(gas));
+                assert_eq!(block.total_gas_estimated, Some(gas));
+            }
+        }
+    }
+
     #[cfg(feature = "pq")]
     mod replacement {
         use super::*;
@@ -1202,6 +1440,23 @@ mod tests {
                 tip: U256::from(fee),
                 cap: U256::from(fee),
             }
+        }
+
+        #[cfg(feature = "sedna")]
+        #[test]
+        fn a_longer_replacement_cannot_take_a_bundles_slot() {
+            let mut pool = roomy();
+            pool.capacity = 2;
+            pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
+            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
+            assert_eq!(
+                pool.insert_batch(priced(1, 0, 2, 11), 0, U256::MAX),
+                Err(Refused::Full)
+            );
+            assert_eq!(nonces(&pool), [(0, 10)]);
+            assert_eq!(pool.replaced(), 0);
+            pool.insert(single(1, 0, 11), 0, U256::MAX).unwrap();
+            assert_eq!(pool.len(), 2);
         }
 
         #[test]
@@ -2094,7 +2349,6 @@ mod tests {
         .unwrap();
         assert_eq!(pool.len(), 0);
     }
-
     #[cfg(feature = "sedna")]
     #[test]
     fn unseal_restores_sealed_sedna_bundles() {
@@ -2106,8 +2360,8 @@ mod tests {
         let mut pool = Mempool::new(limits, 8);
         let b1 = vec![0x7e, 1, 2, 3];
         let b2 = vec![0x7e, 4, 5, 6];
-        pool.insert_sedna(b1.clone()).unwrap();
-        pool.insert_sedna(b2.clone()).unwrap();
+        pool.insert_sedna(b1.clone(), 1, 10, 21_000).unwrap();
+        pool.insert_sedna(b2.clone(), 1, 10, 21_000).unwrap();
         let sealed = pool.seal(SystemTime::UNIX_EPOCH);
         assert_eq!(sealed.txs, vec![b1.clone(), b2.clone()]);
 

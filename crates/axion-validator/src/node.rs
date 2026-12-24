@@ -509,12 +509,17 @@ impl Node {
 
     /// Queues a verified Sedna bundle directly on this validator's lane.
     #[cfg(feature = "sedna")]
-    pub fn submit_sedna(&self, raw: Vec<u8>, next: u64) -> std::result::Result<(), Refused> {
-        let mut mempool = self.lock_mempool();
-        if mempool.stale(next) {
-            return Err(Refused::Stale);
+    pub fn submit_sedna(
+        &self,
+        raw: Vec<u8>,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+    ) -> std::result::Result<(), Refused> {
+        if !self.is_member(&self.key) {
+            return Err(Refused::NotMember);
         }
-        mempool.insert_sedna(raw)
+        self.lock_mempool().insert_sedna(raw, next, expiry, gas)
     }
 
     /// The next nonce of `sender`, whose nonce is `executed` in the state that

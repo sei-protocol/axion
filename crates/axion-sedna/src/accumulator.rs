@@ -1,6 +1,11 @@
 //! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const MAX_REPAIR_ROWS: usize = 16;
+
+mod checkpoint;
+pub use checkpoint::Change;
 
 use rayon::prelude::*;
 
@@ -19,6 +24,7 @@ pub struct DecodedPayload {
     pub tx_id: [u8; 32],
     pub height: u64,
     pub payload: Vec<u8>,
+    pub gas_limit: u64,
 }
 
 /// Summary of ingesting all Sedna bundles from one finalized road block.
@@ -54,7 +60,6 @@ enum EntryState {
 }
 
 struct Entry {
-    expiry: u64,
     state: EntryState,
 }
 
@@ -62,9 +67,13 @@ struct Entry {
 pub struct Accumulator {
     entries: HashMap<[u8; 32], Entry>,
     /// Ready `tx_id`s deferred from a previous road that hit `decode_ops_budget`.
-    deferred: Vec<[u8; 32]>,
+    deferred: BTreeSet<[u8; 32]>,
     min_fee_per_byte: u64,
     decode_ops_budget: u64,
+    // Append in consensus order, rewriting only new and expired pages.
+    expiry: BTreeMap<u64, Vec<[u8; 32]>>,
+    dirty: BTreeSet<[u8; 32]>,
+    pages: BTreeSet<(u64, usize)>,
 }
 
 impl Default for Accumulator {
@@ -81,7 +90,10 @@ impl Accumulator {
     pub fn with_decode_budget(min_fee_per_byte: u64, decode_ops_budget: u64) -> Self {
         Self {
             entries: HashMap::new(),
-            deferred: Vec::new(),
+            deferred: BTreeSet::new(),
+            expiry: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            pages: BTreeSet::new(),
             min_fee_per_byte,
             decode_ops_budget,
         }
@@ -98,17 +110,6 @@ impl Accumulator {
             .count()
     }
 
-    /// Drops all pending and closed entries whose `expiry <= height`.
-    ///
-    /// Must be called on every finalized road — including plain roads with no
-    /// Sedna bundles — so expired buffers do not linger in memory.
-    pub fn prune_expired(&mut self, height: u64) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|_, e| e.expiry > height);
-        self.deferred.retain(|id| self.entries.contains_key(id));
-        before - self.entries.len()
-    }
-
     /// Ingests all Sedna bundles from finalized road `height`.
     ///
     /// `bundles` MUST be supplied in deterministic `(lane, intra_block_position)`
@@ -120,8 +121,10 @@ impl Accumulator {
     /// road block, matching `sei-chain` / `specs#71` so a single Byzantine lane
     /// proposer cannot halt finality.
     pub fn ingest_road(&mut self, height: u64, bundles: &[(u32, &[u8])]) -> RoadOutcome {
+        self.dirty.clear();
+        self.pages.clear();
         let mut outcome = RoadOutcome::default();
-        let mut ready_candidates: Vec<[u8; 32]> = std::mem::take(&mut self.deferred);
+        let mut ready_candidates: Vec<_> = std::mem::take(&mut self.deferred).into_iter().collect();
 
         // Verify bundles in parallel while preserving exact `(lane, position)`
         // order for deterministic per-`(txID, j)` deduplication below.
@@ -150,17 +153,22 @@ impl Accumulator {
             // sender from FlatKV before EVM execution (even for duplicates or
             // late bundles after `Closed`, per paper §4–5).
 
-            let entry = self.entries.entry(b.tx_id).or_insert_with(|| Entry {
-                expiry: b.header.pre.expiry,
-                state: EntryState::Pending {
-                    pre: b.header.pre,
-                    commitment: b.header.commitment,
-                    symbols: BTreeMap::new(),
-                },
+            let entry = self.entries.entry(b.tx_id).or_insert_with(|| {
+                let ids = self.expiry.entry(b.header.pre.expiry).or_default();
+                self.pages
+                    .insert((b.header.pre.expiry, ids.len() / checkpoint::PAGE));
+                ids.push(b.tx_id);
+                Entry {
+                    state: EntryState::Pending {
+                        pre: b.header.pre,
+                        commitment: b.header.commitment,
+                        symbols: BTreeMap::new(),
+                    },
+                }
             });
 
             if let EntryState::Pending { pre, symbols, .. } = &mut entry.state {
-                let max_symbols = usize::from(pre.decode_threshold).saturating_add(16);
+                let max_symbols = usize::from(pre.decode_threshold).saturating_add(MAX_REPAIR_ROWS);
                 let mut added = false;
                 for (j, y) in b.symbols {
                     if symbols.len() >= max_symbols {
@@ -170,6 +178,9 @@ impl Accumulator {
                         slot.insert(y);
                         added = true;
                     }
+                }
+                if added {
+                    self.dirty.insert(b.tx_id);
                 }
                 if added && symbols.len() >= usize::from(pre.decode_threshold) {
                     ready_candidates.push(b.tx_id);
@@ -187,7 +198,6 @@ impl Accumulator {
         for tx_id in ready_candidates {
             let Some(Entry {
                 state: EntryState::Pending { pre, symbols, .. },
-                ..
             }) = self.entries.get(&tx_id)
             else {
                 continue;
@@ -198,10 +208,12 @@ impl Accumulator {
                 .saturating_mul(k_src)
                 .saturating_mul(symbols.len() as u64);
             if ops_used > 0 && ops_used.saturating_add(ops) > self.decode_ops_budget {
-                self.deferred.push(tx_id);
+                self.deferred.insert(tx_id);
                 continue;
             }
             ops_used = ops_used.saturating_add(ops);
+            // A deferred entry may change state without any new symbols.
+            self.dirty.insert(tx_id);
             budgeted.push(tx_id);
         }
 
@@ -254,7 +266,11 @@ impl Accumulator {
             };
             match res {
                 DecodeOutcome::Verified(payload) => {
+                    let EntryState::Pending { pre, .. } = &entry.state else {
+                        unreachable!("only pending entries are decoded");
+                    };
                     outcome.decoded.push(DecodedPayload {
+                        gas_limit: pre.gas_limit,
                         tx_id,
                         height,
                         payload,
@@ -274,8 +290,29 @@ impl Accumulator {
 
         // Prune expired entries at the end of `height`.
         outcome.expired = self.prune_expired(height);
-
         outcome
+    }
+
+    /// Prune even on roads without bundles, recording deletions for the next save.
+    pub fn prune_expired(&mut self, height: u64) -> usize {
+        let mut expired = 0;
+        while self
+            .expiry
+            .first_key_value()
+            .is_some_and(|(&h, _)| h <= height)
+        {
+            let (expiry, ids) = self.expiry.pop_first().unwrap();
+            self.pages
+                .extend((0..ids.len().div_ceil(checkpoint::PAGE)).map(|page| (expiry, page)));
+            expired += ids.len();
+            for id in ids {
+                self.entries.remove(&id);
+                self.deferred.remove(&id);
+                self.dirty.insert(id);
+            }
+        }
+
+        expired
     }
 }
 
@@ -296,6 +333,7 @@ mod tests {
             nonce: 1,
             expiry: 10,
             fee_per_byte: 5,
+            gas_limit: 21_000,
             symbol_len: 128,
             decode_threshold: 6,
             symbols_per_lane: 2,
@@ -340,7 +378,6 @@ mod tests {
         assert!(r3.decoded.is_empty());
         assert_eq!(r3.verified_bundles, 1);
     }
-
     #[test]
     fn road_decode_budget_defers_excess_candidates_deterministically() {
         let sk = SigningKey::from_bytes(&[12u8; 32]);
@@ -352,6 +389,7 @@ mod tests {
                 nonce,
                 expiry: 10,
                 fee_per_byte: 1,
+                gas_limit: 21_000,
                 symbol_len: 128,
                 decode_threshold: 5,
                 symbols_per_lane: 2,
@@ -376,10 +414,21 @@ mod tests {
         assert_eq!(r1.decoded[0].tx_id, id_a.min(id_b));
         assert!(acc.has_deferred());
 
+        let rows: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        let mut acc = Accumulator::restore(0, 2, |k| Ok(rows.get(k).cloned())).unwrap();
+        assert!(acc.has_deferred());
+
         // Next road with zero new bundles decodes the deferred transaction.
         let r2 = acc.ingest_road(2, &[]);
         assert_eq!(r2.decoded.len(), 1);
         assert_eq!(r2.decoded[0].tx_id, id_a.max(id_b));
         assert!(!acc.has_deferred());
+        let updates = acc.take_changes();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].value, Some(vec![0]));
     }
 }

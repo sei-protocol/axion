@@ -63,6 +63,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
         nonce: 1,
         expiry: 50,
         fee_per_byte: 1,
+        gas_limit: 21_000,
         symbol_len: 64,
         decode_threshold: 6,
         symbols_per_lane: 2,
@@ -174,4 +175,146 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
         decoded.txs[ordered.txs[1]].tip_cap(),
         Some(U256::from(1_000_000_000u128))
     );
+}
+
+fn road(height: u64, txs: Vec<Vec<u8>>) -> Block {
+    Block {
+        height,
+        timestamp: 1_700_000_000 + height,
+        time_nanos: (1_700_000_000 + height) * 1_000_000_000,
+        prevrandao: [0; 32],
+        hash: [height as u8; 32],
+        txs,
+    }
+}
+
+fn fixture(network: &Network, gas_limit: u64) -> Vec<Vec<u8>> {
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let tx = sign_eip1559(&signer, network.evm.chain_id, 0, 10_000_000_000);
+    let params = SendParams {
+        variant: Variant::Rateless,
+        nonce: 1,
+        expiry: 4,
+        fee_per_byte: 1,
+        gas_limit,
+        symbol_len: 64,
+        decode_threshold: 6,
+        symbols_per_lane: 2,
+        lanes: &[1, 2, 3],
+        sigma: [9; 32],
+    };
+    build_bundles(&SigningKey::from_bytes(&[8; 32]), &params, &tx)
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|b| b.encode())
+        .collect()
+}
+
+#[test]
+fn sedna_recovery_uses_applied_rows_even_with_read_ahead() {
+    use axion_engine::Sequential;
+    use axion_executor::FlatState;
+    use axion_giga::block::{commit, plan, plan_next, Tip};
+    use axion_pipeline::decoding::{decode_sedna, restore_sedna};
+
+    let mut network = Network::giga_testnet_0(30_000_000);
+    network.sedna_height = Some(1);
+    let bundles = fixture(&network, 21_000);
+    let mut live = Accumulator::new(0);
+    let mut state = FlatState::new();
+    let tip = Tip::default();
+    let first = decode_sedna(
+        &network,
+        road(1, bundles[..2].to_vec()),
+        &mut vec![(lane_id_for(1), 1), (lane_id_for(2), 1)],
+        &mut live,
+        &|_| None,
+    );
+    assert_eq!(live.pending_count(), 1);
+    assert!(first.txs().is_empty());
+    let one = plan(&Sequential, &state, &network, &tip, first).unwrap();
+
+    // The decoder and planner can already see the completed transaction
+    // when the saved head contains only four of the six symbols.
+    let finish = |acc: &mut Accumulator| {
+        decode_sedna(
+            &network,
+            road(2, bundles[2..].to_vec()),
+            &mut vec![(lane_id_for(3), 1)],
+            acc,
+            &|_| None,
+        )
+    };
+    let two = plan_next(&Sequential, &state, &network, &one, finish(&mut live)).unwrap();
+    assert_eq!(live.pending_count(), 0);
+    let head = commit(&mut state, &network, &tip, one).unwrap().tip;
+    let mut restored = FlatState::from_entries(state.entries());
+    let mut resumed = restore_sedna(&network, &restored, 2).unwrap();
+    assert_eq!(resumed.pending_count(), 1);
+    let again = plan(
+        &Sequential,
+        &restored,
+        &network,
+        &head,
+        finish(&mut resumed),
+    )
+    .unwrap();
+    let continuous = commit(&mut state, &network, &head, two).unwrap();
+    let restarted = commit(&mut restored, &network, &head, again).unwrap();
+    assert_eq!(continuous.output.receipts.len(), 1);
+    assert_eq!(continuous.output.receipts, restarted.output.receipts);
+    assert_eq!(continuous.tip, restarted.tip);
+    assert_eq!(state.entries(), restored.entries());
+
+    // A second reconnect must also remember already completed identifiers.
+    let mut closed = restore_sedna(&network, &restored, 3).unwrap();
+    let late = decode_sedna(
+        &network,
+        road(3, bundles),
+        &mut vec![
+            (lane_id_for(1), 1),
+            (lane_id_for(2), 1),
+            (lane_id_for(3), 1),
+        ],
+        &mut closed,
+        &|_| None,
+    );
+    assert!(late.txs().is_empty());
+    let end = resolve_sedna_road(&mut closed, &mut road(4, vec![]), &mut vec![]);
+    assert_eq!(end.expired, 1);
+    assert!(closed.take_changes().iter().all(|row| row.value.is_none()));
+}
+
+#[test]
+fn sedna_requires_activation_and_a_sufficient_gas_reservation() {
+    use axion_executor::FlatState;
+    use axion_pipeline::decoding::{decode_sedna, restore_sedna};
+    let mut network = Network::giga_testnet_0(30_000_000);
+    network.sedna_height = Some(2);
+    let mut acc = Accumulator::new(0);
+    let mut lanes = vec![
+        (lane_id_for(1), 1),
+        (lane_id_for(2), 1),
+        (lane_id_for(3), 1),
+    ];
+    let early = decode_sedna(
+        &network,
+        road(1, fixture(&network, 21_000)),
+        &mut lanes,
+        &mut acc,
+        &|_| None,
+    );
+    assert_eq!(early.dropped().len(), 3);
+    assert!(acc.take_changes().is_empty());
+    let short = decode_sedna(
+        &network,
+        road(2, fixture(&network, 20_999)),
+        &mut lanes,
+        &mut acc,
+        &|_| None,
+    );
+    assert!(short.txs().is_empty());
+    assert_eq!(short.dropped().len(), 1);
+    assert!(restore_sedna(&network, &FlatState::new(), 3).is_err());
 }

@@ -173,12 +173,12 @@ pub(super) fn keep_proving(
 pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     mut follower: Follower<E>,
     network: Network,
+    #[cfg(feature = "sedna")] accumulator: axion_sedna::Accumulator,
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
     recoverer: Arc<ThreadPool>,
     saved_rows: SavedRows,
     roads: mpsc::Sender<Result<Fetched>>,
-    #[cfg(feature = "sedna")] resume_from: u64,
 ) {
     let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
     let _fetching = Aborting(tokio::spawn(async move {
@@ -218,29 +218,10 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
         }
     }));
     #[cfg(feature = "sedna")]
-    let sedna = Arc::new(Mutex::new(axion_sedna::Accumulator::new(0)));
+    let sedna = Arc::new(Mutex::new(accumulator));
     while let Some(block) = fetched_rx.recv().await {
         let decoded = match block {
             Ok((block, lanes, proving, created, received, span)) => {
-                #[cfg(feature = "sedna")]
-                let (mut block, mut lanes) = (block, lanes);
-                #[cfg(feature = "sedna")]
-                if block.height < resume_from {
-                    let recoverer = recoverer.clone();
-                    let sedna_acc = Arc::clone(&sedna);
-                    let replay = tokio::task::spawn_blocking(move || {
-                        let _span = span.entered();
-                        recoverer.install(|| {
-                            let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
-                            resolve_sedna_road(&mut acc, &mut block, &mut lanes);
-                        });
-                    });
-                    if let Err(e) = replay.await {
-                        let _ = roads.send(Err(invalid(e))).await;
-                        return;
-                    }
-                    continue;
-                }
                 let (network, senders) = (network.clone(), senders.clone());
                 let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
                 let queue = roads.clone();
@@ -249,12 +230,19 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
-                    #[cfg(feature = "sedna")]
-                    recoverer.install(|| {
-                        let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
-                        resolve_sedna_road(&mut acc, &mut block, &mut lanes);
-                    });
                     let take = |hash: &[u8; 32]| senders.take(hash);
+                    #[cfg(feature = "sedna")]
+                    let (decoded, lanes) = if network.sedna_active(block.height) {
+                        let mut lanes = lanes;
+                        let decoded = recoverer.install(|| {
+                            let mut acc = sedna_acc.lock().unwrap_or_else(PoisonError::into_inner);
+                            decode_sedna(&network, block, &mut lanes, &mut acc, &take)
+                        });
+                        (decoded, lanes)
+                    } else {
+                        (decode_apart(&recoverer, &network, block, &take), lanes)
+                    };
+                    #[cfg(not(feature = "sedna"))]
                     let decoded = decode_apart(&recoverer, &network, block, &take);
                     report_dropped(decoded.block().height, decoded.dropped(), &lanes);
                     // With no decoded road queued, execution waits on decoding,
@@ -289,6 +277,60 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
             return;
         }
     }
+}
+
+/// Read only the applied head. Each connection owns its speculative changes,
+/// so dropping a peer also discards any decoded but unapplied roads.
+#[cfg(feature = "sedna")]
+pub fn restore_sedna(
+    network: &Network,
+    state: &axion_executor::FlatState,
+    next: u64,
+) -> std::result::Result<axion_sedna::Accumulator, String> {
+    use axion_giga::block::SEDNA_STORE;
+    use axion_state_layout::flat;
+    network.check_sedna_state(state, next)?;
+    if !network.sedna_active(next.saturating_sub(1)) {
+        return Ok(axion_sedna::Accumulator::new(0));
+    }
+    axion_sedna::Accumulator::restore(0, next, |key| {
+        let physical = flat::physical_key(SEDNA_STORE, key).1;
+        let row = state.row(&physical).map_err(|e| e.to_string())?;
+        row.map(|row| {
+            row.1
+                .get(flat::value_header(0).len()..)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| "truncated Sedna row".to_owned())
+        })
+        .transpose()
+    })
+}
+
+/// Keep the accumulator delta with the decoded road through pipelined planning,
+/// sealing and applying. Never publish speculative state through RPC or saves.
+#[cfg(feature = "sedna")]
+pub fn decode_sedna(
+    network: &Network,
+    mut block: Block,
+    lanes: &mut Vec<(LaneId, usize)>,
+    acc: &mut axion_sedna::Accumulator,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+) -> Decoded {
+    use axion_state_layout::flat::Write;
+    if !network.sedna_active(block.height) {
+        return axion_giga::block::decode_with(network, block, known);
+    }
+    let outcome = resolve_sedna_road(acc, &mut block, lanes);
+    let changes = acc
+        .take_changes()
+        .into_iter()
+        .map(|row| Write {
+            key: row.key,
+            value: row.value,
+        })
+        .collect();
+    let gas: Vec<_> = outcome.decoded.iter().map(|tx| tx.gas_limit).collect();
+    axion_giga::block::decode_with(network, block, known).with_sedna(changes, &gas)
 }
 
 /// Partitions `block.txs` into plain EVM transactions and `0x7e`-prefixed

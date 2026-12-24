@@ -1,5 +1,5 @@
-//! Rateless (GF(256) random linear fountain) and fixed-rate MDS (Reed–Solomon)
-//! encoders and decoders behind one deterministic symbol interface (paper §3).
+//! Rateless (Reed–Solomon prefix and GF(256) random linear repairs) and
+//! fixed-rate MDS encoders behind one deterministic symbol interface (paper §3).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -8,16 +8,18 @@ use sha2::{Digest, Sha256};
 
 use crate::gf256;
 
-/// Upper bound on source blocks per message, capping decode work on adversarial
-/// inputs while easily covering 128 KiB+ EVM transactions at 256 B symbols.
+/// Upper bound on source blocks per message, including commitment randomness.
 pub const MAX_SOURCE_BLOCKS: usize = 512;
+
+/// Distinct nonzero evaluation points available to a GF(256) Vandermonde code.
+pub(crate) const MDS_SYMBOLS: usize = u8::MAX as usize;
 
 /// Coding variant carried in a Sedna preimage header (`H_pre`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Variant {
-    /// Main Sedna variant (`Π_rtl`): unbounded deterministic pseudorandom linear
-    /// combinations over GF(256).
+    /// For up to 255 source blocks, the first 255 rows form an MDS code.
+    /// Further rows and larger source sets use deterministic linear repairs.
     Rateless = 0,
     /// Baseline fixed-rate MDS variant (`Π_mds`): Vandermonde Reed–Solomon over
     /// GF(256) for `1..=255` symbols (`δ_code = 0`).
@@ -93,7 +95,7 @@ pub fn source_blocks(
     let k = msg_len.div_ceil(symbol_len);
     let cap = match variant {
         Variant::Rateless => MAX_SOURCE_BLOCKS,
-        Variant::Mds => 255,
+        Variant::Mds => MDS_SYMBOLS,
     };
     if k > cap {
         return Err(CodecError::TooManySourceBlocks(k));
@@ -105,6 +107,18 @@ pub fn source_blocks(
 fn coeff_row(variant: Variant, k_src: usize, index: u32) -> Result<Vec<u8>, CodecError> {
     if index == 0 {
         return Err(CodecError::InvalidSymbolIndex(0));
+    }
+    // Any k_src rows of the prefix have a nonzero Vandermonde determinant.
+    // The planner relies on this property, never on a random-matrix estimate.
+    if k_src <= MDS_SYMBOLS && index <= MDS_SYMBOLS as u32 {
+        let x = index as u8;
+        let mut row = Vec::with_capacity(k_src);
+        let mut power = 1u8;
+        for _ in 0..k_src {
+            row.push(power);
+            power = gf256::mul(power, x);
+        }
+        return Ok(row);
     }
     match variant {
         Variant::Rateless => {
@@ -123,19 +137,7 @@ fn coeff_row(variant: Variant, k_src: usize, index: u32) -> Result<Vec<u8>, Code
             }
             Ok(row)
         }
-        Variant::Mds => {
-            if index > 255 {
-                return Err(CodecError::InvalidSymbolIndex(index));
-            }
-            let x = index as u8;
-            let mut row = Vec::with_capacity(k_src);
-            let mut power = 1u8;
-            for _ in 0..k_src {
-                row.push(power);
-                power = gf256::mul(power, x);
-            }
-            Ok(row)
-        }
+        Variant::Mds => Err(CodecError::InvalidSymbolIndex(index)),
     }
 }
 
@@ -215,7 +217,7 @@ mod tests {
         let msg: Vec<u8> = (0..1000).map(|i| (i * 37 % 251) as u8).collect();
         let sym_len = 64;
         // k_src = 16; generate 20 symbols and decode from an arbitrary subset of 18.
-        let syms: Vec<(u32, Vec<u8>)> = (1..=20)
+        let syms: Vec<(u32, Vec<u8>)> = (247..=266)
             .map(|j| {
                 (
                     j,

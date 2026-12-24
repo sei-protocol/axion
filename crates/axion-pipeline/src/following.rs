@@ -76,19 +76,7 @@ async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 
             })
         })
     });
-    #[cfg(feature = "sedna")]
-    let fetch_from = {
-        let floor = epochs.first_road();
-        if next <= floor {
-            next
-        } else {
-            next.saturating_sub(axion_sedna::MAX_EXPIRY_WINDOW)
-                .max(floor)
-        }
-    };
-    #[cfg(not(feature = "sedna"))]
-    let fetch_from = next;
-    let follower = Follower::new(mux.clone(), epochs.clone(), fetch_from);
+    let follower = Follower::new(mux.clone(), epochs.clone(), next);
     let app_qcs = tokio::spawn(read_certificates(mux.clone(), epochs, from, tx));
     let halt = async {
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
@@ -114,16 +102,19 @@ async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 
                 chain.saved_rows.clone(),
             )
         };
+        #[cfg(feature = "sedna")]
+        let accumulator = crate::decoding::restore_sedna(&network, &rpc.chain().state, next)
+            .map_err(Halt::Fatal)?;
         let decoding = decode_roads(
             follower,
             network,
+            #[cfg(feature = "sedna")]
+            accumulator,
             every,
             senders,
             recoverer,
             saved_rows,
             roads_tx,
-            #[cfg(feature = "sedna")]
-            next,
         );
         let _decoding = Aborting(tokio::spawn(decoding));
         follow(rpc, &mut roads, &mut rx, next).await

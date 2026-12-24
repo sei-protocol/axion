@@ -204,6 +204,9 @@ impl axion_rpc::Chain for Chain {
 
     #[cfg(feature = "sedna")]
     fn submit_sedna(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
+        if !self.network.sedna_active(self.next) {
+            return Err("Sedna is inactive on this road".into());
+        }
         let Some(validator) = &self.validator else {
             return Err("not a committee member".into());
         };
@@ -214,12 +217,16 @@ impl axion_rpc::Chain for Chain {
             .map_err(|e| format!("invalid bundle signature: {e}"))?;
         // TODO(sedna-fees): Check sender EVM balance >= fee_per_byte * raw.len()
         // and a network min_fee_per_byte floor here once real fee accounting lands.
+        let pre = bundle.header.pre;
+        if pre.gas_limit > self.max_tx_gas() {
+            return Err("Sedna gas reservation exceeds transaction limit".into());
+        }
         let lane = validator.sedna_lane_id();
         bundle
             .check_accounting(Some(lane), self.next, 0)
             .map_err(|e| format!("bundle rejected: {e}"))?;
         validator
-            .submit_sedna(raw, self.next)
+            .submit_sedna(raw, self.next, pre.expiry, pre.gas_limit)
             .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
         Ok(bundle.tx_id)
     }

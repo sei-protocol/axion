@@ -23,7 +23,7 @@ Key subcommands:
 - `axion dev` — run a single-node devnet without consensus.
 - `axion config show|validate` — inspect or validate effective configuration.
 - `axion genesis validate|hash` — validate or hash a native `genesis.json`.
-- `axion key gen|show|pubkey|import-seid|cert` — manage PKCS#8 PEM keys (and PQ hot-key certs when built with `--features pq`).
+- `axion key gen|show|pubkey|hot-pubkey|import-seid|cert` — manage PKCS#8 PEM keys (and PQ hot-key certs when built with `--features pq`).
 - `axion db inspect|prune` — inspect tip/history/disk usage or prune offline history.
 - `axion snapshot inspect|restore|import` — inspect chapter 04 state-sync manifests, restore snapshots, or import FlatKV dumps.
 - `axion status` — probe `/healthz`, `/readyz`, `/metrics`, and optional JSON-RPC.
@@ -67,6 +67,8 @@ Common flags:
 | `--cpu-profile` | off | Serves CPU profiles on `/debug/pprof/profile` to loopback callers. |
 
 Validator flags (for `--role validator`): `--validator-key`, `--validator-listen`, `--validator-addr`, `--evm-rpc`, `--tick-ms` (default 50), `--mempool-txs` (default 10,000), `--served-mib` (4096), `--served-roads` (65,536), and `--served-disk-gib` (32).
+
+With `--features pq`, the optional [validator hot key settings](pq-operations.md#choose-the-validators-signing-keys) in `[validator.hot_keys]` map scheme names to local PKCS#8 PEM paths. Public certificates remain in `[pq.hot_certs]` or `[pq].hot_certs_dir`.
 
 Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex>`.
 

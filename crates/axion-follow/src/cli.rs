@@ -16,7 +16,7 @@ use crate::config::{
     self, ConfigFile, HistorySpec, LogFormat, LogLevel, ResolvedConfig, Role, StoreBackend,
     TlsSigAlg, Transport, ValidatorLayer, CONFIG_EXIT_CODE,
 };
-use crate::key::{import_seid_json, write_pem_0600};
+use crate::key::{import_seid_json, write_pem_0600, MAX_KEY_FILE_BYTES};
 
 /// Version string printed by `axion --version`.
 pub fn version_string() -> &'static str {
@@ -1182,6 +1182,7 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
 
     let v = ValidatorLayer {
         key: args.validator_key,
+        hot_keys: None,
         listen: args.validator_listen,
         addr: args.validator_addr,
         evm_rpc: args.evm_rpc,
@@ -1386,9 +1387,6 @@ fn run_key(cmd: KeyCmd, json: bool) -> Result<ExitCode, CliErr> {
         ),
     }
 }
-
-/// Maximum key file size accepted by `axion key` subcommands (64 KiB).
-const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, CliErr> {
     let file = File::open(path).map_err(|e| CliErr::runtime(format!("{}: {e}", path.display())))?;

@@ -268,18 +268,71 @@ pub(crate) fn shake_scheduled() -> bool {
     HOT.get().is_some_and(|hot| hot.schedule.uses_shake())
 }
 
+/// Resolve all of a validator's keys before publishing any of them. An
+/// omitted scheme retains the original derivation from the validator seed.
+pub fn install_signer(seed: &[u8; 32], mut keys: HashMap<Scheme, Key>) -> Result<(), String> {
+    let Some(hot) = HOT.get() else {
+        return if keys.is_empty() {
+            Ok(())
+        } else {
+            Err("validator.hot_keys requires a PQ committee".into())
+        };
+    };
+    for scheme in keys.keys() {
+        if !hot.schedule.required().any(|s| s == *scheme) {
+            return Err(format!(
+                "validator.hot_keys contains unused scheme {scheme:?}"
+            ));
+        }
+    }
+    let validator = ed25519::public(seed);
+    for scheme in hot.schedule.required() {
+        let key = keys.entry(scheme).or_insert_with(|| hot_key(scheme, seed));
+        if !hot.certified(validator, scheme, key) {
+            return Err(format!(
+                "validator hot key for {scheme:?} does not match its certificate"
+            ));
+        }
+    }
+    let mut signers = SIGNERS.lock().unwrap_or_else(PoisonError::into_inner);
+    signers.extend(
+        keys.into_iter()
+            .map(|(scheme, key)| ((scheme, *seed), Arc::new(key))),
+    );
+    Ok(())
+}
+
+impl Hot {
+    fn certified(&self, validator: [u8; 32], scheme: Scheme, key: &Key) -> bool {
+        key.scheme() == scheme
+            && self
+                .keys
+                .get(&(scheme, validator))
+                .is_some_and(|k| k.bytes() == key.public())
+    }
+}
+
+fn signer(scheme: Scheme, seed: &[u8; 32]) -> Arc<Key> {
+    let mut signers = SIGNERS.lock().unwrap_or_else(PoisonError::into_inner);
+    signers
+        .entry((scheme, *seed))
+        .or_insert_with(|| Arc::new(hot_key(scheme, seed)))
+        .clone()
+}
+
 /// A member needs to be able to sign with every registered key, not just
 /// the active one, before joining consensus.
 pub fn check_signer(seed: &[u8; 32]) -> Result<(), &'static str> {
     if let Some(hot) = HOT.get() {
         let validator = ed25519::public(seed);
         for scheme in hot.schedule.required() {
-            let key = hot_key(scheme, seed);
-            if hot
-                .keys
-                .get(&(scheme, validator))
-                .is_none_or(|k| k.bytes() != key.public())
-            {
+            let cached = SIGNERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&(scheme, *seed))
+                .cloned();
+            let key = cached.unwrap_or_else(|| Arc::new(hot_key(scheme, seed)));
+            if !hot.certified(validator, scheme, &key) {
                 return Err("validator key does not match certified PQ hot keys");
             }
         }
@@ -304,12 +357,7 @@ pub fn sign_context(epoch: u64, seed: &[u8; 32], ctx: &[u8], msg: &[u8]) -> Vec<
     let Some(hot) = HOT.get() else {
         return ed25519::sign(seed, Some(ctx), msg).to_vec();
     };
-    let scheme = hot.schedule.at(epoch);
-    let key = {
-        let mut signers = SIGNERS.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = || Arc::new(hot_key(scheme, seed));
-        signers.entry((scheme, *seed)).or_insert_with(key).clone()
-    };
+    let key = signer(hot.schedule.at(epoch), seed);
     key.sign_with_context(ctx, msg)
 }
 
@@ -349,12 +397,7 @@ fn sign_in(epoch: u64, seed: &[u8; 32], tag: Option<&[u8]>, msg: &[u8]) -> Vec<u
     let Some(hot) = HOT.get() else {
         return ed25519::sign(seed, Some(tag.unwrap_or(TAG)), msg).to_vec();
     };
-    let scheme = hot.schedule.at(epoch);
-    let key = {
-        let mut signers = SIGNERS.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = || Arc::new(hot_key(scheme, seed));
-        signers.entry((scheme, *seed)).or_insert_with(key).clone()
-    };
+    let key = signer(hot.schedule.at(epoch), seed);
     match tag {
         Some(tag) => key.sign(tag, msg),
         None => key.sign_consensus(msg),

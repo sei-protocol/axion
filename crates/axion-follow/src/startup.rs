@@ -194,6 +194,14 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
     let params = native.epoch;
     let validator = flags.validator.take().map(|v| validator::Options {
         key: v.key,
+        #[cfg(feature = "pq")]
+        hot_keys: v.hot_keys,
+        #[cfg(feature = "pq")]
+        pq_roots: native
+            .validators
+            .iter()
+            .filter_map(|v| v.pq_root_key)
+            .collect(),
         listen: v.listen,
         addr: v.addr,
         evm_rpc: v.evm_rpc,

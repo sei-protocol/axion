@@ -182,8 +182,11 @@ fn distribution_snapshot_must_match_fee_accounting_even_with_zero_tips() {
         gov.distribution.as_mut().unwrap().track_collected_fees = tracked;
         state.add_balance(VAL1, sei(100));
         state.add_balance(VAL2, sei(100));
-        // Legacy snapshots can contain unrelated data in the reserved bytes.
-        state.set_storage(ADDRESS, slot(9), U256::from(1) << 224);
+        // Legacy allocs may seed the spare bytes of the epoch word, even
+        // with a value that looks like a version. Leave them untouched.
+        let spare = u32::from_be_bytes(*b"FEE1");
+        state.set_storage(ADDRESS, slot(9), U256::from(spare) << 224);
+        state.set_storage(ADDRESS, slot(14), U256::ONE);
         if tracked {
             // Unrelated genesis storage must not create spendable tips.
             state.set_storage(ADDRESS, slot(13), U256::MAX);
@@ -204,6 +207,10 @@ fn distribution_snapshot_must_match_fee_accounting_even_with_zero_tips() {
             ..env
         };
         gov.begin_block(&next, &mut state).unwrap();
+        assert_eq!(state.storage(ADDRESS, slot(9)) >> 224, U256::from(spare));
+        if !tracked {
+            assert_eq!(state.storage(ADDRESS, slot(14)), U256::ONE);
+        }
         gov.distribution.as_mut().unwrap().track_collected_fees = !tracked;
         let err = gov.begin_block(&next, &mut state).unwrap_err();
         assert!(err

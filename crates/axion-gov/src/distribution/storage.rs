@@ -22,7 +22,8 @@ const RELEASE_SCHEDULE: u64 = 10;
 const MINT: u64 = 11;
 // Mint occupies slots 11 and 12. Only tracked networks write this extension.
 const EPOCH_TIPS: u64 = 13;
-const COLLECTED_FEES_V1: u32 = u32::from_be_bytes(*b"FEE1");
+const FEE_ACCOUNTING: u64 = 14;
+const COLLECTED_FEES_V1: U256 = U256::from_be_bytes(*b"axion.distribution.track_fees.v1");
 
 // A slash event has eight reserved slots following its two data slots.
 const SLASH_EVENT_SLOTS: u64 = 10;
@@ -125,16 +126,16 @@ impl<'s> DistributionStore<'s> {
         self.s.set_u64(slot(EPOCH), 20, epoch);
     }
 
-    // The address and cursor occupy the first 28 bytes. Tag the remaining
-    // four so snapshots can identify an empty counter across epoch closes.
+    // Keep the format marker separate from the counter, which can be zero,
+    // and from the epoch word, whose spare bytes belong to legacy allocs.
     pub(crate) fn tracks_collected_fees(&mut self) -> bool {
-        self.s.u32(slot(EPOCH), 28) == COLLECTED_FEES_V1
+        self.s.u256(slot(FEE_ACCOUNTING)) == COLLECTED_FEES_V1
     }
 
     pub(super) fn start_fee_tracking(&mut self, dao: Address) {
         self.set_epoch_dao(dao);
         self.set_next_settlement_epoch(0);
-        self.s.set_u32(slot(EPOCH), 28, COLLECTED_FEES_V1);
+        self.s.set_u256(slot(FEE_ACCOUNTING), COLLECTED_FEES_V1);
         self.set_epoch_tips(U256::ZERO);
     }
 

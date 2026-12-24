@@ -48,21 +48,21 @@ pub(crate) fn run_mempool(opts: MempoolOpts) -> Result<ExitCode, CliErr> {
         let sealed_blocks = m.get_u64("axion_validator_mempool_sealed_blocks");
         let finalised_txs = m.get_u64("axion_validator_mempool_finalised_txs");
         let admitted_total = m.get_u64("axion_validator_admitted_total");
-        let rejected_total = m.sum("axion_txs_rejected_total").map(|v| v as u64);
+        let refused_total = m.get_u64("axion_refused_total");
         let dropped_total = m.sum("axion_txs_dropped_total").map(|v| v as u64);
 
-        let mut refused_by_reason: BTreeMap<String, u64> = BTreeMap::new();
-        for s in m.samples("axion_refused_total") {
+        let mut rejected_by_reason: BTreeMap<String, u64> = BTreeMap::new();
+        for s in m.samples("axion_txs_rejected_total") {
             let reason = s
                 .labels
                 .get("reason")
                 .cloned()
                 .unwrap_or_else(|| "other".to_owned());
-            let entry = refused_by_reason.entry(reason).or_insert(0);
+            let entry = rejected_by_reason.entry(reason).or_insert(0);
             *entry = entry.saturating_add(s.value as u64);
         }
-        let refused_total: Option<u64> =
-            (!refused_by_reason.is_empty()).then(|| refused_by_reason.values().copied().sum());
+        let rejected_total: Option<u64> =
+            (!rejected_by_reason.is_empty()).then(|| rejected_by_reason.values().copied().sum());
 
         let mut in_flight_by_stage: BTreeMap<String, u64> = BTreeMap::new();
         for s in m.samples("axion_validator_lane_blocks_in_flight") {
@@ -82,8 +82,8 @@ pub(crate) fn run_mempool(opts: MempoolOpts) -> Result<ExitCode, CliErr> {
                     "finalised_txs": finalised_txs,
                     "admitted_total": admitted_total,
                     "refused_total": refused_total,
-                    "refused_by_reason": refused_by_reason,
                     "rejected_total": rejected_total,
+                    "rejected_by_reason": rejected_by_reason,
                     "dropped_total": dropped_total,
                     "in_flight_by_stage": in_flight_by_stage,
                 })
@@ -96,19 +96,19 @@ pub(crate) fn run_mempool(opts: MempoolOpts) -> Result<ExitCode, CliErr> {
             println!("finalised_txs:  {}", opt_u64(finalised_txs));
             println!("admitted_total: {}", opt_u64(admitted_total));
             println!("refused_total:  {}", opt_u64(refused_total));
-            if !refused_by_reason.is_empty() {
-                let parts: Vec<String> = refused_by_reason
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect();
-                println!("refused_reason: {}", parts.join(" "));
-            }
             if rejected_total.is_some() || dropped_total.is_some() {
                 println!(
                     "tx_outcomes:    rejected={} dropped={}",
                     opt_u64(rejected_total),
                     opt_u64(dropped_total)
                 );
+            }
+            if !rejected_by_reason.is_empty() {
+                let parts: Vec<String> = rejected_by_reason
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                println!("rejected_by:    {}", parts.join(" "));
             }
             if !in_flight_by_stage.is_empty() {
                 let parts: Vec<String> = in_flight_by_stage
@@ -212,6 +212,7 @@ pub(crate) fn run_metrics(opts: MetricsOpts) -> Result<ExitCode, CliErr> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliErr::runtime(e.to_string()))?;
 
     runtime.block_on(async move {
+        let t0 = Instant::now();
         let (status, body1) = http_get(&opts.metrics, "/metrics", timeout)
             .await
             .map_err(|e| CliErr::runtime(format!("{} /metrics: {e}", opts.metrics)))?;
@@ -245,12 +246,12 @@ pub(crate) fn run_metrics(opts: MetricsOpts) -> Result<ExitCode, CliErr> {
             return Ok(ExitCode::SUCCESS);
         };
 
-        let t0 = Instant::now();
         tokio::time::sleep(Duration::from_millis(ms)).await;
+        let t1 = Instant::now();
         let (status2, body2) = http_get(&opts.metrics, "/metrics", timeout)
             .await
             .map_err(|e| CliErr::runtime(format!("{} /metrics: {e}", opts.metrics)))?;
-        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+        let dt = t1.duration_since(t0).as_secs_f64().max(1e-6);
         if status2 != 200 {
             return Err(CliErr::runtime(format!(
                 "{} /metrics returned HTTP {status2}",
@@ -260,18 +261,33 @@ pub(crate) fn run_metrics(opts: MetricsOpts) -> Result<ExitCode, CliErr> {
         let second = parse_series_map(&body2, opts.filter.as_deref());
 
         let mut deltas = Vec::new();
-        for (series, after) in second {
-            if let Some(&before) = first.get(&series) {
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        for (series, after) in &second {
+            if let Some(&before) = first.get(series) {
                 let delta = after - before;
                 if delta.abs() > 0.0 {
                     deltas.push(MetricDelta {
-                        series,
+                        series: series.clone(),
                         before,
-                        after,
+                        after: *after,
                         delta,
                         per_second: delta / dt,
                     });
                 }
+            } else {
+                added.push(MetricSeries {
+                    series: series.clone(),
+                    value: *after,
+                });
+            }
+        }
+        for (series, before) in &first {
+            if !second.contains_key(series) {
+                removed.push(MetricSeries {
+                    series: series.clone(),
+                    value: *before,
+                });
             }
         }
 
@@ -282,16 +298,29 @@ pub(crate) fn run_metrics(opts: MetricsOpts) -> Result<ExitCode, CliErr> {
                     "metrics": opts.metrics,
                     "elapsed_secs": dt,
                     "changed": deltas.len(),
+                    "added": added,
+                    "removed": removed,
                     "deltas": deltas,
                 })
             );
         } else {
-            println!("metrics diff over {dt:.2}s ({} changed):", deltas.len());
+            println!(
+                "metrics diff over {dt:.2}s ({} changed, {} added, {} removed):",
+                deltas.len(),
+                added.len(),
+                removed.len()
+            );
             for d in &deltas {
                 println!(
                     "{:<55} {:>+12.2} ({:>+10.2}/s)",
                     d.series, d.delta, d.per_second
                 );
+            }
+            for a in &added {
+                println!("+ {:<53} {:>12.2}", a.series, a.value);
+            }
+            for r in &removed {
+                println!("- {:<53} {:>12.2}", r.series, r.value);
             }
         }
         Ok(ExitCode::SUCCESS)
@@ -307,8 +336,8 @@ pub(crate) struct DebugProfileOpts {
 }
 
 pub(crate) fn run_debug_profile(opts: DebugProfileOpts) -> Result<ExitCode, CliErr> {
-    if opts.seconds == 0 || opts.seconds > 300 {
-        return Err(CliErr::config("seconds must be between 1 and 300"));
+    if opts.seconds == 0 || opts.seconds > 60 {
+        return Err(CliErr::config("seconds must be between 1 and 60"));
     }
     if opts.timeout_secs == 0 {
         return Err(CliErr::config("timeout must be greater than 0"));
@@ -318,16 +347,17 @@ pub(crate) fn run_debug_profile(opts: DebugProfileOpts) -> Result<ExitCode, CliE
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        PathBuf::from(format!("axion-cpu-{ts}.pb.gz"))
+        PathBuf::from(format!("axion-cpu-{ts}.folded"))
     });
     let total_timeout = Duration::from_secs(opts.seconds.saturating_add(opts.timeout_secs));
     let path = format!("/debug/pprof/profile?seconds={}", opts.seconds);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliErr::runtime(e.to_string()))?;
 
     runtime.block_on(async move {
-        let (status, bytes) = http_get_bytes(&opts.metrics, &path, total_timeout, MAX_PROFILE_BYTES)
-            .await
-            .map_err(|e| CliErr::runtime(format!("{} {path}: {e}", opts.metrics)))?;
+        let (status, bytes) =
+            http_get_bytes(&opts.metrics, &path, total_timeout, MAX_PROFILE_BYTES)
+                .await
+                .map_err(|e| CliErr::runtime(format!("{} {path}: {e}", opts.metrics)))?;
         if status == 404 || status == 403 {
             return Err(CliErr::runtime(format!(
                 "{} {path} returned HTTP {status} (enable --cpu-profile on the node and query via loopback)",
@@ -351,8 +381,14 @@ pub(crate) fn run_debug_profile(opts: DebugProfileOpts) -> Result<ExitCode, CliE
         let mut file = opts_file.open(&out_path).map_err(|e| {
             CliErr::runtime(format!("creating {}: {e}", out_path.display()))
         })?;
-        file.write_all(&bytes)
-            .map_err(|e| CliErr::runtime(format!("writing {}: {e}", out_path.display())))?;
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&out_path);
+            return Err(CliErr::runtime(format!(
+                "writing {}: {e}",
+                out_path.display()
+            )));
+        }
 
         if opts.json {
             println!(
@@ -360,13 +396,14 @@ pub(crate) fn run_debug_profile(opts: DebugProfileOpts) -> Result<ExitCode, CliE
                 json!({
                     "metrics": opts.metrics,
                     "seconds": opts.seconds,
+                    "format": "folded",
                     "output": out_path,
                     "bytes": bytes.len(),
                 })
             );
         } else {
             println!(
-                "wrote {} bytes ({}s CPU profile) to {}",
+                "wrote {} bytes ({}s folded-stack CPU profile) to {}",
                 bytes.len(),
                 opts.seconds,
                 out_path.display()

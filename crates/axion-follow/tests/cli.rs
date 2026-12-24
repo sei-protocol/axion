@@ -1612,7 +1612,7 @@ fn mempool_metrics_and_debug_profile_commands() {
                     if let Ok(n) = stream.read(&mut req) {
                         let head = String::from_utf8_lossy(&req[..n]);
                         if head.starts_with("GET /debug/pprof/profile") {
-                            let body = b"\x1f\x8bFAKEPPROF";
+                            let body = b"worker;execute;evm 42\n";
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
                                 body.len()
@@ -1626,7 +1626,8 @@ fn mempool_metrics_and_debug_profile_commands() {
                                 "axion_validator_mempool_txs 12\n\
                                  axion_validator_mempool_senders 4\n\
                                  axion_validator_admitted_total {txs}\n\
-                                 axion_refused_total{{reason=\"full\"}} 2\n"
+                                 axion_refused_total 2\n\
+                                 axion_txs_rejected_total{{reason=\"nonce\"}} 3\n"
                             );
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1684,7 +1685,7 @@ fn mempool_metrics_and_debug_profile_commands() {
 
     // 3. axion debug profile
     let dir = tempfile::tempdir().unwrap();
-    let out_file = dir.path().join("cpu.pb.gz");
+    let out_file = dir.path().join("cpu.folded");
     let prof = axion()
         .args([
             "--json",
@@ -1704,7 +1705,10 @@ fn mempool_metrics_and_debug_profile_commands() {
         "{}",
         String::from_utf8_lossy(&prof.stderr)
     );
-    assert_eq!(std::fs::read(&out_file).unwrap(), b"\x1f\x8bFAKEPPROF");
+    assert_eq!(
+        std::fs::read(&out_file).unwrap(),
+        b"worker;execute;evm 42\n"
+    );
 
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();

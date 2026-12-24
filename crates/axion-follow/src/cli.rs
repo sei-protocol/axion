@@ -389,15 +389,15 @@ pub struct NodeArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DebugCmd {
-    /// Capture a pprof CPU profile from /debug/pprof/profile on a loopback metrics endpoint.
+    /// Capture a folded-stack CPU profile (for flamegraph.pl/inferno/speedscope) from /debug/pprof/profile on loopback.
     Profile {
         /// Metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
         #[arg(long)]
         metrics: Option<String>,
-        /// Profile capture duration in seconds (1..=300).
+        /// Profile capture duration in seconds (1..=60).
         #[arg(long, default_value_t = 30)]
         seconds: u64,
-        /// Output file path (defaults to axion-cpu-<timestamp>.pb.gz; fails if file already exists).
+        /// Output file path (defaults to axion-cpu-<timestamp>.folded; fails if file already exists).
         #[arg(long, short)]
         out: Option<PathBuf>,
         /// Extra HTTP timeout margin in seconds beyond --seconds.

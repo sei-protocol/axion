@@ -427,7 +427,7 @@ mod tests {
         );
         check_parity(
             ML_DSA_44,
-            81_236,
+            91_236,
             "PQLOAD_TEST_VECTORS_44",
             include_str!("../fixtures/parity-vectors-44.txt"),
         );

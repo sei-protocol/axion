@@ -5,10 +5,11 @@ use alloy_eips::{
     eip7702::{Authorization as Eip7702Authorization, SignedAuthorization},
 };
 use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256};
+pub use axion_pq_auth::REGISTRY as PQ_REGISTRY;
 use axion_pq_auth::{
     auth,
     mode::Mode,
-    state::{Binding, Params},
+    state::{slot as binding_slot, Binding, Params, DEPRECATIONS},
     tx::{Authorization, PqAuthTx, PqTuple, Tx as PqTx},
     REGISTRY,
 };
@@ -38,6 +39,178 @@ pub fn authorize<E>(
     Ok(checked
         .verify(params, height, slot)?
         .map(|()| checked.auth_bytes()))
+}
+
+/// Whether the SIP-5 registry is active at block start.
+pub fn pq_active<E>(start_slot: impl FnMut(U256) -> Result<U256, E>) -> Result<bool, E> {
+    Ok(Params::read(start_slot)? != Params::inactive())
+}
+
+fn check_pq_live<E>(
+    addr: Address,
+    alg: u8,
+    height: u64,
+    permits: impl FnOnce(Mode, Mode) -> bool,
+    live: &mut impl FnMut(U256, bool) -> Result<Option<U256>, E>,
+    start_slot: &mut impl FnMut(U256) -> Result<U256, E>,
+) -> Result<Result<(), &'static str>, E> {
+    let w0 = live(binding_slot(addr, 0), false)?;
+    let w1 = live(binding_slot(addr, 1), false)?;
+    let wdep = live(U256::from(DEPRECATIONS + u64::from(alg)), false)?;
+    if w0.is_none() && w1.is_none() && wdep.is_none() {
+        return Ok(Ok(()));
+    }
+    let Some(start) = Binding::read(addr, &mut *start_slot)? else {
+        return Ok(Err("binding changed during block"));
+    };
+    let mut live_slot = |s| Ok(live(s, true)?.unwrap_or_default());
+    let Some(live_b) = Binding::read(addr, &mut live_slot)? else {
+        return Ok(Err("binding changed during block"));
+    };
+    if live_b.migration_nonce != start.migration_nonce
+        || live_b.alg != start.alg
+        || live_b.key_hash != start.key_hash
+    {
+        return Ok(Err("binding changed during block"));
+    }
+    let start_params = Params::read(start_slot)?;
+    let live_params = Params::read(&mut live_slot)?;
+    let start_mode = Mode::at(&start_params, Some(&start), height);
+    let live_mode = Mode::at(&live_params, Some(&live_b), height);
+    if !permits(start_mode, live_mode) {
+        return Ok(Err("mode changed during block"));
+    }
+    Ok(Ok(()))
+}
+
+fn check_legacy_live<E>(
+    addr: Address,
+    height: u64,
+    reason: &'static str,
+    live: &mut impl FnMut(U256, bool) -> Result<Option<U256>, E>,
+) -> Result<Result<(), &'static str>, E> {
+    if live(binding_slot(addr, 0), false)?.is_some() {
+        let mut live_slot = |s| Ok(live(s, true)?.unwrap_or_default());
+        let live_b = Binding::read(addr, &mut live_slot)?;
+        let params = Params::read(&mut live_slot)?;
+        if !Mode::at(&params, live_b.as_ref(), height).permits_legacy() {
+            return Ok(Err(reason));
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Re-checks `tx`'s authorization against live registry state before
+/// execution (SIP-8 live authorization).
+///
+/// `live(slot, need_value)`:
+/// - when `need_value` is `false`, returns `Ok(None)` if `slot` of [`REGISTRY`]
+///   has not been written by any earlier transaction in this block (recording
+///   any speculative read dependency), or `Ok(Some(value))` if written;
+/// - when `need_value` is `true`, returns `Ok(Some(value))` with the live
+///   value of `slot` (recording the read dependency).
+pub fn live_authorization<E>(
+    tx: &DecodedTx,
+    height: u64,
+    mut live: impl FnMut(U256, bool) -> Result<Option<U256>, E>,
+    mut start_slot: impl FnMut(U256) -> Result<U256, E>,
+) -> Result<Result<(), &'static str>, E> {
+    let Some(pq) = tx.pq.as_deref() else {
+        if let Err(why) = check_legacy_live(
+            Address::from(tx.sender),
+            height,
+            "the sender's mode refuses a classical signature",
+            &mut live,
+        )? {
+            return Ok(Err(why));
+        }
+        for tuple in tx.authorization_list().unwrap_or_default() {
+            let Ok(authority) = tuple.recover_authority() else {
+                continue;
+            };
+            if let Err(why) = check_legacy_live(authority, height, CLASSICAL_TUPLE, &mut live)? {
+                return Ok(Err(why));
+            }
+        }
+        return Ok(Ok(()));
+    };
+
+    let (outer_alg, has_classical, has_pq, is_batch_follower) = match pq {
+        PqTx::Auth(a) => (
+            a.alg_id,
+            !a.classical_signature.is_empty(),
+            a.batch.is_some() || !a.pq_signature.is_empty(),
+            a.batch.is_some_and(|b| a.fees.nonce != b.first_nonce),
+        ),
+        PqTx::SetKey(s) => (
+            s.payer_alg_id,
+            !s.payer_classical_signature.is_empty(),
+            !s.payer_pq_signature.is_empty(),
+            false,
+        ),
+        PqTx::Create(c) => (
+            c.payer_alg_id,
+            !c.payer_classical_signature.is_empty(),
+            !c.payer_pq_signature.is_empty(),
+            false,
+        ),
+    };
+    if has_pq {
+        if let Err(why) = check_pq_live(
+            Address::from(tx.sender),
+            outer_alg,
+            height,
+            |start_mode, live_mode| {
+                if is_batch_follower {
+                    live_mode == start_mode
+                } else {
+                    live_mode.permits_authorization(has_classical, true)
+                }
+            },
+            &mut live,
+            &mut start_slot,
+        )? {
+            return Ok(Err(why));
+        }
+    } else if has_classical {
+        if let Err(why) = check_legacy_live(
+            Address::from(tx.sender),
+            height,
+            "the sender's mode refuses a classical signature",
+            &mut live,
+        )? {
+            return Ok(Err(why));
+        }
+    }
+    if let PqTx::Auth(auth) = pq {
+        for tuple in &auth.authorization_list {
+            match tuple {
+                Authorization::Pq(t) => {
+                    if let Err(why) = check_pq_live(
+                        t.authority,
+                        t.alg_id,
+                        height,
+                        |_, live_mode| live_mode.permits_pq_tuple(),
+                        &mut live,
+                        &mut start_slot,
+                    )? {
+                        return Ok(Err(why));
+                    }
+                }
+                Authorization::Classical(t) => {
+                    let Ok(authority) = t.recover_authority() else {
+                        continue;
+                    };
+                    if let Err(why) =
+                        check_legacy_live(authority, height, CLASSICAL_TUPLE, &mut live)?
+                    {
+                        return Ok(Err(why));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// The first half of [`authorize`]: every check that verifies no signature.

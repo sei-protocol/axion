@@ -140,11 +140,15 @@ impl BlockStm {
             METRICS.record_sequential();
             return Ok(None);
         }
+        let pq_active =
+            axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
+                .map_err(EngineError::State)?;
         let mut block = Block {
             interpreter: self.interpreter,
             env,
             natives,
             txs,
+            pq_active,
             memory: Memory::new(state, txs.len(), env.coinbase),
             scheduler: Scheduler::new(txs.len()),
             runs: (0..txs.len()).map(|_| Mutex::new(None)).collect(),
@@ -240,6 +244,7 @@ struct Block<'a> {
     env: &'a Env,
     natives: &'a dyn Natives,
     txs: &'a [DecodedTx],
+    pq_active: bool,
     memory: Memory<'a>,
     scheduler: Scheduler,
     runs: Vec<Mutex<Option<Run>>>,
@@ -367,6 +372,58 @@ impl Block<'_> {
         axion_engine::evm(self.env, db, self.natives)
     }
 
+    pub(crate) fn check_live_authorization(
+        &self,
+        tx: usize,
+        reads: &mut Vec<Read>,
+    ) -> Result<Result<(), &'static str>, Stop> {
+        if !self.pq_active {
+            return Ok(Ok(()));
+        }
+        if !self.memory.registry_written_before(tx) {
+            reads.push(Read::RegistryUnwritten);
+            return Ok(Ok(()));
+        }
+        axion_evm_tx::live_authorization(
+            &self.txs[tx],
+            self.env.number,
+            |slot, need_value| {
+                if !need_value {
+                    let written = self
+                        .memory
+                        .written_slot(axion_evm_tx::PQ_REGISTRY, slot, tx)?;
+                    if written.is_none() {
+                        reads.push(Read::UnwrittenSlot {
+                            address: axion_evm_tx::PQ_REGISTRY,
+                            slot,
+                        });
+                    }
+                    Ok(written)
+                } else {
+                    let (value, from_pre) =
+                        self.memory.storage(axion_evm_tx::PQ_REGISTRY, slot, tx)?;
+                    reads.push(Read::Slot {
+                        address: axion_evm_tx::PQ_REGISTRY,
+                        slot,
+                        value,
+                        from_pre,
+                    });
+                    Ok(Some(value))
+                }
+            },
+            |slot| {
+                self.memory
+                    .pre_storage(axion_evm_tx::PQ_REGISTRY, slot)
+                    .map_err(MemoryError::State)
+            },
+        )
+        .map_err(|error| match error {
+            MemoryError::Blocked(blocking) => Stop::Blocked(blocking),
+            MemoryError::State(error) => Stop::Fatal(EngineError::State(error)),
+            MemoryError::BalanceOverflow => Stop::Sequential,
+        })
+    }
+
     fn execute(
         &self,
         evm: &mut WorkerEvm<'_>,
@@ -379,6 +436,16 @@ impl Block<'_> {
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
         db.reads.clear();
+        if let Err(reason) = self.check_live_authorization(tx, &mut db.reads)? {
+            let reads = std::mem::take(&mut db.reads);
+            return Ok((
+                Run {
+                    outcome: Outcome::Rejected(Refusal::Unauthorized(reason)),
+                    reads,
+                },
+                Vec::new(),
+            ));
+        }
         evm.precompiles.begin_tx(decoded);
         evm.ctx.set_tx(tx_env(decoded));
         // [`Block::writes`] credits the coinbase its tip.

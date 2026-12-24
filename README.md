@@ -73,7 +73,7 @@ Axion covers post-quantum cryptography across accounts, validators and peer link
 
 SIP-5's initial profile is ML-DSA-44. Axion also implements ML-DSA-65, ML-DSA-87 and SLH-DSA-SHAKE-192f, which SIP-5 does not specify as account schemes.
 
-**Why batching matters.** An ML-DSA-44 signature is 2,420 bytes, against 65 for secp256k1. On 40 ML-DSA-44 validators, an unbatched native transfer cost 102,236 gas, so the 2 Ggas road gas limit capped throughput at ~80k transfers/s with roads 97% full. Batching 16 transfers under one signature cut that to ~27.1k gas each and raised sustained throughput to ~265k.
+**Why batching matters.** An ML-DSA-44 signature is 2,420 bytes, against 65 for secp256k1. With SIP-5's 50,000 verification gas, an unbatched ML-DSA-44 native transfer costs 112,236 gas (previously 102,236 at 40,000, where 40 ML-DSA-44 validators hit the 2 Ggas road gas limit at ~80k transfers/s with roads 97% full). Batching 16 transfers under one signature cuts that to 27,709 gas each (previously ~27.1k, which raised sustained throughput to ~265k).
 
 [Post-quantum operations](docs/pq-operations.md) covers building, running and upgrading a post-quantum network.
 

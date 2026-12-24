@@ -1,0 +1,23 @@
+[package]
+name = "axion-sednaload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+axion-sedna = { path = "../../crates/axion-sedna" }
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+jsonrpsee = { workspace = true, features = ["http-client"] }
+k256.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

@@ -10,7 +10,7 @@ use std::path::Path;
 use axion_flat_state::Row;
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
-use axion_giga::cursor::{cursor_base_fees, CURSOR_KEY, CURSOR_STORE};
+use axion_giga::cursor::cursor_base_fees;
 use axion_giga::epochs::{ConsensusParams, Registry};
 use axion_lthash::LtHash;
 use axion_state_layout::flat::{self, database_name, Database, Kind};
@@ -162,7 +162,7 @@ impl Checker {
         if !valid_row_length(database, value.len()) {
             return Err(format!("malformed {} row", database_name(database)).into());
         }
-        if key == flat::physical_key(CURSOR_STORE, CURSOR_KEY).1 {
+        if key == axion_state_sync::import::CURSOR_PHYSICAL_KEY {
             cursor_base_fees(&value[9..]).ok_or("malformed cursor row")?;
             self.cursor = Some(value[9..].to_vec());
         } else if key == axion_state_sync::import::EPOCH_REGISTRY_PHYSICAL_KEY {
@@ -291,12 +291,10 @@ impl Iterator for Dump {
 fn line(reader: &mut BufReader<File>) -> Result<Option<String>> {
     let mut line = String::new();
     reader.take(MAX_LINE).read_line(&mut line)?;
-    if line.is_empty() {
-        return Ok(None);
-    }
-    match line.strip_suffix('\n') {
-        Some(stripped) => Ok(Some(stripped.to_owned())),
-        None => Err("line too long or not ended".into()),
+    match line.pop() {
+        None => Ok(None),
+        Some('\n') => Ok(Some(line)),
+        Some(_) => Err("line too long or not ended".into()),
     }
 }
 
@@ -319,7 +317,7 @@ pub mod tests {
 
     use axion_flat_state::FlatState;
     #[cfg(test)]
-    use axion_giga::cursor::cursor_value;
+    use axion_giga::cursor::{cursor_value, CURSOR_KEY, CURSOR_STORE};
     use axion_state_layout::flat::Write;
     #[cfg(test)]
     use axion_state_layout::{balance_key, code_key, nonce_key, storage_key};

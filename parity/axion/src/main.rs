@@ -8,9 +8,9 @@ use axion_executor::{decode_block, execute_block_over, plan_cut, FlatState, Rece
 use axion_giga::apphash::{
     effective_gas_price_u96, receipt_hash, AppHashData, Receipt as AppHashReceipt,
 };
-use axion_giga::autobahn::{evm_genesis, Alloc, Genesis};
-use axion_giga::autobahn_json;
-use axion_giga::governance::{from_autobahn, RELEASE_NAMES};
+use axion_giga::autobahn::Genesis;
+use axion_giga::genesis::Genesis as NativeGenesis;
+use axion_giga::governance::RELEASE_NAMES;
 use axion_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
@@ -59,22 +59,9 @@ fn main() -> ExitCode {
     for case in cases {
         let name = case["name"].as_str().unwrap_or("unnamed");
         let mut found = Vec::new();
-        if let Some(config) = case["input"]["autobahn_config"].as_str() {
-            let axion = start(config.as_bytes());
-            let sei = &case["output"];
-            if axion.is_ok() != (sei["valid"] == true) {
-                found.push(format!(
-                    "valid: axion={:?} sei-chain={} ({})",
-                    axion.err(),
-                    sei["valid"],
-                    sei["error"]
-                ));
-            }
-        } else {
-            match run(engine, &case["input"]) {
-                Ok(axion) => compare("", &axion, &case["output"], &mut found),
-                Err(error) => found.push(format!("input rejected by Axion: {error}")),
-            }
+        match run(engine, &case["input"]) {
+            Ok(axion) => compare("", &axion, &case["output"], &mut found),
+            Err(error) => found.push(format!("input rejected by Axion: {error}")),
         }
         for difference in &found {
             println!("{name}: {difference}");
@@ -93,26 +80,17 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads an autobahn.json as `axion-follow` does at startup: the chain ID and
-/// `evm_alloc`, governance and staking, and a committee that is not empty.
-fn start(config: &[u8]) -> Result<(), String> {
-    let (_, alloc) = evm_genesis(config, 1).map_err(|e| e.to_string())?;
-    alloc.ok_or("no evm_alloc")?;
-    from_autobahn(config, RELEASE_NAMES, vec![], false)?;
-    let doc = autobahn_json::read(config).map_err(|e| e.to_string())?;
-    let file: Value = serde_json::from_str(&doc.text).map_err(|e| e.to_string())?;
-    match file["validators"].as_array() {
-        Some(validators) if !validators.is_empty() => Ok(()),
-        _ => Err("no validators".into()),
-    }
-}
-
 fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let (mut state, block, chain) = evm_only_input(input)?;
-    let governance = match input["autobahn"].as_str() {
-        Some(autobahn) => Some(
-            from_autobahn(autobahn.as_bytes(), RELEASE_NAMES, vec![], false)?
-                .ok_or("autobahn sets no evm_governance")?,
+    let native = match input["genesis"].as_str() {
+        Some(genesis) => Some(NativeGenesis::from_bytes(genesis.as_bytes())?),
+        None => None,
+    };
+    let governance = match &native {
+        Some(native) => Some(
+            native
+                .build_governance(RELEASE_NAMES, vec![], false)?
+                .ok_or("genesis sets no evm_governance")?,
         ),
         None => None,
     };
@@ -123,15 +101,10 @@ fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     // A chain's first block is 1, and it sets up the protocol accounts and
     // the evm_alloc accounts.
     let first = input["context"]["number"] == 1;
-    let alloc = match input["autobahn"].as_str() {
-        Some(autobahn) if first => {
-            Alloc::from_autobahn(autobahn.as_bytes(), 1).map_err(|e| e.to_string())?
-        }
-        _ => None,
-    };
+    let alloc = native.as_ref().filter(|_| first).map(|n| &n.evm_alloc);
     let genesis = first.then_some(Genesis {
         protocol_accounts: true,
-        alloc: alloc.as_ref(),
+        alloc,
         natives,
     });
     let natives: &dyn Natives = match &genesis {

@@ -1,4 +1,4 @@
-//! Key management subcommands (`axion-follow key ...`).
+//! Key import helper for `axion key import-seid`.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -10,52 +10,6 @@ use base64::Engine;
 
 const PRIV_KEY_TYPE: &str = "tendermint/PrivKeyEd25519";
 const PUB_KEY_TYPE: &str = "tendermint/PubKeyEd25519";
-
-/// Runs `key <subcommand> ...`.
-pub fn run(args: &[String]) -> Result<(), String> {
-    match args {
-        [sub, rest @ ..] if sub == "import-seid" => run_import_seid(rest),
-        _ => Err("usage: axion-follow key import-seid <seid-key.json> [--out <out.pem>]".into()),
-    }
-}
-
-fn run_import_seid(args: &[String]) -> Result<(), String> {
-    let mut src: Option<&str> = None;
-    let mut out: Option<&str> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--out" {
-            let Some(path) = args.get(i + 1) else {
-                return Err("--out requires a file path".into());
-            };
-            if out.replace(path.as_str()).is_some() {
-                return Err("--out specified more than once".into());
-            }
-            i += 2;
-        } else if args[i].starts_with('-') {
-            return Err(format!("unknown flag {}", args[i]));
-        } else {
-            if src.replace(args[i].as_str()).is_some() {
-                return Err("expected a single input key file".into());
-            }
-            i += 1;
-        }
-    }
-    let Some(src) = src else {
-        return Err("usage: axion-follow key import-seid <seid-key.json> [--out <out.pem>]".into());
-    };
-    let raw = fs::read(src).map_err(|e| format!("{src}: {e}"))?;
-    let pem = import_seid_json(&raw).map_err(|e| format!("{src}: {e}"))?;
-    match out {
-        Some(dst) => write_pem_0600(Path::new(dst), &pem).map_err(|e| format!("{dst}: {e}")),
-        None => {
-            let mut stdout = std::io::stdout().lock();
-            stdout
-                .write_all(pem.as_bytes())
-                .map_err(|e| format!("writing stdout: {e}"))
-        }
-    }
-}
 
 /// Converts a legacy seid Ed25519 JSON key (`priv_validator_key.json` or
 /// `node_key.json`) into PKCS#8 PEM, verifying key consistency.
@@ -181,42 +135,23 @@ mod tests {
     #[test]
     fn writes_0600_and_refuses_overwrite_or_symlink() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("priv_validator_key.json");
         let dst = dir.path().join("validator.pem");
         let seed = [0x11u8; 32];
-        fs::write(&src, seid_key_json(&seed, None, true)).unwrap();
+        let pem = import_seid_json(&seid_key_json(&seed, None, true)).unwrap();
 
-        run(&[
-            "import-seid".into(),
-            src.to_string_lossy().into_owned(),
-            "--out".into(),
-            dst.to_string_lossy().into_owned(),
-        ])
-        .unwrap();
+        write_pem_0600(&dst, &pem).unwrap();
 
         let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let pem = fs::read_to_string(&dst).unwrap();
-        assert_eq!(axion_crypto::pem::decode_ed25519(&pem).unwrap(), seed);
+        let written = fs::read_to_string(&dst).unwrap();
+        assert_eq!(axion_crypto::pem::decode_ed25519(&written).unwrap(), seed);
 
-        // Second run must refuse to overwrite existing file.
-        assert!(run(&[
-            "import-seid".into(),
-            src.to_string_lossy().into_owned(),
-            "--out".into(),
-            dst.to_string_lossy().into_owned(),
-        ])
-        .is_err());
+        // Second write must refuse to overwrite existing file.
+        assert!(write_pem_0600(&dst, &pem).is_err());
 
         // Symlink target must also be refused by create_new (O_EXCL).
         let link = dir.path().join("link.pem");
         std::os::unix::fs::symlink(dir.path().join("target.pem"), &link).unwrap();
-        assert!(run(&[
-            "import-seid".into(),
-            src.to_string_lossy().into_owned(),
-            "--out".into(),
-            link.to_string_lossy().into_owned(),
-        ])
-        .is_err());
+        assert!(write_pem_0600(&link, &pem).is_err());
     }
 }

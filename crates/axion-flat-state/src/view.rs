@@ -493,8 +493,10 @@ impl FlatState {
     }
 
     /// Applies `pending` together with a disjoint `extra` staged on the same
-    /// state, advancing the state's revision to `pending`'s so a subsequent
-    /// plan staged on [`FlatState::after`] of `pending` stays valid.
+    /// state, advancing the state's revision to `pending`'s. A subsequent plan
+    /// staged on [`FlatState::after`] of `pending` stays valid only if it
+    /// neither reads nor writes any row touched by `extra`, since
+    /// [`FlatState::after`] does not include `extra`'s writes.
     pub fn apply_pending_with(&mut self, pending: Pending, extra: Pending) -> Result<(), String> {
         self.check_staged(&pending)?;
         self.check_staged(&extra)?;

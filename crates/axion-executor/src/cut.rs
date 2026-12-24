@@ -124,11 +124,24 @@ impl Cut {
     }
 }
 
-/// Move `txs[order[k]]` to position `k`. Each index occurs at most once.
+/// Move `txs[order[k]]` to position `k` in place. Each index occurs at most once.
 fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
-    let mut slots: Vec<Option<DecodedTx>> = txs.drain(..).map(Some).collect();
-    txs.reserve(order.len());
-    for &i in order {
-        txs.push(slots[i].take().expect("unique index in order"));
+    if order.iter().enumerate().all(|(k, &i)| k == i) {
+        txs.truncate(order.len());
+        return;
     }
+    let mut pos: Vec<usize> = (0..txs.len()).collect();
+    let mut who: Vec<usize> = (0..txs.len()).collect();
+    for (k, &target) in order.iter().enumerate() {
+        let cur = pos[target];
+        if cur != k {
+            txs.swap(k, cur);
+            let displaced = who[k];
+            who[k] = target;
+            who[cur] = displaced;
+            pos[target] = k;
+            pos[displaced] = cur;
+        }
+    }
+    txs.truncate(order.len());
 }

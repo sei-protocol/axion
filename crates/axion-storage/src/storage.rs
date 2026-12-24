@@ -313,7 +313,7 @@ impl Backend {
                 .into());
             }
             return Err(format!(
-                "{} holds a {name} state; pass --store {name}",
+                "{}: To open the {name} state, pass --store {name}",
                 dir.display()
             )
             .into());

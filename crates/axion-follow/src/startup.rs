@@ -627,17 +627,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_store_error_names_the_data_directory_once() {
+    fn store_errors_name_the_data_directory_once() {
         let data = tempfile::tempdir().unwrap();
         let dir = data.path();
-        fs::write(dir.join("state.redb"), b"saved").unwrap();
-        fs::create_dir(dir.join("state")).unwrap();
         let path = dir.display().to_string();
-        for backend in [storage::Backend::Redb, storage::Backend::Changelog] {
+        let check = |backend, hint: &str| {
             let err = store_has_existing_tip(dir, backend).unwrap_err();
             assert_eq!(err.matches(&path).count(), 1, "{err}");
-            assert!(err.contains("Both state.redb and state/"), "{err}");
+            assert!(err.contains(hint), "{err}");
+        };
+
+        let redb = dir.join("state.redb");
+        fs::write(&redb, b"saved").unwrap();
+        check(storage::Backend::Changelog, "pass --store redb");
+
+        fs::create_dir(dir.join("state")).unwrap();
+        for backend in [storage::Backend::Redb, storage::Backend::Changelog] {
+            check(backend, "Both state.redb and state/");
         }
+
+        fs::remove_file(redb).unwrap();
+        check(storage::Backend::Redb, "pass --store changelog");
         assert_eq!(
             store_error(dir, "read failed"),
             format!("{path}: read failed")

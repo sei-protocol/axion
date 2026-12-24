@@ -72,12 +72,17 @@ impl Governance {
     }
 
     /// Binds this governance instance to the active epoch's `protocol_version`
-    /// for one road block's `begin_block` and `end_block` hooks.
+    /// and the already-committed `next_protocol_version` of `current_epoch + 1`.
     #[cfg(feature = "zero-downtime-upgrades")]
-    pub fn for_protocol_version(&self, protocol_version: u64) -> BlockGovernance<'_> {
+    pub fn for_protocol_version(
+        &self,
+        protocol_version: u64,
+        next_protocol_version: u64,
+    ) -> BlockGovernance<'_> {
         BlockGovernance {
             inner: self,
             protocol_version,
+            next_protocol_version,
         }
     }
 
@@ -184,6 +189,7 @@ impl Governance {
 pub struct BlockGovernance<'a> {
     inner: &'a Governance,
     protocol_version: u64,
+    next_protocol_version: u64,
 }
 
 #[cfg(feature = "zero-downtime-upgrades")]
@@ -193,10 +199,26 @@ impl Natives for BlockGovernance<'_> {
     }
 
     fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
+        if self.protocol_version == 0 {
+            if address == upgrade::ADDRESS && upgrade::is_zero_downtime_method(input) {
+                return upgrade::UNKNOWN_METHOD_GAS;
+            }
+            if address == gov::ADDRESS && gov::is_zero_downtime_method(input) {
+                return gov::UNKNOWN_METHOD_GAS;
+            }
+        }
         self.inner.required_gas(address, input)
     }
 
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+        if self.protocol_version == 0 {
+            if call.address == upgrade::ADDRESS && upgrade::is_zero_downtime_method(call.input) {
+                return NativeOutcome::Halt("unknown upgrade method".into());
+            }
+            if call.address == gov::ADDRESS && gov::is_zero_downtime_method(call.input) {
+                return NativeOutcome::Halt("unknown gov method".into());
+            }
+        }
         self.inner.run(call, state)
     }
 
@@ -214,8 +236,12 @@ impl Natives for BlockGovernance<'_> {
         state: &mut dyn NativeState,
         fees: BlockFees,
     ) -> Result<(), HookError> {
-        self.inner
-            .end_block_at(env, state, fees, self.protocol_version)
+        let ref_version = if self.protocol_version == 0 {
+            0
+        } else {
+            self.next_protocol_version
+        };
+        self.inner.end_block_at(env, state, fees, ref_version)
     }
 }
 

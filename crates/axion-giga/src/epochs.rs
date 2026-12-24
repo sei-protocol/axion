@@ -380,6 +380,35 @@ impl EpochParams {
         self.after(before, road, || staking_weights(storage))
     }
 
+    /// Returns `(active_version, next_version)` for the epoch covering `road`
+    /// and its already-committed successor `epoch + 1`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn active_and_next_protocol_versions(
+        &self,
+        view: View<'_>,
+        road: u64,
+        genesis_protocol_version: u64,
+    ) -> Result<(u64, u64), EpochError> {
+        let Some(index) = self.epoch_of(road) else {
+            return Ok((genesis_protocol_version, genesis_protocol_version));
+        };
+        let registry = match read(view)? {
+            Some(registry) => registry,
+            None => return Ok((genesis_protocol_version, genesis_protocol_version)),
+        };
+        let active = registry
+            .epochs()
+            .iter()
+            .find(|e| e.index == index)
+            .map_or(genesis_protocol_version, |e| e.protocol_version);
+        let next = registry
+            .epochs()
+            .iter()
+            .find(|e| e.index == index.saturating_add(1))
+            .map_or(active, |e| e.protocol_version);
+        Ok((active, next))
+    }
+
     /// Returns the committed `protocol_version` of the epoch covering `road`.
     #[cfg(feature = "zero-downtime-upgrades")]
     pub fn active_protocol_version(

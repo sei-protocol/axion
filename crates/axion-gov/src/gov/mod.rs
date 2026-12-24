@@ -39,7 +39,7 @@ const WEI_PER_USEI: u64 = 1_000_000_000_000;
 const PAGE_LIMIT: u64 = 100;
 const PAGE_KEY_LENGTH: usize = 8;
 
-const UNKNOWN_METHOD_GAS: u64 = 3_000;
+pub(crate) const UNKNOWN_METHOD_GAS: u64 = 3_000;
 const TRANSACTION_GAS: u64 = 2_000;
 const TRANSACTION_BYTE_GAS: u64 = 30;
 const QUERY_GAS: u64 = 1_000;
@@ -231,6 +231,14 @@ impl Method {
             }
         }
     }
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+pub(crate) fn is_zero_downtime_method(input: &[u8]) -> bool {
+    matches!(
+        method(input),
+        Some(Method::SubmitProtocolUpgrade | Method::SubmitCancelProtocolUpgrade)
+    )
 }
 
 pub fn required_gas(input: &[u8]) -> u64 {

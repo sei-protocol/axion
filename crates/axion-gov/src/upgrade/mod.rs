@@ -23,7 +23,7 @@ pub use protocol::*;
 /// Work an upgrade does at its block, beyond recording that it applied.
 pub type Handler = fn(u64, &mut dyn NativeState) -> Result<(), String>;
 
-const UNKNOWN_METHOD_GAS: u64 = 3_000;
+pub(crate) const UNKNOWN_METHOD_GAS: u64 = 3_000;
 #[cfg(feature = "zero-downtime-upgrades")]
 const TRANSACTION_GAS: u64 = 2_000;
 #[cfg(feature = "zero-downtime-upgrades")]
@@ -79,6 +79,19 @@ fn method(input: &[u8]) -> Option<Method> {
         .iter()
         .find(|(signature, _)| abi::selector(signature) == selector)
         .map(|(_, method)| *method)
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+pub(crate) fn is_zero_downtime_method(input: &[u8]) -> bool {
+    matches!(
+        method(input),
+        Some(
+            Method::SignalSupport
+                | Method::WithdrawSignal
+                | Method::SupportedVersion
+                | Method::PendingProtocolUpgrade
+        )
+    )
 }
 
 pub fn required_gas(input: &[u8]) -> u64 {

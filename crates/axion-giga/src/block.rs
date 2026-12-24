@@ -444,23 +444,27 @@ fn plan_on(
         .missing_account_balance
         .map(AccountInfo::from_balance);
     #[cfg(feature = "zero-downtime-upgrades")]
-    let active_protocol_version = match &network.epochs {
+    let (active_protocol_version, next_protocol_version) = match &network.epochs {
         Some(params) => {
-            let v = params
-                .active_protocol_version(state, block.height, network.genesis_protocol_version)
+            let (v, next_v) = params
+                .active_and_next_protocol_versions(
+                    state,
+                    block.height,
+                    network.genesis_protocol_version,
+                )
                 .map_err(|e| internal(e.to_string()))?;
             let (min_v, max_v) = network.supported_protocol_versions;
             crate::epochs::check_protocol_version_range(v, min_v, max_v)
                 .map_err(|e| internal(e.to_string()))?;
-            v
+            (v, next_v)
         }
-        None => 0,
+        None => (0, 0),
     };
     #[cfg(feature = "zero-downtime-upgrades")]
     let block_gov = network
         .governance
         .as_deref()
-        .map(|g| g.for_protocol_version(active_protocol_version));
+        .map(|g| g.for_protocol_version(active_protocol_version, next_protocol_version));
     #[cfg(feature = "zero-downtime-upgrades")]
     let base_natives: &dyn Natives = match &block_gov {
         Some(g) => g,

@@ -18,10 +18,10 @@ use axion_p2p::verify::{
     ViewSpec,
 };
 
-use axion_p2p::{ed25519, hot};
+use axion_p2p::hot;
 
 use crate::persisted::Inner;
-use crate::signature;
+use crate::Signer;
 
 /// Whether a road whose lane starts at `first` may take `qc`'s block.
 fn advances(first: u64, qc: &LaneQc, cap: u64) -> bool {
@@ -186,8 +186,7 @@ pub struct ViewSummary {
 
 /// A validator's consensus state for one epoch.
 pub struct Consensus {
-    seed: [u8; 32],
-    key: [u8; 32],
+    signer: Signer,
     epoch: Epoch,
     genesis: Timestamp,
     view_timeout: Duration,
@@ -231,8 +230,7 @@ impl Consensus {
         inner: Option<Inner>,
     ) -> Result<Self> {
         let mut c = Self {
-            seed,
-            key: ed25519::public(&seed),
+            signer: Signer::new(seed),
             epoch,
             genesis,
             view_timeout,
@@ -560,11 +558,9 @@ impl Consensus {
             view_number: proposal.view_number,
         };
         let signed = SignedPrepareVote {
-            sig: signature(
-                self.epoch.index,
-                &self.seed,
-                &msg_hash(MsgKind::PrepareVote, &vote),
-            ),
+            sig: self
+                .signer
+                .signature(self.epoch.index, &msg_hash(MsgKind::PrepareVote, &vote)),
             msg: Some(vote),
         };
         self.inner.prepare_vote = Some(signed.clone());
@@ -610,11 +606,9 @@ impl Consensus {
             view_number: p.view_number,
         };
         let signed = SignedCommitVote {
-            sig: signature(
-                self.epoch.index,
-                &self.seed,
-                &msg_hash(MsgKind::CommitVote, &vote),
-            ),
+            sig: self
+                .signer
+                .signature(self.epoch.index, &msg_hash(MsgKind::CommitVote, &vote)),
             msg: Some(vote),
         };
         self.inner.prepare_qc = Some(qc);
@@ -678,11 +672,9 @@ impl Consensus {
         let full = FullTimeoutVote {
             latest_prepare_qc: latest,
             vote: Some(SignedTimeoutVote {
-                sig: signature(
-                    self.epoch.index,
-                    &self.seed,
-                    &msg_hash(MsgKind::TimeoutVote, &vote),
-                ),
+                sig: self
+                    .signer
+                    .signature(self.epoch.index, &msg_hash(MsgKind::TimeoutVote, &vote)),
                 msg: Some(vote),
             }),
         };
@@ -738,7 +730,7 @@ impl Consensus {
         // A prepare vote in its own view means this leader proposed before a
         // restart; proposing again would sign a second proposal. A stale
         // TimeoutQC, which peers reject, justifies no proposal.
-        if self.leader() != self.key
+        if self.leader() != self.signer.key
             || self.proposed == Some(view)
             || self.inner.prepare_vote.is_some()
             || self.inner.timeout_qc.as_ref().is_some_and(stale_timeout_qc)
@@ -766,11 +758,9 @@ impl Consensus {
             app_qc: None,
             timeout_qc,
             proposal: Some(SignedProposal {
-                sig: signature(
-                    self.epoch.index,
-                    &self.seed,
-                    &msg_hash(MsgKind::Proposal, &msg),
-                ),
+                sig: self
+                    .signer
+                    .signature(self.epoch.index, &msg_hash(MsgKind::Proposal, &msg)),
                 msg: Some(msg),
             }),
             tip_votes: Vec::new(),
@@ -829,10 +819,12 @@ mod tests {
     use std::collections::VecDeque;
 
     use axion_p2p::autobahn::Payload;
+    use axion_p2p::ed25519;
     use axion_p2p::verify::{Committee, Member};
 
     use super::*;
     use crate::lanes::Lanes;
+    use crate::signature;
 
     const T0: i64 = 1_700_000_000;
 
@@ -893,7 +885,7 @@ mod tests {
 
         fn leader(&self) -> usize {
             let l = self.nodes[0].leader();
-            self.nodes.iter().position(|n| n.key == l).unwrap()
+            self.nodes.iter().position(|n| n.signer.key == l).unwrap()
         }
 
         /// Applies `step` at node `i`, then delivers everything sent to the
@@ -1229,7 +1221,7 @@ mod tests {
         }
         net.time_out(&ALL);
         let j = (0..4)
-            .find(|&j| net.nodes[j].leader() == net.nodes[j].key)
+            .find(|&j| net.nodes[j].leader() == net.nodes[j].signer.key)
             .unwrap();
         let mut stored = net.stored[j].clone().unwrap();
         let tqc = stored.timeout_qc.as_mut().unwrap();

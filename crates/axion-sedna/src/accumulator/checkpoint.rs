@@ -4,6 +4,7 @@
 
 use super::{Accumulator, Capacity, Entry, EntryState};
 use crate::bundle::{compute_tx_id, PreHeader, MAX_EXPIRY_WINDOW, PRE_HEADER_LEN};
+use crate::codec::{Variant, MDS_SYMBOLS};
 use std::collections::BTreeMap;
 
 pub(super) const PAGE: usize = 1024;
@@ -28,80 +29,113 @@ fn entry_key(id: &[u8; 32]) -> Vec<u8> {
     [b"tx/".as_slice(), id].concat()
 }
 
+fn symbol_key(id: &[u8; 32], slot: u16) -> Vec<u8> {
+    [b"sym/".as_slice(), id, &slot.to_be_bytes()].concat()
+}
+
+fn encode_symbol(index: u32, symbol: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + symbol.len());
+    out.extend(index.to_be_bytes());
+    out.extend(symbol);
+    out
+}
+
 impl Entry {
-    fn encode(&self) -> Vec<u8> {
+    fn encode_meta(&self) -> Vec<u8> {
         let EntryState::Pending {
             pre,
             commitment,
             symbols,
+            ..
         } = &self.state
         else {
             return vec![0];
         };
         // 0 is closed, 1 is waiting for symbols, 2 is ready but deferred.
-        let mut out = vec![1];
+        // Symbols live in separate `sym/<tx_id>/<slot>` rows so each new symbol
+        // writes O(1) bytes instead of rewriting the full entry.
+        let mut out = Vec::with_capacity(1 + 8 + PRE_HEADER_LEN + 32 + 2);
         if let Some(since) = self.ready_since {
-            out[0] = 2;
+            out.push(2);
             out.extend(since.to_be_bytes());
+        } else {
+            out.push(1);
         }
         out.extend(pre.encode());
         out.extend(commitment);
-        for (index, symbol) in symbols {
-            out.extend(index.to_be_bytes());
-            out.extend(symbol);
-        }
+        out.extend((symbols.len() as u16).to_be_bytes());
         out
     }
 
-    fn decode(id: &[u8; 32], expiry: u64, bytes: &[u8]) -> Option<Self> {
+    fn decode(
+        id: &[u8; 32],
+        expiry: u64,
+        bytes: &[u8],
+        read: &mut impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<Self, String> {
         if bytes == [0] {
-            return Some(Self {
+            return Ok(Self {
                 ready_since: None,
                 state: EntryState::Closed,
             });
         }
-        let (&tag, body) = bytes.split_first()?;
+        let (&tag, body) = bytes.split_first().ok_or("malformed Sedna entry")?;
         let (ready_since, body) = match tag {
             1 => (None, body),
             2 => {
-                let (since, body) = body.split_first_chunk::<8>()?;
+                let (since, body) = body
+                    .split_first_chunk::<8>()
+                    .ok_or("malformed Sedna entry")?;
                 (Some(u64::from_be_bytes(*since)), body)
             }
-            _ => return None,
+            _ => return Err("malformed Sedna entry".into()),
         };
-        let pre = PreHeader::decode(body).ok()?;
-        let commitment = body
-            .get(PRE_HEADER_LEN..PRE_HEADER_LEN + 32)?
+        if body.len() != PRE_HEADER_LEN + 32 + 2 {
+            return Err("malformed Sedna entry".into());
+        }
+        let pre = PreHeader::decode(body).map_err(|_| "malformed Sedna entry")?;
+        let commitment: [u8; 32] = body[PRE_HEADER_LEN..PRE_HEADER_LEN + 32]
             .try_into()
-            .ok()?;
-        if pre.expiry != expiry || compute_tx_id(&pre, &commitment) != *id {
-            return None;
-        }
-        let rows = &body[PRE_HEADER_LEN + 32..];
-        let width = 4 + usize::from(pre.symbol_len);
-        if rows.is_empty()
-            || (tag == 2 && rows.len() / width < usize::from(pre.decode_threshold))
-            || !rows.len().is_multiple_of(width)
-            || rows.len() / width > super::max_rows(&pre)
+            .unwrap();
+        let count = u16::from_be_bytes(
+            body[PRE_HEADER_LEN + 32..PRE_HEADER_LEN + 34]
+                .try_into()
+                .unwrap(),
+        );
+        if pre.expiry != expiry
+            || compute_tx_id(&pre, &commitment) != *id
+            || count == 0
+            || (tag == 2 && usize::from(count) < usize::from(pre.decode_threshold))
+            || usize::from(count) > super::max_rows(&pre)
         {
-            return None;
+            return Err("malformed Sedna entry".into());
         }
+        let width = 4 + usize::from(pre.symbol_len);
         let mut symbols = BTreeMap::new();
-        let mut last = 0;
-        for row in rows.chunks_exact(width) {
-            let index = u32::from_be_bytes(row[..4].try_into().ok()?);
-            if index <= last {
-                return None;
+        let mut symbol_order = Vec::with_capacity(usize::from(count));
+        for slot in 0..count {
+            let row = read(&symbol_key(id, slot))?.ok_or("missing Sedna symbol")?;
+            if row.len() != width {
+                return Err("malformed Sedna symbol".into());
             }
+            let index = u32::from_be_bytes(row[..4].try_into().unwrap());
+            if index == 0
+                || (pre.variant == Variant::Mds && index > MDS_SYMBOLS as u32)
+                || symbols.contains_key(&index)
+            {
+                return Err("malformed Sedna symbol".into());
+            }
+            symbol_order.push(index);
             symbols.insert(index, row[4..].to_vec());
-            last = index;
         }
-        Some(Self {
+        Ok(Self {
             ready_since,
             state: EntryState::Pending {
                 pre,
                 commitment,
                 symbols,
+                symbol_order,
+                persisted_slots: count,
             },
         })
     }
@@ -111,7 +145,12 @@ impl Accumulator {
     /// Extract the last ingested road's changes before ingesting its successor.
     /// The caller commits them with this road, never with the read-ahead cursor.
     pub fn take_changes(&mut self) -> Vec<Change> {
-        let mut changes = Vec::with_capacity(self.pages.len() + self.dirty.len());
+        let mut changes = Vec::with_capacity(
+            self.pages.len()
+                + self.dirty.len()
+                + self.dirty_symbols.len()
+                + self.deleted_slots.len(),
+        );
         for (expiry, page) in std::mem::take(&mut self.pages) {
             let value = self.expiry.get(&expiry).map(|ids| {
                 let start = page * PAGE;
@@ -125,8 +164,37 @@ impl Accumulator {
         for id in std::mem::take(&mut self.dirty) {
             changes.push(Change {
                 key: entry_key(&id),
-                value: self.entries.get(&id).map(Entry::encode),
+                value: self.entries.get(&id).map(Entry::encode_meta),
             });
+        }
+        for (id, slots) in std::mem::take(&mut self.dirty_symbols) {
+            let Some(Entry {
+                state:
+                    EntryState::Pending {
+                        symbols,
+                        symbol_order,
+                        ..
+                    },
+                ..
+            }) = self.entries.get(&id)
+            else {
+                continue;
+            };
+            for slot in slots {
+                let index = symbol_order[usize::from(slot)];
+                changes.push(Change {
+                    key: symbol_key(&id, slot),
+                    value: Some(encode_symbol(index, &symbols[&index])),
+                });
+            }
+        }
+        for (id, count) in std::mem::take(&mut self.deleted_slots) {
+            for slot in 0..count {
+                changes.push(Change {
+                    key: symbol_key(&id, slot),
+                    value: None,
+                });
+            }
         }
         changes
     }
@@ -164,7 +232,7 @@ impl Accumulator {
                 let ids = acc.expiry.entry(expiry).or_default();
                 for &id in bytes.as_chunks::<32>().0 {
                     let row = read(&entry_key(&id))?.ok_or("missing Sedna entry")?;
-                    let entry = Entry::decode(&id, expiry, &row).ok_or("malformed Sedna entry")?;
+                    let entry = Entry::decode(&id, expiry, &row, &mut read)?;
                     if !acc.capacity.charge(entry.retained_bytes()) {
                         return Err("Sedna checkpoint exceeds symbol byte limit".into());
                     }
@@ -226,7 +294,7 @@ mod tests {
         assert_eq!(first.dropped_capacity, 1);
         assert_eq!(first.verified_bundles, 3);
         assert_eq!(acc.capacity.free_symbol_bytes, 0);
-        assert_eq!(acc.take_changes().len(), 4); // Two IDs, two indices.
+        assert_eq!(acc.take_changes().len(), 6); // Two indices, two entries, two symbol rows.
         let retry = acc.ingest_road(2, &[([0; 32], &a[0]), ([1; 32], &a[1]), ([0; 32], &c[0])]);
         assert_eq!(retry.dropped_capacity, 2); // The duplicate consumed nothing.
         assert!(acc.take_changes().is_empty());
@@ -496,7 +564,11 @@ mod tests {
         assert_eq!(finished.decoded.len(), 1);
         assert_eq!(after_restart.ingest_road(2, &input[2..]), finished);
         for row in after_restart.take_changes() {
-            stored.insert(row.key, row.value.unwrap());
+            if let Some(value) = row.value {
+                stored.insert(row.key, value);
+            } else {
+                stored.remove(&row.key);
+            }
         }
         let mut closed = Accumulator::restore(0, 3, |key| Ok(stored.get(key).cloned())).unwrap();
         assert!(closed.ingest_road(3, &input).decoded.is_empty());
@@ -508,5 +580,57 @@ mod tests {
         assert!(stored.is_empty());
         stored.insert(index_key(expiry, 0), id.to_vec());
         assert!(Accumulator::restore(0, 3, |key| Ok(stored.get(key).cloned())).is_err());
+    }
+
+    #[test]
+    fn appending_a_symbol_writes_only_metadata_and_the_new_row() {
+        let lanes: Vec<LaneKey> = (0..100).map(|i| [i as u8; 32]).collect();
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 9,
+            expiry: 50,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            symbol_len: 64,
+            decode_threshold: 260,
+            symbols_per_lane: 2,
+            lanes: &lanes,
+            sigma: [3; 32],
+        };
+        let (id, bundles) =
+            build_bundles(&SigningKey::from_bytes(&[2; 32]), &params, &[9; 16_000]).unwrap();
+        let raw: Vec<_> = bundles.iter().map(|b| b.encode()).collect();
+        let mut acc = Accumulator::new(0);
+        let first: Vec<_> = raw[..99]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (lanes[i], b.as_slice()))
+            .collect();
+        acc.ingest_road(1, &first);
+        let mut stored: BTreeMap<_, _> = acc
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        assert_eq!(stored.len(), 1 + 1 + 198);
+
+        // Adding one 2-symbol bundle must not rewrite the 198 existing symbol rows.
+        acc.ingest_road(2, &[(lanes[99], raw[99].as_slice())]);
+        let delta = acc.take_changes();
+        assert_eq!(delta.len(), 3); // 1 metadata row + 2 new symbol rows.
+        let written: usize = delta
+            .iter()
+            .map(|c| c.value.as_ref().map_or(0, Vec::len))
+            .sum();
+        assert!(written < 300, "unexpected write amplification: {written} B");
+        for row in delta {
+            stored.insert(row.key, row.value.unwrap());
+        }
+        let restored = Accumulator::restore(0, 3, |k| Ok(stored.get(k).cloned())).unwrap();
+        assert_eq!(restored.pending_count(), 1);
+        assert!(restored.entries.contains_key(&id));
+        // Missing symbol row must fail restore.
+        stored.remove(&symbol_key(&id, 199));
+        assert!(Accumulator::restore(0, 3, |k| Ok(stored.get(k).cloned())).is_err());
     }
 }

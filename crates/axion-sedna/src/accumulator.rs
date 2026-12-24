@@ -57,6 +57,10 @@ enum EntryState {
         commitment: [u8; 32],
         /// First verified symbol per index `j` in `(height, lane, position)` order.
         symbols: BTreeMap<u32, Vec<u8>>,
+        /// Insertion order of retained symbol indices, addressing `sym/<tx_id>/<slot>`.
+        symbol_order: Vec<u32>,
+        /// Number of `sym/<tx_id>/<slot>` rows already committed in checkpoint state.
+        persisted_slots: u16,
         // TODO(sedna-phase2-pivot-k): Record the first `κ` distinct bundles
         // (proposer lane + bundle bytes) that form the decoding prefix so
         // PIVOT-K can split the pivotal bounty evenly among them
@@ -122,6 +126,10 @@ pub struct Accumulator {
     // Append in consensus order, rewriting only new and expired pages.
     expiry: BTreeMap<u64, Vec<[u8; 32]>>,
     dirty: BTreeSet<[u8; 32]>,
+    /// Newly appended `(tx_id, start_slot..end_slot)` symbol rows for this road.
+    dirty_symbols: Vec<([u8; 32], std::ops::Range<u16>)>,
+    /// Previously persisted `sym/<tx_id>/0..count` rows to delete when an entry closes or expires.
+    deleted_slots: BTreeMap<[u8; 32], u16>,
     pages: BTreeSet<(u64, usize)>,
 }
 
@@ -143,6 +151,8 @@ impl Accumulator {
             deferred: BTreeSet::new(),
             expiry: BTreeMap::new(),
             dirty: BTreeSet::new(),
+            dirty_symbols: Vec::new(),
+            deleted_slots: BTreeMap::new(),
             pages: BTreeSet::new(),
             min_fee_per_byte,
             decode_ops_budget,
@@ -183,6 +193,8 @@ impl Accumulator {
         mut deferred_gas: u64,
     ) -> RoadOutcome {
         self.dirty.clear();
+        self.dirty_symbols.clear();
+        self.deleted_slots.clear();
         self.pages.clear();
         let mut outcome = RoadOutcome::default();
 
@@ -253,13 +265,23 @@ impl Accumulator {
                         pre,
                         commitment: b.header.commitment,
                         symbols: BTreeMap::new(),
+                        symbol_order: Vec::new(),
+                        persisted_slots: 0,
                     },
                 }
             });
-            let EntryState::Pending { symbols, .. } = &mut entry.state else {
+            let EntryState::Pending {
+                symbols,
+                symbol_order,
+                ..
+            } = &mut entry.state
+            else {
                 unreachable!("closed entries skipped above");
             };
-            symbols.extend(incoming);
+            for (j, y) in incoming {
+                symbol_order.push(j);
+                symbols.insert(j, y);
+            }
             self.dirty.insert(b.tx_id);
             if entry.ready_since.is_none() && symbols.len() >= usize::from(pre.decode_threshold) {
                 entry.ready_since = Some(height);
@@ -316,6 +338,7 @@ impl Accumulator {
                     pre,
                     commitment,
                     symbols,
+                    ..
                 } = &self.entries.get(&tx_id)?.state
                 else {
                     return None;
@@ -366,11 +389,40 @@ impl Accumulator {
                 DecodeOutcome::Underdetermined => continue,
             }
             self.capacity.free_symbol_bytes += entry.retained_bytes();
+            if let EntryState::Pending {
+                persisted_slots, ..
+            } = &entry.state
+            {
+                if *persisted_slots > 0 {
+                    self.deleted_slots.insert(tx_id, *persisted_slots);
+                }
+            }
             entry.state = EntryState::Closed;
         }
 
         // Prune expired entries at the end of `height`.
         outcome.expired = self.prune_expired(height);
+
+        // Emit only newly appended symbol rows for entries that remain pending.
+        for &id in &self.dirty {
+            if let Some(Entry {
+                state:
+                    EntryState::Pending {
+                        symbol_order,
+                        persisted_slots,
+                        ..
+                    },
+                ..
+            }) = self.entries.get_mut(&id)
+            {
+                let total = symbol_order.len() as u16;
+                if *persisted_slots < total {
+                    self.dirty_symbols.push((id, *persisted_slots..total));
+                    *persisted_slots = total;
+                }
+            }
+        }
+
         outcome
     }
 
@@ -389,6 +441,14 @@ impl Accumulator {
             for id in ids {
                 let entry = self.entries.remove(&id).expect("indexed live entry");
                 self.capacity.free_symbol_bytes += entry.retained_bytes();
+                if let EntryState::Pending {
+                    persisted_slots, ..
+                } = entry.state
+                {
+                    if persisted_slots > 0 {
+                        self.deleted_slots.insert(id, persisted_slots);
+                    }
+                }
                 if let Some(since) = entry.ready_since {
                     self.deferred.remove(&(since, id));
                 }
@@ -512,7 +572,8 @@ mod tests {
         assert_eq!(r2.decoded[0].tx_id, id_a.max(id_b));
         assert!(!acc.has_deferred());
         let updates = acc.take_changes();
-        assert_eq!(updates.len(), 1);
+        assert_eq!(updates.len(), 7); // 1 closed metadata row + 6 deleted symbol rows.
         assert_eq!(updates[0].value, Some(vec![0]));
+        assert!(updates[1..].iter().all(|c| c.value.is_none()));
     }
 }

@@ -151,13 +151,10 @@ pub fn plan_mds(n: usize, c_e: usize, delta: f64, payload_len: usize) -> Option<
     let msg_len = SIGMA_LEN + payload_len;
     let mut best: Option<MdsPlan> = None;
     for k in 1..=honest.min(MDS_SYMBOLS) {
-        let share_bytes = msg_len.div_ceil(k);
+        let share_bytes = msg_len.div_ceil(k).max(usize::from(MIN_SYMBOL_LEN));
         // Rounding can make several candidate k values describe the same
         // symbol size. Use the source count the wire codec will actually see.
-        if share_bytes < usize::from(MIN_SYMBOL_LEN)
-            || share_bytes > u16::MAX as usize
-            || msg_len.div_ceil(share_bytes) != k
-        {
+        if share_bytes > u16::MAX as usize || msg_len.div_ceil(share_bytes) != k {
             continue;
         }
         let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + share_bytes;

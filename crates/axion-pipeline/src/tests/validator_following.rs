@@ -80,6 +80,11 @@ fn production_chain(key: [u8; 32], score: bool) -> Chain {
         doc["evm_distribution"]["settlement_offset"] = GRACE.into();
         doc["evm_distribution"]["participation"] =
             serde_json::json!({"activity_weights":[1,2,3],"evidence_grace":GRACE});
+        // Exercise both decoding paths with a live evidence window.
+        #[cfg(feature = "sedna")]
+        {
+            doc["sedna_height"] = 3.into();
+        }
     }
     let genesis = axion_giga::genesis::Genesis::from_bytes(doc.to_string().as_bytes()).unwrap();
     let (network, committee, _) =
@@ -206,6 +211,11 @@ async fn check_decoded_roads(idle: bool, score: bool) {
         chain.apply_road(sealed).unwrap();
         if score {
             chain.hand_off().unwrap();
+            #[cfg(feature = "sedna")]
+            chain
+                .network
+                .check_sedna_state(&chain.state, want + 1)
+                .unwrap();
         }
         let stored = |at: U256| {
             U256::from_be_bytes(

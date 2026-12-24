@@ -49,6 +49,8 @@ type Id = (u64, Hash, Option<u64>);
 struct Votes {
     records: BTreeMap<Id, Vec<u8>>,
     waiting: BTreeSet<Id>,
+    // Local scheduling hint only. No signer list participates in scoring.
+    certified: BTreeMap<u64, u64>,
 }
 
 impl Votes {
@@ -59,6 +61,7 @@ impl Votes {
             }
             self.records.remove(&id);
             self.waiting.remove(&id);
+            self.certified.remove(&id.0);
         }
     }
 
@@ -84,16 +87,28 @@ impl Votes {
         Ok(())
     }
 
+    fn first(&self) -> Option<Id> {
+        let &id = self.waiting.first()?;
+        if id.2.is_some() {
+            if let Some(&view) = self.certified.get(&id.0) {
+                let preferred = (id.0, id.1, Some(view));
+                if self.waiting.contains(&preferred) {
+                    return Some(preferred);
+                }
+            }
+        }
+        Some(id)
+    }
+
     fn ready(&self, next: u64, space: Budget) -> bool {
         space.records != 0
             && self
-                .waiting
                 .first()
-                .is_some_and(|id| id.0 < next && self.records[id].len() <= space.bytes)
+                .is_some_and(|id| id.0 < next && self.records[&id].len() <= space.bytes)
     }
 
     fn take(&mut self, next: u64, retain: bool, output: &mut Vec<Vec<u8>>, mut space: Budget) {
-        while let Some(&id) = self.waiting.first() {
+        while let Some(id) = self.first() {
             if id.0 >= next || space.records == 0 {
                 break;
             }
@@ -108,7 +123,7 @@ impl Votes {
             } else {
                 std::mem::take(bytes)
             });
-            self.waiting.pop_first();
+            self.waiting.remove(&id);
         }
     }
 }
@@ -117,6 +132,7 @@ impl Votes {
 pub(super) struct Queue {
     own: Votes,
     relay: Votes,
+    reserve_local: bool,
 }
 
 /// Execution caps evidence across all blocks from one lane on a road.
@@ -176,6 +192,22 @@ impl Budget {
 }
 
 impl Queue {
+    // A vote may still be in the persister or awaiting execution. Keep
+    // the local allocation until both duties have arrived for every open
+    // road served by this member. Packed local records remain in records.
+    fn reserve_for(&mut self, key: Hash, mut roads: std::ops::Range<u64>) {
+        self.reserve_local = !self.relay.waiting.is_empty()
+            && roads.any(|road| {
+                !self.own.records.contains_key(&(road, key, None))
+                    || self
+                        .own
+                        .records
+                        .range((road, key, Some(0))..=(road, key, Some(u64::MAX)))
+                        .next()
+                        .is_none()
+            });
+    }
+
     fn enqueue_relay(&mut self, id: Id, bytes: Vec<u8>) -> Result<()> {
         // Use the authenticated source key, independent of who submitted
         // the proof. Packing and expiry free space even while the duplicate
@@ -195,7 +227,15 @@ impl Queue {
     }
 
     pub(super) fn ready(&self, next: u64, space: Budget) -> bool {
-        self.own.ready(next, space) || self.relay.ready(next, space)
+        self.own.ready(next, space)
+            || self.relay.ready(
+                next,
+                if self.reserve_local {
+                    space.relay()
+                } else {
+                    space
+                },
+            )
     }
 
     pub(super) fn pack(&mut self, next: u64, space: Budget) -> Vec<Vec<u8>> {
@@ -207,8 +247,10 @@ impl Queue {
         self.relay.take(next, false, &mut out, space.relay());
         let spare = space.after(&out);
         self.own.take(next, true, &mut out, spare);
-        let spare = space.after(&out);
-        self.relay.take(next, false, &mut out, spare);
+        if !self.reserve_local {
+            let spare = space.after(&out);
+            self.relay.take(next, false, &mut out, spare);
+        }
         out
     }
 }
@@ -243,6 +285,24 @@ impl Rewards {
         let first = next.saturating_sub(self.config.grace);
         q.own.expire(first);
         q.relay.expire(first);
+        q
+    }
+
+    pub(super) fn lane_queue(&self, st: &State, key: Hash) -> MutexGuard<'_, Queue> {
+        let next = st.consensus.index();
+        let mut q = self.queue(next);
+        let mut first = next.saturating_sub(self.config.grace);
+        // Grace is shorter than an epoch. A lane joining in this epoch
+        // has no duties for the retiring committee.
+        if st
+            .epoch
+            .committee
+            .member(&key)
+            .is_some_and(|m| m.joined == st.epoch.index)
+        {
+            first = first.max(st.epoch.first_road);
+        }
+        q.reserve_for(key, first..next);
         q
     }
 
@@ -302,12 +362,16 @@ impl Rewards {
             let Some(header) = vote.msg.as_ref().and_then(|m| m.header.as_ref()) else {
                 continue;
             };
-            if canonical(&node.lock(), road) != Some(hash(header)) {
+            let Some((expected, certified)) = canonical(&node.lock(), road) else {
+                continue;
+            };
+            if expected != hash(header) {
                 continue;
             }
             let bytes = Evidence::commit(self.config.domain, &node.seed, vote).to_bytes();
-            let _ = self
-                .queue(next)
+            let mut q = self.queue(next);
+            q.own.certified.insert(road, certified);
+            let _ = q
                 .own
                 .enqueue((road, node.key, Some(view)), bytes, usize::MAX);
         }
@@ -317,12 +381,15 @@ impl Rewards {
     }
 }
 
-// A local CommitQC supplies only the canonical header for admission. The
+// A local CommitQC supplies a header for admission and a scheduling hint. The
 // signers, view and app hash used for rewards are checked during execution.
-fn canonical(st: &State, road: u64) -> Option<Hash> {
+fn canonical(st: &State, road: u64) -> Option<(Hash, u64)> {
     let index = st.qcs.binary_search_by_key(&Some(road), road_of).ok()?;
-    let header = st.qcs[index].vote.as_ref()?.header.as_ref()?;
-    Some(hash(&road_header(header).ok()?))
+    let vote = st.qcs[index].vote.as_ref()?;
+    Some((
+        hash(&road_header(vote.header.as_ref()?).ok()?),
+        vote.view_number?,
+    ))
 }
 
 impl Node {
@@ -378,12 +445,20 @@ impl Node {
         if next.saturating_sub(road) > rewards.config.grace {
             return Err(other("expired reward evidence"));
         }
-        if verified.view.is_some() && canonical(&st, road) != Some(verified.commitment) {
-            return Err(other("reward vote is for a different road header"));
-        }
+        let certified = if verified.view.is_some() {
+            let (_, view) = canonical(&st, road)
+                .filter(|(header, _)| *header == verified.commitment)
+                .ok_or_else(|| other("reward vote is for a different road header"))?;
+            Some(view)
+        } else {
+            None
+        };
         let id = (road, verified.key, verified.view);
         let mut q = rewards.queue(next);
         if verified.key == self.key {
+            if let Some(view) = certified {
+                q.own.certified.insert(road, view);
+            }
             q.own.enqueue(id, bytes, usize::MAX)
         } else {
             q.enqueue_relay(id, bytes)
@@ -440,6 +515,65 @@ mod tests {
     }
 
     #[test]
+    fn reward_relay_leaves_room_for_late_local_votes() {
+        let key = [1; 32];
+        for bytes in [1, MAX_RECORD_BYTES] {
+            for late in [None, Some(3)] {
+                let mut queue = Queue::default();
+                let early = if late.is_some() { None } else { Some(3) };
+                queue
+                    .own
+                    .enqueue((42, key, early), vec![1; bytes], usize::MAX)
+                    .unwrap();
+                for i in 2..=9 {
+                    queue
+                        .enqueue_relay((42, [i; 32], None), vec![i; bytes])
+                        .unwrap();
+                }
+                queue.reserve_for(key, 42..43);
+                let records = queue.pack(43, Budget::FULL);
+                let space = Budget::FULL.after(&records);
+                assert!(!queue.ready(43, space));
+                assert!(queue.pack(43, space).is_empty());
+                queue
+                    .own
+                    .enqueue((42, key, late), vec![1; bytes], usize::MAX)
+                    .unwrap();
+                queue.reserve_for(key, 42..43);
+                assert!(queue.ready(43, space));
+                let rest = queue.pack(43, space);
+                assert_eq!(rest[0], vec![1; bytes]);
+                assert!(axion_p2p::rewards::valid_frame(&[records, rest].concat()));
+            }
+        }
+    }
+
+    #[test]
+    fn reward_packing_prefers_the_certified_commit_view_on_the_same_road() {
+        let mut queue = Queue::default();
+        let key = [1; 32];
+        for view in [9, 5, 1] {
+            queue
+                .own
+                .enqueue((42, key, Some(view)), vec![view as u8], usize::MAX)
+                .unwrap();
+        }
+        queue.own.certified.insert(42, 5);
+        queue
+            .own
+            .enqueue((42, key, None), vec![0], usize::MAX)
+            .unwrap();
+        let space = Budget {
+            records: 2,
+            ..Budget::FULL
+        };
+        assert_eq!(queue.pack(43, space).concat(), [0, 5]);
+        assert_eq!(queue.pack(43, space).concat(), [1, 9]);
+        queue.own.expire(43);
+        assert!(queue.own.certified.is_empty());
+    }
+
+    #[test]
     fn reward_relay_can_send_both_large_votes_at_handover_in_one_road() {
         let mut queue = Queue::default();
         // The successor had no duties on road 42. With grace one, both
@@ -451,6 +585,7 @@ mod tests {
                 .enqueue_relay((42, [2; 32], view), record.clone())
                 .unwrap();
         }
+        queue.reserve_for([1; 32], 43..43);
         assert!(queue.ready(43, space));
         let records = queue.pack(43, space);
         assert_eq!(records, [record.clone(), record]);

@@ -396,7 +396,7 @@ impl Node {
             let next = st.consensus.index();
             let mut queue = self.rewards.as_ref().map(|r| {
                 (
-                    r.queue(next),
+                    r.lane_queue(st, self.key),
                     super::rewards::Budget::available(st, &self.key),
                 )
             });

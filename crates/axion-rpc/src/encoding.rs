@@ -128,7 +128,7 @@ pub(crate) fn gas_price_quote(scheduled: U256) -> U256 {
 }
 
 pub(crate) fn quantity(value: impl std::fmt::LowerHex) -> Value {
-    json!(format!("{value:#x}"))
+    Value::String(format!("{value:#x}"))
 }
 
 pub(crate) fn data(bytes: &[u8]) -> Value {

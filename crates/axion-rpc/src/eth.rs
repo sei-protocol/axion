@@ -664,15 +664,24 @@ pub(crate) async fn pending_member<C: Chain>(
         if sent.expired() {
             return Ok(None);
         }
+        // A mined sibling or a spent nonce rules out the whole batch,
+        // even if an earlier sibling's history was unreadable.
+        let mut read_error = None;
         for hash in &sent.hashes {
-            if chain.transaction(hash).map_err(history_failed)?.is_some() {
-                return Ok(None);
+            match chain.transaction(hash) {
+                Ok(Some(_)) => return Ok(None),
+                Ok(None) => {}
+                Err(err) => {
+                    read_error.get_or_insert(err);
+                }
             }
         }
-        if nonce_used(chain, &sent)? {
-            return Ok(None);
+        match (nonce_used(chain, &sent), read_error) {
+            (Ok(true), _) => Ok(None),
+            (_, Some(err)) => Err(history_failed(err)),
+            (Err(err), None) => Err(err),
+            (Ok(false), None) => Ok(Some(sent.raws[at].clone())),
         }
-        Ok(Some(sent.raws[at].clone()))
     })
     .await
 }

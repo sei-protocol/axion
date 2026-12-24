@@ -1,10 +1,11 @@
 //! A one-validator devnet fills the execute latency histogram.
 
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-use std::{env, fs};
 
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
@@ -21,14 +22,6 @@ const GRACE: u64 = 8;
 const DEPOSIT: u64 = 2_000;
 const DAO: &str = "0x00000000000000000000000000000000000da0da";
 const FEE_BUILD: bool = cfg!(feature = "legacy-fees") != cfg!(feature = "weighted-fees");
-
-fn port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// The body of the answer to `request` from `port`, if it answers before
 /// `deadline`.
@@ -70,22 +63,32 @@ fn transfer(key: &SigningKey, nonce: u64) -> Vec<u8> {
     raw
 }
 
-struct Killed(Child);
+struct Validator {
+    child: Child,
+    log: PathBuf,
+}
 
-impl Drop for Killed {
+impl Drop for Validator {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            if let Ok(log) = fs::read(&self.log) {
+                eprintln!("validator output\n{}", String::from_utf8_lossy(&log));
+            }
+        }
     }
 }
 
 #[test]
 fn a_validator_observes_the_latency_of_its_lane_blocks() {
-    let dir = env::temp_dir().join(format!("axion-devnet-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     let (validator, node) = ([1; 32], [2; 32]);
-    let (listen, rpc, metrics) = (port(), port(), port());
+    // Keep the reservations until launch so the OS cannot give this test
+    // the same port twice.
+    let sockets = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let [listen, rpc, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap().port());
     let sender = SigningKey::from_slice(&[3; 32]).unwrap();
     let point = sender.verifying_key().to_encoded_point(false);
     let from = hex::encode(&keccak256(&point.as_bytes()[1..])[12..]);
@@ -138,34 +141,38 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     .unwrap();
     let path = |file: &str| dir.join(file).display().to_string();
     let addr = |port| format!("127.0.0.1:{port}");
-    let validator = Killed(
-        Command::new(env!("CARGO_BIN_EXE_axion"))
-            .args(["--config", &path("axion.toml")])
-            .args([
-                "node",
-                "--role",
-                "validator",
-                "--genesis",
-                &path("genesis.json"),
-                "--data",
-                &path("data"),
-            ])
-            .args(["--metrics", &addr(metrics), "--rpc", &addr(rpc)])
-            .args(["--node-key", &path("node.pem")])
-            .args(["--validator-key", &path("validator.pem")])
-            .args([
-                "--validator-listen",
-                &addr(listen),
-                "--validator-addr",
-                &addr(listen),
-            ])
-            .args(["--evm-rpc", &format!("http://{}", addr(rpc))])
-            .env_remove("RUST_LOG")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let log = dir.join("validator.log");
+    let output = fs::File::create(&log).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_axion"));
+    command
+        .args(["--config", &path("axion.toml")])
+        .args([
+            "node",
+            "--role",
+            "validator",
+            "--genesis",
+            &path("genesis.json"),
+            "--data",
+            &path("data"),
+        ])
+        .args(["--metrics", &addr(metrics), "--rpc", &addr(rpc)])
+        .args(["--node-key", &path("node.pem")])
+        .args(["--validator-key", &path("validator.pem")])
+        .args([
+            "--validator-listen",
+            &addr(listen),
+            "--validator-addr",
+            &addr(listen),
+        ])
+        .args(["--evm-rpc", &format!("http://{}", addr(rpc))])
+        .env_remove("RUST_LOG")
+        .stdout(output.try_clone().unwrap())
+        .stderr(output);
+    drop(sockets);
+    let mut validator = Validator {
+        child: command.spawn().unwrap(),
+        log,
+    };
 
     let count = "axion_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} ";
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -187,6 +194,9 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     let mut submitted = None;
     let tx = format!("0x{}", hex::encode(transfer(&sender, 0)));
     while Instant::now() < deadline {
+        if let Some(status) = validator.child.try_wait().unwrap() {
+            panic!("validator exited before executing the transfer ({status})");
+        }
         if submitted.is_none() {
             submitted = call("eth_sendRawTransaction", json!([tx]));
         }
@@ -208,8 +218,6 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
                 if FEE_BUILD {
                     check_settlement(&receipt, &call, deadline);
                 }
-                drop(validator);
-                let _ = fs::remove_dir_all(&dir);
                 return;
             }
         }

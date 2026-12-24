@@ -306,10 +306,11 @@ impl Backend {
         };
         if dir.join(other).exists() {
             if dir.join(selected).exists() {
-                return Err(
-                    "Both state.redb and state/ exist. Use --data to select a directory with one store."
-                        .into(),
-                );
+                return Err(format!(
+                    "{}: Both state.redb and state/ exist. Use --data to select a directory with one store.",
+                    dir.display()
+                )
+                .into());
             }
             return Err(format!(
                 "{} holds a {name} state; pass --store {name}",
@@ -379,7 +380,10 @@ mod tests {
         fs::create_dir(dir.join(changelog::DIR)).unwrap();
         for backend in [Backend::Redb, Backend::Changelog] {
             let err = backend.check(dir).unwrap_err().to_string();
-            assert!(err.contains("Both state.redb and state/"), "{err}");
+            assert!(
+                err.starts_with(&format!("{}: Both state.redb and state/", dir.display())),
+                "{err}"
+            );
             assert!(err.contains("Use --data"), "{err}");
             assert!(!err.contains("--store"), "{err}");
         }

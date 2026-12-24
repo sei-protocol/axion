@@ -292,6 +292,17 @@ pub(crate) fn restore_or_import_native(
     })
 }
 
+/// Backend checks may already have included the data directory.
+fn store_error(dir: &Path, error: impl std::fmt::Display) -> String {
+    let prefix = format!("{}: ", dir.display());
+    let message = error.to_string();
+    if message.starts_with(&prefix) {
+        message
+    } else {
+        prefix + &message
+    }
+}
+
 fn store_has_existing_tip(
     dir: &Path,
     backend: axion_storage::Backend,
@@ -302,7 +313,7 @@ fn store_has_existing_tip(
     }
     let store = backend
         .open(dir, axion_storage::Retention::ALL)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+        .map_err(|e| store_error(dir, e))?;
     store
         .has_tip()
         .map_err(|e| format!("{}: {e}", dir.display()))
@@ -379,7 +390,7 @@ fn open_chain(
                 .saturating_mul(1 << 30),
         );
         let (store, fresh) = open_store(&chain, flags, dir, expected, &followed, genesis_time_secs)
-            .map_err(|e| at(&e))?;
+            .map_err(|e| store_error(dir, e))?;
         store
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
@@ -614,6 +625,24 @@ pub(super) async fn ended(name: &str, task: JoinHandle<()>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_store_error_names_the_data_directory_once() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        fs::write(dir.join("state.redb"), b"saved").unwrap();
+        fs::create_dir(dir.join("state")).unwrap();
+        let path = dir.display().to_string();
+        for backend in [storage::Backend::Redb, storage::Backend::Changelog] {
+            let err = store_has_existing_tip(dir, backend).unwrap_err();
+            assert_eq!(err.matches(&path).count(), 1, "{err}");
+            assert!(err.contains("Both state.redb and state/"), "{err}");
+        }
+        assert_eq!(
+            store_error(dir, "read failed"),
+            format!("{path}: read failed")
+        );
+    }
 
     #[tokio::test]
     async fn an_ended_task_says_why() {

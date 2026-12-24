@@ -72,12 +72,16 @@ fn link_id(link: &Path) -> Option<u32> {
 
 /// When a thread started, its pool, and its CPU ticks, from its `stat` file.
 fn stat(task: &Path, leader: bool) -> Option<(u64, usize, u64)> {
-    let stat = fs::read_to_string(task.join("stat")).ok()?;
-    // The name sits in parentheses and may hold any byte, ")" included.
-    let (name, rest) = stat.split_once(" (")?.1.rsplit_once(") ")?;
+    let stat = fs::read(task.join("stat")).ok()?;
+    // The name may contain arbitrary bytes, including ") ". Only the
+    // fields after the final delimiter need to be valid UTF-8.
+    let start = stat.windows(2).position(|w| w == b" (")? + 2;
+    let end = stat.windows(2).rposition(|w| w == b") ")?;
+    let name = String::from_utf8_lossy(stat.get(start..end)?);
+    let rest = std::str::from_utf8(&stat[end + 2..]).ok()?;
     let fields: Vec<&str> = rest.split_whitespace().take(20).collect();
     let field = |i: usize| fields.get(i)?.parse::<u64>().ok();
-    Some((field(19)?, pool(name, leader), field(11)? + field(12)?))
+    Some((field(19)?, pool(&name, leader), field(11)? + field(12)?))
 }
 
 /// CPU seconds the process's threads have run, by pool, counting each thread
@@ -174,14 +178,15 @@ mod tests {
     use super::*;
 
     fn task(dir: &Path, tid: u32, name: &str, user: u64, system: u64) {
-        started(dir, tid, name, user, system, 1);
+        started(dir, tid, name.as_bytes(), user, system, 1);
     }
 
-    fn started(dir: &Path, tid: u32, name: &str, user: u64, system: u64, start: u64) {
+    fn started(dir: &Path, tid: u32, name: &[u8], user: u64, system: u64, start: u64) {
         let task = dir.join(tid.to_string());
         fs::create_dir_all(&task).unwrap();
-        let stat =
-            format!("{tid} ({name}) R 1 1 1 0 -1 0 0 0 0 0 {user} {system} 0 0 20 0 1 0 {start} 0");
+        let prefix = format!("{tid} (");
+        let rest = format!(") R 1 1 1 0 -1 0 0 0 0 0 {user} {system} 0 0 20 0 1 0 {start} 0");
+        let stat = [prefix.as_bytes(), name, rest.as_bytes()].concat();
         fs::write(task.join("stat"), stat).unwrap();
     }
 
@@ -237,6 +242,23 @@ mod tests {
         task(dir.path(), 11, "exec-0", 250, 50);
         let second = cpu.sample(dir.path());
         assert_eq!(seconds(second, "exec"), 4.0);
+    }
+
+    #[test]
+    fn counts_non_utf8_names_at_sample_and_exit() {
+        for (name, pool) in [(b"exec-a) b\xff".as_slice(), "exec"), (b"x\xff", "other")] {
+            let dir = tempfile::tempdir().unwrap();
+            let tasks = dir.path().join("task");
+            let link = dir.path().join("thread-self");
+            started(&tasks, 10, name, 75, 25, 1);
+            let cpu = ThreadCpu::new();
+            assert_eq!(seconds(cpu.sample(&tasks), pool), 1.0);
+            started(&tasks, 10, name, 125, 25, 1);
+            std::os::unix::fs::symlink(tasks.join("10"), &link).unwrap();
+            cpu.ended(&link, &tasks);
+            fs::remove_dir_all(tasks.join("10")).unwrap();
+            assert_eq!(seconds(cpu.sample(&tasks), pool), 1.5);
+        }
     }
 
     #[test]
@@ -308,7 +330,7 @@ mod tests {
         task(dir.path(), 10, "exec-0", 500, 0);
         let cpu = ThreadCpu::new();
         cpu.sample(dir.path());
-        started(dir.path(), 10, "seal-0", 30, 0, 2);
+        started(dir.path(), 10, b"seal-0", 30, 0, 2);
         let sampled = cpu.sample(dir.path());
         assert_eq!(seconds(sampled, "exec"), 5.0);
         assert_eq!(seconds(sampled, "seal"), 0.3);

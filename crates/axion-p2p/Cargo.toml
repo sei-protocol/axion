@@ -6,6 +6,10 @@ license.workspace = true
 
 [features]
 pq = ["dep:alloy-primitives", "dep:alloy-rlp", "dep:axion-pq"]
+# Axion-only, off by default: plane-scoped multi-ALPN wire version negotiation.
+# SIP-9 currently requires a single ALPN per connection; default wire behavior
+# stays single-ALPN `/2` and interoperable with sei-chain.
+axion-multi-alpn = []
 
 [dependencies]
 alloy-primitives = { workspace = true, optional = true }

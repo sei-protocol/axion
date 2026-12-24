@@ -112,6 +112,85 @@ impl Plane {
             None
         }
     }
+
+    /// Axion-only (off by default, pending a future SIP-9 amendment): formats the
+    /// plane-scoped ALPN identifier `sei-giga-{control,bulk,sync}/<version>`.
+    #[cfg(feature = "axion-multi-alpn")]
+    pub fn alpn_for_version(self, version: u32) -> Result<Vec<u8>> {
+        if version == 0 {
+            return Err(other("ALPN wire version must be non-zero"));
+        }
+        let prefix = match self {
+            Self::Control => "sei-giga-control/",
+            Self::Bulk => "sei-giga-bulk/",
+            Self::Sync => "sei-giga-sync/",
+        };
+        Ok(format!("{prefix}{version}").into_bytes())
+    }
+
+    /// Axion-only (off by default, pending a future SIP-9 amendment): parses a
+    /// plane-scoped ALPN identifier `sei-giga-{control,bulk,sync}/<version>`
+    /// where `<version>` is a canonical positive decimal integer.
+    #[cfg(feature = "axion-multi-alpn")]
+    pub fn parse_alpn(alpn: &[u8]) -> Option<(Self, u32)> {
+        let (plane, rest) = if let Some(rest) = alpn.strip_prefix(b"sei-giga-control/") {
+            (Self::Control, rest)
+        } else if let Some(rest) = alpn.strip_prefix(b"sei-giga-bulk/") {
+            (Self::Bulk, rest)
+        } else {
+            (Self::Sync, alpn.strip_prefix(b"sei-giga-sync/")?)
+        };
+        if rest.is_empty() || rest[0] == b'0' || !rest.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let version: u32 = std::str::from_utf8(rest).ok()?.parse().ok()?;
+        (version > 0).then_some((plane, version))
+    }
+}
+
+/// Default SIP-9 wire version (`sei-giga-{plane}/2`).
+#[cfg(feature = "axion-multi-alpn")]
+pub const SIP9_WIRE_VERSION: u32 = 2;
+
+/// Upper bound on ALPN wire versions offered on a single plane connection.
+#[cfg(feature = "axion-multi-alpn")]
+pub const MAX_ALPN_VERSIONS: usize = 8;
+
+/// Axion-only (off by default, pending a future SIP-9 amendment): ordered list of
+/// wire protocol versions offered or accepted on a single plane connection,
+/// highest-preferred first.
+#[cfg(feature = "axion-multi-alpn")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlpnVersions(Vec<u32>);
+
+#[cfg(feature = "axion-multi-alpn")]
+impl AlpnVersions {
+    /// Validates a non-empty, duplicate-free list of positive wire versions
+    /// (at most [`MAX_ALPN_VERSIONS`]).
+    pub fn new(versions: Vec<u32>) -> Result<Self> {
+        if versions.is_empty() || versions.len() > MAX_ALPN_VERSIONS {
+            return Err(other(format!(
+                "ALPN version list must contain 1..={MAX_ALPN_VERSIONS} entries"
+            )));
+        }
+        let mut seen = HashSet::with_capacity(versions.len());
+        for &v in &versions {
+            if v == 0 || !seen.insert(v) {
+                return Err(other("ALPN wire versions must be non-zero and unique"));
+            }
+        }
+        Ok(Self(versions))
+    }
+
+    /// Single-version SIP-9 default (`[2]`), wire-identical to `sei-chain`.
+    pub fn sip9_default() -> Self {
+        Self(vec![SIP9_WIRE_VERSION])
+    }
+
+    /// The configured wire versions in preference order.
+    pub fn versions(&self) -> &[u32] {
+        &self.0
+    }
 }
 
 /// Post-quantum signature algorithm for TLS 1.3 raw public key mTLS.
@@ -548,11 +627,12 @@ impl Identity {
     }
 }
 
-fn build_server_config(
+fn build_server_config_with_alpns(
     provider: &Arc<rustls::crypto::CryptoProvider>,
     alg: SigAlg,
     certified: &Arc<CertifiedKey>,
     pin: Option<&[u8]>,
+    alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<Arc<ServerConfig>> {
     let verifier = Arc::new(RpkVerifier {
         alg,
@@ -566,22 +646,37 @@ fn build_server_config(
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
             certified.clone(),
         )));
-    server.alpn_protocols = vec![
-        Plane::Control.alpn().to_vec(),
-        Plane::Bulk.alpn().to_vec(),
-        Plane::Sync.alpn().to_vec(),
-    ];
+    server.alpn_protocols = alpn_protocols;
     server.send_tls13_tickets = 0;
     server.session_storage = Arc::new(NoServerSessionStorage {});
     server.max_early_data_size = 0;
     Ok(Arc::new(server))
 }
 
-fn build_client_config(
+fn build_server_config(
     provider: &Arc<rustls::crypto::CryptoProvider>,
     alg: SigAlg,
     certified: &Arc<CertifiedKey>,
-    plane: Plane,
+    pin: Option<&[u8]>,
+) -> Result<Arc<ServerConfig>> {
+    build_server_config_with_alpns(
+        provider,
+        alg,
+        certified,
+        pin,
+        vec![
+            Plane::Control.alpn().to_vec(),
+            Plane::Bulk.alpn().to_vec(),
+            Plane::Sync.alpn().to_vec(),
+        ],
+    )
+}
+
+fn build_client_config_with_alpns(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+    alg: SigAlg,
+    certified: &Arc<CertifiedKey>,
+    alpn_protocols: Vec<Vec<u8>>,
     pin: Option<&[u8]>,
 ) -> Result<Arc<ClientConfig>> {
     let verifier = Arc::new(RpkVerifier {
@@ -597,16 +692,30 @@ fn build_client_config(
         .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
             certified.clone(),
         )));
-    client.alpn_protocols = vec![plane.alpn().to_vec()];
+    client.alpn_protocols = alpn_protocols;
     client.resumption = Resumption::disabled();
     client.enable_early_data = false;
     Ok(Arc::new(client))
 }
 
+fn build_client_config(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+    alg: SigAlg,
+    certified: &Arc<CertifiedKey>,
+    plane: Plane,
+    pin: Option<&[u8]>,
+) -> Result<Arc<ClientConfig>> {
+    build_client_config_with_alpns(provider, alg, certified, vec![plane.alpn().to_vec()], pin)
+}
+
 /// Reads the initial TLS ClientHello record(s) from `io`, enforces SIP-9 §2
 /// and §6 strict offer rules, and returns the exact raw bytes to replay into
 /// `rustls`.
-async fn read_and_validate_client_hello(io: &mut TcpStream, alg: SigAlg) -> Result<Vec<u8>> {
+async fn read_and_validate_client_hello(
+    io: &mut TcpStream,
+    alg: SigAlg,
+    allow_multi_alpn: bool,
+) -> Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(2048);
     let mut handshake = Vec::with_capacity(2048);
     let mut expected_msg_len: Option<usize> = None;
@@ -645,7 +754,7 @@ async fn read_and_validate_client_hello(io: &mut TcpStream, alg: SigAlg) -> Resu
         }
         if let Some(total) = expected_msg_len {
             if handshake.len() >= total {
-                validate_client_hello_body(&handshake[4..total], alg)?;
+                validate_client_hello_body(&handshake[4..total], alg, allow_multi_alpn)?;
                 return Ok(raw);
             }
         }
@@ -682,8 +791,8 @@ fn take_vec_u16<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
 
 /// Validates a parsed ClientHello body against SIP-9 §2 and §6:
 /// exact single version, cipher suite, group, key share, signature scheme,
-/// raw-public-key cert types, and single valid plane ALPN.
-fn validate_client_hello_body(mut body: &[u8], alg: SigAlg) -> Result<()> {
+/// raw-public-key cert types, and valid plane ALPN offer(s).
+fn validate_client_hello_body(mut body: &[u8], alg: SigAlg, allow_multi_alpn: bool) -> Result<()> {
     let legacy_version = take_u16(&mut body)?;
     if legacy_version != 0x0303 {
         return Err(other("ClientHello legacy_version must be 0x0303"));
@@ -793,9 +902,45 @@ fn validate_client_hello_body(mut body: &[u8], alg: SigAlg) -> Result<()> {
                 if !ext_data.is_empty() {
                     return Err(other("malformed ALPN extension"));
                 }
-                let proto = take_vec_u8(&mut list)?;
-                if !list.is_empty() || Plane::from_alpn(proto).is_none() {
-                    return Err(other("ClientHello must offer exactly one SIP-9 plane ALPN"));
+                if !allow_multi_alpn {
+                    let proto = take_vec_u8(&mut list)?;
+                    if !list.is_empty() || Plane::from_alpn(proto).is_none() {
+                        return Err(other("ClientHello must offer exactly one SIP-9 plane ALPN"));
+                    }
+                } else {
+                    #[cfg(feature = "axion-multi-alpn")]
+                    {
+                        let mut plane: Option<Plane> = None;
+                        let mut seen_versions = HashSet::new();
+                        let mut count = 0usize;
+                        while !list.is_empty() {
+                            count += 1;
+                            if count > MAX_ALPN_VERSIONS {
+                                return Err(other("ClientHello offers too many ALPN versions"));
+                            }
+                            let proto = take_vec_u8(&mut list)?;
+                            let Some((p, v)) = Plane::parse_alpn(proto) else {
+                                return Err(other("ClientHello contains invalid plane ALPN"));
+                            };
+                            if let Some(first_plane) = plane {
+                                if p != first_plane {
+                                    return Err(other(
+                                        "ClientHello ALPN versions must stay on a single plane",
+                                    ));
+                                }
+                            } else {
+                                plane = Some(p);
+                            }
+                            if !seen_versions.insert(v) {
+                                return Err(other("ClientHello contains duplicate ALPN version"));
+                            }
+                        }
+                        if count == 0 {
+                            return Err(other("ClientHello ALPN list is empty"));
+                        }
+                    }
+                    #[cfg(not(feature = "axion-multi-alpn"))]
+                    unreachable!("allow_multi_alpn is only true under axion-multi-alpn");
                 }
                 has_alpn = true;
             }
@@ -860,7 +1005,7 @@ pub async fn accept(
     local: &Identity,
     pin: Option<&[u8]>,
 ) -> Result<(SecretConnection<Io>, Plane, Vec<u8>)> {
-    let prefix = read_and_validate_client_hello(&mut io, local.alg).await?;
+    let prefix = read_and_validate_client_hello(&mut io, local.alg, false).await?;
     let server = match pin {
         Some(expected) => {
             build_server_config(&local.provider, local.alg, &local.certified, Some(expected))?
@@ -889,6 +1034,112 @@ pub async fn accept(
         .export_keying_material([0; 32], CHANNEL_BINDING_LABEL, Some(b""))
         .map_err(other)?;
     Ok((wrap(TlsStream::Server(tls), challenge), plane, peer_rpk))
+}
+
+/// Axion-only (off by default, pending a future SIP-9 amendment): opens a
+/// mutually authenticated TLS 1.3 session for `plane` offering multiple
+/// plane-scoped wire versions in `versions` preference order.
+///
+/// Default callers should keep using [`connect`] to stay wire-identical and
+/// interoperable with SIP-9 `sei-chain` peers.
+#[cfg(feature = "axion-multi-alpn")]
+pub async fn connect_with_versions(
+    io: TcpStream,
+    plane: Plane,
+    local: &Identity,
+    pin: Option<&[u8]>,
+    versions: &AlpnVersions,
+) -> Result<(SecretConnection<Io>, u32, Vec<u8>)> {
+    let alpns = versions
+        .versions()
+        .iter()
+        .map(|&v| plane.alpn_for_version(v))
+        .collect::<Result<Vec<_>>>()?;
+    let config =
+        build_client_config_with_alpns(&local.provider, local.alg, &local.certified, alpns, pin)?;
+    let name = ServerName::try_from(SERVER_NAME).map_err(other)?;
+    let tls = TlsConnector::from(config)
+        .connect(name, PrefixedTcp::new(io, Vec::new()))
+        .await?;
+    let (negotiated_plane, version) = tls
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .and_then(Plane::parse_alpn)
+        .ok_or_else(|| other("the peer negotiated no valid plane ALPN"))?;
+    if negotiated_plane != plane || !versions.versions().contains(&version) {
+        return Err(other(
+            "the peer negotiated an unexpected plane or ALPN version",
+        ));
+    }
+    let peer_rpk = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|c| c.as_ref().to_vec())
+        .ok_or_else(|| other("the peer presented no raw public key"))?;
+    let challenge = tls
+        .get_ref()
+        .1
+        .export_keying_material([0; 32], CHANNEL_BINDING_LABEL, Some(b""))
+        .map_err(other)?;
+    Ok((wrap(TlsStream::Client(tls), challenge), version, peer_rpk))
+}
+
+/// Axion-only (off by default, pending a future SIP-9 amendment): accepts a
+/// mutually authenticated TLS 1.3 session offering one or more wire versions
+/// for a single plane, negotiating the highest version mutually supported in
+/// `versions`.
+///
+/// Default callers should keep using [`accept`] to enforce strict SIP-9
+/// single-ALPN offers.
+#[cfg(feature = "axion-multi-alpn")]
+pub async fn accept_with_versions(
+    mut io: TcpStream,
+    local: &Identity,
+    pin: Option<&[u8]>,
+    versions: &AlpnVersions,
+) -> Result<(SecretConnection<Io>, Plane, u32, Vec<u8>)> {
+    let prefix = read_and_validate_client_hello(&mut io, local.alg, true).await?;
+    let mut alpns = Vec::with_capacity(versions.versions().len() * 3);
+    for plane in [Plane::Control, Plane::Bulk, Plane::Sync] {
+        for &v in versions.versions() {
+            alpns.push(plane.alpn_for_version(v)?);
+        }
+    }
+    let server =
+        build_server_config_with_alpns(&local.provider, local.alg, &local.certified, pin, alpns)?;
+    let tls = TlsAcceptor::from(server)
+        .accept(PrefixedTcp::new(io, prefix))
+        .await?;
+    let (plane, version) = tls
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .and_then(Plane::parse_alpn)
+        .ok_or_else(|| other("the peer names no valid plane ALPN"))?;
+    if !versions.versions().contains(&version) {
+        return Err(other("negotiated ALPN version is not in accepted set"));
+    }
+    let peer_rpk = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|c| c.as_ref().to_vec())
+        .ok_or_else(|| other("the peer presented no raw public key"))?;
+    let challenge = tls
+        .get_ref()
+        .1
+        .export_keying_material([0; 32], CHANNEL_BINDING_LABEL, Some(b""))
+        .map_err(other)?;
+    Ok((
+        wrap(TlsStream::Server(tls), challenge),
+        plane,
+        version,
+        peer_rpk,
+    ))
 }
 
 fn wrap(tls: TlsStream<PrefixedTcp>, challenge: Challenge) -> SecretConnection<Io> {
@@ -980,7 +1231,9 @@ mod tests {
                 let server_id = server_id.clone();
                 async move {
                     let (mut io, _) = listener.accept().await.unwrap();
-                    let prefix = read_and_validate_client_hello(&mut io, alg).await.unwrap();
+                    let prefix = read_and_validate_client_hello(&mut io, alg, false)
+                        .await
+                        .unwrap();
                     TlsAcceptor::from(server_id.server)
                         .accept(PrefixedTcp::new(io, prefix))
                         .await
@@ -1294,5 +1547,196 @@ mod tests {
             .await;
         assert!(dialled.is_err());
         assert!(accepted.await.unwrap());
+    }
+
+    #[cfg(feature = "axion-multi-alpn")]
+    #[test]
+    fn multi_alpn_parsing_and_version_list_validation() {
+        assert_eq!(
+            Plane::parse_alpn(b"sei-giga-control/2"),
+            Some((Plane::Control, 2))
+        );
+        assert_eq!(
+            Plane::parse_alpn(b"sei-giga-bulk/3"),
+            Some((Plane::Bulk, 3))
+        );
+        assert_eq!(
+            Plane::parse_alpn(b"sei-giga-sync/10"),
+            Some((Plane::Sync, 10))
+        );
+        for bad in [
+            &b"sei-giga-control/0"[..],
+            b"sei-giga-control/02",
+            b"sei-giga-control/",
+            b"sei-giga-control/2a",
+            b"sei-giga-other/2",
+            b"sei-giga-control/99999999999999",
+        ] {
+            assert_eq!(Plane::parse_alpn(bad), None, "should reject {bad:?}");
+        }
+        assert!(Plane::Control.alpn_for_version(0).is_err());
+        assert_eq!(
+            Plane::Control.alpn_for_version(3).unwrap(),
+            b"sei-giga-control/3"
+        );
+
+        assert!(AlpnVersions::new(vec![]).is_err());
+        assert!(AlpnVersions::new(vec![0]).is_err());
+        assert!(AlpnVersions::new(vec![3, 2, 3]).is_err());
+        assert!(AlpnVersions::new((1..=MAX_ALPN_VERSIONS as u32 + 1).collect()).is_err());
+        assert_eq!(AlpnVersions::sip9_default().versions(), &[2]);
+    }
+
+    #[cfg(feature = "axion-multi-alpn")]
+    #[tokio::test]
+    async fn multi_alpn_negotiates_plane_scoped_versions_and_preserves_sip9_default() {
+        let server_id = Identity::from_seed(&[21; 32], SigAlg::MlDsa87).unwrap();
+        let client_id = Identity::from_seed(&[22; 32], SigAlg::MlDsa87).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let v3_v2 = AlpnVersions::new(vec![3, 2]).unwrap();
+        let v2_only = AlpnVersions::sip9_default();
+        let v3_only = AlpnVersions::new(vec![3]).unwrap();
+
+        // 1. Both support [3, 2] -> negotiates 3 on Control plane.
+        let (dialled, accepted) = tokio::join!(
+            async {
+                connect_with_versions(
+                    TcpStream::connect(addr).await.unwrap(),
+                    Plane::Control,
+                    &client_id,
+                    None,
+                    &v3_v2,
+                )
+                .await
+            },
+            async {
+                accept_with_versions(listener.accept().await.unwrap().0, &server_id, None, &v3_v2)
+                    .await
+            }
+        );
+        let (_, client_v, _) = dialled.unwrap();
+        let (_, server_plane, server_v, _) = accepted.unwrap();
+        assert_eq!((client_v, server_plane, server_v), (3, Plane::Control, 3));
+
+        // 2. Client offers [3, 2], multi-ALPN server accepts [2] -> falls back to 2.
+        let (dialled, accepted) = tokio::join!(
+            async {
+                connect_with_versions(
+                    TcpStream::connect(addr).await.unwrap(),
+                    Plane::Bulk,
+                    &client_id,
+                    None,
+                    &v3_v2,
+                )
+                .await
+            },
+            async {
+                accept_with_versions(
+                    listener.accept().await.unwrap().0,
+                    &server_id,
+                    None,
+                    &v2_only,
+                )
+                .await
+            }
+        );
+        let (_, client_v, _) = dialled.unwrap();
+        let (_, server_plane, server_v, _) = accepted.unwrap();
+        assert_eq!((client_v, server_plane, server_v), (2, Plane::Bulk, 2));
+
+        // 3. Default single-ALPN SIP-9 client interoperates with multi-ALPN server [3, 2].
+        let (dialled, accepted) = tokio::join!(
+            async {
+                connect(
+                    TcpStream::connect(addr).await.unwrap(),
+                    Plane::Sync,
+                    &client_id,
+                    None,
+                )
+                .await
+            },
+            async {
+                accept_with_versions(listener.accept().await.unwrap().0, &server_id, None, &v3_v2)
+                    .await
+            }
+        );
+        assert!(dialled.is_ok());
+        let (_, server_plane, server_v, _) = accepted.unwrap();
+        assert_eq!((server_plane, server_v), (Plane::Sync, 2));
+
+        // 4. Default strict SIP-9 accept still rejects multi-ALPN offers even with feature enabled.
+        let (dialled, accepted) = tokio::join!(
+            async {
+                connect_with_versions(
+                    TcpStream::connect(addr).await.unwrap(),
+                    Plane::Control,
+                    &client_id,
+                    None,
+                    &v3_v2,
+                )
+                .await
+            },
+            async { accept(listener.accept().await.unwrap().0, &server_id, None).await }
+        );
+        assert!(dialled.is_err());
+        assert!(accepted.is_err());
+
+        // 5. Cross-plane offer (Control/3 + Bulk/2) is rejected before TLS handshake completes.
+        let accepted = tokio::spawn({
+            let server_id = server_id.clone();
+            let v3_v2 = v3_v2.clone();
+            let listener = Arc::new(listener);
+            let l = listener.clone();
+            async move {
+                let (io, _) = l.accept().await.unwrap();
+                let res = accept_with_versions(io, &server_id, None, &v3_v2).await;
+                (res.is_err(), listener)
+            }
+        });
+        let cross_plane_cfg = build_client_config_with_alpns(
+            &client_id.provider,
+            client_id.alg,
+            &client_id.certified,
+            vec![b"sei-giga-control/3".to_vec(), b"sei-giga-bulk/2".to_vec()],
+            None,
+        )
+        .unwrap();
+        let io = TcpStream::connect(addr).await.unwrap();
+        let dialled = TlsConnector::from(cross_plane_cfg)
+            .connect(
+                ServerName::try_from(SERVER_NAME).unwrap(),
+                PrefixedTcp::new(io, Vec::new()),
+            )
+            .await;
+        assert!(dialled.is_err());
+        let (rejected, listener) = accepted.await.unwrap();
+        assert!(rejected);
+
+        // 6. Disjoint version sets ([3] vs [2]) fail cleanly.
+        let (dialled, accepted) = tokio::join!(
+            async {
+                connect_with_versions(
+                    TcpStream::connect(addr).await.unwrap(),
+                    Plane::Control,
+                    &client_id,
+                    None,
+                    &v3_only,
+                )
+                .await
+            },
+            async {
+                accept_with_versions(
+                    listener.accept().await.unwrap().0,
+                    &server_id,
+                    None,
+                    &v2_only,
+                )
+                .await
+            }
+        );
+        assert!(dialled.is_err());
+        assert!(accepted.is_err());
     }
 }

@@ -73,14 +73,20 @@ impl Votes {
             return Err(other("reward evidence capacity exceeded"));
         }
         let (road, key, view) = id;
-        if view.is_some()
-            && self
+        if let Some(view) = view {
+            // The QC can arrive before our persister releases the matching
+            // vote. Alternate views must leave it a slot across captures,
+            // including after one of those alternatives has been packed.
+            let reserved = self.certified.get(&road).is_some_and(|&certified| {
+                certified != view && !self.records.contains_key(&(road, key, Some(certified)))
+            });
+            let count = self
                 .records
                 .range((road, key, Some(0))..=(road, key, Some(u64::MAX)))
-                .count()
-                >= MAX_VIEWS
-        {
-            return Err(other("too many reward views for this signer"));
+                .count();
+            if count >= MAX_VIEWS - usize::from(reserved) {
+                return Err(other("too many reward views for this signer"));
+            }
         }
         self.records.insert(id, bytes);
         self.waiting.insert(id);
@@ -621,6 +627,33 @@ mod tests {
                 assert_eq!(rest[0], vec![1; bytes]);
                 assert!(axion_p2p::rewards::valid_frame(&[records, rest].concat()));
             }
+        }
+    }
+
+    #[test]
+    fn reward_certified_vote_has_a_slot_even_when_it_arrives_in_a_later_capture() {
+        for signer in [[1; 32], [2; 32]] {
+            let mut queue = Queue::default();
+            let enqueue = |q: &mut Queue, view: u8| {
+                q.enqueue_verified(
+                    [1; 32],
+                    (42, signer, Some(view.into())),
+                    vec![view],
+                    Some(5),
+                )
+            };
+            enqueue(&mut queue, 9).unwrap();
+            enqueue(&mut queue, 8).unwrap();
+            assert!(enqueue(&mut queue, 7).is_err());
+            let slot = Budget {
+                records: 1,
+                ..Budget::FULL
+            };
+            assert_eq!(queue.pack(43, slot).concat(), [8]);
+            assert!(enqueue(&mut queue, 6).is_err());
+            enqueue(&mut queue, 5).unwrap();
+            assert_eq!(queue.pack(43, slot).concat(), [5]);
+            assert!(enqueue(&mut queue, 4).is_err());
         }
     }
 

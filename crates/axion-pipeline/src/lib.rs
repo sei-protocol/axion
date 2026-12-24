@@ -27,6 +27,7 @@ pub mod genesis;
 pub mod hosts;
 pub mod keys;
 pub mod metrics;
+pub mod mirror;
 pub mod pools;
 pub mod priority;
 #[cfg(target_os = "linux")]

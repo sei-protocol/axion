@@ -112,9 +112,13 @@ impl SenderRatchet {
         contacted: &[LaneKey],
         redeemed: &[LaneKey],
     ) -> Vec<LaneKey> {
+        let mut seen = BTreeSet::new();
         let redeemed_set: BTreeSet<LaneKey> = redeemed.iter().copied().collect();
         let mut newly_excluded = Vec::new();
         for &lane in contacted {
+            if !seen.insert(lane) {
+                continue;
+            }
             if redeemed_set.contains(&lane) {
                 self.misses.remove(&lane);
                 continue;
@@ -150,10 +154,10 @@ pub fn ratchet_delay_prob(n: usize, cartel: usize, m: usize, delta_rec: usize) -
     }
     let min_a = m.saturating_sub(n - cartel);
     let max_a = m.min(cartel);
-    let start = (delta_rec + 1).max(min_a);
-    if start > max_a {
+    if delta_rec >= max_a {
         return 0.0;
     }
+    let start = delta_rec.saturating_add(1).max(min_a);
     let mut prob = 0.0;
     for a in start..=max_a {
         prob += hypergeom_pmf(n, cartel, m, a);
@@ -227,8 +231,8 @@ mod tests {
         let mut ratchet = SenderRatchet::with_jitter_tolerance(&lanes, [7; 32], 2);
         let target = lanes[0];
 
-        // One miss does not exclude.
-        assert!(ratchet.observe_finalized(&[target], &[]).is_empty());
+        // Duplicate contacted entries in a single slot count as at most one miss.
+        assert!(ratchet.observe_finalized(&[target, target], &[]).is_empty());
         assert_eq!(ratchet.eligible().len(), 6);
 
         // Redemption resets the miss counter.
@@ -314,5 +318,6 @@ mod tests {
         assert!(q0 > 0.9);
         assert!(q5 < 0.05);
         assert_eq!(ratchet_delay_prob(40, 13, 10, 10), 0.0);
+        assert_eq!(ratchet_delay_prob(40, 13, 10, usize::MAX), 0.0);
     }
 }

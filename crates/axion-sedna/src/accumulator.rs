@@ -36,9 +36,12 @@ pub struct DecodedPayload {
     pub gas_limit: u64,
     /// PIVOT-K pivotal prefix counts (`I*`, first `K = decode_threshold`
     /// distinct symbols in deterministic resolution order), sorted by lane.
+    /// Even if extra symbols are needed to resolve a rank-deficient rateless
+    /// prefix, `I*` remains fixed to the first `K` retained symbols per §5.
     pub pivotal_shares: Vec<(LaneKey, u16)>,
     /// Deterministic PIVOT-K bounty payouts (`shares * (bounty / K)`) per lane,
-    /// sorted by lane (arXiv:2603.17614v1 §5). Empty when `bounty < K`.
+    /// sorted by lane (arXiv:2603.17614v1 §5). Remainder `bounty % K` is left
+    /// unallocated; empty when `bounty < K`.
     pub pivotal_payouts: Vec<(LaneKey, u64)>,
 }
 
@@ -789,6 +792,50 @@ mod tests {
         assert_eq!(
             dec.pivotal_payouts,
             vec![(lanes[0], 200), (lanes[1], 200), (lanes[2], 200)]
+        );
+    }
+
+    #[test]
+    fn pivot_k_splits_partial_bundle_and_truncates_remainder() {
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let lanes: [LaneKey; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let payload = vec![0x33; 256];
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 9,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 53,
+            symbol_len: 64,
+            decode_threshold: 5,
+            symbols_per_lane: 2,
+            lanes: &lanes,
+            sigma: [4u8; SIGMA_LEN],
+        };
+        let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
+
+        let mut acc = Accumulator::new(0);
+        // 3 bundles x 2 symbols = 6 symbols; K=5 cuts through lane 2's bundle (2, 2, 1).
+        let out = acc.ingest_road(
+            1,
+            &[
+                (lanes[0], &raw[0]),
+                (lanes[1], &raw[1]),
+                (lanes[2], &raw[2]),
+            ],
+        );
+        assert_eq!(out.decoded.len(), 1);
+        let dec = &out.decoded[0];
+        assert_eq!(
+            dec.pivotal_shares,
+            vec![(lanes[0], 2), (lanes[1], 2), (lanes[2], 1)]
+        );
+        // 53 / 5 = 10 per symbol (remainder 3 unallocated).
+        assert_eq!(
+            dec.pivotal_payouts,
+            vec![(lanes[0], 20), (lanes[1], 20), (lanes[2], 10)]
         );
     }
 }

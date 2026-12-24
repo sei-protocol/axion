@@ -16,6 +16,12 @@ pq = [
     "axion-validator/pq",
     "axion-p2p/pq",
 ]
+sedna = [
+    "axion-giga/sedna",
+    "dep:axion-sedna",
+    "axion-rpc/sedna",
+    "axion-validator/sedna",
+]
 fuzzing = ["axion-storage/fuzzing"]
 
 [dependencies]
@@ -39,6 +45,7 @@ axion-p2p = { path = "../axion-p2p" }
 axion-pq = { optional = true, features = ["pq"], path = "../axion-pq" }
 axion-rpc = { path = "../axion-rpc" }
 axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" }
+axion-sedna = { optional = true, path = "../axion-sedna" }
 axion-state-layout = { path = "../axion-state-layout" }
 axion-state-sync = { path = "../axion-state-sync" }
 axion-storage = { path = "../axion-storage" }
@@ -60,6 +67,7 @@ workspace = true
 [dev-dependencies]
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
+ed25519-dalek.workspace = true
 jsonrpsee = { workspace = true, features = ["http-client"] }
 k256.workspace = true
 redb = "=3.1.3"
@@ -69,3 +77,7 @@ tempfile = "=3.27.0"
 [[test]]
 name = "follower_auth"
 required-features = ["pq"]
+
+[[test]]
+name = "sedna_road"
+required-features = ["sedna"]

@@ -103,6 +103,20 @@ other mode.
   nothing. Direct transfers and the opening collector balance remain in
   the collector, outside the split.
 
+To build an Axion client restricted to the original fee rules, run
+
+```sh
+cargo build --locked --release -p axion-follow --bin axion --features legacy-fees
+```
+
+Check for `legacy-fees` in `axion --version`. The binary accepts existing
+legacy genesis files unchanged, including networks without distribution.
+With distribution enabled, keep `track_collected_fees` absent or false
+and omit `settlement_offset` and `production_window`. This runs the original
+collector sweep and immediate settlement. The client rejects incompatible
+genesis files before opening a store. The flag never overrides a chain's
+rules. A normal build remains compatible with both fee modes.
+
 At epoch close, the DAO receives half of the aggregate tips rounded down.
 For example, 41 one-wei tips give the DAO 20 wei and leave 21 wei for
 rewards. The scheduled release joins the reward share once. Unless a
@@ -157,6 +171,45 @@ automatically. Once the last changed position with positive source stake
 is collected, any dust from rounding those individual F1 claims goes to
 that epoch's DAO. New entrants cannot delay the transfer. Staking's
 projected committee updates never pay rewards.
+
+On networks with `production_window` set at genesis, the distribution
+precompile exposes `exitedRewardValidators(address,bytes)`, returning
+`(address[],bytes)`. Older deferred networks still treat this selector
+as unknown so replay preserves their original behaviour.
+Start with an empty key. Each page scans at most 100 checkpoints, omitting
+live delegations. Pass the returned key back unchanged until it is empty,
+even if a page contains no operators. As with staking, mutations can reorder
+the set. Restart pagination after withdrawals or stake changes. Use
+`delegationRewards(address,address)` to quote each operator individually.
+The existing `rewards(address)` still requests the full list.
+
+### Lane production
+
+Set `evm_distribution.production_window` to a positive number of roads to
+track production on a deferred network. Omit the field to keep production
+tracking and idle sealing disabled. The setting is part of the genesis
+hash and store identity. For example, with an epoch of five roads and a
+window of two, the opportunities cover roads 1–2, 3–4 and 5 of each epoch.
+
+At the start of the epoch, the serving committee must match the frozen
+staking keys. The verified road header supplies the canonical lane ranges.
+A lane whose prefix advances earns at most one credit in a window, including
+when the new block has no transactions. Repeating a frontier earns nothing.
+Every window counts even if all lanes are quiet. The signer set of a local
+certificate has no effect. Axion retains the counters in application state
+through settlement and clears them with the source snapshot.
+
+An idle validator can seal an empty lane block on its scheduled turn.
+For a window of `L` roads, the earliest road has zero-based offset
+`committee_rank % max(1, L - 1)` using the zero-based rank. This leaves
+one road for inclusion when possible. A single-road window has no such
+margin. Existing signing, capacity and availability checks apply.
+The validator skips a new idle seal while a lane block awaits inclusion
+or after its lane has advanced in that window. If it cannot reconstruct
+the start of a window after catch-up, it skips the idle retry.
+
+Production tracking does not reduce rewards. Every validator still receives
+full participation credit at settlement.
 
 ## Node roles
 

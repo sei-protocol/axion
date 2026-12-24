@@ -483,6 +483,7 @@ fn autobahn_epoch_length_must_exceed_deferred_settlement_offset() {
     let dist_genesis = axion_gov::distribution::Genesis {
         track_collected_fees: true,
         settlement_offset: Some(10),
+        production_window: None,
         params: axion_gov::params::Distribution {
             dao_address: Address::repeat_byte(0x11),
             withdraw_addr_enabled: true,

@@ -7,6 +7,7 @@ description = "What an Axion node needs to sign as a Giga committee member"
 
 [features]
 pq = ["axion-p2p/pq"]
+sedna = []
 
 [dependencies]
 alloy-primitives.workspace = true

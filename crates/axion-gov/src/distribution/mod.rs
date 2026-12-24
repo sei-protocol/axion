@@ -9,6 +9,7 @@ mod endblock;
 mod f1;
 pub(crate) mod hooks;
 pub mod mint;
+mod production;
 pub mod storage;
 
 use alloy_primitives::{address, keccak256, Address};
@@ -21,6 +22,7 @@ pub use calls::{required_gas, run};
 pub use deferred::pending_escrow;
 pub use endblock::end_block;
 pub(crate) use endblock::end_block_collected;
+pub use production::Production;
 pub use storage::ReleasePeriod;
 
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001007");
@@ -61,11 +63,29 @@ pub struct Genesis {
     pub track_collected_fees: bool,
     /// Road offset in the next epoch, counted from zero. None pays at close.
     pub settlement_offset: Option<u64>,
+    /// Roads per production opportunity. The epoch's last window may be shorter.
+    pub production_window: Option<u64>,
 }
 
 impl Genesis {
+    fn validate_schedule(&self) -> Result<(), String> {
+        if self.settlement_offset.is_some() && !self.track_collected_fees {
+            return Err("settlement_offset requires track_collected_fees".into());
+        }
+        if let Some(window) = self.production_window {
+            if window == 0 {
+                return Err("production_window must be positive".into());
+            }
+            if self.settlement_offset.is_none() {
+                return Err("production_window requires settlement_offset".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Check against the epoch length of the network that will execute the roads.
     pub fn validate_epoch_length(&self, epoch_length: u64) -> Result<(), String> {
+        self.validate_schedule()?;
         if self.settlement_offset.is_some_and(|n| n >= epoch_length) {
             return Err("settlement_offset must be less than epoch.epoch_length".into());
         }
@@ -73,9 +93,7 @@ impl Genesis {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.settlement_offset.is_some() && !self.track_collected_fees {
-            return Err("settlement_offset requires track_collected_fees".into());
-        }
+        self.validate_schedule()?;
         self.params.validate()?;
         if self.settlement_offset.is_some() {
             validate_deferred_dao(self.params.dao_address)?;
@@ -98,9 +116,13 @@ pub fn write_genesis(
     if genesis.track_collected_fees {
         // Freeze the first DAO before any governance changes. Epoch zero
         // starts with no collected tips, regardless of the initial alloc.
-        storage::DistributionStore::new(state).start_fee_tracking(genesis.params.dao_address);
+        let mut store = storage::DistributionStore::new(state);
+        store.start_fee_tracking(genesis.params.dao_address);
         if let Some(offset) = genesis.settlement_offset {
-            storage::DistributionStore::new(state).start_deferred(offset);
+            store.start_deferred(offset);
+            if let Some(window) = genesis.production_window {
+                store.set_production_window(window);
+            }
         }
     }
     if !genesis.release_schedule.is_empty() {

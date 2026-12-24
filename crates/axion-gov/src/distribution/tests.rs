@@ -567,13 +567,8 @@ fn seal_for_changes(tips: u64, positions: &[(Address, u64)]) -> (MemState, staki
     seal_with_offset(tips, positions, 0)
 }
 
-fn seal_with_offset(
-    tips: u64,
-    positions: &[(Address, u64)],
-    delay: u64,
-) -> (MemState, staking::Genesis) {
-    let mut state = committee();
-    let genesis = staking::Genesis {
+fn source_genesis() -> staking::Genesis {
+    staking::Genesis {
         params: staking::default_params(),
         validators: [A, B]
             .map(|op| staking::GenesisValidator {
@@ -583,7 +578,16 @@ fn seal_with_offset(
                 min_self_delegation: U256::ONE,
             })
             .into(),
-    };
+    }
+}
+
+fn seal_with_offset(
+    tips: u64,
+    positions: &[(Address, u64)],
+    delay: u64,
+) -> (MemState, staking::Genesis) {
+    let mut state = committee();
+    let genesis = source_genesis();
     let mut st = DistributionStore::new(&mut state);
     st.start_fee_tracking(DAO);
     st.start_deferred(delay);
@@ -743,4 +747,39 @@ fn overlapping_sources_pay_pre_slash_stake_once_even_after_an_interim_withdrawal
         );
         assert_eq!(st.total_outstanding(A).unwrap(), U256::ZERO);
     }
+}
+
+#[test]
+fn production_counts_windows_once_and_rejects_missing_or_repeated_roads() {
+    let mut state = committee();
+    let mut st = DistributionStore::new(&mut state);
+    st.start_fee_tracking(DAO);
+    st.start_deferred(0);
+    st.set_production_window(2);
+    let mut env = closing(0, 0);
+    st.begin_deferred(&env, &source_genesis(), 0).unwrap();
+    assert!(st.reserve(&env, 0, 0, U256::ZERO).is_err());
+    let [a, b] = [A, B].map(|op| op.into_word().0);
+    let mut record = |index: u64, producers: &[[u8; 32]]| {
+        env.number = 100 + index;
+        env.closing_epoch = (index == 4).then_some(0);
+        super::Production {
+            road_in_epoch: index,
+            committee: (index == 0).then_some(vec![a, b]),
+            producers,
+        }
+        .record(&mut state, &env)
+    };
+    record(0, &[a, a]).unwrap();
+    assert!(record(0, &[a]).is_err());
+    assert!(record(2, &[a]).is_err());
+    record(1, &[a]).unwrap();
+    record(2, &[]).unwrap();
+    record(3, &[]).unwrap();
+    record(4, &[b]).unwrap();
+    let mut st = DistributionStore::new(&mut state);
+    assert_eq!(st.production(0, a.into()), Some((1, 3)));
+    assert_eq!(st.production(0, b.into()), Some((1, 3)));
+    assert_eq!(st.production(0, PAYEE.into_word()), None);
+    assert!(st.reserve(&env, 0, 0, U256::ZERO).is_ok());
 }

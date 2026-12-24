@@ -19,6 +19,7 @@ enum Method {
     WithdrawMany,
     WithdrawCommission,
     Rewards,
+    ExitedRewardValidators,
     DelegationRewards,
     Outstanding,
     Commission,
@@ -36,6 +37,7 @@ static METHODS: LazyLock<Vec<([u8; 4], Method)>> = LazyLock::new(|| {
         ("withdrawMultipleDelegationRewards(address[])", WithdrawMany),
         ("withdrawValidatorCommission()", WithdrawCommission),
         ("rewards(address)", Rewards),
+        ("exitedRewardValidators(address,bytes)", ExitedRewardValidators),
         ("delegationRewards(address,address)", DelegationRewards),
         ("validatorOutstandingRewards(address)", Outstanding),
         ("validatorCommission(address)", Commission),
@@ -68,6 +70,7 @@ impl Method {
         matches!(
             self,
             Self::Rewards
+                | Self::ExitedRewardValidators
                 | Self::DelegationRewards
                 | Self::Outstanding
                 | Self::Commission
@@ -77,8 +80,8 @@ impl Method {
         )
     }
 
-    // All arguments are addresses, either individual words or one dynamic
-    // array. As in go-ethereum, accept left padding and surplus calldata.
+    // Decode the addresses. The exit query reads its page key separately.
+    // As in go-ethereum, accept left padding and surplus calldata.
     fn decode(self, args: &[u8]) -> Result<Vec<Address>, String> {
         if matches!(
             self,
@@ -150,7 +153,9 @@ impl Method {
 pub fn required_gas(input: &[u8]) -> u64 {
     let bytes = input.len().saturating_sub(4) as u64;
     match method(input) {
-        None => 3_000,
+        // The opt-in selector keeps its legacy unknown-method price.
+        // Storage reads are metered separately.
+        None | Some(Method::ExitedRewardValidators) => 3_000,
         Some(m) if m.constant() => 1_000 + 3 * bytes,
         Some(_) => 2_000 + 30 * bytes,
     }
@@ -158,14 +163,19 @@ pub fn required_gas(input: &[u8]) -> u64 {
 
 /// Runs a distribution call in the caller's normal EVM snapshot.
 pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-    let deferred = DistributionStore::new(state).settlement_offset().is_some();
-    run_with_settlement(call, state, deferred)
+    let mut store = DistributionStore::new(state);
+    let deferred = store.settlement_offset().is_some();
+    let paged_exits = deferred
+        && matches!(method(call.input), Some(Method::ExitedRewardValidators))
+        && store.production_window().is_some();
+    run_with_settlement(call, state, deferred, paged_exits)
 }
 
 pub(crate) fn run_with_settlement(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
     deferred: bool,
+    paged_exits: bool,
 ) -> NativeOutcome {
     use NativeOutcome::{Halt, Return, Revert};
     if call.delegate_call || call.call_code {
@@ -174,7 +184,9 @@ pub(crate) fn run_with_settlement(
     if !params::has_distribution(state) {
         return Halt("distribution's params are not written".into());
     }
-    let Some(m) = method(call.input) else {
+    let Some(m) =
+        method(call.input).filter(|m| paged_exits || !matches!(m, Method::ExitedRewardValidators))
+    else {
         return Halt("unknown distribution method".into());
     };
     if let Method::Retired(reason, _) = m {
@@ -212,6 +224,9 @@ fn dispatch(
     let caller = call.caller;
     match method {
         Method::Rewards => return rewards(st, height, args[0], deferred),
+        Method::ExitedRewardValidators => {
+            return exited_reward_validators(st, args[0], &call.input[4..]);
+        }
         Method::DelegationRewards if deferred => {
             return Ok(st.claimable(height, args[1], args[0])?.to_be_bytes_vec());
         }
@@ -293,6 +308,29 @@ fn dispatch(
     Ok(U256::from(1).to_be_bytes_vec())
 }
 
+// Match staking's page size and eight-byte, big-endian continuation key.
+fn exited_reward_validators(
+    st: &mut DistributionStore<'_>,
+    owner: Address,
+    args: &[u8],
+) -> Result<Vec<u8>, String> {
+    let (at, len) = abi::length_prefix(args, abi::word_at(args, 32)?)?;
+    let start = match &args[at..at + len] {
+        [] => 0,
+        bytes => u64::from_be_bytes(bytes.try_into().map_err(|_| "invalid page key")?),
+    };
+    let mut operators = Vec::new();
+    let next = st
+        .add_exited(owner, &mut operators, start, 100)?
+        .map(u64::to_be_bytes);
+    let values = operators
+        .into_iter()
+        .map(|op| Token::Uint(op.into_word().into()))
+        .collect();
+    let key = next.as_ref().map_or(&[][..], |key| key.as_slice());
+    Ok(abi::encode(&[Token::Array(values), Token::Bytes(key)]))
+}
+
 fn rewards(
     st: &mut DistributionStore<'_>,
     height: u64,
@@ -303,7 +341,7 @@ fn rewards(
     let mut entries = Vec::new();
     let mut validators = staking::delegator_validators(st.s.state, delegator);
     if deferred {
-        st.add_exited(delegator, &mut validators);
+        st.add_exited(delegator, &mut validators, 0, u64::MAX)?;
     }
     for validator in validators {
         let owed = if deferred {

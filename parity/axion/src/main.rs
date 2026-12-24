@@ -110,6 +110,7 @@ fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let alloc = native.as_ref().filter(|_| first).map(|n| &n.evm_alloc);
     let genesis = first.then_some(Genesis {
         protocol_accounts: true,
+        production: None,
         alloc,
         natives,
     });

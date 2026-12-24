@@ -346,6 +346,14 @@ impl Node {
     }
 
     /// Votes for the synced block `header`, unless it is no longer held.
+    ///
+    /// TODO(sedna-poa-filter): PoA currently stays stateless (structural caps
+    /// only) and invalid Sedna bundles are deterministically dropped at
+    /// execution (`axion-pipeline::decoding::resolve_sedna_road`) with 2f+1
+    /// agreement via AppQC. If we later want defense-in-depth pre-filtering on
+    /// the PoA path (arXiv:2512.17045v2 §5.1 Lemma 1), verify `0x7e` bundles
+    /// before calling `append_lane_block` / `voted` — weighing the ~110 us/core
+    /// Ed25519 cost per bundle against BFM's proposer-paid byte toll.
     fn voted(&self, st: &mut State, header: &BlockHeader) {
         let lane = lane_of(header).expect("a written block has a lane");
         let n = header.block_number.unwrap_or_default();

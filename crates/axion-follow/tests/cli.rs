@@ -1369,3 +1369,127 @@ fn peers_road_tx_and_committee_commands() {
     m_srv.join().unwrap();
     r_srv.join().unwrap();
 }
+
+#[test]
+fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // 1. Live AppHash comparison: matching peer passes, mismatched peer fails.
+    let spawn_apphash_srv = |hash: &'static str, stop: Arc<AtomicBool>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req = [0u8; 1024];
+                        if let Ok(n) = stream.read(&mut req) {
+                            let head = String::from_utf8_lossy(&req[..n]);
+                            let body = if head.starts_with("GET /metrics ") {
+                                "axion_checked_road 5\n".to_owned()
+                            } else {
+                                format!("{hash}\n")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, handle)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (local_m, h1) = spawn_apphash_srv("0xaaaa", Arc::clone(&stop));
+    let (good_peer_m, h2) = spawn_apphash_srv("0xaaaa", Arc::clone(&stop));
+    let (bad_peer_m, h3) = spawn_apphash_srv("0xbbbb", Arc::clone(&stop));
+
+    let ok = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--metrics",
+            &local_m.to_string(),
+            "--peer-metrics",
+            &good_peer_m.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(doc["match"], true);
+    assert_eq!(doc["apphash"]["height"], 5);
+
+    let bad = axion()
+        .args([
+            "--json",
+            "state",
+            "verify",
+            "--metrics",
+            &local_m.to_string(),
+            "--peer-metrics",
+            &bad_peer_m.to_string(),
+            "--height",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_doc: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_doc["match"], false);
+
+    stop.store(true, Ordering::Relaxed);
+    h1.join().unwrap();
+    h2.join().unwrap();
+    h3.join().unwrap();
+
+    // 2. Offline verification refuses clearly when state/lock is held.
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let lock_path = state_dir.join("lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let locked = axion()
+        .args([
+            "state",
+            "verify",
+            "--offline",
+            "--data",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    let stderr = String::from_utf8_lossy(&locked.stderr);
+    assert!(
+        stderr.contains("locked by a running node"),
+        "expected clear lock refusal, got: {stderr}"
+    );
+    drop(lock_file);
+}

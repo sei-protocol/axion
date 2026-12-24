@@ -200,6 +200,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: DbCmd,
     },
+    /// Verify local state hashes against a peer or recompute offline from disk.
+    State {
+        #[command(subcommand)]
+        cmd: StateCmd,
+    },
     /// Inspect, restore, or import Axion state snapshots and FlatKV dumps.
     Snapshot {
         #[command(subcommand)]
@@ -351,6 +356,40 @@ pub struct NodeArgs {
     /// First road height to execute.
     #[arg(long)]
     pub first_road: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StateCmd {
+    /// Compare local AppHash/stateRoot against a peer, or recompute the state hash offline from disk.
+    Verify {
+        /// Recompute the full LtHash state commitment offline from the local DB to detect disk corruption.
+        #[arg(long)]
+        offline: bool,
+        /// Local data directory for --offline verification (defaults to <home>/data or axion.toml).
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Storage backend override for --offline: redb or changelog.
+        #[arg(long)]
+        store: Option<StoreBackend>,
+        /// Height to compare in live mode (defaults to local node's latest checked road / head).
+        #[arg(long)]
+        height: Option<u64>,
+        /// Local metrics address (host:port; defaults to axion.toml metrics.listen or 127.0.0.1:9090).
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Peer metrics address (host:port) to compare /apphash/<height> against.
+        #[arg(long)]
+        peer_metrics: Option<String>,
+        /// Local JSON-RPC address (host:port; defaults to axion.toml rpc.listen or 127.0.0.1:8545).
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Peer JSON-RPC address (host:port) to compare block hash and stateRoot against.
+        #[arg(long)]
+        peer_rpc: Option<String>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -831,6 +870,48 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
             cmd,
             cli.json,
         ),
+        Command::State { cmd } => match cmd {
+            StateCmd::Verify {
+                offline,
+                data,
+                store,
+                height,
+                metrics,
+                peer_metrics,
+                rpc,
+                peer_rpc,
+                timeout,
+            } => {
+                let home_data = cli.home.as_ref().map(|h| h.join("data"));
+                let resolved =
+                    resolve_optional_config(cli.home, cli.config, cli.log_level, cli.log_format)?;
+                let data = data
+                    .or_else(|| resolved.as_ref().and_then(|r| r.node.data.clone()))
+                    .or(home_data);
+                let metrics = metrics
+                    .or_else(|| resolved.as_ref().and_then(|r| r.metrics.listen.clone()))
+                    .unwrap_or_else(|| "127.0.0.1:9090".to_owned());
+                let rpc = rpc
+                    .or_else(|| {
+                        resolved
+                            .as_ref()
+                            .and_then(|r| r.rpc.listen.map(|a| a.to_string()))
+                    })
+                    .unwrap_or_else(|| "127.0.0.1:8545".to_owned());
+                crate::state_verify::run_state_verify(crate::state_verify::StateVerifyOpts {
+                    offline,
+                    data,
+                    store,
+                    height,
+                    metrics,
+                    peer_metrics,
+                    rpc,
+                    peer_rpc,
+                    timeout_secs: timeout,
+                    json: cli.json,
+                })
+            }
+        },
         Command::Snapshot { cmd } => run_snapshot(
             cli.home,
             cli.config,

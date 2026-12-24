@@ -997,6 +997,7 @@ dependencies = [
  "axion-engine",
  "axion-executor",
  "axion-giga",
+ "axion-lthash",
  "axion-node",
  "axion-p2p",
  "axion-pipeline",

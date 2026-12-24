@@ -1041,6 +1041,7 @@ impl Mempool {
             total_gas_wanted: Some(txs.iter().map(|t| t.gas_wanted).sum()),
             total_gas_estimated: Some(txs.iter().map(|t| t.gas_estimated).sum()),
             txs: txs.into_iter().map(|t| t.raw).collect(),
+            reward_evidence: Vec::new(),
         }
     }
 }

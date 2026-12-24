@@ -450,6 +450,7 @@ pub fn verify_block(b: &Block, want: &Hash) -> Result<()> {
     let payload = req(b.payload.as_ref(), "payload")?;
     if payload.txs.len() > MAX_TXS
         || payload.txs.iter().map(Vec::len).sum::<usize>() > MAX_TXS_BYTES
+        || !crate::rewards::valid_frame(&payload.reward_evidence)
     {
         bail!("payload above the block limits");
     }

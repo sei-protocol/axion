@@ -1,5 +1,6 @@
 mod crash_matrix;
 mod crash_one;
+mod reward_evidence;
 use super::commits::road_of;
 use super::epoch::{held_lanes, restored_lanes};
 use super::peers::{Checked, BAD_SIGNATURES};
@@ -919,8 +920,10 @@ fn commit_lane_road(node: &Node, include_lane: bool) {
     };
     let step = st.consensus.on_proposal(proposal).unwrap();
     let qc = step.committed.as_ref().unwrap();
-    verify_commit_qc(qc, &st.epoch).unwrap();
-    assert_eq!(extends(qc, node.key), include_lane);
+    let header = verify_commit_qc(qc, &st.epoch).unwrap();
+    let joined = st.epoch.committee.member(&node.key).unwrap().joined;
+    let (first, next, _) = lane_range(Some(&header), (node.key, joined)).unwrap();
+    assert_eq!(first < next, include_lane);
     node.apply_consensus_step(&mut st, step).unwrap();
 }
 
@@ -3750,6 +3753,7 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
     for n in 0..2u64 {
         let payload = Payload {
             txs: vec![vec![1u8; 600]],
+            reward_evidence: Vec::new(),
             created_at: Some(Timestamp {
                 seconds: Some(1),
                 nanos: Some(0),

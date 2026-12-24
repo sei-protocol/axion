@@ -380,7 +380,13 @@ impl Chain {
         {
             self.record_epochs()?;
         }
-        self.epochs.reach(road, self.keep_from())
+        // Even after a checkpoint is checked, the relay must still verify
+        // votes from a retired committee through its last inclusive deadline.
+        let mut keep_from = self.keep_from();
+        if let Some(p) = self.network.participation() {
+            keep_from = keep_from.min(road.saturating_sub(p.evidence_grace));
+        }
+        self.epochs.reach(road, keep_from)
     }
 
     /// Takes the committees of the state's epoch registry row into the

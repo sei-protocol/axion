@@ -155,6 +155,16 @@ pub fn network_from_genesis(
         network.evm.h_batch = genesis.pq.as_ref().and_then(|pq| pq.h_batch);
     }
     network.initial_height = Some(genesis.initial_height);
+    if genesis
+        .evm_distribution
+        .as_ref()
+        .is_some_and(|d| d.participation.is_some())
+    {
+        if first_road != genesis.initial_height {
+            return Err(invalid("participation must start at the genesis height"));
+        }
+        network.reward_domain = Some(genesis.hash());
+    }
     let alloc = Arc::new(genesis.evm_alloc.clone());
     network.alloc = Some(alloc.clone());
     network.missing_account_balance = None;
@@ -230,6 +240,14 @@ pub fn fingerprint(committee: &Committee, first_road: u64, network: &Network) ->
         if let Some(window) = d.production_window {
             out.extend_from_slice(b"production-window");
             out.extend_from_slice(&window.to_be_bytes());
+        }
+        if let Some(p) = d.participation {
+            out.extend_from_slice(b"participation-v1");
+            out.extend_from_slice(&network.reward_domain.unwrap_or_default());
+            for w in p.activity_weights {
+                out.extend_from_slice(&w.to_be_bytes());
+            }
+            out.extend_from_slice(&p.evidence_grace.to_be_bytes());
         }
     }
     out

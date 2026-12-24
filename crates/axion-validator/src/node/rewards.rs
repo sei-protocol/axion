@@ -1,0 +1,442 @@
+//! Outbound participation evidence. This cache schedules publication only.
+//! The execution layer derives credit from evidence in verified lane payloads.
+
+use super::commits::road_of;
+use super::state::State;
+use super::{other, Node};
+use axion_p2p::autobahn::{
+    hash, Consensus as Msg, ConsensusMsg, Hash, SignedAppVote, SignedBlock, SignedCommitVote,
+};
+use axion_p2p::rewards::{Evidence, MAX_LANE_BYTES, MAX_LANE_RECORDS, MAX_RECORD_BYTES};
+use axion_p2p::verify::road_header;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Result;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tokio::sync::broadcast;
+
+/// The binding is the native genesis hash. A source road r can be credited
+/// on roads r+1 through r+grace, inclusive.
+#[derive(Clone, Copy)]
+pub struct RewardConfig {
+    pub domain: Hash,
+    pub grace: u64,
+}
+
+pub(super) fn check_enabled(block: &SignedBlock, enabled: bool) -> Result<()> {
+    if !enabled
+        && block
+            .msg
+            .as_ref()
+            .and_then(|b| b.payload.as_ref())
+            .is_some_and(|p| !p.reward_evidence.is_empty())
+    {
+        return Err(other("reward evidence is disabled"));
+    }
+    Ok(())
+}
+
+/// Each signer may attest to an app hash and up to three commit views per
+/// road. Signatures are checked before public admission. Duplicates even
+/// after sealing consume no more lane capacity.
+const MAX_VIEWS: usize = 3;
+const MAX_WAITING_RELAY: usize = 256;
+type Id = (u64, Hash, Option<u64>);
+
+#[derive(Default)]
+struct Votes {
+    records: BTreeMap<Id, Vec<u8>>,
+    waiting: BTreeSet<Id>,
+}
+
+impl Votes {
+    fn expire(&mut self, first: u64) {
+        while let Some((&id, _)) = self.records.first_key_value() {
+            if id.0 >= first {
+                break;
+            }
+            self.records.remove(&id);
+            self.waiting.remove(&id);
+        }
+    }
+
+    fn enqueue(&mut self, id: Id, bytes: Vec<u8>, limit: usize) -> Result<()> {
+        if self.records.contains_key(&id) {
+            return Ok(());
+        }
+        if bytes.len() > MAX_RECORD_BYTES || self.waiting.len() >= limit {
+            return Err(other("reward evidence capacity exceeded"));
+        }
+        let (road, key, view) = id;
+        if view.is_some()
+            && self
+                .records
+                .range((road, key, Some(0))..=(road, key, Some(u64::MAX)))
+                .count()
+                >= MAX_VIEWS
+        {
+            return Err(other("too many reward views for this signer"));
+        }
+        self.records.insert(id, bytes);
+        self.waiting.insert(id);
+        Ok(())
+    }
+
+    fn ready(&self, next: u64, space: Budget) -> bool {
+        space.records != 0
+            && self
+                .waiting
+                .first()
+                .is_some_and(|id| id.0 < next && self.records[id].len() <= space.bytes)
+    }
+
+    fn take(&mut self, next: u64, retain: bool, output: &mut Vec<Vec<u8>>, mut space: Budget) {
+        while let Some(&id) = self.waiting.first() {
+            if id.0 >= next || space.records == 0 {
+                break;
+            }
+            let bytes = self.records.get_mut(&id).expect("queued proof");
+            if bytes.len() > space.bytes {
+                break;
+            }
+            space.records -= 1;
+            space.bytes -= bytes.len();
+            output.push(if retain {
+                bytes.clone()
+            } else {
+                std::mem::take(bytes)
+            });
+            self.waiting.pop_first();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Queue {
+    own: Votes,
+    relay: Votes,
+}
+
+/// Execution caps evidence across all blocks from one lane on a road.
+/// Charge any uncommitted predecessor that could share this cut, including
+/// predecessors restored from disk. A deferred vote stays in the queue.
+#[derive(Clone, Copy)]
+pub(super) struct Budget {
+    records: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    const FULL: Self = Self {
+        records: MAX_LANE_RECORDS,
+        bytes: MAX_LANE_BYTES,
+    };
+
+    pub(super) fn available(st: &State, key: &Hash) -> Self {
+        let mut space = Self::FULL;
+        let next = st.lanes.next(key).unwrap_or_default();
+        let start = next.saturating_sub(st.tally.limits.range() - 1);
+        for n in start..next {
+            if let Some(payload) = st
+                .lanes
+                .block(key, n)
+                .and_then(|b| b.msg.as_ref())
+                .and_then(|b| b.payload.as_ref())
+            {
+                space = space.after(&payload.reward_evidence);
+            }
+        }
+        space
+    }
+
+    fn after(self, records: &[Vec<u8>]) -> Self {
+        Self {
+            records: self.records.saturating_sub(records.len()),
+            bytes: self
+                .bytes
+                .saturating_sub(records.iter().map(Vec::len).sum()),
+        }
+    }
+
+    fn local(self) -> Self {
+        Self {
+            records: self.records.min(MAX_LANE_RECORDS / 2),
+            bytes: self.bytes.min(2 * MAX_RECORD_BYTES),
+        }
+    }
+
+    fn relay(self) -> Self {
+        Self {
+            records: self.records.saturating_sub(MAX_LANE_RECORDS / 2),
+            bytes: self.bytes.saturating_sub(2 * MAX_RECORD_BYTES),
+        }
+    }
+}
+
+impl Queue {
+    pub(super) fn ready(&self, next: u64, space: Budget) -> bool {
+        self.own.ready(next, space) || self.relay.ready(next, space.relay())
+    }
+
+    pub(super) fn pack(&mut self, next: u64, space: Budget) -> Vec<Vec<u8>> {
+        // Each queue takes the earliest deadlines first. Relays cannot
+        // consume the space for both local votes before they arrive.
+        let mut out = Vec::new();
+        self.own.take(next, true, &mut out, space.local());
+        self.relay.take(next, false, &mut out, space.relay());
+        let spare = space.after(&out);
+        self.own.take(next, true, &mut out, spare);
+        out
+    }
+}
+
+struct Published {
+    out: broadcast::Receiver<ConsensusMsg>,
+    // A durable vote can precede finality. Keep the latest views until
+    // the canonical header is known, including votes outside the local QC.
+    waiting: BTreeMap<(u64, u64), SignedCommitVote>,
+}
+
+pub(super) struct Rewards {
+    config: RewardConfig,
+    published: Mutex<Published>,
+    queue: Mutex<Queue>,
+}
+
+impl Rewards {
+    pub(super) fn new(config: RewardConfig, out: broadcast::Receiver<ConsensusMsg>) -> Self {
+        Self {
+            config,
+            published: Mutex::new(Published {
+                out,
+                waiting: BTreeMap::new(),
+            }),
+            queue: Mutex::default(),
+        }
+    }
+
+    pub(super) fn queue(&self, next: u64) -> MutexGuard<'_, Queue> {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = next.saturating_sub(self.config.grace);
+        q.own.expire(first);
+        q.relay.expire(first);
+        q
+    }
+
+    pub(super) fn capture_app(&self, node: &Node, road: u64, vote: &SignedAppVote) {
+        let next = node.index();
+        if road.abs_diff(next) <= self.config.grace {
+            let bytes = Evidence::app(self.config.domain, &node.seed, vote.clone()).to_bytes();
+            let _ = self
+                .queue(next)
+                .own
+                .enqueue((road, node.key, None), bytes, usize::MAX);
+        }
+    }
+
+    /// Only the persister releases these messages, after syncing the
+    /// consensus record and previous CommitQCs. Never sign a queued step.
+    /// The published lock is acquired before the state lock. Signing runs
+    /// outside the state, mempool and evidence queue locks.
+    pub(super) fn capture_commits(&self, node: &Node) {
+        use broadcast::error::TryRecvError;
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Drain at most one backlog, plus the lag notification if the
+        // subscriber fell behind. A busy sender cannot extend the loop.
+        for _ in 0..published.out.len().min(super::OUT_CAPACITY + 1) {
+            let message = match published.out.try_recv() {
+                Ok(m) => m,
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            if let Some(Msg::CommitVote(vote)) = message.t {
+                let Some(msg) = vote.msg.as_ref() else {
+                    continue;
+                };
+                let Some(id) = msg
+                    .header
+                    .as_ref()
+                    .and_then(|h| h.index)
+                    .zip(msg.view_number)
+                else {
+                    continue;
+                };
+                published.waiting.insert(id, vote);
+            }
+        }
+        let next = node.index();
+        let pending = published.waiting.split_off(&(next, 0));
+        let finalised = std::mem::replace(&mut published.waiting, pending);
+        // Check the latest view first so a backlog of earlier votes cannot
+        // consume this signer's allowance before the final view arrives.
+        for ((road, view), vote) in finalised.into_iter().rev() {
+            if next - road > self.config.grace {
+                continue;
+            }
+            let Some(header) = vote.msg.as_ref().and_then(|m| m.header.as_ref()) else {
+                continue;
+            };
+            if canonical(&node.lock(), road) != Some(hash(header)) {
+                continue;
+            }
+            let bytes = Evidence::commit(self.config.domain, &node.seed, vote).to_bytes();
+            let _ = self
+                .queue(next)
+                .own
+                .enqueue((road, node.key, Some(view)), bytes, usize::MAX);
+        }
+        while published.waiting.len() > MAX_VIEWS {
+            published.waiting.pop_first();
+        }
+    }
+}
+
+// A local CommitQC supplies only the canonical header for admission. The
+// signers, view and app hash used for rewards are checked during execution.
+fn canonical(st: &State, road: u64) -> Option<Hash> {
+    let index = st.qcs.binary_search_by_key(&Some(road), road_of).ok()?;
+    let header = st.qcs[index].vote.as_ref()?.header.as_ref()?;
+    Some(hash(&road_header(header).ok()?))
+}
+
+impl Node {
+    /// Retrieve this validator's signed evidence for public relay, including
+    /// during the grace period after it has left the serving committee.
+    pub fn reward_evidence(&self, road: u64) -> Result<Vec<Vec<u8>>> {
+        let rewards = self
+            .rewards
+            .as_ref()
+            .ok_or_else(|| other("reward evidence is disabled"))?;
+        rewards.capture_commits(self);
+        let next = self.index();
+        if road >= next || next - road > rewards.config.grace {
+            return Err(other("reward road outside evidence window"));
+        }
+        let q = rewards.queue(next);
+        Ok(q.own
+            .records
+            .range((road, self.key, None)..=(road, self.key, Some(u64::MAX)))
+            .map(|(_, bytes)| bytes.clone())
+            .collect())
+    }
+
+    /// Any caller may relay a proof. The source committee authenticates it,
+    /// even across a committee change. Local admission does not require
+    /// knowing the canonical app hash yet.
+    pub fn submit_reward_evidence(&self, bytes: Vec<u8>) -> Result<()> {
+        let rewards = self
+            .rewards
+            .as_ref()
+            .ok_or_else(|| other("reward evidence is disabled"))?;
+        let evidence =
+            Evidence::from_bytes(&bytes).ok_or_else(|| other("invalid reward encoding"))?;
+        let road = evidence
+            .road()
+            .ok_or_else(|| other("missing reward road"))?;
+        let next = self.index();
+        if road >= next || next - road > rewards.config.grace {
+            return Err(other("reward road outside evidence window"));
+        }
+        let epoch = self
+            .epochs
+            .epoch(road)
+            .ok_or_else(|| other("unknown reward epoch"))?;
+        let verified = evidence
+            .verify(rewards.config.domain, &epoch)
+            .ok_or_else(|| other("invalid reward evidence"))?;
+        let st = self.lock();
+        let next = st.consensus.index();
+        if st.epoch.committee.member(&self.key).is_none() {
+            return Err(other("no active lane for reward relay"));
+        }
+        if next.saturating_sub(road) > rewards.config.grace {
+            return Err(other("expired reward evidence"));
+        }
+        if verified.view.is_some() && canonical(&st, road) != Some(verified.commitment) {
+            return Err(other("reward vote is for a different road header"));
+        }
+        let id = (road, verified.key, verified.view);
+        let mut q = rewards.queue(next);
+        if verified.key == self.key {
+            q.own.enqueue(id, bytes, usize::MAX)
+        } else {
+            q.relay.enqueue(id, bytes, MAX_WAITING_RELAY)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_and_excess_views_cannot_displace_another_signer() {
+        let mut votes = Votes::default();
+        let limit = MAX_VIEWS + 2;
+        for view in 0..MAX_VIEWS as u64 {
+            let id = (42, [1; 32], Some(view));
+            votes.enqueue(id, vec![1], limit).unwrap();
+            votes.enqueue(id, vec![1], limit).unwrap();
+        }
+        assert!(votes
+            .enqueue((42, [1; 32], Some(42)), vec![1], limit)
+            .is_err());
+        votes.enqueue((42, [1; 32], None), vec![2], limit).unwrap();
+        votes
+            .enqueue((42, [2; 32], Some(42)), vec![3], limit)
+            .unwrap();
+        assert_eq!(votes.waiting.len(), limit);
+        assert!(votes.enqueue((43, [2; 32], None), vec![1], limit).is_err());
+        votes.expire(43);
+        votes.enqueue((43, [2; 32], None), vec![1], limit).unwrap();
+    }
+
+    #[test]
+    fn relay_capacity_and_priority_are_independent_of_local_demand() {
+        let mut queue = Queue::default();
+        for road in (0..10).rev() {
+            queue
+                .own
+                .enqueue((road, [1; 32], None), vec![road as u8], usize::MAX)
+                .unwrap();
+            queue
+                .relay
+                .enqueue(
+                    (road, [2; 32], None),
+                    vec![road as u8 + 100],
+                    MAX_WAITING_RELAY,
+                )
+                .unwrap();
+        }
+        let records = queue.pack(10, Budget::FULL);
+        assert_eq!(records.concat(), [0, 1, 2, 3, 100, 101, 102, 103]);
+        let mut queue = Queue::default();
+        for road in 0..2 {
+            queue
+                .own
+                .enqueue((road, [1; 32], None), vec![1; MAX_RECORD_BYTES], usize::MAX)
+                .unwrap();
+            queue
+                .relay
+                .enqueue(
+                    (road, [2; 32], None),
+                    vec![2; MAX_RECORD_BYTES],
+                    MAX_WAITING_RELAY,
+                )
+                .unwrap();
+        }
+        let records = queue.pack(2, Budget::FULL);
+        assert_eq!(records.len(), 3);
+        assert_eq!((records[0][0], records[1][0], records[2][0]), (1, 1, 2));
+        assert!(axion_p2p::rewards::valid_frame(&records));
+        let pending = Budget::FULL.after(&records);
+        assert!(!queue.ready(2, pending));
+        assert!(queue.pack(2, pending).is_empty());
+        assert!(queue.ready(2, Budget::FULL));
+        queue.relay.expire(2);
+        queue.own.expire(2);
+        assert!(!queue.ready(2, Budget::FULL));
+    }
+}

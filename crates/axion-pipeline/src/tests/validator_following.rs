@@ -7,14 +7,40 @@ use axion_storage::history::tests::road;
 
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
-    check_decoded_roads(false).await;
-    check_decoded_roads(true).await;
+    check_decoded_roads(false, false).await;
+    check_decoded_roads(true, false).await;
 }
 
-fn production_chain(key: [u8; 32], epochs: Registry) -> Chain {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_reward_evidence_round_trips_through_a_live_validator() {
+    check_decoded_roads(true, true).await;
+}
+
+const GRACE: u64 = 12;
+
+#[test]
+fn reward_relay_keeps_source_committee_after_a_checked_checkpoint() {
+    // Epochs 0 and 1 are pinned. Exercise the first prunable committee.
+    for score in [false, true] {
+        let mut chain = production_chain(axion_p2p::ed25519::public(&[1; 32]), score);
+        let last = 3 * chain.network.epochs.as_ref().unwrap().params.epoch_length;
+        chain.epochs.reach(last - 1, 1).unwrap();
+        for height in [last, last + GRACE - 1, last + GRACE + 1] {
+            chain.hashes.checked = height;
+            chain.head = Some(Arc::new(road(height)));
+            chain.hand_off().unwrap();
+            assert_eq!(
+                chain.epochs.epoch(last).is_some(),
+                score && height < last + GRACE
+            );
+        }
+    }
+}
+
+fn production_chain(key: [u8; 32], score: bool) -> Chain {
     let operator = "0x1111111111111111111111111111111111111111";
     let stake = "1000000000000000000";
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "version": 1, "chain_id": "axion-test-1", "evm_chain_id": 1328,
         "genesis_time": "2026-01-01T00:00:00Z", "block_gas_limit": 30000000,
         "epoch": {"max_gas": 30000000},
@@ -37,10 +63,25 @@ fn production_chain(key: [u8; 32], epochs: Registry) -> Chain {
             "track_collected_fees": true, "settlement_offset": 0, "production_window": 1
         }
     });
+    if score {
+        doc["evm_distribution"]["settlement_offset"] = GRACE.into();
+        doc["evm_distribution"]["participation"] =
+            serde_json::json!({"activity_weights":[1,2,3],"evidence_grace":GRACE});
+    }
     let genesis = axion_giga::genesis::Genesis::from_bytes(doc.to_string().as_bytes()).unwrap();
-    let (network, _, _) =
+    let (network, committee, _) =
         crate::genesis::network_from_genesis(&genesis, 1, governance::RELEASE_NAMES, vec![], false)
             .unwrap();
+    let epochs = Registry::with_params(
+        Genesis {
+            committee,
+            first_road: 1,
+            length: genesis.epoch.epoch_length,
+        },
+        genesis.epoch,
+        None,
+    )
+    .unwrap();
     Chain {
         network,
         epochs,
@@ -52,15 +93,34 @@ fn production_chain(key: [u8; 32], epochs: Registry) -> Chain {
     }
 }
 
-async fn check_decoded_roads(idle: bool) {
+async fn check_decoded_roads(idle: bool, score: bool) {
     use axion_gov::{
         distribution,
         solstorage::{map_u64, map_word, slot},
     };
     use axion_p2p::secret::SecretConnection;
     let mut v = Validators::new(1);
-    v.start_member_nodes(0, Some(1), !idle).await;
     let key = axion_p2p::ed25519::public(&v.seeds[0]);
+    let mut chain = production_chain(key, score);
+    v.epochs = chain.epochs.clone();
+    if score {
+        // The normal fixture votes for a fixed test hash. This member must
+        // vote only for the hash produced by the chain below.
+        use axion_validator::node::{Node, RewardConfig};
+        let mut cfg = member_config(v.seeds[0], v.dir(0), &v.epochs, v.genesis);
+        cfg.road_interval = Duration::from_millis(50);
+        let config = RewardConfig {
+            domain: chain.network.reward_domain.unwrap(),
+            grace: GRACE,
+        };
+        let node = Node::open_with_rewards(cfg, Some(1), Some(config)).unwrap();
+        chain.validator = Some(node.clone());
+        v.nodes.push(node.clone());
+        v.tasks
+            .push(tokio::spawn(async move { drop(node.run().await) }));
+    } else {
+        v.start_member_nodes(0, Some(1), !idle).await;
+    }
     let (x, y) = tokio::io::duplex(1 << 20);
     let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
     let (x, y) = (x.unwrap(), y.unwrap());
@@ -80,7 +140,6 @@ async fn check_decoded_roads(idle: bool) {
     let follower = Follower::new(client, v.epochs.clone(), 1).await.unwrap();
     let (roads_tx, mut roads_rx) = mpsc::channel(1);
     let saved_rows: SavedRows = Arc::new(Mutex::new(None));
-    let mut chain = production_chain(key, v.epochs.clone());
     let decoder = tokio::spawn(decode_roads(
         follower,
         chain.network.clone(),
@@ -93,7 +152,8 @@ async fn check_decoded_roads(idle: bool) {
     let mut ordinary_advance = false;
     let mut credits = 0;
     let mut last = 0;
-    for want in 1..=4 {
+    let roads = if score { GRACE + 8 } else { 4 };
+    for want in 1..=roads {
         let (decoded, proof, created, _) =
             tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
                 .await
@@ -125,6 +185,9 @@ async fn check_decoded_roads(idle: bool) {
         // window, even when the validator advanced without transactions.
         let (sealed, _) = chain.hash_and_execute_next(chain.execute_road(decoded), None);
         chain.apply_road(sealed).unwrap();
+        if score {
+            chain.hand_off().unwrap();
+        }
         let stored = |at: U256| {
             U256::from_be_bytes(
                 chain
@@ -141,6 +204,20 @@ async fn check_decoded_roads(idle: bool) {
         );
     }
     assert!(ordinary_advance);
+    if score {
+        let source = map_u64(slot(28), 0);
+        let member = map_word(source, key.into());
+        let packed = U256::from_be_bytes(
+            chain
+                .state
+                .storage(&distribution::ADDRESS.into_array(), &member.to_be_bytes())
+                .unwrap(),
+        );
+        let [power, commits, apps, index] = *packed.as_limbs();
+        assert_eq!((power, index), (1, 0));
+        assert!((1..=roads - GRACE).contains(&commits), "commits {commits}");
+        assert!((1..=roads - GRACE).contains(&apps), "apps {apps}");
+    }
     drop(roads_rx);
     tokio::time::timeout(Duration::from_secs(5), decoder)
         .await

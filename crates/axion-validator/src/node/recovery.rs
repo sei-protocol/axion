@@ -30,6 +30,7 @@ pub(super) fn restore_lanes(
     epoch: &Epoch,
     served: &Served,
     qcs: &VecDeque<CommitQc>,
+    rewards_enabled: bool,
 ) -> Result<RecoveredLanes> {
     let anchor = served.app_qc_roads().last().copied().unwrap_or(cfg.start);
     let retained = restored_lanes(&*cfg.epochs, anchor, None, epoch);
@@ -83,6 +84,7 @@ pub(super) fn restore_lanes(
     }
     let mut lane_votes = Vec::new();
     for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
+        super::rewards::check_enabled(&b, rewards_enabled)?;
         if lanes.push(b.clone()).map_err(other)? == Pushed::Added {
             let header = b.msg.and_then(|b| b.header).unwrap_or_default();
             let lane = lane_of(&header);

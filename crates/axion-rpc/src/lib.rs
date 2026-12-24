@@ -10,6 +10,7 @@ mod encoding;
 mod eth;
 mod filters;
 mod receipts_body;
+mod rewards;
 mod subscriptions;
 
 use std::collections::HashMap;
@@ -46,6 +47,7 @@ pub use encoding::RECEIPTS_MIB;
 use eth::{dial, request};
 use filters::Filters;
 pub use filters::{Logs, FILTER_TIMEOUT, LOGS, MAX_FILTERS};
+pub use rewards::RewardRelay;
 use subscriptions::announcer;
 use tokio::sync::{broadcast, Semaphore};
 
@@ -358,6 +360,11 @@ pub trait Chain: Send + Sync + 'static {
         None
     }
 
+    /// Local validator evidence, when this chain has participation enabled.
+    fn reward_relay(&self) -> Option<Arc<dyn RewardRelay>> {
+        None
+    }
+
     /// The native contracts calls run with.
     fn natives(&self) -> Arc<dyn Natives + Send> {
         Arc::new(NoNatives)
@@ -602,7 +609,12 @@ pub async fn serve<C: Chain>(
 pub type Absent = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
+    // Resolve the local validator once. No evidence operation takes the chain lock.
+    let relay = rpc.chain().reward_relay();
     let mut module = RpcModule::from_arc(rpc);
+    if let Some(relay) = relay {
+        rewards::register(&mut module, relay)?;
+    }
     eth::register(&mut module)?;
     debug::register(&mut module)?;
     filters::register(&mut module)?;
@@ -645,6 +657,7 @@ mod tests {
         number: u64,
         native: Arc<TestNative>,
         included: Option<Block>,
+        relay: Option<Arc<dyn RewardRelay>>,
         #[cfg(feature = "pq")]
         history_error: Option<[u8; 32]>,
     }
@@ -721,6 +734,10 @@ mod tests {
             Err("test".to_owned())
         }
 
+        fn reward_relay(&self) -> Option<Arc<dyn RewardRelay>> {
+            self.relay.clone()
+        }
+
         fn natives(&self) -> Arc<dyn Natives + Send> {
             self.native.clone()
         }
@@ -794,9 +811,80 @@ mod tests {
             number: 0,
             native: Arc::default(),
             included: None,
+            relay: None,
             #[cfg(feature = "pq")]
             history_error: None,
         })
+    }
+
+    #[tokio::test]
+    async fn reward_relay_is_local_bounded_and_off_the_chain_lock() {
+        use jsonrpsee::core::server::MethodsError;
+
+        struct Relay(std::sync::Weak<Rpc<TestChain>>);
+
+        impl RewardRelay for Relay {
+            fn max_record_bytes(&self) -> usize {
+                2
+            }
+
+            fn get(&self, road: u64) -> std::io::Result<Vec<Vec<u8>>> {
+                assert!(self.0.upgrade().unwrap().chain.try_write().is_ok());
+                assert_eq!(road, 10);
+                Ok(vec![vec![0, 0xab], vec![0xff]])
+            }
+
+            fn submit(&self, bytes: Vec<u8>) -> std::io::Result<()> {
+                assert!(self.0.upgrade().unwrap().chain.try_write().is_ok());
+                match bytes.as_slice() {
+                    [0, 0xab] => Ok(()),
+                    [0xff] => Err(std::io::Error::other("proof refused")),
+                    _ => panic!("unexpected submission"),
+                }
+            }
+        }
+
+        const GET: &str = "sei_getRewardEvidence";
+        const SUBMIT: &str = "sei_submitRewardEvidence";
+        let mut rpc = test_rpc(FlatState::new());
+        let disabled = module(rpc.clone()).unwrap();
+        assert!(!disabled.method_names().any(|m| m == GET || m == SUBMIT));
+        drop(disabled);
+        // The forwarding client must never receive a proof.
+        Arc::get_mut(&mut rpc).unwrap().forward = Some(
+            HttpClientBuilder::default()
+                .build("http://127.0.0.1:1")
+                .unwrap(),
+        );
+        rpc.chain_mut().relay = Some(Arc::new(Relay(Arc::downgrade(&rpc))));
+        let api = module(rpc).unwrap();
+        let records: Vec<String> = api.call(GET, ["0xa"]).await.unwrap();
+        assert_eq!(records, ["0x00ab", "0xff"]);
+        let accepted: bool = api.call(SUBMIT, [&records[0]]).await.unwrap();
+        assert!(accepted);
+        for (method, args) in [
+            (GET, vec!["0x0a"]),
+            (GET, vec!["0x10000000000000000"]),
+            (GET, vec!["0x+1"]),
+            (GET, vec!["latest"]),
+            (SUBMIT, vec!["00ab"]),
+            (SUBMIT, vec!["0x"]),
+            (SUBMIT, vec!["0x0"]),
+            (SUBMIT, vec!["0xgg"]),
+            (SUBMIT, vec!["0x0000ab"]),
+            (SUBMIT, vec!["0x00ab", "0xff"]),
+        ] {
+            let result: Result<Value, _> = api.call(method, args).await;
+            let Err(MethodsError::JsonRpc(error)) = result else {
+                panic!("expected invalid parameters");
+            };
+            assert_eq!(error.code(), -32602);
+        }
+        let refused: Result<Value, _> = api.call(SUBMIT, [&records[1]]).await;
+        let Err(MethodsError::JsonRpc(error)) = refused else {
+            panic!("expected admission failure");
+        };
+        assert_eq!(error.message(), "proof refused");
     }
 
     #[tokio::test]

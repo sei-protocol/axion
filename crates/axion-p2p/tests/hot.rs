@@ -3,9 +3,10 @@
 
 use axion_p2p::autobahn::{
     lane_proposal_hash, msg_hash, AppProposal, AppQc, Block, LaneProposal, MsgKind, PublicKey,
-    Signature, StreamQcsReq,
+    Signature, SignedAppVote, StreamQcsReq,
 };
 use axion_p2p::hot::{self, Cert};
+use axion_p2p::rewards::{valid_frame, Evidence};
 use axion_p2p::verify::{verify_app_qc, Committee, Epoch, Member, TAG};
 use axion_p2p::{ed25519, giga, mux::Mux, secret::SecretConnection};
 use axion_pq::hot::Scheme;
@@ -141,6 +142,16 @@ async fn an_installed_committee_signs_and_agrees_post_quantum() {
         };
         assert_eq!(verify_app_qc(&qc(index), &epoch).unwrap(), vote);
         assert!(verify_app_qc(&qc(wrong), &epoch).is_err());
+        let qc = qc(index);
+        let attestation = SignedAppVote {
+            msg: qc.vote,
+            sig: qc.sigs.into_iter().next(),
+        };
+        let bytes = Evidence::app([7; 32], &seeds[0], attestation).to_bytes();
+        let evidence = Evidence::from_bytes(&bytes).unwrap();
+        assert_eq!(evidence.verify([7; 32], &epoch).unwrap().commitment, msg);
+        assert!(evidence.verify([8; 32], &epoch).is_none());
+        assert!(valid_frame(&[bytes.clone(), bytes]));
     }
 
     // Connections of this process are now hybrid, and refuse a classical peer.

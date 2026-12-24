@@ -805,6 +805,7 @@ impl Node {
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
     pub(super) async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
+        super::rewards::check_enabled(&block, self.rewards.is_some())?;
         if block.epoch_index.is_some() {
             check_lane_proposal_epoch(&*self.epochs, &self.lock(), &block)?;
         }

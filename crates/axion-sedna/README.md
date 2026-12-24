@@ -1,16 +1,16 @@
 # Sedna consensus rules in Axion
 
-This describes the feature-gated implementation of [Sedna](https://arxiv.org/abs/2512.17045v2). An absent `sedna_height` keeps it off. A configured network requires a Sedna build and an inactive SIP-5 registry. Activation, the wire format and checkpoint layout must agree across validators. Earlier experimental checkpoints have no migration path. Start an experimental network with a fresh state or replay from before activation.
+This describes the feature-gated implementation of [Sedna](https://arxiv.org/abs/2512.17045v2). An absent `sedna_height` keeps it off. A configured network requires a Sedna build and an inactive SIP-5 registry. Activation, the wire format and checkpoint layout must agree across validators. V3 changes both the bundle format and the checkpoint layout. It also changes the genesis and local store fingerprints for Sedna-enabled networks. Earlier experimental checkpoints have no migration path. Start with fresh state or replay from before activation using the new rules. Networks without a configured activation height retain their existing fingerprints.
 
 ## Submission and payment
 
 Pass the EVM transaction's full gas limit to `plan_mds_with_gas` or `plan_rateless_with_gas` and use the same limit in `SendParams`. The convenience functions `plan_mds` and `plan_rateless` assume a 21,000-gas transfer. An unsupported reservation returns `None`. Lane admission also applies the network's gas and queue limits.
 
-A bundle names the full 32-byte validator key. Both Ed25519 signatures use strict verification and weak sender keys are rejected. The signed header binds the sender, nonce, inclusive expiry, bid, payload and coding parameters, and gas reservation. The transaction ID also commits to the hidden payload commitment.
+A bundle names the full 32-byte validator key. Both Ed25519 signatures use strict verification and weak sender keys are rejected. The signed header binds the sender, nonce, inclusive expiry, bid, payload and coding parameters, gas reservation and declared bounty. The transaction ID also commits to the hidden payload commitment.
 
 Before submitting, fund `fee_address(evm_chain_id, &tx_id)` with a normal EVM transfer and wait for it to apply. The address is the last 20 bytes of SHA-256 over the concatenation of ASCII `axion/sedna/fees/v1`, the eight-byte big-endian EVM chain ID and the 32-byte transaction ID. This is a dedicated deposit for that ID, independent of the EVM sender's spending key. The synthetic balance of a missing testnet account cannot pay. **Only deposit what you intend to spend.** A replay may consume the remaining deposit before expiry. There is no withdrawal or automatic refund of excess funding.
 
-Within a road, check each distinct pair of lane and wire bytes once. Each verified, funded inclusion pays its signed `fee_per_byte × serialized_length` in wei. The bid must be positive and cover the base fee times the sum of these units.
+Within a road, verify signatures at most once per distinct pair of lane and wire bytes. Different payers can be processed in parallel. For each payer, scan forward in finalized order. Check up to 16 positions in parallel when the remaining deposit covers the whole group, including repeats. Failed verification leaves the balance available for later positions. Skip verification when a position costs more than the remaining balance and continue checking for cheaper bundles. Each verified, funded inclusion pays its signed `fee_per_byte × serialized_length` in wei. The bid must be positive and cover the base fee times the sum of these units.
 
 - 16 per serialized byte
 - One per 256 field operations, rounded up, for the transmitted rows
@@ -23,10 +23,18 @@ The minimum unit price is one wei. Admission uses the maximum scheduled upcoming
 1. Autobahn voting remains stateless. In contrast to the validity assumption of Lemma 1, the execution layer drops invalid bundles after finality. The first verified, funded symbol for each index wins in finalized order.
 2. For source count `k`, width `w` and retained row count `n`, a solve costs `k × n × (k + w)` field operations. The wire checks bound a solve including all 16 repair rows to 18,750,000 operations and each row to 256 operations per byte including its four-byte index. The road budget is 150,000,000. A signed gas reservation is capped at the larger of 21,000 and 128 times the wire length. These are deterministic accounting units, not a guaranteed wall-clock runtime.
 3. Older ready roads have priority. Within one road, rank by zero-based completion number within the completing lane, then by position in the flattened bundle input. Thus every lane's first candidate precedes every second candidate. An additional repair preserves readiness. The first candidate exceeding the remaining compute budget waits. A candidate that cannot fit the remaining gas is skipped for this road. Run SIP-6 on ordinary candidates against the applied parent's base fee and nonces. Reserve gas for the resulting cut. Copies, stale nonces, gaps and losing bids add no gas. Selected reconstructions consume their signed reservations. Proposer estimates, dropped envelopes and incomplete bundles do not. A reconstructed envelope over its reservation is dropped. Selected outputs are sorted by ID before normal SIP-6 ordering.
-4. A rank-deficient solve waits for additional distinct rows, with at most 16 rows beyond the signed threshold. Unlike the retry rule in Definition 2, a failed commitment or fatal decode closes the ID permanently through expiry. A successful decode also closes it, even if EVM admission later fails. No withholding rewards or adaptive repair incentives are implemented.
-5. Expiry is an Axion extension. Admissible expiry ranges from the current road through 1,000 roads ahead. Prune after processing the expiry road. Closed IDs count towards 262,144 retained IDs. Distinct stored symbol bytes plus four bytes per index count towards 256 MiB. When full, at most 128 KiB of already verified bundle input per road can temporarily finish existing entries. Temporary rows participate in normal scheduling, never persist and are discarded if the solve cannot run or lacks rank.
+4. A rank-deficient solve waits for additional distinct rows, with at most 16 rows beyond the signed threshold. Unlike the retry rule in Definition 2, a failed commitment or fatal decode closes the ID permanently through expiry. A successful decode also closes it, even if EVM admission later fails.
+5. Expiry is an Axion extension. Admissible expiry ranges from the current road through 1,000 roads ahead. Prune after processing the expiry road. Closed IDs count towards 262,144 retained IDs. Each retained row counts its symbol bytes, four index bytes and 32 lane bytes towards 256 MiB. When full, at most 128 KiB of already verified bundle input per road can temporarily finish existing entries. Temporary rows participate in normal scheduling, never persist and are discarded if the solve cannot run or lacks rank.
 
 Each expiry height can hold at most 8,192 transaction and symbol rows combined, plus up to 512 index pages. Closing an ID releases its symbol slots and keeps its transaction row charged until expiry. The temporary completion allowance also applies at this limit. Restore reconstructs the counts and rejects overfull checkpoints.
+
+## PIVOT-K and repair rounds
+
+The [Sedna mechanism design paper](https://arxiv.org/abs/2603.17614v1) describes the payout rule in §5 and the sender ratchet in §7. For a successful decode, count the first `K = decode_threshold` distinct symbols in finalized resolution order. Each counts once for the lane that first supplied it. Include temporary completion rows at capacity, up to the same threshold. Further repair rows do not change the prefix. The accumulator reports each lane's share count and its provisional allocation of `shares × floor(bounty / K)`. The remainder stays unallocated. A bounty below `K` yields no payout entries.
+
+**The declared bounty is unfunded.** Neither the accumulator nor the fee journal reserves or transfers it. Settlement must check the allocations against a separately reserved balance before crediting any lane (`TODO(sedna-fees)`).
+
+Use one `SenderRatchet` per transaction. Keep the payload, signing key, salt and signed header fields unchanged across calls to `build_round`. Keep the issued bundles for each round. Once that slot finalizes, call `observe_finalized` once with the issued bundles and the accepted (proposing lane, wire bytes) pairs for that slot. A previous round's bundle from the same lane does not redeem the new ticket. The strict ratchet excludes a lane on its first missed contact. With jitter tolerance, a matching redemption clears consecutive misses.
 
 ## Checkpoints and AppHash
 
@@ -34,10 +42,10 @@ Keys below are logical keys under the `sedna/` store. Slashes shown between fiel
 
 | Key components | Value |
 | --- | --- |
-| `activation` | ASCII `sedna-height-v2` followed by the first active road, u64. Genesis and local store fingerprints use the same marker. The previous height-only row is rejected. |
+| `activation` | ASCII `sedna-height-v3` followed by the first active road, u64. Genesis and local store fingerprints use the same marker. Both the height-only and v2 markers are rejected. |
 | `index/` + expiry u64 + page u64 | Up to 16 concatenated 32-byte IDs in insertion order. Pages start at zero. |
-| `tx/` + ID | Tag 0 alone for closed. Tag 1 for pending or tag 2 for deferred, followed for tag 2 only by ready road u64, lane turn u32 and position u32. Both live tags then carry the 73-byte pre-header, 32-byte commitment and u16 slot count. |
-| `sym/` + ID + slot u16 | Symbol index u32 followed by the symbol bytes. Slots start at zero in arrival order. |
+| `tx/` + ID | Tag 0 alone for closed. Tag 1 for pending or tag 2 for deferred, followed for tag 2 only by ready road u64, lane turn u32 and position u32. Both live tags then carry the 81-byte pre-header (ending in the u64 bounty), 32-byte commitment and u16 slot count. |
+| `sym/` + ID + slot u16 | Symbol index u32, 32-byte contributing lane key, then the symbol bytes. Slots start at zero in arrival order. |
 
 A checkpoint contains the applied head only. Append writes only new slots and changed metadata. Closure deletes persisted slots, expiry also deletes metadata and expiry pages. Reconnect reconstructs the queue and byte charges against one applied height and tip. Discard speculative changes when disconnecting.
 

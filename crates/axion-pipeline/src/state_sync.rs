@@ -58,6 +58,13 @@ pub fn is_snapshot_dir(path: &Path) -> bool {
 /// restoring chunks or verifying an external trust anchor.
 pub fn inspect_dir(snapshot_dir: &Path) -> Result<(ObjectId, Manifest, AppHashData)> {
     let objects_root = resolve_objects_root(snapshot_dir)?;
+    inspect_manifest(snapshot_dir, &objects_root)
+}
+
+fn inspect_manifest(
+    snapshot_dir: &Path,
+    objects_root: &Path,
+) -> Result<(ObjectId, Manifest, AppHashData)> {
     let id_raw = read_bounded(&snapshot_dir.join(MANIFEST_ID_FILE), MAX_MANIFEST_ID_BYTES)?;
     let id_hex = std::str::from_utf8(&id_raw)
         .map_err(|e| format!("{MANIFEST_ID_FILE}: invalid utf-8: {e}"))?;
@@ -66,7 +73,7 @@ pub fn inspect_dir(snapshot_dir: &Path) -> Result<(ObjectId, Manifest, AppHashDa
     let manifest_id: ObjectId = id_bytes
         .try_into()
         .map_err(|_| format!("{MANIFEST_ID_FILE}: expected 32-byte Blake3-256 hex"))?;
-    let manifest_file = File::open(object_path(&objects_root, &manifest_id))?;
+    let manifest_file = File::open(object_path(objects_root, &manifest_id))?;
     let manifest_bytes = decode_manifest(manifest_file).map_err(|e| e.to_string())?;
     let actual_id = object_id(&manifest_bytes);
     if actual_id != manifest_id {
@@ -668,32 +675,39 @@ fn prune_old_snapshots(snapshots_root: &Path, objects_root: &Path) -> Result<()>
         if s.len() != 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        // An export publishes `manifest.id` last, so a directory without it
-        // is one that failed, and it does not count toward the snapshots kept.
-        if is_snapshot_dir(&entry.path()) {
-            dirs.push(name);
-        } else {
-            let _ = fs::remove_dir_all(entry.path());
+        let path = entry.path();
+        if !fs::metadata(&path)?.is_dir() {
+            continue;
+        }
+        // Only a genuinely absent marker identifies an unfinished export.
+        // An unreadable marker must not cost us a published snapshot.
+        match fs::symlink_metadata(path.join(MANIFEST_ID_FILE)) {
+            Ok(_) => dirs.push(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_dir_all(path);
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     dirs.sort();
     let drop_count = dirs.len().saturating_sub(KEPT);
-    for old in &dirs[..drop_count] {
-        let _ = fs::remove_dir_all(snapshots_root.join(old));
-    }
-
-    // Collect every object still referenced by kept snapshots, then GC the
-    // rest, unless a kept snapshot could not be read.
+    // Validate the retained manifests before retiring any recovery point.
     let kept = dirs[drop_count..]
         .iter()
         .map(|kept| snapshots_root.join(kept));
     let live = match live_objects(objects_root, kept) {
         Ok(live) => live,
         Err(e) => {
-            tracing::warn!(error = %e, "not collecting chapter 04 objects");
+            tracing::warn!(error = %e, "not pruning chapter 04 snapshots or objects");
             return Ok(());
         }
     };
+    for old in &dirs[..drop_count] {
+        if let Err(e) = fs::remove_dir_all(snapshots_root.join(old)) {
+            tracing::warn!(error = %e, "could not remove old snapshot, skipping object collection");
+            return Ok(());
+        }
+    }
     for shard in fs::read_dir(objects_root)? {
         let shard_path = shard?.path();
         if !shard_path.is_dir() {
@@ -726,11 +740,11 @@ fn live_objects(
 ) -> Result<HashSet<ObjectId>> {
     let mut live = HashSet::new();
     for dir in dirs {
-        let hex_id = fs::read_to_string(dir.join(MANIFEST_ID_FILE))?;
-        let manifest_id: ObjectId = hex::decode(hex_id.trim())?
-            .try_into()
-            .map_err(|_| format!("{}: not a 32-byte manifest id", dir.display()))?;
-        let manifest = read_manifest(File::open(object_path(objects_root, &manifest_id))?)?;
+        let marker = dir.join(MANIFEST_ID_FILE);
+        if !fs::metadata(&marker)?.is_file() {
+            return Err(format!("{} is not a file", marker.display()).into());
+        }
+        let (manifest_id, manifest, _) = inspect_manifest(&dir, objects_root)?;
         live.insert(manifest_id);
         live.extend(manifest.iter_refs().map(|(_, _, r)| r.id));
     }
@@ -959,11 +973,7 @@ mod tests {
         assert_eq!(fs::read(marker_path).unwrap(), marker_before);
     }
 
-    #[test]
-    fn repairs_incomplete_snapshots_and_prunes_on_retry() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let road = 3;
+    fn periodic_fixture(road: u64) -> (AppHashData, StateSyncProof, MemRows) {
         let app_data = AppHashData {
             chain_id: 1,
             height: road,
@@ -978,6 +988,15 @@ mod tests {
             b"evmonly/cursor".to_vec(),
             flat_row(Database::Misc, road, b"cursor"),
         )]);
+        (app_data, proof, rows)
+    }
+
+    #[test]
+    fn repairs_incomplete_snapshots_and_prunes_on_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let road = 3;
+        let (app_data, proof, rows) = periodic_fixture(road);
         let publish = || publish_periodic(root, road, app_data, &proof, &rows).unwrap();
         let id = publish().unwrap();
         let snapshots = root.join(SNAPSHOTS_DIR);
@@ -1145,6 +1164,60 @@ mod tests {
         assert!(snapshots.join(format!("{:020}", 2)).exists());
         assert!(!failed.exists());
         assert!(object.exists());
+    }
+
+    #[test]
+    fn pruning_keeps_the_previous_snapshot_until_both_retained_manifests_validate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshots = tmp.path().join(SNAPSHOTS_DIR);
+        let objects = tmp.path().join(OBJECTS_DIR);
+        let snapshot = |road: u64| snapshots.join(format!("{road:020}"));
+        let [old, middle, newest] = [1, 2, 3].map(|road| {
+            let (app_data, proof, rows) = periodic_fixture(road);
+            let id = export_snapshot(
+                &objects,
+                &snapshot(road),
+                app_data,
+                &proof,
+                &rows,
+                &Params::PROTOCOL,
+            )
+            .unwrap()
+            .unwrap();
+            object_path(&objects, &id)
+        });
+        let prune = || prune_old_snapshots(&snapshots, &objects).unwrap();
+        let marker = snapshot(2).join(MANIFEST_ID_FILE);
+        let id = fs::read(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        prune();
+        assert!(marker.is_dir());
+        assert!(snapshot(1).exists());
+        fs::remove_dir(&marker).unwrap();
+        let mut oversized = id.clone();
+        oversized.resize(MAX_MANIFEST_ID_BYTES as usize + 1, b' ');
+        fs::write(&marker, oversized).unwrap();
+        prune();
+        assert!(snapshot(1).exists());
+        fs::write(&marker, id).unwrap();
+
+        // A missing object and a parseable manifest stored under the wrong ID
+        // must both preserve the old directory and its unique objects.
+        let original = fs::read(&middle).unwrap();
+        fs::remove_file(&middle).unwrap();
+        prune();
+        assert!(inspect_dir(&snapshot(1)).is_ok());
+        fs::copy(&newest, &middle).unwrap();
+        prune();
+        assert!(inspect_dir(&snapshot(1)).is_ok());
+
+        fs::write(&middle, original).unwrap();
+        prune();
+        assert!(!snapshot(1).exists());
+        assert!(!old.exists());
+        assert!(inspect_dir(&snapshot(2)).is_ok());
+        assert!(inspect_dir(&snapshot(3)).is_ok());
     }
 
     #[test]

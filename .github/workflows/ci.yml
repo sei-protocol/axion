@@ -128,7 +128,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/sei-load
-          ref: 5c249ce0e2dc01e7ca06656df3a39c6b8a93fcd6
+          ref: 1a54880115248bb30c2d0d8033dec382f3ec0d50
           path: sei-load
           token: ${{ steps.sei-load-token.outputs.token }}
           persist-credentials: false

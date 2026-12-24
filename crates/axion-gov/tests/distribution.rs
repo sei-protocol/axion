@@ -65,6 +65,7 @@ fn contracts() -> Governance {
                 dao_address: DAO,
             },
             release_schedule: Vec::new(),
+            track_collected_fees: false,
         })
 }
 
@@ -132,7 +133,7 @@ impl Chain {
     fn advance(&mut self, closing: Option<u64>) {
         self.env.closing_epoch = closing;
         self.contracts
-            .end_block(&self.env, &mut self.state, 0)
+            .end_block(&self.env, &mut self.state, Default::default())
             .unwrap();
         self.env.closing_epoch = None;
         if let Some(epoch) = closing {
@@ -169,6 +170,52 @@ impl Chain {
         call.value = sei(amount);
         self.state.add_balance(call.address, call.value);
         assert_eq!(self.contracts.run(&call, &mut self.state), output(true));
+    }
+}
+
+#[test]
+fn distribution_snapshot_must_match_fee_accounting_even_with_zero_tips() {
+    let env = Chain::new().env;
+    for tracked in [false, true] {
+        let mut state = MemState::default();
+        let mut gov = contracts();
+        gov.distribution.as_mut().unwrap().track_collected_fees = tracked;
+        state.add_balance(VAL1, sei(100));
+        state.add_balance(VAL2, sei(100));
+        // Legacy allocs may seed the spare bytes of the epoch word, even
+        // with a value that looks like a version. Leave them untouched.
+        let spare = u32::from_be_bytes(*b"FEE1");
+        state.set_storage(ADDRESS, slot(9), U256::from(spare) << 224);
+        state.set_storage(ADDRESS, slot(14), U256::ONE);
+        if tracked {
+            // Unrelated genesis storage must not create spendable tips.
+            state.set_storage(ADDRESS, slot(13), U256::MAX);
+        }
+        gov.begin_block(&env, &mut state).unwrap();
+        assert_eq!(state.storage(ADDRESS, slot(13)), U256::ZERO);
+        gov.end_block(
+            &env,
+            &mut state,
+            axion_engine::BlockFees {
+                gas_used: 0,
+                tips: tracked.then_some(U256::ZERO),
+            },
+        )
+        .unwrap();
+        let next = Env {
+            number: env.number + 1,
+            ..env
+        };
+        gov.begin_block(&next, &mut state).unwrap();
+        assert_eq!(state.storage(ADDRESS, slot(9)) >> 224, U256::from(spare));
+        if !tracked {
+            assert_eq!(state.storage(ADDRESS, slot(14)), U256::ONE);
+        }
+        gov.distribution.as_mut().unwrap().track_collected_fees = !tracked;
+        let err = gov.begin_block(&next, &mut state).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("fee tracking differs from genesis"));
     }
 }
 

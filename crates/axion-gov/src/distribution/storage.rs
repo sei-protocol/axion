@@ -20,6 +20,10 @@ const SLASH_EVENTS: u64 = 8;
 const EPOCH: u64 = 9;
 const RELEASE_SCHEDULE: u64 = 10;
 const MINT: u64 = 11;
+// Mint occupies slots 11 and 12. Only tracked networks write this extension.
+const EPOCH_TIPS: u64 = 13;
+const FEE_ACCOUNTING: u64 = 14;
+const COLLECTED_FEES_V1: U256 = U256::from_be_bytes(*b"axion.distribution.track_fees.v1");
 
 // A slash event has eight reserved slots following its two data slots.
 const SLASH_EVENT_SLOTS: u64 = 10;
@@ -120,6 +124,28 @@ impl<'s> DistributionStore<'s> {
 
     pub fn set_next_settlement_epoch(&mut self, epoch: u64) {
         self.s.set_u64(slot(EPOCH), 20, epoch);
+    }
+
+    // Keep the format marker separate from the counter, which can be zero,
+    // and from the epoch word, whose spare bytes belong to legacy allocs.
+    pub(crate) fn tracks_collected_fees(&mut self) -> bool {
+        self.s.u256(slot(FEE_ACCOUNTING)) == COLLECTED_FEES_V1
+    }
+
+    pub(super) fn start_fee_tracking(&mut self, dao: Address) {
+        self.set_epoch_dao(dao);
+        self.set_next_settlement_epoch(0);
+        self.s.set_u256(slot(FEE_ACCOUNTING), COLLECTED_FEES_V1);
+        self.set_epoch_tips(U256::ZERO);
+    }
+
+    /// Tips held in the collector for `next_settlement_epoch`.
+    pub fn epoch_tips(&mut self) -> U256 {
+        self.s.u256(slot(EPOCH_TIPS))
+    }
+
+    pub(super) fn set_epoch_tips(&mut self, tips: U256) {
+        self.s.set_u256(slot(EPOCH_TIPS), tips);
     }
 
     pub fn community_pool(&mut self) -> U256 {

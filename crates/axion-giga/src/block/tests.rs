@@ -862,15 +862,25 @@ fn needs_the_upgrade_it_has_no_handler_for() {
     execute(&Sequential, &mut state, &upgraded, &tip, halted).expect("upgraded");
 }
 
-/// A signed, reverting creation still pays fees. An unfunded sender pays
-/// nothing. The self-delegator can withdraw the pot on the next road.
 #[test]
 fn distribution_across_an_epoch_matches_on_all_engines() {
+    check_distribution(false);
+}
+
+#[test]
+fn distribution_tracks_fees_across_restarts_and_leaves_plain_deposits_alone() {
+    check_distribution(true);
+}
+
+fn check_distribution(track_collected_fees: bool) {
     use alloy_primitives::{Address, B256};
     use axion_gov::{abi::Token, distribution, params, staking};
 
     let operator = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
     let dao = Address::repeat_byte(0xd0);
+    let opening = U256::from(17);
+    let deposit = 24;
+    let unrelated = opening + U256::from(deposit);
     let sei = staking::POWER_REDUCTION;
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1; 32]);
     let mut network = governed(crate::governance::RELEASE_NAMES);
@@ -886,6 +896,7 @@ fn distribution_across_an_epoch_matches_on_all_engines() {
             }],
         })
         .with_distribution(distribution::Genesis {
+            track_collected_fees,
             params: params::Distribution {
                 dao_address: dao,
                 withdraw_addr_enabled: true,
@@ -901,7 +912,10 @@ fn distribution_across_an_epoch_matches_on_all_engines() {
     network.missing_account_balance = None;
     network.alloc = Some(Arc::new(Alloc::from_balances(
         1,
-        [(operator, sei * U256::from(3))],
+        [
+            (operator, sei * U256::from(3)),
+            (distribution::FEE_COLLECTOR, opening),
+        ],
     )));
     network.epochs = Some(Arc::new(EpochParams {
         first_road: 1,
@@ -911,100 +925,136 @@ fn distribution_across_an_epoch_matches_on_all_engines() {
         },
         weights: vec![(key, 1)],
     }));
-    let reverting = TxLegacy {
-        chain_id: Some(713_715),
-        nonce: 1,
-        gas_price: 1_000_000_001,
-        gas_limit: 100_000,
-        to: TxKind::Create,
-        value: U256::ZERO,
-        input: hex!("60006000fd").into(),
+    let tipped = |nonce, tip: u128, to, input| {
+        let tx = TxLegacy {
+            chain_id: Some(713_715),
+            nonce,
+            gas_price: 1_000_000_000 + tip,
+            gas_limit: 1_000_000,
+            to,
+            value: U256::ZERO,
+            input,
+        };
+        let signature = sign(&tx, 1);
+        let mut raw = Vec::new();
+        TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
+        raw
     };
-    let signature = sign(&reverting, 1);
-    let mut raw = Vec::new();
-    TxEnvelope::Legacy(reverting.into_signed(signature)).encode_2718(&mut raw);
+    // The JUMPDEST makes both reverting creations pay odd tips. Splitting
+    // each road separately would give the DAO one wei too little.
+    let revert = |nonce, tip| tipped(nonce, tip, TxKind::Create, hex!("5b60006000fd").into());
+    let first = revert(1, 1);
+    let transfer = legacy(
+        0,
+        TxKind::Call(distribution::FEE_COLLECTOR),
+        21_000,
+        deposit,
+        "",
+    );
     let claim = gov_call(
         "withdrawDelegationRewards(address)",
         &[Token::Uint(operator.into_word().into())],
     );
     let blocks = [
-        test_block(1, vec![legacy_transfer(0), legacy_transfer_from(2, 0)]),
-        test_block(2, vec![raw]),
-        test_block(3, vec![]),
+        test_block(1, vec![transfer, legacy_transfer_from(2, 0)]),
+        test_block(2, vec![first.clone(), first]),
+        test_block(3, vec![revert(2, 3)]),
         test_block(
             4,
-            vec![legacy(
+            vec![tipped(
+                3,
                 2,
                 TxKind::Call(distribution::ADDRESS),
-                1_000_000,
-                0,
-                &claim,
+                hex::decode(claim).unwrap().into(),
             )],
         ),
+        test_block(5, vec![]),
+        test_block(6, vec![]),
     ];
-    let run = |engine: &dyn Engine| {
+    let run = |engine: &dyn Engine, restart: bool| {
         let (mut state, mut tip) = (FlatState::new(), Tip::default());
         let mut hashes = Vec::new();
-        let mut tips = U256::ZERO;
-        let mut base = U256::ZERO;
-        let mut before_claim = U256::ZERO;
+        // The reference path splits the entire balance on the first close.
+        let retained = if track_collected_fees {
+            unrelated
+        } else {
+            U256::ZERO
+        };
+        let mut tips = unrelated - retained;
+        let mut expected_dao = U256::ZERO;
+        let mut expected_escrow = U256::ZERO;
+        let base_fee = U256::from(1_000_000_000);
         for block in blocks.clone() {
             let height = block.height;
+            if restart && height == 3 {
+                state = FlatState::from_entries(state.entries());
+            }
+            let before = state.balance(&operator.into_array()).unwrap();
             let result = execute(engine, &mut state, &network, &tip, block).unwrap();
             tip = result.tip;
             hashes.push(tip);
-            let used = U256::from(result.output.gas_used);
-            base += used * U256::from(1_000_000_000);
+            let out = result.output;
             let balance = |a: Address| state.balance(&a.into_array()).unwrap();
-            let escrow = balance(distribution::escrow());
-            let collector = balance(distribution::FEE_COLLECTOR);
-            match height {
-                1 => {
-                    assert_eq!(used, U256::from(21000));
-                    assert_eq!(collector, U256::ZERO);
-                    assert_eq!(balance(dao), base);
-                }
-                2 => {
-                    assert!(!result.output.receipts[0].status);
-                    assert!(used > U256::ZERO);
-                    tips = used;
-                    assert_eq!(collector, tips);
-                    assert_eq!(balance(dao), base);
-                    assert_eq!(escrow, U256::ZERO);
-                }
-                3 => {
-                    assert_eq!(collector, U256::ZERO);
-                    assert_eq!(balance(dao), base + (tips >> 1));
-                    assert_eq!(escrow, sei + tips - (tips >> 1));
-                    before_claim = balance(operator);
-                }
-                4 => {
-                    assert!(result.output.receipts[0].status);
-                    assert_eq!(balance(dao), base + (tips >> 1));
-                    assert_eq!(
-                        balance(operator),
-                        before_claim + sei + tips - (tips >> 1) - used * U256::from(1_000_000_000)
-                    );
-                    assert_eq!(escrow, U256::ZERO);
-                }
-                _ => unreachable!(),
+            assert_eq!(out.receipts.len(), usize::from(height <= 4));
+            if height == 2 {
+                assert_eq!(
+                    result.removed[axion_ordering::Removal::Duplicate as usize],
+                    1
+                );
             }
+            if let Some(receipt) = out.receipts.first() {
+                assert_eq!(receipt.status, matches!(height, 1 | 4));
+                assert_eq!(receipt.gas_used, out.gas_used);
+                let gas = U256::from(receipt.gas_used);
+                let charge = gas * receipt.effective_gas_price;
+                expected_dao += gas * base_fee;
+                tips += charge - gas * base_fee;
+                match height {
+                    1 => {
+                        assert_eq!(out.rejected.len(), 1);
+                        assert_eq!(receipt.gas_used, 21_000);
+                    }
+                    2 | 3 => {
+                        assert_eq!(receipt.gas_used % 2, 1);
+                        assert_eq!(balance(operator), before - charge);
+                    }
+                    4 => {
+                        assert_eq!(balance(operator), before + expected_escrow - charge);
+                        expected_escrow = U256::ZERO;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if height == 3 {
+                expected_escrow += sei;
+            }
+            if height % 3 == 0 {
+                expected_dao += tips >> 1;
+                expected_escrow += tips - (tips >> 1);
+                tips = U256::ZERO;
+            }
+            assert_eq!(balance(dao), expected_dao);
+            assert_eq!(balance(distribution::escrow()), expected_escrow);
+            assert_eq!(balance(distribution::FEE_COLLECTOR), retained + tips);
         }
         hashes
     };
-    let expected = run(&Sequential);
-    assert_eq!(run(&axion_engine::Evm2Sequential), expected);
+    let expected = run(&Sequential, false);
+    assert_eq!(run(&axion_engine::Evm2Sequential, true), expected);
     let stm = BlockStm {
         min_txs: 0,
         min_gas: 0,
         ..BlockStm::default()
     };
-    assert_eq!(run(&stm), expected);
+    assert_eq!(run(&stm, true), expected);
     assert_eq!(
-        run(&BlockStm {
-            interpreter: Interpreter::Evm2,
-            ..stm
-        }),
+        run(
+            &BlockStm {
+                interpreter: Interpreter::Evm2,
+                ..stm
+            },
+            true
+        ),
         expected
     );
 }

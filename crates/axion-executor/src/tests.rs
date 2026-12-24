@@ -797,6 +797,160 @@ const CHAIN: ChainSpec = ChainSpec {
     h_batch: None,
 };
 
+#[derive(Default)]
+struct FeeProbe {
+    track: bool,
+    seen: std::sync::OnceLock<BlockFees>,
+}
+
+impl FeeProbe {
+    fn tracking() -> Self {
+        Self {
+            track: true,
+            ..Default::default()
+        }
+    }
+}
+
+impl Natives for FeeProbe {
+    fn addresses(&self) -> &[Address] {
+        &[]
+    }
+
+    fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+        unreachable!()
+    }
+
+    fn run(
+        &self,
+        _: &axion_engine::NativeCall<'_>,
+        _: &mut dyn axion_engine::NativeState,
+    ) -> axion_engine::NativeOutcome {
+        unreachable!()
+    }
+
+    fn needs_tip_total(&self) -> bool {
+        self.track
+    }
+
+    fn end_block(
+        &self,
+        _: &Env,
+        _: &mut dyn axion_engine::NativeState,
+        fees: BlockFees,
+    ) -> Result<(), axion_engine::HookError> {
+        self.seen.set(fees).unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn tip_total_uses_charged_gas_and_effective_price_once_per_execution() {
+    let contract = Address::repeat_byte(0x55);
+    // At base fee 7, the fee cap limits the actual tip to 2.
+    let (clear, sender) = sign(TxEip1559 {
+        chain_id: CHAIN.chain_id,
+        max_priority_fee_per_gas: 8,
+        max_fee_per_gas: 9,
+        gas_limit: 100_000,
+        to: TxKind::Call(contract),
+        ..Default::default()
+    });
+    let (revert, _) = sign(TxLegacy {
+        chain_id: Some(CHAIN.chain_id),
+        nonce: 1,
+        gas_price: 10,
+        gas_limit: 100_000,
+        to: TxKind::Create,
+        input: hex!("60006000fd").into(),
+        ..Default::default()
+    });
+    let mut state = FlatState::with_account(
+        0,
+        contract.into_array(),
+        U256::ZERO,
+        1,
+        hex!("600060005500").to_vec(),
+        [([0; 32], U256::ONE.to_be_bytes())],
+    )
+    .unwrap();
+    state
+        .apply(
+            1,
+            &[flat::Write {
+                key: balance_key(&sender).to_vec(),
+                value: Some(U256::from(10_000_000).to_be_bytes::<32>().to_vec()),
+            }],
+        )
+        .unwrap();
+    // One malformed submission and one repeated transaction. Ordered input
+    // rejects the replay at execution. A cut removes it before execution.
+    let block = block(vec![vec![0xc0], clear.clone(), clear, revert]);
+    let probe = FeeProbe::tracking();
+    let out = plan_block(&Sequential, &probe, &state, &|_| None, &block, &CHAIN).unwrap();
+    assert_eq!(out.txs, [1, 3]);
+    assert_eq!(out.rejected.len(), 1);
+    let (a, b) = (&out.receipts[0], &out.receipts[1]);
+    assert!(a.status && !b.status);
+    assert_eq!(a.gas_used, 21_000 + 6 + 5_000 - 4_800); // SSTORE clear refund
+    assert_eq!(a.effective_gas_price, U256::from(9));
+    assert_eq!(b.effective_gas_price, U256::from(10));
+    let expected = BlockFees {
+        gas_used: a.gas_used + b.gas_used,
+        tips: Some(U256::from(2 * a.gas_used + 3 * b.gas_used)),
+    };
+    assert_eq!(probe.seen.into_inner(), Some(expected));
+
+    let probe = FeeProbe::tracking();
+    let (cut, removed) = plan_cut(
+        &Sequential,
+        &probe,
+        state.view(),
+        &|_| None,
+        &block.context,
+        decode_block(&block.txs, &CHAIN),
+        &CHAIN,
+    )
+    .unwrap();
+    assert_eq!(removed[axion_ordering::Removal::Duplicate as usize], 1);
+    assert_eq!(cut.receipts, out.receipts);
+    assert_eq!(probe.seen.into_inner(), Some(expected));
+
+    let off = FeeProbe::default();
+    let untracked = plan_block(&Sequential, &off, &state, &|_| None, &block, &CHAIN).unwrap();
+    assert_eq!(untracked, out);
+    assert_eq!(
+        off.seen.into_inner(),
+        Some(BlockFees {
+            gas_used: out.gas_used,
+            tips: None
+        })
+    );
+}
+
+#[test]
+fn no_execution_still_reports_a_requested_zero_tip_total() {
+    for txs in [vec![], vec![signed_transfer().0]] {
+        let probe = FeeProbe::tracking();
+        plan_block(
+            &Sequential,
+            &probe,
+            &FlatState::new(),
+            &|_| None,
+            &block(txs),
+            &CHAIN,
+        )
+        .unwrap();
+        assert_eq!(
+            probe.seen.into_inner(),
+            Some(BlockFees {
+                gas_used: 0,
+                tips: Some(U256::ZERO)
+            })
+        );
+    }
+}
+
 #[test]
 fn a_block_drops_what_does_not_decode_and_executes_the_rest() {
     let transfer = |chain_id, nonce| {
@@ -951,7 +1105,21 @@ fn wide_fees_and_balances_execute_identically_across_all_engines() {
         let plans: Vec<_> = engines
             .iter()
             .map(|engine| {
-                plan_block(*engine, &NoNatives, &state, &|_| None, &block, &CHAIN).unwrap()
+                let probe = FeeProbe::tracking();
+                let plan = plan_block(*engine, &probe, &state, &|_| None, &block, &CHAIN).unwrap();
+                let tips = plan
+                    .receipts
+                    .iter()
+                    .map(|r| U256::from(r.gas_used) * (r.effective_gas_price - base_fee))
+                    .sum();
+                assert_eq!(
+                    probe.seen.into_inner(),
+                    Some(BlockFees {
+                        gas_used: plan.gas_used,
+                        tips: Some(tips)
+                    })
+                );
+                plan
             })
             .collect();
         for plan in &plans[1..] {

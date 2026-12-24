@@ -21,7 +21,7 @@ use axion_pq_auth::{
     REGISTRY, SOLO,
 };
 
-use axion_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
+use axion_engine::{BlockFees, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
 
 /// `keccak256("PQBindingSet(address,uint64)")`: topic 1 is the address,
 /// the data its migration nonce.
@@ -157,13 +157,17 @@ impl Natives for Registry<'_> {
         self.inner.begin_block(env, state)
     }
 
+    fn needs_tip_total(&self) -> bool {
+        self.inner.needs_tip_total()
+    }
+
     fn end_block(
         &self,
         env: &Env,
         state: &mut dyn NativeState,
-        gas_used: u64,
+        fees: BlockFees,
     ) -> Result<(), HookError> {
-        self.inner.end_block(env, state, gas_used)
+        self.inner.end_block(env, state, fees)
     }
 }
 

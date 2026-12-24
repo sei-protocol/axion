@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: 2b7b954e1af92ae58ea16a36012fe95bfe5a612b
+          ref: 9397d4dafe7a511bca61f9e6ab3865586be58195
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
@@ -309,7 +309,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: 2b7b954e1af92ae58ea16a36012fe95bfe5a612b
+          ref: 9397d4dafe7a511bca61f9e6ab3865586be58195
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false

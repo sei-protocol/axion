@@ -566,11 +566,9 @@ pub(crate) fn register<C: Chain>(
             return Err(failed(refusal));
         }
         let sent = send_batch(&rpc, bytes(raw)?).await?;
-        Ok::<_, ErrorObjectOwned>(json!(sent
-            .hashes
-            .iter()
-            .map(|h| data(h))
-            .collect::<Vec<_>>()))
+        Ok::<_, ErrorObjectOwned>(Value::Array(
+            sent.hashes.iter().map(|hash| data(hash)).collect(),
+        ))
     })?;
     #[cfg(feature = "pq")]
     module.register_async_method("sei_getBatchByHash", |params, rpc, _| async move {

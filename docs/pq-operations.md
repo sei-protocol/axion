@@ -29,13 +29,26 @@ To issue or rotate a hot-key certificate without changing genesis:
 
 1. Obtain the validator's 32-byte identity public key (`axion key pubkey validator.pem`) and its seed-derived hot public key for the target scheme (`axion key hot-pubkey validator.pem --scheme mldsa44`).
 2. Certify that hot public key with the offline root key (`axion key cert --root-key root.pem --validator-key <validator-64-hex> --hot-scheme mldsa44 --hot-pubkey <hot-pub-hex> --serial N`, or `--hot-key <hot.pem>` when certifying a PEM directly).
-3. Add the printed `[pq.hot_certs]` snippet to `axion.toml` (or place the cert file in `[pq].hot_certs_dir`) and restart the node.
+3. Repeat for every scheduled scheme and the `shake192f` backup, even when no switch is planned.
+4. Install the certificates in `axion.toml` or the certificate directory described below, then restart the node.
 
-Certify every scheduled scheme and the SHAKE backup even when no switch is planned. Axion selects the highest valid serial per scheme.
+Each `axion key cert` invocation prints a complete TOML snippet. In `axion.toml`, write the `[pq.hot_certs]` header only once and group each validator's certificate hex strings in a single array. For an ML-DSA-44 validator with a SHAKE backup, replace the placeholders with the hex values from both snippets.
+
+```toml
+[pq.hot_certs]
+"<validator-64-hex>" = [
+    "<mldsa44-cert-hex>",
+    "<shake192f-cert-hex>",
+]
+```
+
+Axion selects the highest valid serial per scheme.
 
 ### Certificate lookup at startup
 
-For larger committees, use `[pq].hot_certs_dir` and name each validator's bundle `<validator-64-hex>.hex` (Ed25519 public key without `0x`). Use one hex certificate per line. The node uses the first component of each filename or the key in `[pq.hot_certs]` to choose which validator to try first. It always verifies the certificate against the genesis root. Existing filenames still work. Unlabelled or misplaced certificates require additional checks and can still supersede older certificates.
+For larger committees, use `[pq].hot_certs_dir` and name each validator's bundle `<validator-64-hex>.hex` (Ed25519 public key without `0x`). Use one hex certificate per line. To extract a line for the bundle, run the certification command with `--json` and pipe its output to `jq -r .cert`.
+
+The node uses the first component of each filename or the key in `[pq.hot_certs]` to choose which validator to try first. It always verifies the certificate against the genesis root. Existing filenames still work. Unlabelled or misplaced certificates require additional checks and can still supersede older certificates.
 
 ## Schedule a scheme switch
 

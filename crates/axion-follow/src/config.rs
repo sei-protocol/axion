@@ -1412,25 +1412,27 @@ format = "text"
     fn pq_section_behavior_matches_feature_gate() {
         let pubkey_hex = "ab".repeat(32);
         #[cfg(feature = "pq")]
-        let cert_hex = {
-            let scheme = axion_pq::hot::Scheme::MlDsa44;
-            let cert = axion_p2p::hot::Cert {
-                scheme,
-                serial: 1,
-                hot: vec![0x11; scheme.public_len()],
-                sig: vec![0x22; axion_pq::root::SIGNATURE_LEN],
-            };
-            hex::encode(cert.encode())
+        let [primary, backup] = {
+            use axion_pq::hot::Scheme;
+            [Scheme::MlDsa44, Scheme::Shake192f].map(|scheme| {
+                let cert = axion_p2p::hot::Cert {
+                    scheme,
+                    serial: 1,
+                    hot: vec![0x11; scheme.public_len()],
+                    sig: vec![0x22; axion_pq::root::SIGNATURE_LEN],
+                };
+                hex::encode(cert.encode())
+            })
         };
         #[cfg(not(feature = "pq"))]
-        let cert_hex = "deadbeef".to_owned();
+        let [primary, backup] = ["deadbeef", "cafef00d"];
 
         let raw = format!(
             r#"
 [pq]
 slh_sign_threads = 0
 [pq.hot_certs]
-"{pubkey_hex}" = ["{cert_hex}"]
+"{pubkey_hex}" = ["{primary}", "{backup}"]
 "#
         );
         let file = ConfigFile::parse_toml(&raw).unwrap();
@@ -1451,7 +1453,7 @@ slh_sign_threads = 0
             let cfg = res.unwrap();
             let pq = cfg.pq.unwrap();
             assert_eq!(pq.slh_sign_threads, Some(0));
-            assert_eq!(pq.hot_certs[&pubkey_hex], vec![cert_hex]);
+            assert_eq!(pq.hot_certs[&pubkey_hex], [primary, backup]);
 
             // Malformed hot-key certificate hex must fail validation, not be dropped silently.
             let bad = ConfigFile::parse_toml(&format!(

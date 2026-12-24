@@ -87,6 +87,12 @@ impl PreparedRound {
         )
     }
 
+    /// Bundles in one round have the same number of disjoint rows.
+    pub fn required_lanes(&self) -> usize {
+        let bundle = &self.bundles[0];
+        usize::from(bundle.header.pre.decode_threshold).div_ceil(bundle.symbols.len())
+    }
+
     pub fn lanes(&self) -> impl Iterator<Item = LaneKey> + '_ {
         self.bundles.iter().map(|bundle| bundle.lane)
     }
@@ -229,7 +235,14 @@ impl SednaClient {
     }
 
     async fn gas_price(&self) -> Result<u128, String> {
-        gas_price_rpc(self.endpoints.values().next().ok_or("no lane endpoints")?).await
+        let mut last_error = "no eligible lanes".to_string();
+        for lane in self.ratchet.eligible() {
+            match gas_price_rpc(&self.endpoints[lane]).await {
+                Ok(price) => return Ok(price),
+                Err(err) => last_error = err,
+            }
+        }
+        Err(format!("eth_gasPrice failed ({last_error})"))
     }
 
     /// Sample, quote and sign exactly once, before transferring any funds.
@@ -288,13 +301,29 @@ impl SednaClient {
 
     /// Submit a previously funded round without sampling or signing again.
     pub async fn submit_round(&self, prepared: PreparedRound) -> Result<RoundReport, String> {
+        self.submit_where(prepared, |_| true).await
+    }
+
+    /// Include skipped lanes in the failure report for the optional RPC ratchet,
+    /// but count only transmitted bundles in contacted lanes and wire bytes.
+    pub async fn submit_where(
+        &self,
+        prepared: PreparedRound,
+        ready: impl Fn(&LaneKey) -> bool,
+    ) -> Result<RoundReport, String> {
         let PreparedRound { tx_id, bundles, .. } = prepared;
-        let contacted: Vec<LaneKey> = bundles.iter().map(|b| b.lane).collect();
+        let mut contacted = Vec::new();
+        let mut failed = Vec::new();
         let mut total_wire_bytes = 0usize;
         let mut tasks = JoinSet::new();
 
         for bundle in &bundles {
             let lane = bundle.lane;
+            if !ready(&lane) {
+                failed.push((lane, "deposit not observed on lane".into()));
+                continue;
+            }
+            contacted.push(lane);
             let raw = bundle.encode();
             total_wire_bytes = total_wire_bytes.saturating_add(raw.len());
             let rpc =
@@ -312,7 +341,6 @@ impl SednaClient {
         }
 
         let mut accepted = Vec::new();
-        let mut failed = Vec::new();
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok((lane, Ok(id))) if matches_hash(&id, &tx_id) => accepted.push(lane),
@@ -627,6 +655,9 @@ mod tests {
                 let id = req.get("id").cloned().unwrap_or(Value::from(1));
                 let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                 let reply = match method {
+                    "eth_gasPrice" if !accept => serde_json::json!({
+                        "jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "no quote"}
+                    }),
                     "eth_gasPrice" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}),
                     "eth_getTransactionReceipt" => {
                         if hits_bg.load(Ordering::SeqCst) >= receipt_after_hits {
@@ -669,6 +700,25 @@ mod tests {
             }
         });
         (format!("http://{addr}"), hits, seen_indices)
+    }
+
+    #[tokio::test]
+    async fn gas_quote_falls_back_only_to_eligible_lanes() {
+        let endpoints = [false, true]
+            .into_iter()
+            .enumerate()
+            .map(|(i, accept)| LaneEndpoint {
+                lane: [i as u8; 32],
+                rpc_url: spawn_mock_rpc(accept, 0, 2).0,
+            })
+            .collect();
+        let mut client = SednaClient::new(endpoints, [1; 32], Default::default()).unwrap();
+        assert_eq!(client.gas_price().await.unwrap(), 1);
+        // Once the second lane is ineligible its quote cannot rescue the first.
+        client.ratchet = SenderRatchet::new(&[[0; 32]], [1; 32]);
+        assert!(client.gas_price().await.is_err());
+        client.ratchet = SenderRatchet::new(&[[1; 32]], [1; 32]);
+        assert_eq!(client.gas_price().await.unwrap(), 1);
     }
 
     #[test]

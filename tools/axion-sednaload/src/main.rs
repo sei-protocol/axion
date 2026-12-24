@@ -132,6 +132,7 @@ struct Summary {
     bundles_sent: usize,
     bundles_accepted: usize,
     bundles_failed: usize,
+    bundles_skipped: usize,
     total_wire_bytes: usize,
     excluded_lanes: usize,
     elapsed_ms: u128,
@@ -213,6 +214,7 @@ impl Account {
 struct Payload {
     raw: Vec<u8>,
     round: Option<PreparedRound>,
+    visible: BTreeSet<LaneKey>,
 }
 
 struct Benchmark<'a> {
@@ -226,7 +228,23 @@ struct Benchmark<'a> {
 }
 
 impl Benchmark<'_> {
-    async fn fund(&mut self, batch: &[Payload], expiry: u64, price: u128) -> Result<(), String> {
+    async fn fund(
+        &mut self,
+        batch: &mut [Payload],
+        expiry: u64,
+        price: u128,
+    ) -> Result<(), String> {
+        // A retry may have the same signed ID. Never top it up against a
+        // stale balance while the previous transfer is still in the pool.
+        let funding = if let Some(sponsor) = &self.sponsor {
+            let start = rpc::nonce(&self.observer, sponsor.address, "latest").await?;
+            if rpc::nonce(&self.observer, sponsor.address, "pending").await? != start {
+                return Err("funding account has pending transfers".into());
+            }
+            Some((sponsor, start))
+        } else {
+            None
+        };
         let mut transfers = Vec::new();
         let mut total = U256::ZERO;
         for round in batch.iter().filter_map(|tx| tx.round.as_ref()) {
@@ -247,20 +265,24 @@ impl Benchmark<'_> {
                 total += U256::from(shortfall) + U256::from(price) * U256::from(21_000);
             }
         }
-        if let Some(sponsor) = self.sponsor.as_ref().filter(|_| !transfers.is_empty()) {
+        if let Some((sponsor, start)) = funding.filter(|_| !transfers.is_empty()) {
             if rpc::balance(&self.observer, sponsor.address).await? < total {
                 return Err(format!(
                     "funding account {:#x} needs {total} wei for this batch",
                     sponsor.address
                 ));
             }
-            let start = rpc::nonce(&self.observer, sponsor.address).await?;
             let mut hashes = Vec::new();
             for (i, (payer, amount)) in transfers.into_iter().enumerate() {
                 let nonce = start
                     .checked_add(i as u64)
                     .ok_or("funding nonce overflow")?;
                 let raw = sponsor.sign(nonce, price, 21_000, payer, amount, Bytes::new());
+                // Funding must apply at least one road before inclusion.
+                let head = rpc::number(&self.observer, "eth_blockNumber").await?;
+                if expiry.saturating_sub(head) < 2 {
+                    return Err("not enough roads left to fund and include the bundle".into());
+                }
                 hashes.push(
                     rpc::send(&self.observer, &raw)
                         .await
@@ -278,22 +300,7 @@ impl Benchmark<'_> {
             }
         }
 
-        // Admission reads the applied parent separately at every validator.
-        tokio::time::timeout(self.receipt_timeout, async {
-            for round in batch.iter().filter_map(|tx| tx.round.as_ref()) {
-                let (payer, amount) = round.deposit(self.args.chain_id);
-                for lane in round.lanes() {
-                    while rpc::balance(&self.lanes[&lane], Address::from(payer)).await?
-                        < U256::from(amount)
-                    {
-                        tokio::time::sleep(rpc::POLL).await;
-                    }
-                }
-            }
-            Ok::<_, String>(())
-        })
-        .await
-        .map_err(|_| "deposit visibility timeout")??;
+        self.wait_for_deposits(batch).await?;
         if rpc::number(&self.observer, "eth_blockNumber").await? >= expiry {
             return Err(
                 "bundle expired during funding. Increase --expiry-window or use fewer senders"
@@ -303,7 +310,51 @@ impl Benchmark<'_> {
         Ok(())
     }
 
-    async fn run(&mut self, endpoints: Vec<LaneEndpoint>) -> Result<(), String> {
+    // Check visibility concurrently. Once every payload has enough rows,
+    // allow one more poll for stragglers without losing the entire window.
+    async fn wait_for_deposits(&self, batch: &mut [Payload]) -> Result<(), String> {
+        use tokio::time::{timeout_at, Instant};
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut remaining = batch.len();
+        let mut deadline = Instant::now() + self.receipt_timeout;
+        for (i, tx) in batch.iter().enumerate() {
+            let round = tx.round.as_ref().expect("Sedna batch");
+            let (payer, amount) = round.deposit(self.args.chain_id);
+            for lane in round.lanes() {
+                let client = self.lanes[&lane].clone();
+                tasks.spawn(async move {
+                    loop {
+                        match rpc::balance(&client, Address::from(payer)).await {
+                            Ok(balance) if balance >= U256::from(amount) => return Some((i, lane)),
+                            Ok(_) => tokio::time::sleep(rpc::POLL).await,
+                            Err(_) => return None,
+                        }
+                    }
+                });
+            }
+        }
+        while let Ok(Some(result)) = timeout_at(deadline, tasks.join_next()).await {
+            if let Some((i, lane)) = result.map_err(|e| e.to_string())? {
+                let tx = &mut batch[i];
+                tx.visible.insert(lane);
+                if tx.visible.len() == tx.round.as_ref().unwrap().required_lanes() {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        deadline = deadline.min(Instant::now() + rpc::POLL);
+                    }
+                }
+            }
+        }
+        if remaining > 0 {
+            return Err(
+                "too few lanes observed the deposit to reach the decoding threshold".into(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn run(&mut self, mut endpoints: Vec<LaneEndpoint>) -> Result<(), String> {
         let args = self.args;
         if matches!(args.mode, Mode::Plain) && self.sponsor.is_some() {
             return Err("--funding-seed only applies to Sedna".into());
@@ -324,11 +375,22 @@ impl Benchmark<'_> {
                 "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}"
             ));
         }
-        for rpc in self.lanes.values() {
-            if rpc::number(rpc, "eth_chainId").await? != args.chain_id {
-                return Err("lane chain ID does not match --chain-id".into());
+        let byz = args.byzantine.unwrap_or((endpoints.len() - 1) / 3);
+        for ep in &endpoints {
+            match rpc::number(&self.lanes[&ep.lane], "eth_chainId").await {
+                Ok(id) if id != args.chain_id => {
+                    return Err("lane chain ID does not match --chain-id".into())
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.lanes.remove(&ep.lane);
+                    self.summary.excluded_lanes += 1;
+                }
             }
         }
+        endpoints.retain(|ep| self.lanes.contains_key(&ep.lane));
+        let first = endpoints.first().ok_or("no reachable RPC endpoints")?;
+        self.observer = self.lanes[&first.lane].clone();
         // Independent Sedna IDs can complete out of order. Keep at most one
         // outstanding nonce per sender, including in the plain control.
         let mut senders = Vec::new();
@@ -345,7 +407,7 @@ impl Benchmark<'_> {
             {
                 return Err("use a different --funding-seed from --seed".into());
             }
-            let start = rpc::nonce(&self.observer, sender.address).await?;
+            let start = rpc::nonce(&self.observer, sender.address, "pending").await?;
             if args.start_nonce.is_some_and(|requested| requested != start) {
                 return Err(format!(
                     "expected pending nonce {start} for {:#x}",
@@ -369,7 +431,6 @@ impl Benchmark<'_> {
             ..Default::default()
         };
         let mut client = SednaClient::new(endpoints, [args.seeds[0]; 32], cfg)?;
-        let byz = args.byzantine.unwrap_or((client.eligible_count() - 1) / 3);
         let calldata = Bytes::from(vec![0x42; args.payload_bytes]);
         let batch_size = senders.len();
         for offset in (0..args.count).step_by(batch_size) {
@@ -416,10 +477,14 @@ impl Benchmark<'_> {
                         )
                     }
                 };
-                batch.push(Payload { raw, round });
+                batch.push(Payload {
+                    raw,
+                    round,
+                    visible: BTreeSet::new(),
+                });
             }
             if matches!(args.mode, Mode::Sedna) {
-                self.fund(&batch, expiry, price).await?;
+                self.fund(&mut batch, expiry, price).await?;
             }
             self.submit(&mut client, batch).await?;
         }
@@ -435,16 +500,24 @@ impl Benchmark<'_> {
         let mut hashes = Vec::with_capacity(batch.len());
         let mut failure = None;
         let stats = &mut self.summary;
-        for Payload { raw, round } in batch {
+        for Payload {
+            raw,
+            round,
+            visible,
+        } in batch
+        {
             stats.txs_attempted += 1;
             // A response can be lost after acceptance. Observe the local hash
             // even when an RPC acknowledgement is missing or malformed.
             hashes.push(keccak256(&raw));
             if let Some(round) = round {
-                let report = client.submit_round(round).await?;
+                let report = client
+                    .submit_where(round, |lane| visible.contains(lane))
+                    .await?;
+                stats.bundles_skipped += report.issued.len() - report.contacted.len();
                 stats.bundles_sent += report.contacted.len();
                 stats.bundles_accepted += report.accepted.len();
-                stats.bundles_failed += report.failed.len();
+                stats.bundles_failed += report.contacted.len() - report.accepted.len();
                 stats.total_wire_bytes += report.total_wire_bytes;
                 if self.args.max_misses.is_some() {
                     stats.excluded_lanes += client.observe_report(&report).len();

@@ -33,11 +33,11 @@ pub async fn number(rpc: &HttpClient, method: &str) -> Result<u64, String> {
         .map_err(|_| format!("{method} overflow"))
 }
 
-pub async fn nonce(rpc: &HttpClient, account: Address) -> Result<u64, String> {
+pub async fn nonce(rpc: &HttpClient, account: Address, tag: &str) -> Result<u64, String> {
     quantity(
         rpc,
         "eth_getTransactionCount",
-        [format!("{account:#x}"), "pending".into()],
+        [format!("{account:#x}"), tag.into()],
     )
     .await?
     .try_into()

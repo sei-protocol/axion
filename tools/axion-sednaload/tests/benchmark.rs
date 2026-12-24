@@ -22,7 +22,10 @@ fn account(seed: u8) -> Address {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Sedna,
+    UnavailableLane,
     RevertedDeposit,
+    PendingSponsor,
+    NearExpiry,
     PlainRevert,
     PlainPending,
     PlainWrongHash,
@@ -30,12 +33,22 @@ enum Case {
 
 impl Case {
     fn sedna(self) -> bool {
-        matches!(self, Self::Sedna | Self::RevertedDeposit)
+        matches!(
+            self,
+            Self::Sedna
+                | Self::UnavailableLane
+                | Self::RevertedDeposit
+                | Self::PendingSponsor
+                | Self::NearExpiry
+        )
     }
 }
 
 #[derive(Default)]
 struct Mock {
+    head_reads: usize,
+    visibility_reads: usize,
+    sponsor_tags: Vec<String>,
     sent: Option<TxEnvelope>,
     receipts: Vec<B256>,
     bundles: Vec<(LaneKey, Vec<u8>)>,
@@ -48,10 +61,22 @@ impl Mock {
         match req["method"].as_str().unwrap() {
             "eth_chainId" => json!(format!("{CHAIN:#x}")),
             "eth_gasPrice" => json!(format!("{QUOTE:#x}")),
-            "eth_blockNumber" => json!("0x10"),
+            "eth_blockNumber" => {
+                self.head_reads += 1;
+                if case == Case::NearExpiry && self.head_reads > 1 {
+                    json!("0x2f")
+                } else {
+                    json!("0x10")
+                }
+            }
             "eth_getTransactionCount" => {
-                assert_eq!(req["params"][1], "pending");
+                let tag = req["params"][1].as_str().unwrap();
+                assert!(matches!(tag, "latest" | "pending"));
                 if first().parse::<Address>().unwrap() == account(2) {
+                    self.sponsor_tags.push(tag.to_owned());
+                    if case == Case::PendingSponsor && tag == "latest" {
+                        return json!("0x6");
+                    }
                     json!("0x7")
                 } else {
                     json!("0x0")
@@ -62,7 +87,17 @@ impl Mock {
                 if [account(1), account(2)].contains(&addr) {
                     return json!("0x56bc75e2d63100000");
                 }
-                if case == Case::Sedna && !self.receipts.is_empty() {
+                assert_ne!(
+                    case,
+                    Case::PendingSponsor,
+                    "read deposit with a pending sponsor"
+                );
+                if matches!(case, Case::Sedna | Case::UnavailableLane) && !self.receipts.is_empty()
+                {
+                    self.visibility_reads += 1;
+                    if case == Case::UnavailableLane && self.visibility_reads == 1 {
+                        return Value::Null;
+                    }
                     let tx = self.sent.as_ref().unwrap();
                     assert_eq!(tx.to(), Some(addr));
                     return json!(format!("{:#x}", tx.value()));
@@ -90,11 +125,14 @@ impl Mock {
                     Case::PlainRevert | Case::RevertedDeposit => {
                         json!({"transactionHash": first(), "status": "0x0"})
                     }
-                    Case::Sedna => json!({"transactionHash": first(), "status": "0x1"}),
+                    Case::Sedna | Case::UnavailableLane => {
+                        json!({"transactionHash": first(), "status": "0x1"})
+                    }
+                    Case::PendingSponsor | Case::NearExpiry => panic!("unexpected deposit"),
                 }
             }
             "sedna_sendBundle" => {
-                assert_eq!(case, Case::Sedna);
+                assert!(matches!(case, Case::Sedna | Case::UnavailableLane));
                 assert_eq!(self.receipts, [*self.sent.as_ref().unwrap().tx_hash()]);
                 let bytes = raw();
                 let bundle = Bundle::decode(&bytes).unwrap();
@@ -121,12 +159,16 @@ impl Mock {
                 length = len.trim().parse().unwrap();
             }
         }
+        // The receipt deadline can cancel the final poll after connect.
+        if length == 0 && case == Case::PlainPending {
+            return;
+        }
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
         let req: Value = serde_json::from_slice(&bytes).unwrap();
         let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": self.reply(&req, case)})
             .to_string();
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     }
 }
 
@@ -137,7 +179,7 @@ fn run(case: Case) -> (Mock, Output) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_axion-sednaload"));
     cmd.args(["--seed", "1", "--count", "1", "--json"]);
     let lanes = if case.sedna() {
-        cmd.args(["--funding-seed", "2"]);
+        cmd.args(["--funding-seed", "2", "--max-misses", "1"]);
         4
     } else {
         cmd.args(["--mode", "plain", "--receipt-timeout-ms", "200"]);
@@ -205,6 +247,34 @@ fn pays_for_all_lanes_and_observes_the_reconstructed_transaction() {
         mock.receipts,
         [*funding.tx_hash(), keccak256(&road.decoded[0].payload)]
     );
+}
+
+#[test]
+fn pending_sponsor_or_insufficient_time_stops_before_deposit() {
+    for case in [Case::PendingSponsor, Case::NearExpiry] {
+        let (mock, output) = run(case);
+        assert!(!output.status.success(), "{case:?}: {output:?}");
+        assert!(mock.sent.is_none());
+        assert!(mock.bundles.is_empty());
+        if case == Case::PendingSponsor {
+            assert_eq!(mock.sponsor_tags, ["latest", "pending"]);
+        } else {
+            assert!(mock.head_reads >= 2);
+        }
+    }
+}
+
+#[test]
+fn a_failed_balance_read_does_not_block_a_decodable_round() {
+    let (mock, output) = run(Case::UnavailableLane);
+    assert!(output.status.success(), "{output:?}");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["bundles_skipped"], 1);
+    assert_eq!(summary["excluded_lanes"], 1);
+    assert_eq!(summary["bundles_sent"], mock.bundles.len());
+    assert_eq!(summary["txs_executed"], 1);
+    let b = Bundle::decode(&mock.bundles[0].1).unwrap();
+    assert!(mock.bundles.len() * b.symbols.len() >= usize::from(b.header.pre.decode_threshold));
 }
 
 #[test]

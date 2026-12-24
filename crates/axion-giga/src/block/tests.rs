@@ -970,30 +970,24 @@ fn distribution_network(
     (network, operator, dao)
 }
 
-#[test]
-fn production_keeps_the_retiring_committee_until_its_settlement() {
+/// Fund a single seat and prepare a second, higher-staked validator.
+fn replacement_validator(
+    network: &mut Network,
+    incumbent: Address,
+    funds: U256,
+) -> ([u8; 32], Vec<u8>) {
     use axion_gov::{
         abi::Token,
-        distribution,
-        solstorage::{map_u64, map_word, slot},
         staking::{self, POWER_REDUCTION},
     };
-
-    // One seat, initially backed by 1 SEI. A second operator creates a
-    // validator with 2 SEI in epoch 0. Its staged delegation takes effect
-    // at the end of epoch 1, as projected by the registry at road 3.
-    let (mut network, incumbent, _) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
     let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
-    gov.distribution.as_mut().unwrap().production_window = Some(2);
     let params = &mut gov.staking.as_mut().unwrap().params;
     params.max_validators = 1;
     params.create_validator_enabled = true;
-    let old = network.epochs.as_ref().unwrap().weights[0].0;
     let new = axion_crypto::ed25519_pubkey_from_seed(&[2; 32]);
     let signer = SigningKey::from_slice(&[2; 32]).unwrap();
     let point = signer.verifying_key().to_encoded_point(false);
     let entrant = Address::from_word(keccak256(&point.as_bytes()[1..]));
-    let funds = POWER_REDUCTION * U256::from(3);
     network.alloc = Some(Arc::new(Alloc::from_balances(
         1,
         [(incumbent, funds), (entrant, funds)],
@@ -1009,20 +1003,42 @@ fn production_keeps_the_retiring_committee_until_its_settlement() {
             Token::Uint(POWER_REDUCTION),
         ],
     );
+    let tx = legacy_from(
+        2,
+        0,
+        TxKind::Call(staking::ADDRESS),
+        5_000_000,
+        2_000_000_000_000_000_000,
+        &create,
+    );
+    (new, tx)
+}
+
+#[test]
+fn production_keeps_the_retiring_committee_until_its_settlement() {
+    use axion_gov::{
+        distribution,
+        solstorage::{map_u64, map_word, slot},
+        staking::POWER_REDUCTION,
+    };
+
+    // One seat, initially backed by 1 SEI. A second operator creates a
+    // validator with 2 SEI in epoch 0. Its staged delegation takes effect
+    // at the end of epoch 1, as projected by the registry at road 3.
+    let (mut network, incumbent, _) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
+    let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
+    gov.distribution.as_mut().unwrap().production_window = Some(2);
+    let old = network.epochs.as_ref().unwrap().weights[0].0;
+    let (new, create) =
+        replacement_validator(&mut network, incumbent, POWER_REDUCTION * U256::from(3));
     let mut state = FlatState::new();
     let mut tip = Tip::default();
     for height in 1..=8 {
-        let mut txs = Vec::new();
-        if height == 2 {
-            txs.push(legacy_from(
-                2,
-                0,
-                TxKind::Call(staking::ADDRESS),
-                5_000_000,
-                2_000_000_000_000_000_000,
-                &create,
-            ));
-        }
+        let txs = if height == 2 {
+            vec![create.clone()]
+        } else {
+            vec![]
+        };
         if height == 7 {
             state = FlatState::from_entries(state.entries());
             let stale = decode(&network, test_block(height, vec![])).with_producers(vec![old]);
@@ -1356,26 +1372,11 @@ fn check_distribution(track_collected_fees: bool, settlement_offset: Option<u64>
     );
 }
 
-/// A passed param-change proposal updating `autobahn` takes effect on epoch
-/// N+2 when epoch N closes, leaving epochs N and N+1 unchanged.
-#[test]
-fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
+fn autobahn_param_change(length: u64) -> Vec<Vec<u8>> {
     use axion_gov::abi::Token;
 
-    let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
-    let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
-    network.epochs = Some(Arc::new(EpochParams {
-        first_road: 1,
-        params: crate::epochs::ConsensusParams {
-            epoch_length: 3,
-            max_gas: GAS_LIMIT,
-            ..Default::default()
-        },
-        weights: vec![(key, 1)],
-    }));
-
     let gov = TxKind::Call(axion_gov::gov::ADDRESS);
-    let epoch_len = U256::from(5u64).to_be_bytes::<32>();
+    let epoch_len = U256::from(length).to_be_bytes::<32>();
     let lane_range = U256::from(12u64).to_be_bytes::<32>();
     let max_txs = U256::from(1_500u64).to_be_bytes::<32>();
     let submit = gov_call(
@@ -1409,19 +1410,34 @@ fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
     );
 
     let deposit = 10_000_000_000_000_000_000u64;
+    vec![
+        legacy(0, gov, 10_000_000, deposit, &submit),
+        legacy(1, gov, 10_000_000, 0, &vote),
+    ]
+}
+
+/// A passed param-change proposal updating `autobahn` takes effect on epoch
+/// N+2 when epoch N closes, leaving epochs N and N+1 unchanged.
+#[test]
+fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
+    let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
+    let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
+    network.epochs = Some(Arc::new(EpochParams {
+        first_road: 1,
+        params: crate::epochs::ConsensusParams {
+            epoch_length: 3,
+            max_gas: GAS_LIMIT,
+            ..Default::default()
+        },
+        weights: vec![(key, 1)],
+    }));
+
     let start = 1_700_000_000u64;
     let blocks = [
         // Road 1 (epoch 0): genesis writes initial autobahn params (epoch_length=3) in EndBlock.
         (1, start, vec![]),
         // Road 2 (epoch 0): submit param-change proposal and vote yes.
-        (
-            2,
-            start + 1,
-            vec![
-                legacy(0, gov, 10_000_000, deposit, &submit),
-                legacy(1, gov, 10_000_000, 0, &vote),
-            ],
-        ),
+        (2, start + 1, autobahn_param_change(5)),
         // Road 3 (closes epoch 0): voting period ends in EndBlock, applies autobahn params,
         // and epoch 2 is derived from post-block params (epoch_length=5, lane_range_cap=12, max_txs=1500).
         (3, start + 1 + 48 * 3_600, vec![]),
@@ -1477,15 +1493,7 @@ fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
     assert_eq!(seq, run(&BlockStm::default()));
 }
 
-#[test]
-fn signed_participation_pays_once_after_replay_and_pipelining() {
-    use axion_gov::{abi::Token, distribution, staking::POWER_REDUCTION};
-    use axion_p2p::autobahn::{
-        hash, msg_hash, AppProposal, CommitVote, MsgKind, PublicKey, RoadBlockHeader,
-        Signature as VoteSignature, SignedAppVote, SignedCommitVote, Timestamp,
-    };
-    use axion_p2p::hot;
-
+fn weighted_network() -> (Network, Address, Address) {
     let (mut network, operator, dao) = distribution_network(true, Some(1), U256::ZERO, U256::ZERO);
     let settings = Arc::get_mut(network.governance.as_mut().unwrap())
         .unwrap()
@@ -1497,15 +1505,114 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
         activity_weights: [2, 3, 5],
         evidence_grace: 1,
     });
-    let domain = [90; 32];
-    network.reward_domain = Some(domain);
-    let key = network.epochs.as_ref().unwrap().weights[0].0;
-    let sig = |digest: Hash| VoteSignature {
+    network.reward_domain = Some([90; 32]);
+    (network, operator, dao)
+}
+
+fn reward_signature(epoch: u64, digest: Hash) -> axion_p2p::autobahn::Signature {
+    use axion_p2p::autobahn::{PublicKey, Signature};
+    Signature {
         key: Some(PublicKey {
-            ed25519: Some(key.to_vec()),
+            ed25519: Some(axion_crypto::ed25519_pubkey_from_seed(&[1; 32]).to_vec()),
         }),
-        sig: Some(hot::sign(0, &[1; 32], &digest)),
+        sig: Some(axion_p2p::hot::sign(epoch, &[1; 32], &digest)),
+    }
+}
+
+fn app_evidence(domain: Hash, epoch: u64, road: u64, app: Hash) -> Evidence {
+    use axion_p2p::autobahn::{msg_hash, AppProposal, MsgKind, SignedAppVote};
+    let msg = AppProposal {
+        epoch_index: Some(epoch),
+        road_index: Some(road),
+        app_hash: Some(app.to_vec()),
     };
+    Evidence::app(
+        domain,
+        &[1; 32],
+        SignedAppVote {
+            sig: Some(reward_signature(epoch, msg_hash(MsgKind::AppVote, &msg))),
+            msg: Some(msg),
+        },
+    )
+}
+
+#[test]
+fn weighted_rewards_follow_changed_epoch_lengths() {
+    use axion_gov::{distribution, staking::POWER_REDUCTION};
+
+    // Epoch 2 starts at road 7. Only its last road earns production and an
+    // app vote. With weights [2,3,5], a 60 wei pool pays 10 for 1/3 windows
+    // and 1/5 votes, or 27 for 1/1 windows and 1/2 votes.
+    for (length, expected) in [(5, 10), (2, 27)] {
+        let (mut network, operator, _) = weighted_network();
+        let key = network.epochs.as_ref().unwrap().weights[0].0;
+        let domain = network.reward_domain.unwrap();
+        let funds = POWER_REDUCTION * U256::from(20);
+        let (incoming, create) = replacement_validator(&mut network, operator, funds);
+        let timestamp = |h: u64| 1_700_000_000 + h + if h >= 3 { 48 * 3_600 } else { 0 };
+        let gov = Arc::get_mut(network.governance.as_mut().unwrap()).unwrap();
+        gov.distribution.as_mut().unwrap().release_schedule[0] = distribution::ReleasePeriod {
+            start_time: timestamp(7) * 1_000_000_000,
+            end_time: timestamp(8) * 1_000_000_000,
+            amount: U256::from(60),
+        };
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        let close = 6 + length;
+        for height in 1..=close + 2 {
+            let txs = match height {
+                2 => autobahn_param_change(length),
+                // Apply in epoch 1 so the incoming validator serves epoch 3.
+                5 => vec![create.clone()],
+                _ => vec![],
+            };
+            let mut block = test_block(height, txs);
+            block.timestamp = timestamp(height);
+            block.time_nanos = block.timestamp * 1_000_000_000;
+            let lanes = if height == close { vec![key] } else { vec![] };
+            let votes = if height == close + 1 {
+                state = FlatState::from_entries(state.entries());
+                let registry = crate::epochs::read(state.view()).unwrap().unwrap();
+                assert_eq!(registry.epoch_at(close).unwrap().members[0].key, key);
+                assert_eq!(registry.epoch_at(height).unwrap().members[0].key, incoming);
+                vec![app_evidence(domain, 2, close, tip.app_hash)]
+            } else {
+                vec![]
+            };
+            let road = decode(&network, block)
+                .with_producers(lanes)
+                .with_reward_evidence(votes);
+            let p = plan(&Sequential, &state, &network, &tip, road).unwrap();
+            let result = commit(&mut state, &network, &tip, p).unwrap();
+            tip = result.tip;
+            if height == 2 {
+                assert_eq!(result.output.receipts.len(), 2);
+                assert!(result.output.receipts.iter().all(|r| r.status));
+            }
+            if height == close {
+                assert_eq!(
+                    state
+                        .balance(&distribution::pending_escrow().into_array())
+                        .unwrap(),
+                    U256::from(60)
+                );
+            }
+        }
+        assert_eq!(
+            state.balance(&distribution::escrow().into_array()).unwrap(),
+            U256::from(expected)
+        );
+    }
+}
+
+#[test]
+fn signed_participation_pays_once_after_replay_and_pipelining() {
+    use axion_gov::{abi::Token, distribution, staking::POWER_REDUCTION};
+    use axion_p2p::autobahn::{
+        hash, msg_hash, CommitVote, MsgKind, RoadBlockHeader, SignedCommitVote, Timestamp,
+    };
+    let (network, operator, dao) = weighted_network();
+    let domain = network.reward_domain.unwrap();
+    let key = network.epochs.as_ref().unwrap().weights[0].0;
     let header = |height: u64| RoadBlockHeader {
         index: Some(height),
         epoch_index: Some((height - 1) / 3),
@@ -1524,26 +1631,12 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
             chain,
             &[1; 32],
             SignedCommitVote {
-                sig: Some(sig(msg_hash(MsgKind::CommitVote, &msg))),
+                sig: Some(reward_signature(0, msg_hash(MsgKind::CommitVote, &msg))),
                 msg: Some(msg),
             },
         )
     };
-    let attestation = |road, app: Hash| {
-        let msg = AppProposal {
-            epoch_index: Some(0),
-            road_index: Some(road),
-            app_hash: Some(app.to_vec()),
-        };
-        Evidence::app(
-            domain,
-            &[1; 32],
-            SignedAppVote {
-                sig: Some(sig(msg_hash(MsgKind::AppVote, &msg))),
-                msg: Some(msg),
-            },
-        )
-    };
+    let attestation = |road, app| app_evidence(domain, 0, road, app);
     let claim = gov_call(
         "withdrawDelegationRewards(address)",
         &[Token::Uint(operator.into_word().into())],

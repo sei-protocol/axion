@@ -5,7 +5,28 @@ use axion_engine::PreState;
 use axion_state_layout::{balance_key, code_hash_key, code_key, flat, storage_key};
 use revm::state::AccountInfo;
 
-use crate::{FlatState, Layer, MissingCode, Rows, PARALLEL_WRITES};
+use crate::{FlatState, Layer, MissingCode, Rows, Shards, PARALLEL_WRITES};
+
+#[test]
+fn applying_rows_one_at_a_time_matches_a_batch() {
+    let row = || Some((flat::Database::Misc, vec![1]));
+    for based in [false, true] {
+        let mut single = Shards::default();
+        let mut batch = Shards::default();
+        let base_row = if based { row() } else { None };
+        for changes in [
+            vec![(vec![1], None, row()), (vec![2], base_row, None)],
+            vec![(vec![1], row(), None), (vec![2], None, row())],
+        ] {
+            batch.apply(changes.clone(), based);
+            for change in changes {
+                single.apply(vec![change], based);
+            }
+            single.apply(vec![], based);
+            assert_eq!(single, batch);
+        }
+    }
+}
 
 #[test]
 fn a_frozen_state_reads_through_its_layer_until_saved() {

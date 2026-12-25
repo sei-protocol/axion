@@ -5,6 +5,57 @@
 use super::*;
 use axion_storage::history::tests::road;
 
+#[cfg(feature = "sedna")]
+#[test]
+fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
+    use axion_rpc::Chain as _;
+    use axion_sedna::{build_bundles, fee_address, SendParams, Variant};
+
+    let v = Validators::new(3);
+    let mut chain = chain();
+    chain.epochs = v.epochs.clone();
+    chain.next = 1;
+    chain.network.sedna_height = Some(chain.next);
+    let mut cfg = member_config(v.seeds[0], v.dir(0), &v.epochs, v.genesis);
+    cfg.limits.gas_wanted = 96_000;
+    cfg.limits.gas_estimated = 96_000;
+    let node = axion_validator::node::Node::open(cfg).unwrap();
+    chain.validator = Some(node.clone());
+
+    let lanes: Vec<_> = v.seeds.iter().map(axion_p2p::ed25519::public).collect();
+    let params = SendParams {
+        variant: Variant::Mds,
+        nonce: 1,
+        expiry: chain.next + 1,
+        fee_per_byte: 1_000_000_000_000_000,
+        gas_limit: 63_000,
+        bounty: 0,
+        symbol_len: 64,
+        decode_threshold: 3,
+        symbols_per_lane: 1,
+        lanes: &lanes,
+        sigma: [7; 32],
+    };
+    let key = k256::ecdsa::SigningKey::from_slice(&[4; 32]).unwrap();
+    let tx = transfer_with_gas(&key, 0, params.gas_limit);
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let (id, bundles) = build_bundles(&signer, &params, &tx).unwrap();
+    let raw = bundles[0].encode();
+    let payer = fee_address(chain.network.evm.chain_id, &id);
+    let fee = U256::from(params.fee_per_byte) * U256::from(raw.len());
+    chain.state = FlatState::with_account(chain.next - 1, payer, fee, 0, vec![], []).unwrap();
+
+    // The 21k share fits the lane's 24k quota, but the RPC still checks 63k.
+    chain.network.gas_limit = params.gas_limit - 1;
+    let rpc = Rpc::new(chain);
+    let error = Chain::submit_sedna(&rpc, raw.clone()).unwrap_err();
+    assert_eq!(error, "Sedna gas reservation exceeds transaction limit");
+    assert_eq!(node.mempool_counts(), (0, 0));
+    rpc.chain_mut().network.gas_limit = 96_000;
+    assert_eq!(Chain::submit_sedna(&rpc, raw), Ok(id));
+    assert_eq!(node.mempool_counts(), (1, 1));
+}
+
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
     check_decoded_roads(false, false).await;

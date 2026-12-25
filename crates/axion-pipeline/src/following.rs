@@ -797,11 +797,26 @@ async fn bud_proofs_rpc_serves_verifiable_proofs_handles_errors_and_survives_res
     };
     assert_eq!(err.code(), -32602);
 
+    drop(client);
     server.stop().unwrap();
     server.stopped().await;
     drop(rpc);
     drop(bud_recorder);
-    drop(bud_store);
+    // Ensure all server connection tasks have released their Arc<BudStore>
+    // before reopening bud.redb.
+    let mut bud_store = bud_store;
+    for _ in 0..50 {
+        match Arc::try_unwrap(bud_store) {
+            Ok(owned) => {
+                drop(owned);
+                break;
+            }
+            Err(arc) => {
+                bud_store = arc;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
 
     // 7. Restart: reopen bud.redb with head_bud = None and a cold BudCache.
     let reopened = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());

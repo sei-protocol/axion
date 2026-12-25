@@ -20,6 +20,7 @@ use axion_executor::FlatState;
 use axion_giga::autobahn::Alloc;
 use axion_giga::block::{Network, Tip};
 use axion_giga::governance;
+use axion_p2p::follow::Epochs as _;
 use axion_p2p::follow::Genesis;
 use axion_pipeline::app_hash::{AppHashTracker, KEEP};
 use axion_pipeline::chain::Chain;
@@ -118,26 +119,27 @@ async fn run_with_config(
             let start_road = road
                 .checked_add(1)
                 .ok_or_else(|| "state-sync road overflow".to_owned())?;
-            let network_id = chain_cfg.network.evm.chain_id.to_string().into_bytes();
-            let participation = chain_cfg.network.participation().is_some();
-            let (road_rx, qc_rx, prefetch) = axion_pipeline::following::spawn_road_buffer_streams(
-                peers.clone(),
-                seed,
-                network_id,
-                epochs,
-                start_road,
-                participation,
-            );
             let member = validator.is_some();
-            let import_fut = async move {
-                tokio::task::spawn_blocking(move || {
-                    open_chain(&flags, chain_cfg, member).map(|chain| (chain, flags))
-                })
-                .await
-                .map_err(|e| format!("snapshot import task failed: {e}"))?
-            };
-            let ((mut chain, mut flags), buffer) =
-                axion_pipeline::road_buffer::buffer_during_import(
+            let (mut chain, mut flags, buffer) = if epochs.epoch(start_road).is_some() {
+                let network_id = chain_cfg.network.evm.chain_id.to_string().into_bytes();
+                let participation = chain_cfg.network.participation().is_some();
+                let (road_rx, qc_rx, prefetch) =
+                    axion_pipeline::following::spawn_road_buffer_streams(
+                        peers.clone(),
+                        seed,
+                        network_id,
+                        epochs,
+                        start_road,
+                        participation,
+                    );
+                let import_fut = async move {
+                    tokio::task::spawn_blocking(move || {
+                        open_chain(&flags, chain_cfg, member).map(|chain| (chain, flags))
+                    })
+                    .await
+                    .map_err(|e| format!("snapshot import task failed: {e}"))?
+                };
+                let ((chain, flags), buffer) = axion_pipeline::road_buffer::buffer_during_import(
                     start_road,
                     axion_pipeline::road_buffer::RoadBufferConfig::default(),
                     import_fut,
@@ -145,18 +147,30 @@ async fn run_with_config(
                     qc_rx,
                 )
                 .await?;
-            prefetch.abort();
+                prefetch.abort();
+                (chain, flags, Some(buffer))
+            } else {
+                let (chain, flags) = tokio::task::spawn_blocking(move || {
+                    open_chain(&flags, chain_cfg, member).map(|chain| (chain, flags))
+                })
+                .await
+                .map_err(|e| format!("snapshot import task failed: {e}"))??;
+                (chain, flags, None)
+            };
             flags.restore = None;
             flags.app_hash = None;
             let _ = fs::remove_dir_all(&stage_dir);
-            let replayed = axion_pipeline::following::replay_buffered_roads(&mut chain, buffer)?;
-            if replayed > 0 {
-                info!(
-                    replayed,
-                    next_road = chain.next,
-                    checked_road = chain.hashes.checked,
-                    "replayed live roads buffered during snapshot import"
-                );
+            if let Some(buffer) = buffer {
+                let replayed =
+                    axion_pipeline::following::replay_buffered_roads(&mut chain, buffer)?;
+                if replayed > 0 {
+                    info!(
+                        replayed,
+                        next_road = chain.next,
+                        checked_road = chain.hashes.checked,
+                        "replayed live roads buffered during snapshot import"
+                    );
+                }
             }
             let services = start_services(chain, &flags, validator, &peers, seed).await?;
             return run_until_stopped(services, &peers, &seed, Some(&dir)).await;

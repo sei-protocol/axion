@@ -251,34 +251,43 @@ async fn mirror_restore_kill_resume_bad_mirror_and_live_road_follow() {
     let (good_a, good_a_h) = spawn_http_mirror(good_routes.clone()).await;
     let (good_b, good_b_h) = spawn_http_mirror(good_routes).await;
 
-    // Simulate kill-and-resume: pre-seed staging dir with one verified object
-    // plus a truncated `.tmp` leftover from a killed download.
+    // Simulate kill-and-resume: decode the snapshot manifest and pre-seed the
+    // staging dir with the first chunk object (by exact manifest ref, never
+    // directory order) plus a truncated `.tmp` leftover for a second chunk.
     let stage_dir = tempfile::tempdir().unwrap();
     let objects_src = snap_root.path().join("objects");
-    let mut seeded_one = false;
-    for shard in fs::read_dir(&objects_src).unwrap() {
-        let shard = shard.unwrap();
-        let shard_dst = stage_dir.path().join("objects").join(shard.file_name());
-        fs::create_dir_all(&shard_dst).unwrap();
-        for obj in fs::read_dir(shard.path()).unwrap() {
-            let obj = obj.unwrap();
-            if !seeded_one {
-                fs::copy(obj.path(), shard_dst.join(obj.file_name())).unwrap();
-                seeded_one = true;
-            } else {
-                fs::write(
-                    shard_dst.join(format!("{}.tmp", obj.file_name().to_string_lossy())),
-                    b"truncated-crash-leftover",
-                )
-                .unwrap();
-                break;
-            }
-        }
-        if seeded_one {
-            break;
-        }
+    let manifest_hex = fs::read_to_string(snap_dir.join("manifest.id"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let manifest_bytes =
+        fs::read(objects_src.join(&manifest_hex[..2]).join(&manifest_hex)).unwrap();
+    let manifest_raw = axion_state_sync::decode_manifest(&manifest_bytes[..]).unwrap();
+    let manifest = axion_state_sync::Manifest::parse(&manifest_raw).unwrap();
+    let chunk_ids: Vec<_> = manifest.iter_refs().map(|(_, _, c)| c.id).collect();
+    assert!(
+        !chunk_ids.is_empty(),
+        "expected at least one chunk in snapshot manifest"
+    );
+    let first_chunk_hex = hex::encode(chunk_ids[0]);
+    let first_shard = &first_chunk_hex[..2];
+    let first_dst_dir = stage_dir.path().join("objects").join(first_shard);
+    fs::create_dir_all(&first_dst_dir).unwrap();
+    fs::copy(
+        objects_src.join(first_shard).join(&first_chunk_hex),
+        first_dst_dir.join(&first_chunk_hex),
+    )
+    .unwrap();
+    if let Some(&second) = chunk_ids.get(1) {
+        let second_hex = hex::encode(second);
+        let second_dst_dir = stage_dir.path().join("objects").join(&second_hex[..2]);
+        fs::create_dir_all(&second_dst_dir).unwrap();
+        fs::write(
+            second_dst_dir.join(format!("{second_hex}.tmp")),
+            b"truncated-crash-leftover",
+        )
+        .unwrap();
     }
-    assert!(seeded_one, "expected at least one object in snapshot");
 
     let anchor = TrustAnchor::EpochRegistry {
         epochs: source.epochs.snapshot_epochs(),
@@ -298,7 +307,10 @@ async fn mirror_restore_kill_resume_bad_mirror_and_live_road_follow() {
     )
     .await
     .unwrap();
-    assert!(report.chunks_reused >= 1, "expected resumed chunk reuse");
+    assert_eq!(
+        report.chunks_reused, 1,
+        "expected exact resumed chunk reuse"
+    );
     assert!(
         report.chunks_downloaded >= 1 || report.chunks_total == report.chunks_reused,
         "expected remaining chunks downloaded"

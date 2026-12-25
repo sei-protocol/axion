@@ -809,11 +809,28 @@ pub async fn follow_peers(
     unreachable!("peers is not empty")
 }
 
-struct AbortOnDrop(Vec<JoinHandle<()>>);
+struct AbortOnDrop(Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>);
+
+impl AbortOnDrop {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Vec::new())))
+    }
+
+    fn push(&self, handle: JoinHandle<()>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        for handle in &self.0 {
+        let mut handles = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in handles.drain(..) {
             handle.abort();
         }
     }
@@ -840,13 +857,16 @@ pub fn spawn_road_buffer_streams(
     let (road_tx, road_rx) = mpsc::channel(DECODED_AHEAD);
     let (qc_tx, qc_rx) = mpsc::channel(QUEUED_APP_QCS);
     let task = tokio::spawn(async move {
-        let mut children = AbortOnDrop(Vec::new());
-        let epoch = epochs.epoch(start_road).map(|e| e.index).unwrap_or(0);
+        let children = AbortOnDrop::new();
+        let Some(epoch) = epochs.epoch(start_road).map(|e| e.index) else {
+            return;
+        };
         let mut connected = None;
         for peer in &peers {
             match connect(peer, &seed, &network_id, epoch).await {
                 Ok((mux, run)) => {
-                    connected = Some((peer.address.clone(), mux, run));
+                    children.push(run);
+                    connected = Some((peer.address.clone(), mux));
                     break;
                 }
                 Err(e) => {
@@ -854,29 +874,39 @@ pub fn spawn_road_buffer_streams(
                 }
             }
         }
-        let Some((primary_addr, mux, run)) = connected else {
+        let Some((primary_addr, mux)) = connected else {
             return;
         };
-        children.0.push(run);
 
         let mut dials = JoinSet::new();
         for other in peers.iter().filter(|p| p.address != primary_addr) {
             let (other, seed, network_id) = (other.clone(), seed, network_id.clone());
-            dials.spawn(async move { connect(&other, &seed, &network_id, epoch).await });
+            let handles = Arc::clone(&children.0);
+            dials.spawn(async move {
+                let (mux, run) = connect(&other, &seed, &network_id, epoch).await?;
+                handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(run);
+                Ok::<_, std::io::Error>(mux)
+            });
         }
-        let (others, other_runs): (Vec<_>, Vec<_>) =
-            dials.join_all().await.into_iter().flatten().unzip();
-        children.0.extend(other_runs);
+        let mut others = Vec::new();
+        while let Some(res) = dials.join_next().await {
+            if let Ok(Ok(other_mux)) = res {
+                others.push(other_mux);
+            }
+        }
 
         let (raw_qc_tx, mut raw_qc_rx) =
             mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
-        children.0.push(tokio::spawn(read_certificates(
+        children.push(tokio::spawn(read_certificates(
             mux.clone(),
             epochs.clone(),
             start_road,
             raw_qc_tx,
         )));
-        children.0.push(tokio::spawn(async move {
+        children.push(tokio::spawn(async move {
             while let Some(item) = raw_qc_rx.recv().await {
                 let mapped = item.map(|(road, app_hash, qc)| crate::road_buffer::BufferedAppQc {
                     road,
@@ -910,8 +940,12 @@ pub fn spawn_road_buffer_streams(
     (road_rx, qc_rx, task)
 }
 
-/// Replays the contiguous prefix of buffered roads (`S + 1..`) and applies any
+/// Replays the contiguous prefix of buffered roads (`S + 1..`) and interleaves
 /// buffered `AppQc`s onto `chain` right after snapshot import finishes.
+///
+/// Stops before exceeding the tracker's `KEEP / 2` unchecked-road window (or
+/// before a Sedna-active road in `sedna` builds) so the live follower can
+/// continue from `chain.next`.
 ///
 /// Returns the number of buffered roads executed and applied.
 pub fn replay_buffered_roads(
@@ -928,9 +962,18 @@ pub fn replay_buffered_roads(
     let has_production = chain.network.production_window().is_some();
     let has_participation = chain.network.participation().is_some();
     let (roads, app_qcs) = buffer.into_parts();
+    let mut pending_qcs: std::collections::BTreeMap<u64, crate::road_buffer::BufferedAppQc> =
+        app_qcs.into_iter().map(|c| (c.road, c)).collect();
     let mut replayed = 0usize;
     for mut road in roads {
         let height = road.road.header.index.unwrap_or(chain.next);
+        #[cfg(feature = "sedna")]
+        if chain.network.sedna_active(height) {
+            break;
+        }
+        if chain.awaits_app_qc() {
+            break;
+        }
         let verified_qc = (chain.state_sync.is_some() || chain.snapshots.is_some())
             .then(|| (road.qc.clone(), road.blocks.clone()));
         let producers = if has_production {
@@ -959,6 +1002,11 @@ pub fn replay_buffered_roads(
         let (sealed, _) = chain.hash_and_execute_next(chain.execute_road(decoded), None);
         chain.apply_road(sealed).map_err(|h| format!("{h:?}"))?;
         chain.hand_off().map_err(|h| format!("{h:?}"))?;
+        if let Some((recorder, record, keep_from)) = chain.head_record() {
+            recorder
+                .push(record, keep_from)
+                .map_err(|e| format!("recording road {height}: {e}"))?;
+        }
         if let Some((qc, blocks)) = verified_qc {
             if let Some(s) = &mut chain.snapshots {
                 s.verified(height, qc.clone(), blocks);
@@ -967,14 +1015,28 @@ pub fn replay_buffered_roads(
                 s.verified(height, qc, vec![]);
             }
         }
+        while let Some(entry) = pending_qcs.first_entry() {
+            if *entry.key() > height {
+                break;
+            }
+            let cert = entry.remove();
+            if cert.road > chain.hashes.checked {
+                chain
+                    .receive_qc(cert.road, cert.app_hash, &cert.qc)
+                    .map_err(|h| format!("{h:?}"))?;
+            }
+        }
+        chain.settle().map_err(|h| format!("{h:?}"))?;
         chain.finish_save(false).map_err(|h| format!("{h:?}"))?;
-        if chain.save_due() {
+        if chain.snapshot_due() {
+            chain.start_snapshot_save();
+        } else if chain.save_due() {
             chain.start_save();
         }
         replayed += 1;
     }
-    for cert in app_qcs {
-        if cert.road > chain.hashes.checked {
+    for (_, cert) in pending_qcs {
+        if cert.road > chain.hashes.checked && cert.road < chain.next {
             chain
                 .receive_qc(cert.road, cert.app_hash, &cert.qc)
                 .map_err(|h| format!("{h:?}"))?;

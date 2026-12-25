@@ -20,6 +20,11 @@ const SLOT_DEPOSIT_QUEUE: u64 = 7;
 const SLOT_VOTERS: u64 = 9;
 const SLOT_TALLIES: u64 = 10;
 const SLOT_TALLY_DEDUCTIONS: u64 = 11;
+const SLOT_ELECTORATE_IDS: u64 = 12;
+const SLOT_ELECTORATES: u64 = 13;
+
+pub const MAX_ELECTORATE: u64 = 100;
+pub const MAX_HELD_ELECTORATES: u64 = 64;
 
 pub const STATUS_DEPOSIT_PERIOD: i32 = 1;
 pub const STATUS_VOTING_PERIOD: i32 = 2;
@@ -53,12 +58,39 @@ pub struct WeightedVote {
     pub weight: u64,
 }
 
-/// A tally in progress: dec-scaled results by option, and the power counted.
+/// A tally in progress: dec-scaled results by option, the power counted, and
+/// the held electorate id chosen when counting began.
 #[derive(Debug, Clone, Default)]
 pub struct Tally {
     pub results: [U256; 4],
     pub power: U256,
     pub counting: bool,
+    pub electorate: u64,
+}
+
+/// One validator's bonded stake at electorate capture time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElectorateValidator {
+    pub operator: Address,
+    pub tokens: U256,
+    pub shares: U256,
+}
+
+/// A captured or live electorate snapshot used to weigh votes.
+#[derive(Debug, Clone, Default)]
+pub struct ElectorateSnapshot {
+    pub id: u64,
+    pub validators: Vec<ElectorateValidator>,
+}
+
+impl ElectorateSnapshot {
+    pub fn find(&self, op: Address) -> Option<&ElectorateValidator> {
+        self.validators.iter().find(|v| v.operator == op)
+    }
+
+    pub fn total_tokens(&self) -> U256 {
+        self.validators.iter().map(|v| v.tokens).sum()
+    }
 }
 
 impl Tally {
@@ -101,6 +133,21 @@ fn tally_base(id: u64) -> U256 {
 
 fn deduction_slot(id: u64, validator: Address) -> U256 {
     map_address(map_u64(slot(SLOT_TALLY_DEDUCTIONS), id), validator)
+}
+
+fn electorate_base(k: u64) -> U256 {
+    map_u64(slot(SLOT_ELECTORATES), k)
+}
+
+fn electorate_validator_base(k: u64, op: Address) -> U256 {
+    map_address(offset(electorate_base(k), 2), op)
+}
+
+fn frozen_shares_slot(k: u64, delegator: Address, validator: Address) -> U256 {
+    map_address(
+        map_address(offset(electorate_base(k), 6), delegator),
+        validator,
+    )
 }
 
 impl<'s> GovStore<'s> {
@@ -288,7 +335,8 @@ impl<'s> GovStore<'s> {
         Tally {
             results: [0, 1, 2, 3].map(|n| self.s.u256(offset(base, n))),
             power: self.s.u256(offset(base, 4)),
-            counting: self.tally_counting(id),
+            counting: self.s.bool(offset(base, 5), 0),
+            electorate: self.s.u64(offset(base, 5), 1),
         }
     }
 
@@ -299,6 +347,7 @@ impl<'s> GovStore<'s> {
         }
         self.s.set_u256(offset(base, 4), t.power);
         self.s.set_bool(offset(base, 5), 0, t.counting);
+        self.s.set_u64(offset(base, 5), 1, t.electorate);
     }
 
     pub fn tally_counting(&mut self, id: u64) -> bool {
@@ -311,6 +360,160 @@ impl<'s> GovStore<'s> {
 
     pub fn set_deduction(&mut self, id: u64, validator: Address, shares: U256) {
         self.s.set_u256(deduction_slot(id, validator), shares);
+    }
+
+    /// Inclusive `(first, last)` range of currently held electorates. Empty when `first > last`.
+    pub fn held_electorates(&mut self) -> (u64, u64) {
+        let captured = self.s.u64(slot(SLOT_ELECTORATE_IDS), 0);
+        let released = self.s.u64(slot(SLOT_ELECTORATE_IDS), 8);
+        (released.saturating_add(1), captured)
+    }
+
+    pub fn set_released_electorates(&mut self, id: u64) {
+        self.s.set_u64(slot(SLOT_ELECTORATE_IDS), 8, id);
+    }
+
+    pub fn electorate_until(&mut self, k: u64) -> u64 {
+        self.s.u64(electorate_base(k), 0)
+    }
+
+    pub fn set_electorate_until(&mut self, k: u64, until: u64) {
+        self.s.set_u64(electorate_base(k), 0, until);
+    }
+
+    pub fn capture_electorate(&mut self, snap: &ElectorateSnapshot) -> Result<u64, String> {
+        let captured = self.s.u64(slot(SLOT_ELECTORATE_IDS), 0);
+        if captured == u64::MAX {
+            return Err("every electorate id has been assigned".into());
+        }
+        let id = captured + 1;
+        let base = electorate_base(id);
+        let ops_slot = offset(base, 1);
+        let data = array_data(ops_slot);
+        let n = snap.validators.len() as u64;
+        self.s.set_u256(ops_slot, U256::from(n));
+        for (i, v) in snap.validators.iter().enumerate() {
+            self.s.set_address_at(offset(data, i as u64), 0, v.operator);
+            let vbase = electorate_validator_base(id, v.operator);
+            self.s.set_u256(offset(vbase, 0), v.tokens);
+            self.s.set_u256(offset(vbase, 1), v.shares);
+        }
+        self.s.set_u64(slot(SLOT_ELECTORATE_IDS), 0, id);
+        Ok(id)
+    }
+
+    pub fn electorate_operators(&mut self, k: u64) -> Result<Vec<Address>, String> {
+        let ops_slot = offset(electorate_base(k), 1);
+        let n = self.s.u256(ops_slot);
+        if n > U256::from(MAX_ELECTORATE) {
+            return Err(format!("electorate {k} has {n} validators"));
+        }
+        let n = n.to::<u64>();
+        let data = array_data(ops_slot);
+        let mut ops = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            ops.push(self.s.address_at(offset(data, i), 0));
+        }
+        Ok(ops)
+    }
+
+    pub fn electorate(&mut self, k: u64) -> Result<ElectorateSnapshot, String> {
+        let (first, last) = self.held_electorates();
+        if k < first || k > last {
+            return Err(format!("electorate {k} is not held"));
+        }
+        let ops = self.electorate_operators(k)?;
+        let mut validators = Vec::with_capacity(ops.len());
+        for op in ops {
+            let vbase = electorate_validator_base(k, op);
+            let tokens = self.s.u256(offset(vbase, 0));
+            let shares = self.s.u256(offset(vbase, 1));
+            if !shares.is_zero() {
+                validators.push(ElectorateValidator {
+                    operator: op,
+                    tokens,
+                    shares,
+                });
+            }
+        }
+        Ok(ElectorateSnapshot { id: k, validators })
+    }
+
+    pub fn in_electorate(&mut self, k: u64, op: Address) -> bool {
+        let vbase = electorate_validator_base(k, op);
+        !self.s.u256(offset(vbase, 1)).is_zero()
+    }
+
+    pub fn clear_electorate(&mut self, k: u64, operators: &[Address]) {
+        self.set_electorate_until(k, 0);
+        let ops_slot = offset(electorate_base(k), 1);
+        let data = array_data(ops_slot);
+        for (i, &op) in operators.iter().enumerate() {
+            self.s.set_u256(offset(data, i as u64), U256::ZERO);
+            let vbase = electorate_validator_base(k, op);
+            self.s.set_u256(offset(vbase, 0), U256::ZERO);
+            self.s.set_u256(offset(vbase, 1), U256::ZERO);
+        }
+        self.s.set_u256(ops_slot, U256::ZERO);
+    }
+
+    pub fn frozen_delegators(k: u64) -> Set {
+        Set {
+            base: offset(electorate_base(k), 3),
+        }
+    }
+
+    pub fn frozen_validators(k: u64, delegator: Address) -> Set {
+        Set {
+            base: map_address(offset(electorate_base(k), 5), delegator),
+        }
+    }
+
+    pub fn frozen_shares(&mut self, k: u64, delegator: Address, validator: Address) -> U256 {
+        self.s.u256(frozen_shares_slot(k, delegator, validator))
+    }
+
+    pub fn set_frozen_shares(
+        &mut self,
+        k: u64,
+        delegator: Address,
+        validator: Address,
+        shares: U256,
+    ) {
+        self.s
+            .set_u256(frozen_shares_slot(k, delegator, validator), shares);
+    }
+
+    /// Oldest held electorate whose `until == 0` or `until >= end`.
+    pub fn electorate_through(&mut self, end: u64) -> Option<u64> {
+        let (first, last) = self.held_electorates();
+        let mut k = first;
+        while k <= last && k - first < MAX_HELD_ELECTORATES {
+            let until = self.electorate_until(k);
+            if until == 0 || until >= end {
+                return Some(k);
+            }
+            k += 1;
+        }
+        None
+    }
+
+    /// Oldest held electorate if no queued voting proposal can still need it.
+    pub fn releasable_electorate(&mut self, now: u64) -> Option<u64> {
+        let (first, last) = self.held_electorates();
+        if first > last {
+            return None;
+        }
+        let mut until = self.electorate_until(first);
+        if until == 0 {
+            until = now;
+        }
+        if let Some((_, head_end)) = VOTING_QUEUE.head(self) {
+            if head_end <= until {
+                return None;
+            }
+        }
+        Some(first)
     }
 }
 
@@ -342,13 +545,19 @@ impl Queue {
         self.0.pop_min(&mut g.s);
     }
 
-    /// The head's id and end time, if it ends by `now`.
-    pub fn due(self, g: &mut GovStore<'_>, now: u64) -> Option<(u64, u64)> {
+    /// The head's id and end time, if the queue is non-empty.
+    pub fn head(self, g: &mut GovStore<'_>) -> Option<(u64, u64)> {
         if self.len(g) == 0 {
             return None;
         }
         let key = self.0.at(&mut g.s, 0);
         let end = u64::from_be_bytes(key[16..24].try_into().expect("8 bytes"));
-        (end <= now).then(|| (member_u64(key), end))
+        Some((member_u64(key), end))
+    }
+
+    /// The head's id and end time, if it ends by `now`.
+    pub fn due(self, g: &mut GovStore<'_>, now: u64) -> Option<(u64, u64)> {
+        let (id, end) = self.head(g)?;
+        (end <= now).then_some((id, end))
     }
 }

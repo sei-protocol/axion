@@ -744,3 +744,126 @@ fn a_proposal_is_submitted_at_the_block_nanoseconds() {
     let prop = chain.proposal(1).unwrap();
     assert_eq!(prop.submit_time, T0 * 1_000_000_000 + 123_456_789);
 }
+
+#[test]
+fn staking_electorate_falls_back_before_first_bonded_set() {
+    let mut state = MemState::default();
+    let e =
+        Electorate::new([(voter(0), U256::from(100)), (voter(1), U256::from(200))]).with_staking();
+    // Staking has not bonded a set yet, so bonded_validators falls back to
+    // the fixed genesis voters and may_change is true.
+    let vals = e.bonded_validators(&mut state).unwrap();
+    assert_eq!(vals.len(), 2);
+    assert_eq!(vals[0].operator, voter(0));
+    assert_eq!(vals[0].tokens, U256::from(100));
+    assert_eq!(vals[0].shares, U256::from(100));
+    assert_eq!(vals[1].operator, voter(1));
+    assert_eq!(vals[1].tokens, U256::from(200));
+    assert_eq!(vals[1].shares, U256::from(200));
+    assert!(e.may_change(false, &mut state));
+    assert!(e.may_change(true, &mut state));
+    // Non-staking electorate never changes.
+    let fixed = Electorate::new([(voter(0), U256::from(100))]);
+    assert!(!fixed.may_change(true, &mut state));
+}
+
+#[test]
+fn held_electorate_storage_and_delegation_freezing() {
+    let mut state = MemState::default();
+    let v0 = voter(0);
+    let del = voter(9);
+    let fifty = U256::from(50) * U256::from(E18);
+    let snap_in = store::ElectorateSnapshot {
+        id: 0,
+        validators: vec![store::ElectorateValidator {
+            operator: v0,
+            tokens: fifty,
+            shares: fifty,
+        }],
+    };
+    let k = {
+        let mut g = GovStore::new(&mut state);
+        let k = g.capture_electorate(&snap_in).unwrap();
+        assert_eq!(k, 1);
+        assert_eq!(g.held_electorates(), (1, 1));
+        assert_eq!(g.electorate_until(k), 0);
+        g.set_electorate_until(k, 999);
+        assert_eq!(g.electorate_until(k), 999);
+        k
+    };
+    // Freezing records pre-change shares once per (electorate, delegator, validator).
+    freeze_delegation(&mut state, del, v0);
+    freeze_delegation(&mut state, del, v0);
+    let mut g = GovStore::new(&mut state);
+    assert_eq!(g.frozen_shares(k, del, v0), U256::ZERO);
+    assert_eq!(GovStore::frozen_validators(k, del).len(&mut g.s), 1);
+    assert_eq!(GovStore::frozen_delegators(k).len(&mut g.s), 1);
+
+    // Tally slot +5 packs counting and electorate id together.
+    let t = store::Tally {
+        counting: true,
+        electorate: k,
+        ..Default::default()
+    };
+    g.set_tally(7, &t);
+    let got = g.tally(7);
+    assert!(got.counting);
+    assert_eq!(got.electorate, k);
+}
+
+#[test]
+fn live_tally_uses_stored_partial_tally_and_held_electorate() {
+    let mut state = MemState::default();
+    let v0 = voter(0);
+    let v1 = voter(1);
+    let one = U256::from(E18);
+    let snap_in = store::ElectorateSnapshot {
+        id: 0,
+        validators: vec![
+            store::ElectorateValidator {
+                operator: v0,
+                tokens: U256::from(30) * one,
+                shares: U256::from(30) * one,
+            },
+            store::ElectorateValidator {
+                operator: v1,
+                tokens: U256::from(45) * one,
+                shares: U256::from(45) * one,
+            },
+        ],
+    };
+    let mut g = GovStore::new(&mut state);
+    let k = g.capture_electorate(&snap_in).unwrap();
+    // Simulate mid-count state: a delegator with 25 shares in v1 already
+    // voted No and was removed from votersByProposal.
+    let mut partial = store::Tally::default();
+    partial.results[2] = U256::from(25) * one * one; // No (1e18-scaled)
+    partial.power = partial.results[2];
+    partial.counting = true;
+    partial.electorate = k;
+    g.set_tally(1, &partial);
+    g.set_deduction(1, v1, U256::from(25) * one);
+    // Validators v0 (No) and v1 (Yes) still have votes stored.
+    g.set_vote(
+        1,
+        v0,
+        &[store::WeightedVote {
+            option: 3,
+            weight: E18,
+        }],
+    );
+    g.set_vote(
+        1,
+        v1,
+        &[store::WeightedVote {
+            option: OPTION_YES,
+            weight: E18,
+        }],
+    );
+
+    let e = Electorate::new([]);
+    let out = tally::live(&e, &mut g, 1, 1000).unwrap();
+    // v1 gets remaining 20 Yes; v0 gets 30 No + 25 partial No = 55 No.
+    assert_eq!(out.results[0], U256::from(20) * one * one);
+    assert_eq!(out.results[2], U256::from(55) * one * one);
+}

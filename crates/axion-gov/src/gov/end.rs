@@ -1,10 +1,12 @@
-//! gov's end block: dropping proposals whose deposit period ended, and
-//! tallying those whose voting period did, within a per-block budget.
+//! gov's end block: dropping proposals whose deposit period ended, holding and
+//! releasing electorates, and tallying proposals whose voting period ended,
+//! within a per-block budget.
 
 use alloy_primitives::{Address, U256};
 
 use super::store::{
-    GovStore, Queue, DEPOSIT_QUEUE, STATUS_FAILED, STATUS_PASSED, STATUS_REJECTED, VOTING_QUEUE,
+    GovStore, Queue, DEPOSIT_QUEUE, MAX_HELD_ELECTORATES, STATUS_FAILED, STATUS_PASSED,
+    STATUS_REJECTED, VOTING_QUEUE,
 };
 use super::{content, escrow, tally, Electorate};
 use crate::solstorage::member_address;
@@ -43,29 +45,37 @@ pub fn end_block(
     number: u64,
     now: u64,
 ) -> Vec<Failure> {
-    end_block_with_protocol(electorate, g, number, now, 0, 0)
+    end_block_with_protocol(electorate, g, number, now, false, 0, 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn end_block_with_protocol(
     electorate: &Electorate,
     g: &mut GovStore<'_>,
     number: u64,
     now: u64,
+    closing_epoch: bool,
     current_epoch: u64,
     active_version: u64,
 ) -> Vec<Failure> {
     let mut failures = Vec::new();
+    let mut drop_budget = BUDGET;
     drain(
         g,
         DEPOSIT_QUEUE,
         now,
+        &mut drop_budget,
         &mut failures,
         &mut |g, id, end, budget, _| drop_proposal(g, id, end, budget),
     );
+    let mut budget = BUDGET;
+    hold_electorate(electorate, g, now, &mut budget, &mut failures);
+    release_electorates(g, now, &mut budget, &mut failures);
     drain(
         g,
         VOTING_QUEUE,
         now,
+        &mut budget,
         &mut failures,
         &mut |g, id, end, budget, failures| {
             end_voting(
@@ -82,7 +92,113 @@ pub fn end_block_with_protocol(
             )
         },
     );
+    close_electorate(electorate, g, now, closing_epoch);
     failures
+}
+
+fn hold_electorate(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+    now: u64,
+    budget: &mut u64,
+    failures: &mut Vec<Failure>,
+) {
+    if VOTING_QUEUE.due(g, now).is_none() {
+        return;
+    }
+    let (first, last) = g.held_electorates();
+    if first <= last && g.electorate_until(last) == 0 {
+        return;
+    }
+    if first <= last && last - first + 1 >= MAX_HELD_ELECTORATES {
+        failures.push(degraded(format!(
+            "electorate not held: {} already held",
+            last - first + 1
+        )));
+        return;
+    }
+    let snap = match tally::current_electorate(electorate, g) {
+        Ok(s) => s,
+        Err(error) => {
+            failures.push(degraded(format!("electorate not held: {error}")));
+            return;
+        }
+    };
+    if !take(budget, 1 + snap.validators.len() as u64) {
+        return;
+    }
+    let snap_state = g.state().snapshot();
+    if let Err(error) = g.capture_electorate(&snap) {
+        g.state().revert_to(snap_state);
+        failures.push(degraded(format!("electorate not held: {error}")));
+    }
+}
+
+fn release_electorates(
+    g: &mut GovStore<'_>,
+    now: u64,
+    budget: &mut u64,
+    failures: &mut Vec<Failure>,
+) {
+    while let Some(k) = g.releasable_electorate(now) {
+        let snap = g.state().snapshot();
+        match release_electorate(g, k, budget) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                g.state().revert_to(snap);
+                failures.push(degraded(format!("electorate {k} left in storage: {error}")));
+                g.set_released_electorates(k);
+                if !take(budget, FAIL_COST) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn release_electorate(g: &mut GovStore<'_>, k: u64, budget: &mut u64) -> Result<bool, String> {
+    let ops = g.electorate_operators(k)?;
+    let delegators = GovStore::frozen_delegators(k);
+    let mut n = delegators.len(&mut g.s);
+    while n > 0 {
+        let member = delegators.at(&mut g.s, n - 1);
+        let delegator = member_address(member);
+        let vals = GovStore::frozen_validators(k, delegator);
+        let vn = vals.len(&mut g.s);
+        if vn > ops.len() as u64 {
+            return Err(format!("invalid stored frozen count {vn} for {delegator}"));
+        }
+        if !take(budget, 1 + vn) {
+            return Ok(false);
+        }
+        let mut i = vn;
+        while i > 0 {
+            let vmember = vals.at(&mut g.s, i - 1);
+            let validator = member_address(vmember);
+            g.set_frozen_shares(k, delegator, validator, U256::ZERO);
+            vals.remove(&mut g.s, vmember);
+            i -= 1;
+        }
+        delegators.remove(&mut g.s, member);
+        n -= 1;
+    }
+    if !take(budget, 1 + ops.len() as u64) {
+        return Ok(false);
+    }
+    g.clear_electorate(k, &ops);
+    g.set_released_electorates(k);
+    Ok(true)
+}
+
+fn close_electorate(electorate: &Electorate, g: &mut GovStore<'_>, now: u64, closing_epoch: bool) {
+    if !electorate.may_change(closing_epoch, g.state()) {
+        return;
+    }
+    let (first, last) = g.held_electorates();
+    if first <= last && g.electorate_until(last) == 0 {
+        g.set_electorate_until(last, now);
+    }
 }
 
 type Step<'a> = dyn FnMut(&mut GovStore<'_>, u64, u64, &mut u64, &mut Vec<Failure>) -> Result<bool, String>
@@ -92,6 +208,7 @@ fn drain(
     g: &mut GovStore<'_>,
     q: Queue,
     now: u64,
+    budget: &mut u64,
     failures: &mut Vec<Failure>,
     step: &mut Step<'_>,
 ) {
@@ -101,10 +218,9 @@ fn drain(
             "queue holds more entries than proposals exist: {len} entries"
         )));
     }
-    let mut budget = BUDGET;
     while let Some((id, end)) = q.due(g, now) {
         let snap = g.state().snapshot();
-        let mut result = step(g, id, end, &mut budget, failures);
+        let mut result = step(g, id, end, budget, failures);
         match result {
             Ok(false) => return,
             Ok(true) if q.due(g, now) == Some((id, end)) => {
@@ -116,7 +232,7 @@ fn drain(
         g.state().revert_to(snap);
         failures.push(degraded(format!("proposal {id}: {error}")));
         fail_in_place(g, q, id, failures);
-        if !take(&mut budget, FAIL_COST) {
+        if !take(budget, FAIL_COST) {
             return;
         }
     }
@@ -179,15 +295,18 @@ fn end_voting(
         VOTING_QUEUE.remove(g, id, end);
         return Ok(true);
     };
-    if !tally::count_votes(electorate, g, id, budget)? {
+    let Some(snap) = tally::begin_count(g, id, end, budget)? else {
+        return Ok(false);
+    };
+    if !tally::count_votes(electorate, g, id, &snap, budget)? {
         return Ok(false);
     }
-    let cost = electorate.validators.len() as u64 + base_cost(g, id)?;
+    let cost = snap.validators.len() as u64 + base_cost(g, id)?;
     if !take(budget, cost) {
         return Ok(false);
     }
     let params = g.params();
-    let outcome = tally::finish(electorate, g, id, &prop, &params)?;
+    let outcome = tally::finish(&snap, g, id, &prop, &params)?;
     VOTING_QUEUE.remove(g, id, end);
     if !prop.is_expedited || outcome.passes {
         settle_deposits(g, id, outcome.burn_deposits)?;

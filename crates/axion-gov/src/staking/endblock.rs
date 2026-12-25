@@ -38,19 +38,20 @@ const ERR_REDELEGATION_COUNTED: &str = "redelegation entry was not counted";
 /// unbonding and redelegation entries whose time has come, and returns what
 /// failed. Before staking's params are written it does nothing.
 pub fn end_block(state: &mut dyn NativeState, block: Block) -> Vec<String> {
-    end_block_with_distribution(state, block, false).expect("no staking hooks installed")
+    end_block_with_hooks(state, block, false, false).expect("no staking hooks installed")
 }
 
 /// Preserve any hook failure even if the staking operation itself is dropped.
-pub(crate) fn end_block_with_distribution(
+pub(crate) fn end_block_with_hooks(
     state: &mut dyn NativeState,
     block: Block,
     distribution: bool,
+    gov: bool,
 ) -> Result<Vec<String>, String> {
     if !params::has_staking(state) {
         return Ok(Vec::new());
     }
-    let mut st = StakingStore::with_distribution(state, distribution);
+    let mut st = StakingStore::with_hooks(state, distribution, gov);
     let mut failures = Vec::new();
     if let Some(epoch) = block.closing_epoch {
         close_epoch(block, &mut st, epoch, &mut failures);

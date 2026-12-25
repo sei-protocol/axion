@@ -1,9 +1,12 @@
-//! Counting votes, as sei-chain's gov tallies them over a genesis electorate.
+//! Counting votes, matching sei-chain's gov tally over held or live electorates.
+
+use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, U256, U512};
 
 use super::store::{
-    GovStore, Proposal, Tally, WeightedVote, OPTION_ABSTAIN, OPTION_NO_WITH_VETO, OPTION_YES,
+    ElectorateSnapshot, GovStore, Proposal, Tally, WeightedVote, MAX_ELECTORATE, OPTION_ABSTAIN,
+    OPTION_NO_WITH_VETO, OPTION_YES,
 };
 use super::{Electorate, DEC_ONE};
 use crate::params::Gov;
@@ -49,9 +52,10 @@ pub fn quo_dec(a: U256, b: U256) -> U256 {
     narrow(round_dec(wide(a) * one * one / wide(b)))
 }
 
-/// Each validator's power is its weight, with no delegations to deduct.
-fn voting_power(shares: U256, weight: U256) -> U256 {
-    quo_dec(mul_dec_raw(shares, weight), weight)
+/// `(shares * tokens) / total_shares` in dec-scaled units, matching sei-chain's
+/// `votingPower(shares, tokens, totalShares)`.
+fn voting_power(shares: U256, tokens: U256, total_shares: U256) -> U256 {
+    quo_dec(mul_dec_raw(shares, tokens), total_shares)
 }
 
 fn mul_dec_raw(a: U256, b: U256) -> U256 {
@@ -66,28 +70,164 @@ fn add(t: &mut Tally, vote: &[WeightedVote], power: U256) {
     t.power += power;
 }
 
+/// Reads the live electorate from `electorate`, enforcing `MAX_ELECTORATE`.
+pub fn current_electorate(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+) -> Result<ElectorateSnapshot, String> {
+    let validators = electorate.bonded_validators(g.state())?;
+    if validators.len() as u64 > MAX_ELECTORATE {
+        return Err(format!(
+            "electorate has {} validators, max {MAX_ELECTORATE}",
+            validators.len()
+        ));
+    }
+    Ok(ElectorateSnapshot { id: 0, validators })
+}
+
+/// Begins (or resumes) counting for proposal `id`, selecting the oldest held
+/// electorate that holds through `end`. Returns `Ok(None)` when the budget
+/// cannot cover `1 + validators`.
+pub fn begin_count(
+    g: &mut GovStore<'_>,
+    id: u64,
+    end: u64,
+    budget: &mut u64,
+) -> Result<Option<ElectorateSnapshot>, String> {
+    let mut t = g.tally(id);
+    if t.counting {
+        return Ok(Some(g.electorate(t.electorate)?));
+    }
+    let k = g
+        .electorate_through(end)
+        .ok_or_else(|| "no held electorate covers proposal".to_string())?;
+    let snap = g.electorate(k)?;
+    if !super::end::take(budget, 1 + snap.validators.len() as u64) {
+        return Ok(None);
+    }
+    t.counting = true;
+    t.electorate = k;
+    g.set_tally(id, &t);
+    Ok(Some(snap))
+}
+
+/// Returns `voter`'s delegations as of `snap`, matching sei-chain's
+/// `voterDelegations` storage-read order and gas metering.
+fn voter_delegations(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+    snap: &ElectorateSnapshot,
+    voter: Address,
+) -> Vec<(Address, U256)> {
+    let mut out = Vec::new();
+    let mut is_frozen = std::collections::BTreeSet::new();
+    let frozen = GovStore::frozen_validators(snap.id, voter);
+    let n = frozen.len(&mut g.s);
+    let mut i = 0;
+    while i < n && !g.state().failed() {
+        let op = member_address(frozen.at(&mut g.s, i));
+        is_frozen.insert(op);
+        let shares = g.frozen_shares(snap.id, voter, op);
+        if snap.find(op).is_some() && !shares.is_zero() {
+            out.push((op, shares));
+        }
+        i += 1;
+    }
+    if electorate.delegation_count(g.state(), voter) <= snap.validators.len() as u64 {
+        for (op, shares) in electorate.delegations(g.state(), voter) {
+            if !is_frozen.contains(&op) && snap.find(op).is_some() && !shares.is_zero() {
+                out.push((op, shares));
+            }
+        }
+        return out;
+    }
+    for v in &snap.validators {
+        if g.state().failed() {
+            break;
+        }
+        if !is_frozen.contains(&v.operator) {
+            let shares = electorate.delegation(g.state(), voter, v.operator);
+            if !shares.is_zero() {
+                out.push((v.operator, shares));
+            }
+        }
+    }
+    out
+}
+
+fn voter_cost(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+    snap: &ElectorateSnapshot,
+    voter: Address,
+) -> u64 {
+    let frozen = if snap.id != 0 {
+        GovStore::frozen_validators(snap.id, voter).len(&mut g.s)
+    } else {
+        0
+    };
+    let live = electorate
+        .delegation_count(g.state(), voter)
+        .min(snap.validators.len() as u64);
+    1 + frozen + live
+}
+
+fn credit_voter(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+    snap: &ElectorateSnapshot,
+    voter: Address,
+    vote: &[WeightedVote],
+    t: &mut Tally,
+    deduct: &mut dyn FnMut(&mut GovStore<'_>, Address, U256),
+) {
+    for (op, shares) in voter_delegations(electorate, g, snap, voter) {
+        let Some(v) = snap.find(op) else {
+            continue;
+        };
+        if v.shares.is_zero() {
+            continue;
+        }
+        deduct(g, op, shares);
+        add(t, vote, voting_power(shares, v.tokens, v.shares));
+    }
+}
+
 /// Moves every voter out of the proposal's voter set, `budget` permitting.
-/// Delegators vote through validators sei-chain's genesis electorate lacks,
-/// so only a voter that is not a validator loses its vote here.
+/// Delegators are credited immediately and deducted from their validators;
+/// validators keep their vote until `finish`.
 pub fn count_votes(
     electorate: &Electorate,
     g: &mut GovStore<'_>,
     id: u64,
+    snap: &ElectorateSnapshot,
     budget: &mut u64,
 ) -> Result<bool, String> {
     let mut t = g.tally(id);
-    t.counting = true;
     let result = (|| {
         let voters = GovStore::voters(id);
         let mut n = voters.len(&mut g.s);
         while n > 0 {
-            if !super::end::take(budget, 1) {
-                return Ok(false);
-            }
             let member = voters.at(&mut g.s, n - 1);
             let voter = member_address(member);
-            g.vote(id, voter)?;
-            if !electorate.contains(voter) {
+            let cost = voter_cost(electorate, g, snap, voter);
+            if !super::end::take(budget, cost) {
+                return Ok(false);
+            }
+            let vote = g.vote(id, voter)?;
+            credit_voter(
+                electorate,
+                g,
+                snap,
+                voter,
+                &vote,
+                &mut t,
+                &mut |g, op, shares| {
+                    let prev = g.deduction(id, op);
+                    g.set_deduction(id, op, prev + shares);
+                },
+            );
+            if snap.find(voter).is_none() {
                 g.set_vote(id, voter, &[]);
             }
             voters.remove(&mut g.s, member);
@@ -100,39 +240,45 @@ pub fn count_votes(
 }
 
 fn credit_validators(
-    electorate: &Electorate,
+    snap: &ElectorateSnapshot,
     g: &mut GovStore<'_>,
     id: u64,
     t: &mut Tally,
     deducted: &mut dyn FnMut(&mut GovStore<'_>, Address) -> U256,
 ) -> Result<(), String> {
-    for &(operator, weight) in &electorate.validators {
+    for v in &snap.validators {
         if g.state().failed() {
             return Ok(());
         }
-        let vote = g.vote(id, operator)?;
+        let vote = g.vote(id, v.operator)?;
         if !vote.is_empty() {
-            let shares = weight - deducted(g, operator);
-            add(t, &vote, voting_power(shares, weight));
+            let ded = deducted(g, v.operator);
+            let shares = v.shares.checked_sub(ded).ok_or_else(|| {
+                format!(
+                    "validator {} deductions {ded} exceed shares {}",
+                    v.operator, v.shares
+                )
+            })?;
+            add(t, &vote, voting_power(shares, v.tokens, v.shares));
         }
     }
     Ok(())
 }
 
 pub fn finish(
-    electorate: &Electorate,
+    snap: &ElectorateSnapshot,
     g: &mut GovStore<'_>,
     id: u64,
     prop: &Proposal,
     params: &Gov,
 ) -> Result<Outcome, String> {
     let mut t = g.tally(id);
-    credit_validators(electorate, g, id, &mut t, &mut |g, v| g.deduction(id, v))?;
-    for &(operator, _) in &electorate.validators {
-        if !g.vote(id, operator).unwrap_or_default().is_empty() {
-            g.set_vote(id, operator, &[]);
+    credit_validators(snap, g, id, &mut t, &mut |g, v| g.deduction(id, v))?;
+    for v in &snap.validators {
+        if !g.vote(id, v.operator).unwrap_or_default().is_empty() {
+            g.set_vote(id, v.operator, &[]);
         }
-        g.set_deduction(id, operator, U256::ZERO);
+        g.set_deduction(id, v.operator, U256::ZERO);
     }
     g.set_tally(id, &Tally::default());
     let mut out = Outcome {
@@ -140,7 +286,7 @@ pub fn finish(
         burn_deposits: false,
         results: t.results,
     };
-    let bonded = electorate.total();
+    let bonded = snap.total_tokens();
     if bonded.is_zero() {
         return Ok(out);
     }
@@ -167,18 +313,55 @@ pub fn finish(
     Ok(out)
 }
 
+fn live_electorate(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+    t: &Tally,
+    end: u64,
+) -> Result<ElectorateSnapshot, String> {
+    if t.counting && t.electorate != 0 {
+        return g.electorate(t.electorate);
+    }
+    if !t.counting {
+        if let Some(k) = g.electorate_through(end) {
+            return g.electorate(k);
+        }
+    }
+    current_electorate(electorate, g)
+}
+
 /// The tally so far, writing nothing.
-pub fn live(electorate: &Electorate, g: &mut GovStore<'_>, id: u64) -> Result<Outcome, String> {
+pub fn live(
+    electorate: &Electorate,
+    g: &mut GovStore<'_>,
+    id: u64,
+    end: u64,
+) -> Result<Outcome, String> {
     let mut t = g.tally(id);
+    let snap = live_electorate(electorate, g, &t, end)?;
+    let mut extra_deductions: BTreeMap<Address, U256> = BTreeMap::new();
     let voters = GovStore::voters(id);
     let n = voters.len(&mut g.s);
     let mut i = 0;
     while i < n && !g.state().failed() {
         let voter = member_address(voters.at(&mut g.s, i));
-        g.vote(id, voter)?;
+        let vote = g.vote(id, voter)?;
+        credit_voter(
+            electorate,
+            g,
+            &snap,
+            voter,
+            &vote,
+            &mut t,
+            &mut |_, op, shares| {
+                *extra_deductions.entry(op).or_default() += shares;
+            },
+        );
         i += 1;
     }
-    credit_validators(electorate, g, id, &mut t, &mut |g, v| g.deduction(id, v))?;
+    credit_validators(&snap, g, id, &mut t, &mut |g, v| {
+        g.deduction(id, v) + extra_deductions.get(&v).copied().unwrap_or_default()
+    })?;
     Ok(Outcome {
         passes: false,
         burn_deposits: false,

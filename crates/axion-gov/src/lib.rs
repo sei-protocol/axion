@@ -51,6 +51,7 @@ impl Governance {
 
     /// These contracts with staking, which starts from `genesis`.
     pub fn with_staking(mut self, genesis: staking::Genesis) -> Self {
+        self.electorate = self.electorate.with_staking();
         self.staking = Some(genesis);
         self.addresses.push(staking::ADDRESS);
         self.addresses.sort_unstable();
@@ -115,11 +116,12 @@ impl Governance {
         }
         if let Some(genesis) = &self.staking {
             if !params::has_gov(state) && !params::has_staking(state) {
-                staking::write_genesis_with_distribution(
+                staking::write_genesis_with_hooks(
                     staking_block(env),
                     state,
                     genesis,
                     self.distribution.is_some(),
+                    true,
                 )?;
             }
             if let Some(offset) = self.distribution.as_ref().and_then(|d| d.settlement_offset) {
@@ -144,6 +146,7 @@ impl Governance {
             state,
             env.number,
             env.time_nanos,
+            env.closing_epoch.is_some(),
             current_epoch,
             protocol_version,
         ) {
@@ -164,10 +167,11 @@ impl Governance {
             }
         }
         if self.staking.is_some() {
-            for failure in staking::end_block_with_distribution(
+            for failure in staking::end_block_with_hooks(
                 state,
                 staking_block(env),
                 self.distribution.is_some(),
+                true,
             )? {
                 log_failure(env.number, "staking", "", failure);
             }
@@ -293,6 +297,7 @@ impl Natives for Governance {
                 state,
                 self.validator_creation_disabled,
                 self.distribution.is_some(),
+                true,
             ),
             distribution::ADDRESS if self.distribution.is_some() => {
                 // Older deferred chains must still halt on the new selector.

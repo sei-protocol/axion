@@ -35,7 +35,9 @@ pub fn fee_address(chain_id: u64, tx_id: &[u8; 32]) -> [u8; 20] {
 fn fee_floor(pre: &PreHeader, rows: usize, base_fee: u128) -> Option<(u128, u128)> {
     let bytes = bundle_len(pre.symbol_len, rows) as u128;
     let ops = u128::from(pre.decode_ops(rows));
-    let units = bytes * WIRE_GAS_PER_BYTE + ops.div_ceil(OPS_PER_GAS) + u128::from(pre.gas_limit);
+    let units = bytes * WIRE_GAS_PER_BYTE
+        + ops.div_ceil(OPS_PER_GAS)
+        + u128::from(pre.bundle_gas_reservation(rows));
     Some((bytes, base_fee.max(1).checked_mul(units)?))
 }
 
@@ -102,5 +104,35 @@ mod tests {
         }
         assert_eq!(params.minimum_fee_per_byte(1, u128::from(u64::MAX)), None);
         assert_eq!(params.minimum_fee_per_byte(1, u128::MAX), None);
+    }
+
+    #[test]
+    fn sharded_bundle_prices_proportional_gas_reservation() {
+        let sk = SigningKey::from_bytes(&[3; 32]);
+        let payload = [0xaa; 224]; // 256 B coded message -> k = 4 at 64 B symbols
+        let lanes: Vec<_> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut params = SendParams {
+            variant: Variant::Mds,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit: 120_000,
+            bounty: 0,
+            symbol_len: 64,
+            decode_threshold: 4,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [7; 32],
+        };
+        let base = 1_000_000_000u128;
+        let min_bid = params.minimum_fee_per_byte(payload.len(), base).unwrap();
+        params.fee_per_byte = min_bid;
+        let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        assert_eq!(bundles[0].gas_reservation(), 30_000);
+        let one_fee = bundles[0].fee(base).unwrap();
+        // 4 completing bundles cover at least base_fee * gas_limit in aggregate.
+        assert!(one_fee * 4 >= base * u128::from(params.gas_limit));
+        // Each individual bundle pays well below base_fee * full gas_limit.
+        assert!(one_fee < base * u128::from(params.gas_limit));
     }
 }

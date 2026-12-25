@@ -71,6 +71,15 @@ pub(crate) fn fits_decode_budget(k: usize, width: usize, threshold: usize) -> bo
         && cost * (threshold + MAX_REPAIR_ROWS) as u64 <= MAX_ENTRY_DECODE_OPS
 }
 
+pub(crate) fn proportional_gas(gas_limit: u64, symbols: usize, threshold: u16) -> u64 {
+    if gas_limit == 0 || symbols == 0 {
+        return 0;
+    }
+    let k = usize::from(threshold.max(1));
+    let s = symbols.min(k) as u128;
+    u64::try_from((u128::from(gas_limit) * s).div_ceil(k as u128)).unwrap_or(u64::MAX)
+}
+
 pub(crate) fn check_reservation(gas: u64, bytes: usize) -> Result<(), BundleError> {
     if gas == 0 {
         return Err(BundleError::InvalidGasLimit);
@@ -90,7 +99,8 @@ pub struct PreHeader {
     pub nonce: u64,
     pub expiry: u64,
     pub fee_per_byte: u64,
-    /// Reserve the entire transaction limit on every lane that might complete it.
+    /// Full EVM transaction gas limit. Each lane reserves only its
+    /// proportional share via [`PreHeader::bundle_gas_reservation`].
     pub gas_limit: u64,
     /// Declared PIVOT-K bounty budget `B` (arXiv:2603.17614v1 §5).
     /// Signing this amount does not reserve funds or authorize a transfer.
@@ -101,6 +111,15 @@ pub struct PreHeader {
 }
 
 impl PreHeader {
+    /// Proportional lane gas reservation for a bundle carrying `symbols`
+    /// coded rows: `ceil(gas_limit * min(symbols, K) / K)`.
+    ///
+    /// Any set of bundles supplying `K = decode_threshold` symbols reserves at
+    /// least `gas_limit` total gas across contributing lanes.
+    pub fn bundle_gas_reservation(&self, symbols: usize) -> u64 {
+        proportional_gas(self.gas_limit, symbols, self.decode_threshold)
+    }
+
     /// Upper bound on GF(256) work for `rows` retained symbols, counting
     /// both the coefficient matrix and the symbol bytes at every pivot.
     pub fn decode_ops(&self, rows: usize) -> u64 {
@@ -450,6 +469,11 @@ impl Bundle {
         Ok(())
     }
 
+    /// Proportional lane gas reservation for this bundle's symbol count.
+    pub fn gas_reservation(&self) -> u64 {
+        self.header.pre.bundle_gas_reservation(self.symbols.len())
+    }
+
     /// Stateless accounting checks. The caller enforces payer solvency
     /// separately against the applicable state.
     pub fn check_accounting(
@@ -480,7 +504,7 @@ impl Bundle {
                 min: min_fee_per_byte,
             });
         }
-        check_reservation(self.header.pre.gas_limit, self.encoded_len())
+        check_reservation(self.gas_reservation(), self.encoded_len())
     }
 }
 
@@ -490,7 +514,8 @@ pub struct SendParams<'a> {
     pub nonce: u64,
     pub expiry: u64,
     pub fee_per_byte: u64,
-    /// Reserve the entire transaction limit on every lane that might complete it.
+    /// Full EVM transaction gas limit. Each lane reserves only its
+    /// proportional share via [`PreHeader::bundle_gas_reservation`].
     pub gas_limit: u64,
     /// Declared PIVOT-K budget. Use zero to disable provisional payouts.
     /// Funding and settlement are separate from bandwidth fees.
@@ -533,7 +558,6 @@ pub(crate) fn checked_pre_header(
     if encoded_len > MAX_BUNDLE_LEN {
         return Err(BundleError::OversizedBundle);
     }
-    check_reservation(params.gas_limit, encoded_len)?;
 
     let pre = PreHeader {
         variant: params.variant,
@@ -548,7 +572,12 @@ pub(crate) fn checked_pre_header(
         decode_threshold: params.decode_threshold,
     };
     // Keep sender and receiver acceptance criteria identical.
-    PreHeader::decode(&pre.encode())
+    let pre = PreHeader::decode(&pre.encode())?;
+    check_reservation(
+        pre.bundle_gas_reservation(params.symbols_per_lane),
+        encoded_len,
+    )?;
+    Ok(pre)
 }
 
 /// Encodes `payload` into one addressed [`Bundle`] per lane in `params.lanes`
@@ -670,6 +699,7 @@ mod tests {
         let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
         let b = &mut bundles[0];
         assert_eq!(b.encode().len(), 376);
+        assert_eq!(b.gas_reservation(), max);
         b.check_accounting(Some(b.lane), 1, 1).unwrap();
         for gas in [max + 1, 50_000_000] {
             let error = BundleError::ExcessiveGasReservation { gas, max };
@@ -678,6 +708,48 @@ mod tests {
             b.header.pre.gas_limit = gas;
             assert_eq!(b.check_accounting(Some(b.lane), 1, 1).unwrap_err(), error);
         }
+    }
+
+    #[test]
+    fn proportional_reservation_covers_gas_limit_across_threshold() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let payload = [0x55u8; 224]; // SIGMA_LEN + 224 = 256 => k_src = 4 at symbol_len = 64
+        let lanes: Vec<LaneKey> = (1..=6u8).map(|i| [i; 32]).collect();
+        let gas_limit = 160_003; // exceeds single-bundle max (48_128), fits at 1/4 share (40_001)
+        let params = SendParams {
+            variant: Variant::Mds,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 1,
+            gas_limit,
+            bounty: 0,
+            symbol_len: 64,
+            decode_threshold: 4,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [9; SIGMA_LEN],
+        };
+        let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        assert_eq!(bundles[0].gas_reservation(), gas_limit.div_ceil(4));
+        assert!(bundles[0].gas_reservation() * 4 >= gas_limit);
+        for b in &bundles {
+            b.check_accounting(Some(b.lane), 1, 1).unwrap();
+        }
+        // Overshooting the proportional cap is still rejected.
+        let max = bundles[0].encoded_len() as u64 * MAX_GAS_PER_BYTE;
+        let too_high = max * 4 + 1;
+        let mut bad = params;
+        bad.gas_limit = too_high;
+        assert_eq!(
+            build_bundles(&sk, &bad, &payload).unwrap_err(),
+            BundleError::ExcessiveGasReservation {
+                gas: too_high.div_ceil(4),
+                max,
+            }
+        );
+        // Carrying >= K symbols clamps to gas_limit rather than over-reserving.
+        assert_eq!(bundles[0].header.pre.bundle_gas_reservation(4), gas_limit);
+        assert_eq!(bundles[0].header.pre.bundle_gas_reservation(8), gas_limit);
     }
 
     #[test]

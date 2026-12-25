@@ -424,6 +424,13 @@ fn check_available(chain: &mut Chain, rx: &mut Certificates) -> std::result::Res
 
 /// The recorder may wait for room. Release the chain before pushing.
 fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
+    #[cfg(feature = "bud-proofs")]
+    let (record, bud_record) = {
+        let chain = rpc.chain();
+        chain.hand_off()?;
+        (chain.head_record(), chain.head_bud_record())
+    };
+    #[cfg(not(feature = "bud-proofs"))]
     let record = {
         let chain = rpc.chain();
         chain.hand_off()?;
@@ -434,6 +441,13 @@ fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
         recorder
             .push(road, keep_from)
             .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
+    }
+    #[cfg(feature = "bud-proofs")]
+    if let Some((bud_recorder, block, keep_from)) = bud_record {
+        let index = block.app_data.height;
+        bud_recorder
+            .push(block, keep_from)
+            .map_err(|e| Halt::Fatal(format!("recording BUD road {index}: {e}")))?;
     }
     Ok(())
 }

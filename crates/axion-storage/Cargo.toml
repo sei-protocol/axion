@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+bud-proofs = ["dep:axion-bud", "dep:zstd", "axion-giga/bud-proofs"]
 fuzzing = []
 test-support = []
 
@@ -15,6 +16,7 @@ hex.workspace = true
 redb = "=3.1.3"
 serde.workspace = true
 serde_json.workspace = true
+axion-bud = { path = "../axion-bud", features = ["rayon"], optional = true }
 axion-engine = { path = "../axion-engine" }
 axion-flat-state = { path = "../axion-flat-state" }
 axion-giga = { path = "../axion-giga" }
@@ -23,6 +25,7 @@ axion-rpc = { path = "../axion-rpc" }
 axion-state-layout = { path = "../axion-state-layout" }
 axion-state-sync = { path = "../axion-state-sync" }
 tracing = "=0.1.44"
+zstd = { version = "=0.13.4", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }

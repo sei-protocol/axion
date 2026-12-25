@@ -42,6 +42,8 @@ pub(super) struct Flags {
     /// The history to keep. Only an explicit `--history` drops older roads
     /// found on opening; any default, including a role's, refuses them.
     pub(super) retention: Retention,
+    #[cfg(feature = "bud-proofs")]
+    pub(super) bud_history: u64,
     pub(super) role: Option<Role>,
     /// Whether `--role` makes the node serve only the RPC, with no
     /// consensus for its recorder to keep below.
@@ -131,6 +133,8 @@ impl Flags {
                 .as_deref()
                 .and_then(decode_hex32),
             retention: cfg.storage.retention(),
+            #[cfg(feature = "bud-proofs")]
+            bud_history: cfg.storage.bud_history,
             role,
             serving,
             restore: None,

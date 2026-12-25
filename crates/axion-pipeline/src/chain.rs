@@ -12,9 +12,12 @@ use axion_engine::{Engine, EngineError};
 use axion_executor::{BlockError, BlockOutput, FlatState, Rejection, StateReadError};
 use axion_giga::apphash::Hash;
 use axion_giga::block::{
-    admission_base_fee, apply, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network,
-    Plan, Seal, Tip,
+    admission_base_fee, apply, plan, Block, Decoded, ExecuteError, Network, Plan, Seal, Tip,
 };
+#[cfg(not(feature = "bud-proofs"))]
+use axion_giga::block::{seal, seal_and_plan};
+#[cfg(feature = "bud-proofs")]
+use axion_giga::block::{seal_and_plan_with_bud, seal_with_bud, BudBlock};
 use axion_gov::upgrade;
 use axion_p2p::follow::Epochs;
 use axion_storage::history::Road;
@@ -23,6 +26,8 @@ use rayon::ThreadPool;
 use tracing::info;
 
 use crate::app_hash::AppHashTracker;
+#[cfg(feature = "bud-proofs")]
+use crate::bud_recorder::BudRecorder;
 use crate::decoding::SavedRows;
 use crate::epochs::Registry;
 use crate::failure::Halt;
@@ -62,6 +67,18 @@ pub struct Chain {
     /// Roads of history the store keeps for the RPC, `u64::MAX` for `all` and 0
     /// for `none`.
     pub history: u64,
+    /// Roads of BUD proof history kept in `bud.redb` (0 = disabled; always 0 on validators).
+    #[cfg(feature = "bud-proofs")]
+    pub bud_history: u64,
+    /// Follower-only `bud.redb` store, opened only when `bud_history > 0`.
+    #[cfg(feature = "bud-proofs")]
+    pub bud_store: Option<Arc<axion_storage::bud::BudStore>>,
+    /// Records executed BUD blocks into `bud.redb` off the critical path.
+    #[cfg(feature = "bud-proofs")]
+    pub bud_recorder: Option<Arc<BudRecorder>>,
+    /// Retained BUD block of `head`, ready for recording.
+    #[cfg(feature = "bud-proofs")]
+    pub head_bud: Option<Arc<BudBlock>>,
     /// The committee member app-voting for each executed road.
     pub validator: Option<Arc<axion_validator::node::Node>>,
     /// The EVM RPC of each other member, which takes the transactions of the
@@ -138,6 +155,21 @@ impl Chain {
                 let next = self.sealer.in_place_scope(|scope| {
                     scope.spawn(|_| accounts = Some(Accounts::of(plan.pending())));
                     ExecutedRoad::of(next, |next| {
+                        #[cfg(feature = "bud-proofs")]
+                        let retain_bud = self.bud_history > 0 && self.validator.is_none();
+                        #[cfg(feature = "bud-proofs")]
+                        let ((seal, sealing, sealed_at), (next, planning, planned_at)) =
+                            seal_and_plan_with_bud(
+                                &*self.engine,
+                                &self.sealer,
+                                &self.state,
+                                &self.network,
+                                &self.tip,
+                                &plan,
+                                next,
+                                retain_bud,
+                            );
+                        #[cfg(not(feature = "bud-proofs"))]
                         let ((seal, sealing, sealed_at), (next, planning, planned_at)) =
                             seal_and_plan(
                                 &*self.engine,
@@ -168,8 +200,19 @@ impl Chain {
                 (sealed, Some(next))
             }
             (Ok(plan), None) => {
+                #[cfg(feature = "bud-proofs")]
+                let retain_bud = self.bud_history > 0 && self.validator.is_none();
                 let (seal, accounts) = self.sealer.join(
-                    || seal(&self.state, &self.network, &self.tip, &plan),
+                    || {
+                        #[cfg(feature = "bud-proofs")]
+                        {
+                            seal_with_bud(&self.state, &self.network, &self.tip, &plan, retain_bud)
+                        }
+                        #[cfg(not(feature = "bud-proofs"))]
+                        {
+                            seal(&self.state, &self.network, &self.tip, &plan)
+                        }
+                    },
                     || Accounts::of(plan.pending()),
                 );
                 let elapsed = sealing.elapsed();
@@ -308,6 +351,10 @@ impl Chain {
             s.executed(index, executed.app_data);
         }
         self.tip = executed.tip;
+        #[cfg(feature = "bud-proofs")]
+        {
+            self.head_bud = executed.bud_block;
+        }
         drop_apart((output, self.head.replace(Arc::new(road))));
         self.hashes.record(
             index,
@@ -337,6 +384,21 @@ impl Chain {
         };
         let keep_from = (road.number + 1).saturating_sub(self.history);
         Some((recorder.clone(), road.clone(), keep_from))
+    }
+
+    /// The last executed BUD block to record into `bud.redb`, with its
+    /// recorder and the first road to keep.
+    #[cfg(feature = "bud-proofs")]
+    pub(super) fn head_bud_record(&self) -> Option<(Arc<BudRecorder>, Arc<BudBlock>, u64)> {
+        let (Some(recorder), Some(block)) = (&self.bud_recorder, &self.head_bud) else {
+            return None;
+        };
+        let keep_from = block
+            .app_data
+            .height
+            .saturating_add(1)
+            .saturating_sub(self.bud_history);
+        Some((recorder.clone(), block.clone(), keep_from))
     }
 
     /// Registers the epochs the executed head reaches, then hands the head

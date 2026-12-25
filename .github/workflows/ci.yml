@@ -16,6 +16,9 @@ jobs:
           - name: check
             features: ''
             lint: ''
+          - name: check-bud-proofs
+            features: '--features bud-proofs'
+            lint: '--features bud-proofs'
           - name: check-sedna
             features: '--features sedna'
             lint: '--features sedna'

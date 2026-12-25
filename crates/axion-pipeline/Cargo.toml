@@ -28,9 +28,17 @@ zero-downtime-upgrades = ["axion-giga/zero-downtime-upgrades"]
 [dependencies]
 alloy-primitives.workspace = true
 blake3.workspace = true
+bytes.workspace = true
 hex.workspace = true
+http = "=1.5.0"
+http-body-util.workspace = true
+hyper = { version = "=1.12.0", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "http2", "tls12"] }
+hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "tokio"] }
 prost = "=0.13.5"
 rayon.workspace = true
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "=0.5.3"
 serde.workspace = true
 serde_json.workspace = true
 axion-admission = { path = "../axion-admission" }

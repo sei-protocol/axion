@@ -44,6 +44,8 @@ pub(super) struct Flags {
     pub(super) retention: Retention,
     #[cfg(feature = "bud-proofs")]
     pub(super) bud_history: u64,
+    #[cfg(feature = "bud-proofs")]
+    pub(super) bud_cache_mib: usize,
     pub(super) role: Option<Role>,
     /// Whether `--role` makes the node serve only the RPC, with no
     /// consensus for its recorder to keep below.
@@ -135,6 +137,8 @@ impl Flags {
             retention: cfg.storage.retention(),
             #[cfg(feature = "bud-proofs")]
             bud_history: cfg.storage.bud_history,
+            #[cfg(feature = "bud-proofs")]
+            bud_cache_mib: cfg.storage.bud_cache_mib,
             role,
             serving,
             restore: None,

@@ -15,6 +15,7 @@ bud-proofs = [
     "axion-giga/bud-proofs",
     "axion-storage/bud-proofs",
     "axion-pipeline/bud-proofs",
+    "axion-rpc/bud-proofs",
 ]
 legacy-fees = []
 weighted-fees = []

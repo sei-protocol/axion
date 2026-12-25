@@ -662,6 +662,237 @@ async fn records_bud_proofs_during_follow_and_save() {
     }
 }
 
+#[cfg(feature = "bud-proofs")]
+#[tokio::test(flavor = "multi_thread")]
+async fn bud_proofs_rpc_serves_verifiable_proofs_handles_errors_and_survives_restart() {
+    use axion_giga::apphash::{BudProof, BudStateProof};
+    use jsonrpsee::core::client::{ClientT, Error as ClientError};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> =
+        Arc::new(store::RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let recorder = Arc::new(Recorder::spawn(store.clone(), true));
+    let bud_store = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let bud_recorder = Arc::new(crate::bud_recorder::BudRecorder::spawn(bud_store.clone()));
+    let bud_cache = Arc::new(crate::bud_cache::BudCache::new(16 << 20));
+
+    let mut chain = crate::tests::chain();
+    let chain_id = chain.network.evm.chain_id;
+    chain.store = Some(store.clone());
+    chain.recorder = Some(recorder.clone());
+    chain.bud_history = 100;
+    chain.bud_store = Some(bud_store.clone());
+    chain.bud_recorder = Some(bud_recorder.clone());
+    chain.bud_cache = Some(bud_cache);
+
+    let (tx, mut roads) = mpsc::channel(4);
+    let (_sender, mut certificates) = mpsc::channel(1);
+    for height in 9..=10 {
+        let block = Block {
+            height,
+            timestamp: height,
+            time_nanos: height * 1_000_000_000,
+            prevrandao: [0; 32],
+            hash: [height as u8; 32],
+            txs: vec![],
+        };
+        let decoded = axion_giga::block::decode(&chain.network, block);
+        tx.try_send(Ok((decoded, None, vec![], Instant::now())))
+            .unwrap();
+    }
+    tx.try_send(Err(invalid("end of input"))).unwrap();
+
+    let rpc = Rpc::new(chain);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        follow(
+            &rpc,
+            &mut roads,
+            &mut certificates,
+            9,
+            #[cfg(feature = "sedna")]
+            tokio::sync::watch::channel(9).0,
+        ),
+    )
+    .await
+    .unwrap();
+    rpc.chain_mut().start_save();
+    rpc.chain_mut().finish_save(true).unwrap();
+
+    let b9 = bud_store.load(9).unwrap().expect("road 9 persisted");
+    let b10 = bud_store.load(10).unwrap().expect("road 10 persisted");
+    let key9_hex = format!("0x{}", hex::encode(&b9.budlets[0].key));
+    let key10_hex = format!("0x{}", hex::encode(&b10.budlets[0].key));
+
+    let (addr, server) = axion_rpc::serve(rpc.clone(), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+
+    // 1. Valid sei_getBudProof for block 9.
+    let res: Value = client
+        .request("sei_getBudProof", rpc_params!["0x9", &key9_hex])
+        .await
+        .unwrap();
+    assert_eq!(res["blockNumber"], "0x9");
+    let proof_hex = res["proof"].as_str().unwrap().strip_prefix("0x").unwrap();
+    let bud_proof = BudProof::deserialize(&hex::decode(proof_hex).unwrap()).unwrap();
+    assert!(bud_proof.verify(&b9.app_data.bud_hash).unwrap());
+
+    // 2. Valid sei_getBudStateProof for "latest" (block 10).
+    let res: Value = client
+        .request("sei_getBudStateProof", rpc_params!["latest", &key10_hex])
+        .await
+        .unwrap();
+    assert_eq!(res["blockNumber"], "0xa");
+    let sp_hex = res["proof"].as_str().unwrap().strip_prefix("0x").unwrap();
+    let state_proof = BudStateProof::deserialize(&hex::decode(sp_hex).unwrap()).unwrap();
+    assert!(state_proof.verify(&b10.app_data.hash(), chain_id));
+
+    // 3. Key not mutated in block 9 returns null.
+    let absent: Value = client
+        .request("sei_getBudProof", rpc_params!["0x9", "0xdeadbeef"])
+        .await
+        .unwrap();
+    assert!(absent.is_null());
+
+    // 4. Ahead-of-head height returns error.
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x999", &key9_hex])
+        .await
+    else {
+        panic!("expected ahead-of-head error");
+    };
+    assert!(err.message().contains("ahead of head"), "{}", err.message());
+
+    // 5. Unavailable / pruned height returns error.
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x1", &key9_hex])
+        .await
+    else {
+        panic!("expected unavailable error");
+    };
+    assert!(err.message().contains("not available"), "{}", err.message());
+
+    // 6. Empty and oversized keys return -32602 Invalid params.
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x9", "0x"])
+        .await
+    else {
+        panic!("expected invalid params for empty key");
+    };
+    assert_eq!(err.code(), -32602);
+
+    let huge_key = format!("0x{}", "aa".repeat(axion_rpc::MAX_BUD_KEY_BYTES + 1));
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x9", huge_key])
+        .await
+    else {
+        panic!("expected invalid params for oversized key");
+    };
+    assert_eq!(err.code(), -32602);
+
+    drop(client);
+    server.stop().unwrap();
+    server.stopped().await;
+    drop(rpc);
+    drop(bud_recorder);
+    // Ensure all server connection tasks have released their Arc<BudStore>
+    // before reopening bud.redb.
+    let mut bud_store = bud_store;
+    for _ in 0..50 {
+        match Arc::try_unwrap(bud_store) {
+            Ok(owned) => {
+                drop(owned);
+                break;
+            }
+            Err(arc) => {
+                bud_store = arc;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    // 7. Restart: reopen bud.redb with head_bud = None and a cold BudCache.
+    let reopened = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let reopened_for_prune = reopened.clone();
+    let mut restarted = crate::tests::chain();
+    restarted.next = 11;
+    restarted.bud_history = 100;
+    restarted.bud_store = Some(reopened);
+    restarted.bud_cache = Some(Arc::new(crate::bud_cache::BudCache::new(16 << 20)));
+    let (addr2, _server2) = axion_rpc::serve(Rpc::new(restarted), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client2 = HttpClientBuilder::default()
+        .build(format!("http://{addr2}"))
+        .unwrap();
+    let res2: Value = client2
+        .request("sei_getBudStateProof", rpc_params!["0x9", &key9_hex])
+        .await
+        .unwrap();
+    let sp2_hex = res2["proof"].as_str().unwrap().strip_prefix("0x").unwrap();
+    let sp2 = BudStateProof::deserialize(&hex::decode(sp2_hex).unwrap()).unwrap();
+    assert!(sp2.verify(&b9.app_data.hash(), chain_id));
+
+    // 7b. Pruning road 9 in bud.redb must not serve a stale cached hit.
+    reopened_for_prune.record(&[], 10).unwrap();
+    let Err(ClientError::Call(err)) = client2
+        .request::<Value, _>("sei_getBudStateProof", rpc_params!["0x9", &key9_hex])
+        .await
+    else {
+        panic!("expected unavailable error after pruning warm cached road 9");
+    };
+    assert!(err.message().contains("not available"), "{}", err.message());
+
+    // 8. Node with bud_history = 0 returns disabled error.
+    let (addr3, _server3) =
+        axion_rpc::serve(Rpc::new(crate::tests::chain()), ([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+    let client3 = HttpClientBuilder::default()
+        .build(format!("http://{addr3}"))
+        .unwrap();
+    let Err(ClientError::Call(err)) = client3
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x1", &key9_hex])
+        .await
+    else {
+        panic!("expected disabled error");
+    };
+    assert!(err.message().contains("not enabled"), "{}", err.message());
+}
+
+#[cfg(not(feature = "bud-proofs"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn bud_proofs_rpc_not_registered_without_feature() {
+    use jsonrpsee::core::client::{ClientT, Error as ClientError};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use serde_json::Value;
+
+    let (addr, _server) =
+        axion_rpc::serve(Rpc::new(crate::tests::chain()), ([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    for method in ["sei_getBudProof", "sei_getBudStateProof"] {
+        let Err(ClientError::Call(err)) = client
+            .request::<Value, _>(method, rpc_params!["0x1", "0x01"])
+            .await
+        else {
+            panic!("expected Method not found for {method}");
+        };
+        assert_eq!(err.code(), -32601);
+    }
+}
+
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RECONNECT: Duration = Duration::from_secs(1);
 

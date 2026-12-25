@@ -8,6 +8,8 @@ use std::time::Instant;
 
 use axion_engine::{ForkSchedule, Natives, NoNatives, StateReadError};
 use axion_executor::FlatState;
+#[cfg(feature = "bud-proofs")]
+use axion_rpc::BudRpcError;
 use axion_rpc::{Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup};
 use tracing::error;
 
@@ -269,6 +271,74 @@ impl axion_rpc::Chain for Chain {
             .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
         Ok(bundle.tx_id)
     }
+
+    #[cfg(feature = "bud-proofs")]
+    fn bud_proof(
+        rpc: &axion_rpc::Rpc<Self>,
+        height: u64,
+        key: &[u8],
+    ) -> Result<Option<axion_giga::apphash::BudProof>, BudRpcError> {
+        let block = load_bud_block(rpc, height)?;
+        block
+            .prove(key)
+            .map_err(|e| BudRpcError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "bud-proofs")]
+    fn bud_state_proof(
+        rpc: &axion_rpc::Rpc<Self>,
+        height: u64,
+        key: &[u8],
+    ) -> Result<Option<axion_giga::apphash::BudStateProof>, BudRpcError> {
+        let block = load_bud_block(rpc, height)?;
+        block
+            .state_proof(key)
+            .map_err(|e| BudRpcError::Internal(e.to_string()))
+    }
+}
+
+#[cfg(feature = "bud-proofs")]
+fn load_bud_block(
+    rpc: &axion_rpc::Rpc<Chain>,
+    height: u64,
+) -> Result<Arc<axion_giga::block::BudBlock>, BudRpcError> {
+    let (store, cache) = {
+        let chain = rpc.chain();
+        let Some(store) = chain.bud_store.clone() else {
+            return Err(BudRpcError::Disabled);
+        };
+        let head = chain.next.saturating_sub(1);
+        if height > head {
+            return Err(BudRpcError::Ahead { height, head });
+        }
+        if let Some(block) = &chain.head_bud {
+            if block.app_data.height == height {
+                return Ok(block.clone());
+            }
+        }
+        if let Some(recorder) = &chain.bud_recorder {
+            if let Some(block) = recorder.get_in_flight(height) {
+                return Ok(block);
+            }
+        }
+        (store, chain.bud_cache.clone())
+    };
+    let earliest = store.first();
+    if earliest.is_some_and(|first| height < first) {
+        if let Some(cache) = &cache {
+            cache.evict(height);
+        }
+        return Err(BudRpcError::Unavailable { height, earliest });
+    }
+    let loaded = match cache {
+        Some(cache) => cache.get_or_load(height, &store),
+        None => store.load(height).map_err(|e| e.to_string()),
+    }
+    .map_err(BudRpcError::Internal)?;
+    loaded.ok_or_else(|| BudRpcError::Unavailable {
+        height,
+        earliest: store.first(),
+    })
 }
 
 impl Chain {

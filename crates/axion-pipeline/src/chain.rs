@@ -27,6 +27,8 @@ use tracing::info;
 
 use crate::app_hash::AppHashTracker;
 #[cfg(feature = "bud-proofs")]
+use crate::bud_cache::BudCache;
+#[cfg(feature = "bud-proofs")]
 use crate::bud_recorder::BudRecorder;
 use crate::decoding::SavedRows;
 use crate::epochs::Registry;
@@ -76,6 +78,9 @@ pub struct Chain {
     /// Records executed BUD blocks into `bud.redb` off the critical path.
     #[cfg(feature = "bud-proofs")]
     pub bud_recorder: Option<Arc<BudRecorder>>,
+    /// Byte-bounded LRU cache for reconstructed BUD blocks.
+    #[cfg(feature = "bud-proofs")]
+    pub bud_cache: Option<Arc<BudCache>>,
     /// Retained BUD block of `head`, ready for recording.
     #[cfg(feature = "bud-proofs")]
     pub head_bud: Option<Arc<BudBlock>>,

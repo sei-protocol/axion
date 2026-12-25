@@ -3,7 +3,7 @@
 //! another test's file locks.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Result};
+use std::io::Result;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ use axion_admission::{absent, Published, SenderRecovery, Senders};
 use axion_storage::history::tests::road;
 use axion_storage::history::Road;
 use axion_storage::store::RedbStore;
-use axion_storage::{self as storage, import, Backend, Computed, History, Retention, State, Store};
+use axion_storage::{self as storage, Backend, Computed, History, Retention, State, Store};
 
 use crate::app_hash::AppHashTracker;
 use crate::chain::{Chain, HashedRoad};
@@ -55,8 +55,7 @@ use crate::saves::{
     done_by, halt_for_upgrade, save_and_halt, save_for_stop, save_head, stop_outcome, SaveState,
     STOP_SAVE_WITHIN,
 };
-use crate::snapshot::OpenOnRead;
-use crate::{cpus, snapshot, HISTORY};
+use crate::{cpus, state_sync, HISTORY};
 use axion_giga::epochs::DEFAULT_EPOCH_LENGTH;
 use axion_state_layout::flat::Write;
 use axion_state_layout::storage_key;
@@ -118,7 +117,6 @@ pub(super) fn chain() -> Chain {
         routes: Arc::default(),
         published: Published::new(),
         senders: Arc::default(),
-        snapshots: None,
         state_sync: None,
         sealer: sealer().unwrap(),
         recovering: SenderRecovery::new(recoverer.clone()),

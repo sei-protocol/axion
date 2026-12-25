@@ -36,7 +36,6 @@ pub mod recorder;
 pub mod road_buffer;
 pub mod rpc_chain;
 pub mod saves;
-pub mod snapshot;
 pub mod state_sync;
 mod threads;
 

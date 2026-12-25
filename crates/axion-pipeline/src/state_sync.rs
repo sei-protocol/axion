@@ -34,7 +34,7 @@ use rayon::prelude::*;
 use axion_storage::import::{database_of, open_with, Checker};
 use axion_storage::{crash, Backend, Result, Retention, State, Store};
 
-use crate::snapshot::MAX_PROOF as MAX_PROOF_BYTES;
+const MAX_PROOF_BYTES: u64 = (16 + 30) << 20;
 
 const MANIFEST_ID_FILE: &str = "manifest.id";
 const MAX_MANIFEST_ID_BYTES: u64 = 256;
@@ -739,13 +739,27 @@ fn live_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::tests::registry;
     use axion_executor::{Row, VisitError};
     use axion_giga::cursor::cursor_value;
     use axion_giga::epochs::Epoch;
     use axion_lthash::LtHash;
+    use axion_p2p::verify::{Committee, Member};
     use axion_state_layout::flat::Database;
     use axion_state_sync::{AnchorSource, MAX_ANCHOR_AGE};
+
+    fn registry(first_road: u64, length: u64) -> crate::epochs::Registry {
+        let genesis = axion_p2p::follow::Genesis {
+            first_road,
+            length,
+            committee: Committee::new(vec![Member {
+                key: [1; 32],
+                weight: 1,
+                joined: 0,
+            }])
+            .unwrap(),
+        };
+        crate::epochs::Registry::open(genesis, None).unwrap()
+    }
 
     struct MemRows(Vec<(Vec<u8>, Row)>);
 
@@ -1377,6 +1391,72 @@ mod tests {
         assert_eq!(state.checksum(), app_data.state_hash);
         for k in [&stor_k, &code_k, &acct_k] {
             assert!(state.row(k).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn resumes_after_a_crash_at_any_step_of_a_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (snap_dir, app_data, _proof, _epochs, chain_id, gas_limit) = signed_fixture(tmp.path());
+        let keep = Retention::ALL;
+        let app_hash = app_data.hash();
+        let want_checksum = app_data.state_hash;
+        let road = app_data.height;
+
+        let steps: [(Backend, &[&str]); 2] = [
+            (
+                Backend::Redb,
+                &["rows", "built", "history", "moved", "imported"],
+            ),
+            (
+                Backend::Changelog,
+                &["rows", "built", "removed", "moved", "imported"],
+            ),
+        ];
+        let anchor = TrustAnchor::AppHash(app_hash);
+        let restore = |backend: Backend, dir: &Path| {
+            open_dir(
+                backend,
+                dir,
+                keep,
+                &snap_dir,
+                &anchor,
+                0,
+                chain_id,
+                axion_storage::import::tests::chain(gas_limit),
+                b"committee",
+                &Params::PROTOCOL,
+            )
+        };
+        for (backend, steps) in steps {
+            for &step in steps {
+                let dir = tmp.path().join(format!("crash-{backend:?}-{step}"));
+                fs::create_dir_all(&dir).unwrap();
+                crash::AT.set(Some(step));
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = restore(backend, &dir);
+                }));
+                crash::AT.set(None);
+                assert!(crashed.is_err(), "{backend:?} {step}: no crash");
+                let finished = matches!(step, "moved" | "imported");
+                let resumed = axion_storage::import::open(
+                    backend,
+                    &dir,
+                    keep,
+                    None,
+                    axion_storage::import::tests::chain(gas_limit),
+                    b"committee",
+                );
+                assert_eq!(resumed.is_ok(), finished, "{backend:?} {step}");
+                drop(resumed);
+                for _ in 0..2 {
+                    let (store, _) = restore(backend, &dir).unwrap();
+                    let (next, checked, tip, _, state) = store.load().unwrap().unwrap();
+                    assert_eq!((next, checked, tip.app_hash), (road + 1, road, app_hash));
+                    assert_eq!(state.checksum(), want_checksum, "{backend:?} {step}");
+                }
+                assert!(!backend.importing(&dir), "{backend:?} {step}");
+            }
         }
     }
 }

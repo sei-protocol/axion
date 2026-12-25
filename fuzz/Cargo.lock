@@ -1033,11 +1033,9 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "tar",
  "tempfile",
  "tokio",
  "tracing",
- "zstd",
 ]
 
 [[package]]

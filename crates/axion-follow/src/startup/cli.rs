@@ -47,7 +47,6 @@ pub(super) struct Flags {
     /// consensus for its recorder to keep below.
     pub(super) serving: bool,
     pub(super) restore: Option<PathBuf>,
-    pub(super) snapshots: Option<PathBuf>,
     pub(super) state_sync_snapshots: Option<PathBuf>,
     pub(super) state_sync_mirrors: Vec<String>,
     pub(super) state_sync_road: Option<u64>,
@@ -135,7 +134,6 @@ impl Flags {
             role,
             serving,
             restore: None,
-            snapshots: cfg.storage.snapshots_dir.clone(),
             state_sync_snapshots: cfg.storage.state_sync_dir.clone(),
             state_sync_mirrors: cfg.storage.state_sync_mirrors.clone(),
             state_sync_road: cfg.storage.state_sync_road,
@@ -170,16 +168,13 @@ fn decode_hex32(s: &str) -> Option<[u8; 32]> {
     hex::decode(raw).ok()?.try_into().ok()
 }
 
-/// Refuses an `--app-hash` that a `--restore` would not check: only a state
-/// sync snapshot directory is restored against it.
-pub(super) fn check_restore_pin(
-    restore: Option<&Path>,
-    pinned: bool,
-) -> std::result::Result<(), String> {
+/// Refuses a `--restore` path that is not a chapter 04 state-sync snapshot directory.
+pub(super) fn check_restore_path(restore: Option<&Path>) -> std::result::Result<(), String> {
     match restore {
-        Some(path) if pinned && !state_sync::is_snapshot_dir(path) => {
-            Err("--restore with --app-hash needs a state sync snapshot directory".into())
-        }
+        Some(path) if !state_sync::is_snapshot_dir(path) => Err(format!(
+            "{}: expected a chapter 04 state-sync snapshot directory (containing manifest.id)",
+            path.display()
+        )),
         _ => Ok(()),
     }
 }
@@ -190,15 +185,15 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn app_hash_is_refused_for_a_restore_that_does_not_check_it() {
+    fn restore_rejects_non_chapter04_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("snapshot.tar");
-        fs::write(&archive, b"").unwrap();
-        assert!(check_restore_pin(Some(&archive), true).is_err());
-        assert!(check_restore_pin(Some(Path::new("-")), true).is_err());
-        assert!(check_restore_pin(Some(&archive), false).is_ok());
+        let file = dir.path().join("not-a-snapshot");
+        fs::write(&file, b"").unwrap();
+        assert!(check_restore_path(Some(&file)).is_err());
+        assert!(check_restore_path(Some(Path::new("-"))).is_err());
+        assert!(check_restore_path(Some(dir.path())).is_err());
         fs::write(dir.path().join("manifest.id"), b"").unwrap();
-        assert!(check_restore_pin(Some(dir.path()), true).is_ok());
-        assert!(check_restore_pin(None, true).is_ok());
+        assert!(check_restore_path(Some(dir.path())).is_ok());
+        assert!(check_restore_path(None).is_ok());
     }
 }

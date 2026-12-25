@@ -60,10 +60,8 @@ axion-state-sync = { path = "../axion-state-sync" }
 axion-storage = { path = "../axion-storage" }
 axion-validator = { path = "../axion-validator" }
 axion-wal = { path = "../axion-wal" }
-tar = "=0.4.45"
 tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "=0.1.44"
-zstd = "=0.13.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pprof = { version = "=0.15.0", default-features = false, features = ["frame-pointer"] }

@@ -64,9 +64,7 @@ impl Chain {
     /// Whether the last road executed is to be snapshotted and not saved yet.
     pub(super) fn snapshot_due(&self) -> bool {
         let road = self.next - 1;
-        self.saves.saved < road
-            && (self.snapshots.as_ref().is_some_and(|s| s.wants(road))
-                || self.state_sync.as_ref().is_some_and(|s| s.wants(road)))
+        self.saves.saved < road && self.state_sync.as_ref().is_some_and(|s| s.wants(road))
     }
 
     /// Starts saving the state to `--data`, if set, with the roads not yet
@@ -192,10 +190,6 @@ impl Chain {
             .join()
             .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
             .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
-        if let Some(s) = &mut self.snapshots {
-            s.saved(saving.road, &base);
-            s.poll(self.hashes.checked);
-        }
         if let Some(s) = &mut self.state_sync {
             s.saved(saving.road, &base);
             s.poll(self.hashes.checked);

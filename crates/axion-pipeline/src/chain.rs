@@ -31,7 +31,7 @@ use crate::pools::drop_apart;
 use crate::recorder::Recorder;
 use crate::rpc_chain::RecentRoads;
 use crate::saves::SaveState;
-use crate::{snapshot, state_sync};
+use crate::state_sync;
 
 pub struct Chain {
     pub engine: Box<dyn Engine + Send>,
@@ -71,9 +71,7 @@ pub struct Chain {
     pub published: Arc<Published>,
     /// The senders of transactions this node admitted, for decoding roads.
     pub senders: Arc<Senders>,
-    /// Writes snapshots of the state, with `--snapshots`.
-    pub snapshots: Option<snapshot::Producer>,
-    /// Writes chapter 04 state-sync snapshots, with `--state-sync-snapshots`.
+    /// Writes chapter 04 state-sync snapshots, with `--state-sync-dir`.
     pub state_sync: Option<state_sync::Producer>,
     /// Hashes a road while the next one executes.
     pub sealer: ThreadPool,
@@ -306,9 +304,6 @@ impl Chain {
             txs,
             receipts,
         };
-        if let Some(s) = &mut self.snapshots {
-            s.executed(index, executed.app_data.encode().to_vec());
-        }
         if let Some(s) = &mut self.state_sync {
             s.executed(index, executed.app_data);
         }

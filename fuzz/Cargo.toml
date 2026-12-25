@@ -77,13 +77,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "snapshot_import"
-path = "fuzz_targets/snapshot_import.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "bud_budlet_decode"
 path = "fuzz_targets/bud_budlet_decode.rs"
 test = false

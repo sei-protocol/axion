@@ -34,7 +34,7 @@ use rayon::prelude::*;
 use axion_storage::import::{database_of, open_with, Checker};
 use axion_storage::{crash, Backend, Result, Retention, State, Store};
 
-use crate::snapshot::MAX_PROOF as MAX_PROOF_BYTES;
+const MAX_PROOF_BYTES: u64 = (16 + 30) << 20;
 
 const MANIFEST_ID_FILE: &str = "manifest.id";
 const MAX_MANIFEST_ID_BYTES: u64 = 256;
@@ -739,13 +739,27 @@ fn live_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::tests::registry;
     use axion_executor::{Row, VisitError};
     use axion_giga::cursor::cursor_value;
     use axion_giga::epochs::Epoch;
     use axion_lthash::LtHash;
+    use axion_p2p::verify::{Committee, Member};
     use axion_state_layout::flat::Database;
     use axion_state_sync::{AnchorSource, MAX_ANCHOR_AGE};
+
+    fn registry(first_road: u64, length: u64) -> crate::epochs::Registry {
+        let genesis = axion_p2p::follow::Genesis {
+            first_road,
+            length,
+            committee: Committee::new(vec![Member {
+                key: [1; 32],
+                weight: 1,
+                joined: 0,
+            }])
+            .unwrap(),
+        };
+        crate::epochs::Registry::open(genesis, None).unwrap()
+    }
 
     struct MemRows(Vec<(Vec<u8>, Row)>);
 

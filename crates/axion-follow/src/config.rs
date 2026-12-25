@@ -403,7 +403,6 @@ pub struct StorageLayer {
     pub store: Option<StoreBackend>,
     pub history: Option<HistorySpec>,
     pub min_free_gib: Option<u64>,
-    pub snapshots_dir: Option<PathBuf>,
     pub state_sync_dir: Option<PathBuf>,
     pub snapshot_every: Option<u64>,
     pub state_sync_mirrors: Option<Vec<String>>,
@@ -548,7 +547,6 @@ impl ConfigFile {
         take!(self.storage.store, overlay.storage.store);
         take!(self.storage.history, overlay.storage.history);
         take!(self.storage.min_free_gib, overlay.storage.min_free_gib);
-        take!(self.storage.snapshots_dir, overlay.storage.snapshots_dir);
         take!(self.storage.state_sync_dir, overlay.storage.state_sync_dir);
         take!(self.storage.snapshot_every, overlay.storage.snapshot_every);
         take!(
@@ -677,7 +675,6 @@ impl ConfigFile {
         cfg.storage.store = parse_typed(&lookup, "AXION_STORE")?;
         cfg.storage.history = parse_typed(&lookup, "AXION_HISTORY")?;
         cfg.storage.min_free_gib = parse_typed(&lookup, "AXION_MIN_FREE_GIB")?;
-        cfg.storage.snapshots_dir = get("AXION_SNAPSHOTS_DIR").map(PathBuf::from);
         cfg.storage.state_sync_dir = get("AXION_STATE_SYNC_DIR").map(PathBuf::from);
         cfg.storage.snapshot_every = parse_typed(&lookup, "AXION_SNAPSHOT_EVERY")?;
         cfg.storage.state_sync_mirrors = get("AXION_STATE_SYNC_MIRRORS").map(|v| {
@@ -798,7 +795,6 @@ pub struct StorageConfig {
     /// Defaults never prune longer history already on disk.
     pub prune_history: bool,
     pub min_free_gib: Option<u64>,
-    pub snapshots_dir: Option<PathBuf>,
     pub state_sync_dir: Option<PathBuf>,
     pub snapshot_every: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -937,18 +933,6 @@ pub fn resolve(
     }
 
     let store = merged.storage.store.unwrap_or_default();
-    if merged.storage.snapshots_dir.is_some() {
-        if data.is_none() {
-            return Err(ConfigError::Validation(
-                "storage.snapshots_dir requires node.data".into(),
-            ));
-        }
-        if store == StoreBackend::Changelog {
-            return Err(ConfigError::Validation(
-                "storage.snapshots_dir requires storage.store = \"redb\"".into(),
-            ));
-        }
-    }
     if merged.storage.state_sync_dir.is_some() {
         if data.is_none() {
             return Err(ConfigError::Validation(
@@ -1006,11 +990,7 @@ pub fn resolve(
 
     let snapshot_every = match merged.storage.snapshot_every {
         Some(n) => require_positive_u64("storage.snapshot_every", n)?,
-        None if merged.storage.state_sync_dir.is_some()
-            && merged.storage.snapshots_dir.is_none() =>
-        {
-            axion_state_sync::SNAPSHOT_INTERVAL
-        }
+        None if merged.storage.state_sync_dir.is_some() => axion_state_sync::SNAPSHOT_INTERVAL,
         None => SNAPSHOT_EVERY,
     };
 
@@ -1083,7 +1063,6 @@ pub fn resolve(
             history,
             prune_history: explicit_history,
             min_free_gib: merged.storage.min_free_gib,
-            snapshots_dir: merged.storage.snapshots_dir,
             state_sync_dir: merged.storage.state_sync_dir,
             snapshot_every,
             state_sync_mirrors,

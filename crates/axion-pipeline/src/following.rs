@@ -103,11 +103,7 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
             let chain = rpc.chain();
             (
                 chain.network.clone(),
-                chain
-                    .snapshots
-                    .as_ref()
-                    .map(|s| s.every())
-                    .or_else(|| chain.state_sync.as_ref().map(|s| s.every())),
+                chain.state_sync.as_ref().map(|s| s.every()),
                 chain.senders.clone(),
                 chain.recoverer.clone(),
                 chain.saved_rows.clone(),
@@ -974,8 +970,7 @@ pub fn replay_buffered_roads(
         if chain.awaits_app_qc() {
             break;
         }
-        let verified_qc = (chain.state_sync.is_some() || chain.snapshots.is_some())
-            .then(|| (road.qc.clone(), road.blocks.clone()));
+        let verified_qc = chain.state_sync.is_some().then(|| road.qc.clone());
         let producers = if has_production {
             Some(
                 crate::decoding::producer_keys(&road.road.header.lane_ranges)
@@ -1007,10 +1002,7 @@ pub fn replay_buffered_roads(
                 .push(record, keep_from)
                 .map_err(|e| format!("recording road {height}: {e}"))?;
         }
-        if let Some((qc, blocks)) = verified_qc {
-            if let Some(s) = &mut chain.snapshots {
-                s.verified(height, qc.clone(), blocks);
-            }
+        if let Some(qc) = verified_qc {
             if let Some(s) = &mut chain.state_sync {
                 s.verified(height, qc, vec![]);
             }

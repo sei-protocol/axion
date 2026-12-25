@@ -242,16 +242,9 @@ pub(super) fn keep_proving(
     executing.push_back((road.block().height, created, received));
     if let Some((qc, blocks)) = proving {
         let mut guard = rpc.chain_mut();
-        let chain = &mut *guard;
         let height = road.block().height;
-        match (&mut chain.snapshots, &mut chain.state_sync) {
-            (Some(s), Some(ss)) => {
-                s.verified(height, qc.clone(), blocks.clone());
-                ss.verified(height, qc, blocks);
-            }
-            (Some(s), None) => s.verified(height, qc, blocks),
-            (None, Some(ss)) => ss.verified(height, qc, blocks),
-            (None, None) => {}
+        if let Some(ss) = &mut guard.state_sync {
+            ss.verified(height, qc, blocks);
         }
     }
     road

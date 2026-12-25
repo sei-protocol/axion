@@ -817,7 +817,7 @@ mod tests {
 
     #[test]
     fn snapshot_producers_follow_epoch_changes_and_restart() {
-        use crate::{snapshot, state_sync};
+        use crate::state_sync;
 
         for length in [5, 2] {
             let dir = tempfile::tempdir().unwrap();
@@ -831,22 +831,13 @@ mod tests {
                 )
                 .unwrap()
             };
-            let producers = |r: &Registry, every| {
-                let archive = snapshot::Producer::new(
-                    dir.path().join("archive"),
-                    "test".into(),
-                    every,
-                    r.clone(),
-                )
-                .unwrap();
-                let sync =
-                    state_sync::Producer::new(dir.path().join("sync"), every, r.clone()).unwrap();
-                (archive, sync)
+            let producer = |r: &Registry, every| {
+                state_sync::Producer::new(dir.path().join("sync"), every, r.clone()).unwrap()
             };
 
-            // Start both writers before governance sets the length of epoch 2.
+            // Start the writer before governance sets the length of epoch 2.
             let r = open();
-            let (archive, sync) = producers(&r, 1);
+            let sync = producer(&r, 1);
             let params = axion_giga::epochs::EpochParams {
                 first_road: 1,
                 params: r.0.params,
@@ -867,23 +858,18 @@ mod tests {
             for road in 1..=close + 1 {
                 let wanted = ![3, 6, close].contains(&road);
                 assert_eq!(
-                    archive.wants(road),
-                    wanted,
-                    "archive road {road}, length {length}"
-                );
-                assert_eq!(
                     sync.wants(road),
                     wanted,
                     "sync road {road}, length {length}"
                 );
             }
-            drop((archive, sync, r));
+            drop((sync, r));
 
             // A cadence of three only hit closing roads at genesis. Road 9
             // is now inside epoch 2 for length five, or starts epoch 3 for two.
-            let (archive, sync) = producers(&open(), 3);
-            assert!(archive.wants(9) && sync.wants(9));
-            assert!(!archive.wants(6) && !sync.wants(6));
+            let sync = producer(&open(), 3);
+            assert!(sync.wants(9));
+            assert!(!sync.wants(6));
         }
     }
 

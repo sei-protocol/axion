@@ -116,10 +116,6 @@ jobs:
           cargo nextest run -p axion-pipeline -p axion-validator -p axion-giga -p axion-rpc
           --features pq,sedna -E 'binary(sedna_road) | test(sedna) | test(genesis::)'
 
-      - name: Test in-memory snapshot seed import
-        if: matrix.name == 'check'
-        run: cargo test -p axion-pipeline --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
-
       - name: Test off-by-default multi-ALPN negotiation
         if: matrix.name == 'check'
         run: cargo test --locked -p axion-p2p --lib --features axion-multi-alpn multi_alpn

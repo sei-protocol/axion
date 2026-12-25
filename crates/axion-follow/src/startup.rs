@@ -7,7 +7,6 @@
 //! | Checked | AppHash tracker | Inclusive; a save can lower it if served AppQCs are not synced. |
 //! | Committed | Validator CommitQC log | Resume after the last persisted CommitQC; restore votes separately. |
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -25,7 +24,7 @@ use axion_p2p::follow::Genesis;
 use axion_pipeline::app_hash::{AppHashTracker, KEEP};
 use axion_pipeline::chain::Chain;
 use axion_pipeline::decoding::SavedRows;
-use axion_pipeline::epochs::{Ahead, Registry};
+use axion_pipeline::epochs::Registry;
 use axion_pipeline::following::{follow_peers, Peer};
 use axion_pipeline::genesis::{check_alloc_resume, check_alloc_start, fingerprint};
 use axion_pipeline::keys::seed;
@@ -37,7 +36,6 @@ use axion_pipeline::recorder::Recorder;
 use axion_pipeline::saves::{
     after_saving, save_for_stop, stop_outcome, SaveState, STOP_SAVE_WITHIN,
 };
-use axion_pipeline::snapshot::{self, OpenOnRead};
 use axion_pipeline::state_sync;
 use axion_rpc::Rpc;
 use axion_storage::{self as storage, disk, import, Store};
@@ -202,7 +200,6 @@ struct ChainConfig {
     expected: import::ChainParams,
     routes: Routes,
     alloc: Arc<Alloc>,
-    snapshot_chain_id: Option<String>,
     genesis_time_secs: Option<u64>,
 }
 
@@ -334,7 +331,6 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         },
     });
 
-    let snapshot_chain_id = flags.snapshots.as_ref().map(|_| native.chain_id.clone());
     let genesis = Genesis {
         committee,
         first_road,
@@ -350,7 +346,6 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
             genesis,
             routes,
             alloc,
-            snapshot_chain_id,
             genesis_time_secs: Some(native.genesis_time.seconds.max(0) as u64),
             expected: import::ChainParams {
                 gas_limit: native.block_gas_limit,
@@ -468,12 +463,11 @@ pub(crate) fn restore_or_import_native(
     if restore.is_some() && dump.is_some() {
         return Err("cannot pass both restore and dump".into());
     }
-    cli::check_restore_pin(restore.as_deref(), app_hash.is_some())?;
+    cli::check_restore_path(restore.as_deref())?;
     let mut config = read_native_config(cfg)?;
     config.flags.restore = restore;
     config.flags.dump = dump;
     config.flags.app_hash = app_hash;
-    config.flags.snapshots = None;
     config.flags.state_sync_snapshots = None;
     let dir = config
         .flags
@@ -539,7 +533,6 @@ fn open_chain(
         genesis,
         routes,
         alloc,
-        snapshot_chain_id,
         genesis_time_secs,
         expected,
     } = config;
@@ -590,7 +583,6 @@ fn open_chain(
         routes: Arc::new(routes),
         published: Published::new(),
         senders: Arc::default(),
-        snapshots: None,
         state_sync: None,
         sealer: sealer()?,
         recovering: SenderRecovery::new(recoverer.clone()),
@@ -604,7 +596,7 @@ fn open_chain(
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
         disk::watch(
             dir.clone(),
-            flags.snapshots.clone(),
+            flags.state_sync_snapshots.clone(),
             flags
                 .min_free_gib
                 .unwrap_or(disk::MIN_FREE_GIB)
@@ -641,15 +633,6 @@ fn open_chain(
             .check(chain.hashes.checked + 1)
             .map_err(|e| at(&e))?;
         chain.reach_epochs(chain.next - 1).map_err(|e| at(&e))?;
-        if let Some((dir, chain_id)) = flags.snapshots.as_ref().zip(snapshot_chain_id) {
-            let producer = snapshot::Producer::new(
-                dir.clone(),
-                chain_id,
-                snapshot_every,
-                chain.epochs.clone(),
-            );
-            chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
-        }
         if let Some(dir) = &flags.state_sync_snapshots {
             let producer =
                 state_sync::Producer::new(dir.clone(), snapshot_every, chain.epochs.clone());
@@ -710,19 +693,11 @@ fn open_store(
                 &axion_state_sync::Params::PROTOCOL,
             )
         }
-        Some(archive) => {
-            // The legacy zstd/tar proof uses the startup epoch registry.
-            let source: Box<dyn Read> = if archive.as_os_str() == "-" {
-                Box::new(std::io::stdin().lock())
-            } else {
-                Box::new(OpenOnRead {
-                    path: archive.clone(),
-                    file: None,
-                })
-            };
-            let epochs = Ahead(&chain.epochs);
-            snapshot::open(backend, dir, retention, source, &epochs, expected, followed)
-        }
+        Some(other) => Err(format!(
+            "{}: expected a chapter 04 state-sync snapshot directory (containing manifest.id)",
+            other.display()
+        )
+        .into()),
         None => import::open(backend, dir, retention, dump, expected, followed),
     }
 }

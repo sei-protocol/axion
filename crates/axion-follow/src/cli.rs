@@ -327,10 +327,6 @@ pub struct NodeArgs {
     #[arg(long)]
     pub min_free_gib: Option<u64>,
 
-    /// Directory for periodic full snapshots.
-    #[arg(long)]
-    pub snapshots_dir: Option<PathBuf>,
-
     /// Directory for state-sync snapshots.
     #[arg(long)]
     pub state_sync_dir: Option<PathBuf>,
@@ -497,9 +493,9 @@ pub enum SnapshotCmd {
         /// Path to the chapter 04 state-sync snapshot directory.
         path: PathBuf,
     },
-    /// Restore a chapter 04 snapshot directory, HTTP/S3 mirrors, or zstd/tar archive into a data directory.
+    /// Restore a chapter 04 snapshot directory or HTTP/S3 mirrors into a data directory.
     Restore {
-        /// Path to a chapter 04 snapshot directory, zstd/tar archive, or "-" for stdin.
+        /// Path to a chapter 04 snapshot directory.
         /// Omit when restoring from `--mirror`.
         path: Option<PathBuf>,
         /// HTTP/S3/CDN mirror base URL for chapter 04 state-sync restore (repeatable).
@@ -1214,7 +1210,6 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     cfg.storage.store = args.store;
     cfg.storage.history = args.history;
     cfg.storage.min_free_gib = args.min_free_gib;
-    cfg.storage.snapshots_dir = args.snapshots_dir;
     cfg.storage.state_sync_dir = args.state_sync_dir;
     cfg.storage.snapshot_every = args.snapshot_every;
     if !args.state_sync_mirrors.is_empty() {

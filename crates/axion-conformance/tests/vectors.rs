@@ -862,6 +862,7 @@ fn consensus_params(v: &Value) -> Result<ConsensusParams, String> {
 fn check_block_epoch(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let params = EpochParams {
+        chain_id: 1,
         first_road: json_u64(&input["first_road"])?,
         params: ConsensusParams {
             epoch_length: json_u64(&input["epoch_length"])?,
@@ -901,6 +902,7 @@ fn check_epoch_registry(case: &Value) -> Result<(), String> {
             .collect()
     };
     let params = EpochParams {
+        chain_id: json_u64(&input["chain_id"])?,
         first_road: json_u64(&input["first_road"])?,
         params: ConsensusParams {
             epoch_length: json_u64(&input["epoch_length"])?,
@@ -1018,6 +1020,7 @@ fn signature(v: &Value) -> Built<ab::Signature> {
 
 fn lane_header(v: &Value) -> Built<ab::BlockHeader> {
     Ok(ab::BlockHeader {
+        chain_id: opt(v, "chain_id", json_u64)?,
         lane_id: opt(v, "lane_id", lane_id)?,
         block_number: opt(v, "height", json_u64)?,
         parent_hash: opt(v, "parent_hash", hex_value)?,
@@ -1074,6 +1077,7 @@ fn lane_range(v: &Value) -> Built<ab::LaneRange> {
 
 fn road_header(v: &Value) -> Built<ab::RoadBlockHeader> {
     Ok(ab::RoadBlockHeader {
+        chain_id: opt(v, "chain_id", json_u64)?,
         timestamp: opt(v, "timestamp", timestamp)?,
         lane_ranges: many(v, "lane_ranges", lane_range)?,
         epoch_index: opt(v, "epoch_index", json_u64)?,
@@ -1109,6 +1113,7 @@ road_votes! {
 
 fn timeout_vote(v: &Value) -> Built<ab::TimeoutVote> {
     Ok(ab::TimeoutVote {
+        chain_id: opt(v, "chain_id", json_u64)?,
         view: opt(v, "view", view)?,
         latest_prepare_qc_view_number: opt(v, "latest_prepare_qc_view_number", json_u64)?,
     })
@@ -1116,6 +1121,7 @@ fn timeout_vote(v: &Value) -> Built<ab::TimeoutVote> {
 
 fn app_proposal(v: &Value) -> Built<ab::AppProposal> {
     Ok(ab::AppProposal {
+        chain_id: opt(v, "chain_id", json_u64)?,
         app_hash: opt(v, "app_hash", hex_value)?,
         epoch_index: opt(v, "epoch_index", json_u64)?,
         road_index: opt(v, "height", json_u64)?,
@@ -1265,6 +1271,7 @@ fn hashed(name: &str, v: &Value) -> Built<(Vec<u8>, ab::Hash)> {
 fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
     Ok(match name {
         "autobahn.Epoch" => Epoch::new(
+            json_u64(&v["committee"]["chain_id"])?,
             consensus_params(&v["params"])?,
             json_u64(&v["index"])?,
             json_u64(&v["first_road"])?,
@@ -1391,6 +1398,7 @@ fn check_timestamp(case: &Value) -> Result<(), String> {
         ..Default::default()
     };
     let header = ab::BlockHeader {
+        chain_id: Some(1),
         lane_id: Some(ab::LaneId {
             validator: Some(ab::PublicKey {
                 ed25519: Some(vec![0; 32]),
@@ -1429,7 +1437,8 @@ fn check_road_parent(case: &Value) -> Result<(), String> {
             })
         })
         .collect::<Built<Vec<_>>>()?;
-    let mut committee = axion_p2p::verify::Committee::new(members).map_err(|e| e.to_string())?;
+    let mut committee = axion_p2p::verify::Committee::new(json_u64(&input["chain_id"])?, members)
+        .map_err(|e| e.to_string())?;
     if let Some(cap) = input.get("lane_range_cap") {
         let limits = LaneLimits::new(json_u64(cap)?, committee.lane_limits().buffer())?;
         committee = committee.with_lane_limits(limits);
@@ -2657,6 +2666,7 @@ fn check_state_sync(case: &Value) -> Result<(), String> {
                             })
                             .collect::<Result<Vec<_>, String>>()?;
                         Ok(Epoch::new(
+                            u64_of(&input["chain_id"])?,
                             consensus_params(&e["params"])?,
                             u64_of(&e["index"])?,
                             u64_of(&e["first_road"])?,

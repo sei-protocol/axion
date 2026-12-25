@@ -717,6 +717,7 @@ mod tests {
         let gas_limit = 10_000_000u64;
 
         let header = RoadBlockHeader {
+            chain_id: Some(chain_id),
             index: Some(road),
             epoch_index: Some(0),
             timestamp: Some(Timestamp {
@@ -728,6 +729,7 @@ mod tests {
         };
         let header_hash = axion_p2p::autobahn::hash(&header);
         let ep_params = EpochParams {
+            chain_id,
             first_road: 1,
             params: Default::default(),
             weights: vec![(pk, 1)],
@@ -785,6 +787,7 @@ mod tests {
         )
         .to_vec();
         let app_vote = AppProposal {
+            chain_id: Some(chain_id),
             road_index: Some(road),
             epoch_index: Some(0),
             app_hash: Some(app_hash.to_vec()),

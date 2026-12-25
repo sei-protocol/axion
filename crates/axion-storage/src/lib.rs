@@ -11,6 +11,8 @@
 //! previous save whole; history indexing and index-table merges are crash-safe
 //! and resume on open.
 
+#[cfg(feature = "bud-proofs")]
+pub mod bud;
 pub mod changelog;
 pub mod disk;
 pub mod history;

@@ -1382,6 +1382,7 @@ name = "axion-storage"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "axion-bud",
  "axion-engine",
  "axion-flat-state",
  "axion-giga",
@@ -1398,6 +1399,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]

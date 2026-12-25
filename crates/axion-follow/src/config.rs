@@ -409,6 +409,8 @@ pub struct StorageLayer {
     pub state_sync_road: Option<u64>,
     pub state_sync_manifest_id: Option<String>,
     pub state_sync_app_hash: Option<String>,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_history: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +567,10 @@ impl ConfigFile {
             self.storage.state_sync_app_hash,
             overlay.storage.state_sync_app_hash
         );
+        #[cfg(feature = "bud-proofs")]
+        {
+            take!(self.storage.bud_history, overlay.storage.bud_history);
+        }
 
         if let Some(ov) = overlay.validator {
             let v = self.validator.get_or_insert_with(ValidatorLayer::default);
@@ -694,6 +700,10 @@ impl ConfigFile {
         cfg.storage.state_sync_road = parse_typed(&lookup, "AXION_STATE_SYNC_ROAD")?;
         cfg.storage.state_sync_manifest_id = get("AXION_STATE_SYNC_MANIFEST_ID");
         cfg.storage.state_sync_app_hash = get("AXION_STATE_SYNC_APP_HASH");
+        #[cfg(feature = "bud-proofs")]
+        {
+            cfg.storage.bud_history = parse_typed(&lookup, "AXION_BUD_HISTORY")?;
+        }
 
         let v = ValidatorLayer {
             key: get("AXION_VALIDATOR_KEY").map(PathBuf::from),
@@ -813,6 +823,8 @@ pub struct StorageConfig {
     pub state_sync_manifest_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_sync_app_hash: Option<String>,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_history: u64,
 }
 
 impl StorageConfig {
@@ -1009,6 +1021,24 @@ pub fn resolve(
         data.is_some(),
     )?;
 
+    #[cfg(feature = "bud-proofs")]
+    let bud_history = {
+        let bud_history = merged.storage.bud_history.unwrap_or(0);
+        if bud_history > 0 {
+            if data.is_none() {
+                return Err(ConfigError::Validation(
+                    "storage.bud_history requires node.data".into(),
+                ));
+            }
+            if merged.node.role == Some(Role::Validator) || validator_cfg.is_some() {
+                return Err(ConfigError::Validation(
+                    "storage.bud_history is not supported on validators".into(),
+                ));
+            }
+        }
+        bud_history
+    };
+
     let explicit_history = merged.storage.history.is_some();
     let history = resolve_history(
         merged.node.role,
@@ -1077,6 +1107,8 @@ pub fn resolve(
             state_sync_road,
             state_sync_manifest_id,
             state_sync_app_hash,
+            #[cfg(feature = "bud-proofs")]
+            bud_history,
         },
         validator: validator_cfg,
         upgrades: UpgradesConfig {
@@ -1716,5 +1748,50 @@ slh_sign_threads = 0
         let msg = err.to_string();
         assert!(msg.contains("AXION_SNAPSHOTS_DIR"), "{msg}");
         assert!(msg.contains("AXION_STATE_SYNC_DIR"), "{msg}");
+    }
+
+    #[cfg(feature = "bud-proofs")]
+    #[test]
+    fn bud_history_defaults_and_validator_rejection() {
+        let rpc_toml = "[node]\nrole = 'rpc'\ndata = '/tmp/data'\n";
+        let rpc_cfg = resolve(
+            Some(PathBuf::from("/h")),
+            ConfigFile::parse_toml(rpc_toml).unwrap(),
+            ConfigFile::default(),
+            ConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(rpc_cfg.storage.bud_history, 0);
+
+        let rpc_on = "[node]\nrole = 'rpc'\ndata = '/tmp/data'\n[storage]\nbud_history = 1000\n";
+        let rpc_on_cfg = resolve(
+            Some(PathBuf::from("/h")),
+            ConfigFile::parse_toml(rpc_on).unwrap(),
+            ConfigFile::default(),
+            ConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(rpc_on_cfg.storage.bud_history, 1000);
+
+        // Validators must reject bud_history > 0.
+        let mut val_file = ConfigFile::parse_toml(validator_toml()).unwrap();
+        val_file.storage.bud_history = Some(100);
+        let err =
+            resolve(None, val_file, ConfigFile::default(), ConfigFile::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("not supported on validators"),
+            "{err}"
+        );
+
+        // bud_history > 0 without node.data is rejected.
+        let no_data = "[node]\ngenesis = '/tmp/g.json'\n[storage]\nbud_history = 100\n";
+        let err = resolve(
+            None,
+            ConfigFile::parse_toml(no_data).unwrap(),
+            ConfigFile::default(),
+            ConfigFile::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requires node.data"), "{err}");
     }
 }

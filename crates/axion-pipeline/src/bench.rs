@@ -137,6 +137,14 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         saves: SaveState::default(),
         save_before_halt: false,
         history: VALIDATOR_HISTORY,
+        #[cfg(feature = "bud-proofs")]
+        bud_history: 0,
+        #[cfg(feature = "bud-proofs")]
+        bud_store: None,
+        #[cfg(feature = "bud-proofs")]
+        bud_recorder: None,
+        #[cfg(feature = "bud-proofs")]
+        head_bud: None,
     }
 }
 

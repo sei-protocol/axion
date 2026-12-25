@@ -580,6 +580,14 @@ fn open_chain(
         saves,
         save_before_halt: false,
         history: flags.retention.roads,
+        #[cfg(feature = "bud-proofs")]
+        bud_history: if member { 0 } else { flags.bud_history },
+        #[cfg(feature = "bud-proofs")]
+        bud_store: None,
+        #[cfg(feature = "bud-proofs")]
+        bud_recorder: None,
+        #[cfg(feature = "bud-proofs")]
+        head_bud: None,
         validator: None,
         routes: Arc::new(routes),
         published: Published::new(),
@@ -644,6 +652,18 @@ fn open_chain(
             let recorder = Arc::new(Recorder::spawn(store.clone(), !flags.serving));
             let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
             chain.recorder = Some(recorder);
+        }
+        #[cfg(feature = "bud-proofs")]
+        if chain.bud_history > 0 && !member {
+            let bud_store = Arc::new(axion_storage::bud::BudStore::open(dir).map_err(|e| at(&e))?);
+            let _ = bud_store
+                .truncate_after(chain.next.saturating_sub(1))
+                .map_err(|e| at(&e))?;
+            let bud_recorder = Arc::new(axion_pipeline::bud_recorder::BudRecorder::spawn(
+                bud_store.clone(),
+            ));
+            chain.bud_store = Some(bud_store);
+            chain.bud_recorder = Some(bud_recorder);
         }
         chain.store = Some(store);
         resumed

@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [features]
+bud-proofs = []
 sedna = []
 pq = ["axion-p2p/pq", "dep:axion-pq"]
 zero-downtime-upgrades = ["axion-gov/zero-downtime-upgrades"]

@@ -22,6 +22,8 @@ use crate::apphash::{
     bud_hash, bud_payload, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash,
     Receipt,
 };
+#[cfg(feature = "bud-proofs")]
+use crate::apphash::{BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
@@ -192,6 +194,47 @@ pub fn prevrandao(seconds: u64, nanos: u32) -> Hash {
     keccak256(unix_nanos(seconds, nanos).to_be_bytes()).0
 }
 
+/// Retained BUD tree and sorted budlets from sealing one road, so proofs
+/// can be served without re-hashing the block's mutations.
+#[cfg(feature = "bud-proofs")]
+#[derive(Debug, Clone)]
+pub struct BudBlock {
+    pub app_data: AppHashData,
+    pub budlets: Vec<OwnedBudlet>,
+    pub tree: BudTree,
+}
+
+#[cfg(feature = "bud-proofs")]
+impl BudBlock {
+    /// Generates a BUD inclusion proof for `key`, or `None` if `key` was not
+    /// modified in this road.
+    pub fn prove(&self, key: &[u8]) -> Result<Option<BudProof>, BudError> {
+        self.tree.prove_owned(&self.budlets, key)
+    }
+
+    /// Generates a BUD state proof for `key`, or `None` if `key` was not
+    /// modified in this road.
+    pub fn state_proof(&self, key: &[u8]) -> Result<Option<BudStateProof>, BudError> {
+        let Some(proof) = self.prove(key)? else {
+            return Ok(None);
+        };
+        BudStateProof::new(self.app_data, proof).map(Some)
+    }
+
+    /// Approximate heap footprint in bytes for cache accounting.
+    pub fn heap_bytes(&self) -> usize {
+        let budlets_bytes: usize = self
+            .budlets
+            .iter()
+            .map(OwnedBudlet::heap_bytes)
+            .sum::<usize>()
+            .saturating_add(self.budlets.capacity() * std::mem::size_of::<OwnedBudlet>());
+        std::mem::size_of::<Self>()
+            .saturating_add(budlets_bytes)
+            .saturating_add(self.tree.heap_bytes())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Executed {
     pub output: BlockOutput,
@@ -199,6 +242,8 @@ pub struct Executed {
     pub bud_hash: Hash,
     pub receipt_hash: Hash,
     pub app_data: AppHashData,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_block: Option<Arc<BudBlock>>,
     pub tip: Tip,
     /// The base fee schedule the block's cursor row holds: its own base fee,
     /// then those of the blocks after it.
@@ -384,6 +429,8 @@ pub struct Seal {
     bud_hash: Hash,
     receipt_hash: Hash,
     app_data: AppHashData,
+    #[cfg(feature = "bud-proofs")]
+    bud_block: Option<Arc<BudBlock>>,
     tip: Tip,
     cursor: Pending,
 }
@@ -392,6 +439,12 @@ impl Seal {
     /// The 177-byte `AppHashData` record sealed for this road.
     pub fn app_data(&self) -> AppHashData {
         self.app_data
+    }
+
+    /// The retained BUD tree and sorted budlets, when sealed with retention enabled.
+    #[cfg(feature = "bud-proofs")]
+    pub fn bud_block(&self) -> Option<&Arc<BudBlock>> {
+        self.bud_block.as_ref()
     }
 }
 
@@ -1048,6 +1101,29 @@ pub fn seal(
     tip: &Tip,
     plan: &Plan,
 ) -> Result<Seal, ExecuteError> {
+    seal_inner(state, network, tip, plan, false)
+}
+
+/// Like [`seal`], and when `retain_bud` is true also keeps the sorted budlets
+/// and built BUD Merkle tree on the returned [`Seal`] with zero extra hashing.
+#[cfg(feature = "bud-proofs")]
+pub fn seal_with_bud(
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    retain_bud: bool,
+) -> Result<Seal, ExecuteError> {
+    seal_inner(state, network, tip, plan, retain_bud)
+}
+
+fn seal_inner(
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    #[cfg_attr(not(feature = "bud-proofs"), allow(unused_variables))] retain_bud: bool,
+) -> Result<Seal, ExecuteError> {
     state
         .check_staged(&plan.pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
@@ -1138,6 +1214,18 @@ pub fn seal(
         }
     }
     let evm_lattice = lattice.checksum();
+    #[cfg(feature = "bud-proofs")]
+    let (bud_hash, bud_tree) = if retain_bud {
+        let (budlets, tree) =
+            budlets_tree(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
+        (tree.bud_hash(), Some((budlets, tree)))
+    } else {
+        (
+            budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?,
+            None,
+        )
+    };
+    #[cfg(not(feature = "bud-proofs"))]
     let bud_hash = budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
     let app_data = AppHashData {
         chain_id: network.evm.chain_id,
@@ -1149,12 +1237,22 @@ pub fn seal(
         previous: tip.app_hash,
     };
     let app_hash = app_data.hash();
+    #[cfg(feature = "bud-proofs")]
+    let bud_block = bud_tree.map(|(budlets, tree)| {
+        Arc::new(BudBlock {
+            app_data,
+            budlets,
+            tree,
+        })
+    });
     Ok(Seal {
         evm_lattice,
         state_hash,
         bud_hash,
         receipt_hash,
         app_data,
+        #[cfg(feature = "bud-proofs")]
+        bud_block,
         tip: Tip {
             app_hash,
             legacy_hash: legacy,
@@ -1196,6 +1294,8 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         bud_hash: seal.bud_hash,
         receipt_hash: seal.receipt_hash,
         app_data: seal.app_data,
+        #[cfg(feature = "bud-proofs")]
+        bud_block: seal.bud_block,
         tip: seal.tip,
         base_fees,
         removed,
@@ -1266,11 +1366,42 @@ pub fn seal_and_plan(
     plan: &Plan,
     next: Decoded,
 ) -> (Timed<Seal>, Timed<Plan>) {
+    seal_and_plan_inner(engine, sealer, state, network, tip, plan, next, false)
+}
+
+/// Like [`seal_and_plan`], and when `retain_bud` is true keeps the sorted
+/// budlets and built BUD Merkle tree on the returned [`Seal`].
+#[cfg(feature = "bud-proofs")]
+#[allow(clippy::too_many_arguments)]
+pub fn seal_and_plan_with_bud(
+    engine: &dyn Engine,
+    sealer: &ThreadPool,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    next: Decoded,
+    retain_bud: bool,
+) -> (Timed<Seal>, Timed<Plan>) {
+    seal_and_plan_inner(engine, sealer, state, network, tip, plan, next, retain_bud)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_and_plan_inner(
+    engine: &dyn Engine,
+    sealer: &ThreadPool,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    next: Decoded,
+    retain_bud: bool,
+) -> (Timed<Seal>, Timed<Plan>) {
     // A vote in r+1 may refer to the exact post-state of r. Make that
     // dependency explicit only for chains that pay for attestations.
     if network.participation().is_some() {
         let began = Instant::now();
-        let sealed = sealer.install(|| seal(state, network, tip, plan));
+        let sealed = sealer.install(|| seal_inner(state, network, tip, plan, retain_bud));
         let elapsed = began.elapsed();
         let started = Instant::now();
         let following = match &sealed {
@@ -1287,7 +1418,7 @@ pub fn seal_and_plan(
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| {
             let started = Instant::now();
-            let seal = seal(state, network, tip, plan);
+            let seal = seal_inner(state, network, tip, plan, retain_bud);
             sealed = Some((seal, started.elapsed(), began.elapsed()));
         });
         let started = Instant::now();
@@ -1336,6 +1467,48 @@ fn budlets_hash(changes: &[RowChange], extra: &[RowChange]) -> Result<Hash, Bloc
         })
         .collect();
     bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))
+}
+
+/// Builds the sorted owned budlets and retained BUD Merkle tree for the rows a
+/// block changes, merging `extra` (sorted) into `changes` (sorted) in key order.
+#[cfg(feature = "bud-proofs")]
+fn budlets_tree(
+    changes: &[RowChange],
+    extra: &[RowChange],
+) -> Result<(Vec<OwnedBudlet>, BudTree), BlockError> {
+    let malformed = |key: &[u8]| {
+        BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
+    };
+    let mut budlets = Vec::with_capacity(changes.len() + extra.len());
+    let (mut i, mut j) = (0, 0);
+    while i < changes.len() || j < extra.len() {
+        let row = if j >= extra.len() || (i < changes.len() && changes[i].0 <= extra[j].0) {
+            let r = &changes[i];
+            i += 1;
+            r
+        } else {
+            let r = &extra[j];
+            j += 1;
+            r
+        };
+        let (key, old, new) = row;
+        let value = match new {
+            Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
+            None => Vec::new(),
+        };
+        let (previous, since) = match old {
+            Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
+            None => (Vec::new(), 0),
+        };
+        budlets.push(OwnedBudlet {
+            key: key.clone(),
+            value,
+            previous,
+            not_modified_since: since,
+        });
+    }
+    let tree = BudTree::from_owned(&budlets).map_err(|e| BlockError::Internal(e.to_string()))?;
+    Ok((budlets, tree))
 }
 
 #[cfg(test)]

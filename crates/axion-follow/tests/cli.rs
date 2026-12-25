@@ -69,6 +69,7 @@ fn version_reports_feature_gate() {
         stdout.contains("weighted-fees"),
         cfg!(feature = "weighted-fees")
     );
+    assert_eq!(stdout.contains("bud-proofs"), cfg!(feature = "bud-proofs"));
     #[cfg(feature = "pq")]
     assert!(stdout.contains("pq)"), "expected pq in version: {stdout}");
     #[cfg(not(feature = "pq"))]

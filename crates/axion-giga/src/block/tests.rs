@@ -2094,3 +2094,87 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
         });
     }
 }
+
+#[cfg(feature = "bud-proofs")]
+#[test]
+fn seal_with_bud_matches_seal_and_builds_verifiable_proofs() {
+    let network = Network::giga_testnet_0(1);
+    let mut state = FlatState::new();
+    let tip = Tip::default();
+    let block = Block {
+        height: 1,
+        timestamp: 1_700_000_001,
+        time_nanos: 1_700_000_001 * 1_000_000_000,
+        prevrandao: [0; 32],
+        hash: [0x11; 32],
+        txs: Vec::new(),
+    };
+    let planned = plan(&Sequential, &state, &network, &tip, decode(&network, block)).unwrap();
+
+    let plain = seal(&state, &network, &tip, &planned).unwrap();
+    assert!(plain.bud_block().is_none());
+
+    let retained = seal_with_bud(&state, &network, &tip, &planned, true).unwrap();
+    assert_eq!(retained.app_data(), plain.app_data());
+    assert_eq!(retained.app_data().hash(), plain.app_data().hash());
+
+    let executed = apply(&mut state, planned, retained).unwrap();
+    let bud_block = executed.bud_block.as_ref().expect("bud block retained");
+    assert_eq!(bud_block.app_data, executed.app_data);
+    assert_eq!(bud_block.tree.bud_hash(), executed.bud_hash);
+    assert!(!bud_block.budlets.is_empty());
+
+    let app_hash = executed.app_data.hash();
+    for budlet in &bud_block.budlets {
+        let proof = bud_block.prove(&budlet.key).unwrap().unwrap();
+        assert_eq!(proof.verify(&executed.bud_hash), Ok(true));
+        let sp = bud_block.state_proof(&budlet.key).unwrap().unwrap();
+        assert!(sp.verify(&app_hash, network.evm.chain_id));
+        assert_eq!(sp.value_at(1), Some(budlet.value.as_slice()));
+    }
+    assert_eq!(bud_block.prove(b"absent-key").unwrap(), None);
+    assert_eq!(bud_block.state_proof(b"absent-key").unwrap(), None);
+
+    // Block 2 on populated state: updates existing rows (non-empty `previous`
+    // and `not_modified_since == 1`) alongside new rows, confirming hash parity
+    // between `seal` and `seal_with_bud` across multi-block state transitions.
+    let tip2 = executed.tip;
+    let block2 = Block {
+        height: 2,
+        timestamp: 1_700_000_002,
+        time_nanos: 1_700_000_002 * 1_000_000_000,
+        prevrandao: [0; 32],
+        hash: [0x22; 32],
+        txs: Vec::new(),
+    };
+    let planned2 = plan(
+        &Sequential,
+        &state,
+        &network,
+        &tip2,
+        decode(&network, block2),
+    )
+    .unwrap();
+    let plain2 = seal(&state, &network, &tip2, &planned2).unwrap();
+    let retained2 = seal_with_bud(&state, &network, &tip2, &planned2, true).unwrap();
+    assert_eq!(retained2.app_data(), plain2.app_data());
+    assert_eq!(retained2.app_data().hash(), plain2.app_data().hash());
+
+    let executed2 = apply(&mut state, planned2, retained2).unwrap();
+    let bud2 = executed2.bud_block.as_ref().expect("bud block 2 retained");
+    assert!(
+        bud2.budlets
+            .iter()
+            .any(|b| !b.previous.is_empty() && b.not_modified_since == 1),
+        "expected updated existing row with non-empty previous and since == 1"
+    );
+    let app_hash2 = executed2.app_data.hash();
+    for budlet in &bud2.budlets {
+        let sp = bud2.state_proof(&budlet.key).unwrap().unwrap();
+        assert!(sp.verify(&app_hash2, network.evm.chain_id));
+        assert_eq!(sp.value_at(2), Some(budlet.value.as_slice()));
+        if !budlet.previous.is_empty() {
+            assert_eq!(sp.value_at(1), Some(budlet.previous.as_slice()));
+        }
+    }
+}

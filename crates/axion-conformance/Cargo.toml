@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+bud-proofs = ["axion-giga/bud-proofs", "axion-pipeline/bud-proofs"]
 pq = ["axion-executor/pq", "axion-p2p/pq", "axion-pipeline/pq", "dep:axion-pq", "dep:axion-pq-auth"]
 zero-downtime-upgrades = ["axion-pipeline/zero-downtime-upgrades"]
 

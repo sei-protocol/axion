@@ -108,7 +108,7 @@ pub struct GovStore<'s> {
 #[derive(Clone, Copy)]
 pub struct Queue(Heap);
 
-fn queue_key(end: u64, id: u64) -> [u8; 32] {
+pub(super) fn queue_key(end: u64, id: u64) -> [u8; 32] {
     let mut key = [0; 32];
     key[16..24].copy_from_slice(&end.to_be_bytes());
     key[24..].copy_from_slice(&id.to_be_bytes());

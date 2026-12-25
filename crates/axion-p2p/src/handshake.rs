@@ -8,9 +8,11 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::autobahn::{msg_hash, MsgKind, NodePublicKey, PublicKey, Signature};
 use crate::ed25519;
 use crate::hot;
 use crate::secret::{put_uvarint, Challenge, SecretConnection};
+use crate::verify::TAG;
 
 const MAX_SIZE: u64 = 1 << 20;
 const MAX_PEX_ADDRS: usize = 100;
@@ -21,30 +23,107 @@ const VALIDATOR_TAG: &[u8] = b"SEI_GIGA_VALIDATOR_HANDSHAKE_V1";
 const SIP9_NODE_PREFIX: &[u8] = b"SEI_GIGA_NODE_HANDSHAKE_V2";
 const SIP9_VALIDATOR_CONTEXT: &[u8] = b"SEI_GIGA_VALIDATOR_HANDSHAKE_V2";
 
-#[derive(Clone, PartialEq, Message)]
-struct NodePublicKey {
-    #[prost(bytes = "vec", tag = "1")]
-    ed25519: Vec<u8>,
-}
-
+/// sei-tendermint's `HandshakeV2`.
 #[derive(Clone, PartialEq, Message)]
 struct HandshakeMsg {
     #[prost(message, optional, tag = "1")]
     node_auth_key: Option<NodePublicKey>,
     #[prost(bytes = "vec", tag = "2")]
     node_auth_sig: Vec<u8>,
-    #[prost(bool, tag = "3")]
-    sei_giga_connection: bool,
     #[prost(string, optional, tag = "4")]
     self_addr: Option<String>,
     #[prost(string, repeated, tag = "5")]
     pex_addrs: Vec<String>,
-    #[prost(bytes = "vec", optional, tag = "6")]
-    validator_auth_key: Option<Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "7")]
-    validator_auth_sig: Option<Vec<u8>>,
-    #[prost(string, optional, tag = "8")]
-    evm_rpc: Option<String>,
+    #[prost(message, optional, tag = "12")]
+    giga: Option<GigaMsg>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GigaMsg {
+    #[prost(message, optional, tag = "1")]
+    validator: Option<ValidatorMsg>,
+    #[prost(message, optional, tag = "2")]
+    expected_node_key: Option<NodePublicKey>,
+    #[prost(message, optional, tag = "3")]
+    expected_validator: Option<PublicKey>,
+    #[prost(uint64, optional, tag = "4")]
+    chain_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ValidatorMsg {
+    #[prost(message, optional, tag = "1")]
+    auth: Option<SignedChallenge>,
+    #[prost(string, optional, tag = "2")]
+    evm_rpc_url: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SignedChallenge {
+    #[prost(message, optional, tag = "1")]
+    pub msg: Option<ChallengeMsg>,
+    #[prost(message, optional, tag = "2")]
+    pub sig: Option<Signature>,
+}
+
+/// What a validator signs to prove its key to a peer of one session.
+#[derive(Clone, PartialEq, Message)]
+pub struct ChallengeMsg {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub session_key: Option<Vec<u8>>,
+    #[prost(bool, optional, tag = "2")]
+    pub is_server: Option<bool>,
+    #[prost(uint64, optional, tag = "3")]
+    pub chain_id: Option<u64>,
+}
+
+/// The chain a node is on, its side of the session, and the peer a dialer
+/// expects to reach.
+#[derive(Debug, Clone, Copy)]
+pub struct Giga {
+    chain_id: u64,
+    role: Role,
+    expected_node_key: Option<[u8; 32]>,
+    expected_validator: Option<[u8; 32]>,
+}
+
+impl Giga {
+    /// Dials the node `node_key`, which runs `validator` when that is given.
+    pub fn dial(chain_id: u64, node_key: [u8; 32], validator: Option<[u8; 32]>) -> Self {
+        Self {
+            chain_id,
+            role: Role::Client,
+            expected_node_key: Some(node_key),
+            expected_validator: validator,
+        }
+    }
+
+    pub fn accept(chain_id: u64) -> Self {
+        Self {
+            chain_id,
+            role: Role::Server,
+            expected_node_key: None,
+            expected_validator: None,
+        }
+    }
+
+    fn claim(&self, challenge: &Challenge, signer: Role) -> ChallengeMsg {
+        ChallengeMsg {
+            session_key: Some(challenge.to_vec()),
+            is_server: Some(signer == Role::Server),
+            chain_id: Some(self.chain_id),
+        }
+    }
+}
+
+/// The signing domain of a validator's claim: a post-quantum committee keeps
+/// its own.
+fn claim_tag() -> &'static [u8] {
+    if hot::enabled() {
+        VALIDATOR_TAG
+    } else {
+        TAG
+    }
 }
 
 /// What a peer proved and advertised during the handshake.
@@ -82,18 +161,16 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
     seed: &[u8; 32],
     self_addr: Option<&str>,
+    giga: &Giga,
 ) -> Result<(SecretConnection<S>, Peer)> {
-    handshake_over(SecretConnection::new(io).await?, seed, self_addr).await
-}
-
-/// [`handshake`] over a connection already established.
-pub async fn handshake_over<S: AsyncRead + AsyncWrite + Unpin>(
-    conn: SecretConnection<S>,
-    seed: &[u8; 32],
-    self_addr: Option<&str>,
-) -> Result<(SecretConnection<S>, Peer)> {
-    let msg = node_msg(&conn.challenge, seed, self_addr.map(str::to_owned));
-    exchange(conn, msg).await
+    exchange(
+        SecretConnection::new(io).await?,
+        seed,
+        self_addr,
+        None,
+        giga,
+    )
+    .await
 }
 
 /// The secret key of a committee member and the EVM RPC URL it advertises.
@@ -109,8 +186,16 @@ pub async fn handshake_as_validator<S: AsyncRead + AsyncWrite + Unpin>(
     seed: &[u8; 32],
     self_addr: &str,
     validator: Validator<'_>,
+    giga: &Giga,
 ) -> Result<(SecretConnection<S>, Peer)> {
-    handshake_as_validator_over(SecretConnection::new(io).await?, seed, self_addr, validator).await
+    handshake_as_validator_over(
+        SecretConnection::new(io).await?,
+        seed,
+        self_addr,
+        validator,
+        giga,
+    )
+    .await
 }
 
 /// [`handshake_as_validator`] over a connection already established.
@@ -119,60 +204,117 @@ pub async fn handshake_as_validator_over<S: AsyncRead + AsyncWrite + Unpin>(
     seed: &[u8; 32],
     self_addr: &str,
     validator: Validator<'_>,
+    giga: &Giga,
 ) -> Result<(SecretConnection<S>, Peer)> {
-    let mut msg = node_msg(&conn.challenge, seed, Some(self_addr.to_owned()));
-    let signed = claim_sign_bytes(
-        &conn.challenge,
-        &ed25519::public(seed),
-        self_addr,
-        validator.evm_rpc,
-    );
-    msg.validator_auth_key = Some(ed25519::public(validator.seed).to_vec());
-    msg.validator_auth_sig = Some(hot::sign_tagged(validator.seed, VALIDATOR_TAG, &signed));
-    msg.evm_rpc = Some(validator.evm_rpc.to_owned());
-    exchange(conn, msg).await
+    exchange(conn, seed, Some(self_addr), Some(validator), giga).await
 }
 
-fn node_msg(challenge: &Challenge, seed: &[u8; 32], self_addr: Option<String>) -> HandshakeMsg {
+fn local_msg(
+    challenge: &Challenge,
+    seed: &[u8; 32],
+    self_addr: Option<&str>,
+    validator: Option<&Validator<'_>>,
+    giga: &Giga,
+) -> HandshakeMsg {
+    let validator = validator.map(|v| {
+        let claim = giga.claim(challenge, giga.role);
+        let hash = msg_hash(MsgKind::Challenge, &claim);
+        ValidatorMsg {
+            auth: Some(SignedChallenge {
+                msg: Some(claim),
+                sig: Some(Signature {
+                    key: Some(PublicKey {
+                        ed25519: Some(ed25519::public(v.seed).to_vec()),
+                    }),
+                    sig: Some(hot::sign_tagged(v.seed, claim_tag(), &hash)),
+                }),
+            }),
+            evm_rpc_url: Some(v.evm_rpc.to_owned()),
+        }
+    });
     HandshakeMsg {
         node_auth_key: Some(NodePublicKey {
-            ed25519: ed25519::public(seed).to_vec(),
+            ed25519: Some(ed25519::public(seed).to_vec()),
         }),
         node_auth_sig: ed25519::sign(seed, None, challenge).to_vec(),
-        sei_giga_connection: true,
-        self_addr,
-        ..Default::default()
+        self_addr: self_addr.map(str::to_owned),
+        pex_addrs: Vec::new(),
+        giga: Some(GigaMsg {
+            validator,
+            expected_node_key: giga.expected_node_key.map(|k| NodePublicKey {
+                ed25519: Some(k.to_vec()),
+            }),
+            expected_validator: giga.expected_validator.map(|k| PublicKey {
+                ed25519: Some(k.to_vec()),
+            }),
+            chain_id: Some(giga.chain_id),
+        }),
     }
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut conn: SecretConnection<S>,
-    msg: HandshakeMsg,
+    seed: &[u8; 32],
+    self_addr: Option<&str>,
+    validator: Option<Validator<'_>>,
+    giga: &Giga,
 ) -> Result<(SecretConnection<S>, Peer)> {
-    let msg = msg.encode_to_vec();
+    let msg = local_msg(&conn.challenge, seed, self_addr, validator.as_ref(), giga).encode_to_vec();
     let send = async {
         conn.writer.write_sized(&msg).await?;
         conn.writer.flush().await
     };
     let (sent, received) = tokio::join!(send, conn.reader.read_sized(MAX_SIZE));
     sent?;
-    let peer = verify(&conn.challenge, &received?)?;
+    let local = Local {
+        node_key: ed25519::public(seed),
+        validator: validator.map(|v| ed25519::public(v.seed)),
+        giga,
+    };
+    let peer = verify(&conn.challenge, &local, &received?)?;
     Ok((conn, peer))
 }
 
-fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
+/// Who this node is, to check what a peer expects of it.
+struct Local<'a> {
+    node_key: [u8; 32],
+    validator: Option<[u8; 32]>,
+    giga: &'a Giga,
+}
+
+fn key(bytes: Option<Vec<u8>>, what: &str) -> Result<[u8; 32]> {
+    bytes
+        .and_then(|k| k.try_into().ok())
+        .ok_or_else(|| invalid(format!("{what} is not a 32-byte ed25519 key")))
+}
+
+/// Checks a peer's message in sei-tendermint's order: its node key, its
+/// address, its chain, the peer it expects, its validator claim, then whether
+/// it is the peer this node dialed.
+fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> {
     let msg = HandshakeMsg::decode(raw).map_err(invalid)?;
-    if !msg.sei_giga_connection {
-        return Err(invalid("not a sei giga connection"));
-    }
-    let node_key: [u8; 32] = msg
-        .node_auth_key
-        .and_then(|k| k.ed25519.try_into().ok())
-        .ok_or_else(|| invalid("node_auth_key is not a 32-byte ed25519 key"))?;
+    let node_key = key(msg.node_auth_key.and_then(|k| k.ed25519), "node_auth_key")?;
     let sig: [u8; 64] = msg
         .node_auth_sig
         .try_into()
         .map_err(|_| invalid("node_auth_sig is not 64 bytes"))?;
+    if msg.pex_addrs.len() > MAX_PEX_ADDRS {
+        return Err(invalid("too many pex_addrs"));
+    }
+    let giga = msg
+        .giga
+        .ok_or_else(|| invalid("not a sei giga connection"))?;
+    let chain_id = giga
+        .chain_id
+        .ok_or_else(|| invalid("giga.chain_id: missing"))?;
+    let expected_node_key = giga
+        .expected_node_key
+        .map(|k| key(k.ed25519, "expected_node_key"))
+        .transpose()?;
+    let expected_validator = giga
+        .expected_validator
+        .map(|k| key(k.ed25519, "expected_validator"))
+        .transpose()?;
     if !ed25519::verify(&node_key, None, challenge, &sig) {
         return Err(invalid("bad node_auth_sig"));
     }
@@ -189,31 +331,36 @@ fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
             )));
         }
     }
-    if msg.pex_addrs.len() > MAX_PEX_ADDRS {
-        return Err(invalid("too many pex_addrs"));
+    if chain_id != local.giga.chain_id {
+        return Err(invalid(format!(
+            "giga.chain_id: got {chain_id}, want {}",
+            local.giga.chain_id
+        )));
     }
-    let validator = match (msg.validator_auth_key, msg.validator_auth_sig, msg.evm_rpc) {
-        (None, None, None) => None,
-        (Some(key), Some(sig), Some(evm_rpc)) => {
-            let self_addr = msg
-                .self_addr
-                .as_deref()
-                .ok_or_else(|| invalid("validator claim requires self_addr"))?;
-            let key: [u8; 32] = key
-                .try_into()
-                .map_err(|_| invalid("validator_auth_key is not 32 bytes"))?;
-            let signed = claim_sign_bytes(challenge, &node_key, self_addr, &evm_rpc);
-            if !hot::verify_tagged(&key, VALIDATOR_TAG, &signed, &sig) {
-                return Err(invalid("bad validator_auth_sig"));
+    if local.giga.role == Role::Server {
+        if expected_node_key != Some(local.node_key) {
+            return Err(invalid("peer does not expect this node key"));
+        }
+        if expected_validator.is_some() && expected_validator != local.validator {
+            return Err(invalid("peer expects another validator"));
+        }
+    }
+    let validator = giga
+        .validator
+        .map(|v| verify_claim(challenge, local.giga, v))
+        .transpose()?;
+    if local.giga.role == Role::Client {
+        if local.giga.expected_node_key != Some(node_key) {
+            return Err(invalid("peer has a different node key"));
+        }
+        if let Some(want) = local.giga.expected_validator {
+            match &validator {
+                Some(claim) if claim.key == want => {}
+                Some(_) => return Err(invalid("peer has a different validator key")),
+                None => return Err(invalid("peer did not prove its validator key")),
             }
-            Some(ValidatorClaim { key, evm_rpc })
         }
-        _ => {
-            return Err(invalid(
-                "validator claim needs validator_auth_key, validator_auth_sig and evm_rpc",
-            ))
-        }
-    };
+    }
     Ok(Peer {
         node_key,
         self_addr: msg.self_addr,
@@ -222,20 +369,74 @@ fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
     })
 }
 
-fn claim_sign_bytes(
-    challenge: &Challenge,
-    node_key: &[u8; 32],
-    self_addr: &str,
-    evm_rpc: &str,
-) -> Vec<u8> {
-    let mut b = Vec::with_capacity(84 + self_addr.len() + evm_rpc.len());
-    b.extend_from_slice(challenge);
-    b.extend_from_slice(node_key);
-    for s in [self_addr, evm_rpc] {
-        put_uvarint(&mut b, s.len() as u64);
-        b.extend_from_slice(s.as_bytes());
+/// Checks that `url` is what a validator may advertise for its EVM RPC: a ws or
+/// wss URL with an authority and no user info. Returns its host, which may be
+/// empty before a port, as sei-chain allows.
+pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| invalid("evm_rpc_url: no scheme, want ws or wss"))?;
+    if !["ws", "wss"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+        return Err(invalid(format!(
+            "evm_rpc_url: scheme {scheme:?}, want ws or wss"
+        )));
     }
-    b
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(invalid("evm_rpc_url: missing host"));
+    }
+    if authority.contains('@') {
+        return Err(invalid("evm_rpc_url: userinfo not allowed"));
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once(']')
+            .ok_or_else(|| invalid("evm_rpc_url: missing ']' in host"))?;
+        (
+            host,
+            port.strip_prefix(':').or(port.is_empty().then_some("")),
+        )
+    } else {
+        let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
+        (host, Some(port))
+    };
+    if !port.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(invalid("evm_rpc_url: invalid port"));
+    }
+    Ok(host)
+}
+
+fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<ValidatorClaim> {
+    let evm_rpc = v
+        .evm_rpc_url
+        .ok_or_else(|| invalid("evm_rpc_url: missing"))?;
+    check_evm_rpc_url(&evm_rpc)?;
+    let auth = v
+        .auth
+        .ok_or_else(|| invalid("validator claim without auth"))?;
+    let msg = auth
+        .msg
+        .ok_or_else(|| invalid("validator claim without msg"))?;
+    if msg.chain_id != Some(giga.chain_id) {
+        return Err(invalid(format!(
+            "auth.chain_id: got {:?}, want {}",
+            msg.chain_id, giga.chain_id
+        )));
+    }
+    // The peer signs the other side of the session, so it cannot send back
+    // the claim this node made.
+    if msg != giga.claim(challenge, giga.role.peer()) {
+        return Err(invalid("validator claim of another session"));
+    }
+    let sig = auth
+        .sig
+        .ok_or_else(|| invalid("validator claim without a signature"))?;
+    let key = key(sig.key.and_then(|k| k.ed25519), "validator key")?;
+    let hash = msg_hash(MsgKind::Challenge, &msg);
+    if !hot::verify_tagged(&key, claim_tag(), &hash, &sig.sig.unwrap_or_default()) {
+        return Err(invalid("bad validator claim signature"));
+    }
+    Ok(ValidatorClaim { key, evm_rpc })
 }
 
 /// Endpoint role in a SIP-9 TLS session-proof handshake.
@@ -822,106 +1023,191 @@ pub async fn handshake_tls<S: AsyncRead + AsyncWrite + Unpin>(
 mod tests {
     use super::*;
 
-    fn claim(
-        challenge: &Challenge,
-        node: &[u8; 32],
-        validator: &[u8; 32],
-        addr: &str,
-    ) -> HandshakeMsg {
-        let evm = "http://v:8545".to_owned();
-        let signed = claim_sign_bytes(challenge, &ed25519::public(node), addr, &evm);
-        HandshakeMsg {
-            node_auth_key: Some(NodePublicKey {
-                ed25519: ed25519::public(node).to_vec(),
-            }),
-            node_auth_sig: ed25519::sign(node, None, challenge).to_vec(),
-            sei_giga_connection: true,
-            self_addr: Some(addr.to_owned()),
-            validator_auth_key: Some(ed25519::public(validator).to_vec()),
-            validator_auth_sig: Some(
-                ed25519::sign(validator, Some(VALIDATOR_TAG), &signed).to_vec(),
-            ),
-            evm_rpc: Some(evm),
-            ..Default::default()
-        }
+    const CHAIN: u64 = 713715;
+
+    fn addr(node: &[u8; 32]) -> String {
+        format!("mconn://{}@h:1", node_id(&ed25519::public(node)))
     }
 
     #[tokio::test]
     async fn peers_authenticate_each_other() {
-        let addr = format!("mconn://{}@h:1", node_id(&ed25519::public(&[2; 32])));
+        let addr = addr(&[2; 32]);
+        let validator = Validator {
+            seed: &[3; 32],
+            evm_rpc: "ws://v:8545",
+        };
+        let dial = Giga::dial(
+            CHAIN,
+            ed25519::public(&[2; 32]),
+            Some(ed25519::public(&[3; 32])),
+        );
+        let accept = Giga::accept(CHAIN);
         let (a, b) = tokio::io::duplex(64);
         let (a, b) = tokio::join!(
-            handshake(a, &[1; 32], None),
-            handshake(b, &[2; 32], Some(&addr))
+            handshake(a, &[1; 32], None, &dial),
+            handshake_as_validator(b, &[2; 32], &addr, validator, &accept)
         );
         let (a, b) = (a.unwrap().1, b.unwrap().1);
         assert_eq!(a.node_key, ed25519::public(&[2; 32]));
         assert_eq!(a.self_addr.as_deref(), Some(addr.as_str()));
-        assert_eq!(b.node_key, ed25519::public(&[1; 32]));
-        assert!(a.validator.is_none());
-    }
-
-    #[test]
-    fn refuses_a_connection_not_marked_giga() {
-        let challenge = [5; 32];
-        let mut msg = node_msg(&challenge, &[1; 32], None);
-        msg.sei_giga_connection = false;
-        let e = verify(&challenge, &msg.encode_to_vec()).unwrap_err();
-        assert_eq!(e.to_string(), "not a sei giga connection");
-    }
-
-    #[tokio::test]
-    async fn a_validator_proves_its_claim() {
-        let addr = format!("mconn://{}@h:1", node_id(&ed25519::public(&[2; 32])));
-        let validator = Validator {
-            seed: &[3; 32],
-            evm_rpc: "http://v:8545",
-        };
-        let (a, b) = tokio::io::duplex(64);
-        let (a, _) = tokio::join!(
-            handshake(a, &[1; 32], None),
-            handshake_as_validator(b, &[2; 32], &addr, validator)
-        );
-        let claim = a.unwrap().1.validator.unwrap();
+        let claim = a.validator.unwrap();
         assert_eq!(claim.key, ed25519::public(&[3; 32]));
-        assert_eq!(claim.evm_rpc, "http://v:8545");
+        assert_eq!(claim.evm_rpc, "ws://v:8545");
+        assert_eq!(b.node_key, ed25519::public(&[1; 32]));
+        assert!(b.validator.is_none());
     }
 
     #[test]
-    fn checks_validator_claims() {
-        let (challenge, node, validator) = ([5; 32], [1; 32], [2; 32]);
-        let addr = format!(
-            "mconn://{}@validator-10:26656",
-            node_id(&ed25519::public(&node))
-        );
-        let ok = claim(&challenge, &node, &validator, &addr);
-        let peer = verify(&challenge, &ok.encode_to_vec()).unwrap();
-        assert_eq!(peer.validator.unwrap().key, ed25519::public(&validator));
-
-        let mut wrong_challenge = ok.clone();
-        wrong_challenge.node_auth_sig = ed25519::sign(&node, None, &[6; 32]).to_vec();
-        let mut partial = ok.clone();
-        partial.evm_rpc = None;
-        let mut moved_rpc = ok.clone();
-        moved_rpc.evm_rpc = Some("http://v:8546".into());
-        let mut non_giga = ok.clone();
-        non_giga.sei_giga_connection = false;
-        let mut no_addr = ok.clone();
-        no_addr.self_addr = None;
-        let mut other_node = ok.clone();
-        other_node.self_addr = Some("mconn://00@validator-10:26656".into());
-        let mut pex = ok;
-        pex.pex_addrs = vec![String::new(); MAX_PEX_ADDRS + 1];
-        for bad in [
-            wrong_challenge,
-            partial,
-            moved_rpc,
-            non_giga,
-            no_addr,
-            other_node,
-            pex,
+    fn checks_the_advertised_evm_rpc_url() {
+        for (url, host) in [
+            ("ws://v:8545", "v"),
+            ("wss://v", "v"),
+            ("WS://v/path?q=a@b", "v"),
+            ("ws://[::1]:1", "::1"),
+            ("ws://[::1]", "::1"),
+            ("ws://:8545", ""),
         ] {
-            assert!(verify(&challenge, &bad.encode_to_vec()).is_err(), "{bad:?}");
+            assert_eq!(check_evm_rpc_url(url).unwrap(), host, "{url}");
+        }
+        for url in [
+            "",
+            "v:8545",
+            "http://v",
+            "https://v",
+            "ws://",
+            "ws:///p",
+            "ws://a@v",
+            "ws://v:port",
+            "ws://[::1",
+            "ws://[::1]1",
+        ] {
+            assert!(check_evm_rpc_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn checks_what_a_peer_sends() {
+        let (challenge, node, own) = ([5; 32], [1; 32], [2; 32]);
+        let me = Local {
+            node_key: ed25519::public(&own),
+            validator: Some(ed25519::public(&[4; 32])),
+            giga: &Giga::accept(CHAIN),
+        };
+        let v = Validator {
+            seed: &[3; 32],
+            evm_rpc: "ws://v:8545",
+        };
+        let dial = Giga::dial(CHAIN, me.node_key, me.validator);
+        let sent = |giga: &Giga| {
+            let addr = addr(&node);
+            local_msg(&challenge, &node, Some(&addr), Some(&v), giga)
+        };
+        let check = |msg: &HandshakeMsg| verify(&challenge, &me, &msg.encode_to_vec());
+        let ok = sent(&dial);
+        let claim = check(&ok).unwrap().validator.unwrap();
+        assert_eq!(claim.key, ed25519::public(&[3; 32]));
+
+        fn giga(m: &mut HandshakeMsg) -> &mut GigaMsg {
+            m.giga.as_mut().unwrap()
+        }
+        fn auth(m: &mut HandshakeMsg) -> &mut SignedChallenge {
+            let v = giga(m).validator.as_mut().unwrap();
+            v.auth.as_mut().unwrap()
+        }
+        type Edit = fn(&mut HandshakeMsg);
+        let edits: [(&str, Edit); 16] = [
+            ("bad node_auth_sig", |m| m.node_auth_sig = vec![0; 64]),
+            ("is not for node", |m| {
+                m.self_addr = Some("mconn://00@h:1".into())
+            }),
+            ("too many pex_addrs", |m| {
+                m.pex_addrs = vec![String::new(); MAX_PEX_ADDRS + 1]
+            }),
+            ("not a sei giga connection", |m| m.giga = None),
+            ("giga.chain_id: missing", |m| giga(m).chain_id = None),
+            ("giga.chain_id: got 1,", |m| giga(m).chain_id = Some(1)),
+            ("does not expect this node key", |m| {
+                giga(m).expected_node_key = None
+            }),
+            ("does not expect this node key", |m| {
+                let own = m.node_auth_key.clone();
+                giga(m).expected_node_key = own
+            }),
+            ("expects another validator", |m| {
+                giga(m).expected_validator = Some(PublicKey {
+                    ed25519: Some(vec![9; 32]),
+                })
+            }),
+            ("evm_rpc_url: missing", |m| {
+                giga(m).validator.as_mut().unwrap().evm_rpc_url = None
+            }),
+            ("want ws or wss", |m| {
+                giga(m).validator.as_mut().unwrap().evm_rpc_url = Some("http://v:8545".into())
+            }),
+            ("without auth", |m| {
+                giga(m).validator.as_mut().unwrap().auth = None
+            }),
+            ("auth.chain_id: got None", |m| {
+                auth(m).msg.as_mut().unwrap().chain_id = None
+            }),
+            ("auth.chain_id: got Some(1)", |m| {
+                auth(m).msg.as_mut().unwrap().chain_id = Some(1)
+            }),
+            ("of another session", |m| {
+                auth(m).msg.as_mut().unwrap().is_server = Some(true)
+            }),
+            ("bad validator claim signature", |m| {
+                auth(m).sig.as_mut().unwrap().sig = Some(vec![0; 64])
+            }),
+        ];
+        for (want, edit) in edits {
+            let mut msg = ok.clone();
+            edit(&mut msg);
+            let e = check(&msg).unwrap_err().to_string();
+            assert!(e.contains(want), "{e:?} for {want:?}");
+        }
+
+        // The other chain's own message, signed throughout.
+        let other = sent(&Giga::dial(1, me.node_key, me.validator));
+        let e = check(&other).unwrap_err().to_string();
+        assert!(e.contains("giga.chain_id: got 1,"), "{e:?}");
+        // A dialer that names no validator reaches any.
+        assert!(check(&sent(&Giga::dial(CHAIN, me.node_key, None))).is_ok());
+    }
+
+    #[test]
+    fn a_dialer_checks_who_answers() {
+        let (challenge, node, validator) = ([5; 32], [1; 32], [3; 32]);
+        let v = Validator {
+            seed: &validator,
+            evm_rpc: "ws://v:8545",
+        };
+        let answer = |v: Option<&Validator<'_>>| {
+            local_msg(&challenge, &node, None, v, &Giga::accept(CHAIN)).encode_to_vec()
+        };
+        let check = |node_key, validator, raw: &[u8]| {
+            let me = Local {
+                node_key: ed25519::public(&[2; 32]),
+                validator: None,
+                giga: &Giga::dial(CHAIN, node_key, validator),
+            };
+            verify(&challenge, &me, raw).map(drop)
+        };
+        let (key, member) = (ed25519::public(&node), ed25519::public(&validator));
+        check(key, Some(member), &answer(Some(&v))).unwrap();
+        check(key, None, &answer(None)).unwrap();
+        for (node_key, want, raw, error) in [
+            ([9; 32], None, answer(None), "different node key"),
+            (
+                key,
+                Some([9; 32]),
+                answer(Some(&v)),
+                "different validator key",
+            ),
+            (key, Some(member), answer(None), "did not prove"),
+        ] {
+            let e = check(node_key, want, &raw).unwrap_err().to_string();
+            assert!(e.contains(error), "{e:?} for {error:?}");
         }
     }
 

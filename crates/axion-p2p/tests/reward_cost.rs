@@ -65,7 +65,7 @@ fn measure(scheme: &str, index: u64, validators: usize, samples: u64) {
         index,
         first_road: FIRST,
         next_road: FIRST + samples + 1,
-        committee: Committee::new(members).unwrap(),
+        committee: Committee::new(713715, members).unwrap(),
     };
     let lanes: Vec<_> = epoch
         .committee
@@ -97,6 +97,7 @@ fn measure(scheme: &str, index: u64, validators: usize, samples: u64) {
     // committee sizes. Discard the first measurement to warm up the signer.
     for road in epoch.first_road..epoch.next_road {
         let header = RoadBlockHeader {
+            chain_id: Some(713715),
             timestamp: Some(Timestamp {
                 seconds: Some(1_800_000_000),
                 nanos: Some(100_000_000),
@@ -117,6 +118,7 @@ fn measure(scheme: &str, index: u64, validators: usize, samples: u64) {
         };
         let app_hash = [validators as u8; 32];
         let msg = AppProposal {
+            chain_id: Some(713715),
             epoch_index: Some(index),
             road_index: Some(road),
             app_hash: Some(app_hash.to_vec()),

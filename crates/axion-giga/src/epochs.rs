@@ -146,6 +146,8 @@ pub struct Member {
 /// committee, sorted by key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Epoch {
+    /// The chain ID the committee validates.
+    pub chain_id: u64,
     pub params: ConsensusParams,
     pub index: u64,
     pub first_road: u64,
@@ -157,6 +159,7 @@ pub struct Epoch {
 
 impl Epoch {
     pub fn new(
+        chain_id: u64,
         params: ConsensusParams,
         index: u64,
         first_road: u64,
@@ -164,6 +167,7 @@ impl Epoch {
         members: Vec<Member>,
     ) -> Self {
         Self {
+            chain_id,
             params,
             index,
             first_road,
@@ -233,10 +237,11 @@ pub fn check_protocol_version_range(active: u64, min: u64, max: u64) -> Result<(
     Ok(())
 }
 
-/// The epochs a network fixes at genesis: the road epoch 0 begins at, the
-/// roads per epoch, and the validators' weights.
+/// The epochs a network fixes at genesis: its chain ID, the road epoch 0
+/// begins at, the roads per epoch, and the validators' weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochParams {
+    pub chain_id: u64,
     pub first_road: u64,
     pub params: ConsensusParams,
     pub weights: Vec<([u8; 32], u64)>,
@@ -291,8 +296,15 @@ impl EpochParams {
                 .checked_add(self.params.epoch_length)
                 .ok_or(error("road out of range"))?;
             Registry::new(vec![
-                Epoch::new(self.params, 0, first, second, members.clone()),
-                Epoch::new(self.params, 1, second, third, members),
+                Epoch::new(
+                    self.chain_id,
+                    self.params,
+                    0,
+                    first,
+                    second,
+                    members.clone(),
+                ),
+                Epoch::new(self.chain_id, self.params, 1, second, third, members),
             ])
         }
     }
@@ -317,8 +329,15 @@ impl EpochParams {
         let third = second
             .checked_add(self.params.epoch_length)
             .ok_or(error("road out of range"))?;
-        let mut e0 = Epoch::new(self.params, 0, first, second, members.clone());
-        let mut e1 = Epoch::new(self.params, 1, second, third, members);
+        let mut e0 = Epoch::new(
+            self.chain_id,
+            self.params,
+            0,
+            first,
+            second,
+            members.clone(),
+        );
+        let mut e1 = Epoch::new(self.chain_id, self.params, 1, second, third, members);
         e0.protocol_version = protocol_version;
         e1.protocol_version = protocol_version;
         Registry::new(vec![e0, e1])
@@ -410,7 +429,8 @@ impl EpochParams {
         };
         let members = committee(&newest.members, weights, index)?;
         #[allow(unused_mut)]
-        let mut next_epoch = Epoch::new(params, index, first_road, next_road, members);
+        let mut next_epoch =
+            Epoch::new(self.chain_id, params, index, first_road, next_road, members);
         #[cfg(feature = "zero-downtime-upgrades")]
         {
             next_epoch.protocol_version = newest.protocol_version;
@@ -659,6 +679,12 @@ impl Registry {
                         e.index, prev.index
                     )));
                 }
+                if e.chain_id != prev.chain_id {
+                    return Err(error(format!(
+                        "epoch {} chain ID {} differs from {}",
+                        e.index, e.chain_id, prev.chain_id
+                    )));
+                }
                 #[cfg(feature = "zero-downtime-upgrades")]
                 if e.protocol_version < prev.protocol_version
                     || e.protocol_version > prev.protocol_version.saturating_add(1)
@@ -711,7 +737,18 @@ impl Registry {
 
     /// Checks that any retained genesis epochs (0 and 1) match `first` and
     /// `params`. Later epochs may carry governance-updated params.
-    pub fn check_genesis(&self, first: u64, params: ConsensusParams) -> Result<(), EpochError> {
+    pub fn check_genesis(
+        &self,
+        chain_id: u64,
+        first: u64,
+        params: ConsensusParams,
+    ) -> Result<(), EpochError> {
+        let got = self.newest().chain_id;
+        if got != chain_id {
+            return Err(error(format!(
+                "epoch registry of chain ID {got}, want {chain_id}"
+            )));
+        }
         for epoch in &self.epochs {
             if epoch.index < 2 {
                 let start = epoch
@@ -783,6 +820,7 @@ impl Epoch {
             field_uint(&mut member, 2, m.weight);
             field_bytes(&mut members, 1, &member);
         }
+        field_uint(&mut members, 2, self.chain_id);
         let mut epoch = Vec::new();
         field_uint(&mut epoch, 1, self.index);
         field_bytes(&mut epoch, 2, &members);
@@ -826,8 +864,12 @@ fn decode_epoch(bytes: &[u8]) -> Result<Epoch, EpochError> {
         }
         _ => return Err(error("epoch registry row is not canonical")),
     };
+    let mut committee = fields(committee)?;
+    let Some((2, Value::Uint(chain_id))) = committee.pop() else {
+        return Err(error("Committee without a chain_id"));
+    };
     let mut members = Vec::new();
-    for member in fields(committee)? {
+    for member in committee {
         let (1, Value::Bytes(member)) = member else {
             return Err(error("unexpected Committee field"));
         };
@@ -835,6 +877,7 @@ fn decode_epoch(bytes: &[u8]) -> Result<Epoch, EpochError> {
     }
     #[allow(unused_mut)]
     let mut epoch = Epoch::new(
+        chain_id,
         ConsensusParams::decode(params)?,
         index,
         first_road,
@@ -1072,6 +1115,7 @@ mod tests {
     #[test]
     fn names_the_epoch_of_a_road_and_the_epoch_it_closes() {
         let p = EpochParams {
+            chain_id: 1328,
             first_road: 5,
             params: ConsensusParams {
                 epoch_length: 3,
@@ -1110,6 +1154,7 @@ mod tests {
 
     fn params() -> EpochParams {
         EpochParams {
+            chain_id: 1328,
             first_road: 1,
             params: ConsensusParams {
                 epoch_length: 3,
@@ -1172,6 +1217,46 @@ mod tests {
         assert!(ConsensusParams::decode(&fields.concat()).is_err());
     }
 
+    /// The row sei-chain@b14f92339 writes for the genesis epochs of two
+    /// validators on chain 713715, with epochs of 3 roads.
+    #[test]
+    fn matches_the_genesis_row_of_sei_chain() {
+        let row = hex!(
+            "0a84010800125c0a2a0a260a220a20d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"
+            "100010010a2a0a260a220a20e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"
+            "1000100110f3c72b180120042a1e08031080dea0cb051880a3c347200a28283080c2d72f3880e1eb1740d00f"
+            "0a84010801125c0a2a0a260a220a20d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"
+            "100010010a2a0a260a220a20e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"
+            "1000100110f3c72b180420072a1e08031080dea0cb051880a3c347200a28283080c2d72f3880e1eb1740d00f"
+        );
+        let weights = [
+            hex!("e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"),
+            hex!("d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"),
+        ];
+        let p = EpochParams {
+            chain_id: 713_715,
+            weights: weights.map(|k| (k, 1)).to_vec(),
+            ..params()
+        };
+        assert_eq!(hex::encode(p.genesis().unwrap().encode()), hex::encode(row));
+        assert!(Registry::decode(&row).is_ok());
+
+        // The chain ID of the second committee, which ends 36 bytes before
+        // the row does.
+        let at = row.len() - 40;
+        assert_eq!(row[at..at + 4], hex!("10f3c72b"));
+        let mut other = row.to_vec();
+        other[at + 1] ^= 1;
+        assert!(Registry::decode(&other).is_err());
+        let mut missing = row.to_vec();
+        missing.drain(at..at + 4);
+        let epoch = row.len() / 2;
+        missing[epoch + 1] -= 4;
+        missing[epoch + 6] -= 4;
+        let error = Registry::decode(&missing).unwrap_err();
+        assert!(format!("{error:?}").contains("chain_id"), "{error:?}");
+    }
+
     #[test]
     fn decodes_only_canonical_rows() {
         let row = params().genesis().unwrap().encode();
@@ -1187,6 +1272,7 @@ mod tests {
     #[test]
     fn protocol_version_encoding_and_monotonicity() {
         let mut e0 = Epoch::new(
+            1328,
             ConsensusParams {
                 epoch_length: 100,
                 ..ConsensusParams::default()
@@ -1200,7 +1286,7 @@ mod tests {
                 weight: 40,
             }],
         );
-        let mut e1 = Epoch::new(e0.params, 1, 100, 200, e0.members.clone());
+        let mut e1 = Epoch::new(1328, e0.params, 1, 100, 200, e0.members.clone());
         let legacy_row = Registry::new(vec![e0.clone(), e1.clone()])
             .unwrap()
             .encode();
@@ -1209,7 +1295,7 @@ mod tests {
         // Encoding field 6 when protocol_version > 0 round-trips and stays monotonic.
         e0.protocol_version = 1;
         e1.protocol_version = 1;
-        let mut e2 = Epoch::new(e0.params, 2, 200, 300, e0.members.clone());
+        let mut e2 = Epoch::new(1328, e0.params, 2, 200, 300, e0.members.clone());
         e2.protocol_version = 2;
         let v_row = Registry::new(vec![e0.clone(), e1.clone(), e2.clone()])
             .unwrap()
@@ -1249,6 +1335,7 @@ mod tests {
             ..Default::default()
         };
         let ep = EpochParams {
+            chain_id: 1328,
             first_road: 1,
             params: genesis_params,
             weights: vec![([1; 32], 1)],

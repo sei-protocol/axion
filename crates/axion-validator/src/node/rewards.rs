@@ -559,6 +559,7 @@ mod tests {
     fn reward_capture_retains_the_certified_vote_until_finality_across_view_changes() {
         use axion_p2p::autobahn::{CommitVote, RoadBlockHeader};
         let header = RoadBlockHeader {
+            chain_id: Some(713715),
             index: Some(42),
             ..Default::default()
         };

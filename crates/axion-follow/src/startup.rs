@@ -119,13 +119,13 @@ async fn run_with_config(
                 .ok_or_else(|| "state-sync road overflow".to_owned())?;
             let member = validator.is_some();
             let (mut chain, mut flags, buffer) = if epochs.epoch(start_road).is_some() {
-                let network_id = chain_cfg.network.evm.chain_id.to_string().into_bytes();
+                let chain_id = chain_cfg.network.evm.chain_id;
                 let participation = chain_cfg.network.participation().is_some();
                 let (road_rx, qc_rx, prefetch) =
                     axion_pipeline::following::spawn_road_buffer_streams(
                         peers.clone(),
                         seed,
-                        network_id,
+                        chain_id,
                         epochs,
                         start_road,
                         participation,
@@ -348,6 +348,7 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
             alloc,
             genesis_time_secs: Some(native.genesis_time.seconds.max(0) as u64),
             expected: import::ChainParams {
+                chain_id: native.evm_chain_id,
                 gas_limit: native.block_gas_limit,
                 first_road,
                 params,
@@ -910,13 +911,13 @@ peer = "127.0.0.1:26656"
 validator_key = "{val_pub}"
 node_key = "{node_pub}"
 address = "127.0.0.1:26656"
-evm_rpc = "http://127.0.0.1:8545"
+evm_rpc = "ws://127.0.0.1:8545"
 
 [validator]
 key = "{}"
 listen = "127.0.0.1:26656"
 addr = "127.0.0.1:26656"
-evm_rpc = "http://127.0.0.1:8545"
+evm_rpc = "ws://127.0.0.1:8545"
 "#,
             genesis_path.display(),
             dir.path().join("data").display(),

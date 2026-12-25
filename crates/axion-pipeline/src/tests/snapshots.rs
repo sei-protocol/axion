@@ -41,6 +41,7 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
     let run = |c: &mut Chain, height: u64, records| {
         let timestamp = 1_767_225_600 + height;
         let header = RoadBlockHeader {
+            chain_id: Some(1328),
             index: Some(height),
             epoch_index: Some((height - 1) / 4),
             timestamp: Some(Timestamp {
@@ -89,9 +90,17 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
     // still open. Its app vote arrives twice on the deadline at road 6.
     run(&mut source, 1, vec![]);
     run(&mut source, 2, vec![]);
-    let early = Evidence::app(domain, &seed, app::vote(&seed, 0, 2, source.tip.app_hash));
+    let early = Evidence::app(
+        domain,
+        &seed,
+        app::vote(&seed, 1328, 0, 2, source.tip.app_hash),
+    );
     let vote = commit(run(&mut source, 3, vec![]).0);
-    let late = Evidence::app(domain, &seed, app::vote(&seed, 0, 3, source.tip.app_hash));
+    let late = Evidence::app(
+        domain,
+        &seed,
+        app::vote(&seed, 1328, 0, 3, source.tip.app_hash),
+    );
     run(
         &mut source,
         4,
@@ -99,7 +108,7 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
     );
     let (header5, app_data5) = run(&mut source, 5, vec![]);
     let commit = commit(header5);
-    let app = app::vote(&seed, 1, 5, source.tip.app_hash);
+    let app = app::vote(&seed, 1328, 1, 5, source.tip.app_hash);
     let proof = StateSyncProof {
         app_qc: Some(AppQc {
             vote: app.msg,
@@ -152,6 +161,7 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
         0,
         restored.network.evm.chain_id,
         import::ChainParams {
+            chain_id: restored.network.epochs.as_ref().unwrap().chain_id,
             gas_limit: restored.network.gas_limit,
             first_road: 1,
             params: restored.network.epochs.as_ref().unwrap().params,

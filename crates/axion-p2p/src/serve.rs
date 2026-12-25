@@ -304,6 +304,7 @@ mod tests {
     impl Data for Held {
         async fn full_commit_qc(&self, next: u64) -> Result<FullCommitQc> {
             let header = RoadBlockHeader {
+                chain_id: Some(713715),
                 index: Some(next.max(FIRST)),
                 ..Default::default()
             };
@@ -322,6 +323,7 @@ mod tests {
 
         async fn app_qc(&self, next: u64) -> Result<AppQc> {
             let vote = AppProposal {
+                chain_id: Some(713715),
                 road_index: Some(next.max(FIRST)),
                 ..Default::default()
             };
@@ -383,6 +385,7 @@ mod tests {
                 std::future::pending::<()>().await;
             }
             let header = RoadBlockHeader {
+                chain_id: Some(713715),
                 index: Some(next.max(FIRST)),
                 ..Default::default()
             };

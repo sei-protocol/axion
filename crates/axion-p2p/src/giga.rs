@@ -204,7 +204,7 @@ pub struct StreamLaneProposalsReq {
 pub struct LaneProposal {
     #[prost(message, optional, tag = "3")]
     pub lane_proposal: Option<SignedBlock>,
-    #[prost(message, optional, tag = "4")]
+    #[prost(message, optional, tag = "100")]
     pub lane_proposal_v4: Option<SignedLaneProposal>,
 }
 
@@ -258,7 +258,7 @@ pub struct LaneVote {
     #[prost(message, optional, tag = "5")]
     pub lane_qc: Option<LaneQc>,
     /// The vote of a member of a post-quantum committee, for all lanes.
-    #[prost(message, optional, tag = "6")]
+    #[prost(message, optional, tag = "100")]
     pub tip_vote: Option<SignedTipVote>,
 }
 
@@ -375,7 +375,7 @@ fn without_field(msg: &[u8], path: &[u32], field: u32) -> Option<Vec<u8>> {
 }
 
 /// The payload of either lane proposal encoding.
-const LANE_PROPOSAL_PAYLOADS: [&[u32]; 2] = [&[3, 1, 2], &[4, 1, 2, 2]];
+const LANE_PROPOSAL_PAYLOADS: [&[u32]; 2] = [&[3, 1, 2], &[100, 1, 2, 2]];
 
 /// Receives a lane block from a stream of `stream_lane_proposals`. Its reward
 /// evidence is dropped without `participation`.
@@ -539,6 +539,7 @@ pub(crate) mod tests {
         let (server, client) = pair().await;
         let qc = |index| AppQc {
             vote: Some(AppProposal {
+                chain_id: Some(713715),
                 road_index: Some(index),
                 ..Default::default()
             }),

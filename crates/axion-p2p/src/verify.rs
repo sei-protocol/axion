@@ -92,13 +92,15 @@ pub struct Member {
 /// The validators of one epoch, sorted by key as Go orders lanes.
 #[derive(Debug, Clone)]
 pub struct Committee {
+    /// The chain ID every message its members sign must name.
+    chain_id: u64,
     members: Vec<Member>,
     total: u64,
     limits: LaneLimits,
 }
 
 impl Committee {
-    pub fn new(mut members: Vec<Member>) -> Result<Self> {
+    pub fn new(chain_id: u64, mut members: Vec<Member>) -> Result<Self> {
         if members.is_empty() || members.len() > MAX_VALIDATORS {
             bail!("committee of {} validators", members.len());
         }
@@ -120,6 +122,7 @@ impl Committee {
                 .ok_or(Error::new("total weight overflow"))?;
         }
         Ok(Self {
+            chain_id,
             members,
             total,
             limits: LaneLimits::default(),
@@ -134,6 +137,19 @@ impl Committee {
 
     pub fn lane_limits(&self) -> LaneLimits {
         self.limits
+    }
+
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    /// Checks the chain a message names, before any of its signatures.
+    pub fn check_chain(&self, chain_id: Option<u64>) -> Result<()> {
+        let got = req(chain_id, "chain_id")?;
+        if got != self.chain_id {
+            bail!("wrong chain ID: got {got}, want {}", self.chain_id);
+        }
+        Ok(())
     }
 
     pub fn members(&self) -> &[Member] {
@@ -306,10 +322,12 @@ pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
         epoch_index: Some(req(h.epoch_index, "epoch_index")?),
         index: Some(req(h.index, "index")?),
         parent_hash: h.parent_hash.clone(),
+        chain_id: Some(req(h.chain_id, "chain_id")?),
     })
 }
 
 pub fn block_header_hash(h: &BlockHeader) -> Result<Hash> {
+    req(h.chain_id, "chain_id")?;
     req(h.block_number, "block_number")?;
     bytes::<32>(&h.parent_hash, "parent_hash")?;
     bytes::<32>(&h.payload_hash, "payload_hash")?;
@@ -339,8 +357,9 @@ impl Road {
 pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
     let vote = req(qc.vote.as_ref(), "vote")?;
     let header = road_header(req(vote.header.as_ref(), "header")?)?;
-    ep.check(header.epoch_index.unwrap(), header.index.unwrap())?;
     let c = &ep.committee;
+    c.check_chain(header.chain_id)?;
+    ep.check(header.epoch_index.unwrap(), header.index.unwrap())?;
     check_range_lanes(&header, c)?;
     let signed = CommitVote {
         header: Some(header),
@@ -369,6 +388,7 @@ pub fn check_parent(
     ep: &Epoch,
     parent: Option<&RoadBlockHeader>,
 ) -> Result<()> {
+    ep.committee.check_chain(header.chain_id)?;
     if header.parent_hash != parent.map(|h| hash(h).to_vec()) {
         bail!("road block does not name the previous road as its parent");
     }
@@ -468,6 +488,7 @@ pub fn verify_block(b: &Block, want: &Hash) -> Result<()> {
 pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
     let p = req(q.vote.as_ref(), "vote")?;
     bytes::<32>(&p.app_hash, "app_hash")?;
+    ep.committee.check_chain(p.chain_id)?;
     ep.check(
         req(p.epoch_index, "epoch_index")?,
         req(p.road_index, "road_index")?,
@@ -478,13 +499,21 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
 }
 
 /// Verifies `StateSyncProof.app_hash_data` per chapter 02 §2.7 and chapter 04 P6:
-/// 177-byte version 2 `data(S)` record with block height `road` hashing under
-/// `SHA-256("sei-apphash" || data)` to `app_hash`.
-pub fn verify_app_hash_data(data: Option<&[u8]>, road: u64, app_hash: Hash) -> Result<()> {
+/// 177-byte version 2 `data(S)` record of the chain of `c` with block height
+/// `road` hashing under `SHA-256("sei-apphash" || data)` to `app_hash`.
+pub fn verify_app_hash_data(
+    data: Option<&[u8]>,
+    c: &Committee,
+    road: u64,
+    app_hash: Hash,
+) -> Result<()> {
     let data = req(data, "app_hash_data")?;
     if data.len() != 177 || data[0] != 2 {
         bail!("app_hash_data must be a 177-byte version 2 record");
     }
+    let chain_id = u64::from_be_bytes(data[1..9].try_into().expect("8 bytes"));
+    c.check_chain(Some(chain_id))
+        .map_err(|e| Error::new(format!("app_hash_data: {e}")))?;
     let height = u64::from_be_bytes(data[9..17].try_into().expect("8 bytes"));
     if height != road {
         bail!("app_hash_data block height does not match road");
@@ -508,7 +537,12 @@ pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, 
     }
     let app_hash = bytes::<32>(&app.app_hash, "app_hash")?;
     let road_index = req(header.index, "road index")?;
-    verify_app_hash_data(p.app_hash_data.as_deref(), road_index, app_hash)?;
+    verify_app_hash_data(
+        p.app_hash_data.as_deref(),
+        &ep.committee,
+        road_index,
+        app_hash,
+    )?;
     let road = Road {
         hash: hash(&header),
         header,
@@ -520,7 +554,7 @@ pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, 
 /// Verifies a signed app vote; returns its signer and the vote in canonical
 /// form.
 pub fn verify_app_vote(v: &SignedAppVote, ep: &Epoch) -> Result<([u8; 32], AppProposal)> {
-    let vote = app_vote(v)?;
+    let vote = app_vote(v, &ep.committee)?;
     ep.check(vote.epoch_index.unwrap(), vote.road_index.unwrap())?;
     let signer = signer(
         ep.index,
@@ -534,7 +568,7 @@ pub fn verify_app_vote(v: &SignedAppVote, ep: &Epoch) -> Result<([u8; 32], AppPr
 /// Verifies an app vote's signature by a member of `c`, leaving its epoch
 /// and road to the caller; returns its signer and the vote it signs.
 pub fn app_vote_signer(v: &SignedAppVote, c: &Committee) -> Result<([u8; 32], AppProposal)> {
-    let vote = app_vote(v)?;
+    let vote = app_vote(v, c)?;
     let signer = signer(
         vote.epoch_index.unwrap(),
         &v.sig,
@@ -544,12 +578,14 @@ pub fn app_vote_signer(v: &SignedAppVote, c: &Committee) -> Result<([u8; 32], Ap
     Ok((signer, vote))
 }
 
-fn app_vote(v: &SignedAppVote) -> Result<AppProposal> {
+fn app_vote(v: &SignedAppVote, c: &Committee) -> Result<AppProposal> {
     let p = req(v.msg.as_ref(), "msg")?;
+    c.check_chain(p.chain_id)?;
     Ok(AppProposal {
         road_index: Some(req(p.road_index, "road_index")?),
         app_hash: Some(bytes::<32>(&p.app_hash, "app_hash")?.to_vec()),
         epoch_index: Some(req(p.epoch_index, "epoch_index")?),
+        chain_id: p.chain_id,
     })
 }
 
@@ -592,7 +628,9 @@ pub fn verify_lane_vote(v: &SignedLaneVote, ep: &Epoch) -> Result<([u8; 32], Has
 /// header it votes for.
 pub fn lane_vote_signer(v: &SignedLaneVote, c: &Committee) -> Result<([u8; 32], Hash)> {
     let vote = req(v.msg.as_ref(), "msg")?;
-    let hash = block_header_hash(req(vote.header.as_ref(), "header")?)?;
+    let header = req(vote.header.as_ref(), "header")?;
+    c.check_chain(header.chain_id)?;
+    let hash = block_header_hash(header)?;
     let signer = signer(
         req(vote.epoch_index, "epoch_index")?,
         &v.sig,
@@ -613,11 +651,14 @@ fn lane_vote_in<'a>(v: &'a LaneVote, ep: &Epoch) -> Result<&'a BlockHeader> {
     if index != ep.index {
         bail!("epoch_index: got {index}, want {}", ep.index);
     }
-    req(v.header.as_ref(), "header")
+    let header = req(v.header.as_ref(), "header")?;
+    ep.committee.check_chain(header.chain_id)?;
+    Ok(header)
 }
 
 fn prepare_vote(v: &PrepareVote, ep: &Epoch) -> Result<(PrepareVote, View)> {
     let header = road_header(req(v.header.as_ref(), "header")?)?;
+    ep.committee.check_chain(header.chain_id)?;
     let view = View {
         epoch: header.epoch_index.unwrap(),
         index: header.index.unwrap(),
@@ -720,6 +761,7 @@ fn prepared_header(q: &PrepareQc) -> Result<RoadBlockHeader> {
 fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Option<u64>)> {
     let msg = req(v.msg.as_ref(), "msg")?;
     let sig = req(v.sig.as_ref(), "sig")?;
+    ep.committee.check_chain(msg.chain_id)?;
     let w = req(msg.view.as_ref(), "view")?;
     let view = View {
         epoch: req(w.epoch_index, "epoch_index")?,
@@ -1159,6 +1201,7 @@ impl<'a> TipVotes<'a> {
 /// lane, in `ep`. Returns its signer.
 pub fn tip_vote_signer(v: &SignedTipVote, ep: &Epoch) -> Result<[u8; 32]> {
     let vote = req(v.msg.as_ref(), "msg")?;
+    ep.committee.check_chain(vote.chain_id)?;
     let index = req(vote.epoch_index, "epoch_index")?;
     if index != ep.index {
         bail!("epoch_index: got {index}, want {}", ep.index);
@@ -1195,6 +1238,7 @@ fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
     }
     for q in &p.lane_qcs {
         let h = req(q.header(), "lane QC vote")?;
+        req(h.chain_id, "chain_id")?;
         req(h.block_number, "block_number")?;
         let l = req(h.lane_id.as_ref(), "lane_id")?;
         key(&l.validator)?;
@@ -1204,7 +1248,7 @@ fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
 }
 
 /// Checks the lane membership and range cap of the epoch.
-fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
+pub fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
     for r in &header.lane_ranges {
         let (k, joined) = lane(r)?;
         if c.member(&k).is_none_or(|m| m.joined != joined) {
@@ -1269,7 +1313,7 @@ pub(crate) mod tests {
             index: v["epoch_index"].as_u64().unwrap(),
             first_road: 0,
             next_road: u64::MAX,
-            committee: Committee::new(members.collect()).unwrap(),
+            committee: Committee::new(713715, members.collect()).unwrap(),
         };
         let vote = LaneVote::decode(&raw(&v["lane_vote"])[..]).unwrap();
         let header = vote.header.as_ref().unwrap();
@@ -1314,7 +1358,7 @@ pub(crate) mod tests {
                 index: 3,
                 first_road: 100,
                 next_road: 200,
-                committee: Committee::new(members.collect()).unwrap(),
+                committee: Committee::new(713715, members.collect()).unwrap(),
             },
             fqc: FullCommitQc::decode(&raw(&v["fqc"])[..]).unwrap(),
             road_hash: raw(&v["road_hash"]).try_into().unwrap(),
@@ -1350,20 +1394,24 @@ pub(crate) mod tests {
             index: 3,
             first_road: 100,
             next_road: 200,
-            committee: Committee::new(vec![Member {
-                key: pk,
-                joined: 0,
-                weight: 1,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: pk,
+                    joined: 0,
+                    weight: 1,
+                }],
+            )
             .unwrap(),
         };
         let mut data = [0u8; 177];
         data[0] = 2;
+        data[1..9].copy_from_slice(&713715u64.to_be_bytes());
         data[9..17].copy_from_slice(&150u64.to_be_bytes());
-        let mut h = Sha256::new();
-        h.update(b"sei-apphash");
-        h.update(data);
-        let want: [u8; 32] = h.finalize().into();
+        let hash_data = |data: &[u8]| -> Hash {
+            Sha256::digest([b"sei-apphash".as_slice(), data].concat()).into()
+        };
+        let want = hash_data(&data);
 
         let header = RoadBlockHeader {
             index: Some(150),
@@ -1374,6 +1422,7 @@ pub(crate) mod tests {
                 nanos: Some(0),
             }),
             parent_hash: Some(vec![0u8; 32]),
+            chain_id: Some(713715),
         };
         let commit_vote = CommitVote {
             header: Some(header),
@@ -1388,6 +1437,7 @@ pub(crate) mod tests {
             road_index: Some(150),
             epoch_index: Some(3),
             app_hash: Some(want.to_vec()),
+            chain_id: Some(713715),
         };
         let app_sig = ed25519::sign(&seed, Some(TAG), &msg_hash(MsgKind::AppVote, &app_vote));
         let pub_key = Some(PublicKey {
@@ -1428,6 +1478,17 @@ pub(crate) mod tests {
             let mut p = base.clone();
             tamper(&mut p);
             assert!(verify_state_sync_proof(&p, &epoch).is_err());
+        }
+
+        // A record of another chain, under its own hash.
+        for chain_id in [0u64, 1, 713716] {
+            data[1..9].copy_from_slice(&chain_id.to_be_bytes());
+            let err = verify_app_hash_data(Some(&data), &epoch.committee, 150, hash_data(&data))
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("app_hash_data: wrong chain ID: got {chain_id}, want 713715")
+            );
         }
     }
 
@@ -1534,7 +1595,7 @@ pub(crate) mod tests {
             ("non-member", |g| {
                 let mut m = g.epoch.committee.members().to_vec();
                 m[0].key = [7; 32];
-                g.epoch.committee = Committee::new(m).unwrap();
+                g.epoch.committee = Committee::new(713715, m).unwrap();
             }),
         ];
         for (name, tamper) in cases {
@@ -1567,16 +1628,16 @@ pub(crate) mod tests {
             joined: 0,
             weight: 1,
         };
-        assert!(Committee::new(vec![]).is_err());
-        assert!(Committee::new(vec![m, m]).is_err());
-        assert!(Committee::new(vec![Member { weight: 0, ..m }]).is_err());
+        assert!(Committee::new(713715, vec![]).is_err());
+        assert!(Committee::new(713715, vec![m, m]).is_err());
+        assert!(Committee::new(713715, vec![Member { weight: 0, ..m }]).is_err());
         let big = Member {
             key: [2; 32],
             weight: u64::MAX,
             ..m
         };
-        assert!(Committee::new(vec![m, big]).is_err());
-        assert_eq!(Committee::new(vec![m]).unwrap().quorum(), 1);
+        assert!(Committee::new(713715, vec![m, big]).is_err());
+        assert_eq!(Committee::new(713715, vec![m]).unwrap().quorum(), 1);
     }
 
     fn hex_key<const N: usize>(v: &serde_json::Value) -> [u8; N] {
@@ -1594,7 +1655,7 @@ pub(crate) mod tests {
             joined: 0,
             weight: m["Weight"].as_u64().unwrap(),
         });
-        Committee::new(members.collect()).unwrap()
+        Committee::new(713715, members.collect()).unwrap()
     }
 
     #[test]
@@ -1604,14 +1665,18 @@ pub(crate) mod tests {
             index: 0,
             first_road: 5,
             next_road: 10,
-            committee: Committee::new(vec![Member {
-                key,
-                joined: 0,
-                weight: 1,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key,
+                    joined: 0,
+                    weight: 1,
+                }],
+            )
             .unwrap(),
         };
         let road = |index, parent: Option<&RoadBlockHeader>, first, next| RoadBlockHeader {
+            chain_id: Some(713715),
             index: Some(index),
             parent_hash: parent.map(|h| hash(h).to_vec()),
             lane_ranges: vec![LaneRange {
@@ -1647,11 +1712,14 @@ pub(crate) mod tests {
     fn verifies_vote_signers_by_members_only() {
         let seed = [7; 32];
         let key = ed25519::public(&seed);
-        let c = Committee::new(vec![Member {
-            key,
-            joined: 0,
-            weight: 1,
-        }])
+        let c = Committee::new(
+            713715,
+            vec![Member {
+                key,
+                joined: 0,
+                weight: 1,
+            }],
+        )
         .unwrap();
         let sig = |seed: &[u8; 32], hash: &Hash| {
             Some(Signature {
@@ -1662,6 +1730,7 @@ pub(crate) mod tests {
             })
         };
         let header = BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(crate::autobahn::LaneId {
                 validator: Some(PublicKey {
                     ed25519: Some(key.to_vec()),
@@ -1690,6 +1759,7 @@ pub(crate) mod tests {
         assert!(lane_vote_signer(&other, &c).unwrap_err().is_bad_signature());
 
         let vote = AppProposal {
+            chain_id: Some(713715),
             road_index: Some(3),
             app_hash: Some(vec![1; 32]),
             epoch_index: Some(0),
@@ -1710,6 +1780,218 @@ pub(crate) mod tests {
         assert!(app_vote_signer(&other, &c).unwrap_err().is_bad_signature());
     }
 
+    /// Each message is accepted when it names the committee's chain. Another
+    /// chain ID or none is refused as such even when its signature is bad.
+    #[test]
+    fn checks_the_chain_id_before_signatures() {
+        use crate::autobahn::{LaneId, SignedProposal, TimeoutVote};
+        const CHAIN: u64 = 713_715;
+        let seed = [7; 32];
+        let me = ed25519::public(&seed);
+        let pk = || {
+            Some(PublicKey {
+                ed25519: Some(me.to_vec()),
+            })
+        };
+        let member = Member {
+            key: me,
+            joined: 0,
+            weight: 1,
+        };
+        let ep = Epoch {
+            index: 0,
+            first_road: 0,
+            next_road: 10,
+            committee: Committee::new(CHAIN, vec![member]).unwrap(),
+        };
+        let sign = |valid: bool, hash: Hash| {
+            let mut sig = ed25519::sign(&seed, Some(TAG), &hash);
+            sig[0] ^= u8::from(!valid);
+            Signature {
+                key: pk(),
+                sig: Some(sig.to_vec()),
+            }
+        };
+        let road = |chain_id| {
+            Some(RoadBlockHeader {
+                chain_id,
+                index: Some(0),
+                epoch_index: Some(0),
+                timestamp: Some(Timestamp {
+                    seconds: Some(0),
+                    nanos: Some(0),
+                }),
+                ..RoadBlockHeader::default()
+            })
+        };
+        let lane = |chain_id| LaneVote {
+            epoch_index: Some(0),
+            header: Some(BlockHeader {
+                chain_id,
+                lane_id: Some(LaneId {
+                    validator: pk(),
+                    joined: Some(0),
+                }),
+                block_number: Some(0),
+                parent_hash: Some(vec![0; 32]),
+                payload_hash: Some(vec![0; 32]),
+            }),
+        };
+        let app = |chain_id| AppProposal {
+            chain_id,
+            road_index: Some(0),
+            app_hash: Some(vec![1; 32]),
+            epoch_index: Some(0),
+        };
+        let prepare = |chain_id| PrepareVote {
+            header: road(chain_id),
+            view_number: Some(0),
+        };
+        let commit = |chain_id| CommitVote {
+            header: road(chain_id),
+            view_number: Some(0),
+        };
+        let timeout = |chain_id| {
+            let msg = TimeoutVote {
+                chain_id,
+                view: Some(crate::autobahn::View {
+                    epoch_index: Some(0),
+                    index: Some(0),
+                    number: Some(0),
+                }),
+                latest_prepare_qc_view_number: None,
+            };
+            (msg_hash(MsgKind::TimeoutVote, &msg), msg)
+        };
+
+        type Check<'a> = (&'a str, &'a dyn Fn(Option<u64>, bool) -> Result<()>);
+        let checks: [Check<'_>; 11] = [
+            ("lane vote", &|id, valid| {
+                let vote = SignedLaneVote {
+                    sig: Some(sign(valid, lane_vote_hash(&lane(id)))),
+                    msg: Some(lane(id)),
+                };
+                verify_lane_vote(&vote, &ep)?;
+                lane_vote_signer(&vote, &ep.committee).map(drop)
+            }),
+            ("LaneQC", &|id, valid| {
+                let qc = LaneQc {
+                    sigs: vec![sign(valid, lane_vote_hash(&lane(id)))],
+                    vote: Some(lane(id)),
+                };
+                verify_lane_qc(&qc, &ep).map(drop)
+            }),
+            ("proposal", &|id, valid| {
+                let msg = Proposal {
+                    header: road(id),
+                    view_number: Some(0),
+                };
+                let proposal = FullProposal {
+                    proposal: Some(SignedProposal {
+                        sig: Some(sign(valid, msg_hash(MsgKind::Proposal, &msg))),
+                        msg: Some(msg),
+                    }),
+                    ..FullProposal::default()
+                };
+                let spec = ViewSpec {
+                    epoch: &ep,
+                    view: View {
+                        epoch: 0,
+                        index: 0,
+                        number: 0,
+                    },
+                    committed: None,
+                    genesis: &Timestamp {
+                        seconds: Some(0),
+                        nanos: Some(0),
+                    },
+                    timeout: None,
+                    view_timeout: std::time::Duration::ZERO,
+                };
+                verify_full_proposal(&proposal, &spec).map(drop)
+            }),
+            ("prepare vote", &|id, valid| {
+                let vote = SignedPrepareVote {
+                    sig: Some(sign(valid, msg_hash(MsgKind::PrepareVote, &prepare(id)))),
+                    msg: Some(prepare(id)),
+                };
+                verify_prepare_vote(&vote, &ep).map(drop)
+            }),
+            ("PrepareQC", &|id, valid| {
+                let qc = PrepareQc {
+                    sigs: vec![sign(valid, msg_hash(MsgKind::PrepareVote, &prepare(id)))],
+                    vote: Some(prepare(id)),
+                };
+                verify_prepare_qc(&qc, &ep).map(drop)
+            }),
+            ("commit vote", &|id, valid| {
+                let vote = SignedCommitVote {
+                    sig: Some(sign(valid, msg_hash(MsgKind::CommitVote, &commit(id)))),
+                    msg: Some(commit(id)),
+                };
+                verify_commit_vote(&vote, &ep).map(drop)
+            }),
+            ("CommitQC", &|id, valid| {
+                let qc = CommitQc {
+                    sigs: vec![sign(valid, msg_hash(MsgKind::CommitVote, &commit(id)))],
+                    vote: Some(commit(id)),
+                };
+                verify_commit_qc(&qc, &ep).map(drop)
+            }),
+            ("timeout vote", &|id, valid| {
+                let (hash, msg) = timeout(id);
+                let vote = FullTimeoutVote {
+                    vote: Some(SignedTimeoutVote {
+                        msg: Some(msg),
+                        sig: Some(sign(valid, hash)),
+                    }),
+                    latest_prepare_qc: None,
+                };
+                verify_full_timeout_vote(&vote, &ep).map(drop)
+            }),
+            ("TimeoutQC", &|id, valid| {
+                let (hash, msg) = timeout(id);
+                let qc = TimeoutQc {
+                    votes: vec![SignedTimeoutVote {
+                        msg: Some(msg),
+                        sig: Some(sign(valid, hash)),
+                    }],
+                    latest_prepare_qc: None,
+                };
+                verify_timeout_qc(&qc, &ep, None).map(drop)
+            }),
+            ("app vote", &|id, valid| {
+                let vote = SignedAppVote {
+                    sig: Some(sign(valid, msg_hash(MsgKind::AppVote, &app(id)))),
+                    msg: Some(app(id)),
+                };
+                verify_app_vote(&vote, &ep)?;
+                app_vote_signer(&vote, &ep.committee).map(drop)
+            }),
+            ("AppQC", &|id, valid| {
+                let qc = AppQc {
+                    sigs: vec![sign(valid, msg_hash(MsgKind::AppVote, &app(id)))],
+                    vote: Some(app(id)),
+                };
+                verify_app_qc(&qc, &ep).map(drop)
+            }),
+        ];
+        for (name, check) in checks {
+            check(Some(CHAIN), true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(check(Some(CHAIN), false).is_err(), "{name}");
+            for valid in [true, false] {
+                for (id, want) in [
+                    (Some(CHAIN + 1), "wrong chain ID: got 713716, want 713715"),
+                    (Some(0), "wrong chain ID: got 0, want 713715"),
+                    (None, "chain_id"),
+                ] {
+                    let error = check(id, valid).unwrap_err().to_string();
+                    assert!(error.contains(want), "{name}: {error}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn checks_a_lane_range_before_its_lane_qc_signatures() {
         const FIRST: u64 = 27;
@@ -1717,11 +1999,14 @@ pub(crate) mod tests {
         use crate::autobahn::{LaneId, SignedProposal};
         let seed = [7; 32];
         let me = ed25519::public(&seed);
-        let c = Committee::new(vec![Member {
-            key: me,
-            joined: 0,
-            weight: 1,
-        }])
+        let c = Committee::new(
+            713715,
+            vec![Member {
+                key: me,
+                joined: 0,
+                weight: 1,
+            }],
+        )
         .unwrap()
         .with_lane_limits(LaneLimits::new(MAX_LANE_RANGE, 20).unwrap());
         let view = View {
@@ -1745,6 +2030,7 @@ pub(crate) mod tests {
         let why = |next: u64, block: u64| {
             let proposal = Proposal {
                 header: Some(RoadBlockHeader {
+                    chain_id: Some(713715),
                     timestamp: Some(Timestamp {
                         seconds: Some(0),
                         nanos: Some(0),
@@ -1766,6 +2052,7 @@ pub(crate) mod tests {
                 vote: Some(LaneVote {
                     epoch_index: Some(0),
                     header: Some(BlockHeader {
+                        chain_id: Some(713715),
                         block_number: Some(block),
                         parent_hash: Some(vec![0; 32]),
                         payload_hash: Some(vec![0; 32]),
@@ -1870,7 +2157,7 @@ pub(crate) mod tests {
                 weight,
             })
             .collect();
-        let c = Committee::new(members).unwrap();
+        let c = Committee::new(713715, members).unwrap();
         // Vectors from sei-load/sender/testdata/evmshard_7111.json.
         let vectors = [
             ("005ab63fa4af4aee330698cfbe068cb44c330c5e", 2usize),
@@ -1911,7 +2198,7 @@ pub(crate) mod tests {
             index: e[0],
             first_road: e[1],
             next_road: e[2],
-            committee: Committee::new(members.collect()).unwrap(),
+            committee: Committee::new(713715, members.collect()).unwrap(),
         };
         let genesis = Timestamp {
             seconds: v["Genesis"].as_i64(),
@@ -1941,11 +2228,14 @@ pub(crate) mod tests {
         let q = repeated.lane_qcs.first_mut().expect("a lane QC");
         q.sigs = vec![q.sigs[0].clone(), q.sigs[0].clone()];
         assert!(check_proposal(&repeated, &ep.committee, view).is_err());
-        let outsider = Committee::new(vec![Member {
-            key: [9; 32],
-            joined: 0,
-            weight: 1,
-        }])
+        let outsider = Committee::new(
+            713715,
+            vec![Member {
+                key: [9; 32],
+                joined: 0,
+                weight: 1,
+            }],
+        )
         .unwrap();
         assert!(check_proposal(&p, &outsider, view).is_err());
         // Only the last LaneQC for a lane counts, so neither checks a forged
@@ -1990,6 +2280,7 @@ pub(crate) mod tests {
         };
         assert_eq!(verify_timeout_qc(&tqc, &ep, None).unwrap(), view);
         let earlier = RoadBlockHeader {
+            chain_id: Some(713715),
             index: Some(view.index),
             ..RoadBlockHeader::default()
         };

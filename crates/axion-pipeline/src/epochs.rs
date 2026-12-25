@@ -40,6 +40,7 @@ impl StoredEpoch {
         self.first_road == other.first_road
             && self.next_road == other.next_road
             && self.params == other.params
+            && self.committee.chain_id() == other.committee.chain_id()
             && members(&self.committee) == members(&other.committee)
     }
 
@@ -54,6 +55,7 @@ impl StoredEpoch {
 }
 
 struct Inner {
+    chain_id: u64,
     first_road: u64,
     params: ConsensusParams,
     epochs: RwLock<BTreeMap<u64, StoredEpoch>>,
@@ -120,6 +122,7 @@ impl Registry {
         if genesis.length != params.epoch_length {
             return Err("genesis epoch length mismatch".into());
         }
+        let chain_id = genesis.committee.chain_id();
         let e0_next = genesis
             .first_road
             .checked_add(genesis.length)
@@ -155,7 +158,7 @@ impl Registry {
             Some(dir) => {
                 let (slot, record) = Slot::open(dir, SLOT)?;
                 if let Some(record) = record {
-                    let (first_road, saved) = decode_record(&record, params)?;
+                    let (first_road, saved) = decode_record(&record, chain_id, params)?;
                     let same = |i| {
                         epochs
                             .get(&i)
@@ -174,6 +177,7 @@ impl Registry {
             None => None,
         };
         let registry = Self(Arc::new(Inner {
+            chain_id,
             first_road: genesis.first_road,
             params,
             epochs: RwLock::new(epochs),
@@ -209,6 +213,7 @@ impl Registry {
                     })
                     .collect();
                 axion_giga::epochs::Epoch {
+                    chain_id: entry.committee.chain_id(),
                     params: entry.params,
                     index,
                     first_road: entry.first_road,
@@ -286,7 +291,7 @@ impl Registry {
     /// Takes the committees and parameters of the epochs in a state's registry
     /// row, which override those the registry held for them.
     pub fn record(&self, row: &Row) -> Result<()> {
-        row.check_genesis(self.0.first_road, self.0.params)?;
+        row.check_genesis(self.0.chain_id, self.0.first_road, self.0.params)?;
         let mut epochs = self
             .0
             .epochs
@@ -305,7 +310,7 @@ impl Registry {
                     first_road: e.first_road,
                     next_road: e.next_road,
                     params: e.params,
-                    committee: Committee::new(members.collect())?,
+                    committee: Committee::new(e.chain_id, members.collect())?,
                     #[cfg(feature = "zero-downtime-upgrades")]
                     protocol_version: e.protocol_version,
                 },
@@ -540,6 +545,7 @@ fn encode_v3(first_road: u64, epochs: &BTreeMap<u64, StoredEpoch>) -> Vec<u8> {
 
 fn decode_record(
     record: &[u8],
+    chain_id: u64,
     genesis_params: ConsensusParams,
 ) -> Result<(u64, BTreeMap<u64, StoredEpoch>)> {
     fn take<'a>(record: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -605,7 +611,7 @@ fn decode_record(
                     first_road: e_first,
                     next_road: e_next,
                     params,
-                    committee: Committee::new(members)?,
+                    committee: Committee::new(chain_id, members)?,
                     #[cfg(feature = "zero-downtime-upgrades")]
                     protocol_version,
                 },
@@ -657,7 +663,7 @@ fn decode_record(
                 first_road: e_first,
                 next_road: e_next,
                 params: genesis_params,
-                committee: Committee::new(members)?,
+                committee: Committee::new(chain_id, members)?,
                 #[cfg(feature = "zero-downtime-upgrades")]
                 protocol_version: 0,
             },
@@ -678,11 +684,14 @@ mod tests {
     const LENGTH: u64 = 108_000;
 
     fn committee(weight: u64) -> Committee {
-        Committee::new(vec![Member {
-            key: [1; 32],
-            joined: 0,
-            weight,
-        }])
+        Committee::new(
+            713715,
+            vec![Member {
+                key: [1; 32],
+                joined: 0,
+                weight,
+            }],
+        )
         .unwrap()
     }
 
@@ -724,6 +733,7 @@ mod tests {
     fn the_state_row_sets_the_committees() {
         let r = Registry::open(genesis(1, 5), None).unwrap();
         let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 5,
             params: ConsensusParams {
                 epoch_length: LENGTH,
@@ -741,6 +751,7 @@ mod tests {
         changed.params.max_txs = 1;
         assert!(r.record(&changed.genesis().unwrap()).is_err());
         let other = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 6,
             ..params
         };
@@ -839,6 +850,7 @@ mod tests {
             let r = open();
             let sync = producer(&r, 1);
             let params = axion_giga::epochs::EpochParams {
+                chain_id: 713715,
                 first_road: 1,
                 params: r.0.params,
                 weights: vec![([1; 32], 1)],
@@ -881,6 +893,7 @@ mod tests {
         updated.epoch_length = 50_000;
         updated.lanes = axion_giga::epochs::LaneLimits::new(12, 48).unwrap();
         let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 1,
             params: r.0.params,
             weights: vec![([1; 32], 1)],
@@ -919,6 +932,7 @@ mod tests {
     fn persists_protocol_version_across_restart_state_sync_and_gates_voting() {
         let dir = tempfile::tempdir().unwrap();
         let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 1,
             params: ConsensusParams {
                 epoch_length: LENGTH,

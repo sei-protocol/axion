@@ -61,7 +61,7 @@ pub(super) fn producer_keys(ranges: &[LaneRange]) -> Result<Vec<[u8; 32]>> {
 /// Give every advancing lane an independent budget on each road. Lane
 /// blocks arrive in the verified header's lane and prefix order. Multiple
 /// blocks by one producer cannot consume another lane's verification quota.
-pub(super) fn committed_evidence(
+pub fn committed_evidence(
     blocks: &mut [axion_p2p::autobahn::Block],
     enabled: bool,
 ) -> Result<Option<Vec<Vec<u8>>>> {

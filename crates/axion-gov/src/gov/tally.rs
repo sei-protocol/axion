@@ -313,7 +313,7 @@ pub fn finish(
     Ok(out)
 }
 
-fn live_electorate(
+pub(super) fn live_electorate(
     electorate: &Electorate,
     g: &mut GovStore<'_>,
     t: &Tally,

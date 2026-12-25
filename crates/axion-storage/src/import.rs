@@ -19,6 +19,7 @@ use crate::storage::{crash, valid_row_length, Backend, Result, Retention, State,
 
 #[derive(Clone, Copy)]
 pub struct ChainParams {
+    pub chain_id: u64,
     pub gas_limit: u64,
     pub first_road: u64,
     pub params: ConsensusParams,
@@ -204,12 +205,13 @@ impl Checker {
             return Err(format!("cursor at height {}, state at road {road}", field(0)).into());
         }
         let ChainParams {
+            chain_id,
             gas_limit,
             first_road,
             params,
         } = chain;
         let registry = self.registry.as_ref().ok_or("no epoch registry row")?;
-        registry.check_genesis(first_road, params)?;
+        registry.check_genesis(chain_id, first_road, params)?;
         if !registry
             .epochs()
             .iter()
@@ -347,6 +349,7 @@ pub mod tests {
 
     pub fn chain(gas_limit: u64) -> ChainParams {
         ChainParams {
+            chain_id: 1328,
             gas_limit,
             first_road: 1,
             params: ConsensusParams::default(),
@@ -356,6 +359,7 @@ pub mod tests {
     pub fn add_registry(state: &mut FlatState) {
         use axion_giga::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
         let epochs = EpochParams {
+            chain_id: 1328,
             first_road: 1,
             params: ConsensusParams::default(),
             weights: vec![([1; 32], 1)],

@@ -118,6 +118,7 @@ async fn mirror_restore_kill_resume_bad_mirror_and_live_road_follow() {
             .unwrap(),
     );
 
+    let chain_id = source.network.evm.chain_id;
     let sign_commit = |header: RoadBlockHeader| -> CommitQc {
         let epoch = header.epoch_index.unwrap();
         let msg = CommitVote {
@@ -141,6 +142,7 @@ async fn mirror_restore_kill_resume_bad_mirror_and_live_road_follow() {
             road_index: Some(road),
             epoch_index: Some(epoch),
             app_hash: Some(app_hash.to_vec()),
+            chain_id: Some(chain_id),
         };
         let digest = msg_hash(MsgKind::AppVote, &proposal);
         let sig = axion_p2p::hot::sign(epoch, &seed, &digest);
@@ -165,6 +167,7 @@ async fn mirror_restore_kill_resume_bad_mirror_and_live_road_follow() {
                 nanos: Some(0),
             }),
             parent_hash: (height > 1).then(|| c.tip.block_hash.to_vec()),
+            chain_id: Some(chain_id),
             ..Default::default()
         };
         let block = Block {
@@ -328,9 +331,9 @@ async fn mirror_restore_kill_resume_bad_mirror_and_live_road_follow() {
     let expected = import::ChainParams {
         gas_limit: restored.network.gas_limit,
         first_road: 1,
+        chain_id,
         params: restored.epochs.snapshot_epochs()[0].params,
     };
-    let chain_id = restored.network.evm.chain_id;
     let import_anchor = anchor.clone();
 
     let (road_tx, road_rx) = mpsc::channel::<io::Result<RoadBlock>>(8);

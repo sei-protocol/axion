@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axion_p2p::ed25519;
 use axion_p2p::handshake::{
-    handshake, handshake_as_validator, handshake_tls, node_id, Role, Sip9Params, Validator,
+    handshake, handshake_as_validator, handshake_tls, node_id, Giga, Role, Sip9Params, Validator,
 };
 use axion_p2p::hot::{self, Schedule};
 use axion_p2p::tls::{self, Plane};
@@ -29,7 +29,7 @@ async fn serve_secret(
         return;
     };
     let _ = match validator_seed {
-        None => handshake(io, &node_seed, None).await,
+        None => handshake(io, &node_seed, None, &Giga::accept(CHAIN_ID)).await,
         Some(v) => {
             let addr = advertised(&node_seed);
             handshake_as_validator(
@@ -40,12 +40,14 @@ async fn serve_secret(
                     seed: &v,
                     evm_rpc: "",
                 },
+                &Giga::accept(CHAIN_ID),
             )
             .await
         }
     };
 }
 
+const CHAIN_ID: u64 = 713_715;
 const TEST_NETWORK_ID: &[u8] = b"713715";
 const TEST_EPOCH: u64 = 0;
 
@@ -137,7 +139,7 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let peer = peer_for(&listener);
         let server = tokio::spawn(serve_secret(listener, server_node, claim));
-        let res = connect_secret(&peer, &follower_seed).await;
+        let res = connect_secret(&peer, &follower_seed, CHAIN_ID).await;
         server.abort();
         let _ = server.await;
         res

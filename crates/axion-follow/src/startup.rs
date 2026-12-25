@@ -911,13 +911,13 @@ peer = "127.0.0.1:26656"
 validator_key = "{val_pub}"
 node_key = "{node_pub}"
 address = "127.0.0.1:26656"
-evm_rpc = "http://127.0.0.1:8545"
+evm_rpc = "ws://127.0.0.1:8545"
 
 [validator]
 key = "{}"
 listen = "127.0.0.1:26656"
 addr = "127.0.0.1:26656"
-evm_rpc = "http://127.0.0.1:8545"
+evm_rpc = "ws://127.0.0.1:8545"
 "#,
             genesis_path.display(),
             dir.path().join("data").display(),

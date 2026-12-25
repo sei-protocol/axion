@@ -1218,6 +1218,8 @@ fn resolve_validator(
                 .into(),
         ));
     };
+    axion_p2p::handshake::check_evm_rpc_url(&evm_rpc)
+        .map_err(|e| ConfigError::Validation(format!("validator.evm_rpc: {e}")))?;
     if !has_data {
         return Err(ConfigError::Validation(
             "validator mode requires node.data".into(),

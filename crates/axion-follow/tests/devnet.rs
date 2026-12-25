@@ -164,7 +164,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
             "--validator-addr",
             &addr(listen),
         ])
-        .args(["--evm-rpc", &format!("http://{}", addr(rpc))])
+        .args(["--evm-rpc", &format!("ws://{}", addr(rpc))])
         .env_remove("RUST_LOG")
         .stdout(output.try_clone().unwrap())
         .stderr(output);

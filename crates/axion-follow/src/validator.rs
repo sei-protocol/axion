@@ -863,7 +863,7 @@ mod tests {
             allow_local: true,
             self_target: None,
             addr: advertised(&listener.local_addr().unwrap().to_string(), &node_seed),
-            evm_rpc: String::new(),
+            evm_rpc: "ws://v".into(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
             handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
             waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
@@ -881,7 +881,7 @@ mod tests {
 
         let outsider = Validator {
             seed: &[4; 32],
-            evm_rpc: "",
+            evm_rpc: "ws://v",
         };
         // Connections stay open, so the third is one more than the two served.
         for (validator, served) in [(None, true), (Some(outsider), true), (None, false)] {

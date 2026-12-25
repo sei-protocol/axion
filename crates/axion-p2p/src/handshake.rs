@@ -356,10 +356,32 @@ fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> 
     })
 }
 
+/// Checks that `url` is what a validator may advertise for its EVM RPC: a ws or
+/// wss URL with a host and no user info.
+pub fn check_evm_rpc_url(url: &str) -> Result<()> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| invalid("evm_rpc_url: no scheme, want ws or wss"))?;
+    if !["ws", "wss"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+        return Err(invalid(format!(
+            "evm_rpc_url: scheme {scheme:?}, want ws or wss"
+        )));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(invalid("evm_rpc_url: missing host"));
+    }
+    if authority.contains('@') {
+        return Err(invalid("evm_rpc_url: userinfo not allowed"));
+    }
+    Ok(())
+}
+
 fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<ValidatorClaim> {
     let evm_rpc = v
         .evm_rpc_url
         .ok_or_else(|| invalid("evm_rpc_url: missing"))?;
+    check_evm_rpc_url(&evm_rpc)?;
     let auth = v
         .auth
         .ok_or_else(|| invalid("validator claim without auth"))?;
@@ -983,7 +1005,7 @@ mod tests {
         let addr = addr(&[2; 32]);
         let validator = Validator {
             seed: &[3; 32],
-            evm_rpc: "http://v:8545",
+            evm_rpc: "ws://v:8545",
         };
         let dial = Giga::dial(
             CHAIN,
@@ -1001,9 +1023,32 @@ mod tests {
         assert_eq!(a.self_addr.as_deref(), Some(addr.as_str()));
         let claim = a.validator.unwrap();
         assert_eq!(claim.key, ed25519::public(&[3; 32]));
-        assert_eq!(claim.evm_rpc, "http://v:8545");
+        assert_eq!(claim.evm_rpc, "ws://v:8545");
         assert_eq!(b.node_key, ed25519::public(&[1; 32]));
         assert!(b.validator.is_none());
+    }
+
+    #[test]
+    fn checks_the_advertised_evm_rpc_url() {
+        for url in [
+            "ws://v:8545",
+            "wss://v",
+            "WS://v/path?q=a@b",
+            "ws://[::1]:1",
+        ] {
+            check_evm_rpc_url(url).unwrap();
+        }
+        for url in [
+            "",
+            "v:8545",
+            "http://v",
+            "https://v",
+            "ws://",
+            "ws:///p",
+            "ws://a@v",
+        ] {
+            assert!(check_evm_rpc_url(url).is_err(), "{url}");
+        }
     }
 
     #[test]
@@ -1016,7 +1061,7 @@ mod tests {
         };
         let v = Validator {
             seed: &[3; 32],
-            evm_rpc: "http://v:8545",
+            evm_rpc: "ws://v:8545",
         };
         let dial = Giga::dial(CHAIN, me.node_key, me.validator);
         let sent = |giga: &Giga| {
@@ -1036,7 +1081,7 @@ mod tests {
             v.auth.as_mut().unwrap()
         }
         type Edit = fn(&mut HandshakeMsg);
-        let edits: [(&str, Edit); 15] = [
+        let edits: [(&str, Edit); 16] = [
             ("bad node_auth_sig", |m| m.node_auth_sig = vec![0; 64]),
             ("is not for node", |m| {
                 m.self_addr = Some("mconn://00@h:1".into())
@@ -1061,6 +1106,9 @@ mod tests {
             }),
             ("evm_rpc_url: missing", |m| {
                 giga(m).validator.as_mut().unwrap().evm_rpc_url = None
+            }),
+            ("want ws or wss", |m| {
+                giga(m).validator.as_mut().unwrap().evm_rpc_url = Some("http://v:8545".into())
             }),
             ("without auth", |m| {
                 giga(m).validator.as_mut().unwrap().auth = None

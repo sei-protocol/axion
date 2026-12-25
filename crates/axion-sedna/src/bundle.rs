@@ -415,6 +415,9 @@ impl Bundle {
         if raw.len() > expected_end {
             return Err(BundleError::TrailingBytes);
         }
+        // The signed limit is shared across bundles. Check this bundle's
+        // reservation as soon as its row count and wire length are known.
+        check_reservation(pre.bundle_gas_reservation(count), raw.len())?;
         let mut symbols = Vec::with_capacity(count);
         let mut prev_j = 0u32;
         for _ in 0..count {
@@ -710,6 +713,7 @@ mod tests {
             params.gas_limit = gas;
             assert_eq!(build_bundles(&sk, &params, &[1]).unwrap_err(), error);
             b.header.pre.gas_limit = gas;
+            assert_eq!(Bundle::decode(&b.encode()).unwrap_err(), error);
             assert_eq!(b.check_accounting(Some(b.lane), 1, 1).unwrap_err(), error);
         }
     }
@@ -737,6 +741,8 @@ mod tests {
         assert_eq!(bundles[0].gas_reservation(), gas_limit.div_ceil(4));
         assert!(bundles[0].gas_reservation() * 4 >= gas_limit);
         for b in &bundles {
+            let decoded = Bundle::decode(&b.encode()).unwrap();
+            assert_eq!(decoded.gas_reservation(), 40_001);
             b.check_accounting(Some(b.lane), 1, 1).unwrap();
         }
         // Overshooting the proportional cap is still rejected.

@@ -768,13 +768,12 @@ pub async fn connect_secret(
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let mux = Mux::new(client_config());
     let run = mux.clone();
-    let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
+    let (conn, _) = tokio::time::timeout(DIAL_TIMEOUT, async {
         let giga = Giga::dial(chain_id, peer.node_key, Some(peer.validator_key));
         handshake(tcp::dial(&peer.address).await?, seed, None, &giga).await
     })
     .await
     .map_err(timed_out)??;
-    verify_peer(peer, &remote)?;
     let run = tokio::spawn(async move {
         let _ = run.run(conn.reader, conn.writer).await;
     });

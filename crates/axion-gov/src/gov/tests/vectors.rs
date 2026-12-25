@@ -1,4 +1,5 @@
 //! The electorate vectors of chapter 03 of the specs, read from `SPECS_DIR`.
+//! Without it, the test needs no checkout of the specs.
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -11,11 +12,15 @@ const ID: u64 = 1;
 
 #[test]
 fn electorate_vectors_match_specs() {
-    let specs = std::env::var_os("SPECS_DIR").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs"),
-        PathBuf::from,
-    );
-    let path = specs.join("vectors/03-gov-electorate.json");
+    let dir = std::env::var_os("SPECS_DIR").map(PathBuf::from);
+    let required = dir.is_some();
+    let path = dir
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs"))
+        .join("vectors/03-gov-electorate.json");
+    if !required && !path.exists() {
+        eprintln!("skipped: no {}", path.display());
+        return;
+    }
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let file: Value = serde_json::from_slice(&raw).unwrap();
     for case in file["cases"].as_array().unwrap() {

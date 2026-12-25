@@ -156,11 +156,10 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
     };
 
     // Classical (no hot keys installed): a peer with the right node key and no
-    // validator claim is accepted over both SecretConnection and TLS.
-    let (_, run) = dial_secret(node_seed, None)
-        .await
-        .expect("classical SecretConnection without claim");
-    run.abort();
+    // validator claim is refused over SecretConnection, as sei-chain does, and
+    // accepted over TLS.
+    let err = dial_secret(node_seed, None).await.err().unwrap();
+    assert!(err.to_string().contains("did not prove"), "got {err}");
 
     let (_, run) = dial_tls(node_seed, [None, None, None])
         .await

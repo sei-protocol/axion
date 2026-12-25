@@ -289,7 +289,8 @@ fn key(bytes: Option<Vec<u8>>, what: &str) -> Result<[u8; 32]> {
 }
 
 /// Checks a peer's message in sei-tendermint's order: its node key, its
-/// address, its chain, the peer it expects, then its validator claim.
+/// address, its chain, the peer it expects, its validator claim, then whether
+/// it is the peer this node dialed.
 fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> {
     let msg = HandshakeMsg::decode(raw).map_err(invalid)?;
     let node_key = key(msg.node_auth_key.and_then(|k| k.ed25519), "node_auth_key")?;
@@ -348,6 +349,18 @@ fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> 
         .validator
         .map(|v| verify_claim(challenge, local.giga, v))
         .transpose()?;
+    if local.giga.role == Role::Client {
+        if local.giga.expected_node_key != Some(node_key) {
+            return Err(invalid("peer has a different node key"));
+        }
+        if let Some(want) = local.giga.expected_validator {
+            match &validator {
+                Some(claim) if claim.key == want => {}
+                Some(_) => return Err(invalid("peer has a different validator key")),
+                None => return Err(invalid("peer did not prove its validator key")),
+            }
+        }
+    }
     Ok(Peer {
         node_key,
         self_addr: msg.self_addr,
@@ -357,8 +370,9 @@ fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> 
 }
 
 /// Checks that `url` is what a validator may advertise for its EVM RPC: a ws or
-/// wss URL with a host and no user info.
-pub fn check_evm_rpc_url(url: &str) -> Result<()> {
+/// wss URL with an authority and no user info. Returns its host, which may be
+/// empty before a port, as sei-chain allows.
+pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| invalid("evm_rpc_url: no scheme, want ws or wss"))?;
@@ -374,7 +388,22 @@ pub fn check_evm_rpc_url(url: &str) -> Result<()> {
     if authority.contains('@') {
         return Err(invalid("evm_rpc_url: userinfo not allowed"));
     }
-    Ok(())
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once(']')
+            .ok_or_else(|| invalid("evm_rpc_url: missing ']' in host"))?;
+        (
+            host,
+            port.strip_prefix(':').or(port.is_empty().then_some("")),
+        )
+    } else {
+        let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
+        (host, Some(port))
+    };
+    if !port.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(invalid("evm_rpc_url: invalid port"));
+    }
+    Ok(host)
 }
 
 fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<ValidatorClaim> {
@@ -1030,13 +1059,15 @@ mod tests {
 
     #[test]
     fn checks_the_advertised_evm_rpc_url() {
-        for url in [
-            "ws://v:8545",
-            "wss://v",
-            "WS://v/path?q=a@b",
-            "ws://[::1]:1",
+        for (url, host) in [
+            ("ws://v:8545", "v"),
+            ("wss://v", "v"),
+            ("WS://v/path?q=a@b", "v"),
+            ("ws://[::1]:1", "::1"),
+            ("ws://[::1]", "::1"),
+            ("ws://:8545", ""),
         ] {
-            check_evm_rpc_url(url).unwrap();
+            assert_eq!(check_evm_rpc_url(url).unwrap(), host, "{url}");
         }
         for url in [
             "",
@@ -1046,6 +1077,9 @@ mod tests {
             "ws://",
             "ws:///p",
             "ws://a@v",
+            "ws://v:port",
+            "ws://[::1",
+            "ws://[::1]1",
         ] {
             assert!(check_evm_rpc_url(url).is_err(), "{url}");
         }
@@ -1139,6 +1173,42 @@ mod tests {
         assert!(e.contains("giga.chain_id: got 1,"), "{e:?}");
         // A dialer that names no validator reaches any.
         assert!(check(&sent(&Giga::dial(CHAIN, me.node_key, None))).is_ok());
+    }
+
+    #[test]
+    fn a_dialer_checks_who_answers() {
+        let (challenge, node, validator) = ([5; 32], [1; 32], [3; 32]);
+        let v = Validator {
+            seed: &validator,
+            evm_rpc: "ws://v:8545",
+        };
+        let answer = |v: Option<&Validator<'_>>| {
+            local_msg(&challenge, &node, None, v, &Giga::accept(CHAIN)).encode_to_vec()
+        };
+        let check = |node_key, validator, raw: &[u8]| {
+            let me = Local {
+                node_key: ed25519::public(&[2; 32]),
+                validator: None,
+                giga: &Giga::dial(CHAIN, node_key, validator),
+            };
+            verify(&challenge, &me, raw).map(drop)
+        };
+        let (key, member) = (ed25519::public(&node), ed25519::public(&validator));
+        check(key, Some(member), &answer(Some(&v))).unwrap();
+        check(key, None, &answer(None)).unwrap();
+        for (node_key, want, raw, error) in [
+            ([9; 32], None, answer(None), "different node key"),
+            (
+                key,
+                Some([9; 32]),
+                answer(Some(&v)),
+                "different validator key",
+            ),
+            (key, Some(member), answer(None), "did not prove"),
+        ] {
+            let e = check(node_key, want, &raw).unwrap_err().to_string();
+            assert!(e.contains(error), "{e:?} for {error:?}");
+        }
     }
 
     #[tokio::test]

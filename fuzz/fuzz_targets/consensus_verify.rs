@@ -110,7 +110,7 @@ fn signed_app_votes(p: &AppProposal, signers: u8, ep: &Epoch) {
     );
     let mut qc = AppQc::default();
     for i in (0..8).filter(|i| signers >> i & 1 == 1) {
-        let vote = app::vote(&SEEDS[i % 4], epoch, road, app_hash);
+        let vote = app::vote(&SEEDS[i % 4], ep.committee.chain_id(), epoch, road, app_hash);
         drop(verify_app_vote(&vote, ep));
         qc.vote = vote.msg;
         qc.sigs.extend(vote.sig);

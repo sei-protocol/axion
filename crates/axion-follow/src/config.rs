@@ -1218,8 +1218,13 @@ fn resolve_validator(
                 .into(),
         ));
     };
-    axion_p2p::handshake::check_evm_rpc_url(&evm_rpc)
+    let host = axion_p2p::handshake::check_evm_rpc_url(&evm_rpc)
         .map_err(|e| ConfigError::Validation(format!("validator.evm_rpc: {e}")))?;
+    if host.is_empty() {
+        return Err(ConfigError::Validation(
+            "validator.evm_rpc: missing host".into(),
+        ));
+    }
     if !has_data {
         return Err(ConfigError::Validation(
             "validator mode requires node.data".into(),
@@ -1486,6 +1491,14 @@ format = "text"
         let mut file = ConfigFile::parse_toml(validator_toml()).unwrap();
         file.rpc.forward = Some("http://127.0.0.1:8545".into());
         assert!(resolve(None, file, ConfigFile::default(), ConfigFile::default()).is_err());
+
+        // A validator advertises a websocket URL that names a host.
+        for url in ["http://v:8545", "ws://:8545", "ws://v:port"] {
+            let mut file = ConfigFile::parse_toml(validator_toml()).unwrap();
+            file.validator.as_mut().unwrap().evm_rpc = Some(url.into());
+            let e = resolve(None, file, ConfigFile::default(), ConfigFile::default());
+            assert!(e.unwrap_err().to_string().contains("evm_rpc"), "{url}");
+        }
 
         // Archive with numeric history is rejected.
         let mut archive = ConfigFile::default();

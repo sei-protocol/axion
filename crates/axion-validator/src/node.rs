@@ -397,6 +397,11 @@ impl Node {
         self.lock().consensus.index()
     }
 
+    /// The road after the last one executed since this member opened, or 0.
+    pub fn executed_below(&self) -> u64 {
+        self.lock_mempool().executed_below()
+    }
+
     /// What this member has done since it opened.
     pub fn stats(&self) -> &Stats {
         &self.stats

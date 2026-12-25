@@ -430,8 +430,8 @@ fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> 
 }
 
 /// Checks that `url` is what a validator may advertise for its EVM RPC: a ws or
-/// wss URL with an authority and no user info. Returns its host, which may be
-/// empty before a port, as sei-chain allows.
+/// wss URL with an authority and no user info, as Go's `net/url` parses it.
+/// Returns its host, which may be empty before a port, as sei-chain allows.
 pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
     if url.bytes().any(|b| b.is_ascii_control()) {
         return Err(invalid("evm_rpc_url: control character"));
@@ -444,7 +444,16 @@ pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
             "evm_rpc_url: scheme {scheme:?}, want ws or wss"
         )));
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let hierarchy = rest.split('?').next().unwrap_or_default();
+    // The query is not unescaped until it is read.
+    if !escapes(hierarchy)
+        .chain(escapes(fragment))
+        .all(|b| b.is_some())
+    {
+        return Err(invalid("evm_rpc_url: invalid percent escape"));
+    }
+    let authority = hierarchy.split('/').next().unwrap_or_default();
     if authority.is_empty() {
         return Err(invalid("evm_rpc_url: missing host"));
     }
@@ -453,10 +462,14 @@ pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
     }
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, port) = rest
-            .split_once(']')
+            .rsplit_once(']')
             .ok_or_else(|| invalid("evm_rpc_url: missing ']' in host"))?;
-        let ip = host.split_once("%25").map_or(host, |(ip, _zone)| ip);
-        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+        let (ip, zone) = host
+            .split_once("%25")
+            .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+        if ip.parse::<std::net::Ipv6Addr>().is_err()
+            || zone.is_some_and(|z| z.is_empty() || z.contains('%'))
+        {
             return Err(invalid("evm_rpc_url: invalid IPv6 host"));
         }
         (
@@ -465,15 +478,28 @@ pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
         )
     } else {
         let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
-        if host.contains([' ', '%', '[', '\\', '^', '`', '{', '|', '}']) {
-            return Err(invalid("evm_rpc_url: invalid character in host"));
+        // Only '%' and what is not ASCII may be escaped in a host.
+        if escapes(host).flatten().any(|b| b.is_ascii() && b != b'%') {
+            return Err(invalid("evm_rpc_url: invalid percent escape in host"));
         }
         (host, Some(port))
     };
+    if host.contains([' ', '[', '\\', '^', '`', '{', '|', '}']) {
+        return Err(invalid("evm_rpc_url: invalid character in host"));
+    }
     if !port.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) {
         return Err(invalid("evm_rpc_url: invalid port"));
     }
     Ok(host)
+}
+
+/// The byte of each percent escape in `s`, or `None` where it is malformed.
+fn escapes(s: &str) -> impl Iterator<Item = Option<u8>> + '_ {
+    s.split('%').skip(1).map(|rest| {
+        let hex = rest.get(..2)?;
+        let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        digits.then(|| u8::from_str_radix(hex, 16).ok())?
+    })
 }
 
 fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<ValidatorClaim> {
@@ -1139,6 +1165,9 @@ mod tests {
             ("ws://[::1]", "::1"),
             ("ws://[fe80::1%25en0]:1", "fe80::1%25en0"),
             ("ws://:8545", ""),
+            ("ws://a%C3%A9b", "a%C3%A9b"),
+            ("ws://a%25b", "a%25b"),
+            ("ws://v?%zz", "v"),
         ] {
             assert_eq!(check_evm_rpc_url(url).unwrap(), host, "{url}");
         }
@@ -1159,6 +1188,11 @@ mod tests {
             "ws://a%20b",
             "ws://a\\b",
             "ws://v:1/\n",
+            "ws://v/%zz",
+            "ws://v#%z",
+            "ws://[::1%25]:1",
+            "ws://[::1%25a b]:1",
+            "ws://[::1%25%C3%A9]:1",
         ] {
             assert!(check_evm_rpc_url(url).is_err(), "{url}");
         }
@@ -1194,7 +1228,7 @@ mod tests {
             v.auth.as_mut().unwrap()
         }
         type Edit = fn(&mut HandshakeMsg);
-        let edits: [(&str, Edit); 16] = [
+        let edits: [(&str, Edit); 17] = [
             ("bad node_auth_sig", |m| m.node_auth_sig = vec![0; 64]),
             ("is not for node", |m| {
                 m.self_addr = Some("mconn://00@h:1".into())
@@ -1231,6 +1265,9 @@ mod tests {
             }),
             ("auth.chain_id: got Some(1)", |m| {
                 auth(m).msg.as_mut().unwrap().chain_id = Some(1)
+            }),
+            ("auth.epoch_index: unexpected Some(0)", |m| {
+                auth(m).msg.as_mut().unwrap().epoch_index = Some(0)
             }),
             ("of another session", |m| {
                 auth(m).msg.as_mut().unwrap().is_server = Some(true)

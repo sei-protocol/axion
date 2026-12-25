@@ -149,6 +149,7 @@ pub async fn start(
     });
     let me = Me {
         node: node.clone(),
+        start,
         epochs,
         chain_id,
         network_id: network_id.into_bytes(),
@@ -235,6 +236,8 @@ fn advertised(addr: &str, node_seed: &[u8; 32]) -> String {
 
 struct Me {
     node: Arc<Node>,
+    /// The road this node executes first.
+    start: u64,
     epochs: Arc<dyn Epochs + Send + Sync>,
     chain_id: u64,
     network_id: Vec<u8>,
@@ -316,6 +319,11 @@ impl Me {
             .unwrap_or(0)
     }
 
+    /// The next road this node executes, which may trail the one being decided.
+    fn next_road(&self) -> u64 {
+        self.node.executed_below().max(self.start)
+    }
+
     async fn handshake(&self, conn: Conn, giga: &Giga) -> Result<(Conn, Remote)> {
         let validator = Validator {
             seed: &self.key,
@@ -381,7 +389,7 @@ impl Me {
         let io = Io::Tcp(self.dial_tcp(&peer.address, filter_routable).await?);
         let conn = SecretConnection::new(io).await?;
         let giga = Giga::dial(self.chain_id, peer.node_key, Some(peer.validator_key))
-            .with_epochs(self.epochs.as_ref(), self.node.index());
+            .with_epochs(self.epochs.as_ref(), self.next_road());
         let (conn, remote) = self.handshake(conn, &giga).await?;
         Ok((conn, None, remote))
     }
@@ -473,7 +481,7 @@ impl Me {
         }
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
-        let giga = Giga::accept(self.chain_id).with_epochs(self.epochs.as_ref(), self.node.index());
+        let giga = Giga::accept(self.chain_id).with_epochs(self.epochs.as_ref(), self.next_road());
         let (conn, remote) = self.handshake(conn, &giga).await?;
         let role = self.admit_role(&remote)?;
         Ok(Some((conn, None, role)))
@@ -854,6 +862,7 @@ mod tests {
         let anchor = anchor_from_epochs(713_715, epochs.as_ref(), 0).unwrap();
         let me = Me {
             node,
+            start: 0,
             epochs,
             chain_id: 713_715,
             network_id: b"713715".to_vec(),
@@ -872,6 +881,16 @@ mod tests {
             unpaired: Mutex::default(),
         };
         (me, listener, dir)
+    }
+
+    #[tokio::test]
+    async fn the_next_road_follows_execution() {
+        let (mut me, _listener, dir) = listening("next").await;
+        me.start = 5;
+        assert_eq!(me.next_road(), 5);
+        me.node.executed(9, |_| 0);
+        assert_eq!((me.next_road(), me.node.index()), (10, 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

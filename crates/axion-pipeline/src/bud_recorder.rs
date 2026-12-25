@@ -38,7 +38,6 @@ struct Queue {
     keep_from: u64,
     queued: u64,
     recorded: u64,
-    failed: Option<String>,
     stopped: bool,
 }
 
@@ -83,11 +82,8 @@ impl BudRecorder {
     pub fn push(&self, block: Arc<BudBlock>, keep_from: u64) -> Result<()> {
         let bytes = block.heap_bytes();
         let mut queue = self.shared.lock();
-        while queue.full(bytes) && queue.failed.is_none() {
+        while queue.full(bytes) && !queue.stopped {
             queue = self.shared.wait(queue);
-        }
-        if let Some(e) = &queue.failed {
-            return Err(e.clone().into());
         }
         queue.waiting.push(block);
         queue.waiting_bytes = queue.waiting_bytes.saturating_add(bytes);
@@ -113,10 +109,10 @@ impl BudRecorder {
     pub fn wait_recorded(&self) -> Result<()> {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
-        while queue.failed.is_none() && queue.recorded < queued {
+        while !queue.stopped && queue.recorded < queued {
             queue = self.shared.wait(queue);
         }
-        queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
+        Ok(())
     }
 }
 
@@ -171,13 +167,9 @@ impl Shared {
             let mut queue = self.lock();
             queue.writing.clear();
             queue.writing_bytes = 0;
-            match result {
-                Ok(()) => queue.recorded += count,
-                Err(e) => {
-                    queue.failed = Some(e.to_string());
-                    self.changed.notify_all();
-                    return;
-                }
+            queue.recorded += count;
+            if let Err(e) = result {
+                tracing::warn!(error = %e, "writing BUD batch to bud.redb failed");
             }
             self.changed.notify_all();
         }

@@ -71,7 +71,19 @@ impl BudStore {
             .unwrap_or_else(PoisonError::into_inner);
         let mut encoded = Vec::with_capacity(blocks.len());
         for block in blocks {
-            encoded.push((block.app_data.height, encode_block(block)?));
+            match encode_block(block) {
+                Ok(bytes) => encoded.push((block.app_data.height, bytes)),
+                Err(e) => {
+                    tracing::warn!(
+                        road = block.app_data.height,
+                        error = %e,
+                        "skipping unencodable BUD block"
+                    );
+                }
+            }
+        }
+        if encoded.is_empty() && keep_from == 0 {
+            return Ok(());
         }
         let mut txn = begin_write(&self.db)?;
         txn.set_durability(Durability::None)?;
@@ -103,6 +115,40 @@ impl BudStore {
         *self.first.lock().unwrap_or_else(PoisonError::into_inner) = first;
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = last;
         Ok(())
+    }
+
+    /// Removes any stored roads strictly above `max_road` (for example,
+    /// unsaved tail roads left in `bud.redb` after an unclean shutdown).
+    pub fn truncate_after(&self, max_road: u64) -> Result<usize> {
+        let _guard = self
+            .recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let txn = begin_write(&self.db)?;
+        let mut removed = 0usize;
+        {
+            let mut table = txn.open_table(BUD_BLOCKS)?;
+            loop {
+                let newest = table.last()?.map(|(k, _)| k.value());
+                match newest {
+                    Some(road) if road > max_road => {
+                        table.remove(road)?;
+                        removed += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let (first, last) = {
+            let table = txn.open_table(BUD_BLOCKS)?;
+            let first = table.first()?.map(|(k, _)| k.value());
+            let last = table.last()?.map(|(k, _)| k.value());
+            (first, last)
+        };
+        txn.commit()?;
+        *self.first.lock().unwrap_or_else(PoisonError::into_inner) = first;
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = last;
+        Ok(removed)
     }
 
     /// Makes every previously recorded BUD block durable on disk.

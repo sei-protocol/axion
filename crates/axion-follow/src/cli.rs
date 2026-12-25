@@ -43,7 +43,7 @@ pub fn version_string() -> &'static str {
             ""
         };
         format!(
-            "{} ({SHA}{legacy}{weighted}{pq}{bud})",
+            "{} ({SHA}{legacy}{weighted}{bud}{pq})",
             env!("CARGO_PKG_VERSION")
         )
     })

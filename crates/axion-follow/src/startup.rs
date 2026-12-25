@@ -656,6 +656,9 @@ fn open_chain(
         #[cfg(feature = "bud-proofs")]
         if chain.bud_history > 0 && !member {
             let bud_store = Arc::new(axion_storage::bud::BudStore::open(dir).map_err(|e| at(&e))?);
+            let _ = bud_store
+                .truncate_after(chain.next.saturating_sub(1))
+                .map_err(|e| at(&e))?;
             let bud_recorder = Arc::new(axion_pipeline::bud_recorder::BudRecorder::spawn(
                 bud_store.clone(),
             ));

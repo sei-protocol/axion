@@ -352,9 +352,10 @@ impl Chain {
         }
         self.tip = executed.tip;
         #[cfg(feature = "bud-proofs")]
-        {
-            self.head_bud = executed.bud_block;
-        }
+        let old_bud = std::mem::replace(&mut self.head_bud, executed.bud_block);
+        #[cfg(feature = "bud-proofs")]
+        drop_apart((output, self.head.replace(Arc::new(road)), old_bud));
+        #[cfg(not(feature = "bud-proofs"))]
         drop_apart((output, self.head.replace(Arc::new(road))));
         self.hashes.record(
             index,

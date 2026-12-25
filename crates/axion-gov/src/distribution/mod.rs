@@ -18,6 +18,7 @@ use axion_engine::{HookError, NativeState};
 
 use crate::params;
 
+pub use allocation::weighted_share;
 pub(crate) use calls::run_with_settlement;
 pub use calls::{required_gas, run};
 pub use deferred::pending_escrow;

@@ -34,6 +34,8 @@ use std::{
     time::Duration,
 };
 
+mod distribution;
+mod evidence;
 #[cfg(feature = "pq")]
 mod pq;
 
@@ -51,6 +53,17 @@ fn u64_of(value: &Value) -> Result<u64, String> {
     match value.as_str() {
         Some(decimal) => decimal.parse().map_err(|e| format!("{e:?}")),
         None => value.as_u64().ok_or_else(|| "integer missing".to_owned()),
+    }
+}
+
+/// `v` with each number as a decimal string, as vectors write the integers
+/// that need more than 53 bits.
+fn decimals(v: &Value) -> Value {
+    match v {
+        Value::Number(n) => Value::String(n.to_string()),
+        Value::Array(a) => a.iter().map(decimals).collect(),
+        Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), decimals(v))).collect(),
+        other => other.clone(),
     }
 }
 
@@ -2744,6 +2757,10 @@ fn vectors() {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
+            if !cfg!(feature = "pq") && name == "genesis-hash-post-quantum" {
+                skipped.push(format!("{stem}/{name}"));
+                continue;
+            }
             if stem == "02-messages"
                 && (case["input"]["field"] == "challenge_v2"
                     || case["input"]["message"] == "autobahn.SignedChallenge")
@@ -2778,6 +2795,8 @@ fn vectors() {
                 "03" if stem == "03-genesis-history" => check_genesis_history(case),
                 "03" if stem == "03-staking-rules" => check_staking_rules(case),
                 "03" if stem == "03-staking" => check_staking(case),
+                "03" if stem.starts_with("03-distribution") => distribution::check(case),
+                "03" if stem == "03-reward-evidence" => evidence::check(case),
                 "04" if stem == "04-state-sync" => check_state_sync(case),
                 #[cfg(feature = "pq")]
                 "05" if stem == "05-pq-blocks" => check_pq_block(case),
@@ -2806,12 +2825,7 @@ fn vectors() {
         .iter()
         .map(String::as_str)
         .filter(|entry| {
-            (cfg!(feature = "pq") || !entry.starts_with("05-"))
-                && !entry.starts_with("03-distribution")
-                && !entry.starts_with("03-gov-electorate/")
-                && !entry.starts_with("03-reward-evidence/")
-                && !entry.starts_with("06-")
-                && !entry.starts_with("07-")
+            cfg!(feature = "pq") || !(entry.starts_with("05-") || entry.ends_with("-post-quantum"))
         })
         .collect();
     non_pq_skips.sort_unstable();

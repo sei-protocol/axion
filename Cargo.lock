@@ -914,6 +914,7 @@ dependencies = [
  "axion-lthash",
  "axion-ordering",
  "axion-p2p",
+ "axion-pipeline",
  "axion-pq",
  "axion-pq-auth",
  "axion-state-layout",

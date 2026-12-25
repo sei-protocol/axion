@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["axion-executor/pq", "axion-p2p/pq", "dep:axion-pq", "dep:axion-pq-auth"]
+pq = ["axion-executor/pq", "axion-p2p/pq", "axion-pipeline/pq", "dep:axion-pq", "dep:axion-pq-auth"]
 
 [dependencies]
 alloy-primitives.workspace = true
@@ -28,6 +28,7 @@ axion-giga = { path = "../axion-giga" }
 axion-gov = { path = "../axion-gov" }
 axion-lthash = { path = "../axion-lthash" }
 axion-p2p = { path = "../axion-p2p" }
+axion-pipeline = { path = "../axion-pipeline" }
 axion-state-sync = { path = "../axion-state-sync" }
 prost = "=0.13.5"
 

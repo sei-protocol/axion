@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 pq = ["axion-executor/pq", "axion-p2p/pq", "axion-pipeline/pq", "dep:axion-pq", "dep:axion-pq-auth"]
+zero-downtime-upgrades = ["axion-pipeline/zero-downtime-upgrades"]
 
 [dependencies]
 alloy-primitives.workspace = true

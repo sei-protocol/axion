@@ -1,5 +1,5 @@
 //! The distribution vectors of chapter 03.
-#[path = "../../axion-gov/tests/common/mod.rs"]
+#[path = "../../../axion-gov/tests/common/mod.rs"]
 mod common;
 
 use std::collections::BTreeSet;
@@ -200,7 +200,7 @@ fn run(i: &Value) -> Value {
         c.begin_block(&env, &mut st)
             .unwrap_or_else(|e| panic!("road {k} begin {e:?}"));
         if producing {
-            let committee: Option<Vec<([u8; 32], u64)>> = (k % len == 0).then(|| {
+            let committee: Option<Vec<([u8; 32], u64)>> = k.is_multiple_of(len).then(|| {
                 list(&r["committee"])
                     .iter()
                     .map(|m| (b32(&m["key"]), n(&m["weight"])))

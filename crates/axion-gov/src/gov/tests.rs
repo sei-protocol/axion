@@ -14,6 +14,8 @@ use super::store::*;
 use super::*;
 use crate::abi;
 
+mod vectors;
+
 const E18: u64 = 1_000_000_000_000_000_000;
 const DAY: u64 = 86_400;
 const T0: u64 = 1_700_000_000;

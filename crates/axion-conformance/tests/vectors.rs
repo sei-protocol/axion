@@ -39,6 +39,8 @@ mod evidence;
 #[cfg(feature = "pq")]
 mod pq;
 mod sedna;
+#[cfg(feature = "zero-downtime-upgrades")]
+mod upgrades;
 
 fn decimal(value: &Value) -> Result<U256, String> {
     value
@@ -2742,15 +2744,11 @@ fn vectors() {
         let prefix = stem.get(..2).unwrap_or_default();
         for case in doc["cases"].as_array().expect("cases array") {
             let name = case["name"].as_str().unwrap_or("unnamed");
-            if matches!(
-                stem.as_str(),
-                "03-distribution"
-                    | "03-distribution-rules"
-                    | "03-gov-electorate"
-                    | "03-reward-evidence"
-            ) || matches!(prefix, "06" | "07")
-            {
-                // Conformance runners for these chapters are separate from chapter 04 state sync.
+            // axion-gov's own tests check these.
+            if stem == "03-gov-electorate" {
+                continue;
+            }
+            if !cfg!(feature = "zero-downtime-upgrades") && prefix == "06" {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
@@ -2803,6 +2801,8 @@ fn vectors() {
                 "05" if stem == "05-pq-blocks" => check_pq_block(case),
                 #[cfg(feature = "pq")]
                 "05" => pq::check(&stem, case),
+                #[cfg(feature = "zero-downtime-upgrades")]
+                "06" => upgrades::check(case),
                 "07" => sedna::check(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
@@ -2823,16 +2823,17 @@ fn vectors() {
         "02-messages/sign validator challenge of the client in epoch zero",
         "02-messages/signed validator challenge",
     ];
-    let mut non_pq_skips: Vec<&str> = skipped
+    let mut ungated_skips: Vec<&str> = skipped
         .iter()
         .map(String::as_str)
+        .filter(|entry| cfg!(feature = "zero-downtime-upgrades") || !entry.starts_with("06-"))
         .filter(|entry| {
             cfg!(feature = "pq") || !(entry.starts_with("05-") || entry.ends_with("-post-quantum"))
         })
         .collect();
-    non_pq_skips.sort_unstable();
+    ungated_skips.sort_unstable();
     assert_eq!(
-        non_pq_skips, expected_challenge_skips,
+        ungated_skips, expected_challenge_skips,
         "unexpected skipped vectors"
     );
 }

@@ -132,6 +132,10 @@ jobs:
         if: matrix.name != 'check-sedna'
         run: scripts/conformance.sh ${{ matrix.features }}
 
+      - name: Run conformance with zero-downtime upgrades
+        if: matrix.features == ''
+        run: scripts/conformance.sh --features zero-downtime-upgrades
+
   check-pq-adapter:
     runs-on: ubuntu-latest
     steps:

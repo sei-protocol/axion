@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -157,6 +157,11 @@ pub async fn start(
         node_seed,
         tls_id,
         pins,
+        peer_ips: peers
+            .iter()
+            .filter_map(|p| p.address.parse::<SocketAddr>().ok())
+            .map(|addr| addr.ip().to_canonical())
+            .collect(),
         validator_addrs,
         allow_local,
         self_target,
@@ -246,6 +251,8 @@ struct Me {
     tls_id: tls::Identity,
     /// Optional configured TLS raw public key pins indexed by peer `node_key`.
     pins: HashMap<[u8; 32], Vec<u8>>,
+    /// Literal peer IPs from local configuration, for handshake limits only.
+    peer_ips: HashSet<IpAddr>,
     /// Signed validator address table exchanged over SIP-9 kind 9 on Sync.
     validator_addrs: Arc<ValidatorAddrs>,
     allow_local: bool,
@@ -607,7 +614,9 @@ impl Me {
             let Some(handshaking) = self.handshaking.admit(from) else {
                 continue;
             };
-            let slot = if tls::enabled() {
+            // Configured hosts have their own per-host limit. An IP never
+            // proves membership or grants a slot after the handshake.
+            let slot = if tls::enabled() || self.peer_ips.contains(&from.ip().to_canonical()) {
                 None
             } else {
                 let Ok(slot) = handshakes.clone().try_acquire_owned() else {
@@ -896,6 +905,7 @@ mod tests {
             node_seed,
             tls_id,
             pins: HashMap::new(),
+            peer_ips: HashSet::new(),
             validator_addrs: ValidatorAddrs::new(anchor, true),
             allow_local: true,
             self_target: None,
@@ -1086,6 +1096,38 @@ mod tests {
         let (_more, taken) = tokio::join!(dial(Plane::Control, [3; 32], [3; 32], None), take());
         assert!(taken.is_err(), "one control connection too many waits");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn configured_hosts_can_handshake_when_the_shared_budget_is_full() {
+        use tokio::io::AsyncReadExt;
+        let (mut me, listener, dir) = listening("configured").await;
+        let addr = listener.local_addr().unwrap();
+        me.peer_ips.insert([127, 0, 0, 1].into());
+        tokio::spawn(Arc::new(me).accept(listener));
+        let mut silent = Vec::new();
+        for i in 0..=MAX_OUTSIDERS {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            let last = 2 + (i / MAX_HANDSHAKES_PER_HOST) as u8;
+            socket.bind(([127, 0, 0, last], 0).into()).unwrap();
+            silent.push(socket.connect(addr).await.unwrap());
+        }
+        let mut closed = silent.pop().unwrap();
+        let read = closed.read_u8();
+        let err = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        handshake(
+            TcpStream::connect(addr).await.unwrap(),
+            &[3; 32],
+            None,
+            &dial(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

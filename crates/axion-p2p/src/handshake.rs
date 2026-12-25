@@ -475,8 +475,11 @@ pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
         let (ip, zone) = host
             .split_once("%25")
             .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+        // Go's net/url allows escaped host bytes, spaces and '%' in a zone.
+        let zone_byte =
+            |b: u8| b.is_ascii_alphanumeric() || b" !\"$%&'()*+,-.:;<=>[]_~".contains(&b);
         if ip.parse::<std::net::Ipv6Addr>().is_err()
-            || zone.is_some_and(|z| z.is_empty() || z.contains('%'))
+            || zone.is_some_and(|z| z.is_empty() || !escapes(z).flatten().all(zone_byte))
         {
             return Err(invalid("evm_rpc_url: invalid IPv6 host"));
         }
@@ -1178,6 +1181,7 @@ mod tests {
             ("ws://[::1]:1", "::1"),
             ("ws://[::1]", "::1"),
             ("ws://[fe80::1%25en0]:1", "fe80::1%25en0"),
+            ("ws://[::1%25eth%30%20]:1", "::1%25eth%30%20"),
             ("ws://:8545", ""),
             ("ws://a%C3%A9b", "a%C3%A9b"),
             ("ws://a%25b", "a%25b"),
@@ -1207,6 +1211,7 @@ mod tests {
             "ws://[::1%25]:1",
             "ws://[::1%25a b]:1",
             "ws://[::1%25%C3%A9]:1",
+            "ws://[::1%25eth%0A]:1",
         ] {
             assert!(check_evm_rpc_url(url).is_err(), "{url}");
         }

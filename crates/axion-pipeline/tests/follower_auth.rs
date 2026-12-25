@@ -55,12 +55,12 @@ impl Epochs for Single {
     }
 }
 
-async fn check_future_claims(node: [u8; 32], seed: [u8; 32]) {
+async fn check_future_claims(node: [u8; 32], seed: [u8; 32], other: [u8; 32]) {
     let signer = ed25519::public(&seed);
     let node_key = ed25519::public(&node);
     let known = Known {
         indices: 2..4,
-        members: vec![seed],
+        members: vec![seed, other],
     };
     let addr = advertised(&node);
     let val = || Validator {
@@ -97,11 +97,27 @@ async fn check_future_claims(node: [u8; 32], seed: [u8; 32]) {
             }
         }
         let (a, b) = tokio::io::duplex(128 * 1024);
-        let client = Giga::dial(CHAIN_ID, ed25519::public(&[1; 32]), None).with_epochs(&ahead, 30);
+        let client = Giga::dial(
+            CHAIN_ID,
+            ed25519::public(&[1; 32]),
+            Some(ed25519::public(&other)),
+        )
+        .with_epochs(&ahead, 30);
         let server = accept.clone().with_epochs(&known, 20);
-        let (_, remote) = tokio::join!(
+        let other_addr = advertised(&[1; 32]);
+        let behind = Validator {
+            seed: &other,
+            evm_rpc: "ws://v",
+        };
+        let (outbound, remote) = tokio::join!(
             handshake_as_validator(a, &node, &addr, val(), &client),
-            handshake(b, &[1; 32], None, &server)
+            handshake_as_validator(b, &[1; 32], &other_addr, behind, &server)
+        );
+        let err = outbound.err().expect("epoch 3 is stale for the dialer");
+        assert!(
+            err.to_string()
+                .contains("not a current or later known epoch"),
+            "{err}"
         );
         let claim = remote.unwrap().1.validator.unwrap();
         assert_eq!(claim.key, signer);
@@ -286,7 +302,7 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
         })
     });
     hot::install(CHAIN_ID, schedule, keys).unwrap();
-    check_future_claims(node_seed, val_a).await;
+    check_future_claims(node_seed, val_a, val_b).await;
 
     // SecretConnection: missing/wrong validator claim or wrong node key is rejected.
     for (server_node, claim, want_err) in [

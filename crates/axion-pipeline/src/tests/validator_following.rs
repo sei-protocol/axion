@@ -12,14 +12,16 @@ async fn switches_primary_when_the_verified_road_does_not_advance() {
 }
 
 async fn check_stalled_download(buffering: bool) {
-    use axion_p2p::autobahn::StreamQcsReq;
+    use axion_p2p::autobahn::{AppQc, StreamQcsReq};
     use axion_p2p::ed25519::public;
-    use axion_p2p::giga::{server_config, STREAM_FULL_COMMIT_QCS};
+    use axion_p2p::giga::{server_config, STREAM_APP_QCS, STREAM_FULL_COMMIT_QCS};
     use axion_p2p::handshake::{handshake_as_validator, node_id, Giga, Validator};
     use tokio::net::TcpListener;
 
-    let rpc = Rpc::new(chain());
-    let accept = Giga::accept(rpc.chain().network.evm.chain_id);
+    let chain = production_chain(public(&[1; 32]), false);
+    let chain_id = chain.network.evm.chain_id;
+    let rpc = Rpc::new(chain);
+    let accept = Giga::accept(chain_id);
     let (requests, mut seen) = mpsc::channel(2);
     let mut peers = vec![];
     for seed in [[1; 32], [2; 32]] {
@@ -46,7 +48,17 @@ async fn check_stalled_download(buffering: bool) {
                 let stall = async {
                     let s = STREAM_FULL_COMMIT_QCS.serve(&mux).await?;
                     let req = s.recv_msg::<StreamQcsReq>().await?;
-                    tx.send((seed[0], req.next_block)).await.unwrap();
+                    let app = STREAM_APP_QCS.serve(&mux).await?;
+                    let from = app.recv_msg::<StreamQcsReq>().await?.next_block;
+                    if buffering && seed[0] == 1 {
+                        let vote = axion_validator::app::vote(&seed, chain_id, 0, 1, [1; 32]);
+                        app.send_msg(&AppQc {
+                            vote: vote.msg,
+                            sigs: vec![vote.sig.unwrap()],
+                        })
+                        .await?;
+                    }
+                    tx.send((seed[0], req.next_block, from)).await.unwrap();
                     std::future::pending::<Result<()>>().await
                 };
                 tokio::select! {
@@ -56,7 +68,7 @@ async fn check_stalled_download(buffering: bool) {
             }
         });
     }
-    let (_streams, following) = if buffering {
+    let (mut streams, following) = if buffering {
         let chain = rpc.chain();
         let (roads, qcs, task) = crate::following::spawn_road_buffer_streams(
             peers,
@@ -76,14 +88,22 @@ async fn check_stalled_download(buffering: bool) {
     let limit = Duration::from_secs(10);
     assert_eq!(
         tokio::time::timeout(limit, seen.recv()).await.unwrap(),
-        Some((1, 9))
+        Some((1, 1, 1))
     );
+    if let Some((_, qcs)) = &mut streams {
+        let qc = tokio::time::timeout(limit, qcs.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(qc.road, 1);
+    }
     tokio::time::pause();
     tokio::time::advance(crate::decoding::STALL + Duration::from_secs(1)).await;
     tokio::time::resume();
     assert_eq!(
         tokio::time::timeout(limit, seen.recv()).await.unwrap(),
-        Some((2, 9))
+        Some((2, 1, if buffering { 2 } else { 1 }))
     );
     following.abort();
 }

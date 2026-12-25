@@ -14,6 +14,20 @@ use serde_json::{json, Value};
 use crate::{decimals, json_u64, u64_of};
 
 pub fn check(case: &Value) -> Result<(), String> {
+    // The current specs pin predates v4. Exercise its exact v3 activation
+    // bytes as a rejected checkpoint. All v4 cases use the normal comparison.
+    if case["computes"] == "activation_marker" {
+        let height = u64_of(&case["input"]["sedna_height"])?;
+        let marker = hex_value(&case["output"])?;
+        let legacy = [b"sedna-height-v3".as_slice(), &height.to_be_bytes()].concat();
+        if marker == legacy {
+            return reject_v3_checkpoint(height, marker);
+        }
+    }
+    check_current(case)
+}
+
+fn check_current(case: &Value) -> Result<(), String> {
     let i = &case["input"];
     let bytes = |name: &str| hex_value(&i[name]);
     let got = match case["computes"].as_str() {
@@ -121,6 +135,37 @@ pub fn check(case: &Value) -> Result<(), String> {
         return Err(format!("got {got}"));
     }
     Ok(())
+}
+
+fn reject_v3_checkpoint(height: u64, marker: Vec<u8>) -> Result<(), String> {
+    use axion_executor::FlatState;
+    use axion_giga::block::{Network, SEDNA_ACTIVATION};
+    use axion_state_layout::flat::Write;
+
+    let mut network = Network::giga_testnet_0(30_000_000);
+    network.sedna_height = Some(height);
+    let mut state = FlatState::new();
+    let row = Write {
+        key: SEDNA_ACTIVATION.to_vec(),
+        value: Some(marker),
+    };
+    state
+        .apply_store(SEDNA_STORE, height, &[row])
+        .map_err(|e| e.to_string())?;
+    let next = height.checked_add(1).ok_or("invalid fixture height")?;
+    match network.check_sedna_state(&state, next) {
+        Err(e) if e == "Sedna activation mismatch in restored state" => Ok(()),
+        Err(e) => Err(e),
+        Ok(()) => Err("restored a v3 checkpoint under proportional gas rules".into()),
+    }
+}
+
+#[test]
+fn sedna_v4_vectors() {
+    let doc: Value = serde_json::from_str(include_str!("v4.json")).unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        check_current(case).unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+    }
 }
 
 fn size(v: &Value) -> Result<usize, String> {

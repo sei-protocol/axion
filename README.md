@@ -79,7 +79,7 @@ SIP-5's initial profile is ML-DSA-44. Axion also implements ML-DSA-65, ML-DSA-87
 
 ## Quick start
 
-You need Rust 1.100 or newer and OpenSSL 3. Build the node, then start four validators on your machine:
+You need Rust 1.101 or newer and OpenSSL 3. Build the node, then start four validators on your machine:
 
 ```sh
 cargo build --release -p axion-follow --bin axion

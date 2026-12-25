@@ -41,7 +41,7 @@ jobs:
       # version and profile in sync with warm-cache below.
       prepare: >-
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-        sh -s -- -y --default-toolchain 1.100.1 --profile minimal -c clippy,rustfmt --no-modify-path &&
+        sh -s -- -y --default-toolchain 1.101.0 --profile minimal -c clippy,rustfmt --no-modify-path &&
         printf '[build]\nincremental = false\n\n[profile.dev]\ndebug = "line-tables-only"\n' > ~/.cargo/config.toml &&
         ~/.cargo/bin/cargo fetch --locked
       warm: >-
@@ -54,9 +54,9 @@ jobs:
         ~/.cargo/registry/cache
         ~/.cargo/git/db
       cache-hash-files: Cargo.lock
-      cache-key: seidroid-cargo-{os}-{arch}-1.100.1-line-tables-{hash}
+      cache-key: seidroid-cargo-{os}-{arch}-1.101.0-line-tables-{hash}
       cache-restore-keys: |
-        seidroid-cargo-{os}-{arch}-1.100.1-line-tables-
+        seidroid-cargo-{os}-{arch}-1.101.0-line-tables-
       extra-instructions: >-
         Rust's toolchain is in ~/.cargo/bin, which is not on PATH; run
         `export PATH="$HOME/.cargo/bin:$PATH"` before using cargo.
@@ -73,7 +73,7 @@ jobs:
     permissions:
       contents: read
     env:
-      RUST_TOOLCHAIN: '1.100.1'
+      RUST_TOOLCHAIN: '1.101.0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

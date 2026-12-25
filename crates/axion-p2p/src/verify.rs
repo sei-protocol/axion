@@ -499,13 +499,21 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
 }
 
 /// Verifies `StateSyncProof.app_hash_data` per chapter 02 §2.7 and chapter 04 P6:
-/// 177-byte version 2 `data(S)` record with block height `road` hashing under
-/// `SHA-256("sei-apphash" || data)` to `app_hash`.
-pub fn verify_app_hash_data(data: Option<&[u8]>, road: u64, app_hash: Hash) -> Result<()> {
+/// 177-byte version 2 `data(S)` record of the chain of `c` with block height
+/// `road` hashing under `SHA-256("sei-apphash" || data)` to `app_hash`.
+pub fn verify_app_hash_data(
+    data: Option<&[u8]>,
+    c: &Committee,
+    road: u64,
+    app_hash: Hash,
+) -> Result<()> {
     let data = req(data, "app_hash_data")?;
     if data.len() != 177 || data[0] != 2 {
         bail!("app_hash_data must be a 177-byte version 2 record");
     }
+    let chain_id = u64::from_be_bytes(data[1..9].try_into().expect("8 bytes"));
+    c.check_chain(Some(chain_id))
+        .map_err(|e| Error::new(format!("app_hash_data: {e}")))?;
     let height = u64::from_be_bytes(data[9..17].try_into().expect("8 bytes"));
     if height != road {
         bail!("app_hash_data block height does not match road");
@@ -529,7 +537,12 @@ pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, 
     }
     let app_hash = bytes::<32>(&app.app_hash, "app_hash")?;
     let road_index = req(header.index, "road index")?;
-    verify_app_hash_data(p.app_hash_data.as_deref(), road_index, app_hash)?;
+    verify_app_hash_data(
+        p.app_hash_data.as_deref(),
+        &ep.committee,
+        road_index,
+        app_hash,
+    )?;
     let road = Road {
         hash: hash(&header),
         header,
@@ -1380,20 +1393,24 @@ pub(crate) mod tests {
             index: 3,
             first_road: 100,
             next_road: 200,
-            committee: Committee::new(vec![Member {
-                key: pk,
-                joined: 0,
-                weight: 1,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: pk,
+                    joined: 0,
+                    weight: 1,
+                }],
+            )
             .unwrap(),
         };
         let mut data = [0u8; 177];
         data[0] = 2;
+        data[1..9].copy_from_slice(&713715u64.to_be_bytes());
         data[9..17].copy_from_slice(&150u64.to_be_bytes());
-        let mut h = Sha256::new();
-        h.update(b"sei-apphash");
-        h.update(data);
-        let want: [u8; 32] = h.finalize().into();
+        let hash_data = |data: &[u8]| -> Hash {
+            Sha256::digest([b"sei-apphash".as_slice(), data].concat()).into()
+        };
+        let want = hash_data(&data);
 
         let header = RoadBlockHeader {
             index: Some(150),
@@ -1404,6 +1421,7 @@ pub(crate) mod tests {
                 nanos: Some(0),
             }),
             parent_hash: Some(vec![0u8; 32]),
+            chain_id: Some(713715),
         };
         let commit_vote = CommitVote {
             header: Some(header),
@@ -1418,6 +1436,7 @@ pub(crate) mod tests {
             road_index: Some(150),
             epoch_index: Some(3),
             app_hash: Some(want.to_vec()),
+            chain_id: Some(713715),
         };
         let app_sig = ed25519::sign(&seed, Some(TAG), &msg_hash(MsgKind::AppVote, &app_vote));
         let pub_key = Some(PublicKey {
@@ -1458,6 +1477,17 @@ pub(crate) mod tests {
             let mut p = base.clone();
             tamper(&mut p);
             assert!(verify_state_sync_proof(&p, &epoch).is_err());
+        }
+
+        // A record of another chain, under its own hash.
+        for chain_id in [0u64, 1, 713716] {
+            data[1..9].copy_from_slice(&chain_id.to_be_bytes());
+            let err = verify_app_hash_data(Some(&data), &epoch.committee, 150, hash_data(&data))
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("app_hash_data: wrong chain ID: got {chain_id}, want 713715")
+            );
         }
     }
 

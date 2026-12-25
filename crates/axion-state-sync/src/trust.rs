@@ -175,10 +175,15 @@ pub fn verify_proof(
     let verified_header = verify_commit_qc(commit_qc, &p2p_epoch)
         .map_err(|e| Error::new(Step::P5, format!("commit_qc_v2 verification failed: {e}")))?;
 
-    // P6. app_hash_data is present, is a 177-byte version 2 record of road S,
-    // and SHA-256("sei-apphash" || app_hash_data) equals app_hash.
-    axion_p2p::verify::verify_app_hash_data(proof.app_hash_data.as_deref(), road, app_hash)
-        .map_err(|e| Error::new(Step::P6, e.to_string()))?;
+    // P6. app_hash_data is present, is a 177-byte version 2 record of road S
+    // on the chain of E, and SHA-256("sei-apphash" || app_hash_data) equals app_hash.
+    axion_p2p::verify::verify_app_hash_data(
+        proof.app_hash_data.as_deref(),
+        &p2p_epoch.committee,
+        road,
+        app_hash,
+    )
+    .map_err(|e| Error::new(Step::P6, e.to_string()))?;
 
     Ok(VerifiedProof {
         epoch_index: epoch.index,
@@ -242,6 +247,7 @@ mod tests {
         let pk = axion_p2p::ed25519::public(&seed);
         let params = axion_giga::epochs::ConsensusParams::default();
         let registry = vec![RegEpoch::new(
+            1328,
             params,
             0,
             1,
@@ -262,6 +268,7 @@ mod tests {
                 nanos: Some(0),
             }),
             parent_hash: Some(vec![0u8; 32]),
+            chain_id: Some(1328),
         };
         let app_data = AppHashData {
             chain_id: 1328,
@@ -281,30 +288,32 @@ mod tests {
             road_index: Some(road),
             epoch_index: Some(0),
             app_hash: Some(app_hash.to_vec()),
+            chain_id: Some(1328),
         };
         let pub_key = Some(PublicKey {
             ed25519: Some(pk.to_vec()),
         });
+        let sign_app = |vote: &AppProposal| AppQc {
+            vote: Some(vote.clone()),
+            sigs: vec![Signature {
+                key: pub_key.clone(),
+                sig: Some(
+                    axion_p2p::ed25519::sign(
+                        &seed,
+                        Some(axion_p2p::verify::TAG),
+                        &msg_hash(MsgKind::AppVote, vote),
+                    )
+                    .to_vec(),
+                ),
+            }],
+        };
         let base = StateSyncProof {
-            app_qc: Some(AppQc {
-                vote: Some(app_vote.clone()),
-                sigs: vec![Signature {
-                    key: pub_key.clone(),
-                    sig: Some(
-                        axion_p2p::ed25519::sign(
-                            &seed,
-                            Some(axion_p2p::verify::TAG),
-                            &msg_hash(MsgKind::AppVote, &app_vote),
-                        )
-                        .to_vec(),
-                    ),
-                }],
-            }),
+            app_qc: Some(sign_app(&app_vote)),
             app_hash_data: Some(app_data.encode().to_vec()),
             commit_qc_v2: Some(CommitQc {
                 vote: Some(commit_vote.clone()),
                 sigs: vec![Signature {
-                    key: pub_key,
+                    key: pub_key.clone(),
                     sig: Some(
                         axion_p2p::ed25519::sign(
                             &seed,
@@ -355,6 +364,21 @@ mod tests {
                 .step,
             Step::P6
         );
+
+        // The AppQC certifies a record of another chain.
+        let mut bad_chain = base.clone();
+        let other = AppHashData {
+            chain_id: 1329,
+            ..app_data
+        };
+        bad_chain.app_qc = Some(sign_app(&AppProposal {
+            app_hash: Some(other.hash().to_vec()),
+            ..app_vote.clone()
+        }));
+        bad_chain.app_hash_data = Some(other.encode().to_vec());
+        let err = verify_proof(&bad_chain, &registry, road, None).unwrap_err();
+        assert_eq!(err.step, Step::P6);
+        assert!(err.to_string().contains("wrong chain ID"), "{err}");
 
         let mut bad_hash = base.clone();
         bad_hash.app_hash_data.as_mut().unwrap()[176] ^= 1;

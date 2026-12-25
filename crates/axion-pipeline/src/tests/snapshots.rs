@@ -90,9 +90,17 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
     // still open. Its app vote arrives twice on the deadline at road 6.
     run(&mut source, 1, vec![]);
     run(&mut source, 2, vec![]);
-    let early = Evidence::app(domain, &seed, app::vote(&seed, 1328, 0, 2, source.tip.app_hash));
+    let early = Evidence::app(
+        domain,
+        &seed,
+        app::vote(&seed, 1328, 0, 2, source.tip.app_hash),
+    );
     let vote = commit(run(&mut source, 3, vec![]).0);
-    let late = Evidence::app(domain, &seed, app::vote(&seed, 1328, 0, 3, source.tip.app_hash));
+    let late = Evidence::app(
+        domain,
+        &seed,
+        app::vote(&seed, 1328, 0, 3, source.tip.app_hash),
+    );
     run(
         &mut source,
         4,

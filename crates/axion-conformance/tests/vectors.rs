@@ -2760,9 +2760,15 @@ fn check_state_sync(case: &Value) -> Result<(), String> {
                 .collect::<Result<_, _>>()?;
             let anchor_val = &input["anchor"];
             let anchor = if let Some(reg) = anchor_val.get("epoch_registry") {
+                let reg = reg.as_array().ok_or("anchor.epoch_registry array")?;
+                // An `Epoch` always names a chain, so Axion cannot hold this
+                // anchor; `02-epoch-registry` checks that its bytes are refused.
+                if reg.iter().any(|e| e.get("chain_id").is_none()) {
+                    return (want == "R")
+                        .then_some(())
+                        .ok_or_else(|| format!("anchor without a chain ID, want {want}"));
+                }
                 let epochs = reg
-                    .as_array()
-                    .ok_or("anchor.epoch_registry array")?
                     .iter()
                     .map(|e| {
                         let members = e["members"]

@@ -173,6 +173,10 @@ impl Mock {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut reader = BufReader::new(&stream);
+        // A deadline can cancel a poll between its connect and its request.
+        if reader.fill_buf().unwrap().is_empty() {
+            return;
+        }
         let mut length = 0;
         for line in reader.by_ref().lines() {
             let line = line.unwrap();
@@ -182,10 +186,6 @@ impl Mock {
             if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                 length = len.trim().parse().unwrap();
             }
-        }
-        // The receipt deadline can cancel the final poll after connect.
-        if length == 0 && case == Case::PlainPending {
-            return;
         }
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();

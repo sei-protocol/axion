@@ -62,6 +62,7 @@ use axion_state_layout::flat::Write;
 use axion_state_layout::storage_key;
 
 mod admission;
+mod mirror_e2e;
 mod persistence;
 mod road_pipeline;
 mod rpc;

@@ -232,6 +232,35 @@ pub(crate) fn run_snapshot_restore(
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn run_snapshot_restore_mirrors(
+    cfg: &ResolvedConfig,
+    mirrors: Vec<String>,
+    road: u64,
+    stage_dir: Option<PathBuf>,
+    manifest_id_hex: Option<&str>,
+    app_hash_hex: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, CliErr> {
+    let manifest_id = manifest_id_hex.map(parse_hash32).transpose()?;
+    let app_hash = app_hash_hex.map(parse_hash32).transpose()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliErr::runtime(format!("tokio runtime: {e}")))?;
+    let summary = rt
+        .block_on(crate::startup::restore_from_mirrors_native(
+            cfg,
+            mirrors,
+            road,
+            stage_dir,
+            manifest_id,
+            app_hash,
+        ))
+        .map_err(CliErr::runtime)?;
+    print_restored("restored", &summary, json);
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) fn run_snapshot_import(
     cfg: &ResolvedConfig,
     dump: PathBuf,

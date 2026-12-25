@@ -339,6 +339,22 @@ pub struct NodeArgs {
     #[arg(long)]
     pub snapshot_every: Option<u64>,
 
+    /// HTTP/S3/CDN mirror base URL for chapter 04 state-sync restore on startup (repeatable).
+    #[arg(long = "state-sync-mirror")]
+    pub state_sync_mirrors: Vec<String>,
+
+    /// Target snapshot road height for `--state-sync-mirror`.
+    #[arg(long)]
+    pub state_sync_road: Option<u64>,
+
+    /// Optional pinned 32-byte manifest ID (64 hex chars) for `--state-sync-mirror`.
+    #[arg(long)]
+    pub state_sync_manifest_id: Option<String>,
+
+    /// Optional pinned 32-byte app hash (64 hex chars) for `--state-sync-mirror`.
+    #[arg(long)]
+    pub state_sync_app_hash: Option<String>,
+
     /// Validator signing key (PKCS#8 PEM).
     #[arg(long)]
     pub validator_key: Option<PathBuf>,
@@ -481,10 +497,23 @@ pub enum SnapshotCmd {
         /// Path to the chapter 04 state-sync snapshot directory.
         path: PathBuf,
     },
-    /// Restore a chapter 04 snapshot directory or zstd/tar archive into a data directory.
+    /// Restore a chapter 04 snapshot directory, HTTP/S3 mirrors, or zstd/tar archive into a data directory.
     Restore {
         /// Path to a chapter 04 snapshot directory, zstd/tar archive, or "-" for stdin.
-        path: PathBuf,
+        /// Omit when restoring from `--mirror`.
+        path: Option<PathBuf>,
+        /// HTTP/S3/CDN mirror base URL for chapter 04 state-sync restore (repeatable).
+        #[arg(long = "mirror")]
+        mirrors: Vec<String>,
+        /// Snapshot road height to fetch when using `--mirror`.
+        #[arg(long)]
+        road: Option<u64>,
+        /// Staging directory for resumable `--mirror` downloads (defaults to `<data>/state-sync-stage`).
+        #[arg(long)]
+        stage_dir: Option<PathBuf>,
+        /// Optional pinned 32-byte manifest ID (64 hex chars) for `--mirror`.
+        #[arg(long)]
+        manifest_id: Option<String>,
         /// Optional pinned 32-byte app hash (64 hex chars) for chapter 04 restore.
         #[arg(long)]
         app_hash: Option<String>,
@@ -1188,6 +1217,12 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     cfg.storage.snapshots_dir = args.snapshots_dir;
     cfg.storage.state_sync_dir = args.state_sync_dir;
     cfg.storage.snapshot_every = args.snapshot_every;
+    if !args.state_sync_mirrors.is_empty() {
+        cfg.storage.state_sync_mirrors = Some(args.state_sync_mirrors);
+    }
+    cfg.storage.state_sync_road = args.state_sync_road;
+    cfg.storage.state_sync_manifest_id = args.state_sync_manifest_id;
+    cfg.storage.state_sync_app_hash = args.state_sync_app_hash;
 
     let v = ValidatorLayer {
         key: args.validator_key,
@@ -1262,6 +1297,10 @@ fn run_snapshot(
         SnapshotCmd::Inspect { path } => crate::db_snap::run_snapshot_inspect(&path, json),
         SnapshotCmd::Restore {
             path,
+            mirrors,
+            road,
+            stage_dir,
+            manifest_id,
             app_hash,
             genesis,
             data,
@@ -1274,7 +1313,35 @@ fn run_snapshot(
             layer.storage.store = store;
             layer.storage.history = history;
             let resolved = load_and_resolve(home, config_path, log_level, log_format, layer)?;
-            crate::db_snap::run_snapshot_restore(&resolved, path, app_hash.as_deref(), json)
+            if !mirrors.is_empty() {
+                if path.is_some() {
+                    return Err(CliErr::config(
+                        "pass either a local snapshot path or --mirror, not both",
+                    ));
+                }
+                let road = road.ok_or_else(|| {
+                    CliErr::config("--road is required when restoring from --mirror")
+                })?;
+                crate::db_snap::run_snapshot_restore_mirrors(
+                    &resolved,
+                    mirrors,
+                    road,
+                    stage_dir,
+                    manifest_id.as_deref(),
+                    app_hash.as_deref(),
+                    json,
+                )
+            } else {
+                if road.is_some() || stage_dir.is_some() || manifest_id.is_some() {
+                    return Err(CliErr::config(
+                        "--road, --stage-dir, and --manifest-id require --mirror",
+                    ));
+                }
+                let path = path.ok_or_else(|| {
+                    CliErr::config("provide a snapshot path or one or more --mirror URLs")
+                })?;
+                crate::db_snap::run_snapshot_restore(&resolved, path, app_hash.as_deref(), json)
+            }
         }
         SnapshotCmd::Import {
             path,

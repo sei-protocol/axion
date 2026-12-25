@@ -20,6 +20,7 @@ use axion_executor::FlatState;
 use axion_giga::autobahn::Alloc;
 use axion_giga::block::{Network, Tip};
 use axion_giga::governance;
+use axion_p2p::follow::Epochs as _;
 use axion_p2p::follow::Genesis;
 use axion_pipeline::app_hash::{AppHashTracker, KEEP};
 use axion_pipeline::chain::Chain;
@@ -65,17 +66,124 @@ pub(crate) async fn run_resolved(
 }
 
 async fn run_with_config(
-    flags: Flags,
-    chain: ChainConfig,
+    mut flags: Flags,
+    chain_cfg: ChainConfig,
     validator: Option<validator::Options>,
     peers: Vec<Peer>,
 ) -> std::result::Result<(), String> {
-    let chain = open_chain(&flags, chain, validator.is_some())?;
     let seed = match &flags.node_key {
         Some(path) => axion_validator::key::load_pem(path),
         None => seed(flags.data.as_deref()),
     }
     .map_err(|e| format!("node key: {e}"))?;
+
+    let chain = if let (Some(road), Some(dir)) = (
+        (!flags.state_sync_mirrors.is_empty())
+            .then_some(flags.state_sync_road)
+            .flatten(),
+        flags.data.clone(),
+    ) {
+        if !store_has_existing_tip(&dir, flags.backend)? {
+            let stage_dir = dir.join("state-sync-stage");
+            let epochs = build_registry(&chain_cfg)?;
+            let anchor = mirror_trust_anchor(&epochs, flags.app_hash, chain_cfg.genesis_time_secs);
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut mirror_cfg =
+                axion_pipeline::mirror::MirrorConfig::new(flags.state_sync_mirrors.clone());
+            if let Some(id) = flags.state_sync_manifest_id {
+                mirror_cfg = mirror_cfg.with_pinned_manifest_id(id);
+            }
+            let report = axion_pipeline::mirror::fetch_snapshot(
+                &mirror_cfg,
+                &stage_dir,
+                road,
+                chain_cfg.network.evm.chain_id,
+                &anchor,
+                now_secs,
+                &axion_state_sync::Params::PROTOCOL,
+            )
+            .await
+            .map_err(|e| format!("state-sync mirror fetch at road {road}: {e}"))?;
+            info!(
+                road,
+                chunks_total = report.chunks_total,
+                chunks_reused = report.chunks_reused,
+                chunks_downloaded = report.chunks_downloaded,
+                bytes_downloaded = report.bytes_downloaded,
+                "chapter 04 snapshot staged from mirrors"
+            );
+
+            flags.restore = Some(stage_dir.clone());
+            let start_road = road
+                .checked_add(1)
+                .ok_or_else(|| "state-sync road overflow".to_owned())?;
+            let member = validator.is_some();
+            let (mut chain, mut flags, buffer) = if epochs.epoch(start_road).is_some() {
+                let network_id = chain_cfg.network.evm.chain_id.to_string().into_bytes();
+                let participation = chain_cfg.network.participation().is_some();
+                let (road_rx, qc_rx, prefetch) =
+                    axion_pipeline::following::spawn_road_buffer_streams(
+                        peers.clone(),
+                        seed,
+                        network_id,
+                        epochs,
+                        start_road,
+                        participation,
+                    );
+                let import_fut = async move {
+                    tokio::task::spawn_blocking(move || {
+                        open_chain(&flags, chain_cfg, member).map(|chain| (chain, flags))
+                    })
+                    .await
+                    .map_err(|e| format!("snapshot import task failed: {e}"))?
+                };
+                let ((chain, flags), buffer) = axion_pipeline::road_buffer::buffer_during_import(
+                    start_road,
+                    axion_pipeline::road_buffer::RoadBufferConfig::default(),
+                    import_fut,
+                    road_rx,
+                    qc_rx,
+                )
+                .await?;
+                prefetch.abort();
+                (chain, flags, Some(buffer))
+            } else {
+                let (chain, flags) = tokio::task::spawn_blocking(move || {
+                    open_chain(&flags, chain_cfg, member).map(|chain| (chain, flags))
+                })
+                .await
+                .map_err(|e| format!("snapshot import task failed: {e}"))??;
+                (chain, flags, None)
+            };
+            flags.restore = None;
+            flags.app_hash = None;
+            let _ = fs::remove_dir_all(&stage_dir);
+            if let Some(buffer) = buffer {
+                let replayed =
+                    axion_pipeline::following::replay_buffered_roads(&mut chain, buffer)?;
+                if replayed > 0 {
+                    info!(
+                        replayed,
+                        next_road = chain.next,
+                        checked_road = chain.hashes.checked,
+                        "replayed live roads buffered during snapshot import"
+                    );
+                }
+            }
+            let services = start_services(chain, &flags, validator, &peers, seed).await?;
+            return run_until_stopped(services, &peers, &seed, Some(&dir)).await;
+        } else {
+            info!(
+                road,
+                "skipping state-sync mirror fetch; saved state already exists"
+            );
+            open_chain(&flags, chain_cfg, validator.is_some())?
+        }
+    } else {
+        open_chain(&flags, chain_cfg, validator.is_some())?
+    };
 
     let services = start_services(chain, &flags, validator, &peers, seed).await?;
     run_until_stopped(services, &peers, &seed, flags.data.as_deref()).await
@@ -259,6 +367,92 @@ pub(crate) struct RestoredSummary {
     pub checked_road: u64,
     pub app_hash: [u8; 32],
     pub imported_app_hash: Option<[u8; 32]>,
+}
+
+/// Downloads a chapter 04 snapshot from HTTP/S3/CDN mirrors into `stage_dir`
+/// (defaulting to `<data>/state-sync-stage` for crash-resumable retries) and
+/// imports it into `cfg.node.data`.
+pub(crate) async fn restore_from_mirrors_native(
+    cfg: &crate::config::ResolvedConfig,
+    mirrors: Vec<String>,
+    road: u64,
+    stage_dir: Option<std::path::PathBuf>,
+    manifest_id: Option<[u8; 32]>,
+    app_hash: Option<[u8; 32]>,
+) -> std::result::Result<RestoredSummary, String> {
+    let config = read_native_config(cfg)?;
+    let dir = config
+        .flags
+        .data
+        .clone()
+        .ok_or_else(|| "a data directory is required for restore/import".to_owned())?;
+    if store_has_existing_tip(&dir, config.flags.backend)? {
+        return Err(format!(
+            "{}: data directory already contains saved state; clear it before restoring or importing",
+            dir.display()
+        ));
+    }
+    let default_stage = stage_dir.is_none();
+    let stage = stage_dir.unwrap_or_else(|| dir.join("state-sync-stage"));
+    let epochs = build_registry(&config.chain)?;
+    let anchor = mirror_trust_anchor(&epochs, app_hash, config.chain.genesis_time_secs);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut mirror_cfg = axion_pipeline::mirror::MirrorConfig::new(mirrors);
+    if let Some(id) = manifest_id {
+        mirror_cfg = mirror_cfg.with_pinned_manifest_id(id);
+    }
+    axion_pipeline::mirror::fetch_snapshot(
+        &mirror_cfg,
+        &stage,
+        road,
+        config.chain.network.evm.chain_id,
+        &anchor,
+        now_secs,
+        &axion_state_sync::Params::PROTOCOL,
+    )
+    .await
+    .map_err(|e| format!("state-sync mirror fetch at road {road}: {e}"))?;
+
+    let summary = restore_or_import_native(cfg, Some(stage.clone()), None, app_hash)?;
+    if default_stage {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    Ok(summary)
+}
+
+fn build_registry(chain_cfg: &ChainConfig) -> std::result::Result<Registry, String> {
+    let params = chain_cfg.expected.params;
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let epochs = Registry::with_params_and_protocol_version(
+        chain_cfg.genesis.clone(),
+        params,
+        chain_cfg.network.genesis_protocol_version,
+        chain_cfg.network.supported_protocol_versions.clone(),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let epochs = Registry::with_params(chain_cfg.genesis.clone(), params, None)
+        .map_err(|e| e.to_string())?;
+    Ok(epochs)
+}
+
+fn mirror_trust_anchor(
+    epochs: &Registry,
+    app_hash: Option<[u8; 32]>,
+    genesis_time_secs: Option<u64>,
+) -> axion_state_sync::TrustAnchor {
+    match app_hash {
+        Some(h) => axion_state_sync::TrustAnchor::AppHash(h),
+        None => axion_state_sync::TrustAnchor::EpochRegistry {
+            epochs: epochs.snapshot_epochs(),
+            source: axion_state_sync::AnchorSource::Genesis {
+                genesis_time_secs: genesis_time_secs.unwrap_or(0),
+            },
+        },
+    }
 }
 
 /// Restores a snapshot (`restore = Some(path)`) or imports a FlatKV dump
@@ -499,15 +693,7 @@ fn open_store(
         Some(chapter04_dir) if state_sync::is_snapshot_dir(chapter04_dir) => {
             // On fresh import, a genesis anchor verifies the proof before
             // chunks; a pin defers proof verification to the imported registry.
-            let anchor = match app_hash {
-                Some(h) => axion_state_sync::TrustAnchor::AppHash(h),
-                None => axion_state_sync::TrustAnchor::EpochRegistry {
-                    epochs: chain.epochs.snapshot_epochs(),
-                    source: axion_state_sync::AnchorSource::Genesis {
-                        genesis_time_secs: genesis_time_secs.unwrap_or(0),
-                    },
-                },
-            };
+            let anchor = mirror_trust_anchor(&chain.epochs, app_hash, genesis_time_secs);
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());

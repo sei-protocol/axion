@@ -49,6 +49,9 @@ pub(super) struct Flags {
     pub(super) restore: Option<PathBuf>,
     pub(super) snapshots: Option<PathBuf>,
     pub(super) state_sync_snapshots: Option<PathBuf>,
+    pub(super) state_sync_mirrors: Vec<String>,
+    pub(super) state_sync_road: Option<u64>,
+    pub(super) state_sync_manifest_id: Option<[u8; 32]>,
     pub(super) snapshot_every: u64,
     pub(super) min_free_gib: Option<u64>,
     pub(super) skip_upgrades: Vec<u64>,
@@ -123,13 +126,24 @@ impl Flags {
             forward: cfg.rpc.forward.clone(),
             backend: cfg.storage.store.into(),
             dump: None,
-            app_hash: None,
+            app_hash: cfg
+                .storage
+                .state_sync_app_hash
+                .as_deref()
+                .and_then(decode_hex32),
             retention: cfg.storage.retention(),
             role,
             serving,
             restore: None,
             snapshots: cfg.storage.snapshots_dir.clone(),
             state_sync_snapshots: cfg.storage.state_sync_dir.clone(),
+            state_sync_mirrors: cfg.storage.state_sync_mirrors.clone(),
+            state_sync_road: cfg.storage.state_sync_road,
+            state_sync_manifest_id: cfg
+                .storage
+                .state_sync_manifest_id
+                .as_deref()
+                .and_then(decode_hex32),
             snapshot_every: cfg.storage.snapshot_every,
             min_free_gib: cfg.storage.min_free_gib,
             skip_upgrades: cfg.upgrades.unsafe_skip.clone(),
@@ -146,6 +160,14 @@ impl Flags {
             node_key: cfg.node.node_key.clone(),
         }
     }
+}
+
+fn decode_hex32(s: &str) -> Option<[u8; 32]> {
+    let raw = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    hex::decode(raw).ok()?.try_into().ok()
 }
 
 /// Refuses an `--app-hash` that a `--restore` would not check: only a state

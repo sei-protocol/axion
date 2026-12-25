@@ -313,7 +313,11 @@ pub fn compute_tx_id(pre: &PreHeader, commitment: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Digest signed by `Σ_i = Sig(txID || i || ⟨j, y_j⟩)` (§4).
-fn bundle_signing_digest(tx_id: &[u8; 32], lane: LaneKey, symbols: &[(u32, Vec<u8>)]) -> [u8; 32] {
+pub fn bundle_signing_digest(
+    tx_id: &[u8; 32],
+    lane: LaneKey,
+    symbols: &[(u32, Vec<u8>)],
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"sedna/v1/bundle");
     h.update(tx_id);
@@ -434,7 +438,7 @@ impl Bundle {
         Ok(())
     }
 
-    pub(crate) fn verify_signatures(&self) -> Result<(), BundleError> {
+    pub fn verify_signatures(&self) -> Result<(), BundleError> {
         let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
             .map_err(|_| BundleError::InvalidSenderKey)?;
         if vk.is_weak() {

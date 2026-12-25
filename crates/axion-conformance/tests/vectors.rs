@@ -38,6 +38,7 @@ mod distribution;
 mod evidence;
 #[cfg(feature = "pq")]
 mod pq;
+mod sedna;
 
 fn decimal(value: &Value) -> Result<U256, String> {
     value
@@ -2802,6 +2803,7 @@ fn vectors() {
                 "05" if stem == "05-pq-blocks" => check_pq_block(case),
                 #[cfg(feature = "pq")]
                 "05" => pq::check(&stem, case),
+                "07" => sedna::check(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

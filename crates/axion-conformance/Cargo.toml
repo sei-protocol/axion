@@ -29,6 +29,7 @@ axion-gov = { path = "../axion-gov" }
 axion-lthash = { path = "../axion-lthash" }
 axion-p2p = { path = "../axion-p2p" }
 axion-pipeline = { path = "../axion-pipeline" }
+axion-sedna = { path = "../axion-sedna" }
 axion-state-sync = { path = "../axion-state-sync" }
 prost = "=0.13.5"
 

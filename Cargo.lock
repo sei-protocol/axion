@@ -917,6 +917,7 @@ dependencies = [
  "axion-pipeline",
  "axion-pq",
  "axion-pq-auth",
+ "axion-sedna",
  "axion-state-layout",
  "axion-state-sync",
  "axion-types",

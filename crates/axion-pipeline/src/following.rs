@@ -808,3 +808,178 @@ pub async fn follow_peers(
     }
     unreachable!("peers is not empty")
 }
+
+struct AbortOnDrop(Vec<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Connects to the first reachable peer in `peers` and streams verified
+/// `RoadBlock`s and `AppQc`s starting at `start_road` (`S + 1`) into channels
+/// suitable for [`crate::road_buffer::buffer_during_import`].
+///
+/// Dropping the returned receivers or aborting the returned `JoinHandle` shuts
+/// down all peer connections and helper tasks cleanly.
+pub fn spawn_road_buffer_streams(
+    peers: Vec<Peer>,
+    seed: [u8; 32],
+    network_id: Vec<u8>,
+    epochs: Registry,
+    start_road: u64,
+    participation: bool,
+) -> (
+    mpsc::Receiver<Result<axion_p2p::follow::RoadBlock>>,
+    mpsc::Receiver<Result<crate::road_buffer::BufferedAppQc>>,
+    JoinHandle<()>,
+) {
+    let (road_tx, road_rx) = mpsc::channel(DECODED_AHEAD);
+    let (qc_tx, qc_rx) = mpsc::channel(QUEUED_APP_QCS);
+    let task = tokio::spawn(async move {
+        let mut children = AbortOnDrop(Vec::new());
+        let epoch = epochs.epoch(start_road).map(|e| e.index).unwrap_or(0);
+        let mut connected = None;
+        for peer in &peers {
+            match connect(peer, &seed, &network_id, epoch).await {
+                Ok((mux, run)) => {
+                    connected = Some((peer.address.clone(), mux, run));
+                    break;
+                }
+                Err(e) => {
+                    warn!(peer = %peer.address, error = %e, "road buffer prefetch peer unreachable");
+                }
+            }
+        }
+        let Some((primary_addr, mux, run)) = connected else {
+            return;
+        };
+        children.0.push(run);
+
+        let mut dials = JoinSet::new();
+        for other in peers.iter().filter(|p| p.address != primary_addr) {
+            let (other, seed, network_id) = (other.clone(), seed, network_id.clone());
+            dials.spawn(async move { connect(&other, &seed, &network_id, epoch).await });
+        }
+        let (others, other_runs): (Vec<_>, Vec<_>) =
+            dials.join_all().await.into_iter().flatten().unzip();
+        children.0.extend(other_runs);
+
+        let (raw_qc_tx, mut raw_qc_rx) =
+            mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
+        children.0.push(tokio::spawn(read_certificates(
+            mux.clone(),
+            epochs.clone(),
+            start_road,
+            raw_qc_tx,
+        )));
+        children.0.push(tokio::spawn(async move {
+            while let Some(item) = raw_qc_rx.recv().await {
+                let mapped = item.map(|(road, app_hash, qc)| crate::road_buffer::BufferedAppQc {
+                    road,
+                    app_hash,
+                    qc,
+                });
+                if qc_tx.send(mapped).await.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        let follower = Follower::new(mux, epochs, start_road, participation);
+        if let Ok(Ok(follower)) = tokio::time::timeout(DIAL_TIMEOUT, follower).await {
+            let mut follower = follower.with_others(others);
+            loop {
+                match follower.next().await {
+                    Ok(road) => {
+                        if road_tx.send(Ok(road)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = road_tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (road_rx, qc_rx, task)
+}
+
+/// Replays the contiguous prefix of buffered roads (`S + 1..`) and applies any
+/// buffered `AppQc`s onto `chain` right after snapshot import finishes.
+///
+/// Returns the number of buffered roads executed and applied.
+pub fn replay_buffered_roads(
+    chain: &mut Chain,
+    buffer: crate::road_buffer::RoadBuffer,
+) -> std::result::Result<usize, String> {
+    if buffer.start_road() != chain.next {
+        return Err(format!(
+            "road buffer starts at {}, but restored chain expects {}",
+            buffer.start_road(),
+            chain.next
+        ));
+    }
+    let has_production = chain.network.production_window().is_some();
+    let has_participation = chain.network.participation().is_some();
+    let (roads, app_qcs) = buffer.into_parts();
+    let mut replayed = 0usize;
+    for mut road in roads {
+        let height = road.road.header.index.unwrap_or(chain.next);
+        let verified_qc = (chain.state_sync.is_some() || chain.snapshots.is_some())
+            .then(|| (road.qc.clone(), road.blocks.clone()));
+        let producers = if has_production {
+            Some(
+                crate::decoding::producer_keys(&road.road.header.lane_ranges)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let evidence = crate::decoding::committed_evidence(&mut road.blocks, has_participation)
+            .map_err(|e| e.to_string())?;
+        let block = crate::decoding::road_block(road).map_err(|e| e.to_string())?;
+        let mut decoded = axion_giga::block::decode(&chain.network, block);
+        if let Some(keys) = producers {
+            decoded = decoded.with_producers(keys);
+        }
+        if let Some(records) = evidence {
+            decoded = decoded.with_reward_evidence(
+                records
+                    .iter()
+                    .filter_map(|b| axion_p2p::rewards::Evidence::from_bytes(b))
+                    .collect(),
+            );
+        }
+        let (sealed, _) = chain.hash_and_execute_next(chain.execute_road(decoded), None);
+        chain.apply_road(sealed).map_err(|h| format!("{h:?}"))?;
+        chain.hand_off().map_err(|h| format!("{h:?}"))?;
+        if let Some((qc, blocks)) = verified_qc {
+            if let Some(s) = &mut chain.snapshots {
+                s.verified(height, qc.clone(), blocks);
+            }
+            if let Some(s) = &mut chain.state_sync {
+                s.verified(height, qc, vec![]);
+            }
+        }
+        chain.finish_save(false).map_err(|h| format!("{h:?}"))?;
+        if chain.save_due() {
+            chain.start_save();
+        }
+        replayed += 1;
+    }
+    for cert in app_qcs {
+        if cert.road > chain.hashes.checked {
+            chain
+                .receive_qc(cert.road, cert.app_hash, &cert.qc)
+                .map_err(|h| format!("{h:?}"))?;
+        }
+    }
+    chain.settle().map_err(|h| format!("{h:?}"))?;
+    Ok(replayed)
+}

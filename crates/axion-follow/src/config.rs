@@ -406,6 +406,10 @@ pub struct StorageLayer {
     pub snapshots_dir: Option<PathBuf>,
     pub state_sync_dir: Option<PathBuf>,
     pub snapshot_every: Option<u64>,
+    pub state_sync_mirrors: Option<Vec<String>>,
+    pub state_sync_road: Option<u64>,
+    pub state_sync_manifest_id: Option<String>,
+    pub state_sync_app_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +551,22 @@ impl ConfigFile {
         take!(self.storage.snapshots_dir, overlay.storage.snapshots_dir);
         take!(self.storage.state_sync_dir, overlay.storage.state_sync_dir);
         take!(self.storage.snapshot_every, overlay.storage.snapshot_every);
+        take!(
+            self.storage.state_sync_mirrors,
+            overlay.storage.state_sync_mirrors
+        );
+        take!(
+            self.storage.state_sync_road,
+            overlay.storage.state_sync_road
+        );
+        take!(
+            self.storage.state_sync_manifest_id,
+            overlay.storage.state_sync_manifest_id
+        );
+        take!(
+            self.storage.state_sync_app_hash,
+            overlay.storage.state_sync_app_hash
+        );
 
         if let Some(ov) = overlay.validator {
             let v = self.validator.get_or_insert_with(ValidatorLayer::default);
@@ -660,6 +680,15 @@ impl ConfigFile {
         cfg.storage.snapshots_dir = get("AXION_SNAPSHOTS_DIR").map(PathBuf::from);
         cfg.storage.state_sync_dir = get("AXION_STATE_SYNC_DIR").map(PathBuf::from);
         cfg.storage.snapshot_every = parse_typed(&lookup, "AXION_SNAPSHOT_EVERY")?;
+        cfg.storage.state_sync_mirrors = get("AXION_STATE_SYNC_MIRRORS").map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        cfg.storage.state_sync_road = parse_typed(&lookup, "AXION_STATE_SYNC_ROAD")?;
+        cfg.storage.state_sync_manifest_id = get("AXION_STATE_SYNC_MANIFEST_ID");
+        cfg.storage.state_sync_app_hash = get("AXION_STATE_SYNC_APP_HASH");
 
         let v = ValidatorLayer {
             key: get("AXION_VALIDATOR_KEY").map(PathBuf::from),
@@ -772,6 +801,14 @@ pub struct StorageConfig {
     pub snapshots_dir: Option<PathBuf>,
     pub state_sync_dir: Option<PathBuf>,
     pub snapshot_every: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_sync_mirrors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sync_road: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sync_manifest_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sync_app_hash: Option<String>,
 }
 
 impl StorageConfig {
@@ -837,6 +874,18 @@ fn require_positive_u64(name: &str, v: u64) -> Result<u64, ConfigError> {
         return Err(ConfigError::Validation(format!("{name} must be above 0")));
     }
     Ok(v)
+}
+
+fn parse_hex32(name: &str, s: &str) -> Result<[u8; 32], ConfigError> {
+    let raw = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    let bytes = hex::decode(raw)
+        .map_err(|e| ConfigError::Validation(format!("{name} is not valid hex: {e}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| ConfigError::Validation(format!("{name} must be 32 bytes (64 hex chars)")))
 }
 
 fn require_positive_usize(name: &str, v: usize) -> Result<usize, ConfigError> {
@@ -923,6 +972,38 @@ pub fn resolve(
         ));
     }
 
+    let state_sync_mirrors = merged.storage.state_sync_mirrors.unwrap_or_default();
+    let state_sync_road = merged.storage.state_sync_road;
+    let state_sync_manifest_id = merged.storage.state_sync_manifest_id;
+    let state_sync_app_hash = merged.storage.state_sync_app_hash;
+    if !state_sync_mirrors.is_empty() {
+        if data.is_none() {
+            return Err(ConfigError::Validation(
+                "storage.state_sync_mirrors requires node.data".into(),
+            ));
+        }
+        let road = state_sync_road.ok_or_else(|| {
+            ConfigError::Validation(
+                "storage.state_sync_mirrors requires storage.state_sync_road".into(),
+            )
+        })?;
+        require_positive_u64("storage.state_sync_road", road)?;
+    } else if state_sync_road.is_some()
+        || state_sync_manifest_id.is_some()
+        || state_sync_app_hash.is_some()
+    {
+        return Err(ConfigError::Validation(
+            "storage.state_sync_road/manifest_id/app_hash require storage.state_sync_mirrors"
+                .into(),
+        ));
+    }
+    if let Some(ref h) = state_sync_manifest_id {
+        parse_hex32("storage.state_sync_manifest_id", h)?;
+    }
+    if let Some(ref h) = state_sync_app_hash {
+        parse_hex32("storage.state_sync_app_hash", h)?;
+    }
+
     let snapshot_every = match merged.storage.snapshot_every {
         Some(n) => require_positive_u64("storage.snapshot_every", n)?,
         None if merged.storage.state_sync_dir.is_some()
@@ -1005,6 +1086,10 @@ pub fn resolve(
             snapshots_dir: merged.storage.snapshots_dir,
             state_sync_dir: merged.storage.state_sync_dir,
             snapshot_every,
+            state_sync_mirrors,
+            state_sync_road,
+            state_sync_manifest_id,
+            state_sync_app_hash,
         },
         validator: validator_cfg,
         upgrades: UpgradesConfig {
@@ -1587,5 +1672,36 @@ slh_sign_threads = 0
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn state_sync_mirror_config_validation() {
+        let base = |toml: &str| {
+            let file = ConfigFile::parse_toml(toml).unwrap();
+            resolve(
+                Some(PathBuf::from("/h")),
+                file,
+                ConfigFile::default(),
+                ConfigFile::default(),
+            )
+        };
+        let valid = base(&format!(
+            "[storage]\nstate_sync_mirrors = ['http://m1', 'http://m2']\nstate_sync_road = 42\nstate_sync_manifest_id = '0x{}'\nstate_sync_app_hash = '{}'\n",
+            "aa".repeat(32),
+            "bb".repeat(32),
+        ))
+        .unwrap();
+        assert_eq!(valid.storage.state_sync_mirrors.len(), 2);
+        assert_eq!(valid.storage.state_sync_road, Some(42));
+
+        for bad in [
+            "[storage]\nstate_sync_mirrors = ['http://m1']\n",
+            "[storage]\nstate_sync_mirrors = ['http://m1']\nstate_sync_road = 0\n",
+            "[storage]\nstate_sync_road = 10\n",
+            "[storage]\nstate_sync_mirrors = ['http://m1']\nstate_sync_road = 10\nstate_sync_manifest_id = 'abcd'\n",
+            "[storage]\nstate_sync_mirrors = ['http://m1']\nstate_sync_road = 10\nstate_sync_app_hash = 'zzzz'\n",
+        ] {
+            assert!(base(bad).is_err(), "expected validation failure for:\n{bad}");
+        }
     }
 }

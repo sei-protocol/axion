@@ -4,11 +4,13 @@
 use std::sync::Arc;
 
 use axion_p2p::ed25519;
+use axion_p2p::follow::Epochs;
 use axion_p2p::handshake::{
     handshake, handshake_as_validator, handshake_tls, node_id, Giga, Role, Sip9Params, Validator,
 };
 use axion_p2p::hot::{self, Schedule};
 use axion_p2p::tls::{self, Plane};
+use axion_p2p::verify::{Committee, Epoch, Member};
 use axion_pipeline::following::{connect_secret, connect_tls, Peer};
 use axion_pq::hot::{Public, Scheme};
 use tokio::net::TcpListener;
@@ -20,16 +22,42 @@ fn advertised(node_seed: &[u8; 32]) -> String {
     )
 }
 
+/// Knows the epochs of these indices, ten roads each, run by the validators of
+/// `members`.
+struct Known {
+    indices: std::ops::Range<u64>,
+    members: Vec<[u8; 32]>,
+}
+
+impl Epochs for Known {
+    fn epoch(&self, road: u64) -> Option<Epoch> {
+        let index = road / 10;
+        let members = self.members.iter().map(|seed| Member {
+            key: ed25519::public(seed),
+            joined: 0,
+            weight: 1,
+        });
+        self.indices.contains(&index).then(|| Epoch {
+            index,
+            first_road: index * 10,
+            next_road: (index + 1) * 10,
+            committee: Committee::new(CHAIN_ID, members.collect()).unwrap(),
+        })
+    }
+}
+
 async fn serve_secret(
     listener: Arc<TcpListener>,
     node_seed: [u8; 32],
+    known: Known,
     validator_seed: Option<[u8; 32]>,
 ) {
     let Ok((io, _)) = listener.accept().await else {
         return;
     };
+    let giga = Giga::accept(CHAIN_ID).with_epochs(&known, known.indices.start * 10);
     let _ = match validator_seed {
-        None => handshake(io, &node_seed, None, &Giga::accept(CHAIN_ID)).await,
+        None => handshake(io, &node_seed, None, &giga).await,
         Some(v) => {
             let addr = advertised(&node_seed);
             handshake_as_validator(
@@ -40,7 +68,7 @@ async fn serve_secret(
                     seed: &v,
                     evm_rpc: "ws://v",
                 },
-                &Giga::accept(CHAIN_ID),
+                &giga,
             )
             .await
         }
@@ -135,15 +163,26 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
         tls_rpk: None,
     };
 
-    let dial_secret = |server_node: [u8; 32], claim: Option<[u8; 32]>| async move {
+    // The dialer knows epochs 2 and 3, and the server those of `at`.
+    let dial_known = |server_node, claim, at: std::ops::Range<u64>, members| async move {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let peer = peer_for(&listener);
-        let server = tokio::spawn(serve_secret(listener, server_node, claim));
-        let res = connect_secret(&peer, &follower_seed, CHAIN_ID).await;
+        let known = Known {
+            indices: at,
+            members: vec![val_a, val_b],
+        };
+        let server = tokio::spawn(serve_secret(listener, server_node, known, claim));
+        let known = Known {
+            indices: 2..4,
+            members,
+        };
+        let res = connect_secret(&peer, &follower_seed, CHAIN_ID, &known, 20).await;
         server.abort();
         let _ = server.await;
         res
     };
+
+    let dial_secret = |server_node, claim| dial_known(server_node, claim, 2..4, vec![val_a, val_b]);
 
     let dial_tls = |server_node: [u8; 32], claims: [Option<[u8; 32]>; 3]| async move {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -167,9 +206,9 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
     run.abort();
 
     // Install PQ hot keys with a multi-epoch schedule (MlDsa65 at epoch 0,
-    // Shake192f at epoch 1) so tests verify that validator handshakes always
-    // use the final scheduled scheme and cannot be downgraded via peer epoch.
-    let schedule = Schedule::new(vec![(0, Scheme::MlDsa65), (1, Scheme::Shake192f)]).unwrap();
+    // Shake192f at epoch 3) so SecretConnection claims cross a scheme change and
+    // TLS ones always use the final scheme.
+    let schedule = Schedule::new(vec![(0, Scheme::MlDsa65), (3, Scheme::Shake192f)]).unwrap();
     let keys = [val_a, val_b].into_iter().flat_map(|seed| {
         let member = ed25519::public(&seed);
         [Scheme::MlDsa65, Scheme::Shake192f].map(move |scheme| {
@@ -196,6 +235,33 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
                 let (_, run) = res.expect("valid PQ validator claim over SecretConnection");
                 run.abort();
             }
+        }
+    }
+
+    // A validator claims the newest epoch it knows, which must be one that the
+    // dialer knows, from its current one on, and is a member in.
+    for (at, members, want_err) in [
+        (1..3, vec![val_a], None),
+        (2..4, vec![val_a], None),
+        (
+            0..2,
+            vec![val_a],
+            Some("not a current or later known epoch"),
+        ),
+        (
+            3..5,
+            vec![val_a],
+            Some("not a current or later known epoch"),
+        ),
+        (2..4, vec![val_b], Some("not a member of epoch 3")),
+    ] {
+        let res = dial_known(node_seed, Some(val_a), at.clone(), members).await;
+        match want_err {
+            Some(msg) => {
+                let err = res.err().expect("must reject the claimed epoch");
+                assert!(err.to_string().contains(msg), "{at:?}: got {err}");
+            }
+            None => res.unwrap_or_else(|e| panic!("{at:?}: {e}")).1.abort(),
         }
     }
 

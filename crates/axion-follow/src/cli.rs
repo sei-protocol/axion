@@ -37,8 +37,13 @@ pub fn version_string() -> &'static str {
             ""
         };
         let pq = if cfg!(feature = "pq") { ", pq" } else { "" };
+        let bud = if cfg!(feature = "bud-proofs") {
+            ", bud-proofs"
+        } else {
+            ""
+        };
         format!(
-            "{} ({SHA}{legacy}{weighted}{pq})",
+            "{} ({SHA}{legacy}{weighted}{bud}{pq})",
             env!("CARGO_PKG_VERSION")
         )
     })
@@ -322,6 +327,11 @@ pub struct NodeArgs {
     /// Block history retention: positive road count, all, or none.
     #[arg(long)]
     pub history: Option<HistorySpec>,
+
+    /// Roads of BUD proof history kept in bud.redb (0 = disabled; followers only).
+    #[cfg(feature = "bud-proofs")]
+    #[arg(long)]
+    pub bud_history: Option<u64>,
 
     /// Minimum free disk space in GiB before halting saves.
     #[arg(long)]
@@ -1218,6 +1228,10 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     cfg.storage.state_sync_road = args.state_sync_road;
     cfg.storage.state_sync_manifest_id = args.state_sync_manifest_id;
     cfg.storage.state_sync_app_hash = args.state_sync_app_hash;
+    #[cfg(feature = "bud-proofs")]
+    {
+        cfg.storage.bud_history = args.bud_history;
+    }
 
     let v = ValidatorLayer {
         key: args.validator_key,

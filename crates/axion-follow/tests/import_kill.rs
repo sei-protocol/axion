@@ -36,6 +36,7 @@ fn dump(dir: &Path) {
     };
     let mut state = FlatState::new();
     let epochs = EpochParams {
+        chain_id: 713_715,
         first_road: 1,
         params: ConsensusParams {
             max_gas: GAS.parse().unwrap(),

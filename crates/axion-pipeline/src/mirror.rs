@@ -175,7 +175,7 @@ pub async fn fetch_snapshot(
 
     // 2. Fetch, decode, and certify proof.pb, trying agreeing mirrors first and failing over.
     let (proof_bytes, certified_app_hash) =
-        fetch_proof(&client, &preferred_mirrors, road, anchor, timeout).await?;
+        fetch_proof(&client, &preferred_mirrors, chain_id, road, anchor, timeout).await?;
 
     // 3. Fetch, verify, and parse the manifest BEFORE downloading any chunks.
     let manifest_max_wire = max_compressed_len(params.max_manifest);
@@ -432,6 +432,7 @@ fn mirror_dedup_key(url: &str) -> Result<(String, String, u16, String)> {
 async fn fetch_proof(
     client: &HttpClient,
     mirrors: &[String],
+    chain_id: u64,
     road: u64,
     anchor: &TrustAnchor,
     timeout: Duration,
@@ -441,7 +442,7 @@ async fn fetch_proof(
         let url = format!("{mirror}/{SNAPSHOTS_DIR}/{road:020}/{PROOF_FILE}");
         match get_bounded(client, &url, MAX_PROOF_BYTES, timeout).await {
             Ok(bytes) => match StateSyncProof::decode(bytes.as_slice()) {
-                Ok(proof) => match certify(anchor, &proof, road) {
+                Ok(proof) => match certify(anchor, &proof, chain_id, road) {
                     Ok((certified_app_hash, _proved)) => return Ok((bytes, certified_app_hash)),
                     Err(e) => last_err = Some(format!("{mirror}: proof failed certification: {e}")),
                 },
@@ -717,6 +718,7 @@ mod tests {
         let gas_limit = 10_000_000u64;
 
         let header = RoadBlockHeader {
+            chain_id: Some(chain_id),
             index: Some(road),
             epoch_index: Some(0),
             timestamp: Some(Timestamp {
@@ -728,6 +730,7 @@ mod tests {
         };
         let header_hash = axion_p2p::autobahn::hash(&header);
         let ep_params = EpochParams {
+            chain_id,
             first_road: 1,
             params: Default::default(),
             weights: vec![(pk, 1)],
@@ -785,6 +788,7 @@ mod tests {
         )
         .to_vec();
         let app_vote = AppProposal {
+            chain_id: Some(chain_id),
             road_index: Some(road),
             epoch_index: Some(0),
             app_hash: Some(app_hash.to_vec()),

@@ -280,11 +280,14 @@ async fn a_stopped_member_makes_app_qcs_again() {
     let mut chain = chain();
     chain.epochs = Registry::open(
         Genesis {
-            committee: Committee::new(vec![Member {
-                key: axion_p2p::ed25519::public(&seed),
-                joined: 0,
-                weight: 1,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: axion_p2p::ed25519::public(&seed),
+                    joined: 0,
+                    weight: 1,
+                }],
+            )
             .unwrap(),
             first_road: 1,
             length: DEFAULT_EPOCH_LENGTH,
@@ -432,7 +435,7 @@ fn committee_of(seeds: &[[u8; 32]]) -> Registry {
         weight: 1,
     });
     let genesis = Genesis {
-        committee: Committee::new(members.collect()).unwrap(),
+        committee: Committee::new(713715, members.collect()).unwrap(),
         first_road: 1,
         length: DEFAULT_EPOCH_LENGTH,
     };
@@ -781,6 +784,7 @@ fn a_follower_publishes_future_committees_at_the_closing_road() {
     let mut chain = chain();
     let closing = DEFAULT_EPOCH_LENGTH;
     let params = EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: ConsensusParams::default(),
         weights: vec![([1; 32], 1)],

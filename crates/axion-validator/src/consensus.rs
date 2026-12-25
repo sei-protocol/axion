@@ -668,6 +668,7 @@ impl Consensus {
             latest_prepare_qc_view_number: latest
                 .as_ref()
                 .and_then(|q| q.vote.as_ref()?.view_number),
+            chain_id: Some(self.epoch.committee.chain_id()),
         };
         let full = FullTimeoutVote {
             latest_prepare_qc: latest,
@@ -809,6 +810,7 @@ impl Consensus {
             epoch_index: Some(self.epoch.index),
             index: Some(self.index()),
             parent_hash: spec.committed.map(|h| hash(h).to_vec()),
+            chain_id: Some(self.epoch.committee.chain_id()),
         })?;
         Ok((header, qcs))
     }
@@ -845,7 +847,7 @@ mod tests {
             index: 3,
             first_road: 10,
             next_road: 1_000,
-            committee: Committee::new(members.collect()).unwrap(),
+            committee: Committee::new(713715, members.collect()).unwrap(),
         }
     }
 
@@ -980,7 +982,7 @@ mod tests {
                     };
                     (id, 0)
                 });
-                Lanes::new(*s, ids).unwrap()
+                Lanes::new(713715, *s, ids).unwrap()
             })
             .collect();
         let block = lanes[0]
@@ -1085,7 +1087,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(msg_hash(MsgKind::Proposal, &msg(&rp))),
-            "2704cf5575e3e97b5129d36fea7e447fd492b570dfe59f96085528e8df4c2c53"
+            "b8d8a3bc5c90d96fced96ed002d5794e2767d271a96b57903f4c4b3cfe365dfa"
         );
         for c in &net.committed {
             assert_eq!(header(&c[0]), msg(&p).header.as_ref().unwrap());
@@ -1146,6 +1148,7 @@ mod tests {
     /// The timeout vote `seed` signs for `view` naming the stale PrepareQC `qc`.
     fn legacy_timeout_vote(seed: &[u8; 32], view: View, qc: PrepareQc) -> FullTimeoutVote {
         let vote = TimeoutVote {
+            chain_id: Some(713715),
             view: Some(wire_view(view)),
             latest_prepare_qc_view_number: qc.vote.as_ref().unwrap().view_number,
         };

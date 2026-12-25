@@ -12,7 +12,7 @@ use axion_giga::apphash::Hash;
 use axion_p2p::autobahn::{AppQc, LaneBlockPos};
 use axion_p2p::follow::{skipped_road, Epochs, Follower, Held};
 use axion_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS, SYNC_KINDS};
-use axion_p2p::handshake::{handshake, handshake_tls, Role, Sip9Params};
+use axion_p2p::handshake::{handshake, handshake_tls, Giga, Role, Sip9Params};
 use axion_p2p::hot;
 use axion_p2p::mux::Mux;
 use axion_p2p::serve::Data;
@@ -46,20 +46,19 @@ type Roads = mpsc::Receiver<Result<Fetched>>;
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
 async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
-    let (network_id, epoch) = {
+    let (chain_id, epoch) = {
         let chain = rpc.chain();
-        let network_id = chain.network.evm.chain_id.to_string().into_bytes();
         let epoch = chain.epochs.epoch(chain.next).map(|e| e.index).unwrap_or(0);
-        (network_id, epoch)
+        (chain.network.evm.chain_id, epoch)
     };
-    let (mux, run) = match connect(peer, seed, &network_id, epoch).await {
+    let (mux, run) = match connect(peer, seed, chain_id, epoch).await {
         Ok(c) => c,
         Err(e) => return Halt::Unreachable(e),
     };
     let mut dials = JoinSet::new();
     for other in peers.iter().filter(|p| p.address != peer.address) {
-        let (other, seed, network_id) = (other.clone(), *seed, network_id.clone());
-        dials.spawn(async move { connect(&other, &seed, &network_id, epoch).await });
+        let (other, seed) = (other.clone(), *seed);
+        dials.spawn(async move { connect(&other, &seed, chain_id, epoch).await });
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
@@ -425,6 +424,13 @@ fn check_available(chain: &mut Chain, rx: &mut Certificates) -> std::result::Res
 
 /// The recorder may wait for room. Release the chain before pushing.
 fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
+    #[cfg(feature = "bud-proofs")]
+    let (record, bud_record) = {
+        let chain = rpc.chain();
+        chain.hand_off()?;
+        (chain.head_record(), chain.head_bud_record())
+    };
+    #[cfg(not(feature = "bud-proofs"))]
     let record = {
         let chain = rpc.chain();
         chain.hand_off()?;
@@ -435,6 +441,10 @@ fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
         recorder
             .push(road, keep_from)
             .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
+    }
+    #[cfg(feature = "bud-proofs")]
+    if let Some((bud_recorder, block, keep_from)) = bud_record {
+        bud_recorder.push(block, keep_from);
     }
     Ok(())
 }
@@ -582,6 +592,76 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     assert_eq!(chain.hashes.checked, 6);
 }
 
+#[cfg(feature = "bud-proofs")]
+#[tokio::test]
+async fn records_bud_proofs_during_follow_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> =
+        Arc::new(store::RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let recorder = Arc::new(Recorder::spawn(store.clone(), true));
+    let bud_store = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let bud_recorder = Arc::new(crate::bud_recorder::BudRecorder::spawn(bud_store.clone()));
+
+    let mut chain = crate::tests::chain();
+    chain.store = Some(store.clone());
+    chain.recorder = Some(recorder.clone());
+    chain.bud_history = 100;
+    chain.bud_store = Some(bud_store.clone());
+    chain.bud_recorder = Some(bud_recorder.clone());
+
+    let (tx, mut roads) = mpsc::channel(4);
+    let (_sender, mut certificates) = mpsc::channel(1);
+    for height in 9..=10 {
+        let block = Block {
+            height,
+            timestamp: height,
+            time_nanos: height * 1_000_000_000,
+            prevrandao: [0; 32],
+            hash: [height as u8; 32],
+            txs: vec![],
+        };
+        let decoded = axion_giga::block::decode(&chain.network, block);
+        tx.try_send(Ok((decoded, None, vec![], Instant::now())))
+            .unwrap();
+    }
+    tx.try_send(Err(invalid("end of input"))).unwrap();
+
+    let rpc = Rpc::new(chain);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        follow(
+            &rpc,
+            &mut roads,
+            &mut certificates,
+            9,
+            #[cfg(feature = "sedna")]
+            tokio::sync::watch::channel(9).0,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Halt::Peer(e)) if e.to_string() == "end of input"));
+
+    // Exercise the save path flushing bud_recorder and bud_store.
+    rpc.chain_mut().start_save();
+    rpc.chain_mut().finish_save(true).unwrap();
+
+    for height in 9..=10 {
+        let block = bud_store
+            .load(height)
+            .unwrap()
+            .expect("BUD block persisted");
+        assert_eq!(block.app_data.height, height);
+        assert!(!block.budlets.is_empty());
+        let key = &block.budlets[0].key;
+        let sp = bud_store
+            .state_proof(height, key)
+            .unwrap()
+            .expect("state proof");
+        assert!(sp.verify(&block.app_data.hash(), block.app_data.chain_id));
+    }
+}
+
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RECONNECT: Duration = Duration::from_secs(1);
 
@@ -650,13 +730,13 @@ fn verify_peer(peer: &Peer, remote: &axion_p2p::handshake::Peer) -> Result<()> {
 async fn connect(
     peer: &Peer,
     seed: &[u8; 32],
-    network_id: &[u8],
+    chain_id: u64,
     epoch: u64,
 ) -> Result<(Mux, JoinHandle<()>)> {
     if tls::enabled() {
-        connect_tls(peer, seed, network_id, epoch).await
+        connect_tls(peer, seed, chain_id.to_string().as_bytes(), epoch).await
     } else {
-        connect_secret(peer, seed).await
+        connect_secret(peer, seed, chain_id).await
     }
 }
 
@@ -761,16 +841,20 @@ pub async fn connect_tls(
 }
 
 #[doc(hidden)]
-pub async fn connect_secret(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+pub async fn connect_secret(
+    peer: &Peer,
+    seed: &[u8; 32],
+    chain_id: u64,
+) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let mux = Mux::new(client_config());
     let run = mux.clone();
-    let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        handshake(tcp::dial(&peer.address).await?, seed, None).await
+    let (conn, _) = tokio::time::timeout(DIAL_TIMEOUT, async {
+        let giga = Giga::dial(chain_id, peer.node_key, Some(peer.validator_key));
+        handshake(tcp::dial(&peer.address).await?, seed, None, &giga).await
     })
     .await
     .map_err(timed_out)??;
-    verify_peer(peer, &remote)?;
     let run = tokio::spawn(async move {
         let _ = run.run(conn.reader, conn.writer).await;
     });
@@ -841,7 +925,7 @@ impl Drop for AbortOnDrop {
 pub fn spawn_road_buffer_streams(
     peers: Vec<Peer>,
     seed: [u8; 32],
-    network_id: Vec<u8>,
+    chain_id: u64,
     epochs: Registry,
     start_road: u64,
     participation: bool,
@@ -859,7 +943,7 @@ pub fn spawn_road_buffer_streams(
         };
         let mut connected = None;
         for peer in &peers {
-            match connect(peer, &seed, &network_id, epoch).await {
+            match connect(peer, &seed, chain_id, epoch).await {
                 Ok((mux, run)) => {
                     children.push(run);
                     connected = Some((peer.address.clone(), mux));
@@ -876,10 +960,10 @@ pub fn spawn_road_buffer_streams(
 
         let mut dials = JoinSet::new();
         for other in peers.iter().filter(|p| p.address != primary_addr) {
-            let (other, seed, network_id) = (other.clone(), seed, network_id.clone());
+            let other = other.clone();
             let handles = Arc::clone(&children.0);
             dials.spawn(async move {
-                let (mux, run) = connect(&other, &seed, &network_id, epoch).await?;
+                let (mux, run) = connect(&other, &seed, chain_id, epoch).await?;
                 handles
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1001,6 +1085,10 @@ pub fn replay_buffered_roads(
             recorder
                 .push(record, keep_from)
                 .map_err(|e| format!("recording road {height}: {e}"))?;
+        }
+        #[cfg(feature = "bud-proofs")]
+        if let Some((bud_recorder, block, keep_from)) = chain.head_bud_record() {
+            bud_recorder.push(block, keep_from);
         }
         if let Some(qc) = verified_qc {
             if let Some(s) = &mut chain.state_sync {

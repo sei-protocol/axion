@@ -72,10 +72,19 @@ fn test_block(height: u64, txs: Vec<Vec<u8>>) -> Block {
     }
 }
 
-// These fixtures keep the original transactions and receipts. State,
-// BUD and chained app hashes were recomputed with the chapter 02
-// registry bytes (including field 5), not replayed on the old node.
-/// Blocks run by sei-chain's EVM-only app (d1142e120) with the default
+/// Gives `network` a genesis alloc of 2^70 wei for the test signer and 7 wei
+/// for 0x…02.
+fn fund_test_signer(network: &mut Network) {
+    let signer = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
+    let other = address!("0000000000000000000000000000000000000002");
+    network.missing_account_balance = None;
+    network.alloc = Some(Arc::new(Alloc::from_balances(
+        1,
+        vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
+    )));
+}
+
+/// Blocks run by sei-chain's EVM-only app (b14f92339) with the default
 /// storage config and epochs of 1000 roads, starting from InitChain at
 /// height 1: two transfers in reverse nonce order, a transfer whose nonce
 /// is stale, a create that writes storage and logs, a call that fails, and
@@ -86,19 +95,19 @@ fn matches_sei_chain() {
     let expected = [
         (
             vec![legacy_transfer(1), legacy_transfer(0)],
-            "0a5d898d948bc6f8fb931e6c421035cc88ac03a4479b3fbfcc915414ecdd3c3d",
-            "0dba6e7565b825976cd56144ea7f428129388785809f44d8d5bc420249b9d721",
-            "7ac520baa998e5b7bb388b5d0cda49fa458b5729d2f9674af0ced2333db029bd",
+            "5ec4998571ab349dc8993f239d3d04697f3c022660a99eb4b19a1f14c7ead02e",
+            "96b4c81a051cf6944f27ace0f9406e8afda145a93c0714f3c426fc1d5755c64c",
+            "eda7f3887e13f9f7bec46268ce35d78c592b63cb83c65aebbcc193a9f14df8f4",
             "c975ac3c39cf6861458681fbf4e1876fbd884363d687f546e5217d4f46f10432",
-            "f6f677158259f20cccb840e37736bf27830ca70630263e7fbda1d13d7ac7229a",
+            "7758e5c6f9ab78aaa590022c6e131241508683dd6c673c7a69e880f29343fa63",
         ),
         (
             vec![legacy_transfer(1)],
-            "d147a2fa8a883ccd7632bc0e092530c7268137f5aa372f7e8f956e82bf5b04c2",
-            "9841421fbd91c020271432be174bd42b3810fdad702bc830dd9836633532cf39",
-            "7e2d2003f1744f035927f1c393026b7bb28bcabfc2c544d330973dbe99a58da7",
+            "0b08ae923dd157255c22fbb5884927f05f3b083eed5bb66acde4d2a3ebc539f8",
+            "959047c0065b5fb0c47040cafaaf15af2ce73863ee3ef7c8d8eab614004b802c",
+            "b6bbd66b9c1be2a97755d5f584c0363a31c548f5cc5f52eb3c017a1aec9129cf",
             "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-            "4661efa511794ba0b6d01da751b930fb9d62ab226eae407b7feb0f3520e1f27e",
+            "63b1ff8adb0f1ac7f7ea6cfc4f4044f4eba9f1f393e0605674da17a3dd238083",
         ),
         (
             vec![
@@ -111,24 +120,25 @@ fn matches_sei_chain() {
                 ),
                 legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
             ],
-            "a7c0563d9a89a66c336340ba60949b10252aa920a84db116324c16875aa86c9a",
-            "f4f4e93b6eebf648332dcc9dba2a6acaa17c27f047f6f47cced6d9cbf2a8f4e7",
-            "95989206f9b918078ebd59551d15d37ad1ce4a0726fb04ad81265d247169f024",
+            "08f4e93ac9b50885faebc86fd880048a3c78040fc437dd737422ca1f2c8139cf",
+            "a5fb343b758a2168f7210e0deb54a3108983b35fc1b40c819690975e85b18880",
+            "963a4ed2a25adfd2f74aae567548532d4615e354a2a77b3a59ae51422ab1425b",
             "8c1ca704c7b876901877d831fd4204264450738075ec1cd4332da0a9e0e3cf8f",
-            "244c4ff55d9ec096ce8586b2414807b4dd281ca45b4231ec80750470c60f6118",
+            "0e30d7c9c050c6ef3ca0f35a90e6e21147295dea7c410a07a8c943792c0a6dfa",
         ),
         (
             vec![],
-            "8f8769b10a3b28ab44ff79cb867492bf8d59a857b6488cfb4954aab0f7932bb8",
-            "68aaea699e0be24f96b83e1b59de840dabd5c24101d01f978d0693cc871e846f",
-            "63ab178800c875a72ae1c32102bb76b43baa7aa581dc375ccde15009a6d95b5b",
+            "7dfe042f2553cbb3c2d9aceddac943fb2afdd9df4fa93f8a02cbaff7cf0daa62",
+            "10cb09d629310889793bc114b142062b2d204c700cb311aa884aeaeb42b4709a",
+            "f754d4fc0930433526c4fb1065cc12ce787135a68e714c9b42247628abe3aa5d",
             "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-            "5c98a7c917957afeb38b8c33f2e9c0e3928765c5c034f629f1ce4ba5d503c4ff",
+            "8a43a671bff75fd779c03972b06a1a0e37c8342c560b59d45b70c6f2405ea2a4",
         ),
     ];
     let mut network = Network::giga_testnet_0(GAS_LIMIT);
     network.initial_height = Some(1);
     network.epochs = two_validator_epochs(1_000);
+    fund_test_signer(&mut network);
     check(&network, expected);
 }
 
@@ -156,47 +166,41 @@ fn transactions_that_do_not_decode_leave_the_app_hash_alone() {
     );
 }
 
-/// App hashes of blocks run by sei-chain's EVM-only app (d1142e120) from
+/// App hashes of blocks run by sei-chain's EVM-only app (b14f92339) from
 /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
 /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
 /// an account the alloc does not fund, another transfer, and an empty
 /// block.
 #[test]
 fn matches_sei_chain_with_an_alloc() {
-    let signer = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
-    let other = address!("0000000000000000000000000000000000000002");
     let mut network = Network::giga_testnet_0(GAS_LIMIT);
     network.initial_height = Some(1);
     network.epochs = two_validator_epochs(1_000);
-    network.missing_account_balance = None;
-    network.alloc = Some(Arc::new(Alloc::from_balances(
-        1,
-        vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
-    )));
+    fund_test_signer(&mut network);
     let expected = [
         (
             vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
             "b80600c32c1009aa35efbdbddd19b715560f6cbc6901af6f6dd308808d6b78b5",
-            "27b8b65384869857f997e1bbdd8aec80a593c82bb5bda8445d1f450e88722ba4",
-            "afa0f82d279e69c633f7198b6a69568c170a18b6a13cbc146b152226de5c91f3",
+            "602bfd5ff3ede62f8e1407459c8836d6d3129e2eeee20d8b82dbea3633f52689",
+            "ef6879ff2012ffcdb3660fab55ce3cd2d2bb5ce17f3b8763dce798cefdda0194",
             "b1b9e8e09b7845fe8ed30dbd5e746127c786926f2b591ff290ab4386c70576f7",
-            "5ed3a55c576bb50cef1115965368ae454767342daa3cb9bbf9d7b2b3935c28fb",
+            "5755564723b6f79f745ec5c694a9f625f5d70d4152d29b94e0af97e3dabcb87e",
         ),
         (
             vec![legacy_transfer(1)],
             "ec2fb38063d7e42e6e991518a671274598cf1b1a4559850a7bbbd29697423afa",
-            "f281c0c16cbe0e9ef1dab6e81542042d6fda3ecdb2fa90d6b8b2905a31e17231",
+            "e7e9027a1db370bccb7df36702e6b1512a188f5adfcbc5ac06cbfe01e99e760a",
             "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
             "708a2ff649c0599db26fa23b40113ed9013d31568a3a7d781d94ce1e7a5f705f",
-            "c9cdd2566b9213e96d9be43422091b559147042e6c22522a0754aa426a605f09",
+            "8a335701461b0c2e1ccf24aabcf45d0cbc14c8d84d13c3416a68a499ff065580",
         ),
         (
             vec![],
             "acbfd9ea369e1950ba0f56e05c2951ee16cefc68e056f0560d6e9d06f8a5a813",
-            "c184b52dc7f835856a26b872b2deb8bd235d39d6aa97e76fae5963e39464d52b",
+            "18667300838ef77d08de62761a0bf7f60b559f74618ef56b5415a33fe24f049f",
             "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
             "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-            "834848c6d5d383b73b275668508ffce17373eb8a7144297aebd02aee414780cc",
+            "1954dbc6918f6e488949da282b30397590b8f4e5d210f72d44c5322a6cafb8a7",
         ),
     ];
     check(&network, expected);
@@ -223,26 +227,26 @@ fn matches_sei_chain_with_a_zero_balance_in_the_alloc() {
         (
             vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
             "b80600c32c1009aa35efbdbddd19b715560f6cbc6901af6f6dd308808d6b78b5",
-            "a166444b5f0b29daf3527a3273bab500b4f818bfb0bb089bf2f71c074baf7a8f",
-            "4e8b395c1e023f1123ac581257a818db5562e7846db47c7a634aab87a896a9c3",
+            "808ff230ede026d3e7f79311da546c90e66796b5f970ebcc5b0dda5635467f77",
+            "3f1371172b64a1f68b361e3506df259d3782a8e3d4a4371c759c5df95e466625",
             "b1b9e8e09b7845fe8ed30dbd5e746127c786926f2b591ff290ab4386c70576f7",
-            "cd0a85c124221172994c33816b887fb921f43863da41ba9ae8dab31c95025b90",
+            "f6a9e434c00866db01335a9617040e41a0ca7a8b77334f01c5aba6c96543c5c6",
         ),
         (
             vec![legacy_transfer(1)],
             "ec2fb38063d7e42e6e991518a671274598cf1b1a4559850a7bbbd29697423afa",
-            "4c02e7e81f9e9b23886e08b7b603d0a01c8238175334b98e3f83e348da1398b4",
+            "87da3a25ca6a799929b095f86f248f8c6328cdab4609bd5394ba607aea4d0b12",
             "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
             "708a2ff649c0599db26fa23b40113ed9013d31568a3a7d781d94ce1e7a5f705f",
-            "7e9fe9116304f7f165b74751d353bff61b0d8e5f82d07041eb5198096b2b342f",
+            "f60c672b7adc463416108ee04d9c5c68bdf1028577e360f3f94eb471022284a1",
         ),
         (
             vec![],
             "acbfd9ea369e1950ba0f56e05c2951ee16cefc68e056f0560d6e9d06f8a5a813",
-            "7934d8dd95c8cad104660524bf850b002f600cb638a78ba3d9a7db87816a813d",
+            "91e591df29787060bc2b11ec06cc4461d308ffa919abf6d6c448c340085802bb",
             "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
             "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-            "8ea79199ce59110aa985853416ee5f808c8b82161079eb7f49ef4ed0a84818ce",
+            "aeb3c50d0caeea0aa523d3ffe222b6c5ba69fc01270e898f215880915014bdf8",
         ),
     ];
     check(&network, expected);
@@ -363,6 +367,7 @@ fn staking_gives_epoch_2_its_committee() {
     network.alloc = Some(Arc::new(native.evm_alloc));
     network.missing_account_balance = None;
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: 3,
@@ -406,6 +411,7 @@ fn two_validator_epochs(length: u64) -> Option<Arc<EpochParams>> {
     ]
     .map(|key| (key, 1));
     Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: length,
@@ -419,8 +425,7 @@ fn two_validator_epochs(length: u64) -> Option<Arc<EpochParams>> {
 /// hashes.
 type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
 
-/// Empty blocks from sei-chain's EVM-only app (d1142e120), with hashes
-/// recomputed for the field-5 registry. The fixture starts at
+/// Empty blocks run by sei-chain's EVM-only app (b14f92339) from
 /// InitChain at height 1, with two validators of weight 1 and epochs of
 /// 3 roads: roads 1, 3 and 6 write the epoch registry row.
 #[test]
@@ -428,64 +433,65 @@ fn commits_the_epoch_registry_at_genesis_and_rollover() {
     let mut network = Network::giga_testnet_0(GAS_LIMIT);
     network.initial_height = Some(1);
     network.epochs = two_validator_epochs(3);
+    fund_test_signer(&mut network);
     check(
         &network,
         [
             (
                 Vec::new(),
-                "89e6383fb43a0e8847f6f82693675c5d47bbe859c235c0cfe8cf870207345e2b",
-                "9ea8059d79745f90d6b846d758280e14132a4f0b222811920cd68a508c4689cd",
-                "90aacf45d1d0707ecb55ac4a59ef28bd3ef22894a8429afd12740e4c2b04fca9",
+                "4cf267515b50855c2717fbfcc37f1c6611ebefbe15f67dd5f17535a11487a5c2",
+                "62490e7cd36f7122ac0afd35ceeb0c583d614b9fb1fe2597b7b512b3d8c97d1f",
+                "9f8cdb8129ac26d92227af3330909516ed228c0b095b067f28859b2635656f37",
                 "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-                "2c84a31271f9c1b80464f7210e46ecdd3e0da02bb312c3d711c10841b709273b",
+                "d1b6daa4c79beb38cbc3813a71cc7ff8a3e47d48f246d56b3006b213345dba10",
             ),
             (
                 Vec::new(),
-                "4a3722b416f11edded99250d9a668fc814aa4f4e0b703e4f177d5ef3ff3ec7f5",
-                "b8b8a06dfad687962c2f31342f1bd5c3b664594e6039364813bfc13920f223d4",
-                "31ef5de0827daa670b30f6635ad7c76d33aa430e38a35092cab9515ae3d8035e",
+                "b3f730e920c7ec303cb980860a3dcda3c122bfd3618cb0fa3876ef318ea473d2",
+                "abacef93173ccea47f272cd8da082637d02d0e3a28a249d1f11a8bbb30469143",
+                "a5826b818be1ed86a26c0d8605fba41f2de3885e497f58f6378f32d106610cc0",
                 "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-                "d802a8efaa336a428cb0363930761943ea83b26af655ba9ebf701dcf1cf63b65",
+                "5a27bd54633b7803b7d486505ad983ee3e13503314930bc162f739f6195de57e",
             ),
             (
                 Vec::new(),
-                "3f06e3e3b85b50e080e73bf70963fcb07943bf77ccc597884f29c01d592e183f",
-                "c4ff97cbf3b421298a8a172afe7a8a039fe54543a1a20ca315f5e171bf12a227",
-                "abfd1a294089b3ef69fd570b32b91c0d1715ced5ca72ce62f10a6a1823b19060",
+                "e1e09bfbf029b761f881361e6d521bf6dbcf12b1c46748ee3908baed676d004d",
+                "c034cf69963fdfc1bed0bb5eabac62e75ccb11d301ac569ec7bcce27b6f95087",
+                "499095387281153a15a44806175ea63378146fe246c67b1eba3aac92e97f4bfd",
                 "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-                "226324d137ee4ef35297f215bc34feea4c70e0300da49023a8b03fa903cd56a1",
+                "ca7c923c69fba4ae7b3f8245eccf36b2309d0bbe1baf9708a3f7234b679e0a3f",
             ),
             (
                 Vec::new(),
-                "7b04ec8d8e32d2fcf514ec52d3fc58d543b2aee65b3d5aa843f42166d7dbcf53",
-                "424a56d0d3d9b1e772f0a2a7e1a0ec699cc320492a1bc9ca1059daadfa2e6e85",
-                "3730f50f4c057c6adb39440dc7141937ce8e2d0f0b886365a6a958fed79340ad",
+                "128453e0229bcd01709e80c8e89a4a333bb3c3d6f195333efc3dbfe45e3f1ee3",
+                "89099a79341c1934a46a8b89d6935dea08c1caa029b194d76a1d9b6153fb25b9",
+                "3a85aa0b65744d67a881f84d105d954d324b6fbdf598cc6883e7ba9369149c72",
                 "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-                "0680c23dadbe10dfc3240e75a3ac12ea0ad5c0fb2ca08ff6fb1fab5edf7e1326",
+                "9469d4c6df56fe6fb68cddf16d41f7f3c306b18497030d4f78619eb1daadb7ff",
             ),
             (
                 Vec::new(),
-                "7fd5d5e796aa1c5b898342bffcea5207d861a1f602d484c8314138af3220392a",
-                "2d4cb570bdcf0f9738287ac349b66aac95e52b9aefaab00441f12aee9bd8391a",
-                "35abfd036fdcab84bc662582e2e84cba4df97f541628e8134f5a753192f419fa",
+                "4212e053296e247cbd3cc175dee1680f291e8f8c36249a4c22d4339fddedddbb",
+                "d2b3dee41d2d1e68a869840603825db7ded0b38f15fa509705078aecb323d632",
+                "f6158fd4604412f75a5edc45f4ecc139f069def1d52a215cdcc26b909f92dc33",
                 "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-                "e2aed49797f39f47b3358839f8340a13c65edb1102e37ae2fa8ec3ecc02c820a",
+                "b90883463fef023141e065f31ded601cae9c494eed5ecd7a16ced79fb4a5c50b",
             ),
             (
                 Vec::new(),
-                "8f4b418f7e8f106c4d39ddc316912c555130723a967760c7801831921182db94",
-                "fc9cecb36afc2195d518f30450aa1e453d42a38b2a1fb0747ae1b217e2e73b65",
-                "e623d444806603f6ec53db56daba04753dde0e3dbcc724cb4839d1cc641a99ab",
+                "f3b6c617d9cfdff8f0784dd645b842c84c4532c53f010000f1beb64df06cc59a",
+                "fa509f13fb03880a96a95bfe4fdb189a67bd73bab74848fe1e078afc974d4717",
+                "b7311499683d1db6b47954eda808b44e8d4436a0e8b10b6ff5d40b4a9d44881a",
                 "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-                "2d31d7f8374b16b4c875bf410d5c6b5a449860c3472bb63a6f51a6fd5393d37b",
+                "182a142a1c534b0be0331f9149d4d2f28e4ec4535c971946a6999a2ead416a1d",
             ),
             (
                 Vec::new(),
-                "d417b57127b6dfd94d67c377da88f775876ba3ac56bb537202ae4d37d4aed168",
-                "45bc0278ebf3993db23e8d1f34ce1073c7802618a877d31cf0d678ec2d49b546",
-                "0caf4b5740103113f5a130bf42c358340df12ea739615c531fbb6fb4c1549592",
+                "0bf79f8394fcb50e44a9508de6bf323534eb1f6beb9ddb0f44cff70a50b91778",
+                "59b108fd339181eb5b32a04b37efbc12f88dec45e1e82f98a158b86dc01a364c",
+                "9d60f88e294ddb6a618bde4e2eaa05f6e414b55328b7ea36df2fd800c9a2fea3",
                 "9f16add2e709f5ab1f19738f6582eec8caf098a8621da124e611149602db86dd",
-                "a9675239c7d0fe501b71cf76ecb56f46e09587cc0b6f16c60275a8cb5f55ccdb",
+                "349b640f0407e572fc3c17c5be93843c994c1399570ae3422c1bc2fe3f98f9fb",
             ),
         ],
     );
@@ -960,6 +966,7 @@ fn distribution_network(
     }
     network.alloc = Some(Arc::new(Alloc::from_balances(1, balances)));
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: 3,
@@ -1431,6 +1438,7 @@ fn zero_downtime_v1_to_v2_end_to_end() {
     network.alloc = Some(Arc::new(genesis.evm_alloc.clone()));
     network.genesis_protocol_version = genesis.protocol_version;
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: genesis.epoch,
         weights: pubkeys.iter().map(|k| (*k, 1)).collect(),
@@ -1725,6 +1733,7 @@ fn autobahn_param_change_takes_effect_on_next_derived_epoch() {
     let key = axion_crypto::ed25519_pubkey_from_seed(&[1u8; 32]);
     let mut network = governed_with_epoch_length(crate::governance::RELEASE_NAMES, 3);
     network.epochs = Some(Arc::new(EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: crate::epochs::ConsensusParams {
             epoch_length: 3,
@@ -1824,6 +1833,7 @@ fn reward_signature(epoch: u64, digest: Hash) -> axion_p2p::autobahn::Signature 
 fn app_evidence(domain: Hash, epoch: u64, road: u64, app: Hash) -> Evidence {
     use axion_p2p::autobahn::{msg_hash, AppProposal, MsgKind, SignedAppVote};
     let msg = AppProposal {
+        chain_id: Some(713715),
         epoch_index: Some(epoch),
         road_index: Some(road),
         app_hash: Some(app.to_vec()),
@@ -1916,6 +1926,7 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
     let domain = network.reward_domain.unwrap();
     let key = network.epochs.as_ref().unwrap().weights[0].0;
     let header = |height: u64| RoadBlockHeader {
+        chain_id: Some(713715),
         index: Some(height),
         epoch_index: Some((height - 1) / 3),
         timestamp: Some(Timestamp {
@@ -2081,5 +2092,89 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
             min_gas: 0,
             ..Default::default()
         });
+    }
+}
+
+#[cfg(feature = "bud-proofs")]
+#[test]
+fn seal_with_bud_matches_seal_and_builds_verifiable_proofs() {
+    let network = Network::giga_testnet_0(1);
+    let mut state = FlatState::new();
+    let tip = Tip::default();
+    let block = Block {
+        height: 1,
+        timestamp: 1_700_000_001,
+        time_nanos: 1_700_000_001 * 1_000_000_000,
+        prevrandao: [0; 32],
+        hash: [0x11; 32],
+        txs: Vec::new(),
+    };
+    let planned = plan(&Sequential, &state, &network, &tip, decode(&network, block)).unwrap();
+
+    let plain = seal(&state, &network, &tip, &planned).unwrap();
+    assert!(plain.bud_block().is_none());
+
+    let retained = seal_with_bud(&state, &network, &tip, &planned, true).unwrap();
+    assert_eq!(retained.app_data(), plain.app_data());
+    assert_eq!(retained.app_data().hash(), plain.app_data().hash());
+
+    let executed = apply(&mut state, planned, retained).unwrap();
+    let bud_block = executed.bud_block.as_ref().expect("bud block retained");
+    assert_eq!(bud_block.app_data, executed.app_data);
+    assert_eq!(bud_block.tree.bud_hash(), executed.bud_hash);
+    assert!(!bud_block.budlets.is_empty());
+
+    let app_hash = executed.app_data.hash();
+    for budlet in &bud_block.budlets {
+        let proof = bud_block.prove(&budlet.key).unwrap().unwrap();
+        assert_eq!(proof.verify(&executed.bud_hash), Ok(true));
+        let sp = bud_block.state_proof(&budlet.key).unwrap().unwrap();
+        assert!(sp.verify(&app_hash, network.evm.chain_id));
+        assert_eq!(sp.value_at(1), Some(budlet.value.as_slice()));
+    }
+    assert_eq!(bud_block.prove(b"absent-key").unwrap(), None);
+    assert_eq!(bud_block.state_proof(b"absent-key").unwrap(), None);
+
+    // Block 2 on populated state: updates existing rows (non-empty `previous`
+    // and `not_modified_since == 1`) alongside new rows, confirming hash parity
+    // between `seal` and `seal_with_bud` across multi-block state transitions.
+    let tip2 = executed.tip;
+    let block2 = Block {
+        height: 2,
+        timestamp: 1_700_000_002,
+        time_nanos: 1_700_000_002 * 1_000_000_000,
+        prevrandao: [0; 32],
+        hash: [0x22; 32],
+        txs: Vec::new(),
+    };
+    let planned2 = plan(
+        &Sequential,
+        &state,
+        &network,
+        &tip2,
+        decode(&network, block2),
+    )
+    .unwrap();
+    let plain2 = seal(&state, &network, &tip2, &planned2).unwrap();
+    let retained2 = seal_with_bud(&state, &network, &tip2, &planned2, true).unwrap();
+    assert_eq!(retained2.app_data(), plain2.app_data());
+    assert_eq!(retained2.app_data().hash(), plain2.app_data().hash());
+
+    let executed2 = apply(&mut state, planned2, retained2).unwrap();
+    let bud2 = executed2.bud_block.as_ref().expect("bud block 2 retained");
+    assert!(
+        bud2.budlets
+            .iter()
+            .any(|b| !b.previous.is_empty() && b.not_modified_since == 1),
+        "expected updated existing row with non-empty previous and since == 1"
+    );
+    let app_hash2 = executed2.app_data.hash();
+    for budlet in &bud2.budlets {
+        let sp = bud2.state_proof(&budlet.key).unwrap().unwrap();
+        assert!(sp.verify(&app_hash2, network.evm.chain_id));
+        assert_eq!(sp.value_at(2), Some(budlet.value.as_slice()));
+        if !budlet.previous.is_empty() {
+            assert_eq!(sp.value_at(1), Some(budlet.previous.as_slice()));
+        }
     }
 }

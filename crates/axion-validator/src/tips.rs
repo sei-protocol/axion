@@ -77,6 +77,7 @@ impl Tips {
             epoch_index: Some(epoch.index),
             seq: Some(self.seq),
             tips: members.iter().map(|m| own(&m.key, m.joined)).collect(),
+            chain_id: Some(epoch.committee.chain_id()),
         };
         let signed = SignedTipVote {
             sig: signature(epoch.index, seed, &tip_vote_hash(&vote)),
@@ -207,7 +208,7 @@ mod tests {
             }),
             joined: Some(0),
         };
-        Lanes::new(seed, SEEDS.iter().map(|seed| (id(seed), 0))).unwrap()
+        Lanes::new(713715, seed, SEEDS.iter().map(|seed| (id(seed), 0))).unwrap()
     }
 
     #[test]
@@ -223,7 +224,7 @@ mod tests {
             index: 3,
             first_road: 0,
             next_road: 100,
-            committee: Committee::new(keys.map(member).to_vec())
+            committee: Committee::new(713715, keys.map(member).to_vec())
                 .unwrap()
                 .with_lane_limits(axion_p2p::verify::LaneLimits::new(MAX_LANE_RANGE, 20).unwrap()),
         };
@@ -353,6 +354,7 @@ mod tests {
         };
         let hash = || Some(vec![0xff; 32]);
         let header = || BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(lane_id()),
             block_number: Some(u64::MAX),
             parent_hash: hash(),
@@ -365,6 +367,7 @@ mod tests {
             lane_id: Some(lane_id()),
         };
         let road = || RoadBlockHeader {
+            chain_id: Some(713715),
             timestamp: Some(Timestamp {
                 seconds: Some(i64::MAX),
                 nanos: Some(i32::MAX),
@@ -383,11 +386,13 @@ mod tests {
                 epoch_index: Some(u64::MAX),
                 seq: Some(u64::MAX),
                 tips: all(MEMBERS).map(|()| tip()).collect(),
+                chain_id: Some(u64::MAX),
             }),
             sig: Some(sig()),
         };
         let timeout_vote = || SignedTimeoutVote {
             msg: Some(TimeoutVote {
+                chain_id: Some(713715),
                 view: Some(View {
                     number: Some(u64::MAX),
                     epoch_index: Some(u64::MAX),
@@ -410,6 +415,7 @@ mod tests {
             lane_qcs: all(MEMBERS).map(|()| lane_qc()).collect(),
             app_qc: Some(AppQc {
                 vote: Some(AppProposal {
+                    chain_id: Some(713715),
                     app_hash: hash(),
                     epoch_index: Some(u64::MAX),
                     road_index: Some(u64::MAX),

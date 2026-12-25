@@ -811,7 +811,8 @@ impl Node {
         if block.epoch_index.is_some() {
             check_lane_proposal_epoch(&*self.epochs, &self.lock(), &block)?;
         }
-        let checked = Lanes::check(block).map_err(|e| {
+        let chain_id = self.lock().lanes.chain_id();
+        let checked = Lanes::check(chain_id, block).map_err(|e| {
             if !e.is_bad_signature() {
                 return other(e);
             }

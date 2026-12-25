@@ -11,6 +11,11 @@ path = "src/bin/axion.rs"
 
 [features]
 default = ["tui"]
+bud-proofs = [
+    "axion-giga/bud-proofs",
+    "axion-storage/bud-proofs",
+    "axion-pipeline/bud-proofs",
+]
 legacy-fees = []
 weighted-fees = []
 tui = ["dep:ratatui", "dep:crossterm"]

@@ -364,7 +364,7 @@ pub fn verify_full_import<C: AsRef<[u8]> + Sync>(
     params: &Params,
 ) -> Result<VerifiedImport, Error> {
     anchor.check_age(now_secs)?;
-    let (certified_app_hash, proved) = certify(anchor, proof, road)?;
+    let (certified_app_hash, proved) = certify(anchor, proof, chain_id, road)?;
     let snapshot = verify_manifest_and_chunks(
         manifest_bytes,
         manifest_id,
@@ -383,11 +383,12 @@ pub fn verify_full_import<C: AsRef<[u8]> + Sync>(
 pub fn certify(
     anchor: &TrustAnchor,
     proof: &StateSyncProof,
+    chain_id: u64,
     road: u64,
 ) -> Result<(Hash, Option<VerifiedProof>), Error> {
     match anchor {
         TrustAnchor::EpochRegistry { epochs, .. } => {
-            let proved = verify_proof(proof, epochs, road, None)?;
+            let proved = verify_proof(proof, epochs, chain_id, road, None)?;
             Ok((proved.app_hash, Some(proved)))
         }
         TrustAnchor::AppHash(h) => Ok((*h, None)),
@@ -413,7 +414,13 @@ pub fn verify_anchor(
 
     let verified_proof = match proved {
         Some(vp) => vp,
-        None => verify_proof(proof, row_epochs, road, Some(certified_app_hash))?,
+        None => verify_proof(
+            proof,
+            row_epochs,
+            snapshot.app_data.chain_id,
+            road,
+            Some(certified_app_hash),
+        )?,
     };
 
     // A1. Snapshot holds `evmonly/cursor` and its height is `road`.

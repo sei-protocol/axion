@@ -82,11 +82,14 @@ pub(super) fn chain() -> Chain {
         },
         epochs: Registry::open(
             Genesis {
-                committee: Committee::new(vec![Member {
-                    key: [1; 32],
-                    joined: 0,
-                    weight: 1,
-                }])
+                committee: Committee::new(
+                    713715,
+                    vec![Member {
+                        key: [1; 32],
+                        joined: 0,
+                        weight: 1,
+                    }],
+                )
                 .unwrap(),
                 first_road: 1,
                 length: DEFAULT_EPOCH_LENGTH,
@@ -125,6 +128,14 @@ pub(super) fn chain() -> Chain {
         saves: SaveState::default(),
         save_before_halt: false,
         history: HISTORY,
+        #[cfg(feature = "bud-proofs")]
+        bud_history: 0,
+        #[cfg(feature = "bud-proofs")]
+        bud_store: None,
+        #[cfg(feature = "bud-proofs")]
+        bud_recorder: None,
+        #[cfg(feature = "bud-proofs")]
+        head_bud: None,
     }
 }
 

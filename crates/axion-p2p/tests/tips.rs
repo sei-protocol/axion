@@ -35,7 +35,7 @@ fn epoch() -> Epoch {
         index: 7,
         first_road: 0,
         next_road: 100,
-        committee: Committee::new(SEEDS.map(member).to_vec()).unwrap(),
+        committee: Committee::new(713715, SEEDS.map(member).to_vec()).unwrap(),
     }
 }
 
@@ -48,6 +48,7 @@ fn chain(lane: &[u8; 32], n: u64, fork: u8) -> Vec<BlockHeader> {
             .last()
             .map(|h| block_header_hash(h).unwrap().to_vec());
         headers.push(BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(LaneId {
                 validator: Some(PublicKey {
                     ed25519: Some(lane.to_vec()),
@@ -75,6 +76,7 @@ fn vote(seed: &[u8; 32], epoch: u64, lane: usize, tip: Option<&BlockHeader>) -> 
         epoch_index: Some(epoch),
         seq: Some(1),
         tips,
+        chain_id: Some(713715),
     };
     SignedTipVote {
         sig: Some(Signature {
@@ -175,10 +177,23 @@ fn tip_votes_certify_a_lane_block_as_a_lane_qc_does() {
     let p = proposal(vec![at(&SEEDS[0], 3), short]);
     assert!(why(&p, &cut, &[]).contains("3 tips for 4 lanes"));
 
+    // A vote of another chain is refused before its signature is checked.
+    for (chain_id, reason) in [
+        (Some(713716), "wrong chain ID: got 713716, want 713715"),
+        (None, "chain_id: missing"),
+    ] {
+        let mut foreign = at(&SEEDS[1], 3);
+        foreign.msg.as_mut().unwrap().chain_id = chain_id;
+        foreign.sig = None;
+        let p = proposal(vec![at(&SEEDS[0], 3), foreign]);
+        assert!(why(&p, &cut, &[]).contains(reason), "{chain_id:?}");
+    }
+
     let mut padded = TipVote {
         epoch_index: Some(ep.index),
         seq: Some(1),
         tips: vec![Tip::default(); SEEDS.len()],
+        chain_id: Some(713715),
     };
     padded.tips[lane].hash = Some(vec![0; 4096]);
     let padded = SignedTipVote {

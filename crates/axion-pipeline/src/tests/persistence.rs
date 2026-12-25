@@ -205,11 +205,14 @@ fn records_queued_roads_in_one_write_and_serves_them_meanwhile() {
 fn resuming_requires_the_same_fee_accounting() {
     use axion_gov::{distribution, params, Governance};
 
-    let committee = Committee::new(vec![Member {
-        key: [1; 32],
-        joined: 0,
-        weight: 1,
-    }])
+    let committee = Committee::new(
+        713715,
+        vec![Member {
+            key: [1; 32],
+            joined: 0,
+            weight: 1,
+        }],
+    )
     .unwrap();
     let network = Network::giga_testnet_0(30_000_000);
     let legacy = fingerprint(&committee, 1, &network);
@@ -293,7 +296,7 @@ fn keeps_the_committee_its_state_followed() {
             joined: 0,
             weight: 1,
         };
-        Committee::new(vec![member]).unwrap()
+        Committee::new(713715, vec![member]).unwrap()
     };
     let network = |chain_id, gas_limit| {
         let mut network = Network::giga_testnet_0(gas_limit);

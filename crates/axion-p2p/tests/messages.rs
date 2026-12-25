@@ -227,6 +227,7 @@ fn header(h: &ab::BlockHeader) -> Value {
         "height": h.block_number,
         "parent_hash": hex_of(&h.parent_hash),
         "payload_hash": hex_of(&h.payload_hash),
+        "chain_id": h.chain_id,
     })
 }
 
@@ -243,15 +244,15 @@ fn view(v: &ab::View) -> Value {
 }
 
 fn timeout_vote(t: &ab::TimeoutVote) -> Value {
-    json!({"view": each(&t.view, view)})
+    json!({"view": each(&t.view, view), "chain_id": t.chain_id})
 }
 
 fn road(r: &ab::RoadBlockHeader) -> Value {
-    json!({"epoch_index": r.epoch_index, "height": r.index})
+    json!({"epoch_index": r.epoch_index, "height": r.index, "chain_id": r.chain_id})
 }
 
 fn app(p: &ab::AppProposal) -> Value {
-    json!({"height": p.road_index, "app_hash": hex_of(&p.app_hash), "epoch_index": p.epoch_index})
+    json!({"height": p.road_index, "app_hash": hex_of(&p.app_hash), "epoch_index": p.epoch_index, "chain_id": p.chain_id})
 }
 
 fn app_qc(q: &ab::AppQc) -> Value {

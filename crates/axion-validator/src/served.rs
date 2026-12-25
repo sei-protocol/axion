@@ -814,6 +814,7 @@ mod tests {
     fn block(n: u64) -> Block {
         Block {
             header: Some(BlockHeader {
+                chain_id: Some(713715),
                 block_number: Some(n),
                 ..Default::default()
             }),
@@ -824,6 +825,7 @@ mod tests {
     fn app_qc(road: u64) -> AppQc {
         AppQc {
             vote: Some(AppProposal {
+                chain_id: Some(713715),
                 road_index: Some(road),
                 ..Default::default()
             }),
@@ -833,6 +835,7 @@ mod tests {
 
     fn qc(road: u64) -> FullCommitQc {
         let header = RoadBlockHeader {
+            chain_id: Some(713715),
             index: Some(road),
             ..Default::default()
         };

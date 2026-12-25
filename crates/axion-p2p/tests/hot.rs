@@ -48,8 +48,8 @@ async fn an_installed_committee_signs_and_agrees_post_quantum() {
         weight: 1,
         joined: 0,
     });
-    assert!(Committee::new(vec![registered, unregistered]).is_err());
-    assert!(Committee::new(vec![registered, registered]).is_err());
+    assert!(Committee::new(713715, vec![registered, unregistered]).is_err());
+    assert!(Committee::new(713715, vec![registered, registered]).is_err());
 
     let sig = hot::sign(4, &seeds[0], &msg);
     assert_eq!(sig.len(), Scheme::MlDsa87.signature_len());
@@ -118,14 +118,18 @@ async fn an_installed_committee_signs_and_agrees_post_quantum() {
             index,
             first_road: 10,
             next_road: 20,
-            committee: Committee::new(vec![Member {
-                key: a,
-                weight: 1,
-                joined: 0,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: a,
+                    weight: 1,
+                    joined: 0,
+                }],
+            )
             .unwrap(),
         };
         let vote = AppProposal {
+            chain_id: Some(713715),
             epoch_index: Some(index),
             road_index: Some(12),
             app_hash: Some(msg.to_vec()),
@@ -171,6 +175,7 @@ async fn an_installed_committee_signs_and_agrees_post_quantum() {
     };
     let qc = AppQc {
         vote: Some(AppProposal {
+            chain_id: Some(713715),
             epoch_index: Some(5),
             road_index: Some(12),
             app_hash: Some(msg.to_vec()),

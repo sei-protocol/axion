@@ -198,7 +198,7 @@ impl Net {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap();
         Self {
-            epochs: Arc::new(Every(len, Committee::new(members).unwrap())),
+            epochs: Arc::new(Every(len, Committee::new(713715, members).unwrap())),
             genesis: Timestamp {
                 seconds: Some(now.as_secs() as i64),
                 nanos: Some(0),
@@ -558,6 +558,7 @@ fn consensus_waits_out_the_road_interval() {
     let qc = |index| CommitQc {
         vote: Some(axion_p2p::autobahn::CommitVote {
             header: Some(axion_p2p::autobahn::RoadBlockHeader {
+                chain_id: Some(713715),
                 index: Some(index),
                 lane_ranges: lane_ranges.clone(),
                 ..Default::default()
@@ -907,7 +908,7 @@ async fn tick_lane(node: &Node) -> Option<axion_p2p::autobahn::Payload> {
     let number = written.0.block_number.unwrap();
     node.sync_and_vote(written).await.unwrap();
     let block = node.lock().lanes.block(&node.key, number).unwrap().clone();
-    Lanes::check(block.clone()).unwrap();
+    Lanes::check(713715, block.clone()).unwrap();
     Some(block.msg.unwrap().payload.unwrap())
 }
 
@@ -941,7 +942,7 @@ fn rank_one_leader(window: u64) -> (Net, Arc<Node>) {
         .iter()
         .position(|s| ed25519::public(s) == members[1].key)
         .unwrap();
-    net.epochs = Arc::new(Every(6, Committee::new(members).unwrap()));
+    net.epochs = Arc::new(Every(6, Committee::new(713715, members).unwrap()));
     let node = Node::open_with_production_window(net.config(i), Some(window)).unwrap();
     (net, node)
 }
@@ -1006,7 +1007,7 @@ async fn idle_lanes_resume_from_signed_blocks_and_committed_ranges() {
         joined: 0,
         weight: 1,
     };
-    net.epochs = Arc::new(Every(3, Committee::new(vec![member]).unwrap()));
+    net.epochs = Arc::new(Every(3, Committee::new(713715, vec![member]).unwrap()));
     let open = || Node::open_with_production_window(net.config(0), Some(2)).unwrap();
 
     let node = open();
@@ -1092,6 +1093,7 @@ fn members_wait_for_an_app_qc_past_the_aggregate_lane_buffer() {
         CommitQc {
             vote: Some(CommitVote {
                 header: Some(RoadBlockHeader {
+                    chain_id: Some(713715),
                     index: Some(index),
                     lane_ranges: ranges.collect(),
                     ..Default::default()
@@ -1207,7 +1209,7 @@ async fn a_member_takes_the_app_qcs_its_peers_serve() {
         .iter()
         .find_map(|s| {
             votes
-                .push(&app::vote(s, epoch.index, road, [5; 32]))
+                .push(&app::vote(s, 713715, epoch.index, road, [5; 32]))
                 .unwrap()
         })
         .unwrap();
@@ -1233,7 +1235,7 @@ async fn a_peer_s_app_qc_keeps_the_votes_for_earlier_roads() {
     let n = net.open(0);
     let road = 50;
     let epoch = n.epochs.epoch(road).unwrap();
-    let vote = |s: &[u8; 32], road: u64| app::vote(s, epoch.index, road, [5; 32]);
+    let vote = |s: &[u8; 32], road: u64| app::vote(s, 713715, epoch.index, road, [5; 32]);
     let mut votes = AppVotes::new(epoch.clone(), road, u64::MAX);
     let qc = net.seeds[..3]
         .iter()
@@ -1254,7 +1256,7 @@ async fn an_epoch_s_last_roads_get_app_qcs_after_the_next_begins() {
     let _one = COMMITTEE.lock().await;
     let net = Net::with_epochs(100);
     let n = net.open(0);
-    let vote = |s: &[u8; 32], road: u64| app::vote(s, road / 100, road, [5; 32]);
+    let vote = |s: &[u8; 32], road: u64| app::vote(s, 713715, road / 100, road, [5; 32]);
     let mut st = n.lock();
     st.app.finalise(100);
     for s in &net.seeds[..2] {
@@ -1383,6 +1385,7 @@ async fn votes_for_lanes_outside_the_committee_are_dropped() {
     let mut st = n.lock();
     let mut vote = |key: [u8; 32], joined: u64| {
         let header = BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(lane_id(&key, joined)),
             block_number: Some(0),
             parent_hash: Some(vec![0; 32]),
@@ -1405,6 +1408,7 @@ async fn votes_checked_before_the_lock_stand_while_their_committee_is_current() 
     let net = Net::new();
     let (n, peer) = (net.open(0), net.open(1));
     let header = BlockHeader {
+        chain_id: Some(713715),
         lane_id: Some(lane_id(&n.key, 0)),
         block_number: Some(0),
         parent_hash: Some(vec![0; 32]),
@@ -1444,7 +1448,7 @@ async fn votes_checked_before_the_lock_stand_while_their_committee_is_current() 
     assert!(counted(&st));
 
     let road = 1;
-    let good = |seed: &[u8; 32]| app::vote(seed, index, road, [5; 32]);
+    let good = |seed: &[u8; 32]| app::vote(seed, 713715, index, road, [5; 32]);
     let bad = |seed: &[u8; 32]| {
         let mut v = good(seed);
         v.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
@@ -1542,6 +1546,7 @@ fn retains_only_lane_headers_used_to_verify_the_proposal() {
 
 fn lane_header(n: &Node) -> BlockHeader {
     BlockHeader {
+        chain_id: Some(713715),
         lane_id: Some(lane_id(&n.key, 0)),
         block_number: Some(0),
         parent_hash: Some(vec![0; 32]),
@@ -1569,7 +1574,7 @@ async fn a_vote_again_after_a_restart_counts_once() {
         index: 0,
         number: 0,
     }));
-    let signed = app::vote(&net.seeds[1], index, 1, [5; 32]);
+    let signed = app::vote(&net.seeds[1], 713715, index, 1, [5; 32]);
     voter.app_vote(1, [5; 32]);
     assert_eq!(voter.app_votes().held, std::slice::from_ref(&signed));
     drop(voter);
@@ -1611,13 +1616,14 @@ async fn a_peer_whose_signatures_fail_is_closed() {
         .count();
     assert!((BAD_SIGNATURES as usize..64).contains(&taken));
 
-    let mut app = app::vote(&net.seeds[1], index, 1, [5; 32]);
+    let mut app = app::vote(&net.seeds[1], 713715, index, 1, [5; 32]);
     app.sig.as_mut().unwrap().sig = bad.clone();
     assert!((0..64).any(|_| refused(n.take_app_vote(peer.key, &app))));
 
     let prepare = SignedPrepareVote {
         msg: Some(PrepareVote {
             header: Some(RoadBlockHeader {
+                chain_id: Some(713715),
                 timestamp: Some(Timestamp {
                     seconds: Some(0),
                     nanos: Some(0),
@@ -1667,6 +1673,7 @@ async fn commit_qcs_and_blocks_whose_signatures_fail_are_refused() {
     let qc = CommitQc {
         vote: Some(CommitVote {
             header: Some(RoadBlockHeader {
+                chain_id: Some(713715),
                 timestamp: Some(Timestamp {
                     seconds: Some(0),
                     nanos: Some(0),
@@ -1724,6 +1731,7 @@ async fn counts_signature_failures_on_later_epoch_commit_qcs() {
     let qc = CommitQc {
         vote: Some(CommitVote {
             header: Some(RoadBlockHeader {
+                chain_id: Some(713715),
                 timestamp: Some(net.genesis.clone()),
                 epoch_index: Some(epoch.index),
                 index: Some(road),
@@ -1762,7 +1770,7 @@ async fn a_peer_is_not_closed_for_votes_around_an_epoch_change() {
             let old = n.committee();
             n.enter(&mut n.lock(), n.epochs.epoch(100).unwrap(), None)
                 .unwrap();
-            let mut bad = app::vote(&net.seeds[1], 0, 1, [5; 32]);
+            let mut bad = app::vote(&net.seeds[1], 713715, 0, 1, [5; 32]);
             bad.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
             let signed = app_vote_signer(&bad, &old);
             assert!(signed.as_ref().is_err_and(|e| e.is_bad_signature()));
@@ -1784,7 +1792,7 @@ async fn a_peer_is_not_closed_for_votes_around_an_epoch_change() {
             }
             for road in [epoch * 100, epoch * 100 + 99, epoch * 100 + 100] {
                 for seed in [&net.seeds[1], &outsider] {
-                    let v = app::vote(seed, road / 100, road, [5; 32]);
+                    let v = app::vote(seed, 713715, road / 100, road, [5; 32]);
                     n.take_app_vote(peer.key, &v).unwrap();
                 }
             }
@@ -1799,6 +1807,7 @@ async fn votes_count_in_their_epoch_and_are_recast_in_the_next() {
     let (n, peer) = (net.open(0), net.open(1));
     let mut st = n.lock();
     let header = BlockHeader {
+        chain_id: Some(713715),
         lane_id: Some(lane_id(&n.key, 0)),
         block_number: Some(0),
         parent_hash: Some(vec![0; 32]),
@@ -1894,6 +1903,7 @@ async fn lane_proposals_follow_the_epoch_boundary() {
         st.qcs.push_back(CommitQc {
             vote: Some(autobahn::CommitVote {
                 header: Some(autobahn::RoadBlockHeader {
+                    chain_id: Some(713715),
                     index: Some(1),
                     epoch_index: Some(0),
                     lane_ranges: vec![autobahn::LaneRange {
@@ -1919,7 +1929,7 @@ async fn lane_proposals_follow_the_epoch_boundary() {
         &peer.seed,
         &autobahn::lane_proposal_hash(msg, different.epoch_index),
     );
-    assert!(Lanes::check(different.clone()).is_ok());
+    assert!(Lanes::check(713715, different.clone()).is_ok());
     for block in [different, earlier, carried.clone()] {
         assert_eq!(
             n.take_block(block).await.unwrap_err().to_string(),
@@ -2576,6 +2586,7 @@ fn pruned_blocks_share_max_unserved_bytes_budget() {
     let member = net.open(0);
     let make = |n: u64| Block {
         header: Some(BlockHeader {
+            chain_id: Some(713715),
             block_number: Some(n),
             ..Default::default()
         }),
@@ -2690,13 +2701,13 @@ async fn a_restarted_member_takes_app_votes_for_earlier_roads() {
     let back = net.open(3);
     assert!(back.lock().consensus.index() > 3);
     for s in &net.seeds[..2] {
-        let qc = back.lock().app.push(&app::vote(s, 0, 2, [5; 32]));
+        let qc = back.lock().app.push(&app::vote(s, 713715, 0, 2, [5; 32]));
         assert_eq!(qc.unwrap(), None);
     }
     let qc = back
         .lock()
         .app
-        .push(&app::vote(&net.seeds[2], 0, 2, [5; 32]));
+        .push(&app::vote(&net.seeds[2], 713715, 0, 2, [5; 32]));
     back.keep_app_qcs(&back.lock(), qc.unwrap());
     let served = serve::Data::app_qc(&*back, 2).await.unwrap();
     assert_eq!(served.vote.unwrap().road_index, Some(2));
@@ -2776,6 +2787,7 @@ fn a_member_restarted_after_an_empty_commit_chains_to_its_last_block() {
     let qc = |index, first, next, last: Hash| CommitQc {
         vote: Some(axion_p2p::autobahn::CommitVote {
             header: Some(axion_p2p::autobahn::RoadBlockHeader {
+                chain_id: Some(713715),
                 index: Some(index),
                 lane_ranges: vec![axion_p2p::autobahn::LaneRange {
                     first: Some(first),
@@ -2836,11 +2848,15 @@ fn a_member_restarted_past_a_lane_change_holds_both_epochs_lanes() {
         joined: 1,
         weight: 1,
     });
-    let epochs = Changing(net.epochs.1.clone(), Committee::new(members).unwrap());
+    let epochs = Changing(
+        net.epochs.1.clone(),
+        Committee::new(713715, members).unwrap(),
+    );
     let (mut commits, _) = Log::open(&net.dirs[0].join("commits"), SEGMENT_SIZE).unwrap();
     let qc = CommitQc {
         vote: Some(axion_p2p::autobahn::CommitVote {
             header: Some(axion_p2p::autobahn::RoadBlockHeader {
+                chain_id: Some(713715),
                 index: Some(1),
                 ..Default::default()
             }),
@@ -2875,6 +2891,7 @@ fn a_member_restarted_past_a_lane_change_holds_both_epochs_lanes() {
     assert!(lanes.join(hex(&dropped)).exists());
     let app_qc = AppQc {
         vote: Some(axion_p2p::autobahn::AppProposal {
+            chain_id: Some(713715),
             road_index: Some(3),
             ..Default::default()
         }),
@@ -2896,14 +2913,14 @@ fn away_and_back(net: &Net) -> (Member, Epoch, Epoch) {
         index: 1,
         first_road: 2,
         next_road: 4,
-        committee: Committee::new(members.clone()).unwrap(),
+        committee: Committee::new(713715, members.clone()).unwrap(),
     };
     members.push(Member { joined: 2, ..back });
     let rejoined = Epoch {
         index: 2,
         first_road: 4,
         next_road: u64::MAX,
-        committee: Committee::new(members).unwrap(),
+        committee: Committee::new(713715, members).unwrap(),
     };
     (back, away, rejoined)
 }
@@ -2914,6 +2931,7 @@ fn lane_vote(key: &[u8; 32], joined: u64) -> LaneVote {
             msg: Some(axion_p2p::autobahn::LaneVote {
                 epoch_index: Some(0),
                 header: Some(BlockHeader {
+                    chain_id: Some(713715),
                     lane_id: Some(lane_id(key, joined)),
                     block_number: Some(0),
                     ..Default::default()
@@ -3103,8 +3121,11 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
         .iter()
         .find(|s| ed25519::public(s) == gone)
         .unwrap();
-    let epochs = Changing(net.epochs.1.clone(), Committee::new(members).unwrap());
-    let mut lane = Lanes::new(seed, [(lane_id(&gone, 0), 0)]).unwrap();
+    let epochs = Changing(
+        net.epochs.1.clone(),
+        Committee::new(713715, members).unwrap(),
+    );
+    let mut lane = Lanes::new(713715, seed, [(lane_id(&gone, 0), 0)]).unwrap();
     let (mut blocks, _) = Blocks::open(&net.dirs[0].join("lanes"), &[(gone, 0)]).unwrap();
     // Road 0 finalised and served block 0, which the log no longer holds.
     let mut hashes = Vec::new();
@@ -3124,6 +3145,7 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
     let qc = |index, lane_ranges| CommitQc {
         vote: Some(axion_p2p::autobahn::CommitVote {
             header: Some(axion_p2p::autobahn::RoadBlockHeader {
+                chain_id: Some(713715),
                 index: Some(index),
                 lane_ranges,
                 ..Default::default()
@@ -3173,7 +3195,7 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
 async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
     let net = Net::new();
     let peer = ed25519::public(&net.seeds[1]);
-    let mut lane = Lanes::new(net.seeds[1], [(lane_id(&peer, 0), 0)]).unwrap();
+    let mut lane = Lanes::new(713715, net.seeds[1], [(lane_id(&peer, 0), 0)]).unwrap();
     let (mut blocks, _) = Blocks::open(&net.dirs[0].join("lanes"), &[(peer, 0)]).unwrap();
     // Road 0 holds blocks 0 and 1, which this member missed; it then
     // logged blocks 2 and 3.
@@ -3198,6 +3220,7 @@ async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
     let qc = CommitQc {
         vote: Some(axion_p2p::autobahn::CommitVote {
             header: Some(axion_p2p::autobahn::RoadBlockHeader {
+                chain_id: Some(713715),
                 index: Some(0),
                 lane_ranges: vec![range],
                 ..Default::default()
@@ -3221,7 +3244,7 @@ async fn members_carry_on_when_an_epoch_drops_a_lane() {
     let old = net.epochs.1.clone();
     let mut members = old.members().to_vec();
     let dropped = members.pop().unwrap().key;
-    let epochs = Arc::new(Changing(old, Committee::new(members).unwrap()));
+    let epochs = Arc::new(Changing(old, Committee::new(713715, members).unwrap()));
     let (mut nodes, mut tasks) = (Vec::new(), Vec::new());
     for i in 0..4 {
         let cfg = Config {
@@ -3252,7 +3275,7 @@ async fn routes_by_the_committee_of_the_epoch_entered() {
     let old = net.epochs.1.clone();
     let mut members = old.members().to_vec();
     members[0].weight = 5;
-    let new = Committee::new(members).unwrap();
+    let new = Committee::new(713715, members).unwrap();
     let sender = (0..=u8::MAX)
         .map(|i| [i; 20])
         .find(|s| old.evm_shard(s) != new.evm_shard(s))
@@ -3766,6 +3789,7 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
             total_gas_wanted: Some(60_000),
         };
         let header = BlockHeader {
+            chain_id: Some(713715),
             lane_id: Some(LaneId {
                 validator: Some(PublicKey {
                     ed25519: Some(lane0.to_vec()),
@@ -3806,6 +3830,7 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
     let missing_qc = LaneQc {
         vote: Some(LaneVote {
             header: Some(BlockHeader {
+                chain_id: Some(713715),
                 lane_id: Some(LaneId {
                     validator: Some(PublicKey {
                         ed25519: Some(lane1.to_vec()),

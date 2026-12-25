@@ -138,6 +138,8 @@ impl Chain {
             return;
         };
         let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+        #[cfg(feature = "bud-proofs")]
+        let (bud_recorder, bud_store) = (self.bud_recorder.clone(), self.bud_store.clone());
         let Frozen {
             layer,
             at,
@@ -151,6 +153,15 @@ impl Chain {
             let (next, mut checked, tip) = at;
             if let Some(recorder) = recorder {
                 recorder.wait_recorded()?;
+            }
+            #[cfg(feature = "bud-proofs")]
+            if let Some(bud_recorder) = bud_recorder {
+                bud_recorder.wait_recorded();
+                if let Some(bud_store) = bud_store {
+                    if let Err(e) = bud_store.sync() {
+                        warn!(error = %e, "syncing bud.redb before save failed");
+                    }
+                }
             }
             if let Some(v) = validator {
                 let synced = v.sync_app_qcs(floor + 1).inspect_err(|e| {

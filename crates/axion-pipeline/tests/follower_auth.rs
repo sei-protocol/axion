@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axion_p2p::ed25519;
 use axion_p2p::handshake::{
-    handshake, handshake_as_validator, handshake_tls, node_id, Role, Sip9Params, Validator,
+    handshake, handshake_as_validator, handshake_tls, node_id, Giga, Role, Sip9Params, Validator,
 };
 use axion_p2p::hot::{self, Schedule};
 use axion_p2p::tls::{self, Plane};
@@ -29,7 +29,7 @@ async fn serve_secret(
         return;
     };
     let _ = match validator_seed {
-        None => handshake(io, &node_seed, None).await,
+        None => handshake(io, &node_seed, None, &Giga::accept(CHAIN_ID)).await,
         Some(v) => {
             let addr = advertised(&node_seed);
             handshake_as_validator(
@@ -38,14 +38,16 @@ async fn serve_secret(
                 &addr,
                 Validator {
                     seed: &v,
-                    evm_rpc: "",
+                    evm_rpc: "ws://v",
                 },
+                &Giga::accept(CHAIN_ID),
             )
             .await
         }
     };
 }
 
+const CHAIN_ID: u64 = 713_715;
 const TEST_NETWORK_ID: &[u8] = b"713715";
 const TEST_EPOCH: u64 = 0;
 
@@ -80,7 +82,7 @@ async fn serve_tls(listener: Arc<TcpListener>, node_seed: [u8; 32], claims: [Opt
                 self_addr: claim.map(|_| addr.as_str()),
                 validator: claim.as_ref().map(|v| Validator {
                     seed: v,
-                    evm_rpc: "",
+                    evm_rpc: "ws://v",
                 }),
                 pex_addrs: &[],
             };
@@ -137,7 +139,7 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let peer = peer_for(&listener);
         let server = tokio::spawn(serve_secret(listener, server_node, claim));
-        let res = connect_secret(&peer, &follower_seed).await;
+        let res = connect_secret(&peer, &follower_seed, CHAIN_ID).await;
         server.abort();
         let _ = server.await;
         res
@@ -154,11 +156,10 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
     };
 
     // Classical (no hot keys installed): a peer with the right node key and no
-    // validator claim is accepted over both SecretConnection and TLS.
-    let (_, run) = dial_secret(node_seed, None)
-        .await
-        .expect("classical SecretConnection without claim");
-    run.abort();
+    // validator claim is refused over SecretConnection, as sei-chain does, and
+    // accepted over TLS.
+    let err = dial_secret(node_seed, None).await.err().unwrap();
+    assert!(err.to_string().contains("did not prove"), "got {err}");
 
     let (_, run) = dial_tls(node_seed, [None, None, None])
         .await
@@ -262,7 +263,7 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
             self_addr: None,
             validator: Some(Validator {
                 seed: &val_b,
-                evm_rpc: "",
+                evm_rpc: "ws://v",
             }),
             pex_addrs: &[],
         };

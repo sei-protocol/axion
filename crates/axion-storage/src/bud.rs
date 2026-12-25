@@ -228,6 +228,9 @@ fn encode_block(block: &BudBlock) -> Result<Vec<u8>> {
         let encoded = budlet
             .serialize()
             .map_err(|e| format!("serializing budlet: {e}"))?;
+        if raw.len().saturating_add(encoded.len()) > MAX_DECOMPRESSED_BYTES {
+            return Err("BUD block payload exceeds maximum allowed size".into());
+        }
         raw.extend_from_slice(&encoded);
     }
     let compressed = zstd::bulk::compress(&raw, ZSTD_LEVEL)?;

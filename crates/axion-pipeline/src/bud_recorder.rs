@@ -43,9 +43,15 @@ struct Queue {
 }
 
 impl Queue {
-    fn full(&self) -> bool {
+    fn full(&self, incoming_bytes: usize) -> bool {
+        if self.waiting.len() >= MAX_WAITING {
+            return true;
+        }
+        if self.waiting.is_empty() && self.writing.is_empty() {
+            return false;
+        }
         let held = self.waiting_bytes.saturating_add(self.writing_bytes);
-        self.waiting.len() >= MAX_WAITING || (!self.waiting.is_empty() && held >= self.max_bytes)
+        held.saturating_add(incoming_bytes) > self.max_bytes
     }
 }
 
@@ -77,7 +83,7 @@ impl BudRecorder {
     pub fn push(&self, block: Arc<BudBlock>, keep_from: u64) -> Result<()> {
         let bytes = block.heap_bytes();
         let mut queue = self.shared.lock();
-        while queue.full() && queue.failed.is_none() {
+        while queue.full(bytes) && queue.failed.is_none() {
             queue = self.shared.wait(queue);
         }
         if let Some(e) = &queue.failed {

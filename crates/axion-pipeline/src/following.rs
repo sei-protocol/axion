@@ -445,9 +445,9 @@ fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
     #[cfg(feature = "bud-proofs")]
     if let Some((bud_recorder, block, keep_from)) = bud_record {
         let index = block.app_data.height;
-        bud_recorder
-            .push(block, keep_from)
-            .map_err(|e| Halt::Fatal(format!("recording BUD road {index}: {e}")))?;
+        if let Err(e) = bud_recorder.push(block, keep_from) {
+            tracing::warn!(road = index, error = %e, "recording BUD road failed");
+        }
     }
     Ok(())
 }
@@ -593,6 +593,76 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     let chain = rpc.chain();
     assert_eq!(chain.head.as_ref().unwrap().number, 10);
     assert_eq!(chain.hashes.checked, 6);
+}
+
+#[cfg(feature = "bud-proofs")]
+#[tokio::test]
+async fn records_bud_proofs_during_follow_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> =
+        Arc::new(store::RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let recorder = Arc::new(Recorder::spawn(store.clone(), true));
+    let bud_store = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let bud_recorder = Arc::new(crate::bud_recorder::BudRecorder::spawn(bud_store.clone()));
+
+    let mut chain = crate::tests::chain();
+    chain.store = Some(store.clone());
+    chain.recorder = Some(recorder.clone());
+    chain.bud_history = 100;
+    chain.bud_store = Some(bud_store.clone());
+    chain.bud_recorder = Some(bud_recorder.clone());
+
+    let (tx, mut roads) = mpsc::channel(4);
+    let (_sender, mut certificates) = mpsc::channel(1);
+    for height in 9..=10 {
+        let block = Block {
+            height,
+            timestamp: height,
+            time_nanos: height * 1_000_000_000,
+            prevrandao: [0; 32],
+            hash: [height as u8; 32],
+            txs: vec![],
+        };
+        let decoded = axion_giga::block::decode(&chain.network, block);
+        tx.try_send(Ok((decoded, None, vec![], Instant::now())))
+            .unwrap();
+    }
+    tx.try_send(Err(invalid("end of input"))).unwrap();
+
+    let rpc = Rpc::new(chain);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        follow(
+            &rpc,
+            &mut roads,
+            &mut certificates,
+            9,
+            #[cfg(feature = "sedna")]
+            tokio::sync::watch::channel(9).0,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Halt::Peer(e)) if e.to_string() == "end of input"));
+
+    // Exercise the save path flushing bud_recorder and bud_store.
+    rpc.chain_mut().start_save();
+    rpc.chain_mut().finish_save(true).unwrap();
+
+    for height in 9..=10 {
+        let block = bud_store
+            .load(height)
+            .unwrap()
+            .expect("BUD block persisted");
+        assert_eq!(block.app_data.height, height);
+        assert!(!block.budlets.is_empty());
+        let key = &block.budlets[0].key;
+        let sp = bud_store
+            .state_proof(height, key)
+            .unwrap()
+            .expect("state proof");
+        assert!(sp.verify(&block.app_data.hash(), block.app_data.chain_id));
+    }
 }
 
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1018,6 +1088,12 @@ pub fn replay_buffered_roads(
             recorder
                 .push(record, keep_from)
                 .map_err(|e| format!("recording road {height}: {e}"))?;
+        }
+        #[cfg(feature = "bud-proofs")]
+        if let Some((bud_recorder, block, keep_from)) = chain.head_bud_record() {
+            if let Err(e) = bud_recorder.push(block, keep_from) {
+                tracing::warn!(road = height, error = %e, "recording replayed BUD road failed");
+            }
         }
         if let Some(qc) = verified_qc {
             if let Some(s) = &mut chain.state_sync {

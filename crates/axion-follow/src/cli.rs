@@ -333,11 +333,6 @@ pub struct NodeArgs {
     #[arg(long)]
     pub bud_history: Option<u64>,
 
-    /// Memory cap in MiB for cached BUD Merkle trees (default 256).
-    #[cfg(feature = "bud-proofs")]
-    #[arg(long)]
-    pub bud_cache_mib: Option<usize>,
-
     /// Minimum free disk space in GiB before halting saves.
     #[arg(long)]
     pub min_free_gib: Option<u64>,
@@ -1236,7 +1231,6 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     #[cfg(feature = "bud-proofs")]
     {
         cfg.storage.bud_history = args.bud_history;
-        cfg.storage.bud_cache_mib = args.bud_cache_mib;
     }
 
     let v = ValidatorLayer {

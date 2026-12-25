@@ -5,6 +5,70 @@
 use super::*;
 use axion_storage::history::tests::road;
 
+#[cfg(feature = "sedna")]
+#[test]
+fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
+    check_sedna_rpc_quota(20_999, false);
+    check_sedna_rpc_quota(21_000, true);
+}
+
+#[cfg(feature = "sedna")]
+fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
+    use axion_rpc::Chain as _;
+    use axion_sedna::{build_bundles, fee_address, SendParams, Variant};
+
+    let v = Validators::new(3);
+    let mut chain = chain();
+    chain.epochs = v.epochs.clone();
+    chain.next = 1;
+    chain.network.sedna_height = Some(chain.next);
+    let mut cfg = member_config(v.seeds[0], v.dir(0), &v.epochs, v.genesis);
+    // A contested lane gives Sedna one quarter of its gas budget.
+    cfg.limits.gas_wanted = 4 * lane_quota;
+    cfg.limits.gas_estimated = 4 * lane_quota;
+    let node = axion_validator::node::Node::open(cfg).unwrap();
+    chain.validator = Some(node.clone());
+
+    let lanes: Vec<_> = v.seeds.iter().map(axion_p2p::ed25519::public).collect();
+    let params = SendParams {
+        variant: Variant::Mds,
+        nonce: 1,
+        expiry: chain.next + 1,
+        fee_per_byte: 1_000_000_000_000_000,
+        gas_limit: 63_000,
+        bounty: 0,
+        symbol_len: 64,
+        decode_threshold: 3,
+        symbols_per_lane: 1,
+        lanes: &lanes,
+        sigma: [7; 32],
+    };
+    let key = k256::ecdsa::SigningKey::from_slice(&[4; 32]).unwrap();
+    let tx = transfer_with_gas(&key, 0, params.gas_limit);
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let (id, bundles) = build_bundles(&signer, &params, &tx).unwrap();
+    let raw = bundles[0].encode();
+    let payer = fee_address(chain.network.evm.chain_id, &id);
+    let fee = U256::from(params.fee_per_byte) * U256::from(raw.len());
+    chain.state = FlatState::with_account(chain.next - 1, payer, fee, 0, vec![], []).unwrap();
+
+    // The full 63k limit must pass before reserving the 21k share.
+    chain.network.gas_limit = params.gas_limit - 1;
+    let rpc = Rpc::new(chain);
+    let error = Chain::submit_sedna(&rpc, raw.clone()).unwrap_err();
+    assert_eq!(error, "Sedna gas reservation exceeds transaction limit");
+    assert_eq!(node.mempool_counts(), (0, 0));
+    rpc.chain_mut().network.gas_limit = 96_000;
+    let result = Chain::submit_sedna(&rpc, raw);
+    if fits {
+        assert_eq!(result, Ok(id));
+        assert_eq!(node.mempool_counts(), (1, 1));
+    } else {
+        assert_eq!(result.unwrap_err(), "mempool refused bundle: TooLarge");
+        assert_eq!(node.mempool_counts(), (0, 0));
+    }
+}
+
 #[tokio::test]
 async fn switches_primary_when_the_verified_road_does_not_advance() {
     check_stalled_download(false).await;

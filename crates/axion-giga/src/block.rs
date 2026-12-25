@@ -46,9 +46,9 @@ pub const SEDNA_STORE: &str = "sedna";
 pub const SEDNA_ACTIVATION: &[u8] = b"activation";
 
 /// Bind genesis, local stores and imported snapshots to the same rules.
-/// V3 binds the signed bounty and the contributing lane in every symbol row.
+/// V4 charges each bundle for its share of the signed execution gas limit.
 pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
-    [b"sedna-height-v3".as_slice(), &height.to_be_bytes()].concat()
+    [b"sedna-height-v4".as_slice(), &height.to_be_bytes()].concat()
 }
 
 /// What a network fixes for every block.

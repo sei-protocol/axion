@@ -232,11 +232,12 @@ impl axion_rpc::Chain for Chain {
         let bundle =
             axion_sedna::Bundle::decode(&raw).map_err(|e| format!("invalid bundle: {e}"))?;
         let pre = bundle.header.pre;
+        let bundle_gas = bundle.gas_reservation();
         {
             let chain = rpc.chain();
             let validator = chain.sedna_candidate(&bundle)?;
             if validator
-                .check_sedna(&raw, chain.next, pre.expiry, pre.gas_limit)
+                .check_sedna(&raw, chain.next, pre.expiry, bundle_gas)
                 .map_err(|e| format!("mempool refused bundle: {e:?}"))?
             {
                 return Ok(bundle.tx_id);
@@ -267,7 +268,7 @@ impl axion_rpc::Chain for Chain {
             balance,
         };
         validator
-            .submit_sedna(raw, chain.next, pre.expiry, pre.gas_limit, payment)
+            .submit_sedna(raw, chain.next, pre.expiry, bundle_gas, payment)
             .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
         Ok(bundle.tx_id)
     }

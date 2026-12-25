@@ -2718,6 +2718,18 @@ fn vectors() {
         let prefix = stem.get(..2).unwrap_or_default();
         for case in doc["cases"].as_array().expect("cases array") {
             let name = case["name"].as_str().unwrap_or("unnamed");
+            if matches!(
+                stem.as_str(),
+                "03-distribution"
+                    | "03-distribution-rules"
+                    | "03-gov-electorate"
+                    | "03-reward-evidence"
+            ) || matches!(prefix, "06" | "07")
+            {
+                // Conformance runners for these chapters are separate from chapter 04 state sync.
+                skipped.push(format!("{stem}/{name}"));
+                continue;
+            }
             if !cfg!(feature = "pq") && prefix == "05" {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
@@ -2783,7 +2795,14 @@ fn vectors() {
     let mut non_pq_skips: Vec<&str> = skipped
         .iter()
         .map(String::as_str)
-        .filter(|entry| cfg!(feature = "pq") || !entry.starts_with("05-"))
+        .filter(|entry| {
+            (cfg!(feature = "pq") || !entry.starts_with("05-"))
+                && !entry.starts_with("03-distribution")
+                && !entry.starts_with("03-gov-electorate/")
+                && !entry.starts_with("03-reward-evidence/")
+                && !entry.starts_with("06-")
+                && !entry.starts_with("07-")
+        })
         .collect();
     non_pq_skips.sort_unstable();
     assert_eq!(

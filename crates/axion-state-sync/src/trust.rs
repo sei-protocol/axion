@@ -1,6 +1,6 @@
 //! Trust anchors and state-sync proof verification (chapter 04 §4.4).
 
-use axion_giga::apphash::{hash_data, Hash, DATA_LEN};
+use axion_giga::apphash::Hash;
 use axion_giga::epochs;
 use axion_p2p::autobahn::{hash as msg_proto_hash, StateSyncProof};
 use axion_p2p::verify::{
@@ -177,26 +177,8 @@ pub fn verify_proof(
 
     // P6. app_hash_data is present, is a 177-byte version 2 record of road S,
     // and SHA-256("sei-apphash" || app_hash_data) equals app_hash.
-    let data = proof
-        .app_hash_data
-        .as_deref()
-        .ok_or_else(|| Error::new(Step::P6, "missing app_hash_data"))?;
-    let arr: &[u8; DATA_LEN] = data
-        .try_into()
-        .map_err(|_| Error::new(Step::P6, "app_hash_data must be 177 bytes"))?;
-    let height = u64::from_be_bytes(arr[9..17].try_into().expect("8 bytes"));
-    if arr[0] != 2 || height != road {
-        return Err(Error::new(
-            Step::P6,
-            "app_hash_data must have version 2 and block height S",
-        ));
-    }
-    if hash_data(arr) != app_hash {
-        return Err(Error::new(
-            Step::P6,
-            "app_hash_data does not hash to app_qc.vote.app_hash",
-        ));
-    }
+    axion_p2p::verify::verify_app_hash_data(proof.app_hash_data.as_deref(), road, app_hash)
+        .map_err(|e| Error::new(Step::P6, e.to_string()))?;
 
     Ok(VerifiedProof {
         epoch_index: epoch.index,
@@ -259,17 +241,17 @@ mod tests {
         let seed = [5u8; 32];
         let pk = axion_p2p::ed25519::public(&seed);
         let params = axion_giga::epochs::ConsensusParams::default();
-        let registry = vec![RegEpoch {
-            index: 0,
-            first_road: 1,
-            next_road: 1 + params.epoch_length,
-            members: vec![RegMember {
+        let registry = vec![RegEpoch::new(
+            params,
+            0,
+            1,
+            1 + params.epoch_length,
+            vec![RegMember {
                 key: pk,
                 joined: 0,
                 weight: 1,
             }],
-            params,
-        }];
+        )];
         let road = 42u64;
         let header = RoadBlockHeader {
             index: Some(road),

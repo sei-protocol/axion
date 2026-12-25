@@ -477,6 +477,27 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
     Ok(p.clone())
 }
 
+/// Verifies `StateSyncProof.app_hash_data` per chapter 02 §2.7 and chapter 04 P6:
+/// 177-byte version 2 `data(S)` record with block height `road` hashing under
+/// `SHA-256("sei-apphash" || data)` to `app_hash`.
+pub fn verify_app_hash_data(data: Option<&[u8]>, road: u64, app_hash: Hash) -> Result<()> {
+    let data = req(data, "app_hash_data")?;
+    if data.len() != 177 || data[0] != 2 {
+        bail!("app_hash_data must be a 177-byte version 2 record");
+    }
+    let height = u64::from_be_bytes(data[9..17].try_into().expect("8 bytes"));
+    if height != road {
+        bail!("app_hash_data block height does not match road");
+    }
+    let mut h = Sha256::new();
+    h.update(b"sei-apphash");
+    h.update(data);
+    if <[u8; 32]>::from(h.finalize()) != app_hash {
+        bail!("app_hash_data does not match app_qc.vote.app_hash");
+    }
+    Ok(())
+}
+
 /// Verifies a state sync proof and returns its road and the app hash the
 /// AppQC certifies after it (chapter 02 §2.7, chapter 04 §4.4 P1..P6).
 pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, Hash)> {
@@ -486,20 +507,8 @@ pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, 
         bail!("AppQC of another road");
     }
     let app_hash = bytes::<32>(&app.app_hash, "app_hash")?;
-    let data = req(p.app_hash_data.as_deref(), "app_hash_data")?;
-    if data.len() != 177 || data[0] != 2 {
-        bail!("app_hash_data must be a 177-byte version 2 record");
-    }
-    let height = u64::from_be_bytes(data[9..17].try_into().expect("8 bytes"));
-    if Some(height) != header.index {
-        bail!("app_hash_data block height does not match road");
-    }
-    let mut h = Sha256::new();
-    h.update(b"sei-apphash");
-    h.update(data);
-    if <[u8; 32]>::from(h.finalize()) != app_hash {
-        bail!("app_hash_data does not match app_qc.vote.app_hash");
-    }
+    let road_index = req(header.index, "road index")?;
+    verify_app_hash_data(p.app_hash_data.as_deref(), road_index, app_hash)?;
     let road = Road {
         hash: hash(&header),
         header,

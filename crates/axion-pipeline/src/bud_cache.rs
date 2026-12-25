@@ -5,7 +5,7 @@
 //! readers miss on the same road, one reader loads and rebuilds the tree while
 //! the others wait on that road's slot and share the resulting `Arc<BudBlock>`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use axion_giga::block::BudBlock;
@@ -57,6 +57,7 @@ struct Entry {
 
 struct State {
     entries: HashMap<u64, Entry>,
+    order: BTreeMap<u64, u64>,
     in_flight: HashMap<u64, Arc<Flight>>,
     bytes: usize,
     max_bytes: usize,
@@ -66,9 +67,18 @@ struct State {
 impl State {
     fn get(&mut self, road: u64) -> Option<Arc<BudBlock>> {
         let entry = self.entries.get_mut(&road)?;
+        self.order.remove(&entry.tick);
         self.clock = self.clock.wrapping_add(1);
         entry.tick = self.clock;
+        self.order.insert(entry.tick, road);
         Some(entry.block.clone())
+    }
+
+    fn remove(&mut self, road: u64) {
+        if let Some(old) = self.entries.remove(&road) {
+            self.order.remove(&old.tick);
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
     }
 
     fn insert(&mut self, road: u64, block: Arc<BudBlock>) {
@@ -79,11 +89,9 @@ impl State {
         if block_bytes > self.max_bytes {
             return;
         }
-        if let Some(old) = self.entries.remove(&road) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
+        self.remove(road);
         while self.bytes.saturating_add(block_bytes) > self.max_bytes {
-            let Some((&oldest_road, _)) = self.entries.iter().min_by_key(|(_, e)| e.tick) else {
+            let Some((_, oldest_road)) = self.order.pop_first() else {
                 break;
             };
             if let Some(removed) = self.entries.remove(&oldest_road) {
@@ -91,6 +99,7 @@ impl State {
             }
         }
         self.clock = self.clock.wrapping_add(1);
+        self.order.insert(self.clock, road);
         self.entries.insert(
             road,
             Entry {
@@ -148,6 +157,7 @@ impl BudCache {
         Self {
             state: Mutex::new(State {
                 entries: HashMap::new(),
+                order: BTreeMap::new(),
                 in_flight: HashMap::new(),
                 bytes: 0,
                 max_bytes,
@@ -158,6 +168,11 @@ impl BudCache {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Evicts `road` from the cache if present (e.g. after pruning from `bud.redb`).
+    pub fn evict(&self, road: u64) {
+        self.lock().remove(road);
     }
 
     /// Returns the cached block for `road`, or loads it from `store` with

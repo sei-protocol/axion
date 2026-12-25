@@ -323,6 +323,13 @@ fn load_bud_block(
         }
         (store, chain.bud_cache.clone())
     };
+    let earliest = store.first();
+    if earliest.is_some_and(|first| height < first) {
+        if let Some(cache) = &cache {
+            cache.evict(height);
+        }
+        return Err(BudRpcError::Unavailable { height, earliest });
+    }
     let loaded = match cache {
         Some(cache) => cache.get_or_load(height, &store),
         None => store.load(height).map_err(|e| e.to_string()),

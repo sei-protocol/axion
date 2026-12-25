@@ -59,21 +59,19 @@ pub(crate) fn register<C: Chain>(
         let permit = Arc::clone(&rpc.bud_proofs)
             .try_acquire_owned()
             .map_err(|_| failed("BUD proof service busy"))?;
-        let (height, proof) = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let height = {
                 let chain = rpc.chain();
                 block_number(&*chain, &block_tag)?
             };
-            let proof = C::bud_proof(&rpc, height, &key).map_err(BudRpcError::into_rpc)?;
-            Ok::<_, ErrorObjectOwned>((height, proof))
+            match C::bud_proof(&rpc, height, &key).map_err(BudRpcError::into_rpc)? {
+                Some(proof) => proof_json(height, &proof),
+                None => Ok(Value::Null),
+            }
         })
         .await
-        .map_err(|e| failed(e.to_string()))??;
-        match proof {
-            Some(proof) => proof_json(height, &proof),
-            None => Ok(Value::Null),
-        }
+        .map_err(|e| failed(e.to_string()))?
     })?;
     module.register_async_method("sei_getBudStateProof", |params, rpc, _| async move {
         let given = args(&params);
@@ -81,20 +79,19 @@ pub(crate) fn register<C: Chain>(
         let permit = Arc::clone(&rpc.bud_proofs)
             .try_acquire_owned()
             .map_err(|_| failed("BUD proof service busy"))?;
-        let proof = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let height = {
                 let chain = rpc.chain();
                 block_number(&*chain, &block_tag)?
             };
-            C::bud_state_proof(&rpc, height, &key).map_err(BudRpcError::into_rpc)
+            match C::bud_state_proof(&rpc, height, &key).map_err(BudRpcError::into_rpc)? {
+                Some(proof) => state_proof_json(&proof),
+                None => Ok(Value::Null),
+            }
         })
         .await
-        .map_err(|e| failed(e.to_string()))??;
-        match proof {
-            Some(proof) => state_proof_json(&proof),
-            None => Ok(Value::Null),
-        }
+        .map_err(|e| failed(e.to_string()))?
     })?;
     Ok(())
 }

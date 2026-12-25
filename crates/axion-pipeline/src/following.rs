@@ -805,6 +805,7 @@ async fn bud_proofs_rpc_serves_verifiable_proofs_handles_errors_and_survives_res
 
     // 7. Restart: reopen bud.redb with head_bud = None and a cold BudCache.
     let reopened = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let reopened_for_prune = reopened.clone();
     let mut restarted = crate::tests::chain();
     restarted.next = 11;
     restarted.bud_history = 100;
@@ -823,6 +824,16 @@ async fn bud_proofs_rpc_serves_verifiable_proofs_handles_errors_and_survives_res
     let sp2_hex = res2["proof"].as_str().unwrap().strip_prefix("0x").unwrap();
     let sp2 = BudStateProof::deserialize(&hex::decode(sp2_hex).unwrap()).unwrap();
     assert!(sp2.verify(&b9.app_data.hash(), chain_id));
+
+    // 7b. Pruning road 9 in bud.redb must not serve a stale cached hit.
+    reopened_for_prune.record(&[], 10).unwrap();
+    let Err(ClientError::Call(err)) = client2
+        .request::<Value, _>("sei_getBudStateProof", rpc_params!["0x9", &key9_hex])
+        .await
+    else {
+        panic!("expected unavailable error after pruning warm cached road 9");
+    };
+    assert!(err.message().contains("not available"), "{}", err.message());
 
     // 8. Node with bud_history = 0 returns disabled error.
     let (addr3, _server3) =

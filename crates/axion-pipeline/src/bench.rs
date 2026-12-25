@@ -144,6 +144,8 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         #[cfg(feature = "bud-proofs")]
         bud_recorder: None,
         #[cfg(feature = "bud-proofs")]
+        bud_cache: None,
+        #[cfg(feature = "bud-proofs")]
         head_bud: None,
     }
 }

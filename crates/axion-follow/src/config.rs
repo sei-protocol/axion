@@ -411,6 +411,8 @@ pub struct StorageLayer {
     pub state_sync_app_hash: Option<String>,
     #[cfg(feature = "bud-proofs")]
     pub bud_history: Option<u64>,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_cache_mib: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,6 +572,7 @@ impl ConfigFile {
         #[cfg(feature = "bud-proofs")]
         {
             take!(self.storage.bud_history, overlay.storage.bud_history);
+            take!(self.storage.bud_cache_mib, overlay.storage.bud_cache_mib);
         }
 
         if let Some(ov) = overlay.validator {
@@ -703,6 +706,7 @@ impl ConfigFile {
         #[cfg(feature = "bud-proofs")]
         {
             cfg.storage.bud_history = parse_typed(&lookup, "AXION_BUD_HISTORY")?;
+            cfg.storage.bud_cache_mib = parse_typed(&lookup, "AXION_BUD_CACHE_MIB")?;
         }
 
         let v = ValidatorLayer {
@@ -825,6 +829,8 @@ pub struct StorageConfig {
     pub state_sync_app_hash: Option<String>,
     #[cfg(feature = "bud-proofs")]
     pub bud_history: u64,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_cache_mib: usize,
 }
 
 impl StorageConfig {
@@ -1039,6 +1045,12 @@ pub fn resolve(
         bud_history
     };
 
+    #[cfg(feature = "bud-proofs")]
+    let bud_cache_mib = merged
+        .storage
+        .bud_cache_mib
+        .unwrap_or(axion_pipeline::bud_cache::DEFAULT_BUD_CACHE_MIB);
+
     let explicit_history = merged.storage.history.is_some();
     let history = resolve_history(
         merged.node.role,
@@ -1109,6 +1121,8 @@ pub fn resolve(
             state_sync_app_hash,
             #[cfg(feature = "bud-proofs")]
             bud_history,
+            #[cfg(feature = "bud-proofs")]
+            bud_cache_mib,
         },
         validator: validator_cfg,
         upgrades: UpgradesConfig {
@@ -1762,8 +1776,13 @@ slh_sign_threads = 0
         )
         .unwrap();
         assert_eq!(rpc_cfg.storage.bud_history, 0);
+        assert_eq!(
+            rpc_cfg.storage.bud_cache_mib,
+            axion_pipeline::bud_cache::DEFAULT_BUD_CACHE_MIB
+        );
 
-        let rpc_on = "[node]\nrole = 'rpc'\ndata = '/tmp/data'\n[storage]\nbud_history = 1000\n";
+        let rpc_on =
+            "[node]\nrole = 'rpc'\ndata = '/tmp/data'\n[storage]\nbud_history = 1000\nbud_cache_mib = 128\n";
         let rpc_on_cfg = resolve(
             Some(PathBuf::from("/h")),
             ConfigFile::parse_toml(rpc_on).unwrap(),
@@ -1772,6 +1791,7 @@ slh_sign_threads = 0
         )
         .unwrap();
         assert_eq!(rpc_on_cfg.storage.bud_history, 1000);
+        assert_eq!(rpc_on_cfg.storage.bud_cache_mib, 128);
 
         // Validators must reject bud_history > 0.
         let mut val_file = ConfigFile::parse_toml(validator_toml()).unwrap();

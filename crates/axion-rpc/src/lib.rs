@@ -4,6 +4,8 @@
 
 #[cfg(feature = "pq")]
 mod batches;
+#[cfg(feature = "bud-proofs")]
+mod bud;
 mod calls;
 mod debug;
 mod encoding;
@@ -38,6 +40,8 @@ use serde_json::Value;
 
 #[cfg(feature = "pq")]
 use batches::Batches;
+#[cfg(feature = "bud-proofs")]
+pub use bud::{BudRpcError, MAX_BUD_KEY_BYTES};
 use calls::Counted;
 pub use calls::{Calls, Count, CALLS};
 #[cfg(feature = "fuzzing")]
@@ -327,6 +331,32 @@ pub trait Chain: Send + Sync + 'static {
         Err("sedna bundle submission is not enabled on this node".into())
     }
 
+    /// Resolves a BUD proof for `(height, key)` off the chain lock.
+    #[cfg(feature = "bud-proofs")]
+    fn bud_proof(
+        _rpc: &Rpc<Self>,
+        _height: u64,
+        _key: &[u8],
+    ) -> Result<Option<axion_bud::BudProof>, BudRpcError>
+    where
+        Self: Sized,
+    {
+        Err(BudRpcError::Disabled)
+    }
+
+    /// Resolves a BUD state proof for `(height, key)` off the chain lock.
+    #[cfg(feature = "bud-proofs")]
+    fn bud_state_proof(
+        _rpc: &Rpc<Self>,
+        _height: u64,
+        _key: &[u8],
+    ) -> Result<Option<axion_bud::BudStateProof>, BudRpcError>
+    where
+        Self: Sized,
+    {
+        Err(BudRpcError::Disabled)
+    }
+
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
         None
@@ -394,6 +424,9 @@ pub struct Rpc<C> {
     /// Clients for the owners [`Chain::owner`] names, by URL.
     owners: Arc<Mutex<HashMap<String, Slot>>>,
     simulations: Arc<Semaphore>,
+    /// Bound concurrent BUD proof loads/verifications separately from EVM calls.
+    #[cfg(feature = "bud-proofs")]
+    bud_proofs: Arc<Semaphore>,
     /// Bound queued and running bundle checks separately from EVM calls.
     #[cfg(feature = "sedna")]
     sedna_verifiers: Arc<Semaphore>,
@@ -483,6 +516,8 @@ impl<C: Chain> Rpc<C> {
             forward,
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
+            #[cfg(feature = "bud-proofs")]
+            bud_proofs: Arc::new(Semaphore::new(max_simulations().clamp(1, 8))),
             #[cfg(feature = "sedna")]
             sedna_verifiers: Arc::new(Semaphore::new(max_simulations().min(4))),
             filters: Filters::default(),
@@ -633,6 +668,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     }
     eth::register(&mut module)?;
     debug::register(&mut module)?;
+    #[cfg(feature = "bud-proofs")]
+    bud::register(&mut module)?;
     filters::register(&mut module)?;
     subscriptions::register(&mut module)?;
     Ok(module)

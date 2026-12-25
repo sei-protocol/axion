@@ -135,6 +135,8 @@ pub(super) fn chain() -> Chain {
         #[cfg(feature = "bud-proofs")]
         bud_recorder: None,
         #[cfg(feature = "bud-proofs")]
+        bud_cache: None,
+        #[cfg(feature = "bud-proofs")]
         head_bud: None,
     }
 }

@@ -587,6 +587,8 @@ fn open_chain(
         #[cfg(feature = "bud-proofs")]
         bud_recorder: None,
         #[cfg(feature = "bud-proofs")]
+        bud_cache: None,
+        #[cfg(feature = "bud-proofs")]
         head_bud: None,
         validator: None,
         routes: Arc::new(routes),
@@ -662,8 +664,12 @@ fn open_chain(
             let bud_recorder = Arc::new(axion_pipeline::bud_recorder::BudRecorder::spawn(
                 bud_store.clone(),
             ));
+            let bud_cache = Arc::new(axion_pipeline::bud_cache::BudCache::new(
+                flags.bud_cache_mib.saturating_mul(1 << 20),
+            ));
             chain.bud_store = Some(bud_store);
             chain.bud_recorder = Some(bud_recorder);
+            chain.bud_cache = Some(bud_cache);
         }
         chain.store = Some(store);
         resumed

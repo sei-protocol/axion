@@ -328,10 +328,14 @@ pub struct NodeArgs {
     #[arg(long)]
     pub history: Option<HistorySpec>,
 
-    /// Roads of BUD proof history kept in bud.redb (0 = disabled; followers only).
+    /// Roads of BUD proof history kept in bud.redb beyond the last save (0 = disabled; followers only).
     #[cfg(feature = "bud-proofs")]
     #[arg(long)]
     pub bud_history: Option<u64>,
+    /// Memory budget in MiB for the in-memory BUD Merkle tree LRU cache.
+    #[cfg(feature = "bud-proofs")]
+    #[arg(long)]
+    pub bud_cache_mib: Option<usize>,
 
     /// Minimum free disk space in GiB before halting saves.
     #[arg(long)]
@@ -1231,6 +1235,7 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     #[cfg(feature = "bud-proofs")]
     {
         cfg.storage.bud_history = args.bud_history;
+        cfg.storage.bud_cache_mib = args.bud_cache_mib;
     }
 
     let v = ValidatorLayer {

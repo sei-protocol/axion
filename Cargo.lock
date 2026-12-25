@@ -1299,6 +1299,7 @@ name = "axion-rpc"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "axion-bud",
  "axion-engine",
  "axion-evm-tx",
  "axion-flat-state",

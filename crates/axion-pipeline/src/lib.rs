@@ -18,6 +18,8 @@ pub mod app_hash;
 #[cfg(test)]
 mod bench;
 #[cfg(feature = "bud-proofs")]
+pub mod bud_cache;
+#[cfg(feature = "bud-proofs")]
 pub mod bud_recorder;
 pub mod chain;
 pub mod cpus;

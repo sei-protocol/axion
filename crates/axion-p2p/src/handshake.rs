@@ -10,9 +10,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::autobahn::{msg_hash, MsgKind, NodePublicKey, PublicKey, Signature};
 use crate::ed25519;
+use crate::follow::Epochs;
 use crate::hot;
 use crate::secret::{put_uvarint, Challenge, SecretConnection};
-use crate::verify::TAG;
+use crate::verify::{Epoch, TAG};
 
 const MAX_SIZE: u64 = 1 << 20;
 const MAX_PEX_ADDRS: usize = 100;
@@ -75,16 +76,21 @@ pub struct ChallengeMsg {
     pub is_server: Option<bool>,
     #[prost(uint64, optional, tag = "3")]
     pub chain_id: Option<u64>,
+    /// The epoch whose key signs, which only a post-quantum committee names.
+    #[prost(uint64, optional, tag = "100")]
+    pub epoch_index: Option<u64>,
 }
 
 /// The chain a node is on, its side of the session, and the peer a dialer
 /// expects to reach.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Giga {
     chain_id: u64,
     role: Role,
     expected_node_key: Option<[u8; 32]>,
     expected_validator: Option<[u8; 32]>,
+    /// The epochs a validator claim may name, from the current one on.
+    epochs: Vec<Epoch>,
 }
 
 impl Giga {
@@ -95,6 +101,7 @@ impl Giga {
             role: Role::Client,
             expected_node_key: Some(node_key),
             expected_validator: validator,
+            epochs: Vec::new(),
         }
     }
 
@@ -104,14 +111,56 @@ impl Giga {
             role: Role::Server,
             expected_node_key: None,
             expected_validator: None,
+            epochs: Vec::new(),
         }
     }
 
-    fn claim(&self, challenge: &Challenge, signer: Role) -> ChallengeMsg {
+    /// Takes the epochs `epochs` knows from that of `road`, the next road this
+    /// node executes. A post-quantum committee's claims are checked in them.
+    pub fn with_epochs(mut self, epochs: &(impl Epochs + ?Sized), road: u64) -> Self {
+        self.epochs = std::iter::successors(epochs.epoch(road), |e| {
+            epochs
+                .epoch(e.next_road)
+                .filter(|next| next.index > e.index)
+        })
+        .collect();
+        self
+    }
+
+    /// The newest epoch in which `validator` is a member.
+    fn newest_epoch(&self, validator: &[u8; 32]) -> Option<u64> {
+        let member = |e: &&Epoch| e.committee.member(validator).is_some();
+        self.epochs.iter().rev().find(member).map(|e| e.index)
+    }
+
+    /// Checks the epoch `validator` claims to be a member in, and returns the
+    /// one whose scheme signs. Only a post-quantum committee's claim names one.
+    fn check_epoch(&self, claimed: Option<u64>, validator: &[u8; 32]) -> Result<u64> {
+        let index = match (hot::enabled(), claimed) {
+            (true, Some(index)) => index,
+            (false, None) => return Ok(0),
+            _ => return Err(invalid(format!("auth.epoch_index: unexpected {claimed:?}"))),
+        };
+        let epoch = self.epochs.iter().find(|e| e.index == index);
+        let epoch = epoch.ok_or_else(|| {
+            invalid(format!(
+                "auth.epoch_index: {index} is not a current or later known epoch"
+            ))
+        })?;
+        if epoch.committee.member(validator).is_none() {
+            return Err(invalid(format!(
+                "auth.epoch_index: validator is not a member of epoch {index}"
+            )));
+        }
+        Ok(index)
+    }
+
+    fn claim(&self, challenge: &Challenge, signer: Role, epoch_index: Option<u64>) -> ChallengeMsg {
         ChallengeMsg {
             session_key: Some(challenge.to_vec()),
             is_server: Some(signer == Role::Server),
             chain_id: Some(self.chain_id),
+            epoch_index,
         }
     }
 }
@@ -216,21 +265,32 @@ fn local_msg(
     validator: Option<&Validator<'_>>,
     giga: &Giga,
 ) -> HandshakeMsg {
-    let validator = validator.map(|v| {
-        let claim = giga.claim(challenge, giga.role);
+    let validator = validator.and_then(|v| {
+        let key = ed25519::public(v.seed);
+        // A member of no epoch it knows has no key to claim with.
+        let epoch = match hot::enabled() {
+            true => Some(giga.newest_epoch(&key)?),
+            false => None,
+        };
+        let claim = giga.claim(challenge, giga.role, epoch);
         let hash = msg_hash(MsgKind::Challenge, &claim);
-        ValidatorMsg {
+        Some(ValidatorMsg {
             auth: Some(SignedChallenge {
                 msg: Some(claim),
                 sig: Some(Signature {
                     key: Some(PublicKey {
-                        ed25519: Some(ed25519::public(v.seed).to_vec()),
+                        ed25519: Some(key.to_vec()),
                     }),
-                    sig: Some(hot::sign_tagged(v.seed, claim_tag(), &hash)),
+                    sig: Some(hot::sign_tagged(
+                        epoch.unwrap_or_default(),
+                        v.seed,
+                        claim_tag(),
+                        &hash,
+                    )),
                 }),
             }),
             evm_rpc_url: Some(v.evm_rpc.to_owned()),
-        }
+        })
     });
     HandshakeMsg {
         node_auth_key: Some(NodePublicKey {
@@ -373,6 +433,9 @@ fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> 
 /// wss URL with an authority and no user info. Returns its host, which may be
 /// empty before a port, as sei-chain allows.
 pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
+    if url.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid("evm_rpc_url: control character"));
+    }
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| invalid("evm_rpc_url: no scheme, want ws or wss"))?;
@@ -392,12 +455,19 @@ pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
         let (host, port) = rest
             .split_once(']')
             .ok_or_else(|| invalid("evm_rpc_url: missing ']' in host"))?;
+        let ip = host.split_once("%25").map_or(host, |(ip, _zone)| ip);
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid("evm_rpc_url: invalid IPv6 host"));
+        }
         (
             host,
             port.strip_prefix(':').or(port.is_empty().then_some("")),
         )
     } else {
         let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
+        if host.contains([' ', '%', '[', '\\', '^', '`', '{', '|', '}']) {
+            return Err(invalid("evm_rpc_url: invalid character in host"));
+        }
         (host, Some(port))
     };
     if !port.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) {
@@ -425,15 +495,17 @@ fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<V
     }
     // The peer signs the other side of the session, so it cannot send back
     // the claim this node made.
-    if msg != giga.claim(challenge, giga.role.peer()) {
+    if msg != giga.claim(challenge, giga.role.peer(), msg.epoch_index) {
         return Err(invalid("validator claim of another session"));
     }
     let sig = auth
         .sig
         .ok_or_else(|| invalid("validator claim without a signature"))?;
     let key = key(sig.key.and_then(|k| k.ed25519), "validator key")?;
+    let epoch = giga.check_epoch(msg.epoch_index, &key)?;
     let hash = msg_hash(MsgKind::Challenge, &msg);
-    if !hot::verify_tagged(&key, claim_tag(), &hash, &sig.sig.unwrap_or_default()) {
+    let sig = sig.sig.unwrap_or_default();
+    if !hot::verify_tagged(epoch, &key, claim_tag(), &hash, &sig) {
         return Err(invalid("bad validator claim signature"));
     }
     Ok(ValidatorClaim { key, evm_rpc })
@@ -1065,6 +1137,7 @@ mod tests {
             ("WS://v/path?q=a@b", "v"),
             ("ws://[::1]:1", "::1"),
             ("ws://[::1]", "::1"),
+            ("ws://[fe80::1%25en0]:1", "fe80::1%25en0"),
             ("ws://:8545", ""),
         ] {
             assert_eq!(check_evm_rpc_url(url).unwrap(), host, "{url}");
@@ -1080,6 +1153,12 @@ mod tests {
             "ws://v:port",
             "ws://[::1",
             "ws://[::1]1",
+            "ws://[]:1",
+            "ws://[v]:1",
+            "ws://bad host:8545",
+            "ws://a%20b",
+            "ws://a\\b",
+            "ws://v:1/\n",
         ] {
             assert!(check_evm_rpc_url(url).is_err(), "{url}");
         }

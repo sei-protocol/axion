@@ -46,19 +46,19 @@ type Roads = mpsc::Receiver<Result<Fetched>>;
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
 async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
-    let (chain_id, epoch) = {
+    let (chain_id, known, road) = {
         let chain = rpc.chain();
-        let epoch = chain.epochs.epoch(chain.next).map(|e| e.index).unwrap_or(0);
-        (chain.network.evm.chain_id, epoch)
+        let chain_id = chain.network.evm.chain_id;
+        (chain_id, chain.epochs.clone(), chain.next)
     };
-    let (mux, run) = match connect(peer, seed, chain_id, epoch).await {
+    let (mux, run) = match connect(peer, seed, chain_id, &known, road).await {
         Ok(c) => c,
         Err(e) => return Halt::Unreachable(e),
     };
     let mut dials = JoinSet::new();
     for other in peers.iter().filter(|p| p.address != peer.address) {
-        let (other, seed) = (other.clone(), *seed);
-        dials.spawn(async move { connect(&other, &seed, chain_id, epoch).await });
+        let (other, seed, known) = (other.clone(), *seed, known.clone());
+        dials.spawn(async move { connect(&other, &seed, chain_id, &known, road).await });
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
@@ -962,12 +962,14 @@ async fn connect(
     peer: &Peer,
     seed: &[u8; 32],
     chain_id: u64,
-    epoch: u64,
+    epochs: &Registry,
+    road: u64,
 ) -> Result<(Mux, JoinHandle<()>)> {
     if tls::enabled() {
+        let epoch = epochs.epoch(road).map_or(0, |e| e.index);
         connect_tls(peer, seed, chain_id.to_string().as_bytes(), epoch).await
     } else {
-        connect_secret(peer, seed, chain_id).await
+        connect_secret(peer, seed, chain_id, epochs, road).await
     }
 }
 
@@ -1076,12 +1078,15 @@ pub async fn connect_secret(
     peer: &Peer,
     seed: &[u8; 32],
     chain_id: u64,
+    epochs: &impl Epochs,
+    road: u64,
 ) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let mux = Mux::new(client_config());
     let run = mux.clone();
     let (conn, _) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        let giga = Giga::dial(chain_id, peer.node_key, Some(peer.validator_key));
+        let giga =
+            Giga::dial(chain_id, peer.node_key, Some(peer.validator_key)).with_epochs(epochs, road);
         handshake(tcp::dial(&peer.address).await?, seed, None, &giga).await
     })
     .await
@@ -1169,12 +1174,12 @@ pub fn spawn_road_buffer_streams(
     let (qc_tx, qc_rx) = mpsc::channel(QUEUED_APP_QCS);
     let task = tokio::spawn(async move {
         let children = AbortOnDrop::new();
-        let Some(epoch) = epochs.epoch(start_road).map(|e| e.index) else {
+        if epochs.epoch(start_road).is_none() {
             return;
-        };
+        }
         let mut connected = None;
         for peer in &peers {
-            match connect(peer, &seed, chain_id, epoch).await {
+            match connect(peer, &seed, chain_id, &epochs, start_road).await {
                 Ok((mux, run)) => {
                     children.push(run);
                     connected = Some((peer.address.clone(), mux));
@@ -1191,10 +1196,10 @@ pub fn spawn_road_buffer_streams(
 
         let mut dials = JoinSet::new();
         for other in peers.iter().filter(|p| p.address != primary_addr) {
-            let other = other.clone();
+            let (other, epochs) = (other.clone(), epochs.clone());
             let handles = Arc::clone(&children.0);
             dials.spawn(async move {
-                let (mux, run) = connect(&other, &seed, chain_id, epoch).await?;
+                let (mux, run) = connect(&other, &seed, chain_id, &epochs, start_road).await?;
                 handles
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

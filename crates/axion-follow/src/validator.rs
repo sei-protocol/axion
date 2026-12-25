@@ -380,7 +380,8 @@ impl Me {
         }
         let io = Io::Tcp(self.dial_tcp(&peer.address, filter_routable).await?);
         let conn = SecretConnection::new(io).await?;
-        let giga = Giga::dial(self.chain_id, peer.node_key, Some(peer.validator_key));
+        let giga = Giga::dial(self.chain_id, peer.node_key, Some(peer.validator_key))
+            .with_epochs(self.epochs.as_ref(), self.node.index());
         let (conn, remote) = self.handshake(conn, &giga).await?;
         Ok((conn, None, remote))
     }
@@ -472,7 +473,8 @@ impl Me {
         }
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
-        let (conn, remote) = self.handshake(conn, &Giga::accept(self.chain_id)).await?;
+        let giga = Giga::accept(self.chain_id).with_epochs(self.epochs.as_ref(), self.node.index());
+        let (conn, remote) = self.handshake(conn, &giga).await?;
         let role = self.admit_role(&remote)?;
         Ok(Some((conn, None, role)))
     }

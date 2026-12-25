@@ -95,7 +95,7 @@ async fn an_installed_committee_signs_and_agrees_post_quantum() {
         "a remembered signature verifies"
     );
     assert!(!hot::verify(4, &a, &[8; 32], &sig));
-    assert!(!hot::verify_tagged(&a, b"other", &msg, &backup));
+    assert!(!hot::verify_tagged(5, &a, b"other", &msg, &backup));
     assert!(!hot::verify(4, &a, &msg, &sig[1..]));
     assert!(
         !hot::verify(4, &a, &msg, &classical),

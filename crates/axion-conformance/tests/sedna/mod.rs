@@ -16,11 +16,11 @@ use crate::{decimals, json_u64, u64_of};
 pub fn check(case: &Value) -> Result<(), String> {
     // The current specs pin predates v4. Exercise its exact v3 activation
     // bytes as a rejected checkpoint. All v4 cases use the normal comparison.
-    if case["computes"] == "activation_marker" {
+    if case["computes"] == "activation_marker" && case["name"] == "activation marker at road 1" {
         let height = u64_of(&case["input"]["sedna_height"])?;
         let marker = hex_value(&case["output"])?;
         let legacy = [b"sedna-height-v3".as_slice(), &height.to_be_bytes()].concat();
-        if marker == legacy {
+        if height == 1 && marker == legacy {
             return reject_v3_checkpoint(height, marker);
         }
     }

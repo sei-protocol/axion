@@ -8,6 +8,12 @@ use axion_storage::history::tests::road;
 #[cfg(feature = "sedna")]
 #[test]
 fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
+    check_sedna_rpc_quota(20_999, false);
+    check_sedna_rpc_quota(21_000, true);
+}
+
+#[cfg(feature = "sedna")]
+fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
     use axion_rpc::Chain as _;
     use axion_sedna::{build_bundles, fee_address, SendParams, Variant};
 
@@ -17,8 +23,9 @@ fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
     chain.next = 1;
     chain.network.sedna_height = Some(chain.next);
     let mut cfg = member_config(v.seeds[0], v.dir(0), &v.epochs, v.genesis);
-    cfg.limits.gas_wanted = 96_000;
-    cfg.limits.gas_estimated = 96_000;
+    // A contested lane gives Sedna one quarter of its gas budget.
+    cfg.limits.gas_wanted = 4 * lane_quota;
+    cfg.limits.gas_estimated = 4 * lane_quota;
     let node = axion_validator::node::Node::open(cfg).unwrap();
     chain.validator = Some(node.clone());
 
@@ -45,15 +52,21 @@ fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
     let fee = U256::from(params.fee_per_byte) * U256::from(raw.len());
     chain.state = FlatState::with_account(chain.next - 1, payer, fee, 0, vec![], []).unwrap();
 
-    // The 21k share fits the lane's 24k quota, but the RPC still checks 63k.
+    // The full 63k limit must pass before reserving the 21k share.
     chain.network.gas_limit = params.gas_limit - 1;
     let rpc = Rpc::new(chain);
     let error = Chain::submit_sedna(&rpc, raw.clone()).unwrap_err();
     assert_eq!(error, "Sedna gas reservation exceeds transaction limit");
     assert_eq!(node.mempool_counts(), (0, 0));
     rpc.chain_mut().network.gas_limit = 96_000;
-    assert_eq!(Chain::submit_sedna(&rpc, raw), Ok(id));
-    assert_eq!(node.mempool_counts(), (1, 1));
+    let result = Chain::submit_sedna(&rpc, raw);
+    if fits {
+        assert_eq!(result, Ok(id));
+        assert_eq!(node.mempool_counts(), (1, 1));
+    } else {
+        assert_eq!(result.unwrap_err(), "mempool refused bundle: TooLarge");
+        assert_eq!(node.mempool_counts(), (0, 0));
+    }
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ use axion_gov::gov::types::{CancelProtocolUpgradeContent, ProtocolUpgradeContent
 use axion_gov::upgrade::{evaluate_readiness_pure, validator_signal_slot, PendingProtocolUpgrade};
 use serde_json::{json, Value};
 
-use crate::{consensus_params, decimals, json_u64, opt};
+use crate::{consensus_params, decimals, json_u64};
 
 pub fn check(case: &Value) -> Result<(), String> {
     let i = &case["input"];
@@ -19,7 +19,7 @@ pub fn check(case: &Value) -> Result<(), String> {
         Some("epoch_encoding") => {
             let members = i["members"].as_array().ok_or("members missing")?;
             let epoch = Epoch {
-                chain_id: opt(i, "chain_id", json_u64)?.unwrap_or_default(),
+                chain_id: number("chain_id")?,
                 index: number("index")?,
                 first_road: number("first_road")?,
                 next_road: number("next_road")?,

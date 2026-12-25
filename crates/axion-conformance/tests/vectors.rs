@@ -1213,6 +1213,7 @@ fn challenge(v: &Value) -> Built<ChallengeMsg> {
         session_key: opt(v, "session_key", hex_value)?,
         is_server: v.get("is_server").and_then(Value::as_bool),
         chain_id: opt(v, "chain_id", json_u64)?,
+        epoch_index: opt(v, "epoch_index", json_u64)?,
     })
 }
 
@@ -1450,14 +1451,6 @@ fn signing_digest(field: &str, v: &Value) -> Built<ab::Hash> {
         _ => return Err(format!("no Msg field {field}")),
     })
 }
-
-/// The validator challenges that name an epoch, which Axion does not send yet
-/// (specs 02 §2.10).
-const EPOCH_CHALLENGES: [&str; 3] = [
-    "02-messages/sign validator challenge of the client in epoch zero on Axion PQ",
-    "02-messages/sign validator challenge on Axion PQ",
-    "02-messages/signed validator challenge on Axion PQ",
-];
 
 /// Builds the case's message from Axion's own types and compares what Axion
 /// encodes, hashes or signs.
@@ -2862,10 +2855,6 @@ fn vectors() {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
-            if EPOCH_CHALLENGES.contains(&format!("{stem}/{name}").as_str()) {
-                skipped.push(format!("{stem}/{name}"));
-                continue;
-            }
             cases += 1;
             let result = match prefix {
                 "01" => check_chapter_01(&stem, &case["input"], &case["output"]),
@@ -2916,7 +2905,7 @@ fn vectors() {
         skipped.join(", ")
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    let mut ungated_skips: Vec<&str> = skipped
+    let ungated_skips: Vec<&str> = skipped
         .iter()
         .map(String::as_str)
         .filter(|entry| cfg!(feature = "zero-downtime-upgrades") || !entry.starts_with("06-"))
@@ -2924,10 +2913,9 @@ fn vectors() {
             cfg!(feature = "pq") || !(entry.starts_with("05-") || entry.ends_with("-post-quantum"))
         })
         .collect();
-    ungated_skips.sort_unstable();
-    assert_eq!(
-        ungated_skips, EPOCH_CHALLENGES,
-        "unexpected skipped vectors"
+    assert!(
+        ungated_skips.is_empty(),
+        "unexpected skipped vectors: {ungated_skips:?}"
     );
 }
 

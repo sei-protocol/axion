@@ -6,6 +6,109 @@ use super::*;
 use axion_storage::history::tests::road;
 
 #[tokio::test]
+async fn switches_primary_when_the_verified_road_does_not_advance() {
+    check_stalled_download(false).await;
+    check_stalled_download(true).await;
+}
+
+async fn check_stalled_download(buffering: bool) {
+    use axion_p2p::autobahn::{AppQc, StreamQcsReq};
+    use axion_p2p::ed25519::public;
+    use axion_p2p::giga::{server_config, STREAM_APP_QCS, STREAM_FULL_COMMIT_QCS};
+    use axion_p2p::handshake::{handshake_as_validator, node_id, Giga, Validator};
+    use tokio::net::TcpListener;
+
+    let chain = production_chain(public(&[1; 32]), false);
+    let chain_id = chain.network.evm.chain_id;
+    let rpc = Rpc::new(chain);
+    let accept = Giga::accept(chain_id);
+    let (requests, mut seen) = mpsc::channel(2);
+    let mut peers = vec![];
+    for seed in [[1; 32], [2; 32]] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let addr = format!("mconn://{}@{address}", node_id(&public(&seed)));
+        peers.push(crate::following::Peer {
+            address,
+            node_key: public(&seed),
+            validator_key: public(&seed),
+            tls_rpk: None,
+        });
+        let (tx, accept) = (requests.clone(), accept.clone());
+        tokio::spawn(async move {
+            while let Ok((io, _)) = listener.accept().await {
+                let val = Validator {
+                    seed: &seed,
+                    evm_rpc: "ws://v",
+                };
+                let (conn, _) = handshake_as_validator(io, &seed, &addr, val, &accept)
+                    .await
+                    .unwrap();
+                let mux = Mux::new(server_config());
+                let stall = async {
+                    let s = STREAM_FULL_COMMIT_QCS.serve(&mux).await?;
+                    let req = s.recv_msg::<StreamQcsReq>().await?;
+                    let app = STREAM_APP_QCS.serve(&mux).await?;
+                    let from = app.recv_msg::<StreamQcsReq>().await?.next_block;
+                    if buffering && seed[0] == 1 {
+                        let vote = axion_validator::app::vote(&seed, chain_id, 0, 1, [1; 32]);
+                        app.send_msg(&AppQc {
+                            vote: vote.msg,
+                            sigs: vec![vote.sig.unwrap()],
+                        })
+                        .await?;
+                    }
+                    tx.send((seed[0], req.next_block, from)).await.unwrap();
+                    std::future::pending::<Result<()>>().await
+                };
+                tokio::select! {
+                    _ = mux.run(conn.reader, conn.writer) => (),
+                    _ = stall => (),
+                }
+            }
+        });
+    }
+    let (mut streams, following) = if buffering {
+        let chain = rpc.chain();
+        let (roads, qcs, task) = crate::following::spawn_road_buffer_streams(
+            peers,
+            [3; 32],
+            chain.network.evm.chain_id,
+            chain.epochs.clone(),
+            chain.next,
+            false,
+        );
+        (Some((roads, qcs)), task)
+    } else {
+        let task = tokio::spawn(async move {
+            let _ = crate::following::follow_peers(&rpc, &peers, &[3; 32], None).await;
+        });
+        (None, task)
+    };
+    let limit = Duration::from_secs(10);
+    assert_eq!(
+        tokio::time::timeout(limit, seen.recv()).await.unwrap(),
+        Some((1, 1, 1))
+    );
+    if let Some((_, qcs)) = &mut streams {
+        let qc = tokio::time::timeout(limit, qcs.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(qc.road, 1);
+    }
+    tokio::time::pause();
+    tokio::time::advance(crate::decoding::STALL + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(limit, seen.recv()).await.unwrap(),
+        Some((2, 1, if buffering { 2 } else { 1 }))
+    );
+    following.abort();
+}
+
+#[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
     check_decoded_roads(false, false).await;
     check_decoded_roads(true, false).await;

@@ -10,9 +10,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::autobahn::{msg_hash, MsgKind, NodePublicKey, PublicKey, Signature};
 use crate::ed25519;
+use crate::follow::Epochs;
 use crate::hot;
 use crate::secret::{put_uvarint, Challenge, SecretConnection};
-use crate::verify::TAG;
+use crate::verify::{Epoch, TAG};
 
 const MAX_SIZE: u64 = 1 << 20;
 const MAX_PEX_ADDRS: usize = 100;
@@ -75,16 +76,21 @@ pub struct ChallengeMsg {
     pub is_server: Option<bool>,
     #[prost(uint64, optional, tag = "3")]
     pub chain_id: Option<u64>,
+    /// The epoch whose key signs, which only a post-quantum committee names.
+    #[prost(uint64, optional, tag = "100")]
+    pub epoch_index: Option<u64>,
 }
 
 /// The chain a node is on, its side of the session, and the peer a dialer
 /// expects to reach.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Giga {
     chain_id: u64,
     role: Role,
     expected_node_key: Option<[u8; 32]>,
     expected_validator: Option<[u8; 32]>,
+    /// Known committees from the current epoch on.
+    epochs: Vec<Epoch>,
 }
 
 impl Giga {
@@ -95,6 +101,7 @@ impl Giga {
             role: Role::Client,
             expected_node_key: Some(node_key),
             expected_validator: validator,
+            epochs: Vec::new(),
         }
     }
 
@@ -104,14 +111,61 @@ impl Giga {
             role: Role::Server,
             expected_node_key: None,
             expected_validator: None,
+            epochs: Vec::new(),
         }
     }
 
-    fn claim(&self, challenge: &Challenge, signer: Role) -> ChallengeMsg {
+    /// Takes the epochs `epochs` knows from that of `road`, the next road this
+    /// node executes. A post-quantum committee's claims are checked in them.
+    pub fn with_epochs(mut self, epochs: &(impl Epochs + ?Sized), road: u64) -> Self {
+        self.epochs = std::iter::successors(epochs.epoch(road), |e| {
+            epochs
+                .epoch(e.next_road)
+                .filter(|next| next.index > e.index)
+        })
+        .collect();
+        self
+    }
+
+    /// The newest epoch in which `validator` is a member.
+    fn newest_epoch(&self, validator: &[u8; 32]) -> Option<u64> {
+        let member = |e: &&Epoch| e.committee.member(validator).is_some();
+        self.epochs.iter().rev().find(member).map(|e| e.index)
+    }
+
+    /// A future committee is unknown, but its signing scheme is not.
+    fn sync_only(&self, claimed: Option<u64>, validator: &[u8; 32]) -> Result<bool> {
+        let index = match (hot::enabled(), claimed) {
+            (true, Some(index)) => index,
+            (false, None) => return Ok(false),
+            _ => return Err(invalid(format!("auth.epoch_index: unexpected {claimed:?}"))),
+        };
+        if self.epochs.last().is_some_and(|e| index > e.index) {
+            if self.role == Role::Client && self.expected_validator.is_none() {
+                return Err(invalid("future epoch requires an expected validator"));
+            }
+            return Ok(true);
+        }
+        let epoch = self.epochs.iter().find(|e| e.index == index);
+        let epoch = epoch.ok_or_else(|| {
+            invalid(format!(
+                "auth.epoch_index: {index} is not a current or later known epoch"
+            ))
+        })?;
+        if epoch.committee.member(validator).is_none() {
+            return Err(invalid(format!(
+                "auth.epoch_index: validator is not a member of epoch {index}"
+            )));
+        }
+        Ok(false)
+    }
+
+    fn claim(&self, challenge: &Challenge, signer: Role, epoch_index: Option<u64>) -> ChallengeMsg {
         ChallengeMsg {
             session_key: Some(challenge.to_vec()),
             is_server: Some(signer == Role::Server),
             chain_id: Some(self.chain_id),
+            epoch_index,
         }
     }
 }
@@ -135,11 +189,14 @@ pub struct Peer {
     pub pex_addrs: Vec<String>,
 }
 
-/// A committee member's signed claim of its validator key and EVM RPC URL.
+/// A signed validator claim and the advertised EVM RPC URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatorClaim {
     pub key: [u8; 32],
     pub evm_rpc: String,
+    /// The signer named an epoch beyond our registry. Only a new handshake
+    /// can establish membership, even if this key is also a current member.
+    pub sync_only: bool,
 }
 
 /// The node ID of an ed25519 node key: hex of the first 20 bytes of its SHA-256.
@@ -216,21 +273,32 @@ fn local_msg(
     validator: Option<&Validator<'_>>,
     giga: &Giga,
 ) -> HandshakeMsg {
-    let validator = validator.map(|v| {
-        let claim = giga.claim(challenge, giga.role);
+    let validator = validator.and_then(|v| {
+        let key = ed25519::public(v.seed);
+        // A member of no epoch it knows has no key to claim with.
+        let epoch = match hot::enabled() {
+            true => Some(giga.newest_epoch(&key)?),
+            false => None,
+        };
+        let claim = giga.claim(challenge, giga.role, epoch);
         let hash = msg_hash(MsgKind::Challenge, &claim);
-        ValidatorMsg {
+        Some(ValidatorMsg {
             auth: Some(SignedChallenge {
                 msg: Some(claim),
                 sig: Some(Signature {
                     key: Some(PublicKey {
-                        ed25519: Some(ed25519::public(v.seed).to_vec()),
+                        ed25519: Some(key.to_vec()),
                     }),
-                    sig: Some(hot::sign_tagged(v.seed, claim_tag(), &hash)),
+                    sig: Some(hot::sign_tagged(
+                        epoch.unwrap_or_default(),
+                        v.seed,
+                        claim_tag(),
+                        &hash,
+                    )),
                 }),
             }),
             evm_rpc_url: Some(v.evm_rpc.to_owned()),
-        }
+        })
     });
     HandshakeMsg {
         node_auth_key: Some(NodePublicKey {
@@ -370,9 +438,12 @@ fn verify(challenge: &Challenge, local: &Local<'_>, raw: &[u8]) -> Result<Peer> 
 }
 
 /// Checks that `url` is what a validator may advertise for its EVM RPC: a ws or
-/// wss URL with an authority and no user info. Returns its host, which may be
-/// empty before a port, as sei-chain allows.
+/// wss URL with an authority and no user info, as Go's `net/url` parses it.
+/// Returns its host, which may be empty before a port, as sei-chain allows.
 pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
+    if url.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid("evm_rpc_url: control character"));
+    }
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| invalid("evm_rpc_url: no scheme, want ws or wss"))?;
@@ -381,7 +452,16 @@ pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
             "evm_rpc_url: scheme {scheme:?}, want ws or wss"
         )));
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let hierarchy = rest.split('?').next().unwrap_or_default();
+    // The query is not unescaped until it is read.
+    if !escapes(hierarchy)
+        .chain(escapes(fragment))
+        .all(|b| b.is_some())
+    {
+        return Err(invalid("evm_rpc_url: invalid percent escape"));
+    }
+    let authority = hierarchy.split('/').next().unwrap_or_default();
     if authority.is_empty() {
         return Err(invalid("evm_rpc_url: missing host"));
     }
@@ -390,20 +470,47 @@ pub fn check_evm_rpc_url(url: &str) -> Result<&str> {
     }
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, port) = rest
-            .split_once(']')
+            .rsplit_once(']')
             .ok_or_else(|| invalid("evm_rpc_url: missing ']' in host"))?;
+        let (ip, zone) = host
+            .split_once("%25")
+            .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+        // Go's net/url allows escaped host bytes, spaces and '%' in a zone.
+        let zone_byte =
+            |b: u8| b.is_ascii_alphanumeric() || b" !\"$%&'()*+,-.:;<=>[]_~".contains(&b);
+        if ip.parse::<std::net::Ipv6Addr>().is_err()
+            || zone.is_some_and(|z| z.is_empty() || !escapes(z).flatten().all(zone_byte))
+        {
+            return Err(invalid("evm_rpc_url: invalid IPv6 host"));
+        }
         (
             host,
             port.strip_prefix(':').or(port.is_empty().then_some("")),
         )
     } else {
         let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
+        // Only '%' and what is not ASCII may be escaped in a host.
+        if escapes(host).flatten().any(|b| b.is_ascii() && b != b'%') {
+            return Err(invalid("evm_rpc_url: invalid percent escape in host"));
+        }
         (host, Some(port))
     };
+    if host.contains([' ', '[', '\\', '^', '`', '{', '|', '}']) {
+        return Err(invalid("evm_rpc_url: invalid character in host"));
+    }
     if !port.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) {
         return Err(invalid("evm_rpc_url: invalid port"));
     }
     Ok(host)
+}
+
+/// The byte of each percent escape in `s`, or `None` where it is malformed.
+fn escapes(s: &str) -> impl Iterator<Item = Option<u8>> + '_ {
+    s.split('%').skip(1).map(|rest| {
+        let hex = rest.get(..2)?;
+        let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        digits.then(|| u8::from_str_radix(hex, 16).ok())?
+    })
 }
 
 fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<ValidatorClaim> {
@@ -425,18 +532,25 @@ fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<V
     }
     // The peer signs the other side of the session, so it cannot send back
     // the claim this node made.
-    if msg != giga.claim(challenge, giga.role.peer()) {
+    if msg != giga.claim(challenge, giga.role.peer(), msg.epoch_index) {
         return Err(invalid("validator claim of another session"));
     }
     let sig = auth
         .sig
         .ok_or_else(|| invalid("validator claim without a signature"))?;
     let key = key(sig.key.and_then(|k| k.ed25519), "validator key")?;
+    let sync_only = giga.sync_only(msg.epoch_index, &key)?;
+    let epoch = msg.epoch_index.unwrap_or_default();
     let hash = msg_hash(MsgKind::Challenge, &msg);
-    if !hot::verify_tagged(&key, claim_tag(), &hash, &sig.sig.unwrap_or_default()) {
+    let sig = sig.sig.unwrap_or_default();
+    if !hot::verify_tagged(epoch, &key, claim_tag(), &hash, &sig) {
         return Err(invalid("bad validator claim signature"));
     }
-    Ok(ValidatorClaim { key, evm_rpc })
+    Ok(ValidatorClaim {
+        key,
+        evm_rpc,
+        sync_only,
+    })
 }
 
 /// Endpoint role in a SIP-9 TLS session-proof handshake.
@@ -500,6 +614,7 @@ impl Sip9Peer {
             validator: self.validator_id.map(|key| ValidatorClaim {
                 key,
                 evm_rpc: self.evm_rpc.clone().unwrap_or_default(),
+                sync_only: false,
             }),
             pex_addrs: self.pex_addrs.clone(),
         }
@@ -1065,7 +1180,12 @@ mod tests {
             ("WS://v/path?q=a@b", "v"),
             ("ws://[::1]:1", "::1"),
             ("ws://[::1]", "::1"),
+            ("ws://[fe80::1%25en0]:1", "fe80::1%25en0"),
+            ("ws://[::1%25eth%30%20]:1", "::1%25eth%30%20"),
             ("ws://:8545", ""),
+            ("ws://a%C3%A9b", "a%C3%A9b"),
+            ("ws://a%25b", "a%25b"),
+            ("ws://v?%zz", "v"),
         ] {
             assert_eq!(check_evm_rpc_url(url).unwrap(), host, "{url}");
         }
@@ -1080,6 +1200,18 @@ mod tests {
             "ws://v:port",
             "ws://[::1",
             "ws://[::1]1",
+            "ws://[]:1",
+            "ws://[v]:1",
+            "ws://bad host:8545",
+            "ws://a%20b",
+            "ws://a\\b",
+            "ws://v:1/\n",
+            "ws://v/%zz",
+            "ws://v#%z",
+            "ws://[::1%25]:1",
+            "ws://[::1%25a b]:1",
+            "ws://[::1%25%C3%A9]:1",
+            "ws://[::1%25eth%0A]:1",
         ] {
             assert!(check_evm_rpc_url(url).is_err(), "{url}");
         }
@@ -1115,7 +1247,7 @@ mod tests {
             v.auth.as_mut().unwrap()
         }
         type Edit = fn(&mut HandshakeMsg);
-        let edits: [(&str, Edit); 16] = [
+        let edits: [(&str, Edit); 17] = [
             ("bad node_auth_sig", |m| m.node_auth_sig = vec![0; 64]),
             ("is not for node", |m| {
                 m.self_addr = Some("mconn://00@h:1".into())
@@ -1152,6 +1284,9 @@ mod tests {
             }),
             ("auth.chain_id: got Some(1)", |m| {
                 auth(m).msg.as_mut().unwrap().chain_id = Some(1)
+            }),
+            ("auth.epoch_index: unexpected Some(0)", |m| {
+                auth(m).msg.as_mut().unwrap().epoch_index = Some(0)
             }),
             ("of another session", |m| {
                 auth(m).msg.as_mut().unwrap().is_server = Some(true)

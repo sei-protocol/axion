@@ -46,25 +46,19 @@ type Roads = mpsc::Receiver<Result<Fetched>>;
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
 async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
-    let (chain_id, epoch) = {
+    let (chain_id, known, road) = {
         let chain = rpc.chain();
-        let epoch = chain.epochs.epoch(chain.next).map(|e| e.index).unwrap_or(0);
-        (chain.network.evm.chain_id, epoch)
+        let chain_id = chain.network.evm.chain_id;
+        (chain_id, chain.epochs.clone(), chain.next)
     };
-    let (mux, run) = match connect(peer, seed, chain_id, epoch).await {
+    let (mux, _run) = match connect(peer, seed, chain_id, &known, road).await {
         Ok(c) => c,
         Err(e) => return Halt::Unreachable(e),
     };
-    let mut dials = JoinSet::new();
-    for other in peers.iter().filter(|p| p.address != peer.address) {
-        let (other, seed) = (other.clone(), *seed);
-        dials.spawn(async move { connect(&other, &seed, chain_id, epoch).await });
-    }
-    let (others, other_runs): (Vec<_>, Vec<_>) =
-        dials.join_all().await.into_iter().flatten().unzip();
+    let (others, _runs) = connect_others(peers, &peer.address, *seed, chain_id, &known, road).await;
     METRICS.peers.store(1 + others.len() as u64, Relaxed);
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
-    let (epochs, from, next, participation) = {
+    let (epochs, mut from, next, participation) = {
         let chain = rpc.chain();
         (
             chain.epochs.clone(),
@@ -87,7 +81,12 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
         })
     });
     let follower = Follower::new(mux.clone(), epochs.clone(), next, participation);
-    let app_qcs = tokio::spawn(read_certificates(mux.clone(), epochs, from, tx));
+    let _app_qcs = Aborting(tokio::spawn(async move {
+        read_certificates(mux, epochs, &mut from, tx, |road, hash, qc| {
+            (road, hash, qc)
+        })
+        .await
+    }));
     let halt = async {
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
@@ -139,9 +138,6 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
         .await
     }
     .await;
-    app_qcs.abort();
-    run.abort();
-    other_runs.iter().for_each(JoinHandle::abort);
     match halt {
         Ok(never) => match never {},
         Err(h) => h,
@@ -220,14 +216,15 @@ async fn restore_applied_sedna(
     Ok(acc)
 }
 
-async fn read_certificates(
+async fn read_certificates<T>(
     mux: Mux,
     epochs: Registry,
-    from: u64,
-    tx: mpsc::Sender<Result<(u64, Hash, AppQc)>>,
+    from: &mut u64,
+    tx: mpsc::Sender<Result<T>>,
+    pack: fn(u64, Hash, AppQc) -> T,
 ) {
     let result = async {
-        let qcs = stream_app_qcs(&mux, from).await?;
+        let qcs = stream_app_qcs(&mux, *from).await?;
         loop {
             let qc = qcs.recv_msg::<AppQc>().await?;
             let road = qc.vote.as_ref().and_then(|v| v.road_index);
@@ -238,8 +235,11 @@ async fn read_certificates(
             let vote = verify_app_qc(&qc, &epoch).map_err(invalid)?;
             let hash = vote.app_hash.unwrap_or_default().try_into();
             let hash: Hash = hash.map_err(|_| invalid("app hash is not 32 bytes"))?;
-            if tx.send(Ok((road, hash, qc))).await.is_err() {
+            if tx.send(Ok(pack(road, hash, qc))).await.is_err() {
                 return Ok::<_, Error>(());
+            }
+            if road == *from {
+                *from = road.saturating_add(1);
             }
         }
     };
@@ -396,20 +396,29 @@ async fn receive_road(roads: &mut Roads) -> Result<Fetched> {
 async fn await_app_qc(rpc: &Rpc<Chain>, rx: &mut Certificates) -> std::result::Result<(), Halt> {
     let checked = rpc.chain().hashes.checked;
     let started = Instant::now();
-    let qc = tokio::time::timeout(STALL, rx.recv()).await;
-    Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
-    let qc = qc.map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
-    let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
-    let mut chain = rpc.chain_mut();
-    chain.receive_qc(road, hash, &qc)?;
-    chain.settle()
+    let deadline = tokio::time::Instant::now() + STALL;
+    loop {
+        let qc = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => return Err(invalid(format!("no AppQC since road {checked}")).into()),
+            qc = rx.recv() => qc,
+        };
+        let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
+        let mut chain = rpc.chain_mut();
+        chain.receive_qc(road, hash, &qc)?;
+        chain.settle()?;
+        if chain.hashes.checked > checked || !chain.awaits_app_qc() {
+            Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
+            return Ok(());
+        }
+    }
 }
 
 /// Check queued certificates before making room for more from the peer.
 /// This runs under the same write lock as apply and never waits for input.
 fn check_available(chain: &mut Chain, rx: &mut Certificates) -> std::result::Result<(), Halt> {
     chain.settle()?;
-    while chain.hashes.signed.len() < QUEUED_APP_QCS {
+    for _ in chain.hashes.signed.len()..QUEUED_APP_QCS {
         match rx.try_recv() {
             Ok(qc) => {
                 let (road, hash, qc) = qc?;
@@ -543,6 +552,27 @@ async fn sedna_loads_unsaved_activation_and_reads_the_index_off_the_runtime() {
         restore_applied_sedna(&rpc, 10).await,
         Err(Halt::Fatal(_))
     ));
+}
+
+#[tokio::test]
+async fn repeated_app_qcs_do_not_extend_the_wait() {
+    let mut chain = crate::tests::chain();
+    chain.next = chain.hashes.checked + KEEP / 2 + 1;
+    let rpc = Rpc::new(chain);
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let repeat = async {
+        loop {
+            tokio::time::sleep(STALL / 3).await;
+            tx.send(Ok((5, [0; 32], AppQc::default()))).await.unwrap();
+        }
+    };
+    tokio::select! {
+        result = await_app_qc(&rpc, &mut rx) => assert!(matches!(result, Err(Halt::Peer(_)))),
+        _ = repeat => unreachable!(),
+    }
+    assert!((STALL..STALL * 2).contains(&start.elapsed()));
 }
 
 #[tokio::test]
@@ -962,13 +992,32 @@ async fn connect(
     peer: &Peer,
     seed: &[u8; 32],
     chain_id: u64,
-    epoch: u64,
-) -> Result<(Mux, JoinHandle<()>)> {
-    if tls::enabled() {
+    epochs: &Registry,
+    road: u64,
+) -> Result<(Mux, Aborting<()>)> {
+    let (mux, run) = if tls::enabled() {
+        let epoch = epochs.epoch(road).map_or(0, |e| e.index);
         connect_tls(peer, seed, chain_id.to_string().as_bytes(), epoch).await
     } else {
-        connect_secret(peer, seed, chain_id).await
+        connect_secret(peer, seed, chain_id, epochs, road).await
+    }?;
+    Ok((mux, Aborting(run)))
+}
+
+async fn connect_others(
+    peers: &[Peer],
+    primary: &str,
+    seed: [u8; 32],
+    chain_id: u64,
+    epochs: &Registry,
+    road: u64,
+) -> (Vec<Mux>, Vec<Aborting<()>>) {
+    let mut dials = JoinSet::new();
+    for other in peers.iter().filter(|p| p.address != primary) {
+        let (other, epochs) = (other.clone(), epochs.clone());
+        dials.spawn(async move { connect(&other, &seed, chain_id, &epochs, road).await });
     }
+    dials.join_all().await.into_iter().flatten().unzip()
 }
 
 #[doc(hidden)]
@@ -1076,16 +1125,24 @@ pub async fn connect_secret(
     peer: &Peer,
     seed: &[u8; 32],
     chain_id: u64,
+    epochs: &impl Epochs,
+    road: u64,
 ) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
-    let mux = Mux::new(client_config());
-    let run = mux.clone();
-    let (conn, _) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        let giga = Giga::dial(chain_id, peer.node_key, Some(peer.validator_key));
+    let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
+        let giga =
+            Giga::dial(chain_id, peer.node_key, Some(peer.validator_key)).with_epochs(epochs, road);
         handshake(tcp::dial(&peer.address).await?, seed, None, &giga).await
     })
     .await
     .map_err(timed_out)??;
+    let config = client_config();
+    let mux = Mux::new(if remote.validator.is_some_and(|v| v.sync_only) {
+        axion_p2p::giga::sync_only(config)
+    } else {
+        config
+    });
+    let run = mux.clone();
     let run = tokio::spawn(async move {
         let _ = run.run(conn.reader, conn.writer).await;
     });
@@ -1120,34 +1177,7 @@ pub async fn follow_peers(
     unreachable!("peers is not empty")
 }
 
-struct AbortOnDrop(Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>);
-
-impl AbortOnDrop {
-    fn new() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Vec::new())))
-    }
-
-    fn push(&self, handle: JoinHandle<()>) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(handle);
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        let mut handles = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for handle in handles.drain(..) {
-            handle.abort();
-        }
-    }
-}
-
-/// Connects to the first reachable peer in `peers` and streams verified
+/// Tries reachable peers in turn on a stall and streams verified
 /// `RoadBlock`s and `AppQc`s starting at `start_road` (`S + 1`) into channels
 /// suitable for [`crate::road_buffer::buffer_during_import`].
 ///
@@ -1168,16 +1198,14 @@ pub fn spawn_road_buffer_streams(
     let (road_tx, road_rx) = mpsc::channel(DECODED_AHEAD);
     let (qc_tx, qc_rx) = mpsc::channel(QUEUED_APP_QCS);
     let task = tokio::spawn(async move {
-        let children = AbortOnDrop::new();
-        let Some(epoch) = epochs.epoch(start_road).map(|e| e.index) else {
+        if epochs.epoch(start_road).is_none() {
             return;
-        };
+        }
         let mut connected = None;
         for peer in &peers {
-            match connect(peer, &seed, chain_id, epoch).await {
+            match connect(peer, &seed, chain_id, &epochs, start_road).await {
                 Ok((mux, run)) => {
-                    children.push(run);
-                    connected = Some((peer.address.clone(), mux));
+                    connected = Some((&peer.address, mux, run));
                     break;
                 }
                 Err(e) => {
@@ -1185,65 +1213,48 @@ pub fn spawn_road_buffer_streams(
                 }
             }
         }
-        let Some((primary_addr, mux)) = connected else {
+        let Some((primary_addr, mux, _run)) = connected else {
             return;
         };
+        let (others, _runs) =
+            connect_others(&peers, primary_addr, seed, chain_id, &epochs, start_road).await;
 
-        let mut dials = JoinSet::new();
-        for other in peers.iter().filter(|p| p.address != primary_addr) {
-            let other = other.clone();
-            let handles = Arc::clone(&children.0);
-            dials.spawn(async move {
-                let (mux, run) = connect(&other, &seed, chain_id, epoch).await?;
-                handles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(run);
-                Ok::<_, std::io::Error>(mux)
-            });
-        }
-        let mut others = Vec::new();
-        while let Some(res) = dials.join_next().await {
-            if let Ok(Ok(other_mux)) = res {
-                others.push(other_mux);
-            }
-        }
-
-        let (raw_qc_tx, mut raw_qc_rx) =
-            mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
-        children.push(tokio::spawn(read_certificates(
-            mux.clone(),
-            epochs.clone(),
-            start_road,
-            raw_qc_tx,
-        )));
-        children.push(tokio::spawn(async move {
-            while let Some(item) = raw_qc_rx.recv().await {
-                let mapped = item.map(|(road, app_hash, qc)| crate::road_buffer::BufferedAppQc {
-                    road,
-                    app_hash,
-                    qc,
-                });
-                if qc_tx.send(mapped).await.is_err() {
-                    break;
-                }
-            }
-        }));
-
-        let follower = Follower::new(mux, epochs, start_road, participation);
-        if let Ok(Ok(follower)) = tokio::time::timeout(DIAL_TIMEOUT, follower).await {
-            let mut follower = follower.with_others(others);
+        let mut next = start_road;
+        let mut next_qc = start_road;
+        let sources: Vec<_> = std::iter::once(mux).chain(others).collect();
+        for (i, mux) in sources.iter().enumerate() {
+            let follower = Follower::new(mux.clone(), epochs.clone(), next, participation);
+            let Ok(Ok(follower)) = tokio::time::timeout(DIAL_TIMEOUT, follower).await else {
+                continue;
+            };
+            let blocks = sources[i + 1..].iter().chain(&sources[..i]);
+            let mut follower = follower.with_others(blocks.cloned().collect());
+            let reading = read_certificates(
+                mux.clone(),
+                epochs.clone(),
+                &mut next_qc,
+                qc_tx.clone(),
+                |road, app_hash, qc| crate::road_buffer::BufferedAppQc { road, app_hash, qc },
+            );
+            tokio::pin!(reading);
+            let mut reading_qcs = true;
             loop {
-                match follower.next().await {
-                    Ok(road) => {
-                        if road_tx.send(Ok(road)).await.is_err() {
-                            break;
-                        }
+                let fetch = tokio::time::timeout(STALL, follower.next());
+                tokio::pin!(fetch);
+                let fetched = loop {
+                    tokio::select! {
+                        _ = road_tx.closed() => return,
+                        _ = &mut reading, if reading_qcs => reading_qcs = false,
+                        result = &mut fetch => break result,
                     }
-                    Err(e) => {
-                        let _ = road_tx.send(Err(e)).await;
-                        break;
-                    }
+                };
+                let Ok(road) = fetched else { break };
+                if let Ok(block) = &road {
+                    next = block.road.index().saturating_add(1);
+                }
+                let failed = road.is_err();
+                if road_tx.send(road).await.is_err() || failed {
+                    return;
                 }
             }
         }

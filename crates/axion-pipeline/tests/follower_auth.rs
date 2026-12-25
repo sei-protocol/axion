@@ -38,7 +38,7 @@ async fn serve_secret(
                 &addr,
                 Validator {
                     seed: &v,
-                    evm_rpc: "",
+                    evm_rpc: "ws://v",
                 },
                 &Giga::accept(CHAIN_ID),
             )
@@ -82,7 +82,7 @@ async fn serve_tls(listener: Arc<TcpListener>, node_seed: [u8; 32], claims: [Opt
                 self_addr: claim.map(|_| addr.as_str()),
                 validator: claim.as_ref().map(|v| Validator {
                     seed: v,
-                    evm_rpc: "",
+                    evm_rpc: "ws://v",
                 }),
                 pex_addrs: &[],
             };
@@ -264,7 +264,7 @@ async fn pq_committee_requires_expected_validator_claim_on_every_plane() {
             self_addr: None,
             validator: Some(Validator {
                 seed: &val_b,
-                evm_rpc: "",
+                evm_rpc: "ws://v",
             }),
             pex_addrs: &[],
         };

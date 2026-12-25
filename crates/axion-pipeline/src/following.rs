@@ -444,10 +444,7 @@ fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
     }
     #[cfg(feature = "bud-proofs")]
     if let Some((bud_recorder, block, keep_from)) = bud_record {
-        let index = block.app_data.height;
-        if let Err(e) = bud_recorder.push(block, keep_from) {
-            tracing::warn!(road = index, error = %e, "recording BUD road failed");
-        }
+        bud_recorder.push(block, keep_from);
     }
     Ok(())
 }
@@ -1091,9 +1088,7 @@ pub fn replay_buffered_roads(
         }
         #[cfg(feature = "bud-proofs")]
         if let Some((bud_recorder, block, keep_from)) = chain.head_bud_record() {
-            if let Err(e) = bud_recorder.push(block, keep_from) {
-                tracing::warn!(road = height, error = %e, "recording replayed BUD road failed");
-            }
+            bud_recorder.push(block, keep_from);
         }
         if let Some(qc) = verified_qc {
             if let Some(s) = &mut chain.state_sync {

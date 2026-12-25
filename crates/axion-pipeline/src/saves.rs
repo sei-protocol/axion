@@ -156,9 +156,8 @@ impl Chain {
             }
             #[cfg(feature = "bud-proofs")]
             if let Some(bud_recorder) = bud_recorder {
-                if let Err(e) = bud_recorder.wait_recorded() {
-                    warn!(error = %e, "waiting for BUD recorder before save failed");
-                } else if let Some(bud_store) = bud_store {
+                bud_recorder.wait_recorded();
+                if let Some(bud_store) = bud_store {
                     if let Err(e) = bud_store.sync() {
                         warn!(error = %e, "syncing bud.redb before save failed");
                     }

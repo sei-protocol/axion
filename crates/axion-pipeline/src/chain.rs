@@ -394,9 +394,9 @@ impl Chain {
         let (Some(recorder), Some(block)) = (&self.bud_recorder, &self.head_bud) else {
             return None;
         };
-        let keep_from = block
-            .app_data
-            .height
+        let keep_from = self
+            .saves
+            .saved
             .saturating_add(1)
             .saturating_sub(self.bud_history);
         Some((recorder.clone(), block.clone(), keep_from))

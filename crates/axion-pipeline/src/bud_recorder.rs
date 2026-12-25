@@ -6,7 +6,6 @@ use std::thread;
 
 use axion_giga::block::BudBlock;
 use axion_storage::bud::BudStore;
-use axion_storage::Result;
 
 /// Blocks waiting beyond which pushing another waits for the writer thread.
 const MAX_WAITING: usize = 256;
@@ -79,7 +78,7 @@ impl BudRecorder {
     }
 
     /// Queues `block` to be written to `bud.redb`, pruning roads `< keep_from`.
-    pub fn push(&self, block: Arc<BudBlock>, keep_from: u64) -> Result<()> {
+    pub fn push(&self, block: Arc<BudBlock>, keep_from: u64) {
         let bytes = block.heap_bytes();
         let mut queue = self.shared.lock();
         while queue.full(bytes) && !queue.stopped {
@@ -90,7 +89,6 @@ impl BudRecorder {
         queue.keep_from = keep_from;
         queue.queued += 1;
         self.shared.changed.notify_all();
-        Ok(())
     }
 
     /// Returns a block that is still queued or being written to `bud.redb`.
@@ -106,13 +104,12 @@ impl BudRecorder {
     }
 
     /// Waits until every block queued so far has been written to `bud.redb`.
-    pub fn wait_recorded(&self) -> Result<()> {
+    pub fn wait_recorded(&self) {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
         while !queue.stopped && queue.recorded < queued {
             queue = self.shared.wait(queue);
         }
-        Ok(())
     }
 }
 
@@ -215,12 +212,21 @@ mod tests {
         let recorder = BudRecorder::spawn(store.clone());
 
         for h in 1..=6 {
-            recorder.push(block(h), h.saturating_sub(2).max(1)).unwrap();
+            recorder.push(block(h), h.saturating_sub(2).max(1));
         }
-        recorder.wait_recorded().unwrap();
+        recorder.wait_recorded();
         drop(recorder);
 
+        assert_eq!(store.first(), Some(4));
         assert_eq!(store.last(), Some(6));
-        assert!(store.load(6).unwrap().is_some());
+        for h in 1..=3 {
+            assert!(
+                store.load(h).unwrap().is_none(),
+                "road {h} should be pruned"
+            );
+        }
+        for h in 4..=6 {
+            assert!(store.load(h).unwrap().is_some(), "road {h} should be kept");
+        }
     }
 }

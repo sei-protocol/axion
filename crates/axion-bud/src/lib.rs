@@ -171,7 +171,10 @@ pub fn hash_data(data: &[u8; APPHASH_DATA_LEN]) -> Hash {
 
 /// Borrowed record of one key a block wrote: its new and previous BUD payloads
 /// (empty when absent), and the height that last wrote the previous payload
-/// (`0` when absent).
+/// (`0` when `previous` is empty).
+///
+/// When `previous` is empty, `not_modified_since` is a sentinel for an absent
+/// entry at `N - 1` and must not be read as "the key was absent earlier".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budlet<'a> {
     pub key: &'a [u8],
@@ -237,7 +240,9 @@ impl Budlet<'_> {
     }
 }
 
-/// Owned record of one key a block wrote.
+/// Owned record of one key a block wrote. See [`Budlet`] for field semantics;
+/// when `previous` is empty, `not_modified_since` must not be read as proving
+/// absence before `N - 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedBudlet {
     pub key: Vec<u8>,
@@ -801,18 +806,21 @@ impl BudStateProof {
     /// Returns the proven BUD payload of `key` at `height`, or `None` if
     /// `height` is not proven by this state proof.
     ///
-    /// When `previous` is empty and `not_modified_since == 0` (the pre-tombstone
-    /// sentinel for an absent prior row), no historical height below
-    /// `block_height` is claimed because a deleted-and-recreated key carries the
-    /// same sentinel.
+    /// For a proof of block `N`:
+    /// - at `N`, returns `Some(&value)`;
+    /// - when `previous` is non-empty, returns `Some(&previous)` for every
+    ///   height in `[not_modified_since, N - 1]`;
+    /// - when `previous` is empty, proves only absence at `N - 1` (`Some(&[])`)
+    ///   and makes no claim about any block before `N - 1` (`None`);
+    ///   `not_modified_since` must not be read as "the key was absent earlier".
     pub fn value_at(&self, height: u64) -> Option<&[u8]> {
-        if height == self.app_hash_data.height {
+        let block_height = self.app_hash_data.height;
+        if height == block_height {
             Some(&self.bud_proof.budlet.value)
-        } else if (!self.bud_proof.budlet.previous.is_empty()
-            || self.bud_proof.budlet.not_modified_since > 0)
-            && height >= self.bud_proof.budlet.not_modified_since
-            && height < self.app_hash_data.height
-        {
+        } else if self.bud_proof.budlet.previous.is_empty() {
+            (block_height > 0 && height == block_height - 1)
+                .then_some(&self.bud_proof.budlet.previous[..])
+        } else if height >= self.bud_proof.budlet.not_modified_since && height < block_height {
             Some(&self.bud_proof.budlet.previous)
         } else {
             None
@@ -976,10 +984,31 @@ mod tests {
         };
         let sp = BudStateProof::new(ah, proof).unwrap();
         assert_eq!(sp.value_at(10), Some(&[0, 0x99][..]));
-        assert_eq!(sp.value_at(9), None);
+        assert_eq!(sp.value_at(9), Some(&[][..]));
+        assert_eq!(sp.value_at(8), None);
         assert_eq!(sp.value_at(5), None);
         assert_eq!(sp.value_at(1), None);
         assert_eq!(sp.value_at(0), None);
+
+        // Even with a positive not_modified_since, an empty previous proves only N - 1.
+        let b_pos = [Budlet {
+            key: b"recreated",
+            value: &[0, 0x99],
+            previous: &[],
+            not_modified_since: 3,
+        }];
+        let tree_pos = BudTree::from_budlets(&b_pos).unwrap();
+        let proof_pos = tree_pos.prove(&b_pos, b"recreated").unwrap().unwrap();
+        let ah_pos = AppHashData {
+            bud_hash: tree_pos.bud_hash(),
+            ..ah
+        };
+        let sp_pos = BudStateProof::new(ah_pos, proof_pos).unwrap();
+        assert_eq!(sp_pos.value_at(10), Some(&[0, 0x99][..]));
+        assert_eq!(sp_pos.value_at(9), Some(&[][..]));
+        for h in 0..=8 {
+            assert_eq!(sp_pos.value_at(h), None, "height {h} must not be claimed");
+        }
     }
 
     #[test]

@@ -1,11 +1,10 @@
 //! Trust anchors and state-sync proof verification (chapter 04 §4.4).
 
-use axion_giga::apphash::Hash;
+use axion_giga::apphash::{hash_data, Hash, DATA_LEN};
 use axion_giga::epochs;
-use axion_p2p::autobahn::StateSyncProof;
+use axion_p2p::autobahn::{hash as msg_proto_hash, StateSyncProof};
 use axion_p2p::verify::{
-    verify_app_qc, verify_commit_qc, verify_state_sync_proof, Committee, Epoch as P2pEpoch,
-    Member as P2pMember,
+    verify_app_qc, verify_commit_qc, Committee, Epoch as P2pEpoch, Member as P2pMember,
 };
 
 use crate::{Error, Step, MAX_ANCHOR_AGE};
@@ -153,41 +152,56 @@ pub fn verify_proof(
         .map_err(|e| Error::new(Step::P3, format!("app_qc verification failed: {e}")))?;
 
     // P4. Commit QC header names road S and epoch E.
-    let full_commit_qc = proof
-        .commit_qc
+    let commit_qc = proof
+        .commit_qc_v2
         .as_ref()
-        .ok_or_else(|| Error::new(Step::P4, "missing commit_qc"))?;
-    let commit_qc = full_commit_qc
-        .qc
-        .as_ref()
-        .ok_or_else(|| Error::new(Step::P4, "missing commit_qc.qc"))?;
+        .ok_or_else(|| Error::new(Step::P4, "missing commit_qc_v2"))?;
     let commit_header = commit_qc
         .vote
         .as_ref()
         .and_then(|v| v.header.as_ref())
-        .ok_or_else(|| Error::new(Step::P4, "missing commit_qc header"))?;
+        .ok_or_else(|| Error::new(Step::P4, "missing commit_qc_v2 header"))?;
     if commit_header.index != Some(road) || commit_header.epoch_index != Some(epoch.index) {
         return Err(Error::new(
             Step::P4,
             format!(
-                "commit_qc header road {:?} / epoch {:?} != ({road}, {})",
+                "commit_qc_v2 header road {:?} / epoch {:?} != ({road}, {})",
                 commit_header.index, commit_header.epoch_index, epoch.index
             ),
         ));
     }
 
     // P5. Quorum of E's committee signs CommitQC.
-    verify_commit_qc(commit_qc, &p2p_epoch)
-        .map_err(|e| Error::new(Step::P5, format!("commit_qc verification failed: {e}")))?;
+    let verified_header = verify_commit_qc(commit_qc, &p2p_epoch)
+        .map_err(|e| Error::new(Step::P5, format!("commit_qc_v2 verification failed: {e}")))?;
 
-    // P6. Full state-sync proof (headers + lane blocks) satisfies chapter 02 §2.7.
-    let (verified_road, verified_app_hash) = verify_state_sync_proof(proof, &p2p_epoch)
-        .map_err(|e| Error::new(Step::P6, format!("state sync proof failed: {e}")))?;
+    // P6. app_hash_data is present, is a 177-byte version 2 record of road S,
+    // and SHA-256("sei-apphash" || app_hash_data) equals app_hash.
+    let data = proof
+        .app_hash_data
+        .as_deref()
+        .ok_or_else(|| Error::new(Step::P6, "missing app_hash_data"))?;
+    let arr: &[u8; DATA_LEN] = data
+        .try_into()
+        .map_err(|_| Error::new(Step::P6, "app_hash_data must be 177 bytes"))?;
+    let height = u64::from_be_bytes(arr[9..17].try_into().expect("8 bytes"));
+    if arr[0] != 2 || height != road {
+        return Err(Error::new(
+            Step::P6,
+            "app_hash_data must have version 2 and block height S",
+        ));
+    }
+    if hash_data(arr) != app_hash {
+        return Err(Error::new(
+            Step::P6,
+            "app_hash_data does not hash to app_qc.vote.app_hash",
+        ));
+    }
 
     Ok(VerifiedProof {
         epoch_index: epoch.index,
-        app_hash: verified_app_hash,
-        header_hash: verified_road.hash,
+        app_hash,
+        header_hash: msg_proto_hash(&verified_header),
     })
 }
 
@@ -230,6 +244,143 @@ mod tests {
                 .unwrap_err()
                 .step,
             Step::AnchorTooOld
+        );
+    }
+
+    #[test]
+    fn p6_app_hash_data_checks() {
+        use axion_giga::apphash::AppHashData;
+        use axion_giga::epochs::{Epoch as RegEpoch, Member as RegMember};
+        use axion_p2p::autobahn::{
+            msg_hash, AppProposal, AppQc, CommitQc, CommitVote, MsgKind, PublicKey,
+            RoadBlockHeader, Signature, Timestamp,
+        };
+
+        let seed = [5u8; 32];
+        let pk = axion_p2p::ed25519::public(&seed);
+        let params = axion_giga::epochs::ConsensusParams::default();
+        let registry = vec![RegEpoch {
+            index: 0,
+            first_road: 1,
+            next_road: 1 + params.epoch_length,
+            members: vec![RegMember {
+                key: pk,
+                joined: 0,
+                weight: 1,
+            }],
+            params,
+        }];
+        let road = 42u64;
+        let header = RoadBlockHeader {
+            index: Some(road),
+            epoch_index: Some(0),
+            lane_ranges: Vec::new(),
+            timestamp: Some(Timestamp {
+                seconds: Some(1_700_000_000),
+                nanos: Some(0),
+            }),
+            parent_hash: Some(vec![0u8; 32]),
+        };
+        let app_data = AppHashData {
+            chain_id: 1328,
+            height: road,
+            block_hash: msg_proto_hash(&header),
+            state_hash: [0x11; 32],
+            previous: [0x22; 32],
+            receipt_hash: [0x33; 32],
+            bud_hash: [0x44; 32],
+        };
+        let app_hash = app_data.hash();
+        let commit_vote = CommitVote {
+            header: Some(header),
+            view_number: Some(1),
+        };
+        let app_vote = AppProposal {
+            road_index: Some(road),
+            epoch_index: Some(0),
+            app_hash: Some(app_hash.to_vec()),
+        };
+        let pub_key = Some(PublicKey {
+            ed25519: Some(pk.to_vec()),
+        });
+        let base = StateSyncProof {
+            app_qc: Some(AppQc {
+                vote: Some(app_vote.clone()),
+                sigs: vec![Signature {
+                    key: pub_key.clone(),
+                    sig: Some(
+                        axion_p2p::ed25519::sign(
+                            &seed,
+                            Some(axion_p2p::verify::TAG),
+                            &msg_hash(MsgKind::AppVote, &app_vote),
+                        )
+                        .to_vec(),
+                    ),
+                }],
+            }),
+            app_hash_data: Some(app_data.encode().to_vec()),
+            commit_qc_v2: Some(CommitQc {
+                vote: Some(commit_vote.clone()),
+                sigs: vec![Signature {
+                    key: pub_key,
+                    sig: Some(
+                        axion_p2p::ed25519::sign(
+                            &seed,
+                            Some(axion_p2p::verify::TAG),
+                            &msg_hash(MsgKind::CommitVote, &commit_vote),
+                        )
+                        .to_vec(),
+                    ),
+                }],
+            }),
+        };
+
+        verify_proof(&base, &registry, road, Some(app_hash)).unwrap();
+
+        let mut absent = base.clone();
+        absent.app_hash_data = None;
+        assert_eq!(
+            verify_proof(&absent, &registry, road, None)
+                .unwrap_err()
+                .step,
+            Step::P6
+        );
+
+        let mut empty = base.clone();
+        empty.app_hash_data = Some(Vec::new());
+        assert_eq!(
+            verify_proof(&empty, &registry, road, None)
+                .unwrap_err()
+                .step,
+            Step::P6
+        );
+
+        let mut bad_ver = base.clone();
+        bad_ver.app_hash_data.as_mut().unwrap()[0] = 1;
+        assert_eq!(
+            verify_proof(&bad_ver, &registry, road, None)
+                .unwrap_err()
+                .step,
+            Step::P6
+        );
+
+        let mut bad_height = base.clone();
+        bad_height.app_hash_data.as_mut().unwrap()[9..17]
+            .copy_from_slice(&(road + 1).to_be_bytes());
+        assert_eq!(
+            verify_proof(&bad_height, &registry, road, None)
+                .unwrap_err()
+                .step,
+            Step::P6
+        );
+
+        let mut bad_hash = base.clone();
+        bad_hash.app_hash_data.as_mut().unwrap()[176] ^= 1;
+        assert_eq!(
+            verify_proof(&bad_hash, &registry, road, None)
+                .unwrap_err()
+                .step,
+            Step::P6
         );
     }
 }

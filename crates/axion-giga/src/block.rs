@@ -388,6 +388,13 @@ pub struct Seal {
     cursor: Pending,
 }
 
+impl Seal {
+    /// The 177-byte `AppHashData` record sealed for this road.
+    pub fn app_data(&self) -> AppHashData {
+        self.app_data
+    }
+}
+
 /// Executes `block` on `state` without changing it, for [`commit`] to apply.
 pub fn plan(
     engine: &dyn Engine,

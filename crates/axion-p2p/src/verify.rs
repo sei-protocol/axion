@@ -17,6 +17,7 @@ use crate::hot;
 
 use axion_types::MAX_VALIDATORS;
 pub use axion_types::{LaneLimits, MAX_TXS_PER_LANE_BLOCK as MAX_TXS};
+use sha2::{Digest, Sha256};
 
 pub const TAG: &[u8] = b"sei_giga_autobahn";
 /// The wire byte limit is independent of the producer's epoch transaction cap.
@@ -477,24 +478,33 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
 }
 
 /// Verifies a state sync proof and returns its road and the app hash the
-/// AppQC certifies after it.
+/// AppQC certifies after it (chapter 02 §2.7, chapter 04 §4.4 P1..P6).
 pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, Hash)> {
-    let road = verify_full_commit_qc(req(p.commit_qc.as_ref(), "commit_qc")?, ep)?;
-    if p.lane_blocks.len() != road.header_hashes.len() {
-        bail!(
-            "{} lane blocks for {} headers",
-            p.lane_blocks.len(),
-            road.header_hashes.len()
-        );
-    }
-    for (b, want) in p.lane_blocks.iter().zip(&road.header_hashes) {
-        verify_block(b, want)?;
-    }
+    let header = verify_commit_qc(req(p.commit_qc_v2.as_ref(), "commit_qc_v2")?, ep)?;
     let app = verify_app_qc(req(p.app_qc.as_ref(), "app_qc")?, ep)?;
-    if app.road_index != Some(road.index()) {
+    if app.road_index != header.index {
         bail!("AppQC of another road");
     }
     let app_hash = bytes::<32>(&app.app_hash, "app_hash")?;
+    let data = req(p.app_hash_data.as_deref(), "app_hash_data")?;
+    if data.len() != 177 || data[0] != 2 {
+        bail!("app_hash_data must be a 177-byte version 2 record");
+    }
+    let height = u64::from_be_bytes(data[9..17].try_into().expect("8 bytes"));
+    if Some(height) != header.index {
+        bail!("app_hash_data block height does not match road");
+    }
+    let mut h = Sha256::new();
+    h.update(b"sei-apphash");
+    h.update(data);
+    if <[u8; 32]>::from(h.finalize()) != app_hash {
+        bail!("app_hash_data does not match app_qc.vote.app_hash");
+    }
+    let road = Road {
+        hash: hash(&header),
+        header,
+        header_hashes: Vec::new(),
+    };
     Ok((road, app_hash))
 }
 
@@ -1324,24 +1334,89 @@ pub(crate) mod tests {
 
     #[test]
     fn verifies_state_sync_proofs() {
-        let proof = |g: Golden| StateSyncProof {
-            commit_qc: Some(g.fqc),
-            lane_blocks: g.blocks,
-            app_qc: Some(g.app_qc),
+        use crate::autobahn::{CommitVote, RoadBlockHeader, Timestamp};
+        let seed = [9u8; 32];
+        let pk = ed25519::public(&seed);
+        let epoch = Epoch {
+            index: 3,
+            first_road: 100,
+            next_road: 200,
+            committee: Committee::new(vec![Member {
+                key: pk,
+                joined: 0,
+                weight: 1,
+            }])
+            .unwrap(),
         };
-        let g = golden();
-        let (epoch, want) = (g.epoch.clone(), g.app_qc.vote.clone().unwrap().app_hash);
-        let (road, app_hash) = verify_state_sync_proof(&proof(g), &epoch).unwrap();
-        assert_eq!((road.index(), Some(app_hash.to_vec())), (150, want));
+        let mut data = [0u8; 177];
+        data[0] = 2;
+        data[9..17].copy_from_slice(&150u64.to_be_bytes());
+        let mut h = Sha256::new();
+        h.update(b"sei-apphash");
+        h.update(data);
+        let want: [u8; 32] = h.finalize().into();
 
-        let tampers: [fn(&mut StateSyncProof); 4] = [
-            |p| drop(p.lane_blocks.pop()),
-            |p| p.lane_blocks[0].payload.as_mut().unwrap().txs.push(vec![1]),
-            |p| p.app_qc.as_mut().unwrap().vote.as_mut().unwrap().road_index = Some(151),
+        let header = RoadBlockHeader {
+            index: Some(150),
+            epoch_index: Some(3),
+            lane_ranges: Vec::new(),
+            timestamp: Some(Timestamp {
+                seconds: Some(1_700_000_000),
+                nanos: Some(0),
+            }),
+            parent_hash: Some(vec![0u8; 32]),
+        };
+        let commit_vote = CommitVote {
+            header: Some(header),
+            view_number: Some(1),
+        };
+        let commit_sig = ed25519::sign(
+            &seed,
+            Some(TAG),
+            &msg_hash(MsgKind::CommitVote, &commit_vote),
+        );
+        let app_vote = AppProposal {
+            road_index: Some(150),
+            epoch_index: Some(3),
+            app_hash: Some(want.to_vec()),
+        };
+        let app_sig = ed25519::sign(&seed, Some(TAG), &msg_hash(MsgKind::AppVote, &app_vote));
+        let pub_key = Some(PublicKey {
+            ed25519: Some(pk.to_vec()),
+        });
+        let base = StateSyncProof {
+            app_qc: Some(AppQc {
+                vote: Some(app_vote),
+                sigs: vec![Signature {
+                    key: pub_key.clone(),
+                    sig: Some(app_sig.to_vec()),
+                }],
+            }),
+            app_hash_data: Some(data.to_vec()),
+            commit_qc_v2: Some(CommitQc {
+                vote: Some(commit_vote),
+                sigs: vec![Signature {
+                    key: pub_key,
+                    sig: Some(commit_sig.to_vec()),
+                }],
+            }),
+        };
+
+        let (road, app_hash) = verify_state_sync_proof(&base, &epoch).unwrap();
+        assert_eq!((road.index(), app_hash), (150, want));
+
+        let tampers: [fn(&mut StateSyncProof); 8] = [
+            |p| p.commit_qc_v2 = None,
             |p| p.app_qc = None,
+            |p| p.app_qc.as_mut().unwrap().vote.as_mut().unwrap().road_index = Some(151),
+            |p| p.app_hash_data = None,
+            |p| p.app_hash_data = Some(Vec::new()),
+            |p| p.app_hash_data.as_mut().unwrap()[0] = 1,
+            |p| p.app_hash_data.as_mut().unwrap()[9..17].copy_from_slice(&151u64.to_be_bytes()),
+            |p| p.app_hash_data.as_mut().unwrap()[176] ^= 1,
         ];
         for tamper in tampers {
-            let mut p = proof(golden());
+            let mut p = base.clone();
             tamper(&mut p);
             assert!(verify_state_sync_proof(&p, &epoch).is_err());
         }

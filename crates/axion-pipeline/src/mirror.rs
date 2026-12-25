@@ -637,8 +637,8 @@ mod tests {
     use axion_giga::epochs::EpochParams;
     use axion_lthash::LtHash;
     use axion_p2p::autobahn::{
-        msg_hash, AppProposal, AppQc, CommitVote, FullCommitQc, MsgKind, PublicKey,
-        RoadBlockHeader, Signature, Timestamp,
+        msg_hash, AppProposal, AppQc, CommitVote, MsgKind, PublicKey, RoadBlockHeader, Signature,
+        Timestamp,
     };
     use axion_state_layout::flat::Database;
     use axion_state_sync::AnchorSource;
@@ -799,22 +799,19 @@ mod tests {
             ed25519: Some(pk.to_vec()),
         });
         let proof = StateSyncProof {
-            commit_qc: Some(FullCommitQc {
-                qc: Some(axion_p2p::autobahn::CommitQc {
-                    vote: Some(commit_vote),
-                    sigs: vec![Signature {
-                        key: pub_key.clone(),
-                        sig: Some(commit_sig),
-                    }],
-                }),
-                headers: Vec::new(),
-            }),
-            lane_blocks: Vec::new(),
             app_qc: Some(AppQc {
                 vote: Some(app_vote),
                 sigs: vec![Signature {
-                    key: pub_key,
+                    key: pub_key.clone(),
                     sig: Some(app_sig),
+                }],
+            }),
+            app_hash_data: Some(app_data.encode().to_vec()),
+            commit_qc_v2: Some(axion_p2p::autobahn::CommitQc {
+                vote: Some(commit_vote),
+                sigs: vec![Signature {
+                    key: pub_key,
+                    sig: Some(commit_sig),
                 }],
             }),
         };

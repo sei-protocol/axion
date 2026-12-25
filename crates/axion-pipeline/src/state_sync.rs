@@ -549,14 +549,15 @@ impl Producer {
 
     pub fn executed(&mut self, road: u64, app_data: AppHashData) {
         if self.wants(road) {
-            self.pending.entry(road).or_default().app_data = Some(app_data);
+            let entry = self.pending.entry(road).or_default();
+            entry.proof.app_hash_data = Some(app_data.encode().to_vec());
+            entry.app_data = Some(app_data);
         }
     }
 
-    pub fn verified(&mut self, road: u64, qc: FullCommitQc, blocks: Vec<Block>) {
+    pub fn verified(&mut self, road: u64, qc: FullCommitQc, _blocks: Vec<Block>) {
         if self.wants(road) {
-            let proof = &mut self.pending.entry(road).or_default().proof;
-            (proof.commit_qc, proof.lane_blocks) = (Some(qc), blocks);
+            self.pending.entry(road).or_default().proof.commit_qc_v2 = qc.qc;
         }
     }
 
@@ -577,7 +578,8 @@ impl Producer {
         self.pending.retain(|&road, p| {
             let kept = road > checked
                 || (p.app_data.is_some()
-                    && p.proof.commit_qc.is_some()
+                    && p.proof.app_hash_data.is_some()
+                    && p.proof.commit_qc_v2.is_some()
                     && p.proof.app_qc.is_some());
             if !kept {
                 tracing::warn!(
@@ -798,8 +800,8 @@ mod tests {
 
     fn signed_fixture(dir: &Path) -> (PathBuf, AppHashData, StateSyncProof, Vec<Epoch>, u64, u64) {
         use axion_p2p::autobahn::{
-            msg_hash, AppProposal, CommitVote, FullCommitQc, MsgKind, PublicKey, RoadBlockHeader,
-            Signature, Timestamp,
+            msg_hash, AppProposal, CommitVote, MsgKind, PublicKey, RoadBlockHeader, Signature,
+            Timestamp,
         };
 
         let seed = [7u8; 32];
@@ -889,22 +891,19 @@ mod tests {
             ed25519: Some(pk.to_vec()),
         });
         let proof = StateSyncProof {
-            commit_qc: Some(FullCommitQc {
-                qc: Some(axion_p2p::autobahn::CommitQc {
-                    vote: Some(commit_vote),
-                    sigs: vec![Signature {
-                        key: pub_key.clone(),
-                        sig: Some(commit_sig),
-                    }],
-                }),
-                headers: Vec::new(),
-            }),
-            lane_blocks: Vec::new(),
             app_qc: Some(AppQc {
                 vote: Some(app_vote),
                 sigs: vec![Signature {
-                    key: pub_key,
+                    key: pub_key.clone(),
                     sig: Some(app_sig),
+                }],
+            }),
+            app_hash_data: Some(app_data.encode().to_vec()),
+            commit_qc_v2: Some(axion_p2p::autobahn::CommitQc {
+                vote: Some(commit_vote),
+                sigs: vec![Signature {
+                    key: pub_key,
+                    sig: Some(commit_sig),
                 }],
             }),
         };
@@ -1180,7 +1179,14 @@ mod tests {
         let rows: Arc<dyn axion_executor::Rows> = state.base().unwrap().clone();
 
         producer.executed(150, app_data);
-        producer.verified(150, proof.commit_qc.unwrap(), proof.lane_blocks);
+        producer.verified(
+            150,
+            FullCommitQc {
+                qc: proof.commit_qc_v2,
+                headers: Vec::new(),
+            },
+            Vec::new(),
+        );
         producer.signed(150, proof.app_qc.as_ref().unwrap());
         producer.saved(150, &rows);
         producer.poll(150);
@@ -1323,6 +1329,7 @@ mod tests {
         let qc = proof.app_qc.as_mut().unwrap();
         qc.vote = Some(app_vote);
         qc.sigs[0].sig = Some(app_sig);
+        proof.app_hash_data = Some(app_data.encode().to_vec());
 
         let counting = CountingRows {
             inner: MemRows(all_rows),

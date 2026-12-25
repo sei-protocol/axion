@@ -1222,9 +1222,11 @@ fn consensus_msg(v: &Value) -> Built<ab::ConsensusMsg> {
 
 fn state_sync_proof(v: &Value) -> Built<ab::StateSyncProof> {
     Ok(ab::StateSyncProof {
-        commit_qc: opt(v, "commit_qc", full_commit_qc)?,
         app_qc: opt(v, "app_qc", app_qc)?,
-        lane_blocks: many(v, "blocks", lane_block)?,
+        app_hash_data: opt(v, "app_hash_data", |s| {
+            hex::decode(s.as_str().ok_or("app_hash_data")?).map_err(|e| e.to_string())
+        })?,
+        commit_qc_v2: opt(v, "commit_qc_v2", commit_qc)?,
     })
 }
 

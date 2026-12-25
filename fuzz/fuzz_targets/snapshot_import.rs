@@ -25,21 +25,12 @@ impl Epochs for Fixed {
 fn epochs() -> &'static Fixed {
     static EPOCHS: OnceLock<Fixed> = OnceLock::new();
     EPOCHS.get_or_init(|| {
-        let value: serde_json::Value =
-            serde_json::from_str(include_str!("../../crates/axion-p2p/testdata/autobahn_golden.json"))
-                .unwrap();
-        let members = value["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|member| Member {
-                key: hex::decode(member["key"].as_str().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-                joined: member["joined"].as_u64().unwrap(),
-                weight: member["weight"].as_u64().unwrap(),
-            });
+        let seeds: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let members = seeds.iter().map(|seed| Member {
+            key: axion_p2p::ed25519::public(seed),
+            joined: 0,
+            weight: 1,
+        });
         Fixed(Epoch {
             index: 3,
             first_road: 100,

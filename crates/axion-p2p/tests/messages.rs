@@ -164,9 +164,9 @@ fn fields(message: &str, bytes: &[u8]) -> Option<Value> {
         "autobahn.StateSyncProof" => {
             let p: ab::StateSyncProof = de(bytes);
             json!({
-                "commit_qc": each(&p.commit_qc, full_commit_qc),
-                "blocks": p.lane_blocks.iter().map(block).collect::<Vec<_>>(),
                 "app_qc": each(&p.app_qc, app_qc),
+                "app_hash_data": p.app_hash_data.as_deref().map(hex::encode),
+                "commit_qc_v2": each(&p.commit_qc_v2, commit_qc),
             })
         }
         "autobahn.LaneBlockPos" => pos(&de(bytes)),
@@ -258,9 +258,13 @@ fn app_qc(q: &ab::AppQc) -> Value {
     json!({"vote": each(&q.vote, app)})
 }
 
+fn commit_qc(c: &ab::CommitQc) -> Value {
+    json!({"vote_v2": each(&c.vote, |v| json!({"header": each(&v.header, road)}))})
+}
+
 fn full_commit_qc(q: &ab::FullCommitQc) -> Value {
     json!({
-        "qc": each(&q.qc, |c| json!({"vote_v2": each(&c.vote, |v| json!({"header": each(&v.header, road)}))})),
+        "qc": each(&q.qc, commit_qc),
         "headers_v2": q.headers.iter().map(header).collect::<Vec<_>>(),
     })
 }

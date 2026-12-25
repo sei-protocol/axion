@@ -315,7 +315,7 @@ Common flags:
 | `--role validator\|rpc\|archive` | none | Enforces role invariants and sets default history retention (omitting skips role checks). |
 | `--history ROADS\|all\|none` | 4,320,000 roads (1,024 for `validator`, `all` for `archive`) | Block history retention (`all`, `none`, or positive road count). |
 | `--store redb\|changelog` | `redb` | State storage backend. |
-| `--snapshots-dir DIR`, `--state-sync-dir DIR`, `--snapshot-every N` | off | Periodic full or chapter 04 state-sync snapshot production. |
+| `--state-sync-dir DIR`, `--snapshot-every N` | off | Chapter 04 state-sync snapshot production. |
 | `--receipts-mib N` | 256 | Memory budget for cached `eth_getBlockReceipts` answers. |
 | `--max-simulations N` | `runtime.cpus` | Concurrent `eth_call` / `eth_estimateGas` simulations. |
 | `--min-free-gib N` | 10 | Warns at startup when `--data` has less free space (`0` disables). |
@@ -326,7 +326,7 @@ Validator flags (for `--role validator`): `--validator-key`, `--validator-listen
 
 With `--features pq`, the optional [validator hot key settings](pq-operations.md#choose-the-validators-signing-keys) in `[validator.hot_keys]` map scheme names to local PKCS#8 PEM paths. Public certificates remain in `[pq.hot_certs]` or `[pq].hot_certs_dir`.
 
-Both snapshot formats select multiples of `--snapshot-every` and skip the
+State-sync snapshots select multiples of `--snapshot-every` and skip the
 last road of each registered epoch. Check the interval when changing the
 epoch length. For example, if two-road epochs start at road 7, an interval
 of two selects only closing roads and produces no new snapshots while

@@ -66,6 +66,7 @@ mod persistence;
 mod road_pipeline;
 mod rpc;
 mod saving;
+mod snapshots;
 mod startup;
 mod upgrades;
 mod validator_following;

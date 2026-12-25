@@ -675,6 +675,14 @@ impl ConfigFile {
         cfg.storage.store = parse_typed(&lookup, "AXION_STORE")?;
         cfg.storage.history = parse_typed(&lookup, "AXION_HISTORY")?;
         cfg.storage.min_free_gib = parse_typed(&lookup, "AXION_MIN_FREE_GIB")?;
+        if get("AXION_SNAPSHOTS_DIR").is_some() {
+            return Err(ConfigError::Env {
+                name: "AXION_SNAPSHOTS_DIR",
+                message:
+                    "removed along with legacy .tar.zst snapshots; use AXION_STATE_SYNC_DIR instead"
+                        .into(),
+            });
+        }
         cfg.storage.state_sync_dir = get("AXION_STATE_SYNC_DIR").map(PathBuf::from);
         cfg.storage.snapshot_every = parse_typed(&lookup, "AXION_SNAPSHOT_EVERY")?;
         cfg.storage.state_sync_mirrors = get("AXION_STATE_SYNC_MIRRORS").map(|v| {
@@ -1682,5 +1690,16 @@ slh_sign_threads = 0
         ] {
             assert!(base(bad).is_err(), "expected validation failure for:\n{bad}");
         }
+    }
+
+    #[test]
+    fn rejects_retired_snapshots_dir_env_var() {
+        let err = ConfigFile::from_env_lookup(|k| {
+            (k == "AXION_SNAPSHOTS_DIR").then(|| "/tmp/legacy".to_owned())
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("AXION_SNAPSHOTS_DIR"), "{msg}");
+        assert!(msg.contains("AXION_STATE_SYNC_DIR"), "{msg}");
     }
 }

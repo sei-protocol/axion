@@ -2,7 +2,7 @@
 
 This describes the feature-gated implementation of [Sedna](https://arxiv.org/abs/2512.17045v2). An absent `sedna_height` keeps it off. A configured network requires a Sedna build and an inactive SIP-5 registry. Activation, the wire format and checkpoint layout must agree across validators. V4 changes bundle admission and pricing. The wire format and symbol rows stay the same, but the genesis and local store fingerprints change on Sedna-enabled networks. Use a fresh V4 test chain with the same build on all validators. Earlier experimental checkpoints are incompatible. Networks without a configured activation height retain their existing fingerprints.
 
-The current external Chapter 07 fixtures describe V3. Axion checks that the V3 activation marker fails restoration. The V4 fixtures in `crates/axion-conformance/tests/sedna/v4.json` cover the current marker, its lattice contribution, proportional caps and fee boundaries.
+The pinned Chapter 03 and 07 fixtures describe V3. Axion checks that the V3 activation marker fails restoration. The V4 fixtures in `crates/axion-conformance/tests/sedna/v4.json` supply the new hash for the Chapter 03 Sedna genesis input and cover the current marker, its lattice contribution, proportional caps and fee boundaries.
 
 ## Submission and payment
 

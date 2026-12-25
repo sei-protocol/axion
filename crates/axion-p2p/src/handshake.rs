@@ -89,7 +89,7 @@ pub struct Giga {
     role: Role,
     expected_node_key: Option<[u8; 32]>,
     expected_validator: Option<[u8; 32]>,
-    /// The epochs a validator claim may name, from the current one on.
+    /// Known committees from the current epoch on.
     epochs: Vec<Epoch>,
 }
 
@@ -133,14 +133,19 @@ impl Giga {
         self.epochs.iter().rev().find(member).map(|e| e.index)
     }
 
-    /// Checks the epoch `validator` claims to be a member in, and returns the
-    /// one whose scheme signs. Only a post-quantum committee's claim names one.
-    fn check_epoch(&self, claimed: Option<u64>, validator: &[u8; 32]) -> Result<u64> {
+    /// A future committee is unknown, but its signing scheme is not.
+    fn sync_only(&self, claimed: Option<u64>, validator: &[u8; 32]) -> Result<bool> {
         let index = match (hot::enabled(), claimed) {
             (true, Some(index)) => index,
-            (false, None) => return Ok(0),
+            (false, None) => return Ok(false),
             _ => return Err(invalid(format!("auth.epoch_index: unexpected {claimed:?}"))),
         };
+        if self.epochs.last().is_some_and(|e| index > e.index) {
+            if self.role == Role::Client && self.expected_validator.is_none() {
+                return Err(invalid("future epoch requires an expected validator"));
+            }
+            return Ok(true);
+        }
         let epoch = self.epochs.iter().find(|e| e.index == index);
         let epoch = epoch.ok_or_else(|| {
             invalid(format!(
@@ -152,7 +157,7 @@ impl Giga {
                 "auth.epoch_index: validator is not a member of epoch {index}"
             )));
         }
-        Ok(index)
+        Ok(false)
     }
 
     fn claim(&self, challenge: &Challenge, signer: Role, epoch_index: Option<u64>) -> ChallengeMsg {
@@ -184,11 +189,14 @@ pub struct Peer {
     pub pex_addrs: Vec<String>,
 }
 
-/// A committee member's signed claim of its validator key and EVM RPC URL.
+/// A signed validator claim and the advertised EVM RPC URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatorClaim {
     pub key: [u8; 32],
     pub evm_rpc: String,
+    /// The signer named an epoch beyond our registry. Only a new handshake
+    /// can establish membership, even if this key is also a current member.
+    pub sync_only: bool,
 }
 
 /// The node ID of an ed25519 node key: hex of the first 20 bytes of its SHA-256.
@@ -528,13 +536,18 @@ fn verify_claim(challenge: &Challenge, giga: &Giga, v: ValidatorMsg) -> Result<V
         .sig
         .ok_or_else(|| invalid("validator claim without a signature"))?;
     let key = key(sig.key.and_then(|k| k.ed25519), "validator key")?;
-    let epoch = giga.check_epoch(msg.epoch_index, &key)?;
+    let sync_only = giga.sync_only(msg.epoch_index, &key)?;
+    let epoch = msg.epoch_index.unwrap_or_default();
     let hash = msg_hash(MsgKind::Challenge, &msg);
     let sig = sig.sig.unwrap_or_default();
     if !hot::verify_tagged(epoch, &key, claim_tag(), &hash, &sig) {
         return Err(invalid("bad validator claim signature"));
     }
-    Ok(ValidatorClaim { key, evm_rpc })
+    Ok(ValidatorClaim {
+        key,
+        evm_rpc,
+        sync_only,
+    })
 }
 
 /// Endpoint role in a SIP-9 TLS session-proof handshake.
@@ -598,6 +611,7 @@ impl Sip9Peer {
             validator: self.validator_id.map(|key| ValidatorClaim {
                 key,
                 evm_rpc: self.evm_rpc.clone().unwrap_or_default(),
+                sync_only: false,
             }),
             pex_addrs: self.pex_addrs.clone(),
         }

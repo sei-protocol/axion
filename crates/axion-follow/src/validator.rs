@@ -275,6 +275,7 @@ type AuxPlanes = (Conn, Conn);
 enum Admitted {
     Member([u8; 32]),
     Outsider(tokio::sync::OwnedSemaphorePermit),
+    SyncOnly(tokio::sync::OwnedSemaphorePermit),
 }
 
 /// Who opened a control connection, and where its bulk and sync connections go.
@@ -495,7 +496,11 @@ impl Me {
                     self.outsiders.clone().try_acquire_owned().map_err(|_| {
                         invalid("too many nodes outside the committee are connected")
                     })?;
-                Ok(Admitted::Outsider(permit))
+                if remote.validator.as_ref().is_some_and(|v| v.sync_only) {
+                    Ok(Admitted::SyncOnly(permit))
+                } else {
+                    Ok(Admitted::Outsider(permit))
+                }
             }
         }
     }
@@ -581,7 +586,11 @@ impl Me {
     }
 
     fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
-        let key = remote.validator.as_ref().map(|v| v.key);
+        let key = remote
+            .validator
+            .as_ref()
+            .filter(|v| !v.sync_only)
+            .map(|v| v.key);
         key.filter(|k| *k != ed25519::public(&self.key) && self.node.is_member(k))
             .ok_or_else(|| invalid("peer is not another committee member"))
     }
@@ -590,12 +599,21 @@ impl Me {
     /// finalised roads to up to `MAX_OUTSIDERS` other nodes. A connection
     /// from a host already handshaking `MAX_HANDSHAKES_PER_HOST` is closed.
     async fn accept(self: Arc<Self>, listener: TcpListener) {
+        let handshakes = Arc::new(Semaphore::new(MAX_OUTSIDERS));
         loop {
             let Ok((io, from)) = tcp::accept(&listener).await else {
                 continue;
             };
             let Some(handshaking) = self.handshaking.admit(from) else {
                 continue;
+            };
+            let slot = if tls::enabled() {
+                None
+            } else {
+                let Ok(slot) = handshakes.clone().try_acquire_owned() else {
+                    continue;
+                };
+                Some(slot)
             };
             let me = self.clone();
             tokio::spawn(async move {
@@ -607,9 +625,17 @@ impl Me {
                         return Ok(());
                     };
                     drop(handshaking);
-                    let mux = Mux::new(server_config());
+                    drop(slot);
                     match role {
+                        Admitted::SyncOnly(_permit) => {
+                            let mux = Mux::new(axion_p2p::giga::sync_only(server_config()));
+                            tokio::select! {
+                                r = drive_mux(&mux, conn, bulk) => r,
+                                r = node::serve_node(&mux, me.node.clone()) => r,
+                            }
+                        }
                         Admitted::Member(key) => {
+                            let mux = Mux::new(server_config());
                             let transport = drive_mux(&mux, conn, bulk);
                             let addrs_mux = mux.clone();
                             let addrs_store = me.validator_addrs.clone();
@@ -627,6 +653,7 @@ impl Me {
                             }
                         }
                         Admitted::Outsider(_permit) => {
+                            let mux = Mux::new(server_config());
                             let run = run_mux(&mux, conn, bulk);
                             let addrs_mux = mux.clone();
                             let addrs_store = me.validator_addrs.clone();
@@ -813,7 +840,6 @@ mod tests {
         }
     }
 
-    /// A one-member committee's `Me`, listening on the returned address.
     /// Dials the node that [`listening`] opens.
     fn dial() -> Giga {
         Giga::dial(
@@ -825,14 +851,14 @@ mod tests {
 
     async fn listening(name: &str) -> (Me, TcpListener, PathBuf) {
         let (seed, node_seed) = ([1; 32], [2; 32]);
-        let member = Member {
-            key: ed25519::public(&seed),
+        let members = [seed, [7; 32]].map(|s| Member {
+            key: ed25519::public(&s),
             joined: 0,
             weight: 1,
-        };
+        });
         let dir = std::env::temp_dir().join(format!("axion-follow-{name}-{}", std::process::id()));
         let epochs: Arc<dyn Epochs + Send + Sync> =
-            Arc::new(One(Committee::new(713715, vec![member]).unwrap()));
+            Arc::new(One(Committee::new(713715, members.into()).unwrap()));
         let node = Node::open(Config {
             seed,
             dir: dir.clone(),
@@ -890,6 +916,31 @@ mod tests {
         assert_eq!(me.next_road(), 5);
         me.node.executed(9, |_| 0);
         assert_eq!((me.next_road(), me.node.index()), (10, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_future_claim_uses_an_outside_slot_even_for_a_current_member() {
+        let (mut me, _listener, dir) = listening("future").await;
+        me.outsiders = Arc::new(Semaphore::new(1));
+        let key = ed25519::public(&[7; 32]);
+        let peer = |sync_only| Remote {
+            node_key: ed25519::public(&[8; 32]),
+            self_addr: None,
+            pex_addrs: vec![],
+            validator: Some(axion_p2p::handshake::ValidatorClaim {
+                key,
+                evm_rpc: "ws://v".into(),
+                sync_only,
+            }),
+        };
+        let future = peer(true);
+        assert!(me.member(&future).is_err());
+        let Admitted::SyncOnly(_slot) = me.admit_role(&future).unwrap() else {
+            panic!("expected sync only");
+        };
+        assert!(me.admit_role(&future).is_err());
+        assert!(matches!(me.admit_role(&peer(false)), Ok(Admitted::Member(k)) if k == key));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

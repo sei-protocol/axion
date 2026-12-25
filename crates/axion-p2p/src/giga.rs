@@ -141,6 +141,15 @@ pub fn server_config() -> Config {
     })
 }
 
+/// Only the streams used by `serve::serve` for finalized roads and liveness.
+pub fn sync_only(mut config: Config) -> Config {
+    let kinds = [PING, STREAM_FULL_COMMIT_QCS, STREAM_APP_QCS, GET_BLOCK];
+    config
+        .kinds
+        .retain(|kind, _| kinds.iter().any(|r| r.kind == *kind));
+    config
+}
+
 impl Rpc {
     // A 40-member SHAKE QC carries up to 40 signatures of 35,664 bytes.
     // Keep the receive windows small enough for roughly the same queued bytes.

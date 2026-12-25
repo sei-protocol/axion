@@ -119,13 +119,13 @@ async fn run_with_config(
                 .ok_or_else(|| "state-sync road overflow".to_owned())?;
             let member = validator.is_some();
             let (mut chain, mut flags, buffer) = if epochs.epoch(start_road).is_some() {
-                let network_id = chain_cfg.network.evm.chain_id.to_string().into_bytes();
+                let chain_id = chain_cfg.network.evm.chain_id;
                 let participation = chain_cfg.network.participation().is_some();
                 let (road_rx, qc_rx, prefetch) =
                     axion_pipeline::following::spawn_road_buffer_streams(
                         peers.clone(),
                         seed,
-                        network_id,
+                        chain_id,
                         epochs,
                         start_road,
                         participation,

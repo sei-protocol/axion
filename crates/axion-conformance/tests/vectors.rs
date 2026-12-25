@@ -18,6 +18,7 @@ use axion_gov::params::{self, Evm};
 use axion_gov::staking;
 use axion_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind, StateSyncProof};
 use axion_p2p::giga;
+use axion_p2p::handshake::{ChallengeMsg, SignedChallenge};
 use axion_state_layout::flat::{self, Entries, Write};
 use axion_state_sync::{
     build_snapshot, object_id, verify_full_import, verify_manifest_and_chunks, AnchorSource,
@@ -905,7 +906,20 @@ fn check_epoch_registry(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     if let Some(row) = input.get("row") {
         let bytes = hex::decode(row.as_str().ok_or("row")?).map_err(|e| e.to_string())?;
-        return (case["computes"] == "error" && Registry::decode(&bytes).is_err())
+        // The import checks a decoded registry against the genesis next.
+        let refused = match Registry::decode(&bytes) {
+            Ok(registry) => match input.get("chain_id") {
+                Some(chain_id) => {
+                    let genesis = &registry.epochs()[0];
+                    registry
+                        .check_genesis(json_u64(chain_id)?, genesis.first_road, genesis.params)
+                        .is_err_and(|e| e.to_string().contains("chain ID"))
+                }
+                None => false,
+            },
+            Err(_) => true,
+        };
+        return (case["computes"] == "error" && refused)
             .then_some(())
             .ok_or("expected invalid row".into());
     }
@@ -1173,6 +1187,72 @@ fn signed_block(v: &Value) -> Built<ab::SignedBlock> {
     })
 }
 
+fn tip_vote(v: &Value) -> Built<ab::TipVote> {
+    Ok(ab::TipVote {
+        epoch_index: opt(v, "epoch_index", json_u64)?,
+        seq: opt(v, "seq", json_u64)?,
+        tips: many(v, "tips", |tip| {
+            Ok(ab::Tip {
+                number: opt(tip, "number", json_u64)?,
+                hash: opt(tip, "hash", hex_value)?,
+            })
+        })?,
+        chain_id: opt(v, "chain_id", json_u64)?,
+    })
+}
+
+fn signed_tip_vote(v: &Value) -> Built<ab::SignedTipVote> {
+    Ok(ab::SignedTipVote {
+        msg: opt(v, "msg", tip_vote)?,
+        sig: opt(v, "sig", signature)?,
+    })
+}
+
+fn challenge(v: &Value) -> Built<ChallengeMsg> {
+    Ok(ChallengeMsg {
+        session_key: opt(v, "session_key", hex_value)?,
+        is_server: v.get("is_server").and_then(Value::as_bool),
+        chain_id: opt(v, "chain_id", json_u64)?,
+    })
+}
+
+fn signed_challenge(v: &Value) -> Built<SignedChallenge> {
+    Ok(SignedChallenge {
+        msg: opt(v, "msg", challenge)?,
+        sig: opt(v, "sig", signature)?,
+    })
+}
+
+fn announcement(v: &Value) -> Built<ab::ValidatorAddrAnnouncement> {
+    let addr = |v: &Value| {
+        Ok(ab::ValidatorAddr {
+            node_key: opt(v, "node_key", |key| {
+                Ok(ab::NodePublicKey {
+                    ed25519: opt(key, "ed25519", hex_value)?,
+                })
+            })?,
+            host_port: opt(v, "host_port", |v| {
+                Ok(ab::HostPort {
+                    hostname: v["hostname"].as_str().map(str::to_owned),
+                    port: opt(v, "port", int)?,
+                })
+            })?,
+        })
+    };
+    Ok(ab::ValidatorAddrAnnouncement {
+        version: opt(v, "version", json_u64)?,
+        addr: opt(v, "addr", addr)?,
+        chain_id: opt(v, "chain_id", json_u64)?,
+    })
+}
+
+fn signed_announcement(v: &Value) -> Built<ab::SignedValidatorAddrAnnouncement> {
+    Ok(ab::SignedValidatorAddrAnnouncement {
+        msg: opt(v, "msg", announcement)?,
+        sig: opt(v, "sig", signature)?,
+    })
+}
+
 fn prepare_qc(v: &Value) -> Built<ab::PrepareQc> {
     Ok(ab::PrepareQc {
         sigs: many(v, "sigs", signature)?,
@@ -1221,8 +1301,8 @@ fn full_proposal(v: &Value) -> Built<ab::FullProposal> {
         app_qc: opt(v, "app_qc", app_qc)?,
         timeout_qc: opt(v, "timeout_qc", timeout_qc)?,
         proposal: opt(v, "proposal_v2", signed_proposal)?,
-        tip_votes: Vec::new(),
-        tip_headers: Vec::new(),
+        tip_votes: many(v, "tip_votes", signed_tip_vote)?,
+        tip_headers: many(v, "tip_headers", lane_header)?,
     })
 }
 
@@ -1308,10 +1388,12 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         "autobahn.StateSyncProof" => state_sync_proof(v)?.encode_to_vec(),
         "autobahn.LaneBlockPos" => lane_block_pos(v)?.encode_to_vec(),
         "autobahn.ConsensusMsg" => consensus_msg(v)?.encode_to_vec(),
+        "autobahn.SignedChallenge" => signed_challenge(v)?.encode_to_vec(),
+        "autobahn.SignedValidatorAddrAnnouncement" => signed_announcement(v)?.encode_to_vec(),
         "p2p.giga.LaneVote" => giga::LaneVote {
             lane_vote: opt(v, "lane_vote_v4", signed_lane_vote)?,
             lane_qc: opt(v, "lane_qc", lane_qc)?,
-            tip_vote: None,
+            tip_vote: opt(v, "tip_vote", signed_tip_vote)?,
         }
         .encode_to_vec(),
         "p2p.giga.LaneProposal" => giga::LaneProposal {
@@ -1359,10 +1441,23 @@ fn signing_digest(field: &str, v: &Value) -> Built<ab::Hash> {
                 Some(proposal.epoch_index.ok_or("missing lane proposal epoch")?),
             )
         }
+        "tip_vote" => msg_hash(MsgKind::TipVote, &tip_vote(v)?),
+        "challenge" => msg_hash(MsgKind::Challenge, &challenge(v)?),
+        "validator_addr_announcement" => {
+            msg_hash(MsgKind::ValidatorAddrAnnouncement, &announcement(v)?)
+        }
         "lane_vote_v3" => msg_hash(MsgKind::LaneVote, &lane_vote(v)?),
         _ => return Err(format!("no Msg field {field}")),
     })
 }
+
+/// The validator challenges that name an epoch, which Axion does not send yet
+/// (specs 02 §2.10).
+const EPOCH_CHALLENGES: [&str; 3] = [
+    "02-messages/sign validator challenge of the client in epoch zero on Axion PQ",
+    "02-messages/sign validator challenge on Axion PQ",
+    "02-messages/signed validator challenge on Axion PQ",
+];
 
 /// Builds the case's message from Axion's own types and compares what Axion
 /// encodes, hashes or signs.
@@ -1405,6 +1500,7 @@ fn check_timestamp(case: &Value) -> Result<(), String> {
         timestamp: t.clone(),
         epoch_index: Some(0),
         index: Some(1),
+        chain_id: Some(1),
         ..Default::default()
     };
     let payload = ab::Payload {
@@ -2682,7 +2778,7 @@ fn check_state_sync(case: &Value) -> Result<(), String> {
                             })
                             .collect::<Result<Vec<_>, String>>()?;
                         Ok(Epoch::new(
-                            u64_of(&input["chain_id"])?,
+                            u64_of(&e["chain_id"])?,
                             consensus_params(&e["params"])?,
                             u64_of(&e["index"])?,
                             u64_of(&e["first_road"])?,
@@ -2760,11 +2856,7 @@ fn vectors() {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
-            if stem == "02-messages"
-                && (case["input"]["field"] == "challenge_v2"
-                    || case["input"]["message"] == "autobahn.SignedChallenge")
-            {
-                // The transport challenge wire port is separate from chapter 05.
+            if EPOCH_CHALLENGES.contains(&format!("{stem}/{name}").as_str()) {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
@@ -2818,11 +2910,6 @@ fn vectors() {
         skipped.join(", ")
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    let expected_challenge_skips = [
-        "02-messages/sign validator challenge",
-        "02-messages/sign validator challenge of the client in epoch zero",
-        "02-messages/signed validator challenge",
-    ];
     let mut ungated_skips: Vec<&str> = skipped
         .iter()
         .map(String::as_str)
@@ -2833,7 +2920,7 @@ fn vectors() {
         .collect();
     ungated_skips.sort_unstable();
     assert_eq!(
-        ungated_skips, expected_challenge_skips,
+        ungated_skips, EPOCH_CHALLENGES,
         "unexpected skipped vectors"
     );
 }

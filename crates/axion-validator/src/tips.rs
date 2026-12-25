@@ -77,6 +77,7 @@ impl Tips {
             epoch_index: Some(epoch.index),
             seq: Some(self.seq),
             tips: members.iter().map(|m| own(&m.key, m.joined)).collect(),
+            chain_id: Some(epoch.committee.chain_id()),
         };
         let signed = SignedTipVote {
             sig: signature(epoch.index, seed, &tip_vote_hash(&vote)),
@@ -385,6 +386,7 @@ mod tests {
                 epoch_index: Some(u64::MAX),
                 seq: Some(u64::MAX),
                 tips: all(MEMBERS).map(|()| tip()).collect(),
+                chain_id: Some(u64::MAX),
             }),
             sig: Some(sig()),
         };

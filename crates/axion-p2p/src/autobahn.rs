@@ -321,11 +321,11 @@ pub struct FullProposal {
     pub proposal: Option<SignedProposal>,
     /// On a post-quantum committee, the tip votes that stand in for the
     /// signatures of every LaneQC, at most one per member.
-    #[prost(message, repeated, tag = "6")]
+    #[prost(message, repeated, tag = "100")]
     pub tip_votes: Vec<SignedTipVote>,
     /// The headers that chain each lane's voted tips back to its LaneQC's
     /// block: lane by lane, each lane's ascending from the block after it.
-    #[prost(message, repeated, tag = "7")]
+    #[prost(message, repeated, tag = "101")]
     pub tip_headers: Vec<BlockHeader>,
 }
 
@@ -351,6 +351,8 @@ pub struct TipVote {
     /// The tip of each committee member's lane, in the committee's order.
     #[prost(message, repeated, tag = "3")]
     pub tips: Vec<Tip>,
+    #[prost(uint64, optional, tag = "4")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -494,9 +496,9 @@ impl MsgKind {
             Self::CommitVote => 9,
             Self::LaneProposal => 10,
             Self::LaneVote => 12,
-            Self::TipVote => 13,
+            Self::TipVote => 101,
             Self::Challenge => 13,
-            Self::LaneProposalV3 => 14,
+            Self::LaneProposalV3 => 100,
             Self::ValidatorAddrAnnouncement => 14,
         }
     }

@@ -59,22 +59,22 @@ struct ValidatorMsg {
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct SignedChallenge {
+pub struct SignedChallenge {
     #[prost(message, optional, tag = "1")]
-    msg: Option<ChallengeMsg>,
+    pub msg: Option<ChallengeMsg>,
     #[prost(message, optional, tag = "2")]
-    sig: Option<Signature>,
+    pub sig: Option<Signature>,
 }
 
 /// What a validator signs to prove its key to a peer of one session.
 #[derive(Clone, PartialEq, Message)]
-struct ChallengeMsg {
+pub struct ChallengeMsg {
     #[prost(bytes = "vec", optional, tag = "1")]
-    session_key: Option<Vec<u8>>,
+    pub session_key: Option<Vec<u8>>,
     #[prost(bool, optional, tag = "2")]
-    is_server: Option<bool>,
+    pub is_server: Option<bool>,
     #[prost(uint64, optional, tag = "3")]
-    chain_id: Option<u64>,
+    pub chain_id: Option<u64>,
 }
 
 /// The chain a node is on, its side of the session, and the peer a dialer

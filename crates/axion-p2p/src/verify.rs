@@ -1201,6 +1201,7 @@ impl<'a> TipVotes<'a> {
 /// lane, in `ep`. Returns its signer.
 pub fn tip_vote_signer(v: &SignedTipVote, ep: &Epoch) -> Result<[u8; 32]> {
     let vote = req(v.msg.as_ref(), "msg")?;
+    ep.committee.check_chain(vote.chain_id)?;
     let index = req(vote.epoch_index, "epoch_index")?;
     if index != ep.index {
         bail!("epoch_index: got {index}, want {}", ep.index);
@@ -1247,7 +1248,7 @@ fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
 }
 
 /// Checks the lane membership and range cap of the epoch.
-fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
+pub fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
     for r in &header.lane_ranges {
         let (k, joined) = lane(r)?;
         if c.member(&k).is_none_or(|m| m.joined != joined) {

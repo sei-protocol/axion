@@ -845,7 +845,7 @@ impl Drop for AbortOnDrop {
 pub fn spawn_road_buffer_streams(
     peers: Vec<Peer>,
     seed: [u8; 32],
-    network_id: Vec<u8>,
+    chain_id: u64,
     epochs: Registry,
     start_road: u64,
     participation: bool,
@@ -863,7 +863,7 @@ pub fn spawn_road_buffer_streams(
         };
         let mut connected = None;
         for peer in &peers {
-            match connect(peer, &seed, &network_id, epoch).await {
+            match connect(peer, &seed, chain_id, epoch).await {
                 Ok((mux, run)) => {
                     children.push(run);
                     connected = Some((peer.address.clone(), mux));
@@ -880,10 +880,10 @@ pub fn spawn_road_buffer_streams(
 
         let mut dials = JoinSet::new();
         for other in peers.iter().filter(|p| p.address != primary_addr) {
-            let (other, seed, network_id) = (other.clone(), seed, network_id.clone());
+            let other = other.clone();
             let handles = Arc::clone(&children.0);
             dials.spawn(async move {
-                let (mux, run) = connect(&other, &seed, &network_id, epoch).await?;
+                let (mux, run) = connect(&other, &seed, chain_id, epoch).await?;
                 handles
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

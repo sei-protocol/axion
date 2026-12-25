@@ -362,7 +362,7 @@ fn certify_directory(
 
     // Validate proof (under epoch-registry anchor) and manifest M1..M5
     // before decoding any chunk objects from disk.
-    let (certified_app_hash, proved) = certify(anchor, &proof, road)?;
+    let (certified_app_hash, proved) = certify(anchor, &proof, chain_id, road)?;
     let (manifest, app_data) = verify_manifest_header(
         &manifest_bytes,
         manifest_id,
@@ -751,11 +751,14 @@ mod tests {
         let genesis = axion_p2p::follow::Genesis {
             first_road,
             length,
-            committee: Committee::new(vec![Member {
-                key: [1; 32],
-                weight: 1,
-                joined: 0,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: [1; 32],
+                    weight: 1,
+                    joined: 0,
+                }],
+            )
             .unwrap(),
         };
         crate::epochs::Registry::open(genesis, None).unwrap()

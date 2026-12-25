@@ -989,6 +989,26 @@ mod tests {
         assert_eq!(sp.value_at(5), None);
         assert_eq!(sp.value_at(1), None);
         assert_eq!(sp.value_at(0), None);
+
+        // Even with a positive not_modified_since, an empty previous proves only N - 1.
+        let b_pos = [Budlet {
+            key: b"recreated",
+            value: &[0, 0x99],
+            previous: &[],
+            not_modified_since: 3,
+        }];
+        let tree_pos = BudTree::from_budlets(&b_pos).unwrap();
+        let proof_pos = tree_pos.prove(&b_pos, b"recreated").unwrap().unwrap();
+        let ah_pos = AppHashData {
+            bud_hash: tree_pos.bud_hash(),
+            ..ah
+        };
+        let sp_pos = BudStateProof::new(ah_pos, proof_pos).unwrap();
+        assert_eq!(sp_pos.value_at(10), Some(&[0, 0x99][..]));
+        assert_eq!(sp_pos.value_at(9), Some(&[][..]));
+        for h in 0..=8 {
+            assert_eq!(sp_pos.value_at(h), None, "height {h} must not be claimed");
+        }
     }
 
     #[test]

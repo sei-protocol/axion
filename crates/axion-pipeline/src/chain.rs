@@ -306,6 +306,9 @@ impl Chain {
             txs,
             receipts,
         };
+        if let Some(s) = &mut self.snapshots {
+            s.executed(index, executed.app_data.encode().to_vec());
+        }
         if let Some(s) = &mut self.state_sync {
             s.executed(index, executed.app_data);
         }
@@ -425,7 +428,7 @@ pub(super) struct ExecutedRoad<P = Plan> {
     prevrandao: Hash,
     hash: Hash,
     txs: Vec<Vec<u8>>,
-    plan: std::result::Result<P, ExecuteError>,
+    pub(crate) plan: std::result::Result<P, ExecuteError>,
     started: Instant,
 }
 

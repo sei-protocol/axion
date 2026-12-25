@@ -139,16 +139,15 @@ pub struct AppQc {
     pub sigs: Vec<Signature>,
 }
 
-/// A road block and the AppQC of the state after it, as sei-chain writes it
-/// beside a FlatKV snapshot.
+/// A commit QC and the AppQC of the state after its road block (chapter 02 §2.7).
 #[derive(Clone, PartialEq, Message)]
 pub struct StateSyncProof {
-    #[prost(message, optional, tag = "1")]
-    pub commit_qc: Option<FullCommitQc>,
     #[prost(message, optional, tag = "3")]
     pub app_qc: Option<AppQc>,
-    #[prost(message, repeated, tag = "4")]
-    pub lane_blocks: Vec<Block>,
+    #[prost(bytes = "vec", optional, tag = "5")]
+    pub app_hash_data: Option<Vec<u8>>,
+    #[prost(message, optional, tag = "6")]
+    pub commit_qc_v2: Option<CommitQc>,
 }
 
 #[derive(Clone, PartialEq, Message)]

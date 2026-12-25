@@ -13,8 +13,8 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
         staking::POWER_REDUCTION,
     };
     use axion_p2p::autobahn::{
-        hash, msg_hash, AppQc, CommitQc, CommitVote, FullCommitQc, MsgKind, PublicKey,
-        RoadBlockHeader, Signature, SignedCommitVote, StateSyncProof, Timestamp,
+        hash, msg_hash, AppQc, CommitQc, CommitVote, MsgKind, PublicKey, RoadBlockHeader,
+        Signature, SignedCommitVote, StateSyncProof, Timestamp,
     };
     use axion_p2p::rewards::Evidence;
     use axion_validator::app;
@@ -60,9 +60,10 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
             .with_producers(if height == 4 { vec![key] } else { vec![] })
             .with_reward_evidence(records);
         let (sealed, _) = c.hash_and_execute_next(c.execute_road(decoded), None);
+        let app_data = sealed.plan.as_ref().unwrap().1.app_data();
         c.apply_road(sealed).unwrap();
         c.hand_off().unwrap();
-        header
+        (header, app_data)
     };
     let commit = |header: RoadBlockHeader| {
         let epoch = header.epoch_index.unwrap();
@@ -87,27 +88,25 @@ fn snapshot_preserves_open_votes_and_the_pending_reward_pool() {
     run(&mut source, 1, vec![]);
     run(&mut source, 2, vec![]);
     let early = Evidence::app(domain, &seed, app::vote(&seed, 0, 2, source.tip.app_hash));
-    let vote = commit(run(&mut source, 3, vec![]));
+    let vote = commit(run(&mut source, 3, vec![]).0);
     let late = Evidence::app(domain, &seed, app::vote(&seed, 0, 3, source.tip.app_hash));
     run(
         &mut source,
         4,
         vec![early, Evidence::commit(domain, &seed, vote)],
     );
-    let commit = commit(run(&mut source, 5, vec![]));
+    let (header5, app_data5) = run(&mut source, 5, vec![]);
+    let commit = commit(header5);
     let app = app::vote(&seed, 1, 5, source.tip.app_hash);
     let proof = StateSyncProof {
-        commit_qc: Some(FullCommitQc {
-            qc: Some(CommitQc {
-                vote: commit.msg,
-                sigs: vec![commit.sig.unwrap()],
-            }),
-            headers: vec![],
-        }),
-        lane_blocks: vec![],
         app_qc: Some(AppQc {
             vote: app.msg,
             sigs: vec![app.sig.unwrap()],
+        }),
+        app_hash_data: Some(app_data5.encode().to_vec()),
+        commit_qc_v2: Some(CommitQc {
+            vote: commit.msg,
+            sigs: vec![commit.sig.unwrap()],
         }),
     };
     let mut archive = vec![];
@@ -253,8 +252,16 @@ fn follows_on_from_the_snapshot_it_wrote() {
         snapshot::Producer::new(snapshots.clone(), "test".into(), 50, source.epochs.clone())
             .unwrap();
     source.snapshots = Some(producer);
-    let (qc, blocks) = (proof.commit_qc.clone().unwrap(), proof.lane_blocks.clone());
-    source.snapshots.as_mut().unwrap().verified(150, qc, blocks);
+    let qc = axion_p2p::autobahn::FullCommitQc {
+        qc: proof.commit_qc_v2.clone(),
+        headers: vec![],
+    };
+    source
+        .snapshots
+        .as_mut()
+        .unwrap()
+        .executed(150, proof.app_hash_data.clone().unwrap());
+    source.snapshots.as_mut().unwrap().verified(150, qc, vec![]);
     assert!(source.snapshot_due());
     source.save().unwrap();
     source

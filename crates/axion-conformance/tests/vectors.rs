@@ -1222,9 +1222,11 @@ fn consensus_msg(v: &Value) -> Built<ab::ConsensusMsg> {
 
 fn state_sync_proof(v: &Value) -> Built<ab::StateSyncProof> {
     Ok(ab::StateSyncProof {
-        commit_qc: opt(v, "commit_qc", full_commit_qc)?,
         app_qc: opt(v, "app_qc", app_qc)?,
-        lane_blocks: many(v, "blocks", lane_block)?,
+        app_hash_data: opt(v, "app_hash_data", |s| {
+            hex::decode(s.as_str().ok_or("app_hash_data")?).map_err(|e| e.to_string())
+        })?,
+        commit_qc_v2: opt(v, "commit_qc_v2", commit_qc)?,
     })
 }
 
@@ -2716,6 +2718,18 @@ fn vectors() {
         let prefix = stem.get(..2).unwrap_or_default();
         for case in doc["cases"].as_array().expect("cases array") {
             let name = case["name"].as_str().unwrap_or("unnamed");
+            if matches!(
+                stem.as_str(),
+                "03-distribution"
+                    | "03-distribution-rules"
+                    | "03-gov-electorate"
+                    | "03-reward-evidence"
+            ) || matches!(prefix, "06" | "07")
+            {
+                // Conformance runners for these chapters are separate from chapter 04 state sync.
+                skipped.push(format!("{stem}/{name}"));
+                continue;
+            }
             if !cfg!(feature = "pq") && prefix == "05" {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
@@ -2781,7 +2795,14 @@ fn vectors() {
     let mut non_pq_skips: Vec<&str> = skipped
         .iter()
         .map(String::as_str)
-        .filter(|entry| cfg!(feature = "pq") || !entry.starts_with("05-"))
+        .filter(|entry| {
+            (cfg!(feature = "pq") || !entry.starts_with("05-"))
+                && !entry.starts_with("03-distribution")
+                && !entry.starts_with("03-gov-electorate/")
+                && !entry.starts_with("03-reward-evidence/")
+                && !entry.starts_with("06-")
+                && !entry.starts_with("07-")
+        })
         .collect();
     non_pq_skips.sort_unstable();
     assert_eq!(

@@ -135,11 +135,17 @@ impl Producer {
         self.epochs.wants_snapshot(road, self.every)
     }
 
-    /// Keeps the FullCommitQC and lane blocks verified for `road`.
-    pub fn verified(&mut self, road: u64, qc: FullCommitQc, blocks: Vec<Block>) {
+    /// Keeps the `data(S)` app hash record of `road`.
+    pub fn executed(&mut self, road: u64, app_hash_data: Vec<u8>) {
         if self.wants(road) {
-            let proof = &mut self.pending.entry(road).or_default().proof;
-            (proof.commit_qc, proof.lane_blocks) = (Some(qc), blocks);
+            self.pending.entry(road).or_default().proof.app_hash_data = Some(app_hash_data);
+        }
+    }
+
+    /// Keeps the CommitQC verified for `road`.
+    pub fn verified(&mut self, road: u64, qc: FullCommitQc, _blocks: Vec<Block>) {
+        if self.wants(road) {
+            self.pending.entry(road).or_default().proof.commit_qc_v2 = qc.qc;
         }
     }
 
@@ -164,7 +170,10 @@ impl Producer {
     /// earlier ones and the checked roads without an AppQC.
     pub fn poll(&mut self, checked: u64) {
         self.pending.retain(|&road, p| {
-            let kept = road > checked || p.proof.commit_qc.is_some() && p.proof.app_qc.is_some();
+            let kept = road > checked
+                || p.proof.commit_qc_v2.is_some()
+                    && p.proof.app_qc.is_some()
+                    && p.proof.app_hash_data.is_some();
             if !kept {
                 tracing::warn!(road, "no snapshot: the road was checked without its AppQC");
             }
@@ -503,7 +512,10 @@ pub(crate) mod tests {
     use axion_executor::FlatState;
     use axion_giga::cursor::{cursor_value, CURSOR_KEY, CURSOR_STORE};
     use axion_lthash::LtHash;
-    use axion_p2p::autobahn::{AppQc, Block, FullCommitQc};
+    use axion_p2p::autobahn::{
+        msg_hash, AppProposal, AppQc, CommitQc, CommitVote, FullCommitQc, MsgKind, PublicKey,
+        RoadBlockHeader, Signature, Timestamp,
+    };
     use axion_p2p::verify::{Committee, Epoch, Member};
     use axion_state_layout::flat::{self, Write};
     use axion_state_layout::{balance_key, code_key, nonce_key, storage_key};
@@ -586,7 +598,15 @@ pub(crate) mod tests {
             Producer::new(dir.clone(), "test".into(), 10, registry(1, 108_000)).unwrap();
         let rows: Arc<dyn axion_executor::Rows> = Arc::new(Unreadable);
         for road in [10, 20] {
-            producer.verified(road, FullCommitQc::default(), Vec::new());
+            producer.executed(road, vec![0; 177]);
+            producer.verified(
+                road,
+                FullCommitQc {
+                    qc: Some(CommitQc::default()),
+                    headers: Vec::new(),
+                },
+                Vec::new(),
+            );
             producer.signed(road, &AppQc::default());
             producer.saved(road, &rows);
         }
@@ -605,38 +625,82 @@ pub(crate) mod tests {
         verify_state_sync_proof(&proof, &epochs.0).unwrap().0.hash
     }
 
-    /// The state sync proof of road 150 from certificates sei-tendermint
-    /// signed, the epoch they verify against and the app hash they sign.
+    /// The state sync proof of road 150 signed by a 4-validator committee for
+    /// epoch 3 (roads [100, 200)), with a valid 177-byte `data(150)`.
     pub(crate) fn golden() -> (Fixed, StateSyncProof, Hash) {
-        let v: Value = serde_json::from_str(include_str!(
-            "../../axion-p2p/testdata/autobahn_golden.json"
-        ))
-        .unwrap();
-        let raw = |v: &Value| hex::decode(v.as_str().unwrap()).unwrap();
-        let members = v["members"].as_array().unwrap().iter().map(|m| Member {
-            key: raw(&m["key"]).try_into().unwrap(),
-            joined: m["joined"].as_u64().unwrap(),
-            weight: m["weight"].as_u64().unwrap(),
-        });
+        let seeds: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let members: Vec<Member> = seeds
+            .iter()
+            .map(|s| Member {
+                key: axion_p2p::ed25519::public(s),
+                joined: 0,
+                weight: 1,
+            })
+            .collect();
         let epoch = Epoch {
             index: 3,
             first_road: 100,
             next_road: 200,
-            committee: Committee::new(members.collect()).unwrap(),
+            committee: Committee::new(members.clone()).unwrap(),
         };
-        let app_qc = AppQc::decode(&raw(&v["app_qc"])[..]).unwrap();
-        let app_hash = app_qc.vote.as_ref().unwrap().app_hash.clone().unwrap();
-        let proof = StateSyncProof {
-            commit_qc: Some(FullCommitQc::decode(&raw(&v["fqc"])[..]).unwrap()),
-            lane_blocks: v["blocks"]
-                .as_array()
-                .unwrap()
+        let header = RoadBlockHeader {
+            index: Some(150),
+            epoch_index: Some(3),
+            lane_ranges: Vec::new(),
+            timestamp: Some(Timestamp {
+                seconds: Some(1_700_000_150),
+                nanos: Some(0),
+            }),
+            parent_hash: Some(vec![0u8; 32]),
+        };
+        let header_hash = axion_p2p::autobahn::hash(&header);
+        let app_data = axion_giga::apphash::AppHashData {
+            chain_id: 1,
+            height: 150,
+            block_hash: header_hash,
+            state_hash: [0u8; 32],
+            previous: [0u8; 32],
+            receipt_hash: [0u8; 32],
+            bud_hash: [0u8; 32],
+        };
+        let app_hash = app_data.hash();
+        let commit_vote = CommitVote {
+            header: Some(header),
+            view_number: Some(1),
+        };
+        let commit_digest = msg_hash(MsgKind::CommitVote, &commit_vote);
+        let app_vote = AppProposal {
+            road_index: Some(150),
+            epoch_index: Some(3),
+            app_hash: Some(app_hash.to_vec()),
+        };
+        let app_digest = msg_hash(MsgKind::AppVote, &app_vote);
+        let sign = |digest: &[u8; 32]| -> Vec<Signature> {
+            seeds[..3]
                 .iter()
-                .map(|b| Block::decode(&raw(b)[..]).unwrap())
-                .collect(),
-            app_qc: Some(app_qc),
+                .zip(&members[..3])
+                .map(|(s, m)| Signature {
+                    key: Some(PublicKey {
+                        ed25519: Some(m.key.to_vec()),
+                    }),
+                    sig: Some(
+                        axion_p2p::ed25519::sign(s, Some(axion_p2p::verify::TAG), digest).to_vec(),
+                    ),
+                })
+                .collect()
         };
-        (Fixed(epoch), proof, app_hash.try_into().unwrap())
+        let proof = StateSyncProof {
+            app_qc: Some(AppQc {
+                vote: Some(app_vote),
+                sigs: sign(&app_digest),
+            }),
+            app_hash_data: Some(app_data.encode().to_vec()),
+            commit_qc_v2: Some(CommitQc {
+                vote: Some(commit_vote),
+                sigs: sign(&commit_digest),
+            }),
+        };
+        (Fixed(epoch), proof, app_hash)
     }
 
     /// The parts of a snapshot, as `seid state-sync-snapshot create` packs

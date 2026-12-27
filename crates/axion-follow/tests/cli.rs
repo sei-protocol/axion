@@ -1220,6 +1220,63 @@ fn genesis_rejects_empty_alloc_and_classical_rejects_pq_genesis() {
         );
     }
 }
+
+#[test]
+fn offline_status_uses_the_configured_store_and_data_directory() {
+    use axion_storage::{Backend, Retention};
+
+    let home = tempfile::tempdir().unwrap();
+    let default = home.path().join("data");
+    let custom = home.path().join("custom");
+    for dir in [&default, &custom] {
+        fs::create_dir(dir).unwrap();
+        drop(Backend::Changelog.open(dir, Retention::ALL).unwrap());
+    }
+    let config = home.path().join("axion.toml");
+    let status = || {
+        let mut cmd = axion();
+        cmd.env_clear().args(["--json", "status", "--offline"]);
+        cmd
+    };
+    let check = |cmd: &mut Command, expected: &Path| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["data"], expected.to_str().unwrap());
+        assert_eq!(doc["store"], "changelog");
+    };
+    let mut by_home = status();
+    by_home.arg("--home").arg(home.path());
+    check(&mut by_home, &default);
+
+    // Leave a valid but stale store in <home>/data.
+    write_file(
+        &config,
+        &format!(
+            "[node]\ngenesis = \"genesis.json\"\ndata = \"{}\"\n",
+            custom.display()
+        ),
+    );
+    check(&mut by_home, &custom);
+    check(status().arg("--config").arg(&config), &custom);
+    check(status().env("AXION_DATA", &custom), &custom);
+    check(by_home.env("AXION_DATA", &default), &default);
+    check(by_home.arg("--data").arg(&custom), &custom);
+
+    let wrong = status()
+        .arg("--home")
+        .arg(home.path())
+        .env("AXION_STORE", "redb")
+        .output()
+        .unwrap();
+    assert_eq!(wrong.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("no redb store found"));
+}
+
 #[test]
 fn status_rejects_offline_with_watch() {
     let dir = tempfile::tempdir().unwrap();

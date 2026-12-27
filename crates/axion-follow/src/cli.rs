@@ -141,7 +141,7 @@ pub enum Command {
         /// Inspect a stopped node's local data directory read-only instead of querying HTTP.
         #[arg(long)]
         offline: bool,
-        /// Data directory for --offline inspection (defaults to <home>/data).
+        /// Data directory for --offline (defaults to AXION_DATA, [node].data, then <home>/data).
         #[arg(long)]
         data: Option<PathBuf>,
     },
@@ -814,19 +814,32 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
             data,
         } => {
             let interval_ms = crate::status::parse_interval_ms(&interval)?;
-            let offline_data = if offline {
-                Some(
-                    data.or_else(|| cli.home.as_ref().map(|h| h.join("data")))
-                        .ok_or_else(|| {
-                            CliErr::config("--offline requires --data <dir> or --home <dir>")
-                        })?,
-                )
-            } else {
-                None
-            };
-            let need_cfg = !offline
-                && (cli.config.is_some()
-                    || (cli.home.is_some() && (metrics.is_none() || rpc.is_none())));
+            if timeout == 0 {
+                return Err(CliErr::config("timeout must be greater than 0"));
+            }
+            if offline {
+                if watch {
+                    return Err(CliErr::config("--offline cannot be combined with --watch"));
+                }
+                // An environment-only inspection needs no genesis or node configuration.
+                let env_only = data.is_none() && cli.home.is_none() && cli.config.is_none();
+                let (data, store) = if env_only {
+                    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
+                    (env.node.data, env.storage.store)
+                } else {
+                    (data, None)
+                };
+                return run_db(
+                    cli.home,
+                    cli.config,
+                    cli.log_level,
+                    cli.log_format,
+                    DbCmd::Inspect { data, store },
+                    cli.json,
+                );
+            }
+            let need_cfg = cli.config.is_some()
+                || (cli.home.is_some() && (metrics.is_none() || rpc.is_none()));
             let (cfg_metrics, cfg_rpc) = if need_cfg {
                 let has_file = cli.config.is_some()
                     || cli
@@ -865,7 +878,6 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 interval_ms,
                 timeout_secs: timeout,
                 json: cli.json,
-                offline_data,
             })
         }
         Command::Peers { metrics, timeout } => {

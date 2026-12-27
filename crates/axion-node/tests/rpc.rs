@@ -214,16 +214,33 @@ async fn serves_the_ethereum_api() {
 
     assert_eq!(get("eth_chainId", rpc_params![]).await, json!("0xae3f2"));
     assert_eq!(get("eth_blockNumber", rpc_params![]).await, json!("0x0"));
-    let fees = get("eth_feeHistory", rpc_params!["0x4", "latest", [50]]).await;
+    let method = "eth_feeHistory";
+    let fees = get(method, rpc_params!["0x4", "latest", [0.0, 12.5, 100.0]]).await;
     assert_eq!(fees["oldestBlock"], json!("0x0"));
-    assert_eq!(fees["reward"], json!([["0x3b9aca00"]]));
-    assert!(client
-        .request::<Value, _>(
-            "eth_feeHistory",
-            rpc_params!["0x1", "latest", vec![50; 101]]
-        )
-        .await
-        .is_err());
+    assert_eq!(
+        fees["reward"],
+        json!([["0x3b9aca00", "0x3b9aca00", "0x3b9aca00"]])
+    );
+    assert_eq!(
+        get(method, rpc_params!["0x0", "latest", [50]]).await,
+        json!({"oldestBlock": "0x0", "gasUsedRatio": []})
+    );
+    for (last, percentiles) in [
+        ("0x1", json!([])),
+        ("latest", json!([50, 10])),
+        ("latest", json!([50, 50])),
+        ("latest", json!([-1])),
+        ("latest", json!([100.1])),
+        ("latest", json!(["50"])),
+        ("latest", json!(50)),
+        ("latest", json!((0..=100).collect::<Vec<_>>())),
+    ] {
+        let params = rpc_params!["0x1", last, &percentiles];
+        let Err(ClientError::Call(error)) = client.request::<Value, _>(method, params).await else {
+            panic!("{method} should reject {last} {percentiles}");
+        };
+        assert_eq!(error.code(), -32602, "{last} {percentiles}");
+    }
     let call = json!({"to": hex20(answer)});
     assert_eq!(
         get("eth_call", rpc_params![call.clone(), "latest"]).await,

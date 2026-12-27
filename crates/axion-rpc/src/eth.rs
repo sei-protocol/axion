@@ -1109,7 +1109,34 @@ pub(crate) fn estimate_gas<C: Chain>(
     Ok(high)
 }
 
-/// Blocks have no base fee, so every tip reward is [`GAS_PRICE`].
+/// Validate the requested percentiles even though every tip reward is [`GAS_PRICE`].
+fn reward_percentile_count(value: Option<&Value>) -> Result<usize, ErrorObjectOwned> {
+    let values = match value {
+        None | Some(Value::Null) => return Ok(0),
+        Some(Value::Array(values)) => values,
+        Some(_) => return Err(invalid("rewardPercentiles must be an array")),
+    };
+    if values.len() > MAX_PERCENTILES {
+        return Err(invalid(format!(
+            "rewardPercentiles length must be less than or equal to {MAX_PERCENTILES}"
+        )));
+    }
+    let mut previous = -1.0;
+    for value in values {
+        let percentile = value
+            .as_f64()
+            .ok_or_else(|| invalid("reward percentiles must be numbers"))?;
+        if !(0.0..=100.0).contains(&percentile) || percentile <= previous {
+            return Err(invalid(
+                "invalid reward percentiles: must be ascending and between 0 and 100",
+            ));
+        }
+        previous = percentile;
+    }
+    Ok(values.len())
+}
+
+/// The base fees, gas ratios and tip rewards for a range ending at the requested block.
 ///
 /// Reads each block under its own lock and keeps only its gas ratio, so a
 /// long range neither holds up whatever extends the chain nor keeps whole
@@ -1117,17 +1144,23 @@ pub(crate) fn estimate_gas<C: Chain>(
 fn fee_history<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
     let count =
         arg(args, 0).and_then(|count| count.as_u64().map_or_else(|| u64_quantity(count), Ok))?;
-    let percentiles = args.get(2).and_then(Value::as_array).map_or(0, Vec::len);
-    if percentiles > MAX_PERCENTILES {
-        return Err(invalid(format!(
-            "at most {MAX_PERCENTILES} reward percentiles"
-        )));
+    let last = arg(args, 1)?;
+    if count == 0 {
+        return Ok(json!({"oldestBlock": "0x0", "gasUsedRatio": []}));
     }
+    let percentiles = reward_percentile_count(args.get(2))?;
     let newest = {
         let chain = rpc.chain();
-        block_number(&*chain, arg(args, 1)?)?.min(chain.head().number)
+        let number = block_number(&*chain, last)?;
+        let head = chain.head().number;
+        if number > head {
+            return Err(invalid(format!(
+                "requested last block {number} is not yet available; latest is {head}"
+            )));
+        }
+        number
     };
-    let count = count.clamp(1, 1_024).min(newest + 1);
+    let count = count.min(1_024).min(newest + 1);
     let mut oldest = None;
     let (mut ratios, mut base_fees, mut next) = (Vec::new(), Vec::new(), U256::ZERO);
     for number in newest + 1 - count..=newest {

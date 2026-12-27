@@ -163,7 +163,10 @@ pub(crate) fn register<C: Chain>(
             hash(block)?;
         }
         let (start, end) = poll_bounds(&*rpc.chain(), &criteria)?;
-        let id = rpc.filters.add(Some(criteria), start, end).map_err(failed)?;
+        let id = rpc
+            .filters
+            .add(Some(criteria), start, end)
+            .map_err(failed)?;
         Ok::<_, ErrorObjectOwned>(json!(id))
     })?;
     module.register_blocking_method("eth_newBlockFilter", |_, rpc, _| {

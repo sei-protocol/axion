@@ -240,7 +240,8 @@ async fn serves_the_ethereum_api() {
         let params = rpc_params![transfer.clone(), "latest", empty.clone()];
         assert_eq!(get(method, params).await, json!(expected));
         let params = rpc_params![transfer.clone(), "latest", zero.clone()];
-        assert!(client.request::<Value, _>(method, params).await.is_err());
+        let err = client.request::<Value, _>(method, params).await.unwrap_err();
+        assert!(matches!(err, ClientError::Call(e) if e.code() == -32000));
     }
     let unfunded = json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5"});
     let funded = json!({hex20([0xf0; 20]): {"balance": "0x5"}});

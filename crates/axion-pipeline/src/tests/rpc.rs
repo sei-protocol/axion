@@ -322,6 +322,13 @@ async fn serves_executed_roads_over_rpc() {
         let err = range(from, to).await.unwrap_err();
         assert!(matches!(err, ClientError::Call(e) if e.code() == -32602));
     }
+    // A full read needs road 9, but incremental polls can already serve 7 and 8.
+    let future = json!({"fromBlock": "0x7", "toBlock": "0x9"});
+    let id = get("eth_newFilter", rpc_params![future]).await.unwrap();
+    let all = get("eth_getFilterLogs", rpc_params![id.clone()]);
+    assert!(matches!(all.await, Err(ClientError::Call(e)) if e.code() == -32602));
+    let poll = get("eth_getFilterChanges", rpc_params![id]);
+    assert_eq!(poll.await.unwrap(), held);
     // A filter below them fails once, then reads from road 7 on.
     let filter = get(
         "eth_newFilter",

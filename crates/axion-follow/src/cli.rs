@@ -141,7 +141,7 @@ pub enum Command {
         /// Inspect a stopped node's local data directory read-only instead of querying HTTP.
         #[arg(long)]
         offline: bool,
-        /// Data directory for --offline inspection (defaults to <home>/data).
+        /// Data directory for --offline (defaults to AXION_DATA, [node].data, then <home>/data).
         #[arg(long)]
         data: Option<PathBuf>,
     },
@@ -814,19 +814,29 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
             data,
         } => {
             let interval_ms = crate::status::parse_interval_ms(&interval)?;
-            let offline_data = if offline {
-                Some(
-                    data.or_else(|| cli.home.as_ref().map(|h| h.join("data")))
-                        .ok_or_else(|| {
-                            CliErr::config("--offline requires --data <dir> or --home <dir>")
-                        })?,
-                )
-            } else {
-                None
-            };
-            let need_cfg = !offline
-                && (cli.config.is_some()
-                    || (cli.home.is_some() && (metrics.is_none() || rpc.is_none())));
+            if timeout == 0 {
+                return Err(CliErr::config("timeout must be greater than 0"));
+            }
+            if offline {
+                if watch {
+                    return Err(CliErr::config("--offline cannot be combined with --watch"));
+                }
+                // Read the configured backend even with --data. An offline
+                // inspection can run without a genesis or a complete node config.
+                let (file, env) = load_config_layers(cli.home.as_deref(), cli.config.as_deref())?;
+                let cfg = file.merge(env);
+                let data = data
+                    .or(cfg.node.data)
+                    .or_else(|| cli.home.map(|h| h.join("data")))
+                    .ok_or_else(|| {
+                        CliErr::config(
+                            "status --offline requires --data, AXION_DATA, [node].data or --home",
+                        )
+                    })?;
+                return crate::db_snap::run_db_inspect(&data, cfg.storage.store, cli.json);
+            }
+            let need_cfg = cli.config.is_some()
+                || (cli.home.is_some() && (metrics.is_none() || rpc.is_none()));
             let (cfg_metrics, cfg_rpc) = if need_cfg {
                 let has_file = cli.config.is_some()
                     || cli
@@ -865,7 +875,6 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 interval_ms,
                 timeout_secs: timeout,
                 json: cli.json,
-                offline_data,
             })
         }
         Command::Peers { metrics, timeout } => {
@@ -1111,6 +1120,29 @@ fn resolve_optional_config(
     .map(Some)
 }
 
+fn load_config_layers(
+    home: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Result<(ConfigFile, ConfigFile), CliErr> {
+    let file = match config_path {
+        Some(path) => ConfigFile::load(path).map_err(|e| CliErr::config(e.to_string()))?,
+        None => match home.map(|h| h.join("axion.toml")) {
+            Some(default_path) => match default_path.try_exists() {
+                Ok(true) => {
+                    ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
+                }
+                Ok(false) => ConfigFile::default(),
+                Err(e) => {
+                    return Err(CliErr::config(format!("{}: {e}", default_path.display())));
+                }
+            },
+            None => ConfigFile::default(),
+        },
+    };
+    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
+    Ok((file, env))
+}
+
 /// Offline database commands auto-detect the store unless one was explicitly selected.
 fn load_and_resolve_with_store(
     home: Option<PathBuf>,
@@ -1126,22 +1158,7 @@ fn load_and_resolve_with_store(
         cli_layer.logging.format = log_format;
     }
 
-    let file = match config_path {
-        Some(path) => ConfigFile::load(&path).map_err(|e| CliErr::config(e.to_string()))?,
-        None => match home.as_ref().map(|h| h.join("axion.toml")) {
-            Some(default_path) => match default_path.try_exists() {
-                Ok(true) => {
-                    ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
-                }
-                Ok(false) => ConfigFile::default(),
-                Err(e) => {
-                    return Err(CliErr::config(format!("{}: {e}", default_path.display())));
-                }
-            },
-            None => ConfigFile::default(),
-        },
-    };
-    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
+    let (file, env) = load_config_layers(home.as_deref(), config_path.as_deref())?;
     let explicit_store = cli_layer.storage.store.is_some()
         || env.storage.store.is_some()
         || file.storage.store.is_some();

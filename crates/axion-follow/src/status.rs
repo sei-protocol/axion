@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +26,6 @@ pub(crate) struct StatusOpts {
     pub interval_ms: u64,
     pub timeout_secs: u64,
     pub json: bool,
-    pub offline_data: Option<PathBuf>,
 }
 
 /// Complete point-in-time status snapshot (also the `--json` / NDJSON schema).
@@ -241,16 +239,6 @@ pub(crate) fn parse_interval_ms(raw: &str) -> Result<u64, CliErr> {
 }
 
 pub(crate) fn run_status(opts: StatusOpts) -> Result<ExitCode, CliErr> {
-    if opts.timeout_secs == 0 {
-        return Err(CliErr::config("timeout must be greater than 0"));
-    }
-    if opts.offline_data.is_some() && opts.watch {
-        return Err(CliErr::config("--offline cannot be combined with --watch"));
-    }
-    if let Some(ref data_dir) = opts.offline_data {
-        return crate::db_snap::run_db_inspect(data_dir, None, opts.json);
-    }
-
     let timeout = Duration::from_secs(opts.timeout_secs);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliErr::runtime(e.to_string()))?;
 

@@ -1220,6 +1220,76 @@ fn genesis_rejects_empty_alloc_and_classical_rejects_pq_genesis() {
         );
     }
 }
+
+#[test]
+fn offline_status_uses_the_configured_store_and_data_directory() {
+    use axion_storage::{Backend, Retention};
+
+    let home = tempfile::tempdir().unwrap();
+    let default = home.path().join("data");
+    let custom = home.path().join("custom");
+    for dir in [&default, &custom] {
+        fs::create_dir(dir).unwrap();
+        drop(Backend::Changelog.open(dir, Retention::ALL).unwrap());
+    }
+    let config = home.path().join("axion.toml");
+    let status = || {
+        let mut cmd = axion();
+        cmd.env_clear().args(["--json", "status", "--offline"]);
+        cmd
+    };
+    let check = |cmd: &mut Command, expected: &Path| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["data"], expected.to_str().unwrap());
+        assert_eq!(doc["store"], "changelog");
+    };
+    let mut by_home = status();
+    by_home.arg("--home").arg(home.path());
+    check(&mut by_home, &default);
+
+    // Leave a valid but stale store in <home>/data.
+    let file = format!("[node]\ndata = \"{}\"\n", custom.display());
+    write_file(&config, &file);
+    check(&mut by_home, &custom);
+    check(status().arg("--config").arg(&config), &custom);
+    check(status().env("AXION_DATA", &custom), &custom);
+    check(by_home.env("AXION_DATA", &default), &default);
+    check(by_home.arg("--data").arg(&custom), &custom);
+
+    let wrong_store = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no redb store found"));
+    };
+    let redb = || {
+        let mut cmd = status();
+        cmd.env("AXION_STORE", "redb");
+        cmd
+    };
+    wrong_store(redb().env("AXION_DATA", &custom));
+    wrong_store(redb().arg("--data").arg(&custom));
+    wrong_store(redb().arg("--home").arg(home.path()));
+
+    // A directory override must not reset the configured backend to auto-detection.
+    write_file(&config, "[storage]\nstore = \"redb\"\n");
+    wrong_store(&mut by_home);
+    let mut by_config = status();
+    by_config.arg("--config").arg(&config);
+    by_config.arg("--data").arg(&custom);
+    wrong_store(&mut by_config);
+    check(by_config.env("AXION_STORE", "changelog"), &custom);
+
+    let missing = status().output().unwrap();
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("AXION_DATA"));
+}
+
 #[test]
 fn status_rejects_offline_with_watch() {
     let dir = tempfile::tempdir().unwrap();

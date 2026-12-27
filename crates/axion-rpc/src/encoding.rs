@@ -229,7 +229,7 @@ pub(crate) fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObje
     Ok(TxEnv {
         caller: Address::from(caller),
         gas_limit,
-        gas_price: call_gas_price(call)?,
+        gas_price: call_gas_price(call, caller)?,
         tx_type: u8::from(field("accessList").is_some()),
         access_list: field("accessList")
             .map(access_list)
@@ -272,7 +272,7 @@ pub fn fuzz_params(data: &[u8]) {
                 let _ = u64_quantity(value);
             }
         }
-        let _ = call_gas_price(param);
+        let _ = call_gas_price(param, [0; 20]);
         if let Some(value) = param.get("accessList") {
             let _ = access_list(value);
         }
@@ -288,9 +288,9 @@ pub fn fuzz_params(data: &[u8]) {
     }
 }
 
-/// The price a call pays per gas with no base fee: `gasPrice`, or the
-/// priority fee capped by the fee cap.
-fn call_gas_price(call: &Value) -> Result<u128, ErrorObjectOwned> {
+/// The price a call pays per gas with no base fee. Like geth, check the tip
+/// against the original fee cap, which defaults to zero when omitted.
+fn call_gas_price(call: &Value, caller: [u8; 20]) -> Result<u128, ErrorObjectOwned> {
     let field = |name: &str| {
         let value = call.get(name).filter(|value| !value.is_null());
         value.map(u256).transpose()
@@ -305,8 +305,18 @@ fn call_gas_price(call: &Value) -> Result<u128, ErrorObjectOwned> {
                 "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified",
             ));
         }
-        (None, Some(cap), tip) => tip.map_or(cap, |tip| tip.min(cap)),
-        (None, None, _) => U256::ZERO,
+        (None, cap, Some(tip)) => {
+            let cap = cap.unwrap_or_default();
+            if tip > cap {
+                return Err(failed(format!(
+                    "max priority fee per gas higher than max fee per gas: address {}, \
+                     maxPriorityFeePerGas: {tip}, maxFeePerGas: {cap}",
+                    Address::from(caller).to_checksum(None)
+                )));
+            }
+            tip
+        }
+        (None, cap, None) => cap.unwrap_or_default(),
     };
     u128::try_from(price).map_err(|_| invalid("gas price above 128 bits"))
 }

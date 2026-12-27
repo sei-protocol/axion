@@ -236,6 +236,7 @@ async fn serves_the_ethereum_api() {
     );
     let empty = json!({hex20(address(&alice)): {}});
     let zero = json!({hex20(address(&alice)): {"balance": "0x0"}});
+    let sender = alloy_primitives::Address::from(address(&alice)).to_checksum(None);
     for (method, expected) in [("eth_call", "0x"), ("eth_estimateGas", "0x5208")] {
         let params = rpc_params![transfer.clone(), "latest", empty.clone()];
         assert_eq!(get(method, params).await, json!(expected));
@@ -266,6 +267,33 @@ async fn serves_the_ethereum_api() {
             };
             assert_eq!(error.code(), -32000);
             assert!(error.message().contains(message), "{error}");
+        }
+
+        let mut tx = transfer.clone();
+        tx["maxPriorityFeePerGas"] = json!("0x0");
+        assert_eq!(get(method, rpc_params![&tx]).await, json!(expected));
+        tx["maxPriorityFeePerGas"] = json!("0x2");
+        tx["maxFeePerGas"] = json!("0x2");
+        assert_eq!(get(method, rpc_params![tx]).await, json!(expected));
+        for cap in [None, Some(1)] {
+            let mut tx = transfer.clone();
+            tx["maxPriorityFeePerGas"] = json!("0x2");
+            if let Some(cap) = cap {
+                tx["maxFeePerGas"] = json!(format!("0x{cap:x}"));
+            }
+            let result = client.request::<Value, _>(method, rpc_params![tx]).await;
+            let Err(ClientError::Call(error)) = result else {
+                panic!("{method} should reject a tip above the fee cap");
+            };
+            assert_eq!(error.code(), -32000);
+            let cap = cap.unwrap_or_default();
+            assert_eq!(
+                error.message(),
+                format!(
+                    "max priority fee per gas higher than max fee per gas: address {sender}, \
+                     maxPriorityFeePerGas: 2, maxFeePerGas: {cap}"
+                )
+            );
         }
     }
     let unfunded = json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5"});

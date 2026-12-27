@@ -211,6 +211,15 @@ pub(crate) fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>,
 
 pub(crate) fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     let field = |name: &str| call.get(name).filter(|value| !value.is_null());
+    if let Some(chain_id) = field("chainId") {
+        let have = u256(chain_id)?;
+        let want = node.chain_id();
+        if have != U256::from(want) {
+            return Err(failed(format!(
+                "chainId does not match node's (have={have}, want={want})"
+            )));
+        }
+    }
     let caller = field("from").map(address).transpose()?.unwrap_or_default();
     let cap = node.max_tx_gas();
     let gas_limit = field("gas")
@@ -220,7 +229,7 @@ pub(crate) fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObje
     Ok(TxEnv {
         caller: Address::from(caller),
         gas_limit,
-        gas_price: call_gas_price(call)?,
+        gas_price: call_gas_price(call, caller)?,
         tx_type: u8::from(field("accessList").is_some()),
         access_list: field("accessList")
             .map(access_list)
@@ -263,7 +272,7 @@ pub fn fuzz_params(data: &[u8]) {
                 let _ = u64_quantity(value);
             }
         }
-        let _ = call_gas_price(param);
+        let _ = call_gas_price(param, [0; 20]);
         if let Some(value) = param.get("accessList") {
             let _ = access_list(value);
         }
@@ -279,17 +288,35 @@ pub fn fuzz_params(data: &[u8]) {
     }
 }
 
-/// The price a call pays per gas with no base fee: `gasPrice`, or the
-/// priority fee capped by the fee cap.
-fn call_gas_price(call: &Value) -> Result<u128, ErrorObjectOwned> {
+/// The price a call pays per gas with no base fee. Like geth, check the tip
+/// against the original fee cap, which defaults to zero when omitted.
+fn call_gas_price(call: &Value, caller: [u8; 20]) -> Result<u128, ErrorObjectOwned> {
     let field = |name: &str| {
         let value = call.get(name).filter(|value| !value.is_null());
         value.map(u256).transpose()
     };
-    let price = match (field("gasPrice")?, field("maxFeePerGas")?) {
-        (Some(price), _) => price,
-        (None, Some(cap)) => field("maxPriorityFeePerGas")?.map_or(cap, |tip| tip.min(cap)),
-        (None, None) => U256::ZERO,
+    let legacy = field("gasPrice")?;
+    let cap = field("maxFeePerGas")?;
+    let tip = field("maxPriorityFeePerGas")?;
+    let price = match (legacy, cap, tip) {
+        (Some(price), None, None) => price,
+        (Some(_), _, _) => {
+            return Err(failed(
+                "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified",
+            ));
+        }
+        (None, cap, Some(tip)) => {
+            let cap = cap.unwrap_or_default();
+            if tip > cap {
+                return Err(failed(format!(
+                    "max priority fee per gas higher than max fee per gas: address {}, \
+                     maxPriorityFeePerGas: {tip}, maxFeePerGas: {cap}",
+                    Address::from(caller).to_checksum(None)
+                )));
+            }
+            tip
+        }
+        (None, cap, None) => cap.unwrap_or_default(),
     };
     u128::try_from(price).map_err(|_| invalid("gas price above 128 bits"))
 }

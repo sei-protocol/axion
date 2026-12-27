@@ -154,12 +154,12 @@ pub(crate) fn register<C: Chain>(
         get_logs(&rpc, arg(&args(&params), 0)?)
     })?;
     module.register_blocking_method("eth_newFilter", |params, rpc, _| {
-        let criteria = arg(&args(&params), 0)?.clone();
+        let mut criteria = arg(&args(&params), 0)?.clone();
         Matcher::new(&criteria)?;
         if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
             hash(block)?;
         }
-        let start = poll_start(&*rpc.chain(), &criteria)?;
+        let start = poll_start(&*rpc.chain(), &mut criteria)?;
         let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
         Ok::<_, ErrorObjectOwned>(json!(id))
     })?;
@@ -460,18 +460,31 @@ fn numeric_bound(bound: Option<&Value>) -> Result<Option<u64>, ErrorObjectOwned>
 /// The first block a log filter's polls scan: 0 for a `blockHash` filter or
 /// an `earliest` `fromBlock`, a numeric `fromBlock` as given, and otherwise
 /// the block after the head.
-fn poll_start(node: &dyn Chain, criteria: &Value) -> Result<u64, ErrorObjectOwned> {
+fn poll_start(node: &dyn Chain, criteria: &mut Value) -> Result<u64, ErrorObjectOwned> {
     let field = |name: &str| criteria.get(name).filter(|value| !value.is_null());
     if field("blockHash").is_some() {
         return Ok(0);
     }
     let start = numeric_bound(field("fromBlock"))?.unwrap_or(node.head().number + 1);
-    match numeric_bound(field("toBlock"))? {
-        Some(to) if to < start => Err(invalid(format!(
-            "toBlock {to} is before the filter's start block {start}"
-        ))),
-        _ => Ok(start),
+    let earliest = node.earliest();
+    if start != 0 && start < earliest {
+        return Err(not_held(start, earliest));
     }
+    let Some(mut to) = numeric_bound(field("toBlock"))? else {
+        return Ok(start);
+    };
+    // An earliest upper bound is fixed at installation. An earliest lower
+    // bound follows retention until the first poll.
+    if to == 0 {
+        to = earliest;
+        criteria["toBlock"] = crate::encoding::quantity(to);
+    }
+    if to < start {
+        return Err(invalid(format!(
+            "toBlock {to} is before the filter's start block {start}"
+        )));
+    }
+    Ok(start)
 }
 
 /// What the filter installed as `id` matched since its previous poll: block
@@ -527,9 +540,14 @@ fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> Rp
             (number, number)
         }
         None => {
-            let head = rpc.chain().head().number;
+            let chain = rpc.chain();
+            let head = chain.head().number;
+            let mut from = *cursor;
+            if from == 0 {
+                from = chain.earliest();
+            }
             let last = numeric_bound(field("toBlock"))?.map_or(head, |to| to.min(head));
-            (*cursor, last)
+            (from, last)
         }
     };
     if from > last {
@@ -577,10 +595,15 @@ fn log_range(
             let number = block_number(node, &json!({ "blockHash": hash_value }))?;
             (number, number)
         }
-        None => (
-            from.map_or(Ok(head), |tag| block_number(node, tag))?,
-            to.map_or(Ok(head), |tag| block_number(node, tag))?,
-        ),
+        None => {
+            let resolve = |tag: &Value| match block_number(node, tag) {
+                Ok(0) => Ok(node.earliest()),
+                other => other,
+            };
+            let from = from.map_or(Ok(head), resolve)?;
+            let to = to.map_or(Ok(head), resolve)?;
+            (from, to)
+        }
     };
     // A successful historical query must cover the entire requested range.
     if from > to {

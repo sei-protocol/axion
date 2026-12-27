@@ -23,6 +23,7 @@ harness=$(git rev-parse HEAD)
 cat > bin/cargo <<'SH'
 #!/bin/sh
 set -eu
+echo build >> "$HOME/builds"
 target=${CARGO_TARGET_DIR:-target}/release
 mkdir -p "$target"
 cp /bin/true "$target/axion"
@@ -57,7 +58,7 @@ SH
 chmod +x bin/*
 
 race() {
-    env -i HOME="$dir" PATH="$dir/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 \
+    env -i CDPATH=. HOME="$dir" PATH="$dir/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 \
         BASELINE_REF="$baseline" PQ_RACE_DIR="target/test race" \
         SIZES=6 WORKLOADS=noop VARIANTS="classical sip5" RATES_6="10 20" \
         "$@" bash scripts/pq-race.sh
@@ -95,6 +96,24 @@ reject parameters VARIANTS=sip5 RATES_6=30
 reject parameters VARIANTS=sip5 PQ_CONSENSUS=mldsa65
 reject "used baseline" BASELINE_REF=HEAD
 [ "$(wc -l <runs)" -eq 2 ]
+
+# A later mismatch must not build or publish the earlier, missing workload.
+classical="target/test race/results/classical-6-noop.json"
+mv "$classical" saved-classical
+before=$(wc -l <builds)
+reject parameters STEP_SECS=45
+[ ! -e "$classical" ]
+[ "$(wc -l <builds)" -eq "$before" ]
+mv saved-classical "$classical"
+
+# Local changes to benchmark inputs cannot use the clean revision's cache.
+echo "# local edit" >> scripts/pq-race.sh
+reject "Benchmark sources differ"
+git restore scripts/pq-race.sh
+mkdir tools
+touch tools/build.rs
+reject "Benchmark sources differ"
+rm tools/build.rs
 
 # Earlier workloads are included in the report even when not requested.
 row="target/test race/results/sip5-6-noop.json"

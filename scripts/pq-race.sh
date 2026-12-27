@@ -46,10 +46,12 @@
 # Every result records the harness commit and load arguments. Classical results
 # also record the node's baseline_commit. Use a fresh PQ_RACE_DIR when switching
 # revisions, changing a cached workload's settings or upgrading an old cache.
+# Commit changes to the harness and build inputs before measuring.
 #
 # Counting the bytes validators exchange needs passwordless sudo for
 # iptables; without it those two fields are null.
 set -euo pipefail
+unset CDPATH
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=${PQ_RACE_DIR:-$root/target/pq-race}
@@ -76,6 +78,14 @@ mkdir -p "$work/results"
 work=$(cd "$work" && pwd -P)
 cd "$root"
 harness_commit=$(git rev-parse --verify HEAD)
+check_harness() {
+    local changes
+    changes=$(git status --porcelain -- Cargo.toml Cargo.lock .cargo crates tools scripts/pq-race.sh)
+    if [ -n "$changes" ] || [ "$(git rev-parse --verify HEAD)" != "$harness_commit" ]; then
+        echo "Benchmark sources differ from $harness_commit. Commit changes before running pq-race." >&2
+        exit 1
+    fi
+}
 
 # Pin even a fully cached classical run, without building its worktree.
 baseline_commit=
@@ -152,10 +162,6 @@ else:
 PY
 }
 
-report
-cargo build --release --locked --features pq -p axion-follow -p axion-pqload
-load=$root/target/release/axion-pqload
-
 stop() {
     local pid
     for pid in $([ -f "$work/pids" ] && awk '{print $2}' "$work/pids"); do
@@ -170,7 +176,6 @@ stop() {
     sudo -n iptables -F $chain 2>/dev/null || true
     sudo -n iptables -X $chain 2>/dev/null || true
 }
-trap stop EXIT
 
 # start NODE_BINARY NET_DIR: runs every node of the network in NET_DIR.
 start() {
@@ -225,60 +230,76 @@ build_baseline() {
     fi
 }
 
-read -r -a names <<<"$workloads"
-for variant in $variants; do
-    batch=()
-    if [ "$variant" = classical ]; then
-        auth=classical consensus=classical prefix=RATES
-        node=
-    else
-        case $variant in
-        sip5) auth=mldsa87 prefix=RATES ;;
-        sip5-slh) auth=shake192f prefix=SLH_RATES ;;
-        sip5-65) auth=mldsa65 prefix=RATES ;;
-        sip5-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
-        sip5-slh-batch) auth=shake192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
-        *) echo "unknown variant $variant" >&2; exit 1 ;;
-        esac
-        consensus=$pq_consensus
-        node=$root/target/release/axion
-    fi
-    for n in $sizes; do
-        size_rates=${prefix}_$n
-        read -r -a rates <<<"${!size_rates:-${!prefix}}"
-        total=$((1 + ${#rates[@]} * accounts))
-        net=$work/$variant-$n
-        for i in "${!names[@]}"; do
-            out=$work/results/$variant-$n-${names[$i]}.json
-            run_args=(--workload "${names[$i]}" --auth "$auth"
-                --rates "$(IFS=,; echo "${rates[*]}")" --step-secs "$step_secs"
-                --first-account 1 --accounts "$accounts"
-                --maker-share "$maker_share" --maker-rate "$maker_rate" "${batch[@]}")
-            params=(--validators "$n" --consensus "$consensus" "${run_args[@]}")
-            if [ -f "$out" ]; then
-                result check "$out" "${params[@]}"
-                continue
-            fi
-            if [ "$variant" = classical ] && [ -z "$node" ]; then
-                build_baseline "$baseline_commit"
-            fi
-            # Each workload has a network of its own, whose chain data goes
-            # once it is measured: a run writes tens of gigabytes.
-            rm -rf "$net"
-            "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"
-            start "$node" "$net"
-            "$load" run --dir "$net" "${run_args[@]}" \
-                --pids "$work/pids" --presigned "$work/presigned" --out "$out.tmp"
-            result stamp "$out.tmp" "${params[@]}"
-            mv "$out.tmp" "$out"
-            # What each node sent on each stream kind, where the node counts it.
-            for wire in "$net"/*/wire; do
-                [ -f "$wire" ] && sed "s|^|$(basename "$(dirname "$wire")") |" "$wire"
-            done >"${out%.json}.wire"
-            stop
-            rm -rf "$net"/*/data
+# Validate every requested cache hit before starting any build or measurement.
+# The second pass uses the same arguments and checks each hit again at reuse.
+workloads_for_run() {
+    local phase=$1
+    read -r -a names <<<"$workloads"
+    for variant in $variants; do
+        batch=()
+        if [ "$variant" = classical ]; then
+            auth=classical consensus=classical prefix=RATES
+            node=
+        else
+            case $variant in
+            sip5) auth=mldsa87 prefix=RATES ;;
+            sip5-slh) auth=shake192f prefix=SLH_RATES ;;
+            sip5-65) auth=mldsa65 prefix=RATES ;;
+            sip5-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
+            sip5-slh-batch) auth=shake192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
+            *) echo "unknown variant $variant" >&2; exit 1 ;;
+            esac
+            consensus=$pq_consensus
+            node=$root/target/release/axion
+        fi
+        for n in $sizes; do
+            size_rates=${prefix}_$n
+            read -r -a rates <<<"${!size_rates:-${!prefix}}"
+            total=$((1 + ${#rates[@]} * accounts))
+            net=$work/$variant-$n
+            for i in "${!names[@]}"; do
+                out=$work/results/$variant-$n-${names[$i]}.json
+                run_args=(--workload "${names[$i]}" --auth "$auth"
+                    --rates "$(IFS=,; echo "${rates[*]}")" --step-secs "$step_secs"
+                    --first-account 1 --accounts "$accounts"
+                    --maker-share "$maker_share" --maker-rate "$maker_rate" "${batch[@]}")
+                params=(--validators "$n" --consensus "$consensus" "${run_args[@]}")
+                if [ -f "$out" ]; then
+                    result check "$out" "${params[@]}"
+                    continue
+                fi
+                if [ "$phase" = check ]; then
+                    continue
+                fi
+                if [ "$variant" = classical ] && [ -z "$node" ]; then
+                    build_baseline "$baseline_commit"
+                fi
+                # Each workload has a network of its own, whose chain data goes
+                # once it is measured: a run writes tens of gigabytes.
+                rm -rf "$net"
+                "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"
+                start "$node" "$net"
+                "$load" run --dir "$net" "${run_args[@]}" \
+                    --pids "$work/pids" --presigned "$work/presigned" --out "$out.tmp"
+                result stamp "$out.tmp" "${params[@]}"
+                mv "$out.tmp" "$out"
+                # What each node sent on each stream kind, where the node counts it.
+                for wire in "$net"/*/wire; do
+                    [ -f "$wire" ] && sed "s|^|$(basename "$(dirname "$wire")") |" "$wire"
+                done >"${out%.json}.wire"
+                stop
+                rm -rf "$net"/*/data
+            done
         done
     done
-done
+}
 
+check_harness
+report
+workloads_for_run check
+cargo build --release --locked --features pq -p axion-follow -p axion-pqload
+check_harness
+load=$root/target/release/axion-pqload
+trap stop EXIT
+workloads_for_run measure
 report "${PQ_RACE_OUT:-$root/pq-race.json}"

@@ -291,6 +291,7 @@ impl Matcher {
         let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
         let addresses = match field("address") {
             None => None,
+            Some(Value::Array(list)) if list.is_empty() => None,
             Some(Value::Array(list)) => Some(
                 list.iter()
                     .map(address)
@@ -304,6 +305,7 @@ impl Matcher {
                 .iter()
                 .map(|position| match position {
                     Value::Null => Ok(None),
+                    Value::Array(list) if list.is_empty() => Ok(None),
                     Value::Array(list) => list
                         .iter()
                         .map(hash)
@@ -318,18 +320,20 @@ impl Matcher {
     }
 
     fn matches(&self, log: &axion_engine::Log) -> bool {
+        // A wildcard still requires a topic at that position.
+        if self.topics.len() > log.topics.len() {
+            return false;
+        }
         let address_matches = self
             .addresses
             .as_ref()
             .is_none_or(|set| set.contains(&log.address));
         address_matches
-            && self.topics.iter().enumerate().all(|(position, wanted)| {
-                wanted.as_ref().is_none_or(|set| {
-                    log.topics
-                        .get(position)
-                        .is_some_and(|topic| set.contains(topic))
-                })
-            })
+            && self
+                .topics
+                .iter()
+                .zip(&log.topics)
+                .all(|(wanted, topic)| wanted.as_ref().is_none_or(|set| set.contains(topic)))
     }
 
     /// The matching logs in blocks `from` through `to`, or none when more
@@ -384,6 +388,23 @@ impl Matcher {
         }
         true
     }
+}
+
+#[test]
+fn empty_alternatives_are_wildcards_but_topic_positions_must_exist() {
+    let log = axion_engine::Log {
+        address: [1; 20],
+        topics: vec![[7; 32]],
+        data: Vec::new(),
+    };
+    let matches = |filter: Value| Matcher::new(&filter).unwrap().matches(&log);
+    let topic = data(&log.topics[0]);
+    assert!(matches(json!({"address": []})));
+    assert!(matches(json!({"topics": [[]]})));
+    assert!(matches(json!({"topics": [null]})));
+    assert!(!matches(json!({"topics": [topic, null]})));
+    assert!(!matches(json!({"topics": [topic, []]})));
+    assert!(!matches(json!({"topics": [[data(&[8; 32])]]})));
 }
 
 fn filter_id(args: &[Value]) -> Result<String, ErrorObjectOwned> {

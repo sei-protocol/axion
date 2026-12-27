@@ -238,7 +238,9 @@ async fn serves_executed_roads_over_rpc() {
     let store: Arc<dyn Store> = Arc::new(store);
     let mut chain = chain();
     (chain.store, chain.network.gas_limit) = (Some(store.clone()), 30_000_000_000);
-    let (addr, _server) = axion_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
+    chain.next = 1;
+    let rpc = Rpc::new(chain);
+    let (addr, _server) = axion_rpc::serve(rpc.clone(), ([127, 0, 0, 1], 0).into())
         .await
         .unwrap();
     let client = HttpClientBuilder::default()
@@ -246,6 +248,19 @@ async fn serves_executed_roads_over_rpc() {
         .unwrap();
     let hex = |bytes: &[u8]| json!(format!("0x{}", hex::encode(bytes)));
     let get = |method: &'static str, params| client.request::<Value, _>(method, params);
+
+    // A filter capped at genesis must not follow the retention floor to road 7.
+    let install = |criteria: Value| get("eth_newFilter", rpc_params![criteria]);
+    let changes = |id: &Value| get("eth_getFilterChanges", rpc_params![id]);
+    let full = |id: &Value| get("eth_getFilterLogs", rpc_params![id]);
+    let bounds = json!({"fromBlock": "earliest", "toBlock": "earliest"});
+    let genesis = install(bounds.clone()).await.unwrap();
+    let at_head = install(json!({"toBlock": "0x7"})).await.unwrap();
+    rpc.chain_mut().next = 9;
+    assert_eq!(full(&genesis).await.unwrap(), json!([]));
+    assert_eq!(changes(&genesis).await.unwrap(), json!([]));
+    let err = full(&at_head).await.unwrap_err();
+    assert!(matches!(err, ClientError::Call(e) if e.code() == -32602));
 
     assert_eq!(
         get("eth_blockNumber", rpc_params![]).await.unwrap(),
@@ -329,15 +344,34 @@ async fn serves_executed_roads_over_rpc() {
     assert!(matches!(all.await, Err(ClientError::Call(e)) if e.code() == -32602));
     let poll = get("eth_getFilterChanges", rpc_params![id]);
     assert_eq!(poll.await.unwrap(), held);
-    // A filter below them fails once, then reads from road 7 on.
-    let filter = get(
-        "eth_newFilter",
-        rpc_params![json!({"fromBlock": "earliest"})],
-    );
-    let filter = filter.await.unwrap();
-    let changes = || get("eth_getFilterChanges", rpc_params![filter.clone()]);
-    assert!(changes().await.is_err());
-    assert_eq!(changes().await.unwrap(), held);
+    // Both earliest spellings start at road 7. Reject already empty ranges.
+    let refused = install(json!({"fromBlock": "0x6"})).await.unwrap_err();
+    assert!(refused.to_string().contains("starts at block 7"));
+    let invalid = json!({"fromBlock": "earliest", "toBlock": "0x6"});
+    let err = install(invalid).await.unwrap_err();
+    assert!(matches!(err, ClientError::Call(e) if e.code() == -32602));
+    for tag in ["earliest", "0x0"] {
+        assert_eq!(logs(tag).await.unwrap(), held);
+        let id = install(json!({"fromBlock": tag})).await.unwrap();
+        assert_eq!(changes(&id).await.unwrap(), held);
+        assert_eq!(changes(&id).await.unwrap(), json!([]));
+        let bounds = json!({"fromBlock": tag, "toBlock": tag});
+        let id = install(bounds).await.unwrap();
+        assert_eq!(full(&id).await.unwrap(), json!([held[0]]));
+        assert_eq!(changes(&id).await.unwrap(), json!([held[0]]));
+        assert_eq!(changes(&id).await.unwrap(), json!([]));
+    }
+    // If retention advances before the first poll, only the lower bound follows it.
+    let open = install(json!({"fromBlock": "earliest"})).await.unwrap();
+    let fixed = install(bounds).await.unwrap();
+    {
+        let mut chain = rpc.chain_mut();
+        chain.head = Some(Arc::new(eight));
+        chain.store = None;
+    }
+    assert_eq!(changes(&open).await.unwrap(), json!([held[1]]));
+    assert_eq!(changes(&fixed).await.unwrap(), json!([]));
+    assert_eq!(full(&fixed).await.unwrap(), json!([]));
     fs::remove_dir_all(&dir).unwrap();
 }
 

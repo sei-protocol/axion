@@ -44,6 +44,8 @@ pub const MAX_FILTER_BYTES: usize = 1 << 20;
 /// and the first block its next poll scans.
 pub(crate) struct Filter {
     logs: Option<Box<[u8]>>,
+    // A fixed upper bound is a literal height, even at genesis.
+    end: Option<u64>,
     pub cursor: Mutex<u64>,
 }
 
@@ -81,7 +83,7 @@ impl Filters {
     }
 
     /// Installs a filter and returns its ID.
-    pub fn add(&self, logs: Option<Value>, cursor: u64) -> Result<String, String> {
+    fn add(&self, logs: Option<Value>, cursor: u64, end: Option<u64>) -> Result<String, String> {
         let logs = logs
             .as_ref()
             .map(serde_json::to_vec)
@@ -114,6 +116,7 @@ impl Filters {
         };
         let filter = Arc::new(Filter {
             logs: logs.map(Vec::into_boxed_slice),
+            end,
             cursor: Mutex::new(cursor),
         });
         installed.insert(
@@ -151,7 +154,7 @@ pub(crate) fn register<C: Chain>(
     module: &mut RpcModule<Rpc<C>>,
 ) -> Result<(), RegisterMethodError> {
     module.register_blocking_method("eth_getLogs", |params, rpc, _| {
-        get_logs(&rpc, arg(&args(&params), 0)?)
+        get_logs(&rpc, arg(&args(&params), 0)?, None)
     })?;
     module.register_blocking_method("eth_newFilter", |params, rpc, _| {
         let criteria = arg(&args(&params), 0)?.clone();
@@ -159,13 +162,16 @@ pub(crate) fn register<C: Chain>(
         if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
             hash(block)?;
         }
-        let start = poll_start(&*rpc.chain(), &criteria)?;
-        let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
+        let (start, end) = poll_bounds(&*rpc.chain(), &criteria)?;
+        let id = rpc
+            .filters
+            .add(Some(criteria), start, end)
+            .map_err(failed)?;
         Ok::<_, ErrorObjectOwned>(json!(id))
     })?;
     module.register_blocking_method("eth_newBlockFilter", |_, rpc, _| {
         let start = rpc.chain().head().number + 1;
-        let id = rpc.filters.add(None, start).map_err(failed)?;
+        let id = rpc.filters.add(None, start, None).map_err(failed)?;
         Ok::<_, ErrorObjectOwned>(json!(id))
     })?;
     module.register_method("eth_newPendingTransactionFilter", |params, _, _| {
@@ -181,7 +187,7 @@ pub(crate) fn register<C: Chain>(
         let id = filter_id(&args(&params))?;
         let filter = rpc.filters.get(&id).ok_or_else(no_filter)?;
         match filter.criteria().map_err(|e| failed(e.to_string()))? {
-            Some(criteria) => get_logs(&rpc, &criteria),
+            Some(criteria) => get_logs(&rpc, &criteria, filter.end),
             None => Err(no_filter()),
         }
     })?;
@@ -225,14 +231,10 @@ pub(crate) fn pending_filter_args(params: &Params) -> Result<(), ErrorObjectOwne
 }
 /// Scans each block under its own lock, so a long scan does not hold up
 /// whatever extends the chain.
-fn get_logs<C: Chain>(rpc: &Rpc<C>, filter: &Value) -> RpcResult {
-    let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
-    let (from, to) = log_range(
-        &*rpc.chain(),
-        field("blockHash"),
-        field("fromBlock"),
-        field("toBlock"),
-    )?;
+fn get_logs<C: Chain>(rpc: &Rpc<C>, filter: &Value, end: Option<u64>) -> RpcResult {
+    let Some((from, to)) = log_range(&*rpc.chain(), filter, end)? else {
+        return Ok(json!([]));
+    };
     let logs = Matcher::new(filter)?
         .scan(rpc, from, to)
         .map_err(|(number, _)| not_held(number, rpc.chain().earliest()))?;
@@ -457,21 +459,30 @@ pub(crate) fn numeric_bound(bound: Option<&Value>) -> Result<Option<u64>, ErrorO
     }
 }
 
-/// The first block a log filter's polls scan: 0 for a `blockHash` filter or
-/// an `earliest` `fromBlock`, a numeric `fromBlock` as given, and otherwise
-/// the block after the head.
-fn poll_start(node: &dyn Chain, criteria: &Value) -> Result<u64, ErrorObjectOwned> {
-    let field = |name: &str| criteria.get(name).filter(|value| !value.is_null());
+/// An earliest lower bound follows retention until the first poll. An
+/// earliest upper bound is fixed when the filter is installed.
+fn poll_bounds(node: &dyn Chain, filter: &Value) -> Result<(u64, Option<u64>), ErrorObjectOwned> {
+    let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
     if field("blockHash").is_some() {
-        return Ok(0);
+        return Ok((0, None));
     }
     let start = numeric_bound(field("fromBlock"))?.unwrap_or(node.head().number + 1);
-    match numeric_bound(field("toBlock"))? {
-        Some(to) if to < start => Err(invalid(format!(
-            "toBlock {to} is before the filter's start block {start}"
-        ))),
-        _ => Ok(start),
+    let earliest = node.earliest();
+    if start != 0 && start < earliest {
+        return Err(not_held(start, earliest));
     }
+    let end = match numeric_bound(field("toBlock"))? {
+        Some(0) => earliest,
+        Some(to) => to,
+        None => return Ok((start, None)),
+    };
+    let first = start.max(earliest);
+    if end < first {
+        return Err(invalid(format!(
+            "toBlock {end} is before the filter's start block {first}"
+        )));
+    }
+    Ok((start, Some(end)))
 }
 
 /// What the filter installed as `id` matched since its previous poll: block
@@ -481,7 +492,7 @@ fn filter_changes<C: Chain>(rpc: &Rpc<C>, id: &str) -> RpcResult {
     let mut cursor = filter.cursor();
     match filter.criteria().map_err(|e| failed(e.to_string()))? {
         None => block_changes(rpc, id, &mut cursor),
-        Some(criteria) => log_changes(rpc, &criteria, &mut cursor),
+        Some(criteria) => log_changes(rpc, &criteria, &mut cursor, filter.end),
     }
 }
 
@@ -527,7 +538,12 @@ fn block_changes<C: Chain>(rpc: &Rpc<C>, id: &str, cursor: &mut u64) -> RpcResul
 /// [`MAX_LOGS`] match, it scans fewer blocks, and fails on a block that alone
 /// has more, moving past it. It stops before a block it does not hold, and
 /// fails on that block, moving past the blocks pruned from its history.
-fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> RpcResult {
+fn log_changes<C: Chain>(
+    rpc: &Rpc<C>,
+    criteria: &Value,
+    cursor: &mut u64,
+    end: Option<u64>,
+) -> RpcResult {
     let field = |name: &str| criteria.get(name).filter(|value| !value.is_null());
     let (from, last) = match field("blockHash") {
         Some(_) if *cursor > 0 => return Ok(json!([])),
@@ -540,9 +556,13 @@ fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> Rp
             (number, number)
         }
         None => {
-            let head = rpc.chain().head().number;
-            let last = numeric_bound(field("toBlock"))?.map_or(head, |to| to.min(head));
-            (*cursor, last)
+            let chain = rpc.chain();
+            let head = chain.head().number;
+            let mut from = *cursor;
+            if from == 0 {
+                from = chain.earliest();
+            }
+            (from, end.map_or(head, |to| to.min(head)))
         }
     };
     if from > last {
@@ -580,20 +600,31 @@ fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> Rp
 
 fn log_range(
     node: &dyn Chain,
-    block_hash: Option<&Value>,
-    from: Option<&Value>,
-    to: Option<&Value>,
-) -> Result<(u64, u64), ErrorObjectOwned> {
+    filter: &Value,
+    end: Option<u64>,
+) -> Result<Option<(u64, u64)>, ErrorObjectOwned> {
+    let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
     let head = node.head().number;
-    let (from, to) = match block_hash {
+    let (from, to) = match field("blockHash") {
         Some(hash_value) => {
             let number = block_number(node, &json!({ "blockHash": hash_value }))?;
             (number, number)
         }
-        None => (
-            from.map_or(Ok(head), |tag| block_number(node, tag))?,
-            to.map_or(Ok(head), |tag| block_number(node, tag))?,
-        ),
+        None => {
+            let resolve = |tag: &Value| match block_number(node, tag) {
+                Ok(0) => Ok(node.earliest()),
+                other => other,
+            };
+            let from = field("fromBlock").map_or(Ok(head), resolve)?;
+            let to = match end {
+                // Only a range lost to pruning is empty. A head tag past a
+                // still-retained end is an ordinary reversed range.
+                Some(last) if from > last && node.earliest() > last => return Ok(None),
+                Some(last) => last,
+                None => field("toBlock").map_or(Ok(head), resolve)?,
+            };
+            (from, to)
+        }
     };
     // A successful historical query must cover the entire requested range.
     if from > to {
@@ -608,5 +639,5 @@ fn log_range(
             "block range must be at most {MAX_LOG_BLOCKS} blocks"
         )));
     }
-    Ok((from, to))
+    Ok(Some((from, to)))
 }

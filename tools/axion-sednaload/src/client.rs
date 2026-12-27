@@ -704,7 +704,7 @@ mod tests {
                 .to_string();
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
                     reply.len()
                 );
             }
@@ -726,7 +726,8 @@ mod tests {
         assert_eq!(client.gas_price().await.unwrap(), 1);
         // Once the second lane is ineligible its quote cannot rescue the first.
         client.ratchet = SenderRatchet::new(&[[0; 32]], [1; 32]);
-        assert!(client.gas_price().await.is_err());
+        let err = client.gas_price().await.unwrap_err();
+        assert!(err.contains("no quote"), "{err}");
         client.ratchet = SenderRatchet::new(&[[1; 32]], [1; 32]);
         assert_eq!(client.gas_price().await.unwrap(), 1);
     }

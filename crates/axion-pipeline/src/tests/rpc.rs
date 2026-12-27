@@ -495,6 +495,64 @@ async fn reports_transaction_history_read_errors_over_rpc() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn block_filter_retries_read_errors_but_commits_a_prefix_before_a_gap() {
+    use jsonrpsee::core::client::{ClientT, Error};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use redb::TableDefinition;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
+        store.record(&shared(&[road(7), road(8)]), 0).unwrap();
+        store.sync().unwrap();
+    }
+    {
+        let db = redb::Database::open(dir.path().join("history.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(TableDefinition::<u64, &[u8]>::new("roads"))
+            .unwrap()
+            .insert(8, &b""[..])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
+    let mut chain = chain();
+    chain.next = 7;
+    chain.store = Some(Arc::new(store));
+    let rpc = Rpc::new(chain);
+    let (addr, _server) = axion_rpc::serve(rpc.clone(), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let id: String = client
+        .request("eth_newBlockFilter", rpc_params![])
+        .await
+        .unwrap();
+    let poll = || client.request::<Value, _>("eth_getFilterChanges", rpc_params![&id]);
+    let hash = |n| format!("0x{}", hex::encode(road(n).hash));
+    assert_eq!(poll().await.unwrap(), json!([]));
+
+    {
+        let mut chain = rpc.chain_mut();
+        chain.next = 11;
+        chain.head = Some(Arc::new(road(10)));
+    }
+    // Road 8 is unreadable. The caller must still get road 7 on retry.
+    assert!(matches!(poll().await, Err(Error::Call(e)) if e.code() == -32603));
+    rpc.chain().recent_roads.keep(Arc::new(road(8)));
+    assert_eq!(poll().await.unwrap(), json!([hash(7), hash(8)]));
+    // Road 9 is absent. Resume there once it arrives, without replaying 7 or 8.
+    rpc.chain().recent_roads.keep(Arc::new(road(9)));
+    assert_eq!(poll().await.unwrap(), json!([hash(9), hash(10)]));
+    assert_eq!(poll().await.unwrap(), json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reports_block_history_read_errors_over_rpc() {
     use jsonrpsee::core::client::{ClientT, Error};
     use jsonrpsee::http_client::HttpClientBuilder;

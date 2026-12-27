@@ -498,14 +498,27 @@ fn block_changes<C: Chain>(rpc: &Rpc<C>, id: &str, cursor: &mut u64) -> RpcResul
             "filter does not exist: it was not polled for more than {MAX_BLOCK_FILTER_HASHES} blocks"
         )));
     }
+    // A missing block ends a successful prefix. A read error returns no
+    // hashes, so the next poll must retry the entire range.
+    let mut next = *cursor;
     let mut hashes = Vec::new();
-    while *cursor <= head {
-        let Some(block) = rpc.chain().block(*cursor).map(|block| block.hash) else {
-            break;
+    while next <= head {
+        let chain = rpc.chain();
+        let hash = match chain.lookup(next).map(Lookup::read) {
+            Some(Ok(block)) => block.hash,
+            Some(Err(read)) => {
+                drop(chain);
+                let Some((block, ())) = read().map_err(crate::encoding::history_failed)? else {
+                    break;
+                };
+                block.hash
+            }
+            None => break,
         };
-        hashes.push(data(&block));
-        *cursor += 1;
+        hashes.push(data(&hash));
+        next += 1;
     }
+    *cursor = next;
     Ok(Value::Array(hashes))
 }
 

@@ -821,22 +821,19 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 if watch {
                     return Err(CliErr::config("--offline cannot be combined with --watch"));
                 }
-                // An environment-only inspection needs no genesis or node configuration.
-                let env_only = data.is_none() && cli.home.is_none() && cli.config.is_none();
-                let (data, store) = if env_only {
-                    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
-                    (env.node.data, env.storage.store)
-                } else {
-                    (data, None)
-                };
-                return run_db(
-                    cli.home,
-                    cli.config,
-                    cli.log_level,
-                    cli.log_format,
-                    DbCmd::Inspect { data, store },
-                    cli.json,
-                );
+                // Read the configured backend even with --data. An offline
+                // inspection can run without a genesis or a complete node config.
+                let (file, env) = load_config_layers(cli.home.as_deref(), cli.config.as_deref())?;
+                let cfg = file.merge(env);
+                let data = data
+                    .or(cfg.node.data)
+                    .or_else(|| cli.home.map(|h| h.join("data")))
+                    .ok_or_else(|| {
+                        CliErr::config(
+                            "status --offline requires --data, AXION_DATA, [node].data or --home",
+                        )
+                    })?;
+                return crate::db_snap::run_db_inspect(&data, cfg.storage.store, cli.json);
             }
             let need_cfg = cli.config.is_some()
                 || (cli.home.is_some() && (metrics.is_none() || rpc.is_none()));
@@ -1123,6 +1120,29 @@ fn resolve_optional_config(
     .map(Some)
 }
 
+fn load_config_layers(
+    home: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Result<(ConfigFile, ConfigFile), CliErr> {
+    let file = match config_path {
+        Some(path) => ConfigFile::load(path).map_err(|e| CliErr::config(e.to_string()))?,
+        None => match home.map(|h| h.join("axion.toml")) {
+            Some(default_path) => match default_path.try_exists() {
+                Ok(true) => {
+                    ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
+                }
+                Ok(false) => ConfigFile::default(),
+                Err(e) => {
+                    return Err(CliErr::config(format!("{}: {e}", default_path.display())));
+                }
+            },
+            None => ConfigFile::default(),
+        },
+    };
+    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
+    Ok((file, env))
+}
+
 /// Offline database commands auto-detect the store unless one was explicitly selected.
 fn load_and_resolve_with_store(
     home: Option<PathBuf>,
@@ -1138,22 +1158,7 @@ fn load_and_resolve_with_store(
         cli_layer.logging.format = log_format;
     }
 
-    let file = match config_path {
-        Some(path) => ConfigFile::load(&path).map_err(|e| CliErr::config(e.to_string()))?,
-        None => match home.as_ref().map(|h| h.join("axion.toml")) {
-            Some(default_path) => match default_path.try_exists() {
-                Ok(true) => {
-                    ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
-                }
-                Ok(false) => ConfigFile::default(),
-                Err(e) => {
-                    return Err(CliErr::config(format!("{}: {e}", default_path.display())));
-                }
-            },
-            None => ConfigFile::default(),
-        },
-    };
-    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
+    let (file, env) = load_config_layers(home.as_deref(), config_path.as_deref())?;
     let explicit_store = cli_layer.storage.store.is_some()
         || env.storage.store.is_some()
         || file.storage.store.is_some();

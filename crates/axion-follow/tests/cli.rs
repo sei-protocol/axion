@@ -1254,27 +1254,40 @@ fn offline_status_uses_the_configured_store_and_data_directory() {
     check(&mut by_home, &default);
 
     // Leave a valid but stale store in <home>/data.
-    write_file(
-        &config,
-        &format!(
-            "[node]\ngenesis = \"genesis.json\"\ndata = \"{}\"\n",
-            custom.display()
-        ),
-    );
+    let file = format!("[node]\ndata = \"{}\"\n", custom.display());
+    write_file(&config, &file);
     check(&mut by_home, &custom);
     check(status().arg("--config").arg(&config), &custom);
     check(status().env("AXION_DATA", &custom), &custom);
     check(by_home.env("AXION_DATA", &default), &default);
     check(by_home.arg("--data").arg(&custom), &custom);
 
-    let wrong = status()
-        .arg("--home")
-        .arg(home.path())
-        .env("AXION_STORE", "redb")
-        .output()
-        .unwrap();
-    assert_eq!(wrong.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("no redb store found"));
+    let wrong_store = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no redb store found"));
+    };
+    let redb = || {
+        let mut cmd = status();
+        cmd.env("AXION_STORE", "redb");
+        cmd
+    };
+    wrong_store(redb().env("AXION_DATA", &custom));
+    wrong_store(redb().arg("--data").arg(&custom));
+    wrong_store(redb().arg("--home").arg(home.path()));
+
+    // A directory override must not reset the configured backend to auto-detection.
+    write_file(&config, "[storage]\nstore = \"redb\"\n");
+    wrong_store(&mut by_home);
+    let mut by_config = status();
+    by_config.arg("--config").arg(&config);
+    by_config.arg("--data").arg(&custom);
+    wrong_store(&mut by_config);
+    check(by_config.env("AXION_STORE", "changelog"), &custom);
+
+    let missing = status().output().unwrap();
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("AXION_DATA"));
 }
 
 #[test]

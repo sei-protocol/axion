@@ -43,7 +43,7 @@ if command == "net":
     (net / "validators").write_text(options["--validators"])
 else:
     with open("runs", "a") as runs:
-        print(net.name, file=runs)
+        print(options["--presigned"], file=runs)
     Path(options["--out"]).write_text(json.dumps({
         "workload": options["--workload"],
         "validators": int((net / "validators").read_text()),
@@ -59,7 +59,7 @@ chmod +x bin/*
 
 race() {
     env -i CDPATH=. HOME="$dir" PATH="$dir/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 \
-        BASELINE_REF="$baseline" PQ_RACE_DIR="target/test race" \
+        BASELINE_REF="$baseline" PQ_RACE_DIR="target/test race" CARGO_TARGET_DIR=elsewhere \
         SIZES=6 WORKLOADS=noop VARIANTS="classical sip5" RATES_6="10 20" \
         "$@" bash scripts/pq-race.sh
 }
@@ -81,6 +81,8 @@ from pathlib import Path
 report = json.loads(Path("pq-race.json").read_text())
 assert report["commit"] == sys.argv[1]
 assert report["baseline_commit"] == sys.argv[2]
+presigned = Path.cwd() / "target/test race/presigned" / sys.argv[1]
+assert Path("runs").read_text().splitlines() == [str(presigned)] * 2
 for variant in ("classical", "sip5"):
     row = report[variant]["n6"]["noop"]
     assert row["variant"] == variant

@@ -40,8 +40,8 @@
 #
 # An SLH-DSA-SHAKE-192f signature takes a core a tenth of a second, so the first
 # sip5-slh run signs for some minutes before it sends. The signed
-# transactions are kept in PQ_RACE_DIR/presigned and a later run, of any
-# network size, sends them again.
+# transactions are kept in PQ_RACE_DIR/presigned/<harness_commit> and a later
+# run of the same revision, at any network size, sends them again.
 #
 # Every result records the harness commit and load arguments. Classical results
 # also record the node's baseline_commit. Use a fresh PQ_RACE_DIR when switching
@@ -80,7 +80,8 @@ cd "$root"
 harness_commit=$(git rev-parse --verify HEAD)
 check_harness() {
     local changes
-    changes=$(git status --porcelain -- Cargo.toml Cargo.lock .cargo crates tools scripts/pq-race.sh)
+    changes=$(git status --porcelain -- Cargo.toml Cargo.lock .cargo crates tools \
+        rust-toolchain rust-toolchain.toml scripts/pq-race.sh)
     if [ -n "$changes" ] || [ "$(git rev-parse --verify HEAD)" != "$harness_commit" ]; then
         echo "Benchmark sources differ from $harness_commit. Commit changes before running pq-race." >&2
         exit 1
@@ -280,7 +281,7 @@ workloads_for_run() {
                 "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"
                 start "$node" "$net"
                 "$load" run --dir "$net" "${run_args[@]}" \
-                    --pids "$work/pids" --presigned "$work/presigned" --out "$out.tmp"
+                    --pids "$work/pids" --presigned "$work/presigned/$harness_commit" --out "$out.tmp"
                 result stamp "$out.tmp" "${params[@]}"
                 mv "$out.tmp" "$out"
                 # What each node sent on each stream kind, where the node counts it.
@@ -297,7 +298,7 @@ workloads_for_run() {
 check_harness
 report
 workloads_for_run check
-cargo build --release --locked --features pq -p axion-follow -p axion-pqload
+CARGO_TARGET_DIR="$root/target" cargo build --release --locked --features pq -p axion-follow -p axion-pqload
 check_harness
 load=$root/target/release/axion-pqload
 trap stop EXIT

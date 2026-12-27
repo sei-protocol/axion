@@ -443,8 +443,8 @@ fn no_filter() -> ErrorObjectOwned {
     failed("filter does not exist")
 }
 
-/// A block number a filter names as a number or as `earliest`.
-fn numeric_bound(bound: Option<&Value>) -> Result<Option<u64>, ErrorObjectOwned> {
+/// Parse a range bound without reading the chain. Zero denotes earliest and None the head.
+pub(crate) fn numeric_bound(bound: Option<&Value>) -> Result<Option<u64>, ErrorObjectOwned> {
     match bound.filter(|bound| !bound.is_null()) {
         None => Ok(None),
         Some(Value::String(tag))

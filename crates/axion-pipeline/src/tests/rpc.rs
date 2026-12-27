@@ -223,7 +223,7 @@ async fn rejects_oversized_log_filter_criteria() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serves_executed_roads_over_rpc() {
-    use jsonrpsee::core::client::ClientT;
+    use jsonrpsee::core::client::{ClientT, Error as ClientError};
     use jsonrpsee::http_client::HttpClientBuilder;
     use jsonrpsee::rpc_params;
     use serde_json::json;
@@ -313,6 +313,22 @@ async fn serves_executed_roads_over_rpc() {
     }
     let held = logs("0x7").await.unwrap();
     assert_eq!(held.as_array().map(Vec::len), Some(2));
+    let range = |from, to| {
+        let filter = json!({"fromBlock": from, "toBlock": to});
+        get("eth_getLogs", rpc_params![filter])
+    };
+    assert_eq!(range("0x7", "0x8").await.unwrap(), held);
+    for (from, to) in [("0x7", "0x9"), ("0x9", "0xa"), ("0x8", "0x7")] {
+        let err = range(from, to).await.unwrap_err();
+        assert!(matches!(err, ClientError::Call(e) if e.code() == -32602));
+    }
+    // A full read needs road 9, but incremental polls can already serve 7 and 8.
+    let future = json!({"fromBlock": "0x7", "toBlock": "0x9"});
+    let id = get("eth_newFilter", rpc_params![future]).await.unwrap();
+    let all = get("eth_getFilterLogs", rpc_params![id.clone()]);
+    assert!(matches!(all.await, Err(ClientError::Call(e)) if e.code() == -32602));
+    let poll = get("eth_getFilterChanges", rpc_params![id]);
+    assert_eq!(poll.await.unwrap(), held);
     // A filter below them fails once, then reads from road 7 on.
     let filter = get(
         "eth_newFilter",

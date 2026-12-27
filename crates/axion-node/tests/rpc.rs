@@ -231,9 +231,21 @@ async fn serves_the_ethereum_api() {
     );
     let transfer = json!({"from": hex20(address(&alice)), "to": hex20(bob), "value": "0x1"});
     assert_eq!(
-        get("eth_estimateGas", rpc_params![transfer]).await,
+        get("eth_estimateGas", rpc_params![transfer.clone()]).await,
         json!("0x5208")
     );
+    let empty = json!({hex20(address(&alice)): {}});
+    let zero = json!({hex20(address(&alice)): {"balance": "0x0"}});
+    for (method, expected) in [("eth_call", "0x"), ("eth_estimateGas", "0x5208")] {
+        let params = rpc_params![transfer.clone(), "latest", empty.clone()];
+        assert_eq!(get(method, params).await, json!(expected));
+        let params = rpc_params![transfer.clone(), "latest", zero.clone()];
+        let err = client
+            .request::<Value, _>(method, params)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Call(e) if e.code() == -32000));
+    }
     let unfunded = json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5"});
     let funded = json!({hex20([0xf0; 20]): {"balance": "0x5"}});
     assert_eq!(

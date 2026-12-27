@@ -193,19 +193,20 @@ pub(crate) fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>,
     let Some(accounts) = value.and_then(Value::as_object) else {
         return Ok(HashMap::new());
     };
-    accounts
-        .iter()
-        .map(|(account, fields)| {
-            let fields = fields
-                .as_object()
-                .ok_or_else(|| invalid("override is not an object"))?;
-            if fields.keys().any(|field| field != "balance") {
-                return Err(invalid("only balance overrides are supported"));
-            }
-            let balance = fields.get("balance").map_or(Ok(U256::ZERO), u256)?;
-            Ok((Address::from(address(&json!(account))?), balance))
-        })
-        .collect()
+    let mut balances = HashMap::new();
+    for (account, fields) in accounts {
+        let fields = fields
+            .as_object()
+            .ok_or_else(|| invalid("override is not an object"))?;
+        if fields.keys().any(|field| field != "balance") {
+            return Err(invalid("only balance overrides are supported"));
+        }
+        let account = Address::from(address(&json!(account))?);
+        if let Some(balance) = fields.get("balance") {
+            balances.insert(account, u256(balance)?);
+        }
+    }
+    Ok(balances)
 }
 
 pub(crate) fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {

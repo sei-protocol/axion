@@ -255,9 +255,12 @@ async fn serves_executed_roads_over_rpc() {
     let full = |id: &Value| get("eth_getFilterLogs", rpc_params![id]);
     let bounds = json!({"fromBlock": "earliest", "toBlock": "earliest"});
     let genesis = install(bounds.clone()).await.unwrap();
+    let at_head = install(json!({"toBlock": "0x7"})).await.unwrap();
     rpc.chain_mut().next = 9;
     assert_eq!(full(&genesis).await.unwrap(), json!([]));
     assert_eq!(changes(&genesis).await.unwrap(), json!([]));
+    let err = full(&at_head).await.unwrap_err();
+    assert!(matches!(err, ClientError::Call(e) if e.code() == -32602));
 
     assert_eq!(
         get("eth_blockNumber", rpc_params![]).await.unwrap(),

@@ -604,8 +604,9 @@ fn log_range(
             };
             let from = field("fromBlock").map_or(Ok(head), resolve)?;
             let to = match end {
-                // The retention floor moved past the fixed end of an installed filter.
-                Some(last) if from > last => return Ok(None),
+                // Only a range lost to pruning is empty. A head tag past a
+                // still-retained end is an ordinary reversed range.
+                Some(last) if from > last && node.earliest() > last => return Ok(None),
                 Some(last) => last,
                 None => field("toBlock").map_or(Ok(head), resolve)?,
             };

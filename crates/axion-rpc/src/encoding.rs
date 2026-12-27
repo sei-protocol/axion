@@ -211,6 +211,15 @@ pub(crate) fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>,
 
 pub(crate) fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     let field = |name: &str| call.get(name).filter(|value| !value.is_null());
+    if let Some(chain_id) = field("chainId") {
+        let have = u256(chain_id)?;
+        let want = node.chain_id();
+        if have != U256::from(want) {
+            return Err(failed(format!(
+                "chainId does not match node's (have={have}, want={want})"
+            )));
+        }
+    }
     let caller = field("from").map(address).transpose()?.unwrap_or_default();
     let cap = node.max_tx_gas();
     let gas_limit = field("gas")
@@ -286,10 +295,18 @@ fn call_gas_price(call: &Value) -> Result<u128, ErrorObjectOwned> {
         let value = call.get(name).filter(|value| !value.is_null());
         value.map(u256).transpose()
     };
-    let price = match (field("gasPrice")?, field("maxFeePerGas")?) {
-        (Some(price), _) => price,
-        (None, Some(cap)) => field("maxPriorityFeePerGas")?.map_or(cap, |tip| tip.min(cap)),
-        (None, None) => U256::ZERO,
+    let legacy = field("gasPrice")?;
+    let cap = field("maxFeePerGas")?;
+    let tip = field("maxPriorityFeePerGas")?;
+    let price = match (legacy, cap, tip) {
+        (Some(price), None, None) => price,
+        (Some(_), _, _) => {
+            return Err(failed(
+                "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified",
+            ));
+        }
+        (None, Some(cap), tip) => tip.map_or(cap, |tip| tip.min(cap)),
+        (None, None, _) => U256::ZERO,
     };
     u128::try_from(price).map_err(|_| invalid("gas price above 128 bits"))
 }

@@ -245,6 +245,28 @@ async fn serves_the_ethereum_api() {
             .await
             .unwrap_err();
         assert!(matches!(err, ClientError::Call(e) if e.code() == -32000));
+
+        let mut tx = transfer.clone();
+        tx["chainId"] = json!("0xae3f2");
+        tx["gasPrice"] = Value::Null;
+        tx["maxFeePerGas"] = json!("0x0");
+        assert_eq!(get(method, rpc_params![tx]).await, json!(expected));
+        for (key, value, message) in [
+            ("chainId", "0x1", "chainId does not match"),
+            ("maxFeePerGas", "0x0", "both gasPrice"),
+            ("maxPriorityFeePerGas", "0x0", "both gasPrice"),
+        ] {
+            let mut tx = transfer.clone();
+            tx["gasPrice"] = json!("0x0");
+            tx[key] = json!(value);
+            let params = rpc_params![tx];
+            let result = client.request::<Value, _>(method, params).await;
+            let Err(ClientError::Call(error)) = result else {
+                panic!("{method} should reject {key}");
+            };
+            assert_eq!(error.code(), -32000);
+            assert!(error.message().contains(message), "{error}");
+        }
     }
     let unfunded = json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5"});
     let funded = json!({hex20([0xf0; 20]): {"balance": "0x5"}});

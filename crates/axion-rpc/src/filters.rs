@@ -550,18 +550,25 @@ fn log_range(
     from: Option<&Value>,
     to: Option<&Value>,
 ) -> Result<(u64, u64), ErrorObjectOwned> {
+    let head = node.head().number;
     let (from, to) = match block_hash {
         Some(hash_value) => {
             let number = block_number(node, &json!({ "blockHash": hash_value }))?;
             (number, number)
         }
         None => (
-            from.map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
-            to.map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
+            from.map_or(Ok(head), |tag| block_number(node, tag))?,
+            to.map_or(Ok(head), |tag| block_number(node, tag))?,
         ),
     };
-    let to = to.min(node.head().number);
-    if to.saturating_sub(from) >= MAX_LOG_BLOCKS {
+    // A successful historical query must cover the entire requested range.
+    if from > to {
+        return Err(invalid(format!("fromBlock {from} is after toBlock {to}")));
+    }
+    if to > head {
+        return Err(invalid(format!("toBlock {to} is above head {head}")));
+    }
+    if to - from >= MAX_LOG_BLOCKS {
         LOGS.over_blocks.fetch_add(1, Relaxed);
         return Err(invalid(format!(
             "block range must be at most {MAX_LOG_BLOCKS} blocks"

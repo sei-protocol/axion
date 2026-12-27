@@ -48,7 +48,7 @@ use crate::encoding::{
     receipt_json, reverted, shared_receipts, state_failed, text, transaction_at, transaction_json,
     tx_json, u256, u64_quantity, unsupported_without_args, Written,
 };
-use crate::filters::{held, not_held};
+use crate::filters::{held, not_held, numeric_bound};
 use crate::{
     receipts_body, served, Absent, Block, Chain, Head, Lookup, Method, Owner, Rpc, RpcResult, Slot,
     GAS_PRICE, MAX_PERCENTILES, MAX_RAW_TX, REDIAL, SNAPSHOT_ROWS, UNLOCKED_RUNS,
@@ -1110,13 +1110,15 @@ pub(crate) fn estimate_gas<C: Chain>(
 }
 
 /// Validate the requested percentiles even though every tip reward is [`GAS_PRICE`].
-fn reward_percentile_count(value: Option<&Value>) -> Result<usize, ErrorObjectOwned> {
+fn reward_percentile_count(value: Option<&Value>, count: u64) -> Result<usize, ErrorObjectOwned> {
     let values = match value {
         None | Some(Value::Null) => return Ok(0),
         Some(Value::Array(values)) => values,
         Some(_) => return Err(invalid("rewardPercentiles must be an array")),
     };
-    if values.len() > MAX_PERCENTILES {
+    // Even an empty range must decode as a list of numbers. Only a non-empty
+    // range needs the percentile limits and ordering checks.
+    if count != 0 && values.len() > MAX_PERCENTILES {
         return Err(invalid(format!(
             "rewardPercentiles length must be less than or equal to {MAX_PERCENTILES}"
         )));
@@ -1126,7 +1128,7 @@ fn reward_percentile_count(value: Option<&Value>) -> Result<usize, ErrorObjectOw
         let percentile = value
             .as_f64()
             .ok_or_else(|| invalid("reward percentiles must be numbers"))?;
-        if !(0.0..=100.0).contains(&percentile) || percentile <= previous {
+        if count != 0 && (!(0.0..=100.0).contains(&percentile) || percentile <= previous) {
             return Err(invalid(
                 "invalid reward percentiles: must be ascending and between 0 and 100",
             ));
@@ -1144,15 +1146,19 @@ fn reward_percentile_count(value: Option<&Value>) -> Result<usize, ErrorObjectOw
 fn fee_history<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
     let count =
         arg(args, 0).and_then(|count| count.as_u64().map_or_else(|| u64_quantity(count), Ok))?;
-    let last = arg(args, 1)?;
+    let last = numeric_bound(Some(arg(args, 1)?))?;
+    let percentiles = reward_percentile_count(args.get(2), count)?;
     if count == 0 {
         return Ok(json!({"oldestBlock": "0x0", "gasUsedRatio": []}));
     }
-    let percentiles = reward_percentile_count(args.get(2))?;
     let newest = {
         let chain = rpc.chain();
-        let number = block_number(&*chain, last)?;
         let head = chain.head().number;
+        let number = match last {
+            None => head,
+            Some(0) => chain.earliest(),
+            Some(height) => height,
+        };
         if number > head {
             return Err(invalid(format!(
                 "requested last block {number} is not yet available; latest is {head}"

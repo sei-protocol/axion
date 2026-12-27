@@ -222,20 +222,24 @@ async fn serves_the_ethereum_api() {
         json!([["0x3b9aca00", "0x3b9aca00", "0x3b9aca00"]])
     );
     assert_eq!(
-        get(method, rpc_params!["0x0", "latest", [50]]).await,
+        get(method, rpc_params!["0x0", "0x1", [50, 10]]).await,
         json!({"oldestBlock": "0x0", "gasUsedRatio": []})
     );
-    for (last, percentiles) in [
-        ("0x1", json!([])),
-        ("latest", json!([50, 10])),
-        ("latest", json!([50, 50])),
-        ("latest", json!([-1])),
-        ("latest", json!([100.1])),
-        ("latest", json!(["50"])),
-        ("latest", json!(50)),
-        ("latest", json!((0..=100).collect::<Vec<_>>())),
+    let too_many = (0..=100).collect::<Vec<_>>();
+    for (count, last, percentiles) in [
+        ("0x0", json!({}), json!([])),
+        ("0x0", json!("latest"), json!(50)),
+        ("0x0", json!("latest"), json!(["50"])),
+        ("0x1", json!("0x1"), json!([])),
+        ("0x1", json!("latest"), json!([50, 10])),
+        ("0x1", json!("latest"), json!([50, 50])),
+        ("0x1", json!("latest"), json!([-1])),
+        ("0x1", json!("latest"), json!([100.1])),
+        ("0x1", json!("latest"), json!(["50"])),
+        ("0x1", json!("latest"), json!(50)),
+        ("0x1", json!("latest"), json!(too_many)),
     ] {
-        let params = rpc_params!["0x1", last, &percentiles];
+        let params = rpc_params![count, &last, &percentiles];
         let Err(ClientError::Call(error)) = client.request::<Value, _>(method, params).await else {
             panic!("{method} should reject {last} {percentiles}");
         };

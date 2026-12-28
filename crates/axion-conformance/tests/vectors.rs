@@ -1244,6 +1244,7 @@ fn announcement(v: &Value) -> Built<ab::ValidatorAddrAnnouncement> {
         version: opt(v, "version", json_u64)?,
         addr: opt(v, "addr", addr)?,
         chain_id: opt(v, "chain_id", json_u64)?,
+        epoch_index: opt(v, "epoch_index", json_u64)?,
     })
 }
 
@@ -1391,6 +1392,11 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         "autobahn.ConsensusMsg" => consensus_msg(v)?.encode_to_vec(),
         "autobahn.SignedChallenge" => signed_challenge(v)?.encode_to_vec(),
         "autobahn.SignedValidatorAddrAnnouncement" => signed_announcement(v)?.encode_to_vec(),
+        "p2p.giga.ValidatorAddrMsg" => ab::ValidatorAddrMsg {
+            epoch: opt(v, "epoch", json_u64)?,
+            announcement: opt(v, "announcement", signed_announcement)?,
+        }
+        .encode_to_vec(),
         "p2p.giga.LaneVote" => giga::LaneVote {
             lane_vote: opt(v, "lane_vote_v4", signed_lane_vote)?,
             lane_qc: opt(v, "lane_qc", lane_qc)?,

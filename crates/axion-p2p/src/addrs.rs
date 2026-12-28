@@ -422,13 +422,18 @@ fn is_non_routable_v4(v4: Ipv4Addr) -> bool {
 
 type AddressKey = ([u8; 32], Option<u64>);
 
+struct StoredAddress {
+    announcement: Arc<VerifiedAnnouncement>,
+    conflicting_target: bool,
+}
+
 /// One entry per validator on classical networks or per (validator, epoch)
 /// on PQ. Certified keys are immutable for the lifetime of this memory-only table.
 pub struct ValidatorAddrs {
     allow_local: bool,
     anchor_tx: watch::Sender<Anchor>,
     anchor_rx: watch::Receiver<Anchor>,
-    held: RwLock<HashMap<AddressKey, Arc<VerifiedAnnouncement>>>,
+    held: RwLock<HashMap<AddressKey, StoredAddress>>,
     changed_tx: watch::Sender<u64>,
     changed_rx: watch::Receiver<u64>,
 }
@@ -490,7 +495,7 @@ impl ValidatorAddrs {
         }
     }
 
-    /// Prefer the current committee's address until handover.
+    /// The next key cannot redirect a current member's dials before handover.
     pub fn get(&self, validator: &[u8; 32]) -> Option<Arc<VerifiedAnnouncement>> {
         let held = self.held.read().unwrap_or_else(|e| e.into_inner());
         let anchor = self.anchor_rx.borrow();
@@ -499,7 +504,7 @@ impl ValidatorAddrs {
             .iter()
             .find(|e| e.members.contains(validator))?;
         held.get(&(*validator, hot::enabled().then_some(epoch.index)))
-            .cloned()
+            .map(|entry| entry.announcement.clone())
     }
 
     pub fn get_for_epoch(
@@ -511,7 +516,7 @@ impl ValidatorAddrs {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(*validator, hot::enabled().then_some(epoch)))
-            .cloned()
+            .map(|entry| entry.announcement.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -535,11 +540,20 @@ impl ValidatorAddrs {
             if !epoch.members.contains(&signer) {
                 continue;
             }
-            let existing = self.get_for_epoch(&signer, epoch.index);
-            if existing.as_ref().is_some_and(|a| &a.target == target) {
-                continue;
-            }
-            let version = reserve(existing.map_or(0, |a| a.version))?;
+            let key = (signer, hot::enabled().then_some(epoch.index));
+            let observed = {
+                let held = self.held.read().unwrap_or_else(|e| e.into_inner());
+                match held.get(&key) {
+                    Some(entry)
+                        if !entry.conflicting_target && &entry.announcement.target == target =>
+                    {
+                        continue
+                    }
+                    Some(entry) => entry.announcement.version,
+                    None => 0,
+                }
+            };
+            let version = reserve(observed)?;
             let ann = sign_announcement(seed, anchor.chain_id, epoch.index, version, target)?;
             self.receive(&ann.wire)?;
         }
@@ -573,6 +587,7 @@ impl ValidatorAddrs {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
+            .map(|entry| &entry.announcement)
             .is_some_and(|old| match key.1 {
                 Some(_) => old.version > dec.version || old.wire == *wire,
                 None => old.version >= dec.version,
@@ -586,15 +601,28 @@ impl ValidatorAddrs {
             return Ok(());
         }
         let mut held = self.held.write().unwrap_or_else(|e| e.into_inner());
-        if !self.anchor_rx.borrow().includes(&key.0, key.1)
-            || held
-                .get(&key)
-                .is_some_and(|old| old.version >= verified.version)
-            || (!held.contains_key(&key) && held.len() >= MAX_STORED_ADDRS)
-        {
+        if !self.anchor_rx.borrow().includes(&key.0, key.1) {
             return Ok(());
         }
-        held.insert(key, Arc::new(verified));
+        if let Some(entry) = held.get_mut(&key) {
+            let old = &entry.announcement;
+            // Only the signer can resolve a tie by publishing a higher version.
+            if key.1.is_some() && old.version == verified.version && old.target != verified.target {
+                entry.conflicting_target = true;
+            }
+            if old.version >= verified.version {
+                return Ok(());
+            }
+        } else if held.len() >= MAX_STORED_ADDRS {
+            return Ok(());
+        }
+        held.insert(
+            key,
+            StoredAddress {
+                announcement: Arc::new(verified),
+                conflicting_target: false,
+            },
+        );
         self.changed_tx.send_modify(|n| *n = n.wrapping_add(1));
         Ok(())
     }

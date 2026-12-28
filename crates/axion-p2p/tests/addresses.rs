@@ -39,6 +39,12 @@ async fn addresses_follow_the_signed_epoch() {
     };
     let both = Anchor::new(1, vec![epoch(0), epoch(1)]);
     let source = ValidatorAddrs::new(both.clone(), true);
+    assert!(source
+        .publish(&seed, &target, |_| Err(std::io::Error::other(
+            "unavailable"
+        )))
+        .is_err());
+    assert!(source.is_empty());
     source.publish(&seed, &target, |_| Ok(3)).unwrap();
     assert_eq!(source.len(), 2);
     let [current, next] = [0, 1].map(|i| source.get_for_epoch(&validator, i).unwrap());
@@ -79,6 +85,10 @@ async fn addresses_follow_the_signed_epoch() {
     unknown.sig.as_mut().unwrap().key.as_mut().unwrap().ed25519 = Some(vec![9; 32]);
     assert!(verify_announcement(&unknown, 1).is_err());
 
+    let only_next = ValidatorAddrs::new(both.clone(), true);
+    only_next.receive(&next.wire).unwrap();
+    assert!(only_next.get(&validator).is_none());
+
     let destination = ValidatorAddrs::new(both, true);
     let (x, y) = tokio::io::duplex(4096);
     let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
@@ -103,6 +113,13 @@ async fn addresses_follow_the_signed_epoch() {
 
     let mut moved = target.clone();
     moved.port -= 1;
+    let conflict = sign_announcement(&seed, 1, 0, 3, &moved).unwrap();
+    source.receive(&conflict.wire).unwrap();
+    assert_eq!(source.get(&validator), Some(current.clone()));
+    source.publish(&seed, &target, |v| Ok(v + 1)).unwrap();
+    assert_eq!(source.get(&validator).unwrap().version, 4);
+    assert_eq!(source.get_for_epoch(&validator, 1).unwrap().version, 3);
+
     let updated = sign_announcement(&seed, 1, 1, 4, &moved).unwrap();
     destination.receive(&updated.wire).unwrap();
     destination.receive(&next.wire).unwrap();

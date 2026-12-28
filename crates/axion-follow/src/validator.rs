@@ -173,7 +173,6 @@ pub async fn start(
         unpaired: Mutex::default(),
     };
     let me = Arc::new(me);
-    me.publish_self_addr().await.map_err(|e| e.to_string())?;
     let running = run_consensus(node.clone())?;
     let accepting = tokio::spawn(me.clone().accept(listener));
     let refreshing = me.clone();
@@ -181,7 +180,7 @@ pub async fn start(
         tokio::select! {
             why = running => why.unwrap_or_else(|e| format!("validator: {e}")),
             why = ended("accepting validator peers", accepting) => why,
-            why = refreshing.refresh_anchors() => format!("validator addresses: {why}"),
+            never = refreshing.refresh_anchors() => never,
         }
     });
     let own = ed25519::public(&node_seed);
@@ -744,16 +743,24 @@ impl Me {
         }
     }
 
-    async fn refresh_anchors(self: Arc<Self>) -> Error {
+    async fn refresh_anchors(self: Arc<Self>) -> ! {
+        // The first tick publishes immediately. Gossip is optional for consensus.
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut updates = self.validator_addrs.subscribe_anchor();
+        let mut warned = false;
         loop {
             tokio::select! {
                 _ = interval.tick() => self.refresh_anchor(),
                 _ = updates.changed() => {}
             }
-            if let Err(e) = self.publish_self_addr().await {
-                return e;
+            match self.publish_self_addr().await {
+                Ok(()) => warned = false,
+                Err(e) if !warned => {
+                    tracing::warn!(error = %e, "will retry validator address publication");
+                    warned = true;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -987,7 +994,7 @@ mod tests {
         let mut changes = me.validator_addrs.subscribe_changes();
         changes.borrow_and_update();
         tokio::select! {
-            e = me.clone().refresh_anchors() => panic!("{e}"),
+            never = me.clone().refresh_anchors() => never,
             r = tokio::time::timeout(Duration::from_secs(5), changes.changed()) => r.unwrap().unwrap(),
         }
         assert_eq!(me.validator_addrs.get(&key).unwrap().target, target);

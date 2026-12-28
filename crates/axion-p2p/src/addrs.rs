@@ -523,7 +523,12 @@ impl ValidatorAddrs {
     }
 
     /// Sign once for each committee we serve. Signing can span a handover.
-    pub fn publish(&self, seed: &[u8; 32], version: u64, target: &DialTarget) -> Result<()> {
+    pub fn publish(
+        &self,
+        seed: &[u8; 32],
+        target: &DialTarget,
+        reserve: impl Fn(u64) -> Result<u64>,
+    ) -> Result<()> {
         let signer = ed25519::public(seed);
         let anchor = self.anchor();
         for epoch in anchor.epochs {
@@ -534,23 +539,15 @@ impl ValidatorAddrs {
             if existing.as_ref().is_some_and(|a| &a.target == target) {
                 continue;
             }
-            // A PQ version is reserved durably for this process's fixed target.
-            let version = match existing {
-                Some(a) if !hot::enabled() => version.max(a.version.saturating_add(1)),
-                _ => version,
-            };
+            let version = reserve(existing.map_or(0, |a| a.version))?;
             let ann = sign_announcement(seed, anchor.chain_id, epoch.index, version, target)?;
-            if let Err(e) = self.receive(&ann.wire) {
-                if self.anchor_rx.borrow().epoch(epoch.index).is_some() {
-                    return Err(e);
-                }
-            }
+            self.receive(&ann.wire)?;
         }
         Ok(())
     }
 
     /// Receives an untrusted wire announcement:
-    /// 1. Skips exact PQ duplicates or stale classical versions before verification.
+    /// 1. Drops older versions and duplicates before verification.
     /// 2. Checks chain_id and signature; returns a `refused` error on violation.
     /// 3. Ignores non-routable hosts (unless `allow_local`).
     /// 4. Under write lock, re-checks version, Anchor membership, and table cap.
@@ -560,8 +557,14 @@ impl ValidatorAddrs {
         let key = (dec.signer, dec.msg.epoch_index);
         let expected_chain_id = {
             let anchor = self.anchor_rx.borrow();
-            if key.1.is_some() && !anchor.includes(&key.0, key.1) {
-                return Err(refused("validator addr outside committee".to_owned()));
+            if let Some(epoch) = key.1 {
+                // A queued frame may win the race against stream retirement.
+                if anchor.min_epoch().is_some_and(|min| epoch < min) {
+                    return Ok(());
+                }
+                if !anchor.includes(&key.0, key.1) {
+                    return Err(refused("validator addr outside committee".to_owned()));
+                }
             }
             anchor.chain_id
         };
@@ -571,7 +574,7 @@ impl ValidatorAddrs {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .is_some_and(|old| match key.1 {
-                Some(_) => old.wire == *wire,
+                Some(_) => old.version > dec.version || old.wire == *wire,
                 None => old.version >= dec.version,
             })
         {

@@ -39,7 +39,7 @@ async fn addresses_follow_the_signed_epoch() {
     };
     let both = Anchor::new(1, vec![epoch(0), epoch(1)]);
     let source = ValidatorAddrs::new(both.clone(), true);
-    source.publish(&seed, 3, &target).unwrap();
+    source.publish(&seed, &target, |_| Ok(3)).unwrap();
     assert_eq!(source.len(), 2);
     let [current, next] = [0, 1].map(|i| source.get_for_epoch(&validator, i).unwrap());
     for (i, entry) in [(0, &current), (1, &next)] {
@@ -62,6 +62,9 @@ async fn addresses_follow_the_signed_epoch() {
     let mut invalid = current.wire.clone();
     invalid.sig.as_mut().unwrap().sig.as_mut().unwrap()[0] ^= 1;
     assert!(source.receive(&invalid).is_err());
+    invalid.msg.as_mut().unwrap().version = Some(2);
+    source.receive(&invalid).unwrap();
+    assert_eq!(source.get(&validator).unwrap().version, 3);
     let mut missing = current.wire.clone();
     missing.msg.as_mut().unwrap().epoch_index = None;
     assert!(verify_announcement(&missing, 1)
@@ -104,10 +107,18 @@ async fn addresses_follow_the_signed_epoch() {
     destination.receive(&updated.wire).unwrap();
     destination.receive(&next.wire).unwrap();
     assert_eq!(destination.get(&validator).unwrap().target, target);
+    // Retire the stream after its last frame arrives but before processing it.
+    let queued = ValidatorAddrMsg {
+        epoch: Some(0),
+        announcement: Some(current.wire.clone()),
+    }
+    .encode_to_vec();
     destination.set_anchor(Anchor::new(1, vec![epoch(1)]));
+    let frame = ValidatorAddrMsg::decode(queued.as_slice()).unwrap();
+    destination.receive(&frame.announcement.unwrap()).unwrap();
     assert_eq!(destination.get(&validator).unwrap().target, moved);
     assert_eq!(destination.len(), 1);
-    assert!(destination.receive(&current.wire).is_err());
+    assert!(destination.get_for_epoch(&validator, 0).is_none());
 
     // Both epochs are known. A valid signature for epoch zero must not
     // travel on the epoch-one stream, even for the same validator.

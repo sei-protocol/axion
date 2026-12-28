@@ -146,11 +146,6 @@ pub async fn start(
         hostname,
         port,
     });
-    let addr_version = if hot::enabled() && self_target.is_some() {
-        reserve_addr_version(dir).map_err(|e| format!("validator address version: {e}"))?
-    } else {
-        0
-    };
     let me = Me {
         node: node.clone(),
         start,
@@ -169,7 +164,7 @@ pub async fn start(
         validator_addrs,
         allow_local,
         self_target,
-        addr_version,
+        validator_dir: dir.to_owned(),
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
@@ -245,9 +240,9 @@ fn advertised(addr: &str, node_seed: &[u8; 32]) -> String {
     format!("mconn://{}@{addr}", node_id(&ed25519::public(node_seed)))
 }
 
-// The advertised target is fixed for this run. Reserve its version before
-// signing, even if the node restarts within a second or the clock goes back.
-fn reserve_addr_version(dir: &Path) -> Result<u64> {
+// Persist before signing. The clock gives a fresh store a floor, and a
+// verified copy of our own announcement can advance a restored store.
+fn reserve_addr_version(dir: &Path, observed: u64, now_ms: u64) -> Result<u64> {
     let (mut slot, last) = axion_wal::Slot::open(dir, "addr-version")?;
     let previous = match last {
         None => 0,
@@ -258,8 +253,10 @@ fn reserve_addr_version(dir: &Path) -> Result<u64> {
         ),
     };
     let version = previous
+        .max(observed)
         .checked_add(1)
-        .ok_or_else(|| Error::other("address version exhausted"))?;
+        .ok_or_else(|| Error::other("address version exhausted"))?
+        .max(now_ms);
     slot.write(&version.to_le_bytes())?;
     Ok(version)
 }
@@ -282,7 +279,7 @@ struct Me {
     validator_addrs: Arc<ValidatorAddrs>,
     allow_local: bool,
     self_target: Option<DialTarget>,
-    addr_version: u64,
+    validator_dir: PathBuf,
     addr: String,
     evm_rpc: String,
     /// Permits for the nodes outside the committee being served.
@@ -721,16 +718,16 @@ impl Me {
         };
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
-            let version = if hot::enabled() {
-                me.addr_version
-            } else {
-                SystemTime::now()
+            me.validator_addrs.publish(&me.key, &target, |observed| {
+                let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    .max(1)
-            };
-            me.validator_addrs.publish(&me.key, version, &target)
+                    .unwrap_or_default();
+                if hot::enabled() {
+                    reserve_addr_version(&me.validator_dir, observed, now.as_millis() as u64)
+                } else {
+                    Ok(now.as_secs().max(observed.saturating_add(1)))
+                }
+            })
         })
         .await
         .map_err(Error::other)?
@@ -753,11 +750,10 @@ impl Me {
         loop {
             tokio::select! {
                 _ = interval.tick() => self.refresh_anchor(),
-                _ = updates.changed() => {
-                    if let Err(e) = self.publish_self_addr().await {
-                        return e;
-                    }
-                }
+                _ = updates.changed() => {}
+            }
+            if let Err(e) = self.publish_self_addr().await {
+                return e;
             }
         }
     }
@@ -945,7 +941,7 @@ mod tests {
             validator_addrs: ValidatorAddrs::new(anchor, true),
             allow_local: true,
             self_target: None,
-            addr_version: 0,
+            validator_dir: dir.clone(),
             addr: advertised(&listener.local_addr().unwrap().to_string(), &node_seed),
             evm_rpc: "ws://v".into(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
@@ -959,12 +955,43 @@ mod tests {
     #[test]
     fn address_versions_advance_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(reserve_addr_version(dir.path()).unwrap(), 1);
-        assert_eq!(reserve_addr_version(dir.path()).unwrap(), 2);
+        assert_eq!(reserve_addr_version(dir.path(), 0, 100).unwrap(), 100);
+        assert_eq!(reserve_addr_version(dir.path(), 0, 90).unwrap(), 101);
+        assert_eq!(reserve_addr_version(dir.path(), 200, 90).unwrap(), 201);
+        assert_eq!(reserve_addr_version(dir.path(), 0, 90).unwrap(), 202);
         let (mut slot, _) = axion_wal::Slot::open(dir.path(), "addr-version").unwrap();
         slot.write(&u64::MAX.to_le_bytes()).unwrap();
         drop(slot);
-        assert!(reserve_addr_version(dir.path()).is_err());
+        assert!(reserve_addr_version(dir.path(), 0, 90).is_err());
+    }
+
+    #[tokio::test]
+    async fn refresh_repairs_a_previous_address_without_an_epoch_change() {
+        let (mut me, _listener, dir) = listening("repair").await;
+        let target = DialTarget {
+            node_key: ed25519::public(&me.node_seed),
+            hostname: "localhost".into(),
+            port: 1234,
+        };
+        me.self_target = Some(target.clone());
+        let me = Arc::new(me);
+        me.publish_self_addr().await.unwrap();
+        let key = ed25519::public(&me.key);
+        let old = DialTarget {
+            port: 1235,
+            ..target.clone()
+        };
+        me.validator_addrs
+            .publish(&me.key, &old, |_| Ok(u64::MAX - 1))
+            .unwrap();
+        let mut changes = me.validator_addrs.subscribe_changes();
+        changes.borrow_and_update();
+        tokio::select! {
+            e = me.clone().refresh_anchors() => panic!("{e}"),
+            r = tokio::time::timeout(Duration::from_secs(5), changes.changed()) => r.unwrap().unwrap(),
+        }
+        assert_eq!(me.validator_addrs.get(&key).unwrap().target, target);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

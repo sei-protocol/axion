@@ -1023,6 +1023,7 @@ dependencies = [
  "axion-state-sync",
  "axion-storage",
  "axion-validator",
+ "axion-wal",
  "base64",
  "clap",
  "clap_complete",

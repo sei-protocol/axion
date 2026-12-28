@@ -1,13 +1,13 @@
 //! Signed validator address announcements and SIP-9 kind 9
 //! (`STREAM_VALIDATOR_ADDRS`) exchange on the Sync plane.
 //!
-//! Wire format, signing domain, rate limits, routability checks and dialing
-//! precedence match sei-chain's `sei-tendermint/internal/p2p/giga/addrs.go`.
+//! Classical announcements match sei-chain. PQ announcements bind the
+//! stream epoch and use its certified committee key (specs 2.11).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind, Result};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use prost::Message;
@@ -21,9 +21,9 @@ use crate::autobahn::{
 };
 use crate::ed25519;
 use crate::giga::STREAM_VALIDATOR_ADDRS;
+use crate::hot;
 use crate::mux::{Mux, Stream};
 use crate::serve::refused;
-use crate::verify::TAG;
 
 /// Maximum hostname length in bytes, matching RFC 1035 and sei-chain `tcp.MaxHostnameLen`.
 pub const MAX_HOSTNAME_LEN: usize = 253;
@@ -34,8 +34,9 @@ pub const MAX_VALIDATORS: usize = 100;
 /// Maximum entries retained across the two Anchor epochs.
 pub const MAX_STORED_ADDRS: usize = 2 * MAX_VALIDATORS;
 
-/// Maximum wire size of a single `ValidatorAddrMsg` frame (SIP-9 kind 9: 4 KiB).
-pub const MAX_ADDR_MSG_BYTES: usize = 4 * 1024;
+fn max_addr_msg_bytes() -> usize {
+    STREAM_VALIDATOR_ADDRS.limits().req.size as usize
+}
 
 /// Period over which a stream's receive budget refills by one full committee table.
 pub const ADDR_RATE_INTERVAL: Duration = Duration::from_secs(10);
@@ -84,6 +85,13 @@ impl Anchor {
 
     pub fn contains_member(&self, key: &[u8; 32]) -> bool {
         self.epochs.iter().any(|e| e.members.contains(key))
+    }
+
+    fn includes(&self, signer: &[u8; 32], epoch: Option<u64>) -> bool {
+        match epoch {
+            Some(i) => self.epoch(i).is_some_and(|e| e.members.contains(signer)),
+            None => self.contains_member(signer),
+        }
     }
 }
 
@@ -167,11 +175,11 @@ pub struct VerifiedAnnouncement {
     pub wire: SignedValidatorAddrAnnouncement,
 }
 
-/// Signs a `ValidatorAddrAnnouncement` using the validator's Ed25519 key in
-/// sei-chain's exact wire format and signing domain.
+/// Classical validators reuse the same signed message across epochs.
 pub fn sign_announcement(
     validator_secret: &[u8; 32],
     chain_id: u64,
+    epoch: u64,
     version: u64,
     target: &DialTarget,
 ) -> Result<VerifiedAnnouncement> {
@@ -188,17 +196,18 @@ pub fn sign_announcement(
             }),
         }),
         chain_id: Some(chain_id),
+        epoch_index: hot::enabled().then_some(epoch),
     };
     let hash = msg_hash(MsgKind::ValidatorAddrAnnouncement, &msg);
     let signer = ed25519::public(validator_secret);
-    let sig = ed25519::sign(validator_secret, Some(TAG), &hash);
+    let sig = hot::sign(epoch, validator_secret, &hash);
     let wire = SignedValidatorAddrAnnouncement {
         msg: Some(msg),
         sig: Some(Signature {
             key: Some(PublicKey {
                 ed25519: Some(signer.to_vec()),
             }),
-            sig: Some(sig.to_vec()),
+            sig: Some(sig),
         }),
     };
     Ok(VerifiedAnnouncement {
@@ -212,7 +221,7 @@ pub fn sign_announcement(
 
 struct DecodedAnnouncement<'a> {
     signer: [u8; 32],
-    sig: [u8; 64],
+    sig: &'a [u8],
     chain_id: u64,
     version: u64,
     target: DialTarget,
@@ -274,9 +283,12 @@ fn decode_fields(wire: &SignedValidatorAddrAnnouncement) -> Result<DecodedAnnoun
         .sig
         .as_deref()
         .ok_or_else(|| invalid("announcement sig.sig missing"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| invalid("announcement sig.sig must be 64 bytes"))?;
+    if msg.epoch_index.is_some() != hot::enabled() {
+        return Err(invalid("unexpected or missing announcement epoch"));
+    }
+    if sig_bytes.len() != hot::signature_len(msg.epoch_index.unwrap_or_default()) {
+        return Err(invalid("wrong announcement signature length"));
+    }
 
     let target = DialTarget {
         node_key,
@@ -285,7 +297,7 @@ fn decode_fields(wire: &SignedValidatorAddrAnnouncement) -> Result<DecodedAnnoun
     };
     Ok(DecodedAnnouncement {
         signer,
-        sig: sig_arr,
+        sig: sig_bytes,
         chain_id,
         version,
         target,
@@ -299,6 +311,14 @@ pub fn verify_announcement(
     expected_chain_id: u64,
 ) -> Result<VerifiedAnnouncement> {
     let dec = decode_fields(wire)?;
+    verify_decoded(wire, dec, expected_chain_id)
+}
+
+fn verify_decoded(
+    wire: &SignedValidatorAddrAnnouncement,
+    dec: DecodedAnnouncement<'_>,
+    expected_chain_id: u64,
+) -> Result<VerifiedAnnouncement> {
     if dec.chain_id != expected_chain_id {
         return Err(invalid(format!(
             "announcement chain_id {} does not match {expected_chain_id}",
@@ -306,7 +326,12 @@ pub fn verify_announcement(
         )));
     }
     let hash = msg_hash(MsgKind::ValidatorAddrAnnouncement, dec.msg);
-    if !ed25519::verify(&dec.signer, Some(TAG), &hash, &dec.sig) {
+    if !hot::verify(
+        dec.msg.epoch_index.unwrap_or_default(),
+        &dec.signer,
+        &hash,
+        dec.sig,
+    ) {
         return Err(invalid("announcement signature invalid"));
     }
     Ok(VerifiedAnnouncement {
@@ -395,13 +420,15 @@ fn is_non_routable_v4(v4: Ipv4Addr) -> bool {
     v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || is_link_local_multicast
 }
 
-/// Bounded concurrent table holding the newest verified address announcement of
-/// each validator in the active Anchor epochs.
+type AddressKey = ([u8; 32], Option<u64>);
+
+/// One entry per validator on classical networks or per (validator, epoch)
+/// on PQ. Certified keys are immutable for the lifetime of this memory-only table.
 pub struct ValidatorAddrs {
     allow_local: bool,
     anchor_tx: watch::Sender<Anchor>,
     anchor_rx: watch::Receiver<Anchor>,
-    held: RwLock<HashMap<[u8; 32], VerifiedAnnouncement>>,
+    held: RwLock<HashMap<AddressKey, Arc<VerifiedAnnouncement>>>,
     changed_tx: watch::Sender<u64>,
     changed_rx: watch::Receiver<u64>,
 }
@@ -446,7 +473,7 @@ impl ValidatorAddrs {
         }
         let _ = self.anchor_tx.send(anchor.clone());
         let before = held.len();
-        held.retain(|key, _| anchor.contains_member(key));
+        held.retain(|(key, epoch), _| anchor.includes(key, *epoch));
         if held.len() != before {
             self.changed_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -457,17 +484,33 @@ impl ValidatorAddrs {
         let mut held = self.held.write().unwrap_or_else(|e| e.into_inner());
         let current = self.anchor_rx.borrow().clone();
         let before = held.len();
-        held.retain(|key, _| current.contains_member(key));
+        held.retain(|(key, epoch), _| current.includes(key, *epoch));
         if held.len() != before {
             self.changed_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
 
-    pub fn get(&self, validator: &[u8; 32]) -> Option<VerifiedAnnouncement> {
+    /// Prefer the current committee's address until handover.
+    pub fn get(&self, validator: &[u8; 32]) -> Option<Arc<VerifiedAnnouncement>> {
+        let held = self.held.read().unwrap_or_else(|e| e.into_inner());
+        let anchor = self.anchor_rx.borrow();
+        let epoch = anchor
+            .epochs
+            .iter()
+            .find(|e| e.members.contains(validator))?;
+        held.get(&(*validator, hot::enabled().then_some(epoch.index)))
+            .cloned()
+    }
+
+    pub fn get_for_epoch(
+        &self,
+        validator: &[u8; 32],
+        epoch: u64,
+    ) -> Option<Arc<VerifiedAnnouncement>> {
         self.held
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(validator)
+            .get(&(*validator, hot::enabled().then_some(epoch)))
             .cloned()
     }
 
@@ -479,68 +522,76 @@ impl ValidatorAddrs {
         self.len() == 0
     }
 
-    pub fn snapshot(&self) -> Vec<VerifiedAnnouncement> {
-        self.held
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+    /// Sign once for each committee we serve. Signing can span a handover.
+    pub fn publish(&self, seed: &[u8; 32], version: u64, target: &DialTarget) -> Result<()> {
+        let signer = ed25519::public(seed);
+        let anchor = self.anchor();
+        for epoch in anchor.epochs {
+            if !epoch.members.contains(&signer) {
+                continue;
+            }
+            let existing = self.get_for_epoch(&signer, epoch.index);
+            if existing.as_ref().is_some_and(|a| &a.target == target) {
+                continue;
+            }
+            // A PQ version is reserved durably for this process's fixed target.
+            let version = match existing {
+                Some(a) if !hot::enabled() => version.max(a.version.saturating_add(1)),
+                _ => version,
+            };
+            let ann = sign_announcement(seed, anchor.chain_id, epoch.index, version, target)?;
+            if let Err(e) = self.receive(&ann.wire) {
+                if self.anchor_rx.borrow().epoch(epoch.index).is_some() {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Receives an untrusted wire announcement:
-    /// 1. Drops stale/duplicate versions BEFORE signature verification (CPU bound).
+    /// 1. Skips exact PQ duplicates or stale classical versions before verification.
     /// 2. Checks chain_id and signature; returns a `refused` error on violation.
     /// 3. Ignores non-routable hosts (unless `allow_local`).
     /// 4. Under write lock, re-checks version, Anchor membership, and table cap.
     pub fn receive(&self, wire: &SignedValidatorAddrAnnouncement) -> Result<()> {
         let dec = decode_fields(wire).map_err(|e| refused(e.to_string()))?;
 
-        // Fast-path: drop versions already held before running Ed25519 verify.
-        if let Some(held) = self.get(&dec.signer) {
-            if held.version >= dec.version {
-                return Ok(());
+        let key = (dec.signer, dec.msg.epoch_index);
+        let expected_chain_id = {
+            let anchor = self.anchor_rx.borrow();
+            if key.1.is_some() && !anchor.includes(&key.0, key.1) {
+                return Err(refused("validator addr outside committee".to_owned()));
             }
-        }
-
-        let expected_chain_id = self.anchor_rx.borrow().chain_id;
-        if dec.chain_id != expected_chain_id {
-            return Err(refused(format!(
-                "validator addr chain_id {} does not match {expected_chain_id}",
-                dec.chain_id
-            )));
-        }
-        let hash = msg_hash(MsgKind::ValidatorAddrAnnouncement, dec.msg);
-        if !ed25519::verify(&dec.signer, Some(TAG), &hash, &dec.sig) {
-            return Err(refused("validator addr signature invalid".to_owned()));
-        }
-        if !routable_addr(&dec.target.hostname, self.allow_local) {
-            return Ok(());
-        }
-
-        let signer = dec.signer;
-        let version = dec.version;
-        let verified = VerifiedAnnouncement {
-            signer,
-            chain_id: dec.chain_id,
-            version,
-            target: dec.target,
-            wire: wire.clone(),
+            anchor.chain_id
         };
+        if self
+            .held
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|old| match key.1 {
+                Some(_) => old.wire == *wire,
+                None => old.version >= dec.version,
+            })
+        {
+            return Ok(());
+        }
+        let verified =
+            verify_decoded(wire, dec, expected_chain_id).map_err(|e| refused(e.to_string()))?;
+        if !routable_addr(&verified.target.hostname, self.allow_local) {
+            return Ok(());
+        }
         let mut held = self.held.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = held.get(&signer) {
-            if old.version >= version {
-                return Ok(());
-            }
-        }
-        let current = self.anchor_rx.borrow().clone();
-        if !current.contains_member(&signer) {
+        if !self.anchor_rx.borrow().includes(&key.0, key.1)
+            || held
+                .get(&key)
+                .is_some_and(|old| old.version >= verified.version)
+            || (!held.contains_key(&key) && held.len() >= MAX_STORED_ADDRS)
+        {
             return Ok(());
         }
-        if !held.contains_key(&signer) && held.len() >= MAX_STORED_ADDRS {
-            return Ok(());
-        }
-        held.insert(signer, verified);
+        held.insert(key, Arc::new(verified));
         self.changed_tx.send_modify(|n| *n = n.wrapping_add(1));
         Ok(())
     }
@@ -560,7 +611,7 @@ impl ValidatorAddrs {
             }
         }
         if let Some(ann) = self.get(validator) {
-            return Some(ann.target);
+            return Some(ann.target.clone());
         }
         configured.cloned()
     }
@@ -686,7 +737,7 @@ async fn serve_one_stream(stream: Stream, addrs: &Arc<ValidatorAddrs>) -> Result
 /// epoch leaves. Tolerates peers that do not support kind 9.
 pub async fn run_validator_addrs_client(mux: &Mux, addrs: Arc<ValidatorAddrs>) -> Result<()> {
     let mut anchor_rx = addrs.subscribe_anchor();
-    let mut next_epoch: u64 = 0;
+    let mut last_epoch = None;
     let mut tasks = JoinSet::new();
 
     loop {
@@ -697,12 +748,22 @@ pub async fn run_validator_addrs_client(mux: &Mux, addrs: Arc<ValidatorAddrs>) -
             .map(|e| e.index)
             .collect();
         for index in epochs {
-            if index < next_epoch {
+            if Some(index) <= last_epoch {
                 continue;
             }
-            next_epoch = index.saturating_add(1);
+            if tasks.len() >= STREAM_VALIDATOR_ADDRS.concurrent as usize {
+                break;
+            }
+            last_epoch = Some(index);
             let (mux, addrs) = (mux.clone(), addrs.clone());
-            tasks.spawn(async move { open_epoch_stream(mux, addrs, index).await });
+            let mut anchor = anchor_rx.clone();
+            tasks.spawn(async move {
+                // A peer may never offer the stream. Retire pending opens too.
+                tokio::select! {
+                    _ = anchor.wait_for(|a| a.epoch(index).is_none()) => Ok(()),
+                    result = open_epoch_stream(mux, addrs, index) => result,
+                }
+            });
         }
 
         tokio::select! {
@@ -788,8 +849,8 @@ async fn exchange_epoch(
             res = stream.recv(), if buffered.is_none() => {
                 match res {
                     Ok(bytes) => {
-                        if bytes.len() > MAX_ADDR_MSG_BYTES {
-                            return Err(refused("validator addr message exceeds 4 KiB".to_owned()));
+                        if bytes.len() > max_addr_msg_bytes() {
+                            return Err(refused("validator addr message exceeds limit".to_owned()));
                         }
                         buffered = Some(bytes);
                     }
@@ -800,8 +861,7 @@ async fn exchange_epoch(
         }
     };
 
-    let sent = Arc::new(Mutex::new(HashMap::<[u8; 32], u64>::new()));
-    let members = Arc::new(epoch.members);
+    let members = epoch.members;
 
     if let Some(bytes) = buffered {
         limiter.wait().await;
@@ -810,7 +870,7 @@ async fn exchange_epoch(
         handle_received_msg(addrs, epoch_index, &members, msg)?;
     }
 
-    let send_fut = send_loop(&stream, addrs, epoch_index, &members, &sent);
+    let send_fut = send_loop(&stream, addrs, epoch_index, &members);
     let recv_fut = recv_loop(&stream, addrs, epoch_index, &members, &mut limiter);
     let leave_fut = async {
         loop {
@@ -840,30 +900,24 @@ async fn send_loop(
     addrs: &Arc<ValidatorAddrs>,
     epoch_index: u64,
     members: &HashSet<[u8; 32]>,
-    sent: &Arc<Mutex<HashMap<[u8; 32], u64>>>,
 ) -> Result<()> {
+    let mut sent = HashMap::new();
     let mut changes = addrs.subscribe_changes();
     loop {
         let _ = *changes.borrow_and_update();
-        let snapshot = addrs.snapshot();
-        for ann in snapshot {
-            if !members.contains(&ann.signer) {
+        for signer in members {
+            let Some(ann) = addrs.get_for_epoch(signer, epoch_index) else {
                 continue;
-            }
-            {
-                let held = sent.lock().unwrap_or_else(|e| e.into_inner());
-                if held.get(&ann.signer).is_some_and(|&v| v >= ann.version) {
-                    continue;
-                }
+            };
+            if sent.get(signer).is_some_and(|&v| v >= ann.version) {
+                continue;
             }
             let msg = ValidatorAddrMsg {
                 epoch: Some(epoch_index),
                 announcement: Some(ann.wire.clone()),
             };
             send_msg(stream, &msg).await?;
-            let mut held = sent.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = held.entry(ann.signer).or_insert(0);
-            *entry = (*entry).max(ann.version);
+            sent.insert(*signer, ann.version);
         }
         if changes.changed().await.is_err() {
             return Ok(());
@@ -887,6 +941,9 @@ fn handle_received_msg(
         return Err(refused(format!(
             "validator addr epoch {msg_epoch} on stream of epoch {epoch_index}"
         )));
+    }
+    if ann.msg.as_ref().and_then(|m| m.epoch_index) != hot::enabled().then_some(epoch_index) {
+        return Err(refused("validator addr signed epoch mismatch".to_owned()));
     }
     let signer_bytes = ann
         .sig
@@ -919,18 +976,17 @@ async fn recv_loop(
 }
 
 async fn send_msg(stream: &Stream, msg: &ValidatorAddrMsg) -> Result<()> {
-    let bytes = msg.encode_to_vec();
-    if bytes.len() > MAX_ADDR_MSG_BYTES {
-        return Err(invalid("validator addr message exceeds 4 KiB"));
+    if msg.encoded_len() > max_addr_msg_bytes() {
+        return Err(invalid("validator addr message exceeds limit"));
     }
-    stream.send(&bytes).await
+    stream.send(&msg.encode_to_vec()).await
 }
 
 async fn recv_msg(stream: &Stream, limiter: &mut RateLimiter) -> Result<ValidatorAddrMsg> {
     limiter.wait().await;
     let raw = stream.recv().await?;
-    if raw.len() > MAX_ADDR_MSG_BYTES {
-        return Err(refused("validator addr message exceeds 4 KiB".to_owned()));
+    if raw.len() > max_addr_msg_bytes() {
+        return Err(refused("validator addr message exceeds limit".to_owned()));
     }
     ValidatorAddrMsg::decode(raw.as_slice())
         .map_err(|e| refused(format!("malformed validator addr message: {e}")))
@@ -1002,10 +1058,11 @@ mod tests {
     fn sign_and_verify_round_trip_and_rejects_tampering() {
         let secret = key(1);
         let t = target(1, "validator1.example.com", 26656);
-        let signed = sign_announcement(&secret, 713_715, 1, &t).unwrap();
+        let signed = sign_announcement(&secret, 713_715, 0, 1, &t).unwrap();
 
         let encoded = signed.wire.encode_to_vec();
-        assert!(encoded.len() <= MAX_ADDR_MSG_BYTES);
+        assert_eq!(max_addr_msg_bytes(), 4096);
+        assert!(encoded.len() <= max_addr_msg_bytes());
         let decoded = SignedValidatorAddrAnnouncement::decode(encoded.as_slice()).unwrap();
         let verified = verify_announcement(&decoded, 713_715).unwrap();
         assert_eq!(verified.signer, pubkey(1));
@@ -1014,6 +1071,10 @@ mod tests {
 
         // Wrong chain ID fails.
         assert!(verify_announcement(&decoded, 999).is_err());
+
+        let mut with_epoch = decoded.clone();
+        with_epoch.msg.as_mut().unwrap().epoch_index = Some(0);
+        assert!(decode_fields(&with_epoch).is_err());
 
         // Tampered version fails signature verification.
         let mut tampered = decoded.clone();
@@ -1037,7 +1098,7 @@ mod tests {
 
         // Oversized hostname fails.
         let long = "a".repeat(MAX_HOSTNAME_LEN + 1);
-        assert!(sign_announcement(&secret, 713_715, 1, &target(1, &long, 26656)).is_err());
+        assert!(sign_announcement(&secret, 713_715, 0, 1, &target(1, &long, 26656)).is_err());
     }
 
     /// Vector generated by sei-chain `SignedValidatorAddrAnnouncementConv.Marshal`
@@ -1071,6 +1132,7 @@ mod tests {
         let resigned = sign_announcement(
             &[7u8; 32],
             713_715,
+            0,
             42,
             &DialTarget {
                 node_key: ed25519::public(&[9u8; 32]),
@@ -1128,7 +1190,8 @@ mod tests {
         );
         let store = ValidatorAddrs::new(anchor, false);
 
-        let a1 = sign_announcement(&key(1), 713_715, 1, &target(1, "v1.example", 26656)).unwrap();
+        let a1 =
+            sign_announcement(&key(1), 713_715, 0, 1, &target(1, "v1.example", 26656)).unwrap();
         store.receive(&a1.wire).unwrap();
         assert_eq!(store.get(&v1).unwrap().version, 1);
 
@@ -1140,17 +1203,19 @@ mod tests {
 
         // Newer version replaces older.
         let a2 =
-            sign_announcement(&key(1), 713_715, 2, &target(1, "v1-new.example", 26657)).unwrap();
+            sign_announcement(&key(1), 713_715, 0, 2, &target(1, "v1-new.example", 26657)).unwrap();
         store.receive(&a2.wire).unwrap();
         assert_eq!(store.get(&v1).unwrap().target.hostname, "v1-new.example");
 
         // Non-routable host is ignored without error.
-        let local = sign_announcement(&key(2), 713_715, 1, &target(2, "127.0.0.1", 26656)).unwrap();
+        let local =
+            sign_announcement(&key(2), 713_715, 0, 1, &target(2, "127.0.0.1", 26656)).unwrap();
         store.receive(&local.wire).unwrap();
         assert!(store.get(&v2).is_none());
 
         // Outsider is ignored without error.
-        let out = sign_announcement(&key(3), 713_715, 1, &target(3, "out.example", 26656)).unwrap();
+        let out =
+            sign_announcement(&key(3), 713_715, 0, 1, &target(3, "out.example", 26656)).unwrap();
         store.receive(&out.wire).unwrap();
         assert!(store.get(&outsider).is_none());
 
@@ -1223,8 +1288,8 @@ mod tests {
         let server_addrs = ValidatorAddrs::new(anchor.clone(), true);
         let client_addrs = ValidatorAddrs::new(anchor, true);
 
-        let a1 = sign_announcement(&key(1), 713_715, 1, &target(1, "127.0.0.1", 26656)).unwrap();
-        let a2 = sign_announcement(&key(2), 713_715, 1, &target(2, "127.0.0.1", 26657)).unwrap();
+        let a1 = sign_announcement(&key(1), 713_715, 0, 1, &target(1, "127.0.0.1", 26656)).unwrap();
+        let a2 = sign_announcement(&key(2), 713_715, 0, 1, &target(2, "127.0.0.1", 26657)).unwrap();
         server_addrs.receive(&a1.wire).unwrap();
         client_addrs.receive(&a2.wire).unwrap();
 
@@ -1298,67 +1363,33 @@ mod tests {
             }],
         );
         let server_addrs = ValidatorAddrs::new(anchor, true);
-        let a1 = sign_announcement(&key(1), 713_715, 1, &target(1, "127.0.0.1", 26656)).unwrap();
+        let a1 = sign_announcement(&key(1), 713_715, 0, 1, &target(1, "127.0.0.1", 26656)).unwrap();
 
-        // 1. Hello carrying an announcement is a protocol violation.
-        let (server, client, s_run, c_run) = duplex_mux(server_config(), client_config()).await;
-        let s_task = tokio::spawn({
-            let server = server.clone();
+        let msg = |epoch, announcement| ValidatorAddrMsg {
+            epoch: Some(epoch),
+            announcement,
+        };
+        for frames in [
+            vec![msg(0, Some(a1.wire.clone()))],
+            vec![msg(0, None), msg(1, Some(a1.wire))],
+            vec![msg(0, None), msg(0, None)],
+        ] {
+            let (server, client, s_run, c_run) = duplex_mux(server_config(), client_config()).await;
             let addrs = server_addrs.clone();
-            async move { serve_validator_addrs(&server, addrs).await }
-        });
-        let stream = STREAM_VALIDATOR_ADDRS.call(&client).await.unwrap();
-        send_msg(
-            &stream,
-            &ValidatorAddrMsg {
-                epoch: Some(0),
-                announcement: Some(a1.wire.clone()),
-            },
-        )
-        .await
-        .unwrap();
-        let err = tokio::time::timeout(Duration::from_secs(5), s_task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(crate::serve::is_refused(&err));
-        s_run.abort();
-        c_run.abort();
-
-        // 2. Announcement for wrong epoch is a protocol violation.
-        let (server, client, s_run, c_run) = duplex_mux(server_config(), client_config()).await;
-        let s_task = tokio::spawn({
-            let server = server.clone();
-            let addrs = server_addrs.clone();
-            async move { serve_validator_addrs(&server, addrs).await }
-        });
-        let stream = STREAM_VALIDATOR_ADDRS.call(&client).await.unwrap();
-        send_msg(
-            &stream,
-            &ValidatorAddrMsg {
-                epoch: Some(0),
-                announcement: None,
-            },
-        )
-        .await
-        .unwrap();
-        send_msg(
-            &stream,
-            &ValidatorAddrMsg {
-                epoch: Some(1),
-                announcement: Some(a1.wire.clone()),
-            },
-        )
-        .await
-        .unwrap();
-        let err = tokio::time::timeout(Duration::from_secs(5), s_task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(crate::serve::is_refused(&err));
-        s_run.abort();
-        c_run.abort();
+            let s_task = tokio::spawn(async move { serve_validator_addrs(&server, addrs).await });
+            let stream = STREAM_VALIDATOR_ADDRS.call(&client).await.unwrap();
+            assert!(stream.send(&vec![0; 4097]).await.is_err());
+            for frame in frames {
+                send_msg(&stream, &frame).await.unwrap();
+            }
+            let err = tokio::time::timeout(Duration::from_secs(5), s_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(crate::serve::is_refused(&err));
+            s_run.abort();
+            c_run.abort();
+        }
     }
 }

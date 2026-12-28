@@ -68,6 +68,8 @@ pub const CONSENSUS: Rpc = rpc(6, 10, (3 * MB, 1), (KB, 1));
 pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (800 * KB, 20));
 pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (LANE_MESSAGE, 1));
 pub const STREAM_VALIDATOR_ADDRS: Rpc = rpc(9, 2, (4 * KB, 64), (4 * KB, 64));
+// Keep each window within the classical 256 KiB budget.
+const PQ_ADDRS: Rpc = rpc(STREAM_VALIDATOR_ADDRS.kind, 2, (40 * KB, 6), (40 * KB, 6));
 
 /// The stream kinds that carry live validator lane blocks, which travel on
 /// the bulk connection where a peer has one.
@@ -153,7 +155,10 @@ pub fn sync_only(mut config: Config) -> Config {
 impl Rpc {
     // A 40-member SHAKE QC carries up to 40 signatures of 35,664 bytes.
     // Keep the receive windows small enough for roughly the same queued bytes.
-    fn limits(&self) -> Self {
+    pub(crate) fn limits(&self) -> Self {
+        if self.kind == STREAM_VALIDATOR_ADDRS.kind && crate::hot::enabled() {
+            return PQ_ADDRS;
+        }
         #[cfg(feature = "pq")]
         if crate::hot::shake_scheduled() {
             let mut rpc = *self;

@@ -12,8 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axion_giga::epochs::ConsensusParams;
 use axion_p2p::addrs::{
     anchor_from_epochs, node_id_from_pubkey, parse_host_port, routable_ip,
-    run_validator_addrs_client, serve_validator_addrs, sign_announcement, DialTarget,
-    ValidatorAddrs,
+    run_validator_addrs_client, serve_validator_addrs, DialTarget, ValidatorAddrs,
 };
 use axion_p2p::autobahn::Timestamp;
 use axion_p2p::follow::Epochs;
@@ -25,7 +24,7 @@ use axion_p2p::handshake::{
 use axion_p2p::mux::Mux;
 use axion_p2p::secret::{Challenge, SecretConnection};
 use axion_p2p::tls::{self, Io, Plane};
-use axion_p2p::{ed25519, tcp};
+use axion_p2p::{ed25519, hot, tcp};
 use axion_validator::mempool::Limits;
 use axion_validator::node::{self, Config, Node};
 use axion_validator::stats::Actor;
@@ -147,6 +146,11 @@ pub async fn start(
         hostname,
         port,
     });
+    let addr_version = if hot::enabled() && self_target.is_some() {
+        reserve_addr_version(dir).map_err(|e| format!("validator address version: {e}"))?
+    } else {
+        0
+    };
     let me = Me {
         node: node.clone(),
         start,
@@ -165,6 +169,7 @@ pub async fn start(
         validator_addrs,
         allow_local,
         self_target,
+        addr_version,
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
@@ -172,15 +177,16 @@ pub async fn start(
         waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
         unpaired: Mutex::default(),
     };
-    me.publish_self_addr();
     let me = Arc::new(me);
+    me.publish_self_addr().await.map_err(|e| e.to_string())?;
     let running = run_consensus(node.clone())?;
     let accepting = tokio::spawn(me.clone().accept(listener));
-    tokio::spawn(me.clone().refresh_anchors());
+    let refreshing = me.clone();
     let running = tokio::spawn(async move {
         tokio::select! {
             why = running => why.unwrap_or_else(|e| format!("validator: {e}")),
             why = ended("accepting validator peers", accepting) => why,
+            why = refreshing.refresh_anchors() => format!("validator addresses: {why}"),
         }
     });
     let own = ed25519::public(&node_seed);
@@ -239,6 +245,25 @@ fn advertised(addr: &str, node_seed: &[u8; 32]) -> String {
     format!("mconn://{}@{addr}", node_id(&ed25519::public(node_seed)))
 }
 
+// The advertised target is fixed for this run. Reserve its version before
+// signing, even if the node restarts within a second or the clock goes back.
+fn reserve_addr_version(dir: &Path) -> Result<u64> {
+    let (mut slot, last) = axion_wal::Slot::open(dir, "addr-version")?;
+    let previous = match last {
+        None => 0,
+        Some(bytes) => u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid address version"))?,
+        ),
+    };
+    let version = previous
+        .checked_add(1)
+        .ok_or_else(|| Error::other("address version exhausted"))?;
+    slot.write(&version.to_le_bytes())?;
+    Ok(version)
+}
+
 struct Me {
     node: Arc<Node>,
     /// The road this node executes first.
@@ -257,6 +282,7 @@ struct Me {
     validator_addrs: Arc<ValidatorAddrs>,
     allow_local: bool,
     self_target: Option<DialTarget>,
+    addr_version: u64,
     addr: String,
     evm_rpc: String,
     /// Permits for the nodes outside the committee being served.
@@ -689,40 +715,50 @@ impl Me {
         }
     }
 
-    fn publish_self_addr(&self) {
-        let Some(target) = self.self_target.as_ref() else {
-            return;
+    async fn publish_self_addr(self: &Arc<Self>) -> Result<()> {
+        let Some(target) = self.self_target.clone() else {
+            return Ok(());
         };
-        let own_validator = ed25519::public(&self.key);
-        let existing = self.validator_addrs.get(&own_validator);
-        if existing.as_ref().is_some_and(|a| &a.target == target) {
-            return;
-        }
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .max(1);
-        let version = existing.map_or(now_secs, |a| now_secs.max(a.version.saturating_add(1)));
-        if let Ok(ann) = sign_announcement(&self.key, self.chain_id, version, target) {
-            let _ = self.validator_addrs.receive(&ann.wire);
-        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let version = if hot::enabled() {
+                me.addr_version
+            } else {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .max(1)
+            };
+            me.validator_addrs.publish(&me.key, version, &target)
+        })
+        .await
+        .map_err(Error::other)?
     }
 
     fn refresh_anchor(&self) {
-        if let Some(anchor) =
-            anchor_from_epochs(self.chain_id, self.epochs.as_ref(), self.node.index())
-        {
+        let road = if hot::enabled() {
+            self.next_road()
+        } else {
+            self.node.index()
+        };
+        if let Some(anchor) = anchor_from_epochs(self.chain_id, self.epochs.as_ref(), road) {
             self.validator_addrs.set_anchor(anchor);
-            self.publish_self_addr();
         }
     }
 
-    async fn refresh_anchors(self: Arc<Self>) {
+    async fn refresh_anchors(self: Arc<Self>) -> Error {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut updates = self.validator_addrs.subscribe_anchor();
         loop {
-            interval.tick().await;
-            self.refresh_anchor();
+            tokio::select! {
+                _ = interval.tick() => self.refresh_anchor(),
+                _ = updates.changed() => {
+                    if let Err(e) = self.publish_self_addr().await {
+                        return e;
+                    }
+                }
+            }
         }
     }
 
@@ -909,6 +945,7 @@ mod tests {
             validator_addrs: ValidatorAddrs::new(anchor, true),
             allow_local: true,
             self_target: None,
+            addr_version: 0,
             addr: advertised(&listener.local_addr().unwrap().to_string(), &node_seed),
             evm_rpc: "ws://v".into(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
@@ -917,6 +954,17 @@ mod tests {
             unpaired: Mutex::default(),
         };
         (me, listener, dir)
+    }
+
+    #[test]
+    fn address_versions_advance_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(reserve_addr_version(dir.path()).unwrap(), 1);
+        assert_eq!(reserve_addr_version(dir.path()).unwrap(), 2);
+        let (mut slot, _) = axion_wal::Slot::open(dir.path(), "addr-version").unwrap();
+        slot.write(&u64::MAX.to_le_bytes()).unwrap();
+        drop(slot);
+        assert!(reserve_addr_version(dir.path()).is_err());
     }
 
     #[tokio::test]

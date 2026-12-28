@@ -444,6 +444,8 @@ pub struct ValidatorAddrAnnouncement {
     pub addr: Option<ValidatorAddr>,
     #[prost(uint64, optional, tag = "5")]
     pub chain_id: Option<u64>,
+    #[prost(uint64, optional, tag = "100")]
+    pub epoch_index: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]

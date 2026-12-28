@@ -71,6 +71,7 @@ axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" 
 axion-state-sync = { path = "../axion-state-sync" }
 axion-storage = { path = "../axion-storage" }
 axion-validator = { path = "../axion-validator" }
+axion-wal = { path = "../axion-wal" }
 tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }

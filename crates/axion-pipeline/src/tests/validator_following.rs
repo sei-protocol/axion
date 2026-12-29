@@ -162,8 +162,10 @@ async fn check_stalled_download(buffering: bool) {
             .unwrap();
         assert_eq!(qc.road, 1);
     }
+    // A peer can see both requests before Sedna finishes restoring state
+    // and the fetch timer starts. Let Tokio advance only when idle.
     tokio::time::pause();
-    tokio::time::advance(crate::decoding::STALL + Duration::from_secs(1)).await;
+    tokio::time::sleep(crate::decoding::STALL).await;
     tokio::time::resume();
     assert_eq!(
         tokio::time::timeout(limit, seen.recv()).await.unwrap(),

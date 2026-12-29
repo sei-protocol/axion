@@ -121,6 +121,16 @@ impl Default for Senders {
 }
 
 impl Senders {
+    /// Only classical decoding consults the recovery cache. SIP-5
+    /// transactions carry their origin and use separate authorization.
+    fn keep_recovered(&self, tx: &DecodedTx, road: u64) {
+        #[cfg(feature = "pq")]
+        if tx.pq.is_some() {
+            return;
+        }
+        self.keep(tx.hash, tx.sender, road);
+    }
+
     /// Keeps `sender` for `hash`, admitted when this node had reached `road`,
     /// and drops the senders kept [`KEPT_ROADS`] roads before it, or the
     /// oldest once the shard holds its share of [`KEPT_SENDERS`].
@@ -792,7 +802,7 @@ impl Gate {
             };
             match node.submit(pending, nonce, balance, view.next, active) {
                 Ok(()) => {
-                    self.senders.keep(tx.hash, tx.sender, view.next);
+                    self.senders.keep_recovered(&tx, view.next);
                     return Ok(tx.hash);
                 }
                 Err(Refused::Stale) => {}
@@ -882,12 +892,8 @@ impl Gate {
                 .map_err(read)?
                 .map_err(|why| format!("unauthorized: {why}"))?;
             match node.submit_batch(pending.clone(), nonce, balance, view.next, true) {
-                Ok(()) => {
-                    for tx in &txs {
-                        self.senders.keep(tx.hash, tx.sender, view.next);
-                    }
-                    return Ok(first.hash);
-                }
+                // Every member is a SIP-5 transaction with an explicit origin.
+                Ok(()) => return Ok(first.hash),
                 Err(Refused::Stale) => {}
                 Err(refused) => break (refused, balance),
             }
@@ -1312,16 +1318,31 @@ mod tests {
         }
     }
 
+    // Chapter 05's "batch transaction 1" vector.
+    const SIP5_MEMBER: &[u8] = &alloy_primitives::hex!(
+        "74f84a830ae3f306843b9aca008477359400830186a094111111111111111111"
+        "11111111111111111111110184deadbeefc0c09449b66a8630f42d1dd135e1af"
+        "6186aa432137c7ea0905030180"
+    );
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn only_classical_transactions_use_the_sender_cache() {
+        let senders = Senders::default();
+        let classical = tx(21_000, 1, U256::ZERO);
+        let pq = axion_evm_tx::decode(SIP5_MEMBER).unwrap();
+        senders.keep_recovered(&pq, 1);
+        assert!(!senders.knows(&pq.hash));
+        assert!(senders.shard(&pq.hash).order.is_empty());
+
+        senders.keep_recovered(&classical, 1);
+        assert_eq!(senders.take(&classical.hash), Some(classical.sender));
+    }
+
     #[cfg(not(feature = "pq"))]
     #[test]
     fn classical_admission_refuses_a_sip5_batch_member() {
-        // Chapter 05's "batch transaction 1" vector.
-        let raw = alloy_primitives::hex!(
-            "74f84a830ae3f306843b9aca008477359400830186a094111111111111111111"
-            "11111111111111111111110184deadbeefc0c09449b66a8630f42d1dd135e1af"
-            "6186aa432137c7ea0905030180"
-        );
-        match axion_evm_tx::decode(&raw) {
+        match axion_evm_tx::decode(SIP5_MEMBER) {
             Err(e) => assert!(e.to_string().contains("--features pq"), "{e}"),
             Ok(tx) => {
                 assert_eq!(

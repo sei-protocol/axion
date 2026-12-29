@@ -161,11 +161,15 @@ impl BlockStm {
         // A sender's next transaction reads the nonce its previous one writes.
         let mut last: HashMap<[u8; 20], usize, Fx> =
             HashMap::with_capacity_and_hasher(txs.len(), Fx::default());
+        // Park successors before workers enter the VM. Keep the estimates
+        // for other senders that may read the same account.
+        let scheduler = &mut block.scheduler;
         block
             .memory
             .expect_writes(txs.iter().enumerate().filter_map(|(index, tx)| {
-                last.insert(tx.sender, index)
-                    .map(|previous| (previous, Location::Account(Address::from(tx.sender))))
+                let previous = last.insert(tx.sender, index)?;
+                scheduler.park_sender(previous, index);
+                Some((previous, Location::Account(Address::from(tx.sender))))
             }));
         rayon::scope(|scope| {
             for _ in 1..self.workers.get() {
@@ -805,13 +809,23 @@ mod tests {
 
     #[test]
     fn independent_transfers_run_in_parallel_on_both_interpreters() {
+        check_transfers(&[0]);
+    }
+
+    #[test]
+    fn interleaved_senders_continue_after_a_stale_nonce() {
+        check_transfers(&[0, 0, 1, 2]);
+    }
+
+    fn check_transfers(nonces: &[u64]) {
         let chain = ChainSpec {
             chain_id: 713_715,
             forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         };
         let keys = (1..=8u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
-        let (mut writes, mut raw) = (Vec::new(), Vec::new());
+        let mut writes = Vec::new();
+        let mut rounds = vec![Vec::new(); nonces.len()];
         for (i, key) in keys.enumerate() {
             let point = key.verifying_key().to_encoded_point(false);
             let sender = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
@@ -819,23 +833,27 @@ mod tests {
                 key: balance_key(&sender.into()).to_vec(),
                 value: Some(U256::from(10u64.pow(18)).to_be_bytes::<32>().to_vec()),
             });
-            let tx = TxEip1559 {
-                chain_id: chain.chain_id,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 8,
-                gas_limit: 21_000,
-                to: TxKind::Call(Address::repeat_byte(0x90 + i as u8)),
-                value: U256::from(1),
-                ..Default::default()
-            };
-            let (sig, recid) = key
-                .sign_prehash_recoverable(tx.signature_hash().as_slice())
-                .expect("signature");
-            let signature = Signature::from_bytes_and_parity(&sig.to_bytes(), recid.is_y_odd());
-            let mut encoded = Vec::new();
-            TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut encoded);
-            raw.push(encoded);
+            for (round, &nonce) in rounds.iter_mut().zip(nonces) {
+                let tx = TxEip1559 {
+                    chain_id: chain.chain_id,
+                    nonce,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 8,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::repeat_byte(0x90 + i as u8)),
+                    value: U256::from(1),
+                    ..Default::default()
+                };
+                let (sig, recid) = key
+                    .sign_prehash_recoverable(tx.signature_hash().as_slice())
+                    .expect("signature");
+                let signature = Signature::from_bytes_and_parity(&sig.to_bytes(), recid.is_y_odd());
+                let mut encoded = Vec::new();
+                TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut encoded);
+                round.push(encoded);
+            }
         }
+        let raw: Vec<_> = rounds.into_iter().flatten().collect();
         let mut state = FlatState::new();
         state.apply(0, &writes).expect("pre-state");
         let txs = decode_block(&raw, &chain).txs;
@@ -869,6 +887,10 @@ mod tests {
                 .execute(&env, &txs, &state, &NoNatives)
                 .expect("sequential");
             assert_eq!(parallel.outcomes, sequential.outcomes, "{interpreter:?}");
+            for tx in &txs {
+                let sender = Address::from(tx.sender);
+                assert_eq!(parallel.changes[&sender], sequential.changes[&sender]);
+            }
         }
     }
 

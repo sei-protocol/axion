@@ -2,6 +2,7 @@
 //! algorithms 4 and 5): workers pull the lowest pending execution or
 //! validation task, so re-executions start at once on any free worker.
 
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -14,6 +15,8 @@ pub(crate) enum Task {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
+    /// Waiting for the preceding sender transaction before incarnation zero.
+    Parked,
     Ready,
     Executing,
     Executed,
@@ -30,6 +33,23 @@ impl<T> Deref for Padded<T> {
 
     fn deref(&self) -> &T {
         &self.0
+    }
+}
+
+/// The next transaction of the same sender is known before execution.
+/// Keep that edge inline so seeding a long chain allocates no wait lists.
+#[derive(Default)]
+struct Dependents {
+    sender_next: Option<NonZeroUsize>,
+    blocked: Vec<usize>,
+}
+
+impl Dependents {
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.sender_next
+            .into_iter()
+            .map(NonZeroUsize::get)
+            .chain(self.blocked.iter().copied())
     }
 }
 
@@ -50,7 +70,7 @@ pub(crate) struct Scheduler {
     num_active: Padded<AtomicUsize>,
     done: AtomicBool,
     status: Vec<Mutex<(usize, Status)>>,
-    dependents: Vec<Mutex<Vec<usize>>>,
+    dependents: Vec<Mutex<Dependents>>,
 }
 
 impl Scheduler {
@@ -79,8 +99,22 @@ impl Scheduler {
             num_active: Padded(AtomicUsize::new(0)),
             done: AtomicBool::new(len == 0),
             status: (0..len).map(|_| Mutex::new((0, Status::Ready))).collect(),
-            dependents: (0..len).map(|_| Mutex::new(Vec::new())).collect(),
+            dependents: (0..len).map(|_| Mutex::default()).collect(),
         }
+    }
+
+    /// Link consecutive transactions before handing the scheduler to workers.
+    /// No worker has claimed `tx`, so parking it costs no active task. The
+    /// predecessor drains the edge exactly once, even if it writes nothing.
+    pub(crate) fn park_sender(&mut self, previous: usize, tx: usize) {
+        debug_assert!(previous < tx);
+        let deps = self.dependents[previous].get_mut().unwrap();
+        debug_assert!(deps.sender_next.is_none());
+        deps.sender_next = NonZeroUsize::new(tx);
+        let status = self.status[tx].get_mut().unwrap();
+        debug_assert_eq!(status.1, Status::Ready);
+        status.1 = Status::Parked;
+        *self.ready_exec[tx / 64].get_mut() &= !(1u64 << (tx % 64));
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -225,16 +259,24 @@ impl Scheduler {
             return false;
         }
         self.status(tx).1 = Status::Aborting;
-        dependents.push(tx);
+        dependents.blocked.push(tx);
         self.num_active.fetch_sub(1, SeqCst);
         true
     }
 
-    fn set_ready(&self, tx: usize) {
-        {
-            let mut status = self.status(tx);
-            *status = (status.0 + 1, Status::Ready);
+    fn wake(&self, tx: usize, next: Status) -> usize {
+        let mut status = self.status(tx);
+        // Pre-parked successors have never run. Dynamic dependents and
+        // validation retries need a fresh incarnation as before.
+        if status.1 != Status::Parked {
+            status.0 += 1;
         }
+        status.1 = next;
+        status.0
+    }
+
+    fn set_ready(&self, tx: usize) {
+        self.wake(tx, Status::Ready);
         let word = tx / 64;
         let bit = 1u64 << (tx % 64);
         self.ready_exec[word].fetch_or(bit, SeqCst);
@@ -243,10 +285,29 @@ impl Scheduler {
     }
 
     fn incarnate_directly(&self, tx: usize) -> Task {
-        let mut status = self.status(tx);
-        let inc = status.0 + 1;
-        *status = (inc, Status::Executing);
-        Task::Execute(tx, inc)
+        Task::Execute(tx, self.wake(tx, Status::Executing))
+    }
+
+    /// Keep the usual handoff for workers blocked in the VM. A sender
+    /// successor can be far ahead of work that no worker has claimed yet.
+    /// Check the hint and at most one bitmap word before jumping to it.
+    fn handoff(&self, dependents: &Dependents) -> Option<usize> {
+        let blocked = dependents.blocked.iter().copied().min();
+        let Some(next) = dependents.sender_next else {
+            return blocked;
+        };
+        let tx = next.get();
+        if blocked.is_some_and(|earlier| earlier < tx) {
+            return blocked;
+        }
+        let word = tx / 64;
+        let first = self.min_exec_word.load(SeqCst);
+        let mask = (1u64 << (tx % 64)) - 1;
+        if first < word || (first == word && self.ready_exec[word].load(SeqCst) & mask != 0) {
+            // A stale low hint only puts the successor on the normal queue.
+            return blocked;
+        }
+        Some(tx)
     }
 
     pub(crate) fn finish_execution(
@@ -270,23 +331,23 @@ impl Scheduler {
             }
         }
         self.mark_executed_once(tx);
-        if next.is_none() {
-            if let Some(&min) = dependents.iter().min() {
-                for &dependent in &dependents {
-                    if dependent != min {
-                        self.set_ready(dependent);
-                    }
-                }
-                return Some(self.incarnate_directly(min));
-            }
+        let direct = if next.is_none() {
+            self.handoff(&dependents)
         } else {
-            for &dependent in &dependents {
+            None
+        };
+        for dependent in dependents.iter() {
+            if Some(dependent) != direct {
                 self.set_ready(dependent);
             }
-            return next;
         }
-        self.num_active.fetch_sub(1, SeqCst);
-        None
+        if let Some(tx) = direct {
+            return Some(self.incarnate_directly(tx));
+        }
+        if next.is_none() {
+            self.num_active.fetch_sub(1, SeqCst);
+        }
+        next
     }
 
     pub(crate) fn try_validation_abort(&self, tx: usize, incarnation: usize) -> bool {
@@ -385,9 +446,17 @@ mod tests {
 
     #[test]
     fn concurrent_workers_validate_every_final_incarnation() {
-        for seed in 0..300 {
+        for seed in 0..400 {
             let len = 1 + seed % 200;
-            let scheduler = Scheduler::new(len);
+            let mut scheduler = Scheduler::new(len);
+            // Also exercise interleaved sender chains with dependencies
+            // discovered by workers and validation retries.
+            if seed >= 300 {
+                let senders = 1 + seed % 16;
+                for tx in senders..len {
+                    scheduler.park_sender(tx - senders, tx);
+                }
+            }
             let validated: Vec<_> = (0..len).map(|_| AtomicUsize::new(0)).collect();
             std::thread::scope(|scope| {
                 for worker in 0..8 {
@@ -425,6 +494,85 @@ mod tests {
             assert_eq!(scheduler.next_task(), Some(Task::Validate(tx, 0)));
             assert_eq!(scheduler.finish_validation(tx, false), None);
         }
+        assert_eq!(scheduler.next_task(), None);
+        assert!(scheduler.done());
+    }
+
+    #[test]
+    fn only_the_sender_head_is_ready_across_words() {
+        let mut scheduler = Scheduler::new(130);
+        for tx in 1..130 {
+            scheduler.park_sender(tx - 1, tx);
+        }
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(0, 0)));
+        assert_eq!(scheduler.next_task(), None);
+        assert!(!scheduler.done());
+        // A rejection with no writes must still release its successor.
+        for tx in 0..129 {
+            assert_eq!(
+                scheduler.finish_execution(tx, 0, false),
+                Some(Task::Execute(tx + 1, 0))
+            );
+        }
+        assert_eq!(scheduler.finish_execution(129, 0, true), None);
+        for tx in 0..130 {
+            assert_eq!(scheduler.next_task(), Some(Task::Validate(tx, 0)));
+            assert_eq!(scheduler.finish_validation(tx, false), None);
+        }
+        assert_eq!(scheduler.next_task(), None);
+        assert!(scheduler.done());
+    }
+
+    #[test]
+    fn sender_handoff_respects_lower_ready_work() {
+        for successor in [2, 100] {
+            let mut scheduler = Scheduler::new(successor + 1);
+            scheduler.park_sender(0, successor);
+            assert_eq!(scheduler.next_task(), Some(Task::Execute(0, 0)));
+            // Tx 1 is still ready, in either the same word or an earlier one.
+            assert_eq!(scheduler.finish_execution(0, 0, true), None);
+            for tx in 0..=successor {
+                if tx > 0 {
+                    assert_eq!(scheduler.next_task(), Some(Task::Execute(tx, 0)));
+                    assert_eq!(scheduler.finish_execution(tx, 0, true), None);
+                }
+                assert_eq!(scheduler.next_task(), Some(Task::Validate(tx, 0)));
+                assert_eq!(scheduler.finish_validation(tx, false), None);
+            }
+            assert_eq!(scheduler.next_task(), None);
+            assert!(scheduler.done());
+        }
+    }
+
+    #[test]
+    fn sender_wakes_once_alongside_a_lower_dynamic_dependent() {
+        let mut scheduler = Scheduler::new(3);
+        scheduler.park_sender(0, 2);
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(0, 0)));
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(1, 0)));
+        assert!(scheduler.add_dependency(1, 0));
+        assert_eq!(scheduler.next_task(), None);
+        assert_eq!(
+            scheduler.finish_execution(0, 0, true),
+            Some(Task::Execute(1, 1))
+        );
+        assert_eq!(scheduler.finish_execution(1, 1, true), None);
+        assert_eq!(scheduler.next_task(), Some(Task::Validate(0, 0)));
+        assert!(scheduler.try_validation_abort(0, 0));
+        assert_eq!(
+            scheduler.finish_validation(0, true),
+            Some(Task::Execute(0, 1))
+        );
+        // A retry must not hand off tx 2 again or advance its incarnation.
+        assert_eq!(scheduler.finish_execution(0, 1, true), None);
+        for tx in 0..2 {
+            assert_eq!(scheduler.next_task(), Some(Task::Validate(tx, 1)));
+            assert_eq!(scheduler.finish_validation(tx, false), None);
+        }
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(2, 0)));
+        assert_eq!(scheduler.finish_execution(2, 0, false), None);
+        assert_eq!(scheduler.next_task(), Some(Task::Validate(2, 0)));
+        assert_eq!(scheduler.finish_validation(2, false), None);
         assert_eq!(scheduler.next_task(), None);
         assert!(scheduler.done());
     }

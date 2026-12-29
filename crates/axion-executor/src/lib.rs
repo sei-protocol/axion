@@ -363,6 +363,52 @@ pub fn plan_decoded(
     )
 }
 
+/// A cut and its optional SIP-5 permutation. Owning the input keeps the
+/// permutation tied to the exact transactions from which it was computed.
+pub struct PreparedCut {
+    decoded: DecodedTxs,
+    #[cfg(feature = "pq")]
+    candidates: Option<cut::Candidates>,
+}
+
+impl From<DecodedTxs> for PreparedCut {
+    fn from(decoded: DecodedTxs) -> Self {
+        Self {
+            decoded,
+            #[cfg(feature = "pq")]
+            candidates: None,
+        }
+    }
+}
+
+impl PreparedCut {
+    /// Rank only well-formed PQ cuts. Activation, budget checks and
+    /// authorization still run after begin-block on the original input.
+    pub fn rank(&mut self, base_fee: U256) {
+        #[cfg(feature = "pq")]
+        {
+            let txs = &self.decoded.txs;
+            if !txs.is_empty()
+                && self.decoded.dropped.is_empty()
+                && txs.iter().all(|t| t.pq.is_some())
+            {
+                self.candidates = Some(cut::Candidates::rank(txs, base_fee));
+            }
+        }
+        #[cfg(not(feature = "pq"))]
+        let _ = base_fee;
+    }
+
+    /// A Sedna suffix may need filtering. Any edit invalidates the permutation.
+    pub fn decoded_mut(&mut self) -> &mut DecodedTxs {
+        #[cfg(feature = "pq")]
+        {
+            self.candidates = None;
+        }
+        &mut self.decoded
+    }
+}
+
 /// Authorize a cut before resolving nonce conflicts. Transaction positions
 /// in the plan refer to the original cut, dropped transactions included, not
 /// to the candidate or execution order.
@@ -372,11 +418,17 @@ pub fn plan_cut(
     state: View<'_>,
     absent: &Absent,
     context: &BlockContext,
-    decoded: DecodedTxs,
+    decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
 ) -> Result<(Planned, axion_ordering::Removed), BlockError> {
+    let prepared = decoded.into();
+    let decoded = prepared.decoded;
     let positions = decoded.positions();
     let mut cut = cut::Cut::new(decoded.txs);
+    #[cfg(feature = "pq")]
+    {
+        cut.prepared = prepared.candidates;
+    }
     let mut plan = plan_input(
         engine,
         natives,

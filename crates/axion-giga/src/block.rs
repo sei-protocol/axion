@@ -492,36 +492,41 @@ pub fn plan(
     state: &FlatState,
     network: &Network,
     tip: &Tip,
-    decoded: Decoded,
+    mut decoded: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    plan_on(
-        engine,
-        state.view(),
-        network,
-        &tip.block_hash,
-        Some(tip.app_hash),
-        None,
-        decoded,
-    )
+    let child = prepare_on(state.view(), network, &tip.block_hash, None, &mut decoded)?;
+    finish_plan(engine, network, child, Some(tip.app_hash))
 }
 
-/// Executes a block on `state` after the block whose hash is `parent_hash`.
-fn plan_on(
-    engine: &dyn Engine,
-    state: View<'_>,
+/// Everything derived from the post-parent view and the verified cut.
+/// No begin-block effects can run until participation is bound to the seal.
+struct Prepared<'a> {
+    state: View<'a>,
+    block: &'a Block,
+    txs: axion_executor::PreparedCut,
+    epoch_registry: Option<Registry>,
+    scheduled: Vec<U256>,
+    rules: Rules,
+    context: BlockContext,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    versions: (u64, u64),
+    #[cfg(feature = "sedna")]
+    sedna: sedna::Road,
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    resolved: bool,
+    activities: Activities<'a>,
+}
+
+fn prepare_on<'a>(
+    state: View<'a>,
     network: &Network,
     parent_hash: &Hash,
-    parent_app_hash: Option<Hash>,
     parent_base_fees: Option<&[U256]>,
-    Decoded {
-        block,
-        txs,
-        #[cfg(feature = "sedna")]
-        sedna,
-        producers,
-        evidence,
-    }: Decoded,
-) -> Result<Plan, ExecuteError> {
+    decoded: &'a mut Decoded,
+) -> Result<Prepared<'a>, ExecuteError> {
+    let block = &decoded.block;
+    #[cfg(feature = "sedna")]
+    let sedna = decoded.sedna.take();
     #[cfg(feature = "sedna")]
     let resolved = sedna.is_some();
     #[cfg(not(feature = "sedna"))]
@@ -571,19 +576,15 @@ fn plan_on(
         None => scheduled_base_fees(state)?,
     };
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
-    let base_fee = scheduled[1];
     let context = block_context(
         network,
         epoch_registry.as_ref(),
-        &block,
+        block,
         parent_hash,
-        base_fee,
+        scheduled[1],
     );
-    let absent = network
-        .missing_account_balance
-        .map(AccountInfo::from_balance);
     #[cfg(feature = "zero-downtime-upgrades")]
-    let (active_protocol_version, next_protocol_version) = match &network.epochs {
+    let versions = match &network.epochs {
         Some(params) => {
             let (v, next_v) = params
                 .active_and_next_protocol_versions(
@@ -600,6 +601,73 @@ fn plan_on(
         }
         None => (0, 0),
     };
+    let activities = activities(
+        network,
+        epoch_registry.as_ref(),
+        block,
+        decoded.producers.as_deref(),
+        decoded.evidence.take(),
+    )?;
+    Ok(Prepared {
+        state,
+        block,
+        txs: std::mem::take(&mut decoded.txs).into(),
+        epoch_registry,
+        scheduled,
+        rules,
+        context,
+        #[cfg(feature = "zero-downtime-upgrades")]
+        versions,
+        #[cfg(feature = "sedna")]
+        sedna,
+        #[cfg(all(feature = "pq", feature = "sedna"))]
+        resolved,
+        activities,
+    })
+}
+
+fn finish_plan(
+    engine: &dyn Engine,
+    network: &Network,
+    child: Prepared<'_>,
+    parent_app_hash: Option<Hash>,
+) -> Result<Plan, ExecuteError> {
+    let Prepared {
+        state,
+        block,
+        txs,
+        epoch_registry,
+        scheduled,
+        rules,
+        context,
+        #[cfg(feature = "zero-downtime-upgrades")]
+            versions: (active_protocol_version, next_protocol_version),
+        #[cfg(feature = "sedna")]
+        sedna,
+        #[cfg(all(feature = "pq", feature = "sedna"))]
+        resolved,
+        activities: (production, checked),
+    } = child;
+    let participation = if let Some(checked) = checked {
+        let parent_app_hash = parent_app_hash
+            .ok_or_else(|| internal("participation requires the sealed parent app hash".into()))?;
+        Some((
+            checked.params,
+            ParticipationRoad {
+                height: block.height,
+                header_hash: block.hash,
+                parent_app_hash,
+                committee: checked.committee,
+                votes: checked.votes,
+            },
+        ))
+    } else {
+        None
+    };
+    let base_fee = scheduled[1];
+    let absent = network
+        .missing_account_balance
+        .map(AccountInfo::from_balance);
     #[cfg(feature = "zero-downtime-upgrades")]
     let block_gov = network
         .governance
@@ -612,14 +680,6 @@ fn plan_on(
     };
     #[cfg(not(feature = "zero-downtime-upgrades"))]
     let base_natives: &dyn Natives = network.natives();
-    let (production, participation) = activities(
-        network,
-        epoch_registry.as_ref(),
-        &block,
-        parent_app_hash,
-        producers.as_deref(),
-        evidence,
-    )?;
     let genesis = Genesis {
         protocol_accounts: network.initial_height == Some(block.height),
         production,
@@ -655,7 +715,7 @@ fn plan_on(
             .pq_active(state, block.height)
             .map_err(ExecuteError::Invalid)?
     {
-        strip_sedna_invalid_pq(&mut txs, sedna.first_tx)
+        strip_sedna_invalid_pq(txs.decoded_mut(), sedna.first_tx)
     } else {
         None
     };
@@ -707,7 +767,7 @@ fn plan_on(
         (epochs, staged)
     };
     let epoch_written = !epochs.is_empty();
-    let misc = misc_writes(network, &block);
+    let misc = misc_writes(network, block);
     let pending = staged
         .and_then(|staged| {
             state.stage_onto(
@@ -764,9 +824,17 @@ fn strip_sedna_invalid_pq(txs: &mut DecodedTxs, first_tx: usize) -> Option<Vec<u
     stripped.then_some(remap)
 }
 
+/// Signature checks use the source committee. Only reward accounting
+/// needs the canonical app hash, which the seal may still be computing.
+struct CheckedParticipation {
+    params: Participation,
+    committee: Option<Vec<([u8; 32], u64)>>,
+    votes: Vec<axion_gov::distribution::VerifiedVote>,
+}
+
 type Activities<'a> = (
     Option<axion_gov::distribution::Production<'a>>,
-    Option<(Participation, ParticipationRoad)>,
+    Option<CheckedParticipation>,
 );
 
 /// Only the verified cut supplies activity. Never consult a local commit
@@ -775,7 +843,6 @@ fn activities<'a>(
     network: &Network,
     registry: Option<&Registry>,
     block: &Block,
-    parent_app_hash: Option<Hash>,
     producers: Option<&'a [[u8; 32]]>,
     evidence: Option<Vec<Evidence>>,
 ) -> Result<Activities<'a>, ExecuteError> {
@@ -823,8 +890,6 @@ fn activities<'a>(
         let domain = network
             .reward_domain
             .ok_or_else(|| internal("missing reward domain".into()))?;
-        let parent_app_hash = parent_app_hash
-            .ok_or_else(|| internal("participation requires the sealed parent app hash".into()))?;
         let votes = verify_evidence(
             registry,
             epochs.first_road,
@@ -833,16 +898,11 @@ fn activities<'a>(
             domain,
             &evidence,
         )?;
-        Some((
+        Some(CheckedParticipation {
             params,
-            ParticipationRoad {
-                height,
-                header_hash: block.hash,
-                parent_app_hash,
-                committee: members.map(|ms| ms.iter().map(|m| (m.key, m.weight)).collect()),
-                votes,
-            },
-        ))
+            committee: members.map(|ms| ms.iter().map(|m| (m.key, m.weight)).collect()),
+            votes,
+        })
     } else {
         None
     };
@@ -1412,31 +1472,22 @@ pub fn plan_next(
     state: &FlatState,
     network: &Network,
     plan: &Plan,
-    next: Decoded,
+    mut next: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    plan_after(engine, state, network, plan, None, next)
+    let child = prepare_after(state, network, plan, &mut next)?;
+    finish_plan(engine, network, child, None)
 }
 
-fn plan_after(
-    engine: &dyn Engine,
-    state: &FlatState,
+fn prepare_after<'a>(
+    state: &'a FlatState,
     network: &Network,
-    plan: &Plan,
-    app_hash: Option<Hash>,
-    next: Decoded,
-) -> Result<Plan, ExecuteError> {
+    plan: &'a Plan,
+    next: &'a mut Decoded,
+) -> Result<Prepared<'a>, ExecuteError> {
     let after = state
         .after(&plan.pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-    plan_on(
-        engine,
-        after,
-        network,
-        &plan.hash,
-        app_hash,
-        Some(&plan.base_fees),
-        next,
-    )
+    prepare_on(after, network, &plan.hash, Some(&plan.base_fees), next)
 }
 
 /// A stage's result, how long it ran, and when it ended since the stages
@@ -1444,9 +1495,9 @@ fn plan_after(
 pub type Timed<T> = (Result<T, ExecuteError>, Duration, Duration);
 
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
-/// executes on the state the plan leaves. Weighted participation waits for
-/// the parent seal before planning. Also returns how long each of the two ran
-/// and when it ended, so a wait for the seal job to start counts too.
+/// executes on the state the plan leaves. Weighted participation overlaps
+/// preparation with sealing and waits for the sealed hash before begin-block.
+/// Durations count active work. End times include scheduling and join waits.
 pub fn seal_and_plan(
     engine: &dyn Engine,
     sealer: &ThreadPool,
@@ -1487,30 +1538,42 @@ fn seal_and_plan_inner(
     next: Decoded,
     retain_bud: bool,
 ) -> (Timed<Seal>, Timed<Plan>) {
-    // A vote in r+1 may refer to the exact post-state of r. Make that
-    // dependency explicit only for chains that pay for attestations.
-    if network.participation().is_some() {
-        let began = Instant::now();
-        let sealed = sealer.install(|| seal_inner(state, network, tip, plan, retain_bud));
-        let elapsed = began.elapsed();
+    let mut sealed = None;
+    let began = Instant::now();
+    let mut seal = || {
         let started = Instant::now();
-        let following = match &sealed {
-            Ok(s) => plan_after(engine, state, network, plan, Some(s.tip.app_hash), next),
+        let seal = seal_inner(state, network, tip, plan, retain_bud);
+        sealed = Some((seal, started.elapsed(), began.elapsed()));
+    };
+    if network.participation().is_some() {
+        let mut next = next;
+        let (child, preparation) = sealer.in_place_scope(|scope| {
+            scope.spawn(|_| seal());
+            let started = Instant::now();
+            let child = prepare_after(state, network, plan, &mut next).map(|mut child| {
+                // A reconstructed Sedna suffix may still be filtered.
+                if !network.sedna_active(child.block.height) {
+                    child.txs.rank(child.scheduled[1]);
+                }
+                child
+            });
+            (child, started.elapsed())
+        });
+        // A vote in r+1 may refer to the exact post-state of r. A failed
+        // parent seal takes precedence even if preparation failed as well.
+        let sealed = sealed.expect("the seal ran");
+        let started = Instant::now();
+        let following = match &sealed.0 {
+            Ok(s) => child.and_then(|c| finish_plan(engine, network, c, Some(s.tip.app_hash))),
             Err(_) => Err(internal("parent seal failed".into())),
         };
         return (
-            (sealed, elapsed, elapsed),
-            (following, started.elapsed(), began.elapsed()),
+            sealed,
+            (following, preparation + started.elapsed(), began.elapsed()),
         );
     }
-    let mut sealed = None;
-    let began = Instant::now();
     let next = sealer.in_place_scope(|scope| {
-        scope.spawn(|_| {
-            let started = Instant::now();
-            let seal = seal_inner(state, network, tip, plan, retain_bud);
-            sealed = Some((seal, started.elapsed(), began.elapsed()));
-        });
+        scope.spawn(|_| seal());
         let started = Instant::now();
         let next = plan_next(engine, state, network, plan, next);
         (next, started.elapsed(), began.elapsed())

@@ -11,6 +11,8 @@ pub(super) struct Cut {
     pub txs: Vec<DecodedTx>,
     pub positions: Vec<usize>,
     pub removed: Removed,
+    #[cfg(feature = "pq")]
+    pub prepared: Option<Candidates>,
 }
 
 fn meta(tx: &DecodedTx, base_fee: U256) -> TxMeta {
@@ -24,21 +26,18 @@ fn meta(tx: &DecodedTx, base_fee: U256) -> TxMeta {
     }
 }
 
-impl Cut {
-    pub fn new(txs: Vec<DecodedTx>) -> Self {
-        Self {
-            txs,
-            positions: Vec::new(),
-            removed: Removed::default(),
-        }
-    }
+/// Keep the permutation separate until activation has checked the original cut.
+#[cfg(feature = "pq")]
+pub(super) struct Candidates {
+    base_fee: U256,
+    positions: Vec<usize>,
+    removed: Removed,
+}
 
-    /// On a SIP-5 chain spend the budget in decreasing tip, then increasing
-    /// hash order. Neither lane order nor a repeated hash can change it.
-    #[cfg(feature = "pq")]
-    pub fn candidates(&mut self, base_fee: U256) {
-        let mut keys: Vec<_> = self
-            .txs
+#[cfg(feature = "pq")]
+impl Candidates {
+    pub fn rank(txs: &[DecodedTx], base_fee: U256) -> Self {
+        let mut keys: Vec<_> = txs
             .par_iter()
             .enumerate()
             .filter_map(|(i, tx)| {
@@ -46,13 +45,42 @@ impl Cut {
                 Some((std::cmp::Reverse(m.tip?), m.hash, i))
             })
             .collect();
-        self.removed[axion_ordering::Removal::InvalidFee as usize] =
-            (self.txs.len() - keys.len()) as u64;
+        let mut removed = Removed::default();
+        removed[axion_ordering::Removal::InvalidFee as usize] = (txs.len() - keys.len()) as u64;
         keys.par_sort_unstable();
         let before = keys.len();
         keys.dedup_by_key(|k| k.1);
-        self.removed[axion_ordering::Removal::Duplicate as usize] = (before - keys.len()) as u64;
-        self.positions = keys.into_iter().map(|(_, _, i)| i).collect();
+        removed[axion_ordering::Removal::Duplicate as usize] = (before - keys.len()) as u64;
+        Self {
+            base_fee,
+            positions: keys.into_iter().map(|(_, _, i)| i).collect(),
+            removed,
+        }
+    }
+}
+
+impl Cut {
+    pub fn new(txs: Vec<DecodedTx>) -> Self {
+        Self {
+            txs,
+            positions: Vec::new(),
+            removed: Removed::default(),
+            #[cfg(feature = "pq")]
+            prepared: None,
+        }
+    }
+
+    /// On a SIP-5 chain spend the budget in decreasing tip, then increasing
+    /// hash order. Neither lane order nor a repeated hash can change it.
+    #[cfg(feature = "pq")]
+    pub fn candidates(&mut self, base_fee: U256) {
+        let ranked = self
+            .prepared
+            .take()
+            .filter(|order| order.base_fee == base_fee)
+            .unwrap_or_else(|| Candidates::rank(&self.txs, base_fee));
+        self.positions = ranked.positions;
+        self.removed = ranked.removed;
         arrange(&mut self.txs, &self.positions);
     }
 

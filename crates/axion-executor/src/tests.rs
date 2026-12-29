@@ -10,6 +10,48 @@ use std::sync::Arc;
 
 #[test]
 #[cfg(feature = "pq")]
+fn prepared_candidates_preserve_input_and_check_the_execution_fee() {
+    let raw = hex!(
+        "74f84a830ae3f306843b9aca008477359400830186a094111111111111111111"
+        "11111111111111111111110184deadbeefc0c09449b66a8630f42d1dd135e1af"
+        "6186aa432137c7ea0905030180"
+    );
+    let prepare = || {
+        let mut cut = PreparedCut::from(DecodedTxs {
+            txs: vec![decode(&raw).unwrap(), decode(&raw).unwrap()],
+            dropped: vec![],
+        });
+        cut.rank(U256::ZERO);
+        assert!(cut.candidates.is_some());
+        assert_eq!(cut.decoded.txs.len(), 2);
+        cut
+    };
+    for fee in [U256::ZERO, U256::MAX] {
+        let prepared = prepare();
+        let mut cut = cut::Cut::new(prepared.decoded.txs);
+        cut.prepared = prepared.candidates;
+        cut.candidates(fee);
+        if fee.is_zero() {
+            assert_eq!(cut.positions, vec![0]);
+            assert_eq!(cut.removed[axion_ordering::Removal::Duplicate as usize], 1);
+        } else {
+            assert!(cut.positions.is_empty());
+            assert_eq!(cut.removed[axion_ordering::Removal::InvalidFee as usize], 2);
+        }
+    }
+    let mut cut = prepare();
+    cut.decoded_mut().dropped.push(Dropped {
+        index: 2,
+        tx_hash: None,
+        reason: InvalidTx::Decode("bad envelope".into()),
+    });
+    assert!(cut.candidates.is_none());
+    cut.rank(U256::ZERO);
+    assert!(cut.candidates.is_none());
+}
+
+#[test]
+#[cfg(feature = "pq")]
 fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
     let env = Env {
         chain_id: 1,
@@ -451,6 +493,34 @@ fn genesis_setup_enables_pq_before_authorizing_the_first_block() {
         execute(signed_transfer().0),
         Err(BlockError::InvalidTx { .. })
     ));
+
+    // Rank before genesis installs the registry. The higher bid replaces
+    // nonce zero and must keep its original position through authorization.
+    let low = tx.encode();
+    tx.fees.max_priority_fee_per_gas = 2;
+    tx.pq_signature = key.sign(tx.message().as_slice()).into();
+    let proposal = block(vec![low.clone(), tx.encode(), low]);
+    let run = |rank: bool| {
+        let mut cut = PreparedCut::from(decode_block(&proposal.txs, &chain));
+        if rank {
+            cut.rank(U256::from_be_bytes(proposal.context.base_fee));
+            assert!(cut.candidates.is_some());
+        }
+        plan_cut(
+            &axion_engine::Sequential,
+            &genesis,
+            FlatState::new().view(),
+            &|_| None,
+            &proposal.context,
+            cut,
+            &chain,
+        )
+        .unwrap()
+    };
+    let (plan, removed) = run(false);
+    assert_eq!(plan.txs, [1]);
+    assert_eq!(removed[axion_ordering::Removal::Duplicate as usize], 1);
+    assert_eq!(run(true), (plan, removed));
 }
 
 #[test]

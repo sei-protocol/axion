@@ -387,10 +387,9 @@ pub fn signature_len(epoch: u64) -> usize {
         .map_or(64, |hot| hot.schedule.at(epoch).signature_len())
 }
 
-/// Signs an epochless validator claim with the final scheduled scheme so
-/// the signature does not depend on either peer's current epoch.
-pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
-    sign_in(u64::MAX, seed, Some(tag), msg)
+/// Signs a validator claim that names `epoch` with that epoch's scheme.
+pub fn sign_tagged(epoch: u64, seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
+    sign_in(epoch, seed, Some(tag), msg)
 }
 
 fn sign_in(epoch: u64, seed: &[u8; 32], tag: Option<&[u8]>, msg: &[u8]) -> Vec<u8> {
@@ -408,9 +407,9 @@ pub fn sign(epoch: u64, seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
     sign_in(epoch, seed, None, msg)
 }
 
-/// Checks the validator claim with the same final scheme from startup onward.
-pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    verify_in(u64::MAX, validator, Some(tag), msg, sig)
+/// Checks a claim signed by [`sign_tagged`].
+pub fn verify_tagged(epoch: u64, validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    verify_in(epoch, validator, Some(tag), msg, sig)
 }
 
 fn verify_in(epoch: u64, validator: &[u8; 32], tag: Option<&[u8]>, msg: &[u8], sig: &[u8]) -> bool {

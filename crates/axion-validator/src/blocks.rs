@@ -264,7 +264,7 @@ mod tests {
             gas_estimated: u64::MAX,
         };
         let mut pool = Mempool::new(limits, 10);
-        let mut lanes = Lanes::new(seed, [(id.clone(), 0)]).unwrap();
+        let mut lanes = Lanes::new(713715, seed, [(id.clone(), 0)]).unwrap();
         let (mut store, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert!(held[0].1.blocks.is_empty());
         let mut produced = Vec::new();
@@ -288,7 +288,7 @@ mod tests {
 
         let (mut store, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert_eq!(held[0].1.blocks, produced);
-        let mut restored = Lanes::new(seed, [(id, 0)]).unwrap();
+        let mut restored = Lanes::new(713715, seed, [(id, 0)]).unwrap();
         for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
             assert_eq!(restored.push(b).unwrap(), Pushed::Added);
         }

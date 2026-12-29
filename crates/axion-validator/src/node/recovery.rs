@@ -37,6 +37,7 @@ pub(super) fn restore_lanes(
     let members = per_validator(&retained);
     let anchor_next = cfg.epochs.epoch(anchor).map_or(0, |e| e.next_road);
     let mut lanes = Lanes::new(
+        epoch.committee.chain_id(),
         cfg.seed,
         members
             .iter()

@@ -2,7 +2,7 @@
 //! runner.
 
 use alloy_primitives::keccak256;
-use axion_executor::{ChainSpec, FlatState, SpecId};
+use axion_executor::{ChainSpec, FlatState, ForkSchedule};
 use axion_types::{BlockContext, OrderedBlock};
 use serde_json::Value;
 
@@ -97,13 +97,34 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
         context: block_context,
         txs,
     };
-    let chain = ChainSpec {
-        chain_id: block.context.chain_id,
-        spec: match input["fork"].as_str() {
-            Some("sei-amsterdam") => SpecId::AMSTERDAM,
+    let forks = if input.get("osaka_time").is_some() || input.get("sei_amsterdam_time").is_some() {
+        let parse_time = |name: &str| -> Result<Option<u64>, String> {
+            match input.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| format!("{name} must be an unsigned integer")),
+            }
+        };
+        let schedule = ForkSchedule {
+            osaka_time: parse_time("osaka_time")?,
+            sei_amsterdam_time: parse_time("sei_amsterdam_time")?,
+        };
+        schedule.validate().map_err(str::to_owned)?;
+        schedule
+    } else {
+        match input["fork"].as_str() {
+            Some("prague") => ForkSchedule::PRAGUE,
+            Some("osaka") => ForkSchedule::OSAKA_AT_GENESIS,
+            Some("sei-amsterdam") => ForkSchedule::AMSTERDAM_AT_GENESIS,
             Some(other) => return Err(format!("unsupported fork {other}")),
             None => return Err("fork missing".to_owned()),
-        },
+        }
+    };
+    let chain = ChainSpec {
+        chain_id: block.context.chain_id,
+        forks,
         h_batch: input["h_batch"].as_u64(),
     };
     Ok((state, block, chain))

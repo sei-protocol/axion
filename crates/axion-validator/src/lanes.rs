@@ -98,6 +98,7 @@ impl Lane {
 }
 
 pub struct Lanes {
+    chain_id: u64,
     buffer: u64,
     signer: Signer,
     lanes: HashMap<[u8; 32], Lane>,
@@ -112,6 +113,10 @@ fn lane_key(id: &LaneId) -> Result<[u8; 32]> {
 }
 
 impl Lanes {
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
     pub(crate) fn set_buffer(&mut self, buffer: u64) {
         self.buffer = if hot::enabled() {
             buffer.min(TIP_WINDOW)
@@ -121,7 +126,11 @@ impl Lanes {
     }
 
     /// The committee's lanes, each starting empty at block `first`.
-    pub fn new(seed: [u8; 32], lanes: impl IntoIterator<Item = (LaneId, u64)>) -> Result<Self> {
+    pub fn new(
+        chain_id: u64,
+        seed: [u8; 32],
+        lanes: impl IntoIterator<Item = (LaneId, u64)>,
+    ) -> Result<Self> {
         let mut map = HashMap::new();
         for (id, first) in lanes {
             let lane = Lane {
@@ -133,6 +142,7 @@ impl Lanes {
             map.insert(lane_key(&lane.id)?, lane);
         }
         Ok(Self {
+            chain_id,
             buffer: axion_p2p::verify::LaneLimits::default().buffer(),
             signer: Signer::new(seed),
             lanes: map,
@@ -223,6 +233,7 @@ impl Lanes {
             parent_hash: Some(parent.to_vec()),
             payload_hash: Some(axion_p2p::autobahn::hash(&payload).to_vec()),
             lane_id: Some(lane.id.clone()),
+            chain_id: Some(self.chain_id),
         };
         let hash = block_header_hash(&header).map_err(|e| Error::new(e.to_string()))?;
         let block = Block {
@@ -246,18 +257,24 @@ impl Lanes {
     /// Takes a block a lane's validator sent. An invalid block, or one signed by
     /// anyone but its lane's validator, is an error and its sender misbehaved.
     pub fn push(&mut self, signed: SignedBlock) -> Result<Pushed> {
-        self.push_checked(&Self::check(signed)?)
+        self.push_checked(&Self::check(self.chain_id, signed)?)
     }
 
     /// Checks a block a lane's validator sent, as `push` does, for
     /// `push_checked`.
-    pub fn check(signed: SignedBlock) -> Result<Checked> {
+    pub fn check(chain_id: u64, signed: SignedBlock) -> Result<Checked> {
         let (Some(block), Some(sig)) = (&signed.msg, &signed.sig) else {
             return err("lane proposal without a block or signature");
         };
         let Some(header) = &block.header else {
             return err("block without a header");
         };
+        if header.chain_id != Some(chain_id) {
+            return err(format!(
+                "lane block of chain ID {:?}, want {chain_id}",
+                header.chain_id
+            ));
+        }
         let id = header
             .lane_id
             .as_ref()
@@ -425,8 +442,8 @@ mod tests {
     fn peers_take_produced_blocks_in_order() {
         let (a, b) = ([1; 32], [2; 32]);
         let lanes = || [(id(&a), 0), (id(&b), 0)];
-        let mut producer = Lanes::new(a, lanes()).unwrap();
-        let mut peer = Lanes::new(b, lanes()).unwrap();
+        let mut producer = Lanes::new(713715, a, lanes()).unwrap();
+        let mut peer = Lanes::new(713715, b, lanes()).unwrap();
         let blocks: Vec<_> = (0..3)
             .map(|i| producer.produce(payload(i), 0).unwrap())
             .collect();
@@ -442,7 +459,7 @@ mod tests {
         forged.msg.as_mut().unwrap().payload = Some(payload(9));
         assert!(peer.push(forged).is_err());
 
-        let mut stolen = Lanes::new(b, lanes()).unwrap();
+        let mut stolen = Lanes::new(713715, b, lanes()).unwrap();
         let mut theirs = stolen.produce(payload(0), 0).unwrap();
         theirs
             .msg
@@ -468,10 +485,33 @@ mod tests {
         assert!(ed25519::verify(&voter, Some(TAG), &hash, &sig));
     }
 
+    /// A lane block of another chain is refused as such, whether or not its
+    /// signature is valid.
+    #[test]
+    fn checks_the_chain_id_of_lane_blocks_before_signatures() {
+        let key = [1; 32];
+        let mut lanes = Lanes::new(713715, key, [(id(&key), 0)]).unwrap();
+        let block = lanes.produce(payload(0), 0).unwrap();
+        Lanes::check(713715, block.clone()).unwrap();
+
+        let refused = |chain_id, block| {
+            let error = Lanes::check(chain_id, block).err().unwrap();
+            assert!(!error.bad_signature);
+            assert!(error.to_string().contains("chain ID"), "{error}");
+        };
+        refused(713716, block.clone());
+        for chain_id in [None, Some(0), Some(713716)] {
+            let mut other = block.clone();
+            let header = other.msg.as_mut().unwrap().header.as_mut().unwrap();
+            header.chain_id = chain_id;
+            refused(713715, other);
+        }
+    }
+
     #[test]
     fn a_lane_holds_at_most_blocks_per_lane() {
         let a = [1; 32];
-        let mut lanes = Lanes::new(a, [(id(&a), 0)]).unwrap();
+        let mut lanes = Lanes::new(713715, a, [(id(&a), 0)]).unwrap();
         lanes.set_buffer(3);
         for i in 0..3 {
             lanes.produce(payload(i as u8), 0).unwrap();
@@ -493,7 +533,7 @@ mod tests {
     #[test]
     fn a_lane_opened_past_a_commit_chains_to_its_certified_parent() {
         let seed = [1; 32];
-        let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
+        let mut lanes = Lanes::new(713715, seed, [(id(&seed), 5)]).unwrap();
         lanes.prune(&ed25519::public(&seed), 5, Some([7; 32]));
         let b = lanes.produce(payload(1), 0).unwrap();
         let header = b.msg.unwrap().header.unwrap();
@@ -505,7 +545,7 @@ mod tests {
     fn a_commit_that_moves_first_without_a_hash_chains_to_the_lane_block_before_it() {
         let seed = [1; 32];
         let key = ed25519::public(&seed);
-        let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
+        let mut lanes = Lanes::new(713715, seed, [(id(&seed), 0)]).unwrap();
         let parent = |lanes: &mut Lanes| {
             let b = lanes.produce(payload(1), 0)?.msg.unwrap();
             Ok::<_, Error>(b.header.unwrap().parent_hash.unwrap())
@@ -535,11 +575,11 @@ mod tests {
             .zip(v["signed_lane_vote"].as_array().unwrap())
         {
             let seed = raw(&m["seed"]).try_into().unwrap();
-            let lanes = Lanes::new(seed, [(header.lane_id.clone().unwrap(), 0)]).unwrap();
+            let lanes = Lanes::new(713715, seed, [(header.lane_id.clone().unwrap(), 0)]).unwrap();
             let vote = lanes.vote(&header, epoch);
             assert_eq!(vote.lane_vote.unwrap().encode_to_vec(), raw(signed));
         }
-        let lanes = Lanes::new(raw(&members[0]["seed"]).try_into().unwrap(), []).unwrap();
+        let lanes = Lanes::new(713715, raw(&members[0]["seed"]).try_into().unwrap(), []).unwrap();
         let vote = lanes.vote(&header, epoch);
         assert_eq!(vote.encode_to_vec(), raw(&v["giga_lane_vote"]));
     }

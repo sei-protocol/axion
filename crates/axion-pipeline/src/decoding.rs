@@ -61,7 +61,7 @@ pub(super) fn producer_keys(ranges: &[LaneRange]) -> Result<Vec<[u8; 32]>> {
 /// Give every advancing lane an independent budget on each road. Lane
 /// blocks arrive in the verified header's lane and prefix order. Multiple
 /// blocks by one producer cannot consume another lane's verification quota.
-pub(super) fn committed_evidence(
+pub fn committed_evidence(
     blocks: &mut [axion_p2p::autobahn::Block],
     enabled: bool,
 ) -> Result<Option<Vec<Vec<u8>>>> {
@@ -242,16 +242,9 @@ pub(super) fn keep_proving(
     executing.push_back((road.block().height, created, received));
     if let Some((qc, blocks)) = proving {
         let mut guard = rpc.chain_mut();
-        let chain = &mut *guard;
         let height = road.block().height;
-        match (&mut chain.snapshots, &mut chain.state_sync) {
-            (Some(s), Some(ss)) => {
-                s.verified(height, qc.clone(), blocks.clone());
-                ss.verified(height, qc, blocks);
-            }
-            (Some(s), None) => s.verified(height, qc, blocks),
-            (None, Some(ss)) => ss.verified(height, qc, blocks),
-            (None, None) => {}
+        if let Some(ss) = &mut guard.state_sync {
+            ss.verified(height, qc, blocks);
         }
     }
     road

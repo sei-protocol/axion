@@ -69,6 +69,32 @@ impl ConsensusParams {
         Ok(())
     }
 
+    pub fn to_autobahn(&self) -> axion_gov::params::Autobahn {
+        axion_gov::params::Autobahn {
+            epoch_length: self.epoch_length,
+            view_timeout: u64::try_from(self.view_timeout.as_nanos()).unwrap_or(u64::MAX),
+            road_interval: u64::try_from(self.road_interval.as_nanos()).unwrap_or(u64::MAX),
+            lane_range_cap: self.lanes.range(),
+            lane_buffer_cap: self.lanes.buffer(),
+            max_gas: self.max_gas,
+            max_gas_wanted: self.max_gas_wanted,
+            max_txs: self.max_txs,
+        }
+    }
+
+    pub fn from_autobahn(a: axion_gov::params::Autobahn) -> Result<Self, EpochError> {
+        a.validate().map_err(EpochError::from)?;
+        Ok(Self {
+            epoch_length: a.epoch_length,
+            view_timeout: Duration::from_nanos(a.view_timeout),
+            road_interval: Duration::from_nanos(a.road_interval),
+            lanes: LaneLimits::new(a.lane_range_cap, a.lane_buffer_cap).map_err(error)?,
+            max_gas: a.max_gas,
+            max_gas_wanted: a.max_gas_wanted,
+            max_txs: a.max_txs,
+        })
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         field_uint(&mut out, 1, self.epoch_length);
@@ -82,7 +108,7 @@ impl ConsensusParams {
         out
     }
 
-    fn decode(mut bytes: &[u8]) -> Result<Self, EpochError> {
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, EpochError> {
         let mut values = [0; 8];
         for (i, v) in values.iter_mut().enumerate() {
             if varint(&mut bytes)? != (i as u64 + 1) << 3 {
@@ -120,17 +146,102 @@ pub struct Member {
 /// committee, sorted by key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Epoch {
+    /// The chain ID the committee validates.
+    pub chain_id: u64,
     pub params: ConsensusParams,
     pub index: u64,
     pub first_road: u64,
     pub next_road: u64,
     pub members: Vec<Member>,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub protocol_version: u64,
 }
 
-/// The epochs a network fixes at genesis: the road epoch 0 begins at, the
-/// roads per epoch, and the validators' weights.
+impl Epoch {
+    pub fn new(
+        chain_id: u64,
+        params: ConsensusParams,
+        index: u64,
+        first_road: u64,
+        next_road: u64,
+        members: Vec<Member>,
+    ) -> Self {
+        Self {
+            chain_id,
+            params,
+            index,
+            first_road,
+            next_road,
+            members,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            protocol_version: 0,
+        }
+    }
+}
+
+/// Supported Chapter 06 protocol version bounds for this binary.
+#[cfg(feature = "zero-downtime-upgrades")]
+pub const SUPPORTED_PROTOCOL_VERSION_MIN: u64 = 0;
+#[cfg(feature = "zero-downtime-upgrades")]
+pub const SUPPORTED_PROTOCOL_VERSION_MAX: u64 = 2;
+
+/// Shared `[V_min, V_max]` protocol version range read by both execution and
+/// consensus epoch admission so the two cannot drift out of sync.
+#[cfg(feature = "zero-downtime-upgrades")]
+#[derive(Clone, Debug)]
+pub struct SupportedProtocolVersions(std::sync::Arc<std::sync::RwLock<(u64, u64)>>);
+
+#[cfg(feature = "zero-downtime-upgrades")]
+impl SupportedProtocolVersions {
+    /// Compiled-in `[SUPPORTED_PROTOCOL_VERSION_MIN, SUPPORTED_PROTOCOL_VERSION_MAX]`.
+    pub fn compiled() -> Self {
+        Self::new(
+            SUPPORTED_PROTOCOL_VERSION_MIN,
+            SUPPORTED_PROTOCOL_VERSION_MAX,
+        )
+    }
+
+    pub fn new(min: u64, max: u64) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new((min, max))))
+    }
+
+    pub fn range(&self) -> (u64, u64) {
+        *self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set(&self, min: u64, max: u64) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (min, max);
+    }
+
+    pub fn check(&self, version: u64) -> Result<(), EpochError> {
+        let (min_v, max_v) = self.range();
+        check_protocol_version_range(version, min_v, max_v)
+    }
+}
+
+/// Checks Chapter 06 §6.4 dual-path version range: halts when the active epoch's
+/// `protocol_version` is outside `min..=max`, and never halts solely because `max > active`.
+#[cfg(feature = "zero-downtime-upgrades")]
+pub fn check_protocol_version_range(active: u64, min: u64, max: u64) -> Result<(), EpochError> {
+    if active < min || active > max {
+        return Err(error(format!(
+            "unsupported protocol version {active}: binary supports {min}..={max}"
+        )));
+    }
+    Ok(())
+}
+
+/// The epochs a network fixes at genesis: its chain ID, the road epoch 0
+/// begins at, the roads per epoch, and the validators' weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochParams {
+    pub chain_id: u64,
     pub first_road: u64,
     pub params: ConsensusParams,
     pub weights: Vec<([u8; 32], u64)>,
@@ -169,6 +280,46 @@ impl EpochParams {
     /// The registry of a state that holds no row: epochs 0 and 1, both run
     /// by the genesis committee.
     pub fn genesis(&self) -> Result<Registry, EpochError> {
+        #[cfg(feature = "zero-downtime-upgrades")]
+        {
+            self.genesis_with_protocol_version(0)
+        }
+        #[cfg(not(feature = "zero-downtime-upgrades"))]
+        {
+            self.params.validate()?;
+            let members = committee(&[], &self.weights, 0)?;
+            let first = self.first_road;
+            let second = first
+                .checked_add(self.params.epoch_length)
+                .ok_or(error("road out of range"))?;
+            let third = second
+                .checked_add(self.params.epoch_length)
+                .ok_or(error("road out of range"))?;
+            Registry::new(vec![
+                Epoch::new(
+                    self.chain_id,
+                    self.params,
+                    0,
+                    first,
+                    second,
+                    members.clone(),
+                ),
+                Epoch::new(self.chain_id, self.params, 1, second, third, members),
+            ])
+        }
+    }
+
+    /// Genesis epoch registry with Chapter 06 opt-in `protocol_version` (`0` or `1`).
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn genesis_with_protocol_version(
+        &self,
+        protocol_version: u64,
+    ) -> Result<Registry, EpochError> {
+        if protocol_version > 1 {
+            return Err(error(format!(
+                "genesis protocol_version must be 0 or 1, got {protocol_version}"
+            )));
+        }
         self.params.validate()?;
         let members = committee(&[], &self.weights, 0)?;
         let first = self.first_road;
@@ -178,22 +329,18 @@ impl EpochParams {
         let third = second
             .checked_add(self.params.epoch_length)
             .ok_or(error("road out of range"))?;
-        Registry::new(vec![
-            Epoch {
-                params: self.params,
-                index: 0,
-                first_road: first,
-                next_road: second,
-                members: members.clone(),
-            },
-            Epoch {
-                params: self.params,
-                index: 1,
-                first_road: second,
-                next_road: third,
-                members,
-            },
-        ])
+        let mut e0 = Epoch::new(
+            self.chain_id,
+            self.params,
+            0,
+            first,
+            second,
+            members.clone(),
+        );
+        let mut e1 = Epoch::new(self.chain_id, self.params, 1, second, third, members);
+        e0.protocol_version = protocol_version;
+        e1.protocol_version = protocol_version;
+        Registry::new(vec![e0, e1])
     }
 
     /// The epoch `road` is in, or `None` before epoch 0.
@@ -228,6 +375,18 @@ impl EpochParams {
         road: u64,
         staked: impl FnOnce() -> Result<Vec<([u8; 32], u64)>, EpochError>,
     ) -> Result<Option<Registry>, EpochError> {
+        self.after_with_params(before, road, staked, || Ok(None))
+    }
+
+    /// Like [`after`](Self::after), adopting `next_params` (when `Some`) for
+    /// the epoch `road` derives on a closing road.
+    pub fn after_with_params(
+        &self,
+        before: Option<Registry>,
+        road: u64,
+        staked: impl FnOnce() -> Result<Vec<([u8; 32], u64)>, EpochError>,
+        next_params: impl FnOnce() -> Result<Option<ConsensusParams>, EpochError>,
+    ) -> Result<Option<Registry>, EpochError> {
         let mut registry = match before {
             Some(registry) => registry,
             None => self.genesis()?,
@@ -253,7 +412,10 @@ impl EpochParams {
             .index
             .checked_add(1)
             .ok_or(error("epoch out of range"))?;
-        let params = newest.params;
+        let params = next_params()
+            .map_err(|e| error(format!("read autobahn's params at road {road}: {e}")))?
+            .unwrap_or(newest.params);
+        params.validate()?;
         let first_road = newest.next_road;
         let next_road = first_road
             .checked_add(params.epoch_length)
@@ -266,14 +428,15 @@ impl EpochParams {
             &staked
         };
         let members = committee(&newest.members, weights, index)?;
+        #[allow(unused_mut)]
+        let mut next_epoch =
+            Epoch::new(self.chain_id, params, index, first_road, next_road, members);
+        #[cfg(feature = "zero-downtime-upgrades")]
+        {
+            next_epoch.protocol_version = newest.protocol_version;
+        }
         let mut epochs = registry.epochs;
-        epochs.push(Epoch {
-            params,
-            index,
-            first_road,
-            next_road,
-            members,
-        });
+        epochs.push(next_epoch);
         if epochs.len() > KEPT {
             epochs.remove(0);
         }
@@ -289,13 +452,103 @@ impl EpochParams {
         road: u64,
         storage: impl FnMut(U256) -> Result<U256, EpochError>,
     ) -> Result<Option<Vec<u8>>, EpochError> {
-        if !self.may_write(road) {
+        let before = read(view)?;
+        self.row_on_with_params(before, road, storage, || Ok(None))
+    }
+
+    /// Like [`row_on`](Self::row_on), taking the pre-block registry `before`
+    /// and adopting `next_params` on closing roads.
+    pub fn row_on_with_params(
+        &self,
+        before: Option<Registry>,
+        road: u64,
+        storage: impl FnMut(U256) -> Result<U256, EpochError>,
+        next_params: impl FnOnce() -> Result<Option<ConsensusParams>, EpochError>,
+    ) -> Result<Option<Vec<u8>>, EpochError> {
+        Ok(self
+            .after_with_params(before, road, || staking_weights(storage), next_params)?
+            .map(|registry| registry.encode()))
+    }
+
+    /// Like [`Self::row_on_with_params`], returning the decoded [`Registry`] before encoding
+    /// so callers can evaluate Chapter 06 closing-road readiness on epoch `E + 2`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn registry_on_with_params(
+        &self,
+        before: Option<Registry>,
+        road: u64,
+        genesis_protocol_version: u64,
+        storage: impl FnMut(U256) -> Result<U256, EpochError>,
+        next_params: impl FnOnce() -> Result<Option<ConsensusParams>, EpochError>,
+    ) -> Result<Option<Registry>, EpochError> {
+        let closing = match before.as_ref() {
+            Some(reg) => reg
+                .epochs()
+                .iter()
+                .any(|e| e.next_road.checked_sub(1) == Some(road)),
+            None => self.closing_epoch(road).is_some(),
+        };
+        if road != self.first_road && !closing {
             return Ok(None);
         }
-        let before = read(view)?;
+        let before = match before {
+            Some(registry) => Some(registry),
+            None => Some(self.genesis_with_protocol_version(genesis_protocol_version)?),
+        };
+        self.after_with_params(before, road, || staking_weights(storage), next_params)
+    }
+
+    /// Returns `(active_version, next_version)` for the epoch covering `road`
+    /// and its already-committed successor `epoch + 1`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn active_and_next_protocol_versions(
+        &self,
+        view: View<'_>,
+        road: u64,
+        genesis_protocol_version: u64,
+    ) -> Result<(u64, u64), EpochError> {
+        let Some(registry) = read(view)? else {
+            if road == self.first_road {
+                return Ok((genesis_protocol_version, genesis_protocol_version));
+            }
+            return Err(error(format!(
+                "missing epoch registry for road {road} (first road {})",
+                self.first_road
+            )));
+        };
+        let Some(active_ep) = registry.epoch_at(road) else {
+            return Err(error(format!("epoch registry does not cover road {road}")));
+        };
+        let next = registry
+            .epochs()
+            .iter()
+            .find(|e| e.index == active_ep.index.saturating_add(1))
+            .map_or(active_ep.protocol_version, |e| e.protocol_version);
+        Ok((active_ep.protocol_version, next))
+    }
+
+    /// Returns the committed `protocol_version` of the epoch covering `road`.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn active_protocol_version(
+        &self,
+        view: View<'_>,
+        road: u64,
+        genesis_protocol_version: u64,
+    ) -> Result<u64, EpochError> {
         Ok(self
-            .after(before, road, || staking_weights(storage))?
-            .map(|registry| registry.encode()))
+            .active_and_next_protocol_versions(view, road, genesis_protocol_version)?
+            .0)
+    }
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+impl Registry {
+    /// Updates the newest epoch's `protocol_version` after validating monotonicity.
+    pub fn with_newest_protocol_version(mut self, version: u64) -> Result<Self, EpochError> {
+        if let Some(last) = self.epochs.last_mut() {
+            last.protocol_version = version;
+        }
+        Registry::new(self.epochs)
     }
 }
 
@@ -420,14 +673,36 @@ impl Registry {
             e.validate_params()?;
             check_members(&e.members)?;
             if let Some(prev) = i.checked_sub(1).map(|p| &epochs[p]) {
-                if prev.index.checked_add(1) != Some(e.index)
-                    || prev.next_road != e.first_road
-                    || prev.params != e.params
-                {
+                if prev.index.checked_add(1) != Some(e.index) || prev.next_road != e.first_road {
                     return Err(error(format!(
                         "epoch {} does not follow epoch {}",
                         e.index, prev.index
                     )));
+                }
+                if e.chain_id != prev.chain_id {
+                    return Err(error(format!(
+                        "epoch {} chain ID {} differs from {}",
+                        e.index, e.chain_id, prev.chain_id
+                    )));
+                }
+                #[cfg(feature = "zero-downtime-upgrades")]
+                if e.protocol_version < prev.protocol_version
+                    || e.protocol_version > prev.protocol_version.saturating_add(1)
+                    || (prev.protocol_version == 0 && e.protocol_version > 0)
+                {
+                    return Err(error(format!(
+                        "epoch {} protocol_version {} invalid after {}",
+                        e.index, e.protocol_version, prev.protocol_version
+                    )));
+                }
+                #[cfg(feature = "zero-downtime-upgrades")]
+                if e.index == 1 && e.protocol_version != prev.protocol_version {
+                    return Err(error("epoch 1 protocol_version differs from epoch 0"));
+                }
+                // Epochs 0 and 1 are both derived from genesis params; governance updates
+                // can only affect epoch 2 onward.
+                if e.index == 1 && e.params != prev.params {
+                    return Err(error("epoch 1 params differ from epoch 0"));
                 }
             }
         }
@@ -439,16 +714,56 @@ impl Registry {
         &self.epochs
     }
 
-    /// All retained epochs inherit the genesis parameters in this protocol.
-    pub fn check_genesis(&self, first: u64, params: ConsensusParams) -> Result<(), EpochError> {
+    /// Look up the recorded bounds and committee, including governed epochs.
+    pub(crate) fn epoch_at(&self, road: u64) -> Option<&Epoch> {
+        self.epochs
+            .iter()
+            .find(|e| (e.first_road..e.next_road).contains(&road))
+    }
+
+    /// The epoch `road` is in, when the retained window holds it.
+    pub fn epoch_of(&self, road: u64) -> Option<u64> {
+        self.epoch_at(road).map(|e| e.index)
+    }
+
+    /// The epoch `road` is the last road of, when the retained window holds it.
+    pub fn closing_epoch(&self, road: u64) -> Option<u64> {
+        let next = road.checked_add(1)?;
+        self.epochs
+            .iter()
+            .find(|e| e.next_road == next)
+            .map(|e| e.index)
+    }
+
+    /// Checks that any retained genesis epochs (0 and 1) match `first` and
+    /// `params`. Later epochs may carry governance-updated params.
+    pub fn check_genesis(
+        &self,
+        chain_id: u64,
+        first: u64,
+        params: ConsensusParams,
+    ) -> Result<(), EpochError> {
+        let got = self.newest().chain_id;
+        if got != chain_id {
+            return Err(error(format!(
+                "epoch registry of chain ID {got}, want {chain_id}"
+            )));
+        }
         for epoch in &self.epochs {
-            let start = epoch
-                .index
-                .checked_mul(params.epoch_length)
-                .and_then(|n| first.checked_add(n));
-            if epoch.params != params || start != Some(epoch.first_road) {
+            if epoch.index < 2 {
+                let start = epoch
+                    .index
+                    .checked_mul(params.epoch_length)
+                    .and_then(|n| first.checked_add(n));
+                if epoch.params != params || start != Some(epoch.first_road) {
+                    return Err(error(format!(
+                        "epoch {} parameters or roads differ from genesis",
+                        epoch.index
+                    )));
+                }
+            } else if epoch.first_road < first {
                 return Err(error(format!(
-                    "epoch {} parameters or roads differ from genesis",
+                    "epoch {} begins before genesis road {first}",
                     epoch.index
                 )));
             }
@@ -505,12 +820,17 @@ impl Epoch {
             field_uint(&mut member, 2, m.weight);
             field_bytes(&mut members, 1, &member);
         }
+        field_uint(&mut members, 2, self.chain_id);
         let mut epoch = Vec::new();
         field_uint(&mut epoch, 1, self.index);
         field_bytes(&mut epoch, 2, &members);
         field_uint(&mut epoch, 3, self.first_road);
         field_uint(&mut epoch, 4, self.next_road);
         field_bytes(&mut epoch, 5, &self.params.encode());
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if self.protocol_version > 0 {
+            field_uint(&mut epoch, 6, self.protocol_version);
+        }
         epoch
     }
 
@@ -524,25 +844,51 @@ impl Epoch {
 }
 
 fn decode_epoch(bytes: &[u8]) -> Result<Epoch, EpochError> {
-    let [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params))] =
-        fields(bytes)?[..]
-    else {
-        return Err(error("epoch registry row is not canonical"));
+    let parsed = fields(bytes)?;
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let (index, committee, first_road, next_road, params) = match parsed[..] {
+        [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params))] => {
+            (index, committee, first_road, next_road, params)
+        }
+        _ => return Err(error("epoch registry row is not canonical")),
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let (index, committee, first_road, next_road, params, protocol_version) = match parsed[..] {
+        [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params))] => {
+            (index, committee, first_road, next_road, params, 0)
+        }
+        [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params)), (6, Value::Uint(pv))]
+            if pv > 0 =>
+        {
+            (index, committee, first_road, next_road, params, pv)
+        }
+        _ => return Err(error("epoch registry row is not canonical")),
+    };
+    let mut committee = fields(committee)?;
+    let Some((2, Value::Uint(chain_id))) = committee.pop() else {
+        return Err(error("Committee without a chain_id"));
     };
     let mut members = Vec::new();
-    for member in fields(committee)? {
+    for member in committee {
         let (1, Value::Bytes(member)) = member else {
             return Err(error("unexpected Committee field"));
         };
         members.push(decode_member(member)?);
     }
-    Ok(Epoch {
+    #[allow(unused_mut)]
+    let mut epoch = Epoch::new(
+        chain_id,
+        ConsensusParams::decode(params)?,
         index,
         first_road,
         next_road,
         members,
-        params: ConsensusParams::decode(params)?,
-    })
+    );
+    #[cfg(feature = "zero-downtime-upgrades")]
+    {
+        epoch.protocol_version = protocol_version;
+    }
+    Ok(epoch)
 }
 
 fn decode_member(bytes: &[u8]) -> Result<Member, EpochError> {
@@ -769,6 +1115,7 @@ mod tests {
     #[test]
     fn names_the_epoch_of_a_road_and_the_epoch_it_closes() {
         let p = EpochParams {
+            chain_id: 1328,
             first_road: 5,
             params: ConsensusParams {
                 epoch_length: 3,
@@ -807,6 +1154,7 @@ mod tests {
 
     fn params() -> EpochParams {
         EpochParams {
+            chain_id: 1328,
             first_road: 1,
             params: ConsensusParams {
                 epoch_length: 3,
@@ -869,6 +1217,46 @@ mod tests {
         assert!(ConsensusParams::decode(&fields.concat()).is_err());
     }
 
+    /// The row sei-chain@b14f92339 writes for the genesis epochs of two
+    /// validators on chain 713715, with epochs of 3 roads.
+    #[test]
+    fn matches_the_genesis_row_of_sei_chain() {
+        let row = hex!(
+            "0a84010800125c0a2a0a260a220a20d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"
+            "100010010a2a0a260a220a20e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"
+            "1000100110f3c72b180120042a1e08031080dea0cb051880a3c347200a28283080c2d72f3880e1eb1740d00f"
+            "0a84010801125c0a2a0a260a220a20d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"
+            "100010010a2a0a260a220a20e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"
+            "1000100110f3c72b180420072a1e08031080dea0cb051880a3c347200a28283080c2d72f3880e1eb1740d00f"
+        );
+        let weights = [
+            hex!("e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"),
+            hex!("d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"),
+        ];
+        let p = EpochParams {
+            chain_id: 713_715,
+            weights: weights.map(|k| (k, 1)).to_vec(),
+            ..params()
+        };
+        assert_eq!(hex::encode(p.genesis().unwrap().encode()), hex::encode(row));
+        assert!(Registry::decode(&row).is_ok());
+
+        // The chain ID of the second committee, which ends 36 bytes before
+        // the row does.
+        let at = row.len() - 40;
+        assert_eq!(row[at..at + 4], hex!("10f3c72b"));
+        let mut other = row.to_vec();
+        other[at + 1] ^= 1;
+        assert!(Registry::decode(&other).is_err());
+        let mut missing = row.to_vec();
+        missing.drain(at..at + 4);
+        let epoch = row.len() / 2;
+        missing[epoch + 1] -= 4;
+        missing[epoch + 6] -= 4;
+        let error = Registry::decode(&missing).unwrap_err();
+        assert!(format!("{error:?}").contains("chain_id"), "{error:?}");
+    }
+
     #[test]
     fn decodes_only_canonical_rows() {
         let row = params().genesis().unwrap().encode();
@@ -878,5 +1266,137 @@ mod tests {
         assert!(Registry::decode(&noncanonical).is_err());
         assert!(Registry::decode(&[row.as_slice(), &[0x10, 0x00]].concat()).is_err());
         assert!(Registry::decode(&row[..row.len() - 1]).is_err());
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    #[test]
+    fn protocol_version_encoding_and_monotonicity() {
+        let mut e0 = Epoch::new(
+            1328,
+            ConsensusParams {
+                epoch_length: 100,
+                ..ConsensusParams::default()
+            },
+            0,
+            0,
+            100,
+            vec![Member {
+                key: [0x01; 32],
+                joined: 0,
+                weight: 40,
+            }],
+        );
+        let mut e1 = Epoch::new(1328, e0.params, 1, 100, 200, e0.members.clone());
+        let legacy_row = Registry::new(vec![e0.clone(), e1.clone()])
+            .unwrap()
+            .encode();
+        assert_eq!(Registry::decode(&legacy_row).unwrap().encode(), legacy_row);
+
+        // Encoding field 6 when protocol_version > 0 round-trips and stays monotonic.
+        e0.protocol_version = 1;
+        e1.protocol_version = 1;
+        let mut e2 = Epoch::new(1328, e0.params, 2, 200, 300, e0.members.clone());
+        e2.protocol_version = 2;
+        let v_row = Registry::new(vec![e0.clone(), e1.clone(), e2.clone()])
+            .unwrap()
+            .encode();
+        let decoded = Registry::decode(&v_row).unwrap();
+        assert_eq!(decoded.epochs()[0].protocol_version, 1);
+        assert_eq!(decoded.epochs()[1].protocol_version, 1);
+        assert_eq!(decoded.epochs()[2].protocol_version, 2);
+
+        // Epoch 1 differing from epoch 0, 0 -> 1 step, step > 1, and decreasing versions are rejected.
+        let mut e1_bad = e1.clone();
+        e1_bad.protocol_version = 2;
+        assert!(Registry::new(vec![e0.clone(), e1_bad]).is_err());
+        let mut e0_v0 = e0.clone();
+        let mut e1_v0 = e1.clone();
+        let mut e2_v1 = e2.clone();
+        e0_v0.protocol_version = 0;
+        e1_v0.protocol_version = 0;
+        e2_v1.protocol_version = 1;
+        assert!(Registry::new(vec![e0_v0, e1_v0, e2_v1]).is_err());
+        e2.protocol_version = 3;
+        assert!(Registry::new(vec![e0.clone(), e1.clone(), e2.clone()]).is_err());
+        e2.protocol_version = 0;
+        assert!(Registry::new(vec![e0, e1, e2]).is_err());
+
+        // Dual-path version range check (§6.4): max > active is allowed, active > max halts.
+        assert!(check_protocol_version_range(1, 1, 2).is_ok());
+        assert!(check_protocol_version_range(2, 1, 2).is_ok());
+        assert!(check_protocol_version_range(3, 1, 2).is_err());
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    #[test]
+    fn active_versions_follow_governance_changed_epoch_length() {
+        let genesis_params = ConsensusParams {
+            epoch_length: 6,
+            ..Default::default()
+        };
+        let ep = EpochParams {
+            chain_id: 1328,
+            first_road: 1,
+            params: genesis_params,
+            weights: vec![([1; 32], 1)],
+        };
+        // Epoch 0: roads 1..7 (v1), Epoch 1: roads 7..13 (v1).
+        let gen = ep.genesis_with_protocol_version(1).unwrap();
+        // Governance extends epoch 2 to 12 roads: roads 13..25 (v1).
+        let extended = ConsensusParams {
+            epoch_length: 12,
+            ..Default::default()
+        };
+        let after_e0 = ep
+            .after_with_params(
+                Some(gen),
+                6,
+                || Ok(vec![([1; 32], 1)]),
+                || Ok(Some(extended)),
+            )
+            .unwrap()
+            .unwrap();
+        // Epoch 3 (roads 25..37) activates v2.
+        let after_e1 = ep
+            .after_with_params(Some(after_e0), 12, || Ok(vec![([1; 32], 1)]), || Ok(None))
+            .unwrap()
+            .unwrap()
+            .with_newest_protocol_version(2)
+            .unwrap();
+
+        let (db, key) = flat::physical_key(EPOCH_STORE, EPOCH_KEY);
+        let mut row = flat::value_header(12).to_vec();
+        row.extend_from_slice(&after_e1.encode());
+        let state = axion_executor::FlatState::from_entries(std::collections::BTreeMap::from([(
+            key,
+            (db, row),
+        )]));
+
+        // Road 19 would be epoch 3 under genesis length 6, but is still in epoch 2 (v1)
+        // under the governance-extended length 12, with next epoch 3 at v2.
+        assert_eq!(
+            ep.active_and_next_protocol_versions(state.view(), 19, 1)
+                .unwrap(),
+            (1, 2)
+        );
+        assert_eq!(ep.active_protocol_version(state.view(), 19, 1).unwrap(), 1);
+        assert_eq!(
+            ep.active_and_next_protocol_versions(state.view(), 25, 1)
+                .unwrap(),
+            (2, 2)
+        );
+        // Uncovered road and missing registry beyond first_road fail closed.
+        assert!(ep
+            .active_and_next_protocol_versions(state.view(), 100, 1)
+            .is_err());
+        let empty = axion_executor::FlatState::new();
+        assert_eq!(
+            ep.active_and_next_protocol_versions(empty.view(), 1, 1)
+                .unwrap(),
+            (1, 1)
+        );
+        assert!(ep
+            .active_and_next_protocol_versions(empty.view(), 2, 1)
+            .is_err());
     }
 }

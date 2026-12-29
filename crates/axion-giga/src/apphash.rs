@@ -2,78 +2,21 @@
 //! sei-chain's `giga/apphash` specifications.
 
 use alloy_primitives::U256;
+pub use axion_bud::{
+    bud_hash, bud_payload, compute_bud_hash, hash_data, AppHashData, BudError, BudProof,
+    BudStateProof, BudTree, Budlet, OwnedBudlet, APPHASH_DATA_LEN as DATA_LEN,
+    APPHASH_VERSION as VERSION, BUD_PROOF_VERSION, BUD_STATE_PROOF_VERSION, BUD_VERSION,
+};
 use axion_executor::Log;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
 
-pub const VERSION: u8 = 2;
 pub const RECEIPT_VERSION: u8 = 2;
-const BUD_VERSION: u8 = 1;
-/// Serialized length of `data(S)` (chapter 02 §2.6, version 2).
-pub const DATA_LEN: usize = 177;
 
 /// Leaves from which a tree is hashed in parallel.
 const PARALLEL_LEAVES: usize = 1024;
-
-/// The inputs of one block's app hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppHashData {
-    pub chain_id: u64,
-    pub height: u64,
-    pub block_hash: Hash,
-    pub state_hash: Hash,
-    pub bud_hash: Hash,
-    pub receipt_hash: Hash,
-    /// The app hash of the previous block, or zero at the first block.
-    pub previous: Hash,
-}
-
-impl AppHashData {
-    /// Serializes `data(S)` in the 177-byte version-2 format (chapter 02 §2.6).
-    pub fn encode(&self) -> [u8; DATA_LEN] {
-        let mut out = [0u8; DATA_LEN];
-        out[0] = VERSION;
-        out[1..9].copy_from_slice(&self.chain_id.to_be_bytes());
-        out[9..17].copy_from_slice(&self.height.to_be_bytes());
-        out[17..49].copy_from_slice(&self.block_hash);
-        out[49..81].copy_from_slice(&self.state_hash);
-        out[81..113].copy_from_slice(&self.bud_hash);
-        out[113..145].copy_from_slice(&self.receipt_hash);
-        out[145..177].copy_from_slice(&self.previous);
-        out
-    }
-
-    /// Parses a 177-byte version-2 `data(S)` buffer (chapter 02 §2.6).
-    pub fn decode(bytes: &[u8; DATA_LEN]) -> Result<Self, &'static str> {
-        if bytes[0] != VERSION {
-            return Err("unsupported app hash data version");
-        }
-        Ok(Self {
-            chain_id: u64::from_be_bytes(bytes[1..9].try_into().expect("8 bytes")),
-            height: u64::from_be_bytes(bytes[9..17].try_into().expect("8 bytes")),
-            block_hash: bytes[17..49].try_into().expect("32 bytes"),
-            state_hash: bytes[49..81].try_into().expect("32 bytes"),
-            bud_hash: bytes[81..113].try_into().expect("32 bytes"),
-            receipt_hash: bytes[113..145].try_into().expect("32 bytes"),
-            previous: bytes[145..177].try_into().expect("32 bytes"),
-        })
-    }
-
-    pub fn hash(&self) -> Hash {
-        hash_data(&self.encode())
-    }
-}
-
-/// `SHA-256("sei-apphash" || data(S))` (chapter 02 §2.6).
-pub fn hash_data(data: &[u8; DATA_LEN]) -> Hash {
-    Sha256::new()
-        .chain_update(b"sei-apphash")
-        .chain_update(data)
-        .finalize()
-        .into()
-}
 
 /// The RFC 6962 Merkle Tree Hash; an odd node is carried up unhashed.
 pub fn merkle_root<T: AsRef<[u8]> + Sync>(leaves: &[T]) -> Hash {
@@ -205,60 +148,6 @@ pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
         .chain_update(root)
         .finalize()
         .into()
-}
-
-/// One key a block wrote: its new and previous BUD payloads (empty when
-/// absent), and the height that last wrote the previous payload (0 when
-/// absent).
-#[derive(Debug, Clone, Copy)]
-pub struct Budlet<'a> {
-    pub key: &'a [u8],
-    pub value: &'a [u8],
-    pub previous: &'a [u8],
-    pub not_modified_since: u64,
-}
-
-impl Budlet<'_> {
-    fn serialize(&self) -> Option<Vec<u8>> {
-        let mut out =
-            Vec::with_capacity(20 + self.key.len() + self.value.len() + self.previous.len());
-        for part in [self.key, self.value, self.previous] {
-            out.extend_from_slice(&u32::try_from(part.len()).ok()?.to_be_bytes());
-            out.extend_from_slice(part);
-        }
-        out.extend_from_slice(&self.not_modified_since.to_be_bytes());
-        Some(out)
-    }
-}
-
-/// Splits a stored FlatKV value into its BUD payload (version and data) and
-/// the height that wrote it.
-pub fn bud_payload(stored: &[u8]) -> Option<(Vec<u8>, u64)> {
-    let (&version, rest) = stored.split_first()?;
-    let (height, data) = rest.split_first_chunk::<8>()?;
-    Some(([&[version], data].concat(), u64::from_be_bytes(*height)))
-}
-
-/// The BUD hash of a block's budlets, which must be in strictly increasing
-/// key order with non-empty keys.
-pub fn bud_hash(budlets: &[Budlet]) -> Result<Hash, &'static str> {
-    if budlets.iter().any(|b| b.key.is_empty()) {
-        return Err("empty BUD key");
-    }
-    if budlets.windows(2).any(|w| w[0].key >= w[1].key) {
-        return Err("BUD keys are not strictly increasing");
-    }
-    let leaves = map(budlets, Budlet::serialize)
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or("BUD field longer than 2^32 - 1 bytes")?;
-    Ok(Sha256::new()
-        .chain_update(b"sei-bud")
-        .chain_update([BUD_VERSION])
-        .chain_update((budlets.len() as u64).to_be_bytes())
-        .chain_update(merkle_root(&leaves))
-        .finalize()
-        .into())
 }
 
 #[cfg(test)]

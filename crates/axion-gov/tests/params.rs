@@ -3,7 +3,7 @@ mod common;
 use alloy_primitives::{hex, Address, B256, U256};
 use axion_engine::{Env, NativeCall, NativeOutcome, NativeState, SpecId};
 use axion_gov::abi::{self, Token};
-use axion_gov::params::{self, Change, Gov, Staking};
+use axion_gov::params::{self, Autobahn, Change, Distribution, Evm, Gov, Staking};
 use common::MemState;
 use revm::{
     context::{Context, TxEnv},
@@ -99,7 +99,37 @@ fn reads_compiler_writes() {
         params::read_staking(&mut state),
         Staking {
             max_voting_power_enforcement_threshold: U256::from(1_000_001),
+            create_validator_enabled: true,
             ..staking()
+        }
+    );
+    assert_eq!(
+        params::read_evm(|slot| state.storage(params::ADDRESS, slot).to_be_bytes()),
+        Some(Evm {
+            max_increase: U256::from(18_900_000_000_000_000u64),
+            max_decrease: U256::from(3_900_000_000_000_000u64),
+            min_fee_per_gas: U256::from(1_000_000_000u64) * U256::from(E18),
+            base_fee_lag: 3,
+        })
+    );
+    assert_eq!(
+        params::read_distribution(&mut state),
+        Distribution {
+            withdraw_addr_enabled: true,
+            dao_address: Address::from_word(B256::from(U256::from(0xda0da))),
+        }
+    );
+    assert_eq!(
+        params::read_autobahn(&mut state),
+        Autobahn {
+            epoch_length: 108_000,
+            view_timeout: 1_500_000_000,
+            road_interval: 150_000_000,
+            lane_range_cap: 10,
+            lane_buffer_cap: 40,
+            max_gas: 100_000_000,
+            max_gas_wanted: 50_000_000,
+            max_txs: 1_000,
         }
     );
 }
@@ -355,4 +385,123 @@ fn distribution_packs_the_address_and_can_only_start_at_genesis() {
     d.withdraw_addr_enabled = false;
     assert_eq!(params::read_distribution(&mut state), d);
     assert_eq!(state.storage(params::ADDRESS, U256::from(37)), dao << 8);
+}
+
+#[test]
+fn autobahn_params_storage_validation_and_queries() {
+    let mut state = MemState::default();
+    assert!(!params::has_autobahn(&mut state));
+    let mut a = Autobahn::genesis();
+    params::write_autobahn(&mut state, &a).unwrap();
+    assert!(params::has_autobahn(&mut state));
+    assert_eq!(params::read_autobahn(&mut state), a);
+    assert_eq!(
+        params::write_autobahn(&mut state, &a),
+        Err("autobahn's params are already written".into())
+    );
+
+    // Precompile ABI queries return each packed uint64 as a 32-byte word.
+    for (key, want) in [
+        ("epoch_length", a.epoch_length),
+        ("view_timeout", a.view_timeout),
+        ("road_interval", a.road_interval),
+        ("lane_range_cap", a.lane_range_cap),
+        ("lane_buffer_cap", a.lane_buffer_cap),
+        ("max_gas", a.max_gas),
+        ("max_gas_wanted", a.max_gas_wanted),
+        ("max_txs", a.max_txs),
+    ] {
+        let input = param_call("autobahn", key);
+        let encoded = abi::encode(&[Token::Bytes(&U256::from(want).to_be_bytes::<32>())]);
+        assert_eq!(
+            run(&mut state, &input, 0),
+            NativeOutcome::Return(encoded.into()),
+            "param autobahn.{key}"
+        );
+    }
+
+    // Genesis allows epoch_length above the governance cap.
+    let mut tall = MemState::default();
+    let long_epoch = Autobahn {
+        epoch_length: params::MAX_AUTOBAHN_EPOCH_LENGTH + 1,
+        ..a
+    };
+    params::write_autobahn(&mut tall, &long_epoch).unwrap();
+    assert_eq!(params::read_autobahn(&mut tall), long_epoch);
+
+    // Governance enforces the epoch_length cap and all consensus bounds.
+    let over_cap = subspace_change(
+        "autobahn",
+        "epoch_length",
+        U256::from(params::MAX_AUTOBAHN_EPOCH_LENGTH + 1),
+    );
+    assert!(params::apply(&mut state, &[over_cap]).is_err());
+
+    let invalid = [
+        ("epoch_length", U256::ZERO),
+        ("view_timeout", U256::ZERO),
+        ("view_timeout", U256::from(i64::MAX as u64 + 1)),
+        ("road_interval", U256::ZERO),
+        ("road_interval", U256::from(a.view_timeout)),
+        ("road_interval", U256::from(i64::MAX as u64 + 1)),
+        ("lane_range_cap", U256::ZERO),
+        ("lane_range_cap", U256::from(21u64)),
+        ("lane_buffer_cap", U256::from(a.lane_range_cap - 1)),
+        ("lane_buffer_cap", U256::from(u64::MAX / 100 + 1)),
+        ("max_gas", U256::ZERO),
+        ("max_gas_wanted", U256::ZERO),
+        ("max_txs", U256::ZERO),
+        ("max_txs", U256::from(2_001u64)),
+    ];
+    for (key, value) in invalid {
+        let change = subspace_change("autobahn", key, value);
+        assert!(
+            params::apply(&mut state, &[change]).is_err(),
+            "autobahn.{key} = {value} should be rejected"
+        );
+    }
+    assert_eq!(params::read_autobahn(&mut state), a);
+
+    // Valid multi-field governance update applies atomically.
+    let changes = [
+        subspace_change("autobahn", "epoch_length", U256::from(54_000u64)),
+        subspace_change("autobahn", "lane_range_cap", U256::from(12u64)),
+        subspace_change("autobahn", "lane_buffer_cap", U256::from(48u64)),
+        subspace_change("autobahn", "max_txs", U256::from(1_500u64)),
+    ];
+    params::apply(&mut state, &changes).unwrap();
+    a.epoch_length = 54_000;
+    a.lane_range_cap = 12;
+    a.lane_buffer_cap = 48;
+    a.max_txs = 1_500;
+    assert_eq!(params::read_autobahn(&mut state), a);
+}
+
+#[test]
+fn autobahn_epoch_length_must_exceed_deferred_settlement_offset() {
+    let mut state = MemState::default();
+    let dist_genesis = axion_gov::distribution::Genesis {
+        track_collected_fees: true,
+        settlement_offset: Some(10),
+        production_window: None,
+        participation: None,
+        params: axion_gov::params::Distribution {
+            dao_address: Address::repeat_byte(0x11),
+            withdraw_addr_enabled: true,
+        },
+        release_schedule: vec![],
+    };
+    axion_gov::distribution::write_genesis(&mut state, &dist_genesis, 0).unwrap();
+    params::write_autobahn(&mut state, &Autobahn::genesis()).unwrap();
+
+    for bad in [1u64, 10] {
+        let change = subspace_change("autobahn", "epoch_length", U256::from(bad));
+        assert!(
+            params::apply(&mut state, &[change]).is_err(),
+            "epoch_length={bad} <= settlement_offset=10 must be rejected"
+        );
+    }
+    let ok = subspace_change("autobahn", "epoch_length", U256::from(11u64));
+    params::apply(&mut state, &[ok]).unwrap();
+    assert_eq!(params::read_autobahn(&mut state).epoch_length, 11);
 }

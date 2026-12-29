@@ -2,9 +2,9 @@
 //! (Theorems 3–5) and adversarial early-decode probability (Lemma 7).
 
 use crate::bundle::{
-    check_reservation, fits_decode_budget, BUNDLE_HEADER_OVERHEAD, MAX_BUNDLE_LEN,
-    MAX_DECODE_OVERHEAD, MAX_GAS_PER_BYTE, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN,
-    SIGMA_LEN, SYMBOL_META_OVERHEAD,
+    check_reservation, fits_decode_budget, proportional_gas, BUNDLE_HEADER_OVERHEAD,
+    MAX_BUNDLE_LEN, MAX_DECODE_OVERHEAD, MAX_GAS_PER_BYTE, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE,
+    MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
 use crate::codec::{self, Variant, MDS_SYMBOLS};
 
@@ -155,8 +155,8 @@ pub fn plan_mds_with_gas(
     payload_len: usize,
     gas_limit: u64,
 ) -> Option<MdsPlan> {
-    check_reservation(gas_limit, MAX_BUNDLE_LEN).ok()?;
-    if c_e >= n
+    if gas_limit == 0
+        || c_e >= n
         || !(0.0..1.0).contains(&delta)
         || !(1..=MAX_PAYLOAD_LEN as usize).contains(&payload_len)
     {
@@ -165,11 +165,15 @@ pub fn plan_mds_with_gas(
     let honest = n - c_e;
     let msg_len = SIGMA_LEN + payload_len;
     let mut best: Option<MdsPlan> = None;
-    // A fixed-rate bundle has one share, so widen that share if needed.
-    let min_share = (gas_limit.div_ceil(MAX_GAS_PER_BYTE) as usize)
-        .saturating_sub(BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD)
-        .max(usize::from(MIN_SYMBOL_LEN));
     for k in 1..=honest.min(MDS_SYMBOLS) {
+        let bundle_gas = proportional_gas(gas_limit, 1, k as u16);
+        if check_reservation(bundle_gas, MAX_BUNDLE_LEN).is_err() {
+            continue;
+        }
+        // A fixed-rate bundle has one share, so widen that share if needed.
+        let min_share = (bundle_gas.div_ceil(MAX_GAS_PER_BYTE) as usize)
+            .saturating_sub(BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD)
+            .max(usize::from(MIN_SYMBOL_LEN));
         let share_bytes = msg_len.div_ceil(k).max(min_share);
         // Padding can make several candidate k values describe the same
         // symbol size. Use the source count the wire codec will actually see.
@@ -180,7 +184,7 @@ pub fn plan_mds_with_gas(
             continue;
         }
         let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + share_bytes;
-        if per_lane > MAX_BUNDLE_LEN || check_reservation(gas_limit, per_lane).is_err() {
+        if per_lane > MAX_BUNDLE_LEN || check_reservation(bundle_gas, per_lane).is_err() {
             continue;
         }
         for m in k..=n.min(MDS_SYMBOLS) {
@@ -246,9 +250,9 @@ pub fn plan_rateless_with_gas(
     gas_limit: u64,
     symbol_lens: &[usize],
 ) -> Option<RatelessPlan> {
-    check_reservation(gas_limit, MAX_BUNDLE_LEN).ok()?;
     let budget = delta - delta_code;
-    if c_e >= n
+    if gas_limit == 0
+        || c_e >= n
         || !(0.0..1.0).contains(&delta)
         || !(0.0..=delta).contains(&delta_code)
         || !epsilon.is_finite()
@@ -285,7 +289,8 @@ pub fn plan_rateless_with_gas(
             if per_lane > MAX_BUNDLE_LEN {
                 break;
             }
-            if check_reservation(gas_limit, per_lane).is_err() {
+            let bundle_gas = proportional_gas(gas_limit, s, k_req as u16);
+            if check_reservation(bundle_gas, per_lane).is_err() {
                 continue;
             }
             for m in lanes_needed..=n.min(MDS_SYMBOLS / s) {
@@ -306,7 +311,7 @@ pub fn plan_rateless_with_gas(
                     break;
                 }
             }
-            if s > k_req {
+            if s >= k_req {
                 break;
             }
         }
@@ -326,13 +331,18 @@ mod tests {
     #[test]
     fn planners_find_encodable_alternatives_for_larger_reservations() {
         let payload = [0xab; 224];
-        let gas_limit = 70_000;
+        let gas_limit = 250_000;
         let mds = |gas| plan_mds_with_gas(16, 5, 1e-6, payload.len(), gas);
         let rtl = |gas| plan_rateless_with_gas(16, 5, 1e-6, 1e-7, 0.05, payload.len(), gas, &[128]);
         for gas in [0, 50_000_000, u64::MAX] {
             assert!(mds(gas).is_none());
             assert!(rtl(gas).is_none());
         }
+        // Moderate gas fits the compact MDS share size under proportional reservation.
+        assert_eq!(
+            mds(70_000).unwrap().share_bytes,
+            mds(21_000).unwrap().share_bytes
+        );
         let fixed = mds(gas_limit).unwrap();
         let coded = rtl(gas_limit).unwrap();
         assert!(fixed.share_bytes > mds(21_000).unwrap().share_bytes);

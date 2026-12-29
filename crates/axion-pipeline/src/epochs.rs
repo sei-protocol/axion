@@ -21,10 +21,46 @@ const MEMBER: usize = 32 + 8 + 8;
 #[derive(Clone)]
 pub struct Registry(Arc<Inner>);
 
+#[derive(Clone)]
+struct StoredEpoch {
+    first_road: u64,
+    next_road: u64,
+    params: ConsensusParams,
+    committee: Committee,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    protocol_version: u64,
+}
+
+impl StoredEpoch {
+    fn same(&self, other: &Self) -> bool {
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if self.protocol_version != other.protocol_version {
+            return false;
+        }
+        self.first_road == other.first_road
+            && self.next_road == other.next_road
+            && self.params == other.params
+            && self.committee.chain_id() == other.committee.chain_id()
+            && members(&self.committee) == members(&other.committee)
+    }
+
+    fn to_epoch(&self, index: u64) -> Epoch {
+        Epoch {
+            index,
+            first_road: self.first_road,
+            next_road: self.next_road,
+            committee: self.committee.clone().with_lane_limits(self.params.lanes),
+        }
+    }
+}
+
 struct Inner {
+    chain_id: u64,
     first_road: u64,
     params: ConsensusParams,
-    epochs: RwLock<BTreeMap<u64, Committee>>,
+    epochs: RwLock<BTreeMap<u64, StoredEpoch>>,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    supported_versions: axion_giga::epochs::SupportedProtocolVersions,
     slot: Option<Mutex<Slot>>,
 }
 
@@ -44,36 +80,96 @@ impl Registry {
         params: ConsensusParams,
         dir: Option<&Path>,
     ) -> Result<Self> {
+        Self::with_params_inner(
+            genesis,
+            params,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            0,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            axion_giga::epochs::SupportedProtocolVersions::compiled(),
+            dir,
+        )
+    }
+
+    /// Load saved committees with an explicit genesis `protocol_version` and
+    /// shared `[V_min, V_max]` range so execution and consensus read from one place.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn with_params_and_protocol_version(
+        genesis: Genesis,
+        params: ConsensusParams,
+        genesis_protocol_version: u64,
+        supported_versions: axion_giga::epochs::SupportedProtocolVersions,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::with_params_inner(
+            genesis,
+            params,
+            genesis_protocol_version,
+            supported_versions,
+            dir,
+        )
+    }
+
+    fn with_params_inner(
+        genesis: Genesis,
+        params: ConsensusParams,
+        #[cfg(feature = "zero-downtime-upgrades")] genesis_protocol_version: u64,
+        #[cfg(feature = "zero-downtime-upgrades")]
+        supported_versions: axion_giga::epochs::SupportedProtocolVersions,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
         params.validate()?;
         if genesis.length != params.epoch_length {
             return Err("genesis epoch length mismatch".into());
         }
-        let end = |index: u64| {
-            index
-                .checked_add(1)?
-                .checked_mul(genesis.length)?
-                .checked_add(genesis.first_road)
-        };
-        end(1).ok_or("genesis epoch roads out of range")?;
-        let mut epochs = BTreeMap::from([(0, genesis.committee.clone()), (1, genesis.committee)]);
+        let chain_id = genesis.committee.chain_id();
+        let e0_next = genesis
+            .first_road
+            .checked_add(genesis.length)
+            .ok_or("genesis epoch roads out of range")?;
+        let e1_next = e0_next
+            .checked_add(genesis.length)
+            .ok_or("genesis epoch roads out of range")?;
+        let mut epochs = BTreeMap::from([
+            (
+                0,
+                StoredEpoch {
+                    first_road: genesis.first_road,
+                    next_road: e0_next,
+                    params,
+                    committee: genesis.committee.clone(),
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: genesis_protocol_version,
+                },
+            ),
+            (
+                1,
+                StoredEpoch {
+                    first_road: e0_next,
+                    next_road: e1_next,
+                    params,
+                    committee: genesis.committee,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: genesis_protocol_version,
+                },
+            ),
+        ]);
         let slot = match dir {
             Some(dir) => {
                 let (slot, record) = Slot::open(dir, SLOT)?;
                 if let Some(record) = record {
-                    let bytes = params.encode();
-                    let record = record
-                        .strip_prefix(b"epoch-params-v1")
-                        .and_then(|r| r.strip_prefix(bytes.as_slice()))
-                        .ok_or("saved epoch parameters differ from genesis")?;
-                    let (first_road, saved) = decode(record)?;
-                    let same = |i| epochs.get(&i).map(members) == saved.get(&i).map(members);
+                    let (first_road, saved) = decode_record(&record, chain_id, params)?;
+                    let same = |i| {
+                        epochs
+                            .get(&i)
+                            .zip(saved.get(&i))
+                            .is_some_and(|(a, b)| a.same(b))
+                    };
                     if first_road != genesis.first_road || !same(0) || !same(1) {
                         return Err("the network's committee or first road differs from \
                                     the epochs this state followed"
                             .into());
                     }
-                    end(*saved.keys().next_back().expect("genesis epochs"))
-                        .ok_or("saved epoch roads out of range")?;
                     epochs = saved;
                 }
                 Some(Mutex::new(slot))
@@ -81,9 +177,12 @@ impl Registry {
             None => None,
         };
         let registry = Self(Arc::new(Inner {
+            chain_id,
             first_road: genesis.first_road,
             params,
             epochs: RwLock::new(epochs),
+            #[cfg(feature = "zero-downtime-upgrades")]
+            supported_versions,
             slot,
         }));
         registry.persist(
@@ -102,10 +201,9 @@ impl Registry {
         let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
         epochs
             .iter()
-            .map(|(&index, committee)| {
-                let first_road = self.0.first_road + index * self.0.params.epoch_length;
-                let next_road = first_road + self.0.params.epoch_length;
-                let members = committee
+            .map(|(&index, entry)| {
+                let members = entry
+                    .committee
                     .members()
                     .iter()
                     .map(|m| axion_giga::epochs::Member {
@@ -115,11 +213,14 @@ impl Registry {
                     })
                     .collect();
                 axion_giga::epochs::Epoch {
-                    params: self.0.params,
+                    chain_id: entry.committee.chain_id(),
+                    params: entry.params,
                     index,
-                    first_road,
-                    next_road,
+                    first_road: entry.first_road,
+                    next_road: entry.next_road,
                     members,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: entry.protocol_version,
                 }
             })
             .collect()
@@ -129,19 +230,24 @@ impl Registry {
     /// `road`, so a node that executed `road` knows the committee of every
     /// road it may certify next, and drops the epochs before that of
     /// `keep_from`, the oldest road the node may still verify or execute.
-    /// Fills missing future epochs with the latest known committee.
+    /// Fills missing future epochs with the latest known committee and params.
     /// Persists before the epochs are served.
     pub fn reach(&self, road: u64, keep_from: u64) -> Result<()> {
-        let next = road.checked_add(1).ok_or("road out of range")?;
-        let Some(index) = self.index(next) else {
+        let next_road = road.checked_add(1).ok_or("road out of range")?;
+        if next_road < self.0.first_road {
             return Ok(());
+        }
+        let needs_update = |e: &BTreeMap<u64, StoredEpoch>| -> Option<(u64, u64)> {
+            let index = index_of(e, next_road)?;
+            let oldest = index_of(e, keep_from).unwrap_or(0).max(2);
+            let latest = *e.keys().next_back().expect("genesis epochs");
+            if latest > index && e.range(2..oldest).next().is_none() {
+                None
+            } else {
+                Some((index, oldest))
+            }
         };
-        let oldest = self.index(keep_from).unwrap_or(0).max(2);
-        let current = |e: &BTreeMap<u64, Committee>| {
-            *e.keys().next_back().expect("genesis epochs") > index
-                && e.range(2..oldest).next().is_none()
-        };
-        if current(&self.0.epochs.read().unwrap_or_else(PoisonError::into_inner)) {
+        if needs_update(&self.0.epochs.read().unwrap_or_else(PoisonError::into_inner)).is_none() {
             return Ok(());
         }
         let mut epochs = self
@@ -149,16 +255,32 @@ impl Registry {
             .epochs
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if current(&epochs) {
+        let Some((index, oldest)) = needs_update(&epochs) else {
             return Ok(());
-        }
-        let latest = *epochs.keys().next_back().expect("genesis epochs");
+        };
+        let (&latest, latest_entry) = epochs.last_key_value().expect("genesis epochs");
+        let latest_entry = latest_entry.clone();
         let mut next = epochs.clone();
-        let committee = next[&latest].clone();
         let target = index.checked_add(1).ok_or("epoch out of range")?;
-        self.roads(target).ok_or("epoch roads out of range")?;
-        for i in (latest + 1).max(oldest)..=target {
-            next.insert(i, committee.clone());
+        let mut start = latest_entry.next_road;
+        for i in (latest + 1)..=target {
+            let end = start
+                .checked_add(latest_entry.params.epoch_length)
+                .ok_or("epoch roads out of range")?;
+            if i >= oldest {
+                next.insert(
+                    i,
+                    StoredEpoch {
+                        first_road: start,
+                        next_road: end,
+                        params: latest_entry.params,
+                        committee: latest_entry.committee.clone(),
+                        #[cfg(feature = "zero-downtime-upgrades")]
+                        protocol_version: latest_entry.protocol_version,
+                    },
+                );
+            }
+            start = end;
         }
         next.retain(|&i, _| i < 2 || i >= oldest);
         self.persist(&next)?;
@@ -166,10 +288,10 @@ impl Registry {
         Ok(())
     }
 
-    /// Takes the committees of the epochs in a state's registry row, which
-    /// override those the registry held for them.
+    /// Takes the committees and parameters of the epochs in a state's registry
+    /// row, which override those the registry held for them.
     pub fn record(&self, row: &Row) -> Result<()> {
-        row.check_genesis(self.0.first_road, self.0.params)?;
+        row.check_genesis(self.0.chain_id, self.0.first_road, self.0.params)?;
         let mut epochs = self
             .0
             .epochs
@@ -182,12 +304,23 @@ impl Registry {
                 joined: m.joined,
                 weight: m.weight,
             });
-            next.insert(e.index, Committee::new(members.collect())?);
+            next.insert(
+                e.index,
+                StoredEpoch {
+                    first_road: e.first_road,
+                    next_road: e.next_road,
+                    params: e.params,
+                    committee: Committee::new(e.chain_id, members.collect())?,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version: e.protocol_version,
+                },
+            );
         }
-        if next
-            .iter()
-            .map(|(i, c)| (*i, members(c)))
-            .eq(epochs.iter().map(|(i, c)| (*i, members(c))))
+        if next.len() == epochs.len()
+            && next
+                .iter()
+                .zip(epochs.iter())
+                .all(|((i1, a), (i2, b))| i1 == i2 && a.same(b))
         {
             return Ok(());
         }
@@ -196,13 +329,49 @@ impl Registry {
         Ok(())
     }
 
+    /// Both snapshot formats skip closing roads. Check only recorded bounds,
+    /// without cloning a committee or extrapolating across a governance change.
+    /// Final bounds must be registered before decoding the road so its proof,
+    /// execution and save all make the same choice.
+    pub(crate) fn wants_snapshot(&self, road: u64, every: u64) -> bool {
+        if !road.is_multiple_of(every) {
+            return false;
+        }
+        let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        epochs
+            .values()
+            .any(|e| e.first_road <= road && road < e.next_road - 1)
+    }
+
+    /// Keep the startup diagnostic for an interval that can only hit closing
+    /// roads under every known schedule. A new length can break that alignment.
+    pub(crate) fn only_closing_roads(&self, every: u64) -> bool {
+        let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        epochs.values().all(|e| {
+            let length = e.params.epoch_length;
+            every.is_multiple_of(length) && e.first_road % length == 1 % length
+        })
+    }
+
+    /// Whether `road` is the genesis road or closes an epoch this registry knows.
+    pub fn may_write(&self, road: u64) -> bool {
+        road == self.0.first_road || self.epoch(road).is_some_and(|e| road + 1 == e.next_road)
+    }
+
     /// Fails unless the registry holds the committee of every epoch from
     /// that of `from`, the oldest road the node may still verify or execute.
     pub fn check(&self, from: u64) -> Result<()> {
-        let Some(first) = self.index(from) else {
+        if from < self.0.first_road {
             return Ok(());
-        };
+        }
         let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(first) = index_of(&epochs, from) else {
+            return Err(format!(
+                "the epoch registry holds no committee for road {from}; \
+                 restore the data directory, or import the state of a later road into an empty one"
+            )
+            .into());
+        };
         let latest = *epochs.keys().next_back().expect("genesis epochs");
         if let Some(i) = (first..=latest).find(|i| !epochs.contains_key(i)) {
             return Err(format!(
@@ -212,44 +381,39 @@ impl Registry {
             )
             .into());
         }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if let Some(entry) = epochs.get(&first) {
+            self.0
+                .supported_versions
+                .check(entry.protocol_version)
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
-    /// The roads `first_road..next_road` of epoch `index`.
-    fn roads(&self, index: u64) -> Option<(u64, u64)> {
-        let first_road = self
-            .0
-            .first_road
-            .checked_add(index.checked_mul(self.0.params.epoch_length)?)?;
-        Some((
-            first_road,
-            first_road.checked_add(self.0.params.epoch_length)?,
-        ))
+    /// Overrides the shared `[V_min, V_max]` protocol version range.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub fn set_supported_protocol_versions(&self, min: u64, max: u64) {
+        self.0.supported_versions.set(min, max);
     }
 
-    /// Epoch `index`, run by `committee`.
-    fn at(&self, index: u64, committee: Committee) -> Option<Epoch> {
-        let (first_road, next_road) = self.roads(index)?;
-        Some(Epoch {
-            index,
-            first_road,
-            next_road,
-            committee: committee.with_lane_limits(self.0.params.lanes),
-        })
+    #[cfg(feature = "zero-downtime-upgrades")]
+    fn version_supported(&self, version: u64) -> bool {
+        self.0.supported_versions.check(version).is_ok()
     }
 
-    fn index(&self, road: u64) -> Option<u64> {
-        Some(road.checked_sub(self.0.first_road)? / self.0.params.epoch_length)
-    }
-
-    fn persist(&self, epochs: &BTreeMap<u64, Committee>) -> Result<()> {
+    fn persist(&self, epochs: &BTreeMap<u64, StoredEpoch>) -> Result<()> {
         let Some(slot) = &self.0.slot else {
             return Ok(());
         };
-        // Every epoch inherits the same genesis parameters.
-        let mut record = b"epoch-params-v1".to_vec();
-        record.extend(self.0.params.encode());
-        record.extend(encode(self.0.first_road, epochs));
+        #[cfg(feature = "zero-downtime-upgrades")]
+        let record = if epochs.values().any(|e| e.protocol_version != 0) {
+            encode_v3(self.0.first_road, epochs)
+        } else {
+            encode_v2(self.0.first_road, epochs)
+        };
+        #[cfg(not(feature = "zero-downtime-upgrades"))]
+        let record = encode_v2(self.0.first_road, epochs);
         Ok(slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -263,29 +427,71 @@ pub struct Ahead<'a>(pub &'a Registry);
 
 impl Epochs for Ahead<'_> {
     fn epoch(&self, road: u64) -> Option<Epoch> {
-        let index = self.0.index(road)?;
         let epochs = self
             .0
              .0
             .epochs
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let (&latest, committee) = epochs.last_key_value()?;
-        let committee = if index > latest {
-            committee
-        } else {
-            epochs.get(&index)?
-        };
-        self.0.at(index, committee.clone())
+        if let Some((&index, entry)) = epochs
+            .iter()
+            .find(|(_, e)| (e.first_road..e.next_road).contains(&road))
+        {
+            #[cfg(feature = "zero-downtime-upgrades")]
+            if !self.0.version_supported(entry.protocol_version) {
+                return None;
+            }
+            return Some(entry.to_epoch(index));
+        }
+        let (&latest, entry) = epochs.last_key_value()?;
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if !self.0.version_supported(entry.protocol_version) {
+            return None;
+        }
+        if road < entry.next_road {
+            return None;
+        }
+        let len = entry.params.epoch_length;
+        let offset = (road - entry.next_road) / len;
+        let index = latest.checked_add(1)?.checked_add(offset)?;
+        let first_road = entry.next_road.checked_add(offset.checked_mul(len)?)?;
+        let next_road = first_road.checked_add(len)?;
+        Some(Epoch {
+            index,
+            first_road,
+            next_road,
+            committee: entry.committee.clone().with_lane_limits(entry.params.lanes),
+        })
     }
 }
 
 impl Epochs for Registry {
     fn epoch(&self, road: u64) -> Option<Epoch> {
-        let index = self.index(road)?;
         let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
-        self.at(index, epochs.get(&index)?.clone())
+        let (&index, entry) = epochs
+            .iter()
+            .find(|(_, e)| (e.first_road..e.next_road).contains(&road))?;
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if !self.version_supported(entry.protocol_version) {
+            return None;
+        }
+        Some(entry.to_epoch(index))
     }
+}
+
+fn index_of(epochs: &BTreeMap<u64, StoredEpoch>, road: u64) -> Option<u64> {
+    if let Some((&index, _)) = epochs
+        .iter()
+        .find(|(_, e)| (e.first_road..e.next_road).contains(&road))
+    {
+        return Some(index);
+    }
+    let (&latest, entry) = epochs.last_key_value()?;
+    if road < entry.next_road {
+        return None;
+    }
+    let offset = (road - entry.next_road) / entry.params.epoch_length;
+    latest.checked_add(1)?.checked_add(offset)
 }
 
 fn members(c: &Committee) -> Vec<(&[u8; 32], u64, u64)> {
@@ -295,13 +501,18 @@ fn members(c: &Committee) -> Vec<(&[u8; 32], u64, u64)> {
         .collect()
 }
 
-/// The first road, then per epoch its index, member count and members.
-fn encode(first_road: u64, epochs: &BTreeMap<u64, Committee>) -> Vec<u8> {
-    let mut out = first_road.to_be_bytes().to_vec();
-    for (index, committee) in epochs {
+fn encode_v2(first_road: u64, epochs: &BTreeMap<u64, StoredEpoch>) -> Vec<u8> {
+    let mut out = b"epoch-params-v2".to_vec();
+    out.extend_from_slice(&first_road.to_be_bytes());
+    for (index, entry) in epochs {
         out.extend_from_slice(&index.to_be_bytes());
-        out.extend_from_slice(&(committee.members().len() as u32).to_be_bytes());
-        for m in committee.members() {
+        out.extend_from_slice(&entry.first_road.to_be_bytes());
+        out.extend_from_slice(&entry.next_road.to_be_bytes());
+        let params = entry.params.encode();
+        out.extend_from_slice(&(params.len() as u32).to_be_bytes());
+        out.extend_from_slice(&params);
+        out.extend_from_slice(&(entry.committee.members().len() as u32).to_be_bytes());
+        for m in entry.committee.members() {
             out.extend_from_slice(&m.key);
             out.extend_from_slice(&m.joined.to_be_bytes());
             out.extend_from_slice(&m.weight.to_be_bytes());
@@ -310,7 +521,33 @@ fn encode(first_road: u64, epochs: &BTreeMap<u64, Committee>) -> Vec<u8> {
     out
 }
 
-fn decode(mut record: &[u8]) -> Result<(u64, BTreeMap<u64, Committee>)> {
+#[cfg(feature = "zero-downtime-upgrades")]
+fn encode_v3(first_road: u64, epochs: &BTreeMap<u64, StoredEpoch>) -> Vec<u8> {
+    let mut out = b"epoch-params-v3".to_vec();
+    out.extend_from_slice(&first_road.to_be_bytes());
+    for (index, entry) in epochs {
+        out.extend_from_slice(&index.to_be_bytes());
+        out.extend_from_slice(&entry.first_road.to_be_bytes());
+        out.extend_from_slice(&entry.next_road.to_be_bytes());
+        out.extend_from_slice(&entry.protocol_version.to_be_bytes());
+        let params = entry.params.encode();
+        out.extend_from_slice(&(params.len() as u32).to_be_bytes());
+        out.extend_from_slice(&params);
+        out.extend_from_slice(&(entry.committee.members().len() as u32).to_be_bytes());
+        for m in entry.committee.members() {
+            out.extend_from_slice(&m.key);
+            out.extend_from_slice(&m.joined.to_be_bytes());
+            out.extend_from_slice(&m.weight.to_be_bytes());
+        }
+    }
+    out
+}
+
+fn decode_record(
+    record: &[u8],
+    chain_id: u64,
+    genesis_params: ConsensusParams,
+) -> Result<(u64, BTreeMap<u64, StoredEpoch>)> {
     fn take<'a>(record: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
         if record.len() < n {
             return Err("truncated epochs".into());
@@ -320,13 +557,87 @@ fn decode(mut record: &[u8]) -> Result<(u64, BTreeMap<u64, Committee>)> {
         Ok(head)
     }
     let u64_of = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
-    let first_road = u64_of(take(&mut record, 8)?);
+    let u32_of = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+
+    let (mut body, has_protocol_version) =
+        if let Some(body) = record.strip_prefix(b"epoch-params-v3") {
+            #[cfg(not(feature = "zero-downtime-upgrades"))]
+            {
+                let _ = body;
+                return Err("saved epoch record requires zero-downtime-upgrades feature".into());
+            }
+            #[cfg(feature = "zero-downtime-upgrades")]
+            (Some(body), true)
+        } else {
+            (record.strip_prefix(b"epoch-params-v2"), false)
+        };
+
+    if let Some(mut body) = body.take() {
+        let first_road = u64_of(take(&mut body, 8)?);
+        let mut epochs = BTreeMap::new();
+        while !body.is_empty() {
+            let index = u64_of(take(&mut body, 8)?);
+            let e_first = u64_of(take(&mut body, 8)?);
+            let e_next = u64_of(take(&mut body, 8)?);
+            #[cfg(feature = "zero-downtime-upgrades")]
+            let protocol_version = if has_protocol_version {
+                u64_of(take(&mut body, 8)?)
+            } else {
+                0
+            };
+            #[cfg(not(feature = "zero-downtime-upgrades"))]
+            let _ = has_protocol_version;
+            let plen = u32_of(take(&mut body, 4)?) as usize;
+            let params = ConsensusParams::decode(take(&mut body, plen)?)?;
+            params.validate()?;
+            if e_first.checked_add(params.epoch_length) != Some(e_next) {
+                return Err("saved epoch roads do not match its length".into());
+            }
+            let len = u32_of(take(&mut body, 4)?) as usize;
+            let members = take(
+                &mut body,
+                len.checked_mul(MEMBER).ok_or("too many members")?,
+            )?
+            .chunks(MEMBER)
+            .map(|m| Member {
+                key: m[..32].try_into().unwrap(),
+                joined: u64_of(&m[32..40]),
+                weight: u64_of(&m[40..]),
+            })
+            .collect();
+            epochs.insert(
+                index,
+                StoredEpoch {
+                    first_road: e_first,
+                    next_road: e_next,
+                    params,
+                    committee: Committee::new(chain_id, members)?,
+                    #[cfg(feature = "zero-downtime-upgrades")]
+                    protocol_version,
+                },
+            );
+        }
+        if !epochs.contains_key(&0) || !epochs.contains_key(&1) {
+            return Err("epochs without the genesis ones".into());
+        }
+        if epochs[&0].params != genesis_params || epochs[&1].params != genesis_params {
+            return Err("saved epoch parameters differ from genesis".into());
+        }
+        return Ok((first_road, epochs));
+    }
+
+    let bytes = genesis_params.encode();
+    let mut body = record
+        .strip_prefix(b"epoch-params-v1")
+        .and_then(|r| r.strip_prefix(bytes.as_slice()))
+        .ok_or("saved epoch parameters differ from genesis")?;
+    let first_road = u64_of(take(&mut body, 8)?);
     let mut epochs = BTreeMap::new();
-    while !record.is_empty() {
-        let index = u64_of(take(&mut record, 8)?);
-        let len = u32::from_be_bytes(take(&mut record, 4)?.try_into().unwrap()) as usize;
+    while !body.is_empty() {
+        let index = u64_of(take(&mut body, 8)?);
+        let len = u32_of(take(&mut body, 4)?) as usize;
         let members = take(
-            &mut record,
+            &mut body,
             len.checked_mul(MEMBER).ok_or("too many members")?,
         )?
         .chunks(MEMBER)
@@ -336,7 +647,27 @@ fn decode(mut record: &[u8]) -> Result<(u64, BTreeMap<u64, Committee>)> {
             weight: u64_of(&m[40..]),
         })
         .collect();
-        epochs.insert(index, Committee::new(members)?);
+        let e_first = first_road
+            .checked_add(
+                index
+                    .checked_mul(genesis_params.epoch_length)
+                    .ok_or("saved epoch roads out of range")?,
+            )
+            .ok_or("saved epoch roads out of range")?;
+        let e_next = e_first
+            .checked_add(genesis_params.epoch_length)
+            .ok_or("saved epoch roads out of range")?;
+        epochs.insert(
+            index,
+            StoredEpoch {
+                first_road: e_first,
+                next_road: e_next,
+                params: genesis_params,
+                committee: Committee::new(chain_id, members)?,
+                #[cfg(feature = "zero-downtime-upgrades")]
+                protocol_version: 0,
+            },
+        );
     }
     if !epochs.contains_key(&0) || !epochs.contains_key(&1) {
         return Err("epochs without the genesis ones".into());
@@ -353,11 +684,14 @@ mod tests {
     const LENGTH: u64 = 108_000;
 
     fn committee(weight: u64) -> Committee {
-        Committee::new(vec![Member {
-            key: [1; 32],
-            joined: 0,
-            weight,
-        }])
+        Committee::new(
+            713715,
+            vec![Member {
+                key: [1; 32],
+                joined: 0,
+                weight,
+            }],
+        )
         .unwrap()
     }
 
@@ -399,6 +733,7 @@ mod tests {
     fn the_state_row_sets_the_committees() {
         let r = Registry::open(genesis(1, 5), None).unwrap();
         let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 5,
             params: ConsensusParams {
                 epoch_length: LENGTH,
@@ -416,6 +751,7 @@ mod tests {
         changed.params.max_txs = 1;
         assert!(r.record(&changed.genesis().unwrap()).is_err());
         let other = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
             first_road: 6,
             ..params
         };
@@ -454,7 +790,17 @@ mod tests {
         assert!(Registry::with_params(genesis(1, 5), changed, Some(&dir)).is_err());
         // Saved epochs are served as saved, not derived again.
         let mut saved = r.0.epochs.read().unwrap().clone();
-        saved.insert(3, committee(7));
+        saved.insert(
+            3,
+            StoredEpoch {
+                first_road: 5 + 3 * LENGTH,
+                next_road: 5 + 4 * LENGTH,
+                params: r.0.params,
+                committee: committee(7),
+                #[cfg(feature = "zero-downtime-upgrades")]
+                protocol_version: 0,
+            },
+        );
         r.persist(&saved).unwrap();
         drop(r);
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
@@ -478,5 +824,182 @@ mod tests {
             assert!(Registry::open(other, Some(&dir)).is_err());
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_producers_follow_epoch_changes_and_restart() {
+        use crate::state_sync;
+
+        for length in [5, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || {
+                Registry::open(
+                    Genesis {
+                        length: 3,
+                        ..genesis(1, 1)
+                    },
+                    Some(dir.path()),
+                )
+                .unwrap()
+            };
+            let producer = |r: &Registry, every| {
+                state_sync::Producer::new(dir.path().join("sync"), every, r.clone()).unwrap()
+            };
+
+            // Start the writer before governance sets the length of epoch 2.
+            let r = open();
+            let sync = producer(&r, 1);
+            let params = axion_giga::epochs::EpochParams {
+                chain_id: 713715,
+                first_road: 1,
+                params: r.0.params,
+                weights: vec![([1; 32], 1)],
+            };
+            let changed = ConsensusParams {
+                epoch_length: length,
+                ..params.params
+            };
+            let row = params
+                .after_with_params(None, 3, || Ok(vec![]), || Ok(Some(changed)))
+                .unwrap()
+                .unwrap();
+            r.record(&row).unwrap();
+            let row = params.after(Some(row), 6, || Ok(vec![])).unwrap().unwrap();
+            r.record(&row).unwrap();
+            let close = 6 + length;
+            for road in 1..=close + 1 {
+                let wanted = ![3, 6, close].contains(&road);
+                assert_eq!(
+                    sync.wants(road),
+                    wanted,
+                    "sync road {road}, length {length}"
+                );
+            }
+            drop((sync, r));
+
+            // A cadence of three only hit closing roads at genesis. Road 9
+            // is now inside epoch 2 for length five, or starts epoch 3 for two.
+            let sync = producer(&open(), 3);
+            assert!(sync.wants(9));
+            assert!(!sync.wants(6));
+        }
+    }
+
+    #[test]
+    fn records_and_restarts_with_governance_updated_epoch_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::open(genesis(1, 1), Some(dir.path())).unwrap();
+        let mut updated = r.0.params;
+        updated.epoch_length = 50_000;
+        updated.lanes = axion_giga::epochs::LaneLimits::new(12, 48).unwrap();
+        let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
+            first_road: 1,
+            params: r.0.params,
+            weights: vec![([1; 32], 1)],
+        };
+        let row = params
+            .after_with_params(
+                None,
+                LENGTH,
+                || Ok(vec![([1; 32], 1)]),
+                || Ok(Some(updated)),
+            )
+            .unwrap()
+            .unwrap();
+        r.record(&row).unwrap();
+        drop(r);
+
+        let r = Registry::open(genesis(1, 1), Some(dir.path())).unwrap();
+        let e2 = r.epoch(1 + 2 * LENGTH).expect("epoch 2");
+        assert_eq!(
+            (e2.index, e2.first_road, e2.next_road),
+            (2, 1 + 2 * LENGTH, 1 + 2 * LENGTH + 50_000)
+        );
+        assert_eq!(e2.committee.lane_limits().range(), 12);
+        assert_eq!(e2.committee.lane_limits().buffer(), 48);
+        // Reaching past epoch 2 extrapolates using epoch 2's updated length.
+        r.reach(1 + 2 * LENGTH + 50_000 - 1, 1).unwrap();
+        let e3 = r.epoch(1 + 2 * LENGTH + 50_000).expect("epoch 3");
+        assert_eq!(
+            (e3.index, e3.first_road, e3.next_road),
+            (3, 1 + 2 * LENGTH + 50_000, 1 + 2 * LENGTH + 100_000)
+        );
+    }
+
+    #[cfg(feature = "zero-downtime-upgrades")]
+    #[test]
+    fn persists_protocol_version_across_restart_state_sync_and_gates_voting() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = axion_giga::epochs::EpochParams {
+            chain_id: 713715,
+            first_road: 1,
+            params: ConsensusParams {
+                epoch_length: LENGTH,
+                ..Default::default()
+            },
+            weights: vec![([1; 32], 1)],
+        };
+        let gen = params.genesis_with_protocol_version(1).unwrap();
+        let giga_row = params
+            .after(Some(gen.clone()), LENGTH, || Ok(vec![([1; 32], 1)]))
+            .unwrap()
+            .unwrap()
+            .with_newest_protocol_version(2)
+            .unwrap();
+
+        let supported = axion_giga::epochs::SupportedProtocolVersions::compiled();
+        let r = Registry::with_params_and_protocol_version(
+            genesis(1, 1),
+            params.params,
+            1,
+            supported.clone(),
+            Some(dir.path()),
+        )
+        .unwrap();
+        // Before any row is recorded, genesis trust-anchor snapshots already carry v1.
+        assert_eq!(
+            r.snapshot_epochs()
+                .iter()
+                .map(|e| e.protocol_version)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        assert_eq!(r.snapshot_epochs(), gen.epochs());
+
+        r.record(&giga_row).unwrap();
+        drop(r);
+
+        // Reopen across restart: protocol_version MUST survive on disk and in
+        // Chapter 04 state-sync trust-anchor snapshots (section 4.5 step A2).
+        let reopened = Registry::with_params_and_protocol_version(
+            genesis(1, 1),
+            params.params,
+            1,
+            supported.clone(),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let snap = reopened.snapshot_epochs();
+        assert_eq!(
+            snap.iter().map(|e| e.protocol_version).collect::<Vec<_>>(),
+            vec![1, 1, 2]
+        );
+        assert_eq!(snap, giga_row.epochs());
+
+        // Lagging binary (max supported = 1) MUST still pass restart check during epoch 1
+        // (preserving the grace window before epoch 2 starts), refuse epoch 2 for consensus
+        // voting, and fail restart check once resuming at epoch 2.
+        supported.set(0, 1);
+        assert!(reopened.epoch(1 + LENGTH).is_some());
+        assert!(reopened.check(1 + LENGTH).is_ok());
+        assert!(reopened.epoch(1 + 2 * LENGTH).is_none());
+        assert!(Ahead(&reopened).epoch(1 + 2 * LENGTH).is_none());
+        assert!(reopened.check(1 + 2 * LENGTH).is_err());
+
+        // Upgraded binary (max supported = 2) admits epoch 2 and passes restart check.
+        supported.set(0, 2);
+        assert!(reopened.epoch(1 + 2 * LENGTH).is_some());
+        assert!(reopened.check(1 + 2 * LENGTH).is_ok());
     }
 }

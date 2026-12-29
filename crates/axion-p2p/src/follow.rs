@@ -121,6 +121,8 @@ pub struct Follower<E> {
     others: Arc<[Other]>,
     /// Where a lane block is looked for before any peer is asked.
     held: Option<Held>,
+    /// Whether the network scores participation, see [`get_block`].
+    participation: bool,
     /// The road [`Follower::next`] returns next.
     next: u64,
     /// The road the QC stream delivers next.
@@ -147,8 +149,9 @@ impl<E> Drop for Follower<E> {
 }
 
 impl<E: Epochs> Follower<E> {
-    /// Starts following from road index `next`.
-    pub async fn new(mux: Mux, epochs: E, next: u64) -> Result<Self> {
+    /// Starts following from road index `next` of a network that scores
+    /// `participation` or does not.
+    pub async fn new(mux: Mux, epochs: E, next: u64, participation: bool) -> Result<Self> {
         let qcs = stream_full_commit_qcs(&mux, next).await?;
         let first = epochs
             .epoch(next)
@@ -161,6 +164,7 @@ impl<E: Epochs> Follower<E> {
             slots: Arc::new(Semaphore::new(GET_BLOCK.concurrent as usize)),
             others: Arc::new([]),
             held: None,
+            participation,
             next,
             queued: next,
             ahead: VecDeque::new(),
@@ -258,6 +262,7 @@ impl<E: Epochs> Follower<E> {
         let others = self.others.clone();
         let wants = road.header_hashes.clone();
         let held = self.held.clone();
+        let participation = self.participation;
         // A full window of roads ahead is a follower catching up, on roads
         // consensus is not about to bring it.
         let patient = held.is_some() && self.ahead.len() + 1 < PREFETCH;
@@ -330,7 +335,7 @@ impl<E: Epochs> Follower<E> {
                                     let got = if has_ready_other {
                                         match tokio::time::timeout(
                                             primary_timeout,
-                                            get_block(&mux, index, offset as u64),
+                                            get_block(&mux, index, offset as u64, participation),
                                         )
                                         .await
                                         {
@@ -338,7 +343,7 @@ impl<E: Epochs> Follower<E> {
                                             Err(_) => None,
                                         }
                                     } else {
-                                        get_block(&mux, index, offset as u64).await?
+                                        get_block(&mux, index, offset as u64, participation).await?
                                     };
                                     if let Some(b) = got {
                                         verify_block(&b, &want).map_err(invalid)?;
@@ -346,7 +351,10 @@ impl<E: Epochs> Follower<E> {
                                     }
                                     continue;
                                 };
-                                if let Some(b) = others[i].ask(index, offset as u64, &want).await {
+                                if let Some(b) = others[i]
+                                    .ask(index, offset as u64, participation, &want)
+                                    .await
+                                {
                                     return Ok((offset, b));
                                 }
                             }
@@ -422,9 +430,19 @@ impl Other {
     /// stream slots is free. A peer that does not answer within [`ASK_OTHER`]
     /// of taking the slot, or sends a bad block, is set aside for
     /// [`STALL_COOLDOWN`].
-    async fn ask(&self, index: u64, offset: u64, want: &Hash) -> Option<Block> {
+    async fn ask(
+        &self,
+        index: u64,
+        offset: u64,
+        participation: bool,
+        want: &Hash,
+    ) -> Option<Block> {
         let _slot = self.slots.try_acquire().ok()?;
-        let asked = tokio::time::timeout(ASK_OTHER, get_block(&self.mux, index, offset)).await;
+        let asked = tokio::time::timeout(
+            ASK_OTHER,
+            get_block(&self.mux, index, offset, participation),
+        )
+        .await;
         let block = match asked {
             Ok(Ok(None)) => Ok(None),
             Ok(Ok(Some(b))) if verify_block(&b, want).is_ok() => Ok(Some(b)),
@@ -547,7 +565,7 @@ mod tests {
         let mut blocks = golden().blocks;
         blocks.iter_mut().for_each(tamper);
         serve_blocks(server, blocks);
-        Follower::new(client, golden().epoch, 150)
+        Follower::new(client, golden().epoch, 150, false)
             .await?
             .next()
             .await
@@ -557,6 +575,14 @@ mod tests {
     async fn follows_verified_roads() {
         let b = follow(|_| {}).await.unwrap();
         assert_eq!((b.road.index(), b.blocks), (150, golden().blocks));
+    }
+
+    #[tokio::test]
+    async fn drops_reward_evidence_without_participation() {
+        let b = follow(|b| b.payload.as_mut().unwrap().reward_evidence = vec![vec![1]])
+            .await
+            .unwrap();
+        assert_eq!(b.blocks, golden().blocks);
     }
 
     #[tokio::test]
@@ -578,7 +604,9 @@ mod tests {
         header.unwrap().index = Some(152);
         serve_qcs(server.clone(), vec![golden().fqc, skipped]);
         serve_blocks(server, golden().blocks);
-        let mut follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let b = follower.next().await.unwrap();
         assert_eq!((b.road.index(), b.blocks), (150, golden().blocks));
         let err = follower.next().await.unwrap_err();
@@ -604,7 +632,9 @@ mod tests {
             serve_blocks(server, blocks);
             others.push(client);
         }
-        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let mut follower = follower.with_others(others);
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
@@ -627,7 +657,9 @@ mod tests {
                 }
             })
         });
-        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let mut follower = follower.with_held(held);
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
@@ -645,7 +677,9 @@ mod tests {
             asked.push(serve_counted(server, Duration::ZERO));
             others.push(client);
         }
-        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let mut follower = follower.with_others(others);
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
@@ -669,7 +703,9 @@ mod tests {
                 held.push(GET_BLOCK.serve(&silent).await.unwrap());
             }
         });
-        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let mut follower = follower.with_others(vec![other]);
         let b = tokio::time::timeout(Duration::from_secs(10), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
@@ -683,7 +719,9 @@ mod tests {
         serve_counted(server, Duration::ZERO);
         let (server, other) = pair().await;
         let asked = serve_counted(server, Duration::ZERO);
-        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let mut follower = follower.with_others(vec![other]);
         *follower.others[0].stalled_until() = Some(Instant::now());
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
@@ -702,7 +740,9 @@ mod tests {
                 held.push(GET_BLOCK.serve(&server).await.unwrap());
             }
         });
-        let mut follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let slots = follower.slots.clone();
         let free = GET_BLOCK.concurrent as usize - golden().blocks.len();
         let taken = async {
@@ -725,7 +765,7 @@ mod tests {
         let asks: Vec<_> = (0..=GET_BLOCK.concurrent)
             .map(|_| {
                 let other = other.clone();
-                tokio::spawn(async move { other.ask(150, 0, &want).await })
+                tokio::spawn(async move { other.ask(150, 0, false, &want).await })
             })
             .collect();
         let mut answered = 0;
@@ -750,7 +790,9 @@ mod tests {
         let (fast_srv, fast_other) = pair().await;
         let fast_asks = serve_counted(fast_srv, Duration::ZERO);
 
-        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let mut follower = follower.with_others(vec![empty_other, fast_other]);
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
@@ -772,7 +814,9 @@ mod tests {
         let (fast_srv, fast_other) = pair().await;
         serve_counted(fast_srv, Duration::ZERO);
 
-        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
         let mut follower = follower.with_others(vec![fast_other]);
         let b = tokio::time::timeout(ASK_OTHER * 3, follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);

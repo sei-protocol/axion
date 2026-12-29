@@ -54,8 +54,8 @@ fn independent_hot_key_signs_votes_and_both_validator_handshakes() {
     let sig = hot::sign(0, &seed, msg);
     assert!(hot::verify(0, &validator, msg, &sig));
     let tag = b"SEI_GIGA_VALIDATOR_HANDSHAKE_V1";
-    let sig = hot::sign_tagged(&seed, tag, msg);
-    assert!(hot::verify_tagged(&validator, tag, msg, &sig));
+    let sig = hot::sign_tagged(0, &seed, tag, msg);
+    assert!(hot::verify_tagged(0, &validator, tag, msg, &sig));
     let ctx = b"SEI_GIGA_VALIDATOR_HANDSHAKE_V2";
     let sig = hot::sign_context(u64::MAX, &seed, ctx, msg);
     assert!(hot::verify_context(u64::MAX, &validator, ctx, msg, &sig));

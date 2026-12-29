@@ -223,13 +223,13 @@ fn render_init_toml(role: Role, node_key_path: &Path, val_pub: &str, node_pub: &
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     let mut out = format!(
-        "[node]\nrole = \"{}\"\nnode_key = \"{node_key_escaped}\"\n\n[rpc]\nlisten = \"127.0.0.1:8545\"\n\n[metrics]\nlisten = \"127.0.0.1:9090\"\n\n[p2p]\ntransport = \"secret-connection\"\n\n[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:26656\"\nevm_rpc = \"http://127.0.0.1:8545\"\n",
+        "[node]\nrole = \"{}\"\nnode_key = \"{node_key_escaped}\"\n\n[rpc]\nlisten = \"127.0.0.1:8545\"\n\n[metrics]\nlisten = \"127.0.0.1:9090\"\n\n[p2p]\ntransport = \"secret-connection\"\n\n[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:26656\"\nevm_rpc = \"ws://127.0.0.1:8545\"\n",
         role.as_str(),
     );
     match role {
         Role::Validator => {
             out.push_str(
-                "\n[validator]\nlisten = \"0.0.0.0:26656\"\naddr = \"127.0.0.1:26656\"\nevm_rpc = \"http://127.0.0.1:8545\"\n",
+                "\n[validator]\nlisten = \"0.0.0.0:26656\"\naddr = \"127.0.0.1:26656\"\nevm_rpc = \"ws://127.0.0.1:8545\"\n",
             );
         }
         Role::Rpc => {

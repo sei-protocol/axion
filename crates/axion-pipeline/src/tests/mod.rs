@@ -3,7 +3,7 @@
 //! another test's file locks.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Result};
+use std::io::Result;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ use axion_admission::{absent, Published, SenderRecovery, Senders};
 use axion_storage::history::tests::road;
 use axion_storage::history::Road;
 use axion_storage::store::RedbStore;
-use axion_storage::{self as storage, import, Backend, Computed, History, Retention, State, Store};
+use axion_storage::{self as storage, Backend, Computed, History, Retention, State, Store};
 
 use crate::app_hash::AppHashTracker;
 use crate::chain::{Chain, HashedRoad};
@@ -55,13 +55,13 @@ use crate::saves::{
     done_by, halt_for_upgrade, save_and_halt, save_for_stop, save_head, stop_outcome, SaveState,
     STOP_SAVE_WITHIN,
 };
-use crate::snapshot::OpenOnRead;
-use crate::{cpus, snapshot, HISTORY};
+use crate::{cpus, state_sync, HISTORY};
 use axion_giga::epochs::DEFAULT_EPOCH_LENGTH;
 use axion_state_layout::flat::Write;
 use axion_state_layout::storage_key;
 
 mod admission;
+mod mirror_e2e;
 mod persistence;
 mod road_pipeline;
 mod rpc;
@@ -82,11 +82,14 @@ pub(super) fn chain() -> Chain {
         },
         epochs: Registry::open(
             Genesis {
-                committee: Committee::new(vec![Member {
-                    key: [1; 32],
-                    joined: 0,
-                    weight: 1,
-                }])
+                committee: Committee::new(
+                    713715,
+                    vec![Member {
+                        key: [1; 32],
+                        joined: 0,
+                        weight: 1,
+                    }],
+                )
                 .unwrap(),
                 first_road: 1,
                 length: DEFAULT_EPOCH_LENGTH,
@@ -102,6 +105,7 @@ pub(super) fn chain() -> Chain {
         },
         head: None,
         head_gas_limited: std::collections::HashSet::new(),
+        head_epoch_written: false,
         next: 9,
         started: 9,
         hashes: AppHashTracker {
@@ -116,7 +120,6 @@ pub(super) fn chain() -> Chain {
         routes: Arc::default(),
         published: Published::new(),
         senders: Arc::default(),
-        snapshots: None,
         state_sync: None,
         sealer: sealer().unwrap(),
         recovering: SenderRecovery::new(recoverer.clone()),
@@ -125,6 +128,16 @@ pub(super) fn chain() -> Chain {
         saves: SaveState::default(),
         save_before_halt: false,
         history: HISTORY,
+        #[cfg(feature = "bud-proofs")]
+        bud_history: 0,
+        #[cfg(feature = "bud-proofs")]
+        bud_store: None,
+        #[cfg(feature = "bud-proofs")]
+        bud_recorder: None,
+        #[cfg(feature = "bud-proofs")]
+        bud_cache: None,
+        #[cfg(feature = "bud-proofs")]
+        head_bud: None,
     }
 }
 

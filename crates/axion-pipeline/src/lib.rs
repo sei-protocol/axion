@@ -17,6 +17,10 @@
 pub mod app_hash;
 #[cfg(test)]
 mod bench;
+#[cfg(feature = "bud-proofs")]
+pub mod bud_cache;
+#[cfg(feature = "bud-proofs")]
+pub mod bud_recorder;
 pub mod chain;
 pub mod cpus;
 pub mod decoding;
@@ -27,14 +31,15 @@ pub mod genesis;
 pub mod hosts;
 pub mod keys;
 pub mod metrics;
+pub mod mirror;
 pub mod pools;
 pub mod priority;
 #[cfg(target_os = "linux")]
 pub mod profile;
 pub mod recorder;
+pub mod road_buffer;
 pub mod rpc_chain;
 pub mod saves;
-pub mod snapshot;
 pub mod state_sync;
 mod threads;
 

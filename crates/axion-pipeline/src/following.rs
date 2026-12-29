@@ -12,7 +12,7 @@ use axion_giga::apphash::Hash;
 use axion_p2p::autobahn::{AppQc, LaneBlockPos};
 use axion_p2p::follow::{skipped_road, Epochs, Follower, Held};
 use axion_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS, SYNC_KINDS};
-use axion_p2p::handshake::{handshake, handshake_tls, Role, Sip9Params};
+use axion_p2p::handshake::{handshake, handshake_tls, Giga, Role, Sip9Params};
 use axion_p2p::hot;
 use axion_p2p::mux::Mux;
 use axion_p2p::serve::Data;
@@ -46,28 +46,26 @@ type Roads = mpsc::Receiver<Result<Fetched>>;
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
 async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
-    let (network_id, epoch) = {
+    let (chain_id, known, road) = {
         let chain = rpc.chain();
-        let network_id = chain.network.evm.chain_id.to_string().into_bytes();
-        let epoch = chain.epochs.epoch(chain.next).map(|e| e.index).unwrap_or(0);
-        (network_id, epoch)
+        let chain_id = chain.network.evm.chain_id;
+        (chain_id, chain.epochs.clone(), chain.next)
     };
-    let (mux, run) = match connect(peer, seed, &network_id, epoch).await {
+    let (mux, _run) = match connect(peer, seed, chain_id, &known, road).await {
         Ok(c) => c,
         Err(e) => return Halt::Unreachable(e),
     };
-    let mut dials = JoinSet::new();
-    for other in peers.iter().filter(|p| p.address != peer.address) {
-        let (other, seed, network_id) = (other.clone(), *seed, network_id.clone());
-        dials.spawn(async move { connect(&other, &seed, &network_id, epoch).await });
-    }
-    let (others, other_runs): (Vec<_>, Vec<_>) =
-        dials.join_all().await.into_iter().flatten().unzip();
+    let (others, _runs) = connect_others(peers, &peer.address, *seed, chain_id, &known, road).await;
     METRICS.peers.store(1 + others.len() as u64, Relaxed);
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
-    let (epochs, from, next) = {
+    let (epochs, mut from, next, participation) = {
         let chain = rpc.chain();
-        (chain.epochs.clone(), chain.hashes.checked + 1, chain.next)
+        (
+            chain.epochs.clone(),
+            chain.hashes.checked + 1,
+            chain.next,
+            chain.network.participation().is_some(),
+        )
     };
     // A member executes the lane blocks consensus has already brought it.
     let held = rpc.chain().validator.clone().map(|node| -> Held {
@@ -82,8 +80,13 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
             })
         })
     });
-    let follower = Follower::new(mux.clone(), epochs.clone(), next);
-    let app_qcs = tokio::spawn(read_certificates(mux.clone(), epochs, from, tx));
+    let follower = Follower::new(mux.clone(), epochs.clone(), next, participation);
+    let _app_qcs = Aborting(tokio::spawn(async move {
+        read_certificates(mux, epochs, &mut from, tx, |road, hash, qc| {
+            (road, hash, qc)
+        })
+        .await
+    }));
     let halt = async {
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
@@ -98,11 +101,7 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
             let chain = rpc.chain();
             (
                 chain.network.clone(),
-                chain
-                    .snapshots
-                    .as_ref()
-                    .map(|s| s.every())
-                    .or_else(|| chain.state_sync.as_ref().map(|s| s.every())),
+                chain.state_sync.as_ref().map(|s| s.every()),
                 chain.senders.clone(),
                 chain.recoverer.clone(),
                 chain.saved_rows.clone(),
@@ -139,9 +138,6 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
         .await
     }
     .await;
-    app_qcs.abort();
-    run.abort();
-    other_runs.iter().for_each(JoinHandle::abort);
     match halt {
         Ok(never) => match never {},
         Err(h) => h,
@@ -220,14 +216,15 @@ async fn restore_applied_sedna(
     Ok(acc)
 }
 
-async fn read_certificates(
+async fn read_certificates<T>(
     mux: Mux,
     epochs: Registry,
-    from: u64,
-    tx: mpsc::Sender<Result<(u64, Hash, AppQc)>>,
+    from: &mut u64,
+    tx: mpsc::Sender<Result<T>>,
+    pack: fn(u64, Hash, AppQc) -> T,
 ) {
     let result = async {
-        let qcs = stream_app_qcs(&mux, from).await?;
+        let qcs = stream_app_qcs(&mux, *from).await?;
         loop {
             let qc = qcs.recv_msg::<AppQc>().await?;
             let road = qc.vote.as_ref().and_then(|v| v.road_index);
@@ -238,8 +235,11 @@ async fn read_certificates(
             let vote = verify_app_qc(&qc, &epoch).map_err(invalid)?;
             let hash = vote.app_hash.unwrap_or_default().try_into();
             let hash: Hash = hash.map_err(|_| invalid("app hash is not 32 bytes"))?;
-            if tx.send(Ok((road, hash, qc))).await.is_err() {
+            if tx.send(Ok(pack(road, hash, qc))).await.is_err() {
                 return Ok::<_, Error>(());
+            }
+            if road == *from {
+                *from = road.saturating_add(1);
             }
         }
     };
@@ -396,20 +396,29 @@ async fn receive_road(roads: &mut Roads) -> Result<Fetched> {
 async fn await_app_qc(rpc: &Rpc<Chain>, rx: &mut Certificates) -> std::result::Result<(), Halt> {
     let checked = rpc.chain().hashes.checked;
     let started = Instant::now();
-    let qc = tokio::time::timeout(STALL, rx.recv()).await;
-    Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
-    let qc = qc.map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
-    let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
-    let mut chain = rpc.chain_mut();
-    chain.receive_qc(road, hash, &qc)?;
-    chain.settle()
+    let deadline = tokio::time::Instant::now() + STALL;
+    loop {
+        let qc = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => return Err(invalid(format!("no AppQC since road {checked}")).into()),
+            qc = rx.recv() => qc,
+        };
+        let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
+        let mut chain = rpc.chain_mut();
+        chain.receive_qc(road, hash, &qc)?;
+        chain.settle()?;
+        if chain.hashes.checked > checked || !chain.awaits_app_qc() {
+            Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
+            return Ok(());
+        }
+    }
 }
 
 /// Check queued certificates before making room for more from the peer.
 /// This runs under the same write lock as apply and never waits for input.
 fn check_available(chain: &mut Chain, rx: &mut Certificates) -> std::result::Result<(), Halt> {
     chain.settle()?;
-    while chain.hashes.signed.len() < QUEUED_APP_QCS {
+    for _ in chain.hashes.signed.len()..QUEUED_APP_QCS {
         match rx.try_recv() {
             Ok(qc) => {
                 let (road, hash, qc) = qc?;
@@ -424,6 +433,13 @@ fn check_available(chain: &mut Chain, rx: &mut Certificates) -> std::result::Res
 
 /// The recorder may wait for room. Release the chain before pushing.
 fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
+    #[cfg(feature = "bud-proofs")]
+    let (record, bud_record) = {
+        let chain = rpc.chain();
+        chain.hand_off()?;
+        (chain.head_record(), chain.head_bud_record())
+    };
+    #[cfg(not(feature = "bud-proofs"))]
     let record = {
         let chain = rpc.chain();
         chain.hand_off()?;
@@ -434,6 +450,10 @@ fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
         recorder
             .push(road, keep_from)
             .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
+    }
+    #[cfg(feature = "bud-proofs")]
+    if let Some((bud_recorder, block, keep_from)) = bud_record {
+        bud_recorder.push(block, keep_from);
     }
     Ok(())
 }
@@ -535,6 +555,27 @@ async fn sedna_loads_unsaved_activation_and_reads_the_index_off_the_runtime() {
 }
 
 #[tokio::test]
+async fn repeated_app_qcs_do_not_extend_the_wait() {
+    let mut chain = crate::tests::chain();
+    chain.next = chain.hashes.checked + KEEP / 2 + 1;
+    let rpc = Rpc::new(chain);
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let repeat = async {
+        loop {
+            tokio::time::sleep(STALL / 3).await;
+            tx.send(Ok((5, [0; 32], AppQc::default()))).await.unwrap();
+        }
+    };
+    tokio::select! {
+        result = await_app_qc(&rpc, &mut rx) => assert!(matches!(result, Err(Halt::Peer(_)))),
+        _ = repeat => unreachable!(),
+    }
+    assert!((STALL..STALL * 2).contains(&start.elapsed()));
+}
+
+#[tokio::test]
 async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_qc() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn Store> =
@@ -579,6 +620,307 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     let chain = rpc.chain();
     assert_eq!(chain.head.as_ref().unwrap().number, 10);
     assert_eq!(chain.hashes.checked, 6);
+}
+
+#[cfg(feature = "bud-proofs")]
+#[tokio::test]
+async fn records_bud_proofs_during_follow_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> =
+        Arc::new(store::RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let recorder = Arc::new(Recorder::spawn(store.clone(), true));
+    let bud_store = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let bud_recorder = Arc::new(crate::bud_recorder::BudRecorder::spawn(bud_store.clone()));
+
+    let mut chain = crate::tests::chain();
+    chain.store = Some(store.clone());
+    chain.recorder = Some(recorder.clone());
+    chain.bud_history = 100;
+    chain.bud_store = Some(bud_store.clone());
+    chain.bud_recorder = Some(bud_recorder.clone());
+
+    let (tx, mut roads) = mpsc::channel(4);
+    let (_sender, mut certificates) = mpsc::channel(1);
+    for height in 9..=10 {
+        let block = Block {
+            height,
+            timestamp: height,
+            time_nanos: height * 1_000_000_000,
+            prevrandao: [0; 32],
+            hash: [height as u8; 32],
+            txs: vec![],
+        };
+        let decoded = axion_giga::block::decode(&chain.network, block);
+        tx.try_send(Ok((decoded, None, vec![], Instant::now())))
+            .unwrap();
+    }
+    tx.try_send(Err(invalid("end of input"))).unwrap();
+
+    let rpc = Rpc::new(chain);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        follow(
+            &rpc,
+            &mut roads,
+            &mut certificates,
+            9,
+            #[cfg(feature = "sedna")]
+            tokio::sync::watch::channel(9).0,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Halt::Peer(e)) if e.to_string() == "end of input"));
+
+    // Exercise the save path flushing bud_recorder and bud_store.
+    rpc.chain_mut().start_save();
+    rpc.chain_mut().finish_save(true).unwrap();
+
+    for height in 9..=10 {
+        let block = bud_store
+            .load(height)
+            .unwrap()
+            .expect("BUD block persisted");
+        assert_eq!(block.app_data.height, height);
+        assert!(!block.budlets.is_empty());
+        let key = &block.budlets[0].key;
+        let sp = bud_store
+            .state_proof(height, key)
+            .unwrap()
+            .expect("state proof");
+        assert!(sp.verify(&block.app_data.hash(), block.app_data.chain_id));
+    }
+}
+
+#[cfg(feature = "bud-proofs")]
+#[tokio::test(flavor = "multi_thread")]
+async fn bud_proofs_rpc_serves_verifiable_proofs_handles_errors_and_survives_restart() {
+    use axion_giga::apphash::{BudProof, BudStateProof};
+    use jsonrpsee::core::client::{ClientT, Error as ClientError};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> =
+        Arc::new(store::RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let recorder = Arc::new(Recorder::spawn(store.clone(), true));
+    let bud_store = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let bud_recorder = Arc::new(crate::bud_recorder::BudRecorder::spawn(bud_store.clone()));
+    let bud_cache = Arc::new(crate::bud_cache::BudCache::new(16 << 20));
+
+    let mut chain = crate::tests::chain();
+    let chain_id = chain.network.evm.chain_id;
+    chain.store = Some(store.clone());
+    chain.recorder = Some(recorder.clone());
+    chain.bud_history = 100;
+    chain.bud_store = Some(bud_store.clone());
+    chain.bud_recorder = Some(bud_recorder.clone());
+    chain.bud_cache = Some(bud_cache);
+
+    let (tx, mut roads) = mpsc::channel(4);
+    let (_sender, mut certificates) = mpsc::channel(1);
+    for height in 9..=10 {
+        let block = Block {
+            height,
+            timestamp: height,
+            time_nanos: height * 1_000_000_000,
+            prevrandao: [0; 32],
+            hash: [height as u8; 32],
+            txs: vec![],
+        };
+        let decoded = axion_giga::block::decode(&chain.network, block);
+        tx.try_send(Ok((decoded, None, vec![], Instant::now())))
+            .unwrap();
+    }
+    tx.try_send(Err(invalid("end of input"))).unwrap();
+
+    let rpc = Rpc::new(chain);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        follow(
+            &rpc,
+            &mut roads,
+            &mut certificates,
+            9,
+            #[cfg(feature = "sedna")]
+            tokio::sync::watch::channel(9).0,
+        ),
+    )
+    .await
+    .unwrap();
+    rpc.chain_mut().start_save();
+    rpc.chain_mut().finish_save(true).unwrap();
+
+    let b9 = bud_store.load(9).unwrap().expect("road 9 persisted");
+    let b10 = bud_store.load(10).unwrap().expect("road 10 persisted");
+    let key9_hex = format!("0x{}", hex::encode(&b9.budlets[0].key));
+    let key10_hex = format!("0x{}", hex::encode(&b10.budlets[0].key));
+
+    let (addr, server) = axion_rpc::serve(rpc.clone(), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+
+    // 1. Valid sei_getBudProof for block 9.
+    let res: Value = client
+        .request("sei_getBudProof", rpc_params!["0x9", &key9_hex])
+        .await
+        .unwrap();
+    assert_eq!(res["blockNumber"], "0x9");
+    let proof_hex = res["proof"].as_str().unwrap().strip_prefix("0x").unwrap();
+    let bud_proof = BudProof::deserialize(&hex::decode(proof_hex).unwrap()).unwrap();
+    assert!(bud_proof.verify(&b9.app_data.bud_hash).unwrap());
+
+    // 2. Valid sei_getBudStateProof for "latest" (block 10).
+    let res: Value = client
+        .request("sei_getBudStateProof", rpc_params!["latest", &key10_hex])
+        .await
+        .unwrap();
+    assert_eq!(res["blockNumber"], "0xa");
+    let sp_hex = res["proof"].as_str().unwrap().strip_prefix("0x").unwrap();
+    let state_proof = BudStateProof::deserialize(&hex::decode(sp_hex).unwrap()).unwrap();
+    assert!(state_proof.verify(&b10.app_data.hash(), chain_id));
+
+    // 3. Key not mutated in block 9 returns null.
+    let absent: Value = client
+        .request("sei_getBudProof", rpc_params!["0x9", "0xdeadbeef"])
+        .await
+        .unwrap();
+    assert!(absent.is_null());
+
+    // 4. Ahead-of-head height returns error.
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x999", &key9_hex])
+        .await
+    else {
+        panic!("expected ahead-of-head error");
+    };
+    assert!(err.message().contains("ahead of head"), "{}", err.message());
+
+    // 5. Unavailable / pruned height returns error.
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x1", &key9_hex])
+        .await
+    else {
+        panic!("expected unavailable error");
+    };
+    assert!(err.message().contains("not available"), "{}", err.message());
+
+    // 6. Empty and oversized keys return -32602 Invalid params.
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x9", "0x"])
+        .await
+    else {
+        panic!("expected invalid params for empty key");
+    };
+    assert_eq!(err.code(), -32602);
+
+    let huge_key = format!("0x{}", "aa".repeat(axion_rpc::MAX_BUD_KEY_BYTES + 1));
+    let Err(ClientError::Call(err)) = client
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x9", huge_key])
+        .await
+    else {
+        panic!("expected invalid params for oversized key");
+    };
+    assert_eq!(err.code(), -32602);
+
+    drop(client);
+    server.stop().unwrap();
+    server.stopped().await;
+    drop(rpc);
+    drop(bud_recorder);
+    // Ensure all server connection tasks have released their Arc<BudStore>
+    // before reopening bud.redb.
+    let mut bud_store = bud_store;
+    for _ in 0..50 {
+        match Arc::try_unwrap(bud_store) {
+            Ok(owned) => {
+                drop(owned);
+                break;
+            }
+            Err(arc) => {
+                bud_store = arc;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    // 7. Restart: reopen bud.redb with head_bud = None and a cold BudCache.
+    let reopened = Arc::new(axion_storage::bud::BudStore::open(dir.path()).unwrap());
+    let reopened_for_prune = reopened.clone();
+    let mut restarted = crate::tests::chain();
+    restarted.next = 11;
+    restarted.bud_history = 100;
+    restarted.bud_store = Some(reopened);
+    restarted.bud_cache = Some(Arc::new(crate::bud_cache::BudCache::new(16 << 20)));
+    let (addr2, _server2) = axion_rpc::serve(Rpc::new(restarted), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client2 = HttpClientBuilder::default()
+        .build(format!("http://{addr2}"))
+        .unwrap();
+    let res2: Value = client2
+        .request("sei_getBudStateProof", rpc_params!["0x9", &key9_hex])
+        .await
+        .unwrap();
+    let sp2_hex = res2["proof"].as_str().unwrap().strip_prefix("0x").unwrap();
+    let sp2 = BudStateProof::deserialize(&hex::decode(sp2_hex).unwrap()).unwrap();
+    assert!(sp2.verify(&b9.app_data.hash(), chain_id));
+
+    // 7b. Pruning road 9 in bud.redb must not serve a stale cached hit.
+    reopened_for_prune.record(&[], 10).unwrap();
+    let Err(ClientError::Call(err)) = client2
+        .request::<Value, _>("sei_getBudStateProof", rpc_params!["0x9", &key9_hex])
+        .await
+    else {
+        panic!("expected unavailable error after pruning warm cached road 9");
+    };
+    assert!(err.message().contains("not available"), "{}", err.message());
+
+    // 8. Node with bud_history = 0 returns disabled error.
+    let (addr3, _server3) =
+        axion_rpc::serve(Rpc::new(crate::tests::chain()), ([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+    let client3 = HttpClientBuilder::default()
+        .build(format!("http://{addr3}"))
+        .unwrap();
+    let Err(ClientError::Call(err)) = client3
+        .request::<Value, _>("sei_getBudProof", rpc_params!["0x1", &key9_hex])
+        .await
+    else {
+        panic!("expected disabled error");
+    };
+    assert!(err.message().contains("not enabled"), "{}", err.message());
+}
+
+#[cfg(not(feature = "bud-proofs"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn bud_proofs_rpc_not_registered_without_feature() {
+    use jsonrpsee::core::client::{ClientT, Error as ClientError};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use serde_json::Value;
+
+    let (addr, _server) =
+        axion_rpc::serve(Rpc::new(crate::tests::chain()), ([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    for method in ["sei_getBudProof", "sei_getBudStateProof"] {
+        let Err(ClientError::Call(err)) = client
+            .request::<Value, _>(method, rpc_params!["0x1", "0x01"])
+            .await
+        else {
+            panic!("expected Method not found for {method}");
+        };
+        assert_eq!(err.code(), -32601);
+    }
 }
 
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -649,14 +991,33 @@ fn verify_peer(peer: &Peer, remote: &axion_p2p::handshake::Peer) -> Result<()> {
 async fn connect(
     peer: &Peer,
     seed: &[u8; 32],
-    network_id: &[u8],
-    epoch: u64,
-) -> Result<(Mux, JoinHandle<()>)> {
-    if tls::enabled() {
-        connect_tls(peer, seed, network_id, epoch).await
+    chain_id: u64,
+    epochs: &Registry,
+    road: u64,
+) -> Result<(Mux, Aborting<()>)> {
+    let (mux, run) = if tls::enabled() {
+        let epoch = epochs.epoch(road).map_or(0, |e| e.index);
+        connect_tls(peer, seed, chain_id.to_string().as_bytes(), epoch).await
     } else {
-        connect_secret(peer, seed).await
+        connect_secret(peer, seed, chain_id, epochs, road).await
+    }?;
+    Ok((mux, Aborting(run)))
+}
+
+async fn connect_others(
+    peers: &[Peer],
+    primary: &str,
+    seed: [u8; 32],
+    chain_id: u64,
+    epochs: &Registry,
+    road: u64,
+) -> (Vec<Mux>, Vec<Aborting<()>>) {
+    let mut dials = JoinSet::new();
+    for other in peers.iter().filter(|p| p.address != primary) {
+        let (other, epochs) = (other.clone(), epochs.clone());
+        dials.spawn(async move { connect(&other, &seed, chain_id, &epochs, road).await });
     }
+    dials.join_all().await.into_iter().flatten().unzip()
 }
 
 #[doc(hidden)]
@@ -760,16 +1121,28 @@ pub async fn connect_tls(
 }
 
 #[doc(hidden)]
-pub async fn connect_secret(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+pub async fn connect_secret(
+    peer: &Peer,
+    seed: &[u8; 32],
+    chain_id: u64,
+    epochs: &impl Epochs,
+    road: u64,
+) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
-    let mux = Mux::new(client_config());
-    let run = mux.clone();
     let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        handshake(tcp::dial(&peer.address).await?, seed, None).await
+        let giga =
+            Giga::dial(chain_id, peer.node_key, Some(peer.validator_key)).with_epochs(epochs, road);
+        handshake(tcp::dial(&peer.address).await?, seed, None, &giga).await
     })
     .await
     .map_err(timed_out)??;
-    verify_peer(peer, &remote)?;
+    let config = client_config();
+    let mux = Mux::new(if remote.validator.is_some_and(|v| v.sync_only) {
+        axion_p2p::giga::sync_only(config)
+    } else {
+        config
+    });
+    let run = mux.clone();
     let run = tokio::spawn(async move {
         let _ = run.run(conn.reader, conn.writer).await;
     });
@@ -802,4 +1175,195 @@ pub async fn follow_peers(
         tokio::time::sleep(RECONNECT).await;
     }
     unreachable!("peers is not empty")
+}
+
+/// Tries reachable peers in turn on a stall and streams verified
+/// `RoadBlock`s and `AppQc`s starting at `start_road` (`S + 1`) into channels
+/// suitable for [`crate::road_buffer::buffer_during_import`].
+///
+/// Dropping the returned receivers or aborting the returned `JoinHandle` shuts
+/// down all peer connections and helper tasks cleanly.
+pub fn spawn_road_buffer_streams(
+    peers: Vec<Peer>,
+    seed: [u8; 32],
+    chain_id: u64,
+    epochs: Registry,
+    start_road: u64,
+    participation: bool,
+) -> (
+    mpsc::Receiver<Result<axion_p2p::follow::RoadBlock>>,
+    mpsc::Receiver<Result<crate::road_buffer::BufferedAppQc>>,
+    JoinHandle<()>,
+) {
+    let (road_tx, road_rx) = mpsc::channel(DECODED_AHEAD);
+    let (qc_tx, qc_rx) = mpsc::channel(QUEUED_APP_QCS);
+    let task = tokio::spawn(async move {
+        if epochs.epoch(start_road).is_none() {
+            return;
+        }
+        let mut connected = None;
+        for peer in &peers {
+            match connect(peer, &seed, chain_id, &epochs, start_road).await {
+                Ok((mux, run)) => {
+                    connected = Some((&peer.address, mux, run));
+                    break;
+                }
+                Err(e) => {
+                    warn!(peer = %peer.address, error = %e, "road buffer prefetch peer unreachable");
+                }
+            }
+        }
+        let Some((primary_addr, mux, _run)) = connected else {
+            return;
+        };
+        let (others, _runs) =
+            connect_others(&peers, primary_addr, seed, chain_id, &epochs, start_road).await;
+
+        let mut next = start_road;
+        let mut next_qc = start_road;
+        let sources: Vec<_> = std::iter::once(mux).chain(others).collect();
+        for (i, mux) in sources.iter().enumerate() {
+            let follower = Follower::new(mux.clone(), epochs.clone(), next, participation);
+            let Ok(Ok(follower)) = tokio::time::timeout(DIAL_TIMEOUT, follower).await else {
+                continue;
+            };
+            let blocks = sources[i + 1..].iter().chain(&sources[..i]);
+            let mut follower = follower.with_others(blocks.cloned().collect());
+            let reading = read_certificates(
+                mux.clone(),
+                epochs.clone(),
+                &mut next_qc,
+                qc_tx.clone(),
+                |road, app_hash, qc| crate::road_buffer::BufferedAppQc { road, app_hash, qc },
+            );
+            tokio::pin!(reading);
+            let mut reading_qcs = true;
+            loop {
+                let fetch = tokio::time::timeout(STALL, follower.next());
+                tokio::pin!(fetch);
+                let fetched = loop {
+                    tokio::select! {
+                        _ = road_tx.closed() => return,
+                        _ = &mut reading, if reading_qcs => reading_qcs = false,
+                        result = &mut fetch => break result,
+                    }
+                };
+                let Ok(road) = fetched else { break };
+                if let Ok(block) = &road {
+                    next = block.road.index().saturating_add(1);
+                }
+                let failed = road.is_err();
+                if road_tx.send(road).await.is_err() || failed {
+                    return;
+                }
+            }
+        }
+    });
+    (road_rx, qc_rx, task)
+}
+
+/// Replays the contiguous prefix of buffered roads (`S + 1..`) and interleaves
+/// buffered `AppQc`s onto `chain` right after snapshot import finishes.
+///
+/// Stops before exceeding the tracker's `KEEP / 2` unchecked-road window (or
+/// before a Sedna-active road in `sedna` builds) so the live follower can
+/// continue from `chain.next`.
+///
+/// Returns the number of buffered roads executed and applied.
+pub fn replay_buffered_roads(
+    chain: &mut Chain,
+    buffer: crate::road_buffer::RoadBuffer,
+) -> std::result::Result<usize, String> {
+    if buffer.start_road() != chain.next {
+        return Err(format!(
+            "road buffer starts at {}, but restored chain expects {}",
+            buffer.start_road(),
+            chain.next
+        ));
+    }
+    let has_production = chain.network.production_window().is_some();
+    let has_participation = chain.network.participation().is_some();
+    let (roads, app_qcs) = buffer.into_parts();
+    let mut pending_qcs: std::collections::BTreeMap<u64, crate::road_buffer::BufferedAppQc> =
+        app_qcs.into_iter().map(|c| (c.road, c)).collect();
+    let mut replayed = 0usize;
+    for mut road in roads {
+        let height = road.road.header.index.unwrap_or(chain.next);
+        #[cfg(feature = "sedna")]
+        if chain.network.sedna_active(height) {
+            break;
+        }
+        if chain.awaits_app_qc() {
+            break;
+        }
+        let verified_qc = chain.state_sync.is_some().then(|| road.qc.clone());
+        let producers = if has_production {
+            Some(
+                crate::decoding::producer_keys(&road.road.header.lane_ranges)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let evidence = crate::decoding::committed_evidence(&mut road.blocks, has_participation)
+            .map_err(|e| e.to_string())?;
+        let block = crate::decoding::road_block(road).map_err(|e| e.to_string())?;
+        let mut decoded = axion_giga::block::decode(&chain.network, block);
+        if let Some(keys) = producers {
+            decoded = decoded.with_producers(keys);
+        }
+        if let Some(records) = evidence {
+            decoded = decoded.with_reward_evidence(
+                records
+                    .iter()
+                    .filter_map(|b| axion_p2p::rewards::Evidence::from_bytes(b))
+                    .collect(),
+            );
+        }
+        let (sealed, _) = chain.hash_and_execute_next(chain.execute_road(decoded), None);
+        chain.apply_road(sealed).map_err(|h| format!("{h:?}"))?;
+        chain.hand_off().map_err(|h| format!("{h:?}"))?;
+        if let Some((recorder, record, keep_from)) = chain.head_record() {
+            recorder
+                .push(record, keep_from)
+                .map_err(|e| format!("recording road {height}: {e}"))?;
+        }
+        #[cfg(feature = "bud-proofs")]
+        if let Some((bud_recorder, block, keep_from)) = chain.head_bud_record() {
+            bud_recorder.push(block, keep_from);
+        }
+        if let Some(qc) = verified_qc {
+            if let Some(s) = &mut chain.state_sync {
+                s.verified(height, qc, vec![]);
+            }
+        }
+        while let Some(entry) = pending_qcs.first_entry() {
+            if *entry.key() > height {
+                break;
+            }
+            let cert = entry.remove();
+            if cert.road > chain.hashes.checked {
+                chain
+                    .receive_qc(cert.road, cert.app_hash, &cert.qc)
+                    .map_err(|h| format!("{h:?}"))?;
+            }
+        }
+        chain.settle().map_err(|h| format!("{h:?}"))?;
+        chain.finish_save(false).map_err(|h| format!("{h:?}"))?;
+        if chain.snapshot_due() {
+            chain.start_snapshot_save();
+        } else if chain.save_due() {
+            chain.start_save();
+        }
+        replayed += 1;
+    }
+    for (_, cert) in pending_qcs {
+        if cert.road > chain.hashes.checked && cert.road < chain.next {
+            chain
+                .receive_qc(cert.road, cert.app_hash, &cert.qc)
+                .map_err(|h| format!("{h:?}"))?;
+        }
+    }
+    chain.settle().map_err(|h| format!("{h:?}"))?;
+    Ok(replayed)
 }

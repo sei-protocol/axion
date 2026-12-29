@@ -94,11 +94,14 @@ fn txs(dir: &str) -> Vec<Vec<u8>> {
 
 fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
     let genesis = Genesis {
-        committee: Committee::new(vec![Member {
-            key: [1; 32],
-            joined: 0,
-            weight: 1,
-        }])
+        committee: Committee::new(
+            713715,
+            vec![Member {
+                key: [1; 32],
+                joined: 0,
+                weight: 1,
+            }],
+        )
         .unwrap(),
         first_road: 1,
         length: DEFAULT_EPOCH_LENGTH,
@@ -115,6 +118,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         tip: Tip::default(),
         head: None,
         head_gas_limited: std::collections::HashSet::new(),
+        head_epoch_written: false,
         next: 1,
         started: 1,
         hashes: AppHashTracker::default(),
@@ -125,7 +129,6 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         routes: Arc::default(),
         published: Published::new(),
         senders: Arc::default(),
-        snapshots: None,
         state_sync: None,
         sealer: sealer().unwrap(),
         recovering: SenderRecovery::new(recoverer.clone()),
@@ -134,6 +137,16 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         saves: SaveState::default(),
         save_before_halt: false,
         history: VALIDATOR_HISTORY,
+        #[cfg(feature = "bud-proofs")]
+        bud_history: 0,
+        #[cfg(feature = "bud-proofs")]
+        bud_store: None,
+        #[cfg(feature = "bud-proofs")]
+        bud_recorder: None,
+        #[cfg(feature = "bud-proofs")]
+        bud_cache: None,
+        #[cfg(feature = "bud-proofs")]
+        head_bud: None,
     }
 }
 

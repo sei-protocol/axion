@@ -88,9 +88,6 @@ impl Chain {
         signed: Hash,
         qc: &AppQc,
     ) -> std::result::Result<(), Halt> {
-        if let Some(s) = &mut self.snapshots {
-            s.signed(road, qc);
-        }
         if let Some(s) = &mut self.state_sync {
             s.signed(road, qc);
         }
@@ -132,9 +129,6 @@ impl Chain {
 
     fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
         if self.hashes.check(road, signed)? {
-            if let Some(s) = &mut self.snapshots {
-                s.poll(road);
-            }
             if let Some(s) = &mut self.state_sync {
                 s.poll(road);
             }

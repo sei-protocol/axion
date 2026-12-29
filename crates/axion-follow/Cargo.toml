@@ -11,7 +11,14 @@ path = "src/bin/axion.rs"
 
 [features]
 default = ["tui"]
+bud-proofs = [
+    "axion-giga/bud-proofs",
+    "axion-storage/bud-proofs",
+    "axion-pipeline/bud-proofs",
+    "axion-rpc/bud-proofs",
+]
 legacy-fees = []
+weighted-fees = []
 tui = ["dep:ratatui", "dep:crossterm"]
 pq = [
     "dep:axion-pq",
@@ -28,6 +35,10 @@ sedna = [
     "axion-pipeline/sedna",
     "axion-rpc/sedna",
     "axion-validator/sedna",
+]
+zero-downtime-upgrades = [
+    "axion-giga/zero-downtime-upgrades",
+    "axion-pipeline/zero-downtime-upgrades",
 ]
 
 [dependencies]
@@ -60,11 +71,13 @@ axion-pq-auth = { optional = true, features = ["pq"], path = "../axion-pq-auth" 
 axion-state-sync = { path = "../axion-state-sync" }
 axion-storage = { path = "../axion-storage" }
 axion-validator = { path = "../axion-validator" }
+axion-wal = { path = "../axion-wal" }
 tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 
 [dev-dependencies]
+axion-gov = { path = "../axion-gov" }
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 k256.workspace = true

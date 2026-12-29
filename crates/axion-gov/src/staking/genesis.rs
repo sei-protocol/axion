@@ -94,17 +94,18 @@ pub fn write_genesis(
     state: &mut dyn NativeState,
     genesis: &Genesis,
 ) -> Result<(), String> {
-    write_genesis_with_distribution(block, state, genesis, false)
+    write_genesis_with_hooks(block, state, genesis, false, false)
 }
 
-pub(crate) fn write_genesis_with_distribution(
+pub(crate) fn write_genesis_with_hooks(
     block: Block,
     state: &mut dyn NativeState,
     genesis: &Genesis,
     distribution: bool,
+    gov: bool,
 ) -> Result<(), String> {
     set_params(state, &genesis.params)?;
-    let mut st = StakingStore::with_distribution(state, distribution);
+    let mut st = StakingStore::with_hooks(state, distribution, gov);
     for v in &genesis.validators {
         add_validator(block, &mut st, v)
             .map_err(|e| format!("genesis validator {}: {e}", v.operator))?;

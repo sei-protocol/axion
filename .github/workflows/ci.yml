@@ -16,6 +16,9 @@ jobs:
           - name: check
             features: ''
             lint: ''
+          - name: check-bud-proofs
+            features: '--features bud-proofs'
+            lint: '--features bud-proofs'
           - name: check-sedna
             features: '--features sedna'
             lint: '--features sedna'
@@ -46,7 +49,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: 2b7b954e1af92ae58ea16a36012fe95bfe5a612b
+          ref: d8d7b37451dc3b11cde68849447e7aa3b5a9d407
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
@@ -56,6 +59,7 @@ jobs:
         with:
           toolchain: 1.101.0
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -82,6 +86,10 @@ jobs:
       - name: Check the axion CLI binary
         run: cargo check --locked -p axion-follow --bin axion ${{ matrix.features }}
 
+      - name: Check axion-bud no_std build on wasm32
+        if: matrix.name == 'check'
+        run: cargo check --locked -p axion-bud --no-default-features --target wasm32-unknown-unknown
+
       - name: Check classical admission with a PQ decoder
         if: matrix.name == 'check-pq'
         run: >-
@@ -94,15 +102,26 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace ${{ matrix.features }}
 
+      - name: Exercise both fee builds on fresh validator devnets
+        if: matrix.name == 'check'
+        run: |
+          for mode in legacy-fees weighted-fees; do
+            cargo test --locked -p axion-follow --features "$mode" --test cli --test devnet -- \
+              version_reports_feature_gate fee_build_accepts_only_compatible_genesis \
+              a_validator_observes_the_latency_of_its_lane_blocks
+          done
+          cargo test --locked -p axion-follow --features legacy-fees,weighted-fees --test cli -- \
+            version_reports_feature_gate genesis_validate_and_hash fee_build_accepts_only_compatible_genesis
+
       - name: Test Sedna with the PQ decoder
         if: matrix.name == 'check-pq'
         run: >-
           cargo nextest run -p axion-pipeline -p axion-validator -p axion-giga -p axion-rpc
           --features pq,sedna -E 'binary(sedna_road) | test(sedna) | test(genesis::)'
 
-      - name: Test in-memory snapshot seed import
+      - name: Test off-by-default multi-ALPN negotiation
         if: matrix.name == 'check'
-        run: cargo test -p axion-pipeline --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
+        run: cargo test --locked -p axion-p2p --lib --features axion-multi-alpn multi_alpn
 
       # An optimized build once refused every signature that a debug build took.
       - name: Run the signature tests optimized
@@ -115,6 +134,10 @@ jobs:
       - name: Run conformance
         if: matrix.name != 'check-sedna'
         run: scripts/conformance.sh ${{ matrix.features }}
+
+      - name: Run conformance with zero-downtime upgrades
+        if: matrix.features == ''
+        run: scripts/conformance.sh --features zero-downtime-upgrades
 
   check-pq-adapter:
     runs-on: ubuntu-latest
@@ -298,7 +321,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: 2b7b954e1af92ae58ea16a36012fe95bfe5a612b
+          ref: d8d7b37451dc3b11cde68849447e7aa3b5a9d407
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false

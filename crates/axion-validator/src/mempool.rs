@@ -582,6 +582,11 @@ impl Mempool {
         next < self.executed_below
     }
 
+    /// The road after the last executed one the pool saw, or 0.
+    pub fn executed_below(&self) -> u64 {
+        self.executed_below
+    }
+
     pub fn len(&self) -> usize {
         let len = self.queue.len();
         #[cfg(feature = "sedna")]

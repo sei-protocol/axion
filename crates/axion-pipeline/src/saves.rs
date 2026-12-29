@@ -64,9 +64,7 @@ impl Chain {
     /// Whether the last road executed is to be snapshotted and not saved yet.
     pub(super) fn snapshot_due(&self) -> bool {
         let road = self.next - 1;
-        self.saves.saved < road
-            && (self.snapshots.as_ref().is_some_and(|s| s.wants(road))
-                || self.state_sync.as_ref().is_some_and(|s| s.wants(road)))
+        self.saves.saved < road && self.state_sync.as_ref().is_some_and(|s| s.wants(road))
     }
 
     /// Starts saving the state to `--data`, if set, with the roads not yet
@@ -121,6 +119,8 @@ impl Chain {
         let lattice = self.state.lattice().clone();
         let layer = self.state.freeze();
         self.published.reset(&self.state, self.next);
+        self.published
+            .set_timestamp(self.head.as_ref().map_or(0, |road| road.timestamp));
         Some(Frozen {
             layer,
             at: (self.next, self.hashes.checked, self.tip),
@@ -138,6 +138,8 @@ impl Chain {
             return;
         };
         let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+        #[cfg(feature = "bud-proofs")]
+        let (bud_recorder, bud_store) = (self.bud_recorder.clone(), self.bud_store.clone());
         let Frozen {
             layer,
             at,
@@ -151,6 +153,15 @@ impl Chain {
             let (next, mut checked, tip) = at;
             if let Some(recorder) = recorder {
                 recorder.wait_recorded()?;
+            }
+            #[cfg(feature = "bud-proofs")]
+            if let Some(bud_recorder) = bud_recorder {
+                bud_recorder.wait_recorded();
+                if let Some(bud_store) = bud_store {
+                    if let Err(e) = bud_store.sync() {
+                        warn!(error = %e, "syncing bud.redb before save failed");
+                    }
+                }
             }
             if let Some(v) = validator {
                 let synced = v.sync_app_qcs(floor + 1).inspect_err(|e| {
@@ -190,10 +201,6 @@ impl Chain {
             .join()
             .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
             .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
-        if let Some(s) = &mut self.snapshots {
-            s.saved(saving.road, &base);
-            s.poll(self.hashes.checked);
-        }
         if let Some(s) = &mut self.state_sync {
             s.saved(saving.road, &base);
             s.poll(self.hashes.checked);

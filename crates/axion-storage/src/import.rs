@@ -19,6 +19,7 @@ use crate::storage::{crash, valid_row_length, Backend, Result, Retention, State,
 
 #[derive(Clone, Copy)]
 pub struct ChainParams {
+    pub chain_id: u64,
     pub gas_limit: u64,
     pub first_road: u64,
     pub params: ConsensusParams,
@@ -141,8 +142,23 @@ impl Checker {
         }
     }
 
-    /// Checks the row at `key` of `database`.
+    /// Checks the row at `key` of `database` and folds it into `self.lattice`.
     pub fn row(
+        &mut self,
+        database: Database,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(Vec<u8>, Row)> {
+        let (key, (database, value)) = self.check_row(database, key, value)?;
+        self.lattice.update(&key, None, Some(&value));
+        Ok((key, (database, value)))
+    }
+
+    /// Checks the row at `key` of `database` without updating `self.lattice`.
+    /// Callers that already verified the LtHash in parallel (such as chapter 04
+    /// chunk verification) must populate `self.lattice` before calling
+    /// [`Checker::start`].
+    pub fn check_row(
         &mut self,
         database: Database,
         key: Vec<u8>,
@@ -168,7 +184,6 @@ impl Checker {
         } else if key == axion_state_sync::import::EPOCH_REGISTRY_PHYSICAL_KEY {
             self.registry = Some(Registry::decode(&value[9..])?);
         }
-        self.lattice.update(&key, None, Some(&value));
         self.rows += 1;
         self.bytes += (key.len() + value.len()) as u64;
         Ok((key, (database, value)))
@@ -190,12 +205,13 @@ impl Checker {
             return Err(format!("cursor at height {}, state at road {road}", field(0)).into());
         }
         let ChainParams {
+            chain_id,
             gas_limit,
             first_road,
             params,
         } = chain;
         let registry = self.registry.as_ref().ok_or("no epoch registry row")?;
-        registry.check_genesis(first_road, params)?;
+        registry.check_genesis(chain_id, first_road, params)?;
         if !registry
             .epochs()
             .iter()
@@ -333,6 +349,7 @@ pub mod tests {
 
     pub fn chain(gas_limit: u64) -> ChainParams {
         ChainParams {
+            chain_id: 1328,
             gas_limit,
             first_road: 1,
             params: ConsensusParams::default(),
@@ -342,6 +359,7 @@ pub mod tests {
     pub fn add_registry(state: &mut FlatState) {
         use axion_giga::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
         let epochs = EpochParams {
+            chain_id: 1328,
             first_road: 1,
             params: ConsensusParams::default(),
             weights: vec![([1; 32], 1)],

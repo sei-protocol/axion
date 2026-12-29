@@ -95,3 +95,5 @@ tuple!(A 0);
 tuple!(A 0, B 1);
 tuple!(A 0, B 1, C 2);
 tuple!(A 0, B 1, C 2, D 3);
+#[cfg(feature = "zero-downtime-upgrades")]
+tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);

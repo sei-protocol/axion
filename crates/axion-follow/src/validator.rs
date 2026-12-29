@@ -2,25 +2,29 @@
 //! consensus with the other members while the follower executes the roads
 //! they finalise and app-votes for each.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axion_giga::epochs::ConsensusParams;
+use axion_p2p::addrs::{
+    anchor_from_epochs, node_id_from_pubkey, parse_host_port, routable_ip,
+    run_validator_addrs_client, serve_validator_addrs, DialTarget, ValidatorAddrs,
+};
 use axion_p2p::autobahn::Timestamp;
 use axion_p2p::follow::Epochs;
 use axion_p2p::giga::{client_config, server_config, BULK_KINDS, SYNC_KINDS};
 use axion_p2p::handshake::{
-    handshake_as_validator_over, handshake_tls, node_id, Peer as Remote, Role, Sip9Params,
+    handshake_as_validator_over, handshake_tls, node_id, Giga, Peer as Remote, Role, Sip9Params,
     Sip9Peer, Validator,
 };
 use axion_p2p::mux::Mux;
 use axion_p2p::secret::{Challenge, SecretConnection};
 use axion_p2p::tls::{self, Io, Plane};
-use axion_p2p::{ed25519, tcp};
+use axion_p2p::{ed25519, hot, tcp};
 use axion_validator::mempool::Limits;
 use axion_validator::node::{self, Config, Node};
 use axion_validator::stats::Actor;
@@ -131,14 +135,36 @@ pub async fn start(
         .iter()
         .filter_map(|p| p.tls_rpk.as_ref().map(|rpk| (p.node_key, rpk.clone())))
         .collect();
+    let chain_id = epoch.committee.chain_id();
+    let anchor = anchor_from_epochs(chain_id, epochs.as_ref(), start)
+        .ok_or_else(|| format!("no committee for road {start}"))?;
+    let allow_local = parse_host_port(&opts.addr)
+        .is_some_and(|(host, _)| !axion_p2p::addrs::routable_addr(&host, false));
+    let validator_addrs = ValidatorAddrs::new(anchor, allow_local);
+    let self_target = parse_host_port(&opts.addr).map(|(hostname, port)| DialTarget {
+        node_key: ed25519::public(&node_seed),
+        hostname,
+        port,
+    });
     let me = Me {
         node: node.clone(),
+        start,
         epochs,
+        chain_id,
         network_id: network_id.into_bytes(),
         key,
         node_seed,
         tls_id,
         pins,
+        peer_ips: peers
+            .iter()
+            .filter_map(|p| p.address.parse::<SocketAddr>().ok())
+            .map(|addr| addr.ip().to_canonical())
+            .collect(),
+        validator_addrs,
+        allow_local,
+        self_target,
+        validator_dir: dir.to_owned(),
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
@@ -149,10 +175,12 @@ pub async fn start(
     let me = Arc::new(me);
     let running = run_consensus(node.clone())?;
     let accepting = tokio::spawn(me.clone().accept(listener));
+    let refreshing = me.clone();
     let running = tokio::spawn(async move {
         tokio::select! {
             why = running => why.unwrap_or_else(|e| format!("validator: {e}")),
             why = ended("accepting validator peers", accepting) => why,
+            never = refreshing.refresh_anchors() => never,
         }
     });
     let own = ed25519::public(&node_seed);
@@ -211,15 +239,46 @@ fn advertised(addr: &str, node_seed: &[u8; 32]) -> String {
     format!("mconn://{}@{addr}", node_id(&ed25519::public(node_seed)))
 }
 
+// Persist before signing. The clock gives a fresh store a floor, and a
+// verified copy of our own announcement can advance a restored store.
+fn reserve_addr_version(dir: &Path, observed: u64, now_ms: u64) -> Result<u64> {
+    let (mut slot, last) = axion_wal::Slot::open(dir, "addr-version")?;
+    let previous = match last {
+        None => 0,
+        Some(bytes) => u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid address version"))?,
+        ),
+    };
+    let version = previous
+        .max(observed)
+        .checked_add(1)
+        .ok_or_else(|| Error::other("address version exhausted"))?
+        .max(now_ms);
+    slot.write(&version.to_le_bytes())?;
+    Ok(version)
+}
+
 struct Me {
     node: Arc<Node>,
+    /// The road this node executes first.
+    start: u64,
     epochs: Arc<dyn Epochs + Send + Sync>,
+    chain_id: u64,
     network_id: Vec<u8>,
     key: [u8; 32],
     node_seed: [u8; 32],
     tls_id: tls::Identity,
     /// Optional configured TLS raw public key pins indexed by peer `node_key`.
     pins: HashMap<[u8; 32], Vec<u8>>,
+    /// Literal peer IPs from local configuration, for handshake limits only.
+    peer_ips: HashSet<IpAddr>,
+    /// Signed validator address table exchanged over SIP-9 kind 9 on Sync.
+    validator_addrs: Arc<ValidatorAddrs>,
+    allow_local: bool,
+    self_target: Option<DialTarget>,
+    validator_dir: PathBuf,
     addr: String,
     evm_rpc: String,
     /// Permits for the nodes outside the committee being served.
@@ -245,6 +304,7 @@ type AuxPlanes = (Conn, Conn);
 enum Admitted {
     Member([u8; 32]),
     Outsider(tokio::sync::OwnedSemaphorePermit),
+    SyncOnly(tokio::sync::OwnedSemaphorePermit),
 }
 
 /// Who opened a control connection, and where its bulk and sync connections go.
@@ -289,12 +349,17 @@ impl Me {
             .unwrap_or(0)
     }
 
-    async fn handshake(&self, conn: Conn) -> Result<(Conn, Remote)> {
+    /// The next road this node executes, which may trail the one being decided.
+    fn next_road(&self) -> u64 {
+        self.node.executed_below().max(self.start)
+    }
+
+    async fn handshake(&self, conn: Conn, giga: &Giga) -> Result<(Conn, Remote)> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
         };
-        handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator).await
+        handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator, giga).await
     }
 
     async fn handshake_tls(
@@ -324,15 +389,38 @@ impl Me {
         handshake_tls(conn, &params).await
     }
 
+    async fn dial_tcp(&self, address: &str, filter_routable: bool) -> Result<TcpStream> {
+        if !filter_routable {
+            return tcp::dial(address).await;
+        }
+        let mut last_err = None;
+        for addr in tokio::net::lookup_host(address).await? {
+            if !routable_ip(addr.ip(), self.allow_local) {
+                continue;
+            }
+            match tcp::dial(&addr.to_string()).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| invalid(format!("no routable address for {address}"))))
+    }
+
     /// Opens a connection to `peer`, and over TLS its bulk and sync
     /// connections too.
-    async fn open(&self, peer: &Peer) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
+    async fn open(
+        &self,
+        peer: &Peer,
+        filter_routable: bool,
+    ) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
         if tls::enabled() {
-            return self.open_tls(peer).await;
+            return self.open_tls(peer, filter_routable).await;
         }
-        let io = Io::Tcp(tcp::dial(&peer.address).await?);
+        let io = Io::Tcp(self.dial_tcp(&peer.address, filter_routable).await?);
         let conn = SecretConnection::new(io).await?;
-        let (conn, remote) = self.handshake(conn).await?;
+        let giga = Giga::dial(self.chain_id, peer.node_key, Some(peer.validator_key))
+            .with_epochs(self.epochs.as_ref(), self.next_road());
+        let (conn, remote) = self.handshake(conn, &giga).await?;
         Ok((conn, None, remote))
     }
 
@@ -342,15 +430,26 @@ impl Me {
         plane: Plane,
         epoch: u64,
         pin: Option<&[u8]>,
+        filter_routable: bool,
     ) -> Result<(Conn, Sip9Peer, Vec<u8>)> {
-        let (conn, rpk) = tls::connect(tcp::dial(address).await?, plane, &self.tls_id, pin).await?;
+        let (conn, rpk) = tls::connect(
+            self.dial_tcp(address, filter_routable).await?,
+            plane,
+            &self.tls_id,
+            pin,
+        )
+        .await?;
         let (conn, remote) = self
             .handshake_tls(conn, Role::Client, plane, epoch, self.tls_id.rpk(), &rpk)
             .await?;
         Ok((conn, remote, rpk))
     }
 
-    async fn open_tls(&self, peer: &Peer) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
+    async fn open_tls(
+        &self,
+        peer: &Peer,
+        filter_routable: bool,
+    ) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
         let epoch = self.current_epoch();
         let (mut conn, remote, peer_rpk) = self
             .open_tls_plane(
@@ -358,6 +457,7 @@ impl Me {
                 Plane::Control,
                 epoch,
                 peer.tls_rpk.as_deref(),
+                filter_routable,
             )
             .await?;
         // SIP-9 §5: wait for raw 0x00 before opening Bulk and Sync.
@@ -372,7 +472,7 @@ impl Me {
             let remote = &remote;
             async move {
                 let (mut aux, aux_remote, _) = self
-                    .open_tls_plane(&peer.address, plane, epoch, Some(peer_rpk))
+                    .open_tls_plane(&peer.address, plane, epoch, Some(peer_rpk), filter_routable)
                     .await?;
                 if !remote.same_identity(&aux_remote) {
                     return Err(invalid("auxiliary connection reached a different peer"));
@@ -411,7 +511,8 @@ impl Me {
         }
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
-        let (conn, remote) = self.handshake(conn).await?;
+        let giga = Giga::accept(self.chain_id).with_epochs(self.epochs.as_ref(), self.next_road());
+        let (conn, remote) = self.handshake(conn, &giga).await?;
         let role = self.admit_role(&remote)?;
         Ok(Some((conn, None, role)))
     }
@@ -424,7 +525,11 @@ impl Me {
                     self.outsiders.clone().try_acquire_owned().map_err(|_| {
                         invalid("too many nodes outside the committee are connected")
                     })?;
-                Ok(Admitted::Outsider(permit))
+                if remote.validator.as_ref().is_some_and(|v| v.sync_only) {
+                    Ok(Admitted::SyncOnly(permit))
+                } else {
+                    Ok(Admitted::Outsider(permit))
+                }
             }
         }
     }
@@ -510,7 +615,11 @@ impl Me {
     }
 
     fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
-        let key = remote.validator.as_ref().map(|v| v.key);
+        let key = remote
+            .validator
+            .as_ref()
+            .filter(|v| !v.sync_only)
+            .map(|v| v.key);
         key.filter(|k| *k != ed25519::public(&self.key) && self.node.is_member(k))
             .ok_or_else(|| invalid("peer is not another committee member"))
     }
@@ -519,12 +628,23 @@ impl Me {
     /// finalised roads to up to `MAX_OUTSIDERS` other nodes. A connection
     /// from a host already handshaking `MAX_HANDSHAKES_PER_HOST` is closed.
     async fn accept(self: Arc<Self>, listener: TcpListener) {
+        let handshakes = Arc::new(Semaphore::new(MAX_OUTSIDERS));
         loop {
             let Ok((io, from)) = tcp::accept(&listener).await else {
                 continue;
             };
             let Some(handshaking) = self.handshaking.admit(from) else {
                 continue;
+            };
+            // Configured hosts have their own per-host limit. An IP never
+            // proves membership or grants a slot after the handshake.
+            let slot = if tls::enabled() || self.peer_ips.contains(&from.ip().to_canonical()) {
+                None
+            } else {
+                let Ok(slot) = handshakes.clone().try_acquire_owned() else {
+                    continue;
+                };
+                Some(slot)
             };
             let me = self.clone();
             tokio::spawn(async move {
@@ -536,15 +656,49 @@ impl Me {
                         return Ok(());
                     };
                     drop(handshaking);
-                    let mux = Mux::new(server_config());
+                    drop(slot);
                     match role {
+                        Admitted::SyncOnly(_permit) => {
+                            let mux = Mux::new(axion_p2p::giga::sync_only(server_config()));
+                            tokio::select! {
+                                r = drive_mux(&mux, conn, bulk) => r,
+                                r = node::serve_node(&mux, me.node.clone()) => r,
+                            }
+                        }
                         Admitted::Member(key) => {
+                            let mux = Mux::new(server_config());
                             let transport = drive_mux(&mux, conn, bulk);
-                            node::serve_with_transport(&mux, key, me.node.clone(), transport).await
+                            let addrs_mux = mux.clone();
+                            let addrs_store = me.validator_addrs.clone();
+                            let serve_main =
+                                node::serve_with_transport(&mux, key, me.node.clone(), transport);
+                            let serve_addrs = async move {
+                                match serve_validator_addrs(&addrs_mux, addrs_store).await {
+                                    Err(e) if axion_p2p::serve::is_refused(&e) => Err(e),
+                                    _ => std::future::pending().await,
+                                }
+                            };
+                            tokio::select! {
+                                r = serve_main => r,
+                                r = serve_addrs => r,
+                            }
                         }
                         Admitted::Outsider(_permit) => {
+                            let mux = Mux::new(server_config());
                             let run = run_mux(&mux, conn, bulk);
-                            let r = node::serve_node(&mux, me.node.clone()).await;
+                            let addrs_mux = mux.clone();
+                            let addrs_store = me.validator_addrs.clone();
+                            let serve_main = node::serve_node(&mux, me.node.clone());
+                            let serve_addrs = async move {
+                                match serve_validator_addrs(&addrs_mux, addrs_store).await {
+                                    Err(e) if axion_p2p::serve::is_refused(&e) => Err(e),
+                                    _ => std::future::pending().await,
+                                }
+                            };
+                            let r = tokio::select! {
+                                r = serve_main => r,
+                                r = serve_addrs => r,
+                            };
                             run.abort();
                             r
                         }
@@ -557,24 +711,127 @@ impl Me {
         }
     }
 
-    /// Keeps a connection to `peer`, taking its consensus traffic.
-    async fn dial(self: Arc<Self>, peer: Peer) {
+    async fn publish_self_addr(self: &Arc<Self>) -> Result<()> {
+        let Some(target) = self.self_target.clone() else {
+            return Ok(());
+        };
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            me.validator_addrs.publish(&me.key, &target, |observed| {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                if hot::enabled() {
+                    reserve_addr_version(&me.validator_dir, observed, now.as_millis() as u64)
+                } else {
+                    Ok(now.as_secs().max(observed.saturating_add(1)))
+                }
+            })
+        })
+        .await
+        .map_err(Error::other)?
+    }
+
+    fn refresh_anchor(&self) {
+        let road = if hot::enabled() {
+            self.next_road()
+        } else {
+            self.node.index()
+        };
+        if let Some(anchor) = anchor_from_epochs(self.chain_id, self.epochs.as_ref(), road) {
+            self.validator_addrs.set_anchor(anchor);
+        }
+    }
+
+    async fn refresh_anchors(self: Arc<Self>) -> ! {
+        // The first tick publishes immediately. Gossip is optional for consensus.
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut updates = self.validator_addrs.subscribe_anchor();
+        let mut warned = false;
         loop {
+            tokio::select! {
+                _ = interval.tick() => self.refresh_anchor(),
+                _ = updates.changed() => {}
+            }
+            match self.publish_self_addr().await {
+                Ok(()) => warned = false,
+                Err(e) if !warned => {
+                    tracing::warn!(error = %e, "will retry validator address publication");
+                    warned = true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Keeps a connection to `peer`, taking its consensus traffic and
+    /// exchanging SIP-9 kind 9 validator address announcements.
+    async fn dial(self: Arc<Self>, peer: Peer) {
+        let persistent: HashSet<[u8; 20]> = if peer.tls_rpk.is_some() {
+            HashSet::from([node_id_from_pubkey(&peer.node_key)])
+        } else {
+            HashSet::new()
+        };
+        let mut prefer_configured = false;
+        loop {
+            self.refresh_anchor();
+            let effective = if prefer_configured {
+                peer.clone()
+            } else {
+                self.resolve_dial_peer(&peer, &persistent)
+            };
+            let used_gossip = effective.address != peer.address;
             let dialled = async {
-                let opened = tokio::time::timeout(DIAL_TIMEOUT, self.open(&peer)).await;
+                let opened =
+                    tokio::time::timeout(DIAL_TIMEOUT, self.open(&effective, used_gossip)).await;
                 let (conn, aux, remote) = timed_out(opened)?;
                 let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());
                 let run = run_mux(&mux, conn, aux);
-                let r = self.node.clone().run_peer(mux, key).await;
+                let addrs_mux = mux.clone();
+                let addrs_store = self.validator_addrs.clone();
+                let run_peer = self.node.clone().run_peer(mux, key);
+                let run_addrs = async move {
+                    match run_validator_addrs_client(&addrs_mux, addrs_store).await {
+                        Err(e) if axion_p2p::serve::is_refused(&e) => Err(e),
+                        _ => std::future::pending().await,
+                    }
+                };
+                let r = tokio::select! {
+                    r = run_peer => r,
+                    r = run_addrs => r,
+                };
                 run.abort();
                 r
             };
-            if let Err(e) = dialled.await {
-                tracing::warn!(peer = %peer.address, error = %e, "validator connection");
+            match dialled.await {
+                Ok(()) => prefer_configured = false,
+                Err(e) => {
+                    tracing::warn!(peer = %effective.address, error = %e, "validator connection");
+                    prefer_configured = used_gossip;
+                }
             }
             tokio::time::sleep(RECONNECT).await;
         }
+    }
+
+    fn resolve_dial_peer(&self, peer: &Peer, persistent: &HashSet<[u8; 20]>) -> Peer {
+        let configured = parse_host_port(&peer.address).map(|(hostname, port)| DialTarget {
+            node_key: peer.node_key,
+            hostname,
+            port,
+        });
+        let Some(target) =
+            self.validator_addrs
+                .dial_addr(&peer.validator_key, configured.as_ref(), persistent)
+        else {
+            return peer.clone();
+        };
+        let mut resolved = peer.clone();
+        resolved.node_key = target.node_key;
+        resolved.address = target.address();
+        resolved
     }
 }
 
@@ -631,17 +888,25 @@ mod tests {
         }
     }
 
-    /// A one-member committee's `Me`, listening on the returned address.
+    /// Dials the node that [`listening`] opens.
+    fn dial() -> Giga {
+        Giga::dial(
+            713_715,
+            ed25519::public(&[2; 32]),
+            Some(ed25519::public(&[1; 32])),
+        )
+    }
+
     async fn listening(name: &str) -> (Me, TcpListener, PathBuf) {
         let (seed, node_seed) = ([1; 32], [2; 32]);
-        let member = Member {
-            key: ed25519::public(&seed),
+        let members = [seed, [7; 32]].map(|s| Member {
+            key: ed25519::public(&s),
             joined: 0,
             weight: 1,
-        };
+        });
         let dir = std::env::temp_dir().join(format!("axion-follow-{name}-{}", std::process::id()));
         let epochs: Arc<dyn Epochs + Send + Sync> =
-            Arc::new(One(Committee::new(vec![member]).unwrap()));
+            Arc::new(One(Committee::new(713715, members.into()).unwrap()));
         let node = Node::open(Config {
             seed,
             dir: dir.clone(),
@@ -668,22 +933,107 @@ mod tests {
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tls_id = tls::Identity::from_seed(&node_seed, tls::sig_alg()).unwrap();
+        let anchor = anchor_from_epochs(713_715, epochs.as_ref(), 0).unwrap();
         let me = Me {
             node,
+            start: 0,
             epochs,
+            chain_id: 713_715,
             network_id: b"713715".to_vec(),
             key: seed,
             node_seed,
             tls_id,
             pins: HashMap::new(),
+            peer_ips: HashSet::new(),
+            validator_addrs: ValidatorAddrs::new(anchor, true),
+            allow_local: true,
+            self_target: None,
+            validator_dir: dir.clone(),
             addr: advertised(&listener.local_addr().unwrap().to_string(), &node_seed),
-            evm_rpc: String::new(),
+            evm_rpc: "ws://v".into(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
             handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
             waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
             unpaired: Mutex::default(),
         };
         (me, listener, dir)
+    }
+
+    #[test]
+    fn address_versions_advance_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(reserve_addr_version(dir.path(), 0, 100).unwrap(), 100);
+        assert_eq!(reserve_addr_version(dir.path(), 0, 90).unwrap(), 101);
+        assert_eq!(reserve_addr_version(dir.path(), 200, 90).unwrap(), 201);
+        assert_eq!(reserve_addr_version(dir.path(), 0, 90).unwrap(), 202);
+        let (mut slot, _) = axion_wal::Slot::open(dir.path(), "addr-version").unwrap();
+        slot.write(&u64::MAX.to_le_bytes()).unwrap();
+        drop(slot);
+        assert!(reserve_addr_version(dir.path(), 0, 90).is_err());
+    }
+
+    #[tokio::test]
+    async fn refresh_repairs_a_previous_address_without_an_epoch_change() {
+        let (mut me, _listener, dir) = listening("repair").await;
+        let target = DialTarget {
+            node_key: ed25519::public(&me.node_seed),
+            hostname: "localhost".into(),
+            port: 1234,
+        };
+        me.self_target = Some(target.clone());
+        let me = Arc::new(me);
+        me.publish_self_addr().await.unwrap();
+        let key = ed25519::public(&me.key);
+        let old = DialTarget {
+            port: 1235,
+            ..target.clone()
+        };
+        me.validator_addrs
+            .publish(&me.key, &old, |_| Ok(u64::MAX - 1))
+            .unwrap();
+        let mut changes = me.validator_addrs.subscribe_changes();
+        changes.borrow_and_update();
+        tokio::select! {
+            never = me.clone().refresh_anchors() => never,
+            r = tokio::time::timeout(Duration::from_secs(5), changes.changed()) => r.unwrap().unwrap(),
+        }
+        assert_eq!(me.validator_addrs.get(&key).unwrap().target, target);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_next_road_follows_execution() {
+        let (mut me, _listener, dir) = listening("next").await;
+        me.start = 5;
+        assert_eq!(me.next_road(), 5);
+        me.node.executed(9, |_| 0);
+        assert_eq!((me.next_road(), me.node.index()), (10, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_future_claim_uses_an_outside_slot_even_for_a_current_member() {
+        let (mut me, _listener, dir) = listening("future").await;
+        me.outsiders = Arc::new(Semaphore::new(1));
+        let key = ed25519::public(&[7; 32]);
+        let peer = |sync_only| Remote {
+            node_key: ed25519::public(&[8; 32]),
+            self_addr: None,
+            pex_addrs: vec![],
+            validator: Some(axion_p2p::handshake::ValidatorClaim {
+                key,
+                evm_rpc: "ws://v".into(),
+                sync_only,
+            }),
+        };
+        let future = peer(true);
+        assert!(me.member(&future).is_err());
+        let Admitted::SyncOnly(_slot) = me.admit_role(&future).unwrap() else {
+            panic!("expected sync only");
+        };
+        assert!(me.admit_role(&future).is_err());
+        assert!(matches!(me.admit_role(&peer(false)), Ok(Admitted::Member(k)) if k == key));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -695,23 +1045,25 @@ mod tests {
 
         let outsider = Validator {
             seed: &[4; 32],
-            evm_rpc: "",
+            evm_rpc: "ws://v",
         };
         // Connections stay open, so the third is one more than the two served.
         for (validator, served) in [(None, true), (Some(outsider), true), (None, false)] {
             let io = TcpStream::connect(addr).await.unwrap();
             let (conn, _) = match validator {
-                None => handshake(io, &[3; 32], None).await,
+                None => handshake(io, &[3; 32], None, &dial()).await,
                 Some(v) => {
                     let addr = advertised("127.0.0.1:1", &[3; 32]);
-                    axion_p2p::handshake::handshake_as_validator(io, &[3; 32], &addr, v).await
+                    axion_p2p::handshake::handshake_as_validator(io, &[3; 32], &addr, v, &dial())
+                        .await
                 }
             }
             .unwrap();
             let mux = Mux::new(client_config());
             let run = mux.clone();
             tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
-            let block = tokio::time::timeout(Duration::from_secs(10), get_block(&mux, 0, 0)).await;
+            let block =
+                tokio::time::timeout(Duration::from_secs(10), get_block(&mux, 0, 0, false)).await;
             match served {
                 true => assert_eq!(block.expect("answered").unwrap(), None),
                 false => assert!(!matches!(block, Ok(Ok(_))), "{block:?}"),
@@ -829,6 +1181,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_hosts_can_handshake_when_the_shared_budget_is_full() {
+        use tokio::io::AsyncReadExt;
+        let (mut me, listener, dir) = listening("configured").await;
+        let addr = listener.local_addr().unwrap();
+        me.peer_ips.insert([127, 0, 0, 1].into());
+        tokio::spawn(Arc::new(me).accept(listener));
+        let mut silent = Vec::new();
+        for i in 0..=MAX_OUTSIDERS {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            let last = 2 + (i / MAX_HANDSHAKES_PER_HOST) as u8;
+            socket.bind(([127, 0, 0, last], 0).into()).unwrap();
+            silent.push(socket.connect(addr).await.unwrap());
+        }
+        let mut closed = silent.pop().unwrap();
+        let read = closed.read_u8();
+        let err = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        handshake(
+            TcpStream::connect(addr).await.unwrap(),
+            &[3; 32],
+            None,
+            &dial(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn closes_connections_beyond_the_handshakes_per_host() {
         use tokio::io::AsyncReadExt;
         let (me, listener, dir) = listening("handshakes").await;
@@ -851,7 +1235,7 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(5), closed.read_to_end(&mut rest));
         assert!(matches!(read.await, Ok(Ok(0))));
         let other = connect([127, 0, 0, 2]).await;
-        handshake(other, &[3; 32], None).await.unwrap();
+        handshake(other, &[3; 32], None, &dial()).await.unwrap();
 
         drop(silent);
         let freed = async {
@@ -862,7 +1246,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), freed)
             .await
             .unwrap();
-        handshake(connect([127, 0, 0, 1]).await, &[3; 32], None)
+        handshake(connect([127, 0, 0, 1]).await, &[3; 32], None, &dial())
             .await
             .unwrap();
         std::fs::remove_dir_all(dir).unwrap();

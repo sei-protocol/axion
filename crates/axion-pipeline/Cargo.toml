@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+bud-proofs = ["axion-giga/bud-proofs", "axion-rpc/bud-proofs", "axion-storage/bud-proofs"]
 pq = [
     "dep:axion-pq",
     "dep:axion-pq-auth",
@@ -23,13 +24,22 @@ sedna = [
     "axion-validator/sedna",
 ]
 fuzzing = ["axion-storage/fuzzing"]
+zero-downtime-upgrades = ["axion-giga/zero-downtime-upgrades"]
 
 [dependencies]
 alloy-primitives.workspace = true
 blake3.workspace = true
+bytes.workspace = true
 hex.workspace = true
+http = "=1.5.0"
+http-body-util.workspace = true
+hyper = { version = "=1.12.0", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "http2", "tls12"] }
+hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "tokio"] }
 prost = "=0.13.5"
 rayon.workspace = true
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "=0.5.3"
 serde.workspace = true
 serde_json.workspace = true
 axion-admission = { path = "../axion-admission" }
@@ -51,10 +61,8 @@ axion-state-sync = { path = "../axion-state-sync" }
 axion-storage = { path = "../axion-storage" }
 axion-validator = { path = "../axion-validator" }
 axion-wal = { path = "../axion-wal" }
-tar = "=0.4.45"
 tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "=0.1.44"
-zstd = "=0.13.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pprof = { version = "=0.15.0", default-features = false, features = ["frame-pointer"] }
@@ -65,6 +73,7 @@ tempfile = "=3.27.0"
 workspace = true
 
 [dev-dependencies]
+tokio = { version = "=1.53.3", features = ["test-util"] }
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 ed25519-dalek.workspace = true

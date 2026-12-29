@@ -103,19 +103,30 @@ other mode.
   nothing. Direct transfers and the opening collector balance remain in
   the collector, outside the split.
 
-To build an Axion client restricted to the original fee rules, run
+For a standalone validator, choose one build and a matching native genesis.
+These commands keep the binaries in separate target directories.
 
 ```sh
-cargo build --locked --release -p axion-follow --bin axion --features legacy-fees
+cargo build --locked --release -p axion-follow --bin axion --features legacy-fees --target-dir target/legacy
+cargo build --locked --release -p axion-follow --bin axion --features weighted-fees --target-dir target/weighted
 ```
 
-Check for `legacy-fees` in `axion --version`. The binary accepts existing
-legacy genesis files unchanged, including networks without distribution.
-With distribution enabled, keep `track_collected_fees` absent or false
-and omit `settlement_offset` and `production_window`. This runs the original
-collector sweep and immediate settlement. The client rejects incompatible
-genesis files before opening a store. The flag never overrides a chain's
-rules. A normal build remains compatible with both fee modes.
+| Build | Accepted rules when `evm_distribution` is configured |
+| --- | --- |
+| `legacy-fees` | Original collector sweep and immediate settlement. Omit `track_collected_fees` or set it to false. Omit `settlement_offset`, `production_window` and `participation`. |
+| `weighted-fees` | [Weighted participation](#weighted-participation) with receipt tracking, a production window, deferred settlement and explicit weights and grace period. |
+| Neither flag | All valid genesis profiles, including intermediate tracked modes. |
+| Both flags | Reject distribution at genesis because the two restrictions conflict. |
+
+Check the selected flags with `axion --version` and run
+`axion genesis validate <genesis.json>` with the same binary. A build
+restriction never rewrites genesis or chooses the weights. Incompatible
+rules fail before a store opens. Networks without `evm_distribution` have
+no fee split and remain usable in every build.
+
+Use a fresh home and data directory for each mode. Start a validator with
+`axion node`. The lightweight `axion dev` block producer only imports the
+EVM allocation and chain parameters from a native genesis.
 
 At epoch close, the DAO receives half of the aggregate tips rounded down.
 For example, 41 one-wei tips give the DAO 20 wei and leave 21 wei for
@@ -190,6 +201,9 @@ track production on a deferred network. Omit the field to keep production
 tracking and idle sealing disabled. The setting is part of the genesis
 hash and store identity. For example, with an epoch of five roads and a
 window of two, the opportunities cover roads 1–2, 3–4 and 5 of each epoch.
+If governance changes the epoch length, windows start at the first road
+of each registered epoch. A vote delivered after a boundary still uses
+the committee that served its source road.
 
 At the start of the epoch, the serving committee must match the frozen
 staking keys. The verified road header supplies the canonical lane ranges.
@@ -267,9 +281,9 @@ beyond the scoring budget. A valid multi-block cut can exceed the 46 MiB
 proof limit. In that case the node skips that snapshot and keeps the prior
 one. The limit does not affect road validity or credit.
 
-Measure inclusion delay, signing and verification cost, and execution
-throughput under the intended committee and signature scheme before
-choosing a production profile.
+See [Reward validation](reward-validation.md) for accounting and recovery
+tests and for commands to measure evidence size, signing, verification
+and inclusion delay.
 
 ## Node roles
 
@@ -301,7 +315,7 @@ Common flags:
 | `--role validator\|rpc\|archive` | none | Enforces role invariants and sets default history retention (omitting skips role checks). |
 | `--history ROADS\|all\|none` | 4,320,000 roads (1,024 for `validator`, `all` for `archive`) | Block history retention (`all`, `none`, or positive road count). |
 | `--store redb\|changelog` | `redb` | State storage backend. |
-| `--snapshots-dir DIR`, `--state-sync-dir DIR`, `--snapshot-every N` | off | Periodic full or chapter 04 state-sync snapshot production. |
+| `--state-sync-dir DIR`, `--snapshot-every N` | off | Chapter 04 state-sync snapshot production. |
 | `--receipts-mib N` | 256 | Memory budget for cached `eth_getBlockReceipts` answers. |
 | `--max-simulations N` | `runtime.cpus` | Concurrent `eth_call` / `eth_estimateGas` simulations. |
 | `--min-free-gib N` | 10 | Warns at startup when `--data` has less free space (`0` disables). |
@@ -311,6 +325,12 @@ Common flags:
 Validator flags (for `--role validator`): `--validator-key`, `--validator-listen`, `--validator-addr`, `--evm-rpc`, `--tick-ms` (default 50), `--mempool-txs` (default 10,000), `--served-mib` (4096), `--served-roads` (65,536), and `--served-disk-gib` (32).
 
 With `--features pq`, the optional [validator hot key settings](pq-operations.md#choose-the-validators-signing-keys) in `[validator.hot_keys]` map scheme names to local PKCS#8 PEM paths. Public certificates remain in `[pq.hot_certs]` or `[pq].hot_certs_dir`.
+
+State-sync snapshots select multiples of `--snapshot-every` and skip the
+last road of each registered epoch. Check the interval when changing the
+epoch length. For example, if two-road epochs start at road 7, an interval
+of two selects only closing roads and produces no new snapshots while
+that schedule holds.
 
 Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex>`.
 

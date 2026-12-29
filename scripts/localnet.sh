@@ -59,7 +59,7 @@ for i in 0 1 2 3; do
     --genesis genesis.json --data "data$i" \
     --node-key "node$i.pem" --validator-key "validator$i.pem" \
     --validator-listen "127.0.0.1:2700$i" --validator-addr "127.0.0.1:2700$i" \
-    --evm-rpc "http://127.0.0.1:855$i" --rpc "127.0.0.1:855$i" --metrics "127.0.0.1:946$i" > "validator$i.log" 2>&1 &
+    --evm-rpc "ws://127.0.0.1:855$i" --rpc "127.0.0.1:855$i" --metrics "127.0.0.1:946$i" > "validator$i.log" 2>&1 &
   pids+=("$!")
   echo "$!" >> validators.pid
 done

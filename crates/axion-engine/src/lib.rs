@@ -55,6 +55,89 @@ pub use provider::{JournalState, Provider};
 pub use revm::context::{result::InvalidTransaction, Cfg};
 pub use revm::primitives::hardfork::SpecId;
 
+/// Default call gas cap before Osaka is scheduled, matching sei-chain's
+/// `defaultCallGasCap` (`evmrpc`'s `simulation_gas_limit` default).
+pub const DEFAULT_CALL_GAS_CAP: u64 = 10_000_000;
+
+/// Timestamp-gated EVM fork schedule, matching sei-chain's `OsakaTime` and
+/// `SeiAmsterdamTime` activation rules.
+///
+/// Before `osaka_time`, blocks execute under [`SpecId::PRAGUE`]. From
+/// `osaka_time` onward they execute under [`SpecId::OSAKA`], and from
+/// `sei_amsterdam_time` onward under [`SpecId::AMSTERDAM`] (narrowed by
+/// [`Env::cfg`] to Sei's Amsterdam subset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForkSchedule {
+    /// Unix timestamp (seconds) when Osaka activates, or `None` if unscheduled.
+    pub osaka_time: Option<u64>,
+    /// Unix timestamp (seconds) when Sei Amsterdam activates, or `None` if unscheduled.
+    pub sei_amsterdam_time: Option<u64>,
+}
+
+impl ForkSchedule {
+    /// Both Osaka and Sei Amsterdam active from genesis (timestamp 0).
+    pub const AMSTERDAM_AT_GENESIS: Self = Self {
+        osaka_time: Some(0),
+        sei_amsterdam_time: Some(0),
+    };
+
+    /// Osaka active from genesis; Sei Amsterdam unscheduled.
+    pub const OSAKA_AT_GENESIS: Self = Self {
+        osaka_time: Some(0),
+        sei_amsterdam_time: None,
+    };
+
+    /// Neither Osaka nor Sei Amsterdam scheduled (Prague only).
+    pub const PRAGUE: Self = Self {
+        osaka_time: None,
+        sei_amsterdam_time: None,
+    };
+
+    /// Validates fork activation order: Sei Amsterdam requires Osaka at or
+    /// before it.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        match (self.osaka_time, self.sei_amsterdam_time) {
+            (None, Some(_)) => Err("sei_amsterdam_time requires osaka_time"),
+            (Some(osaka), Some(amsterdam)) if amsterdam < osaka => {
+                Err("sei_amsterdam_time must not precede osaka_time")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Resolves the active EVM fork at block `timestamp` (Unix seconds).
+    #[inline]
+    pub const fn spec_at(&self, timestamp: u64) -> SpecId {
+        if let Some(t) = self.sei_amsterdam_time {
+            if timestamp >= t {
+                return SpecId::AMSTERDAM;
+            }
+        }
+        if let Some(t) = self.osaka_time {
+            if timestamp >= t {
+                return SpecId::OSAKA;
+            }
+        }
+        SpecId::PRAGUE
+    }
+
+    /// Gas cap for `eth_call` and `eth_estimateGas`: the EIP-7825 transaction
+    /// gas cap once Osaka is scheduled, and [`DEFAULT_CALL_GAS_CAP`] before.
+    pub fn call_gas_cap(&self) -> u64 {
+        if self.osaka_time.is_some() {
+            tx_gas_cap(SpecId::OSAKA)
+        } else {
+            DEFAULT_CALL_GAS_CAP
+        }
+    }
+}
+
+impl Default for ForkSchedule {
+    fn default() -> Self {
+        Self::AMSTERDAM_AT_GENESIS
+    }
+}
+
 /// The EIP-2935 history storage contract every chain holds from its initial
 /// height.
 pub const HISTORY_STORAGE_ADDRESS: Address = address!("0x0000F90827F1C53a10cb7A02335B175320002935");
@@ -1028,5 +1111,57 @@ mod tests {
             let used = result.is_success().then(|| result.tx_gas_used());
             assert_eq!(used, gas, "code {code}");
         }
+    }
+
+    #[test]
+    fn fork_schedule_selects_spec_from_timestamp_and_validates_ordering() {
+        assert_eq!(
+            ForkSchedule::AMSTERDAM_AT_GENESIS.spec_at(0),
+            SpecId::AMSTERDAM
+        );
+        assert_eq!(ForkSchedule::OSAKA_AT_GENESIS.spec_at(0), SpecId::OSAKA);
+        assert_eq!(ForkSchedule::PRAGUE.spec_at(u64::MAX), SpecId::PRAGUE);
+
+        let staged = ForkSchedule {
+            osaka_time: Some(1_000),
+            sei_amsterdam_time: Some(2_000),
+        };
+        assert_eq!(staged.validate(), Ok(()));
+        assert_eq!(staged.spec_at(0), SpecId::PRAGUE);
+        assert_eq!(staged.spec_at(999), SpecId::PRAGUE);
+        assert_eq!(staged.spec_at(1_000), SpecId::OSAKA);
+        assert_eq!(staged.spec_at(1_999), SpecId::OSAKA);
+        assert_eq!(staged.spec_at(2_000), SpecId::AMSTERDAM);
+
+        // Simultaneous activation matches sei-chain's default ChainConfig where
+        // OsakaTime == SeiAmsterdamTime.
+        let simultaneous = ForkSchedule {
+            osaka_time: Some(1_500),
+            sei_amsterdam_time: Some(1_500),
+        };
+        assert_eq!(simultaneous.validate(), Ok(()));
+        assert_eq!(simultaneous.spec_at(1_499), SpecId::PRAGUE);
+        assert_eq!(simultaneous.spec_at(1_500), SpecId::AMSTERDAM);
+
+        assert!(ForkSchedule {
+            osaka_time: None,
+            sei_amsterdam_time: Some(1_000),
+        }
+        .validate()
+        .is_err());
+        assert!(ForkSchedule {
+            osaka_time: Some(2_000),
+            sei_amsterdam_time: Some(1_000),
+        }
+        .validate()
+        .is_err());
+
+        // RPC call gas cap matches sei-chain's config.OsakaTime != nil check.
+        assert_eq!(ForkSchedule::PRAGUE.call_gas_cap(), DEFAULT_CALL_GAS_CAP);
+        assert_eq!(staged.call_gas_cap(), tx_gas_cap(SpecId::OSAKA));
+        assert_eq!(
+            ForkSchedule::AMSTERDAM_AT_GENESIS.call_gas_cap(),
+            tx_gas_cap(SpecId::OSAKA)
+        );
     }
 }

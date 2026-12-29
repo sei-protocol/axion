@@ -889,11 +889,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-bud"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "axion-conformance"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "axion-blockstm",
+ "axion-bud",
  "axion-crypto",
  "axion-engine",
  "axion-executor",
@@ -902,8 +914,10 @@ dependencies = [
  "axion-lthash",
  "axion-ordering",
  "axion-p2p",
+ "axion-pipeline",
  "axion-pq",
  "axion-pq-auth",
+ "axion-sedna",
  "axion-state-layout",
  "axion-state-sync",
  "axion-types",
@@ -997,6 +1011,7 @@ dependencies = [
  "axion-engine",
  "axion-executor",
  "axion-giga",
+ "axion-gov",
  "axion-lthash",
  "axion-node",
  "axion-p2p",
@@ -1008,6 +1023,7 @@ dependencies = [
  "axion-state-sync",
  "axion-storage",
  "axion-validator",
+ "axion-wal",
  "base64",
  "clap",
  "clap_complete",
@@ -1035,6 +1051,7 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "axion-blockstm",
+ "axion-bud",
  "axion-crypto",
  "axion-engine",
  "axion-executor",
@@ -1188,8 +1205,14 @@ dependencies = [
  "axion-validator",
  "axion-wal",
  "blake3",
+ "bytes",
  "ed25519-dalek",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "jsonrpsee",
  "k256 0.13.4",
  "pprof",
@@ -1197,13 +1220,13 @@ dependencies = [
  "rayon",
  "redb",
  "rustix",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
- "tar",
  "tempfile",
  "tokio",
  "tracing",
- "zstd",
 ]
 
 [[package]]
@@ -1277,6 +1300,7 @@ name = "axion-rpc"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "axion-bud",
  "axion-engine",
  "axion-evm-tx",
  "axion-flat-state",
@@ -1301,6 +1325,25 @@ dependencies = [
  "ed25519-dalek",
  "rayon",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "axion-sednaload"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "axion-sedna",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "jsonrpsee",
+ "k256 0.13.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]
@@ -1341,6 +1384,7 @@ name = "axion-storage"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "axion-bud",
  "axion-engine",
  "axion-flat-state",
  "axion-giga",
@@ -1357,6 +1401,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]
@@ -2663,16 +2708,6 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
-
-[[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
 
 [[package]]
 name = "find-msvc-tools"
@@ -6026,17 +6061,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
-name = "tar"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22692a6476a21fa75fdfc11d452fda482af402c008cdbaf3476414e122040973"
-dependencies = [
- "filetime",
- "libc",
- "xattr",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6982,16 +7006,6 @@ dependencies = [
  "getrandom 0.4.3",
  "rand_core 0.10.1",
  "zeroize",
-]
-
-[[package]]
-name = "xattr"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
-dependencies = [
- "libc",
- "rustix",
 ]
 
 [[package]]

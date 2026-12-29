@@ -324,7 +324,7 @@ fn classical_state_rejects_registry_parameters_without_allowed_schemes() {
     {
         let chain = ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: None,
         };
         let mut state = state;
@@ -354,7 +354,7 @@ fn classical_state_ignores_reserved_registration_height() {
     {
         let chain = ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: None,
         };
         let mut state = state;
@@ -409,7 +409,7 @@ fn genesis_setup_enables_pq_before_authorizing_the_first_block() {
     );
     let chain = ChainSpec {
         chain_id: 713_715,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: None,
     };
     let genesis = Genesis(registry, sender);
@@ -458,7 +458,7 @@ fn admits_what_a_block_may_hold() {
     let (raw, _) = signed_transfer();
     let chain = |chain_id| ChainSpec {
         chain_id,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let cap = U256::from(axion_evm_tx::decode(&raw).unwrap().max_fee_per_gas());
@@ -483,7 +483,7 @@ fn decodes_a_known_sender_without_recovering_it() {
     let hash = keccak256(&raw).0;
     let chain = ChainSpec {
         chain_id: 713_715,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let txs = [raw];
@@ -620,7 +620,7 @@ fn eip7702_zero_authorization_clears_delegation_code() {
         &block(vec![raw]),
         &ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         },
     )
@@ -651,7 +651,7 @@ fn empty_block_succeeds_without_mutating_state() {
         &block(Vec::new()),
         &ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         },
     )
@@ -736,7 +736,7 @@ fn transfer_with_wide_base_fee_matches_giga() {
         &block,
         &ChainSpec {
             chain_id: 713_700,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: None,
         },
     )
@@ -784,7 +784,7 @@ fn empty_block_accepts_wide_base_fee() {
         &[],
         &ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: None,
         },
     );
@@ -793,7 +793,7 @@ fn empty_block_accepts_wide_base_fee() {
 
 const CHAIN: ChainSpec = ChainSpec {
     chain_id: 713_715,
-    spec: SpecId::AMSTERDAM,
+    forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
     h_batch: None,
 };
 
@@ -1236,7 +1236,7 @@ fn wide_fees_and_balances_execute_identically_across_all_engines() {
     let wide_decoded = decode(&wide).unwrap();
     let base_above = (U256::ONE << 128) + U256::ONE;
     let env_above = Env {
-        spec: CHAIN.spec,
+        spec: CHAIN.spec_at(1),
         number: 1,
         timestamp: 1,
         time_nanos: 1_000_000_000,
@@ -1316,7 +1316,7 @@ fn a_rejected_transaction_has_no_receipt() {
     let (raw, sender) = signed_transfer();
     let chain = ChainSpec {
         chain_id: 713_715,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     // Stale, then with too low a balance.
@@ -1342,7 +1342,7 @@ fn a_stale_transaction_over_the_block_gas_is_refused_for_gas() {
     block.context.gas_limit = 20_999;
     let chain = ChainSpec {
         chain_id: 713_715,
-        spec: SpecId::PRAGUE,
+        forks: ForkSchedule::PRAGUE,
         h_batch: Some(0),
     };
     let output = execute_block(&mut state, &block, &chain).expect("rejection");
@@ -1358,7 +1358,7 @@ fn receipt_indices_skip_rejections_but_input_positions_do_not() {
         FlatState::with_account(0, sender, U256::from(1_000_000u64), 0, Vec::new(), []).unwrap();
     let chain = ChainSpec {
         chain_id: 713_715,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let output = execute_block(
@@ -1388,7 +1388,7 @@ fn replayed_transaction_is_rejected_without_gas() {
         &block,
         &ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         },
     )
@@ -1447,7 +1447,7 @@ fn failed_creation_reports_its_contract_address() {
         &block(vec![raw]),
         &ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         },
     )
@@ -1472,7 +1472,7 @@ fn accounts_without_state_read_as_funded() {
         &block(vec![raw]),
         &ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         },
     )
@@ -1500,7 +1500,7 @@ fn executing_from_the_same_pre_state_is_deterministic() {
     let block = block(vec![raw]);
     let chain = ChainSpec {
         chain_id: 713_715,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let mut first_state = initial.clone();
@@ -1510,4 +1510,109 @@ fn executing_from_the_same_pre_state_is_deterministic() {
     assert_eq!(first, second);
     assert_eq!(first_state.entries(), second_state.entries());
     assert_eq!(first_state.checksum(), second_state.checksum());
+}
+
+#[test]
+fn fork_schedule_gates_osaka_and_sei_amsterdam_by_block_timestamp() {
+    let key = SigningKey::from_slice(&[0x55; 32]).expect("key");
+    let point = key.verifying_key().to_encoded_point(false);
+    let sender: [u8; 20] = keccak256(&point.as_bytes()[1..])[12..].try_into().unwrap();
+    let clz_addr = [0xf1; 20];
+    let dupn_addr = [0xf2; 20];
+    // PUSH1 1, CLZ (0x1e), PUSH1 0, SSTORE, STOP
+    let clz_code = vec![0x60, 0x01, 0x1e, 0x60, 0x00, 0x55, 0x00];
+    // EIP-8024 DUPN 0x80 duplicates the 17th stack item (0x2a) into slot 0.
+    let mut dupn_code = vec![0x60, 0x2a];
+    for _ in 0..16 {
+        dupn_code.extend_from_slice(&[0x60, 0x01]);
+    }
+    dupn_code.extend_from_slice(&[0xe6, 0x80, 0x60, 0x00, 0x55, 0x00]);
+
+    let sign = |nonce: u64, gas_limit: u64, to: [u8; 20]| {
+        let tx = TxEip1559 {
+            chain_id: 713_715,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(to.into()),
+            ..Default::default()
+        };
+        let (sig, recid) = key
+            .sign_prehash_recoverable(tx.signature_hash().as_slice())
+            .unwrap();
+        let signature = Signature::from_bytes_and_parity(&sig.to_bytes(), recid.is_y_odd());
+        let mut raw = Vec::new();
+        TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    };
+
+    let mut pre = FlatState::new();
+    let mut writes = vec![
+        flat::Write {
+            key: balance_key(&sender).to_vec(),
+            value: Some(U256::from(10u64.pow(18)).to_be_bytes::<32>().to_vec()),
+        },
+        flat::Write {
+            key: code_key(&clz_addr).to_vec(),
+            value: Some(clz_code.clone()),
+        },
+        flat::Write {
+            key: code_hash_key(&clz_addr).to_vec(),
+            value: Some(keccak256(&clz_code).to_vec()),
+        },
+        flat::Write {
+            key: code_key(&dupn_addr).to_vec(),
+            value: Some(dupn_code.clone()),
+        },
+        flat::Write {
+            key: code_hash_key(&dupn_addr).to_vec(),
+            value: Some(keccak256(&dupn_code).to_vec()),
+        },
+    ];
+    writes.push(flat::Write {
+        key: nonce_key(&clz_addr).to_vec(),
+        value: Some(1u64.to_be_bytes().to_vec()),
+    });
+    writes.push(flat::Write {
+        key: nonce_key(&dupn_addr).to_vec(),
+        value: Some(1u64.to_be_bytes().to_vec()),
+    });
+    pre.apply(0, &writes).unwrap();
+
+    let chain = ChainSpec {
+        chain_id: 713_715,
+        forks: ForkSchedule {
+            osaka_time: Some(1_000),
+            sei_amsterdam_time: Some(2_000),
+        },
+        h_batch: None,
+    };
+
+    for (timestamp, clz_ok, dupn_ok, high_gas_ok) in [
+        (999, false, false, true),
+        (1_000, true, false, false),
+        (2_000, true, true, false),
+    ] {
+        let mut op_state = pre.clone();
+        let mut op_block = block(vec![
+            sign(0, 100_000, clz_addr),
+            sign(1, 100_000, dupn_addr),
+        ]);
+        op_block.context.timestamp = timestamp;
+        let out = execute_block(&mut op_state, &op_block, &chain).unwrap();
+        assert_eq!(out.receipts.len(), 2, "ts={timestamp}");
+        assert_eq!(out.receipts[0].status, clz_ok, "clz ts={timestamp}");
+        assert_eq!(out.receipts[1].status, dupn_ok, "dupn ts={timestamp}");
+
+        let mut cap_state = pre.clone();
+        let mut cap_block = block(vec![sign(0, 20_000_000, [0xa9; 20])]);
+        cap_block.context.timestamp = timestamp;
+        let cap_out = execute_block(&mut cap_state, &cap_block, &chain).unwrap();
+        assert_eq!(
+            cap_out.receipts.len(),
+            usize::from(high_gas_ok),
+            "gas cap ts={timestamp}"
+        );
+    }
 }

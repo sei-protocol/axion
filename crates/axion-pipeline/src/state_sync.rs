@@ -22,11 +22,10 @@ use std::thread;
 
 use axion_giga::apphash::AppHashData;
 use axion_p2p::autobahn::{AppQc, Block, FullCommitQc, StateSyncProof};
-use axion_state_sync::rows::DATABASES;
 use axion_state_sync::{
     certify, chunk_jobs, decode_chunk, decode_manifest, encode_chunk, encode_manifest, object_id,
     row_at, verify_anchor, verify_chunk, verify_manifest_header, ChunkJob, ChunkTally, Manifest,
-    ObjectId, Params, SnapshotWriter, TrustAnchor, VerifiedProof,
+    ObjectId, Params, SealedChunk, SnapshotWriter, TrustAnchor, VerifiedProof,
 };
 use axion_wal::log::create_dir;
 use prost::Message;
@@ -35,7 +34,7 @@ use rayon::prelude::*;
 use axion_storage::import::{database_of, open_with, Checker};
 use axion_storage::{crash, Backend, Result, Retention, State, Store};
 
-use crate::snapshot::MAX_PROOF as MAX_PROOF_BYTES;
+const MAX_PROOF_BYTES: u64 = (16 + 30) << 20;
 
 const MANIFEST_ID_FILE: &str = "manifest.id";
 const MAX_MANIFEST_ID_BYTES: u64 = 256;
@@ -158,14 +157,13 @@ fn write_object_if_absent(
     write_atomic(&path, &wire()?)
 }
 
-/// Writes the chunks of `batch` in parallel, skipping those already stored.
-fn write_chunks(objects_root: &Path, batch: &mut Vec<Vec<u8>>) -> Result<()> {
+/// Writes the sealed chunks of `batch` in parallel, skipping those already stored.
+fn write_chunks(objects_root: &Path, batch: Vec<SealedChunk>) -> Result<()> {
     batch.par_iter().try_for_each(|chunk| {
-        write_object_if_absent(objects_root, &object_id(chunk), || {
-            Ok(encode_chunk(chunk, ZSTD_LEVEL)?)
+        write_object_if_absent(objects_root, &chunk.id, || {
+            Ok(encode_chunk(&chunk.bytes, ZSTD_LEVEL)?)
         })
     })?;
-    batch.clear();
     Ok(())
 }
 
@@ -201,28 +199,27 @@ pub fn export_snapshot(
     }
     create_dir(objects_root)?;
 
-    // `each` yields rows in key order, which interleaves the databases, so
-    // one pass per database feeds the writer in manifest order.
+    // `each` yields rows in key order, which interleaves the databases;
+    // SnapshotWriter keeps one cutter per database so a single scan suffices.
     let expected_state_hash = app_data.state_hash;
     let mut writer = SnapshotWriter::new(*params);
     let (mut batch, most) = (Vec::new(), batch_len());
-    for db in DATABASES {
-        rows.each(&mut |key, (_, value)| {
-            let Some(row_db) = axion_state_sync::database_of(key) else {
-                return Err(format!("snapshot row under forbidden key {key:?}").into());
-            };
-            if row_db == db {
-                batch.extend(writer.push(key, value)?);
-                if batch.len() >= most {
-                    write_chunks(objects_root, &mut batch)?;
-                }
+    rows.each(&mut |key, (_, value)| {
+        if let Some(raw) = writer.push(key, value)? {
+            batch.push(raw);
+            if batch.len() >= most {
+                let sealed = writer.seal_batch(std::mem::take(&mut batch))?;
+                write_chunks(objects_root, sealed)?;
             }
-            Ok(())
-        })?;
+        }
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        let sealed = writer.seal_batch(batch)?;
+        write_chunks(objects_root, sealed)?;
     }
     let (last, built) = writer.finish(app_data)?;
-    batch.extend(last);
-    write_chunks(objects_root, &mut batch)?;
+    write_chunks(objects_root, last)?;
     if expected_state_hash != [0u8; 32] && built.state_hash != expected_state_hash {
         return Err(format!(
             "exported state hash {} != expected {}",
@@ -365,7 +362,7 @@ fn certify_directory(
 
     // Validate proof (under epoch-registry anchor) and manifest M1..M5
     // before decoding any chunk objects from disk.
-    let (certified_app_hash, proved) = certify(anchor, &proof, road)?;
+    let (certified_app_hash, proved) = certify(anchor, &proof, chain_id, road)?;
     let (manifest, app_data) = verify_manifest_header(
         &manifest_bytes,
         manifest_id,
@@ -400,10 +397,12 @@ fn stage_snapshot(
         proved,
     } = snapshot;
     let road = app_data.height;
-    // Verify and import chunks in bounded batches before promoting the store.
-    let jobs = chunk_jobs(&manifest);
+    // Order chunks by first_key to improve B-tree append locality across DB
+    // sections (Misc keys can still span EVM prefixes, so order is approximate).
+    let mut jobs = chunk_jobs(&manifest);
+    jobs.sort_by(|a, b| a.chunk_ref.first_key.cmp(&b.chunk_ref.first_key));
     let (mut tally, mut checker) = (ChunkTally::default(), Checker::new(road));
-    store.import(&mut ChunkRows {
+    let mut rows = ChunkRows {
         objects_root: &objects_root,
         jobs: jobs.iter(),
         params,
@@ -412,13 +411,15 @@ fn stage_snapshot(
         offset: 0,
         tally: &mut tally,
         checker: &mut checker,
-    })?;
+    };
+    store.import(&mut rows)?;
+    if rows.jobs.len() != 0 || rows.batch.len() != 0 || rows.offset != rows.chunk.len() {
+        return Err("store did not consume all verified snapshot rows".into());
+    }
     crash::point("rows");
     let snapshot = tally.finish(manifest, app_data, certified_app_hash)?;
     let verified = verify_anchor(anchor, &proof, proved, snapshot, road)?;
-    if checker.lattice.checksum() != verified.snapshot.app_data.state_hash {
-        return Err("imported state hash does not match verified snapshot".into());
-    }
+    checker.lattice = verified.snapshot.lattice;
     checker.start(
         store,
         verified.proof.app_hash,
@@ -489,7 +490,10 @@ impl Iterator for ChunkRows<'_> {
         let Some(db) = database_of(row.key) else {
             return Some(Err("row key of no database".into()));
         };
-        Some(self.checker.row(db, row.key.to_vec(), row.value.to_vec()))
+        Some(
+            self.checker
+                .check_row(db, row.key.to_vec(), row.value.to_vec()),
+        )
     }
 }
 
@@ -498,7 +502,7 @@ impl Iterator for ChunkRows<'_> {
 pub struct Producer {
     root: PathBuf,
     every: u64,
-    epochs: (u64, u64),
+    epochs: crate::epochs::Registry,
     pending: BTreeMap<u64, Pending>,
     writing: Option<thread::JoinHandle<()>>,
 }
@@ -511,12 +515,8 @@ struct Pending {
 }
 
 impl Producer {
-    pub fn new(root: PathBuf, every: u64, epochs: (u64, u64)) -> Result<Self> {
-        // Every multiple of an `every` that the epoch length divides falls on
-        // the same offset in its epoch; when that is the closing road, none
-        // is wanted.
-        let (first, length) = epochs;
-        if every.is_multiple_of(length) && first % length == 1 % length {
+    pub fn new(root: PathBuf, every: u64, epochs: crate::epochs::Registry) -> Result<Self> {
+        if epochs.only_closing_roads(every) {
             return Err(format!(
                 "every multiple of {every} roads closes an epoch, so no snapshot would be written"
             )
@@ -544,22 +544,20 @@ impl Producer {
     }
 
     pub fn wants(&self, road: u64) -> bool {
-        road.is_multiple_of(self.every)
-            && road
-                .checked_sub(self.epochs.0)
-                .is_some_and(|r| !(r + 1).is_multiple_of(self.epochs.1))
+        self.epochs.wants_snapshot(road, self.every)
     }
 
     pub fn executed(&mut self, road: u64, app_data: AppHashData) {
         if self.wants(road) {
-            self.pending.entry(road).or_default().app_data = Some(app_data);
+            let entry = self.pending.entry(road).or_default();
+            entry.proof.app_hash_data = Some(app_data.encode().to_vec());
+            entry.app_data = Some(app_data);
         }
     }
 
-    pub fn verified(&mut self, road: u64, qc: FullCommitQc, blocks: Vec<Block>) {
+    pub fn verified(&mut self, road: u64, qc: FullCommitQc, _blocks: Vec<Block>) {
         if self.wants(road) {
-            let proof = &mut self.pending.entry(road).or_default().proof;
-            (proof.commit_qc, proof.lane_blocks) = (Some(qc), blocks);
+            self.pending.entry(road).or_default().proof.commit_qc_v2 = qc.qc;
         }
     }
 
@@ -580,7 +578,8 @@ impl Producer {
         self.pending.retain(|&road, p| {
             let kept = road > checked
                 || (p.app_data.is_some()
-                    && p.proof.commit_qc.is_some()
+                    && p.proof.app_hash_data.is_some()
+                    && p.proof.commit_qc_v2.is_some()
                     && p.proof.app_qc.is_some());
             if !kept {
                 tracing::warn!(
@@ -744,8 +743,26 @@ mod tests {
     use axion_giga::cursor::cursor_value;
     use axion_giga::epochs::Epoch;
     use axion_lthash::LtHash;
+    use axion_p2p::verify::{Committee, Member};
     use axion_state_layout::flat::Database;
     use axion_state_sync::{AnchorSource, MAX_ANCHOR_AGE};
+
+    fn registry(first_road: u64, length: u64) -> crate::epochs::Registry {
+        let genesis = axion_p2p::follow::Genesis {
+            first_road,
+            length,
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: [1; 32],
+                    weight: 1,
+                    joined: 0,
+                }],
+            )
+            .unwrap(),
+        };
+        crate::epochs::Registry::open(genesis, None).unwrap()
+    }
 
     struct MemRows(Vec<(Vec<u8>, Row)>);
 
@@ -800,8 +817,8 @@ mod tests {
 
     fn signed_fixture(dir: &Path) -> (PathBuf, AppHashData, StateSyncProof, Vec<Epoch>, u64, u64) {
         use axion_p2p::autobahn::{
-            msg_hash, AppProposal, CommitVote, FullCommitQc, MsgKind, PublicKey, RoadBlockHeader,
-            Signature, Timestamp,
+            msg_hash, AppProposal, CommitVote, MsgKind, PublicKey, RoadBlockHeader, Signature,
+            Timestamp,
         };
 
         let seed = [7u8; 32];
@@ -811,6 +828,7 @@ mod tests {
         let gas_limit = 10_000_000u64;
 
         let header = RoadBlockHeader {
+            chain_id: Some(1328),
             index: Some(road),
             epoch_index: Some(0),
             timestamp: Some(Timestamp {
@@ -823,6 +841,7 @@ mod tests {
         let header_hash = axion_p2p::autobahn::hash(&header);
 
         let ep_params = axion_giga::epochs::EpochParams {
+            chain_id: 1328,
             first_road: 1,
             params: Default::default(),
             weights: vec![(pk, 1)],
@@ -876,6 +895,7 @@ mod tests {
         )
         .to_vec();
         let app_vote = AppProposal {
+            chain_id: Some(1328),
             road_index: Some(road),
             epoch_index: Some(0),
             app_hash: Some(app_hash.to_vec()),
@@ -891,22 +911,19 @@ mod tests {
             ed25519: Some(pk.to_vec()),
         });
         let proof = StateSyncProof {
-            commit_qc: Some(FullCommitQc {
-                qc: Some(axion_p2p::autobahn::CommitQc {
-                    vote: Some(commit_vote),
-                    sigs: vec![Signature {
-                        key: pub_key.clone(),
-                        sig: Some(commit_sig),
-                    }],
-                }),
-                headers: Vec::new(),
-            }),
-            lane_blocks: Vec::new(),
             app_qc: Some(AppQc {
                 vote: Some(app_vote),
                 sigs: vec![Signature {
-                    key: pub_key,
+                    key: pub_key.clone(),
                     sig: Some(app_sig),
+                }],
+            }),
+            app_hash_data: Some(app_data.encode().to_vec()),
+            commit_qc_v2: Some(axion_p2p::autobahn::CommitQc {
+                vote: Some(commit_vote),
+                sigs: vec![Signature {
+                    key: pub_key,
+                    sig: Some(commit_sig),
                 }],
             }),
         };
@@ -1058,6 +1075,7 @@ mod tests {
             u64::MAX,
             chain_id,
             axion_storage::import::ChainParams {
+                chain_id: 1328,
                 first_road: 1,
                 params: changed,
                 gas_limit,
@@ -1116,11 +1134,11 @@ mod tests {
     fn producer_refuses_an_interval_that_only_hits_closing_roads() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        assert!(Producer::new(root.clone(), 10, (1, 10)).is_err());
-        assert!(Producer::new(root.clone(), 20, (11, 10)).is_err());
-        assert!(Producer::new(root.clone(), 1, (5, 1)).is_err());
-        assert!(Producer::new(root.clone(), 5, (1, 10)).is_ok());
-        assert!(Producer::new(root, 10, (0, 10)).is_ok());
+        assert!(Producer::new(root.clone(), 10, registry(1, 10)).is_err());
+        assert!(Producer::new(root.clone(), 20, registry(11, 10)).is_err());
+        assert!(Producer::new(root.clone(), 1, registry(5, 1)).is_err());
+        assert!(Producer::new(root.clone(), 5, registry(1, 10)).is_ok());
+        assert!(Producer::new(root, 10, registry(0, 10)).is_ok());
     }
 
     #[test]
@@ -1153,7 +1171,7 @@ mod tests {
         let (snap_dir, app_data, proof, epochs, chain_id, gas_limit) = signed_fixture(tmp.path());
         // Reuse the fixture rows by reading them back from the exported snapshot.
         let root = tmp.path().join("periodic");
-        let mut producer = Producer::new(root.clone(), 50, (1, 108_000)).unwrap();
+        let mut producer = Producer::new(root.clone(), 50, registry(1, 108_000)).unwrap();
         assert!(producer.wants(150));
         assert!(!producer.wants(151));
         assert!(!producer.wants(108_000));
@@ -1182,7 +1200,14 @@ mod tests {
         let rows: Arc<dyn axion_executor::Rows> = state.base().unwrap().clone();
 
         producer.executed(150, app_data);
-        producer.verified(150, proof.commit_qc.unwrap(), proof.lane_blocks);
+        producer.verified(
+            150,
+            FullCommitQc {
+                qc: proof.commit_qc_v2,
+                headers: Vec::new(),
+            },
+            Vec::new(),
+        );
         producer.signed(150, proof.app_qc.as_ref().unwrap());
         producer.saved(150, &rows);
         producer.poll(150);
@@ -1211,5 +1236,235 @@ mod tests {
         .unwrap();
         assert!(fresh);
         assert_eq!(restored.load().unwrap().unwrap().0, 151);
+    }
+
+    #[test]
+    fn export_scans_once_and_restore_preserves_lthash_across_all_databases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRows {
+            inner: MemRows,
+            scans: AtomicUsize,
+        }
+        impl axion_executor::Rows for CountingRows {
+            fn get(
+                &self,
+                key: &[u8],
+            ) -> std::result::Result<Option<Row>, axion_engine::StateReadError> {
+                self.inner.get(key)
+            }
+
+            fn prefixed(
+                &self,
+                prefix: &[u8],
+            ) -> std::result::Result<Vec<(Vec<u8>, Row)>, axion_engine::StateReadError>
+            {
+                self.inner.prefixed(prefix)
+            }
+
+            fn each(
+                &self,
+                visit: &mut dyn FnMut(
+                    &[u8],
+                    &Row,
+                ) -> std::result::Result<
+                    (),
+                    Box<dyn std::error::Error + Send + Sync>,
+                >,
+            ) -> std::result::Result<(), VisitError> {
+                self.scans.fetch_add(1, Ordering::Relaxed);
+                self.inner.each(visit)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (snap_dir, mut app_data, mut proof, _epochs, chain_id, gas_limit) =
+            signed_fixture(tmp.path());
+        // Read cursor + epoch_registry rows from the fixture and add Account, Code, Storage rows
+        // in global key order (interleaving Misc, Storage, Code, Account, Misc).
+        let keep = Retention {
+            roads: 0,
+            prune: false,
+        };
+        let seed_dir = tmp.path().join("seed");
+        fs::create_dir_all(&seed_dir).unwrap();
+        let (seed_store, _) = open_dir(
+            Backend::Redb,
+            &seed_dir,
+            keep,
+            &snap_dir,
+            &TrustAnchor::AppHash(app_data.hash()),
+            0,
+            chain_id,
+            axion_storage::import::tests::chain(gas_limit),
+            b"committee",
+            &Params::PROTOCOL,
+        )
+        .unwrap();
+        let (_, _, _, _, seed_state) = seed_store.load().unwrap().unwrap();
+        let mut all_rows: Vec<(Vec<u8>, Row)> = Vec::new();
+        seed_state
+            .base()
+            .unwrap()
+            .each(&mut |k, r| {
+                all_rows.push((k.to_vec(), r.clone()));
+                Ok(())
+            })
+            .unwrap();
+
+        let road = app_data.height;
+        let mut stor_k = b"evm/\x03".to_vec();
+        stor_k.extend_from_slice(&[1u8; 52]);
+        let mut code_k = b"evm/\x07".to_vec();
+        code_k.extend_from_slice(&[2u8; 20]);
+        let mut acct_k = b"evm/\x0a".to_vec();
+        acct_k.extend_from_slice(&[3u8; 20]);
+        all_rows.push((
+            stor_k.clone(),
+            flat_row(Database::Storage, road, &[0x22; 32]),
+        ));
+        all_rows.push((code_k.clone(), flat_row(Database::Code, road, &[0x60; 16])));
+        all_rows.push((
+            acct_k.clone(),
+            flat_row(Database::Account, road, &[0x11; 40]),
+        ));
+        all_rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut acc = LtHash::new();
+        for (k, (_, v)) in &all_rows {
+            acc.update(k, None, Some(v));
+        }
+        app_data.state_hash = acc.checksum();
+        let seed = [7u8; 32];
+        let app_vote = axion_p2p::autobahn::AppProposal {
+            chain_id: Some(app_data.chain_id),
+            road_index: Some(road),
+            epoch_index: Some(0),
+            app_hash: Some(app_data.hash().to_vec()),
+        };
+        let app_sig = axion_p2p::ed25519::sign(
+            &seed,
+            Some(axion_p2p::verify::TAG),
+            &axion_p2p::autobahn::msg_hash(axion_p2p::autobahn::MsgKind::AppVote, &app_vote),
+        )
+        .to_vec();
+        let qc = proof.app_qc.as_mut().unwrap();
+        qc.vote = Some(app_vote);
+        qc.sigs[0].sig = Some(app_sig);
+        proof.app_hash_data = Some(app_data.encode().to_vec());
+
+        let counting = CountingRows {
+            inner: MemRows(all_rows),
+            scans: AtomicUsize::new(0),
+        };
+        let out_dir = tmp.path().join("multi-snap");
+        let id = export_snapshot(
+            &out_dir.join(OBJECTS_DIR),
+            &out_dir,
+            app_data,
+            &proof,
+            &counting,
+            &Params::PROTOCOL,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            counting.scans.load(Ordering::Relaxed),
+            1,
+            "export must scan state in a single pass"
+        );
+        let (inspected_id, manifest, _) = inspect_dir(&out_dir).unwrap();
+        assert_eq!(inspected_id, id);
+        for s in &manifest.sections {
+            assert_eq!(s.len(), 1);
+        }
+
+        let restored_dir = tmp.path().join("multi-restored");
+        fs::create_dir_all(&restored_dir).unwrap();
+        let (restored, fresh) = open_dir(
+            Backend::Redb,
+            &restored_dir,
+            keep,
+            &out_dir,
+            &TrustAnchor::AppHash(app_data.hash()),
+            0,
+            chain_id,
+            axion_storage::import::tests::chain(gas_limit),
+            b"committee",
+            &Params::PROTOCOL,
+        )
+        .unwrap();
+        assert!(fresh);
+        let (_, _, _, _, state) = restored.load().unwrap().unwrap();
+        assert_eq!(state.checksum(), app_data.state_hash);
+        for k in [&stor_k, &code_k, &acct_k] {
+            assert!(state.row(k).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn resumes_after_a_crash_at_any_step_of_a_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (snap_dir, app_data, _proof, _epochs, chain_id, gas_limit) = signed_fixture(tmp.path());
+        let keep = Retention::ALL;
+        let app_hash = app_data.hash();
+        let want_checksum = app_data.state_hash;
+        let road = app_data.height;
+
+        let steps: [(Backend, &[&str]); 2] = [
+            (
+                Backend::Redb,
+                &["rows", "built", "history", "moved", "imported"],
+            ),
+            (
+                Backend::Changelog,
+                &["rows", "built", "removed", "moved", "imported"],
+            ),
+        ];
+        let anchor = TrustAnchor::AppHash(app_hash);
+        let restore = |backend: Backend, dir: &Path| {
+            open_dir(
+                backend,
+                dir,
+                keep,
+                &snap_dir,
+                &anchor,
+                0,
+                chain_id,
+                axion_storage::import::tests::chain(gas_limit),
+                b"committee",
+                &Params::PROTOCOL,
+            )
+        };
+        for (backend, steps) in steps {
+            for &step in steps {
+                let dir = tmp.path().join(format!("crash-{backend:?}-{step}"));
+                fs::create_dir_all(&dir).unwrap();
+                crash::AT.set(Some(step));
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = restore(backend, &dir);
+                }));
+                crash::AT.set(None);
+                assert!(crashed.is_err(), "{backend:?} {step}: no crash");
+                let finished = matches!(step, "moved" | "imported");
+                let resumed = axion_storage::import::open(
+                    backend,
+                    &dir,
+                    keep,
+                    None,
+                    axion_storage::import::tests::chain(gas_limit),
+                    b"committee",
+                );
+                assert_eq!(resumed.is_ok(), finished, "{backend:?} {step}");
+                drop(resumed);
+                for _ in 0..2 {
+                    let (store, _) = restore(backend, &dir).unwrap();
+                    let (next, checked, tip, _, state) = store.load().unwrap().unwrap();
+                    assert_eq!((next, checked, tip.app_hash), (road + 1, road, app_hash));
+                    assert_eq!(state.checksum(), want_checksum, "{backend:?} {step}");
+                }
+                assert!(!backend.importing(&dir), "{backend:?} {step}");
+            }
+        }
     }
 }

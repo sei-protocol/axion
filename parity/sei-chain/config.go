@@ -194,7 +194,21 @@ func newGovRegistry(fc *autobahnFile, params gov.Params, startingID uint64, elec
 		}
 		rewards = utils.Some(g)
 	}
-	return evmonlyapp.NewGovRegistry(params, startingID, electorate, upgrades, genesis, rewards, nil), nil
+	def := atypes.DefaultEpochParams()
+	epochParams, err := atypes.EpochParamsBuilder{
+		EpochLength:   def.EpochLength(),
+		ViewTimeout:   def.ViewTimeout(),
+		RoadInterval:  def.RoadInterval(),
+		LaneRangeCap:  def.LaneRangeCap(),
+		LaneBufferCap: def.LaneBufferCap(),
+		MaxGas:        30_000_000,
+		MaxGasWanted:  def.MaxGasWanted(),
+		MaxTxs:        def.MaxTxs(),
+	}.Build()
+	if err != nil {
+		return nil, err
+	}
+	return evmonlyapp.NewGovRegistry(params, startingID, electorate, upgrades, genesis, rewards, epochParams), nil
 }
 
 func loadReceipt(receipts *evmonly.MemoryReceiptStore, hash common.Hash) (storedReceipt, error) {

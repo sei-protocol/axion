@@ -68,6 +68,10 @@ fn sample(data: &Path, snapshots: Option<&Path>) {
     if let Some(bytes) = snapshots.and_then(bytes) {
         sizes.push(("snapshots", bytes));
     }
+    #[cfg(feature = "bud-proofs")]
+    if let Some(bytes) = bytes(&data.join(crate::bud::FILE)) {
+        sizes.push(("bud", bytes));
+    }
     *METRICS.disk.lock().unwrap_or_else(|e| e.into_inner()) = sizes;
     if let Some((free, size)) = space(data) {
         METRICS.disk_free.store(free, Relaxed);

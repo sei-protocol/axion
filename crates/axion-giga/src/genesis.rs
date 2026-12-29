@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
+use axion_engine::ForkSchedule;
 use axion_gov::gov::{Electorate, Genesis as GovGenesis};
 use axion_gov::params::{self, Gov};
 use axion_gov::staking::{self, GenesisValidator as StakingValidator};
@@ -47,11 +48,15 @@ pub struct Genesis {
     pub sedna_height: Option<u64>,
     pub block_gas_limit: u64,
     pub epoch: ConsensusParams,
+    /// Chapter 06 genesis protocol version (`0` = legacy, `1` = zero-downtime upgrades enabled).
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub protocol_version: u64,
     pub validators: Vec<GenesisValidator>,
     pub evm_alloc: Alloc,
     pub evm_governance: Option<EvmGovernance>,
     pub evm_staking: Option<EvmStaking>,
     pub evm_distribution: Option<distribution::Genesis>,
+    pub forks: ForkSchedule,
     pub pq: Option<PqGenesis>,
 }
 
@@ -114,12 +119,20 @@ struct RawGenesis {
     evm_staking: Option<RawStaking>,
     #[serde(default)]
     evm_distribution: Option<RawDistribution>,
+    #[serde(default = "default_fork_time")]
+    osaka_time: Option<i64>,
+    #[serde(default = "default_fork_time")]
+    sei_amsterdam_time: Option<i64>,
     #[serde(default)]
     pq: Option<RawPq>,
 }
 
 fn default_initial_height() -> u64 {
     1
+}
+
+fn default_fork_time() -> Option<i64> {
+    Some(0)
 }
 
 #[derive(Deserialize)]
@@ -140,6 +153,8 @@ struct RawEpoch {
     max_gas_wanted: u64,
     #[serde(default = "default_max_txs")]
     max_txs: u64,
+    #[serde(default)]
+    protocol_version: u64,
 }
 
 // Frozen v1 genesis defaults. Changing live protocol defaults must never
@@ -427,6 +442,19 @@ impl Genesis {
         epoch
             .validate()
             .map_err(|e| format!("invalid epoch params: {e}"))?;
+        #[cfg(not(feature = "zero-downtime-upgrades"))]
+        if raw.epoch.protocol_version != 0 {
+            return Err(
+                "epoch.protocol_version > 0 requires the zero-downtime-upgrades feature".into(),
+            );
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if raw.epoch.protocol_version > 1 {
+            return Err(format!(
+                "epoch.protocol_version at genesis must be 0 or 1, got {}",
+                raw.epoch.protocol_version
+            ));
+        }
 
         if raw.validators.is_empty() || raw.validators.len() > MAX_COMMITTEE_SIZE {
             return Err(format!(
@@ -640,6 +668,17 @@ impl Genesis {
             .transpose()
             .map_err(|e| format!("evm_distribution: {e}"))?;
 
+        let fork_time = |raw: Option<i64>| match raw {
+            None => None,
+            Some(t) if t < 0 => None,
+            Some(t) => Some(t as u64),
+        };
+        let forks = ForkSchedule {
+            osaka_time: fork_time(raw.osaka_time),
+            sei_amsterdam_time: fork_time(raw.sei_amsterdam_time),
+        };
+        forks.validate().map_err(|e| format!("evm forks: {e}"))?;
+
         let pq = match raw.pq {
             Some(rpq) => {
                 #[cfg(not(feature = "pq"))]
@@ -694,11 +733,14 @@ impl Genesis {
             sedna_height: raw.sedna_height,
             block_gas_limit: raw.block_gas_limit,
             epoch,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            protocol_version: raw.epoch.protocol_version,
             validators,
             evm_alloc,
             evm_governance,
             evm_staking,
             evm_distribution,
+            forks,
             pq,
         })
     }
@@ -725,6 +767,11 @@ impl Genesis {
         h.update(self.epoch.max_gas.to_be_bytes());
         h.update(self.epoch.max_gas_wanted.to_be_bytes());
         h.update(self.epoch.max_txs.to_be_bytes());
+        #[cfg(feature = "zero-downtime-upgrades")]
+        if self.protocol_version != 0 {
+            put_str(&mut h, "protocol_version");
+            h.update(self.protocol_version.to_be_bytes());
+        }
 
         // Validators (in genesis order)
         h.update((self.validators.len() as u64).to_be_bytes());
@@ -855,6 +902,18 @@ impl Genesis {
                 h.update(p.evidence_grace.to_be_bytes());
             }
         }
+        if self.forks != ForkSchedule::AMSTERDAM_AT_GENESIS {
+            put_str(&mut h, "evm_forks");
+            for time in [self.forks.osaka_time, self.forks.sei_amsterdam_time] {
+                match time {
+                    Some(t) => {
+                        h.update([1]);
+                        h.update(t.to_be_bytes());
+                    }
+                    None => h.update([0]),
+                }
+            }
+        }
         h.finalize().into()
     }
 
@@ -889,6 +948,7 @@ impl Genesis {
                 params: g.params.clone(),
                 starting_proposal_id: g.starting_proposal_id,
                 applied_upgrades: g.applied_upgrades.clone(),
+                autobahn: Some(self.epoch.to_autobahn()),
             },
             Electorate::new(voters),
             governance::upgrades(release_names, skip_heights, test_upgrades),
@@ -2108,6 +2168,13 @@ mod tests {
             }),
             ("evm_staking.create_validator_enabled", |v| {
                 v["evm_staking"]["params"]["create_validator_enabled"] = serde_json::json!(true);
+            }),
+            ("osaka_time", |v| {
+                v["osaka_time"] = serde_json::json!(1_000);
+                v["sei_amsterdam_time"] = serde_json::json!(2_000);
+            }),
+            ("sei_amsterdam_time_null", |v| {
+                v["sei_amsterdam_time"] = serde_json::Value::Null;
             }),
         ];
         #[cfg(feature = "pq")]

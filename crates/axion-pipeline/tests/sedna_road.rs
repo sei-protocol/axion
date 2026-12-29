@@ -12,7 +12,7 @@ use axion_giga::base_fee::FEE_COLLECTOR;
 use axion_giga::block::{commit, plan, Block, Network, Tip};
 use axion_p2p::autobahn::{LaneId, PublicKey};
 use axion_pipeline::decoding::{decode_sedna, resolve_sedna_road, restore_sedna};
-use axion_sedna::bundle::{build_bundles, SendParams, BUNDLE_TYPE_BYTE};
+use axion_sedna::bundle::{build_bundles, SendParams, BUNDLE_TYPE_BYTE, MAX_GAS_PER_BYTE};
 use axion_sedna::{fee_address, Accumulator, Bundle, LaneKey, Variant, MIN_FEE_PER_BYTE};
 use axion_state_layout::{balance_key, flat::Write};
 use ed25519_dalek::SigningKey;
@@ -29,10 +29,20 @@ fn active_network(gas_limit: u64) -> Network {
 }
 
 fn sign_eip1559(sk: &SecpSigningKey, chain_id: u64, nonce: u64, priority_fee: u128) -> Vec<u8> {
+    sign_eip1559_with_gas(sk, chain_id, nonce, priority_fee, 21_000)
+}
+
+fn sign_eip1559_with_gas(
+    sk: &SecpSigningKey,
+    chain_id: u64,
+    nonce: u64,
+    priority_fee: u128,
+    gas_limit: u64,
+) -> Vec<u8> {
     let tx = TxEip1559 {
         chain_id,
         nonce,
-        gas_limit: 21_000,
+        gas_limit,
         max_fee_per_gas: priority_fee + 1_000_000_000,
         max_priority_fee_per_gas: priority_fee,
         to: TxKind::Call(Address::repeat_byte(0xab)),
@@ -270,6 +280,10 @@ fn fixture_for(network: &Network, gas_limit: u64, key: u8) -> Vec<Vec<u8>> {
 fn priced_fixture(network: &Network, gas_limit: u64, key: u8, fee_per_byte: u64) -> Vec<Vec<u8>> {
     let signer = SecpSigningKey::from_slice(&[key; 32]).unwrap();
     let tx = sign_eip1559(&signer, network.evm.chain_id, 0, 10_000_000_000);
+    sharded_fixture(&tx, gas_limit, fee_per_byte)
+}
+
+fn sharded_fixture(tx: &[u8], gas_limit: u64, fee_per_byte: u64) -> Vec<Vec<u8>> {
     let params = SendParams {
         variant: Variant::Rateless,
         nonce: 1,
@@ -283,7 +297,7 @@ fn priced_fixture(network: &Network, gas_limit: u64, key: u8, fee_per_byte: u64)
         lanes: &[lane_key(1), lane_key(2), lane_key(3)],
         sigma: [9; 32],
     };
-    build_bundles(&SigningKey::from_bytes(&[8; 32]), &params, &tx)
+    build_bundles(&SigningKey::from_bytes(&[8; 32]), &params, tx)
         .unwrap()
         .1
         .into_iter()
@@ -455,6 +469,59 @@ fn fresh_completion_waits_when_plain_transactions_fill_the_road() {
     .unwrap();
     assert_eq!(next.txs().len(), 1);
     assert!(!acc.has_deferred());
+}
+
+#[test]
+fn sharded_completion_waits_for_full_gas_and_charges_each_bundle_once() {
+    let network = active_network(84_000);
+    let cid = network.evm.chain_id;
+    let sender = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let gas = 63_000;
+    let tx = sign_eip1559_with_gas(&sender, cid, 0, 10_000_000_000, gas);
+    let mut bundles = sharded_fixture(&tx, gas, FEE_PER_BYTE);
+    let mut state = funded(&network, &bundles);
+    let last = bundles.pop().unwrap();
+    let payer = payer(&network, &last);
+    let charge = u128::from(FEE_PER_BYTE) * last.len() as u128;
+    assert!(gas > MAX_GAS_PER_BYTE * last.len() as u64);
+    assert_eq!(Bundle::decode(&last).unwrap().gas_reservation(), 21_000);
+
+    let other = SecpSigningKey::from_slice(&[2; 32]).unwrap();
+    let plain = |nonce| sign_eip1559(&other, cid, nonce, 1_000_000_000);
+    let lane = |i| lane_id_for(lane_key(i));
+    // Road 2 has 21,000 gas left for the final share. After a restart,
+    // road 3 has exactly 63,000 left for the reconstructed transaction.
+    let finish = vec![plain(0), plain(1), plain(2), last];
+    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut tip = Tip::default();
+    for (height, raw, mut lanes, receipts, paid) in [
+        (1, bundles, vec![(lane(1), 1), (lane(2), 1)], 0, 2u128),
+        (2, finish, vec![(lane(3), 4)], 3, 3),
+        (3, vec![plain(3)], vec![(lane(3), 1)], 2, 3),
+        (4, vec![], vec![], 0, 3),
+    ] {
+        let decoded = decode_sedna(
+            &network,
+            road(height, raw),
+            &mut lanes,
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(decoded.txs().len(), receipts);
+        if height == 3 {
+            assert_eq!(decoded.block().txs[1], tx);
+        }
+        let next = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, next).unwrap();
+        assert_eq!(executed.output.receipts.len(), receipts);
+        let balance = U256::from(FUNDING - paid * charge);
+        assert_eq!(state.balance(&payer).unwrap(), balance);
+        tip = executed.tip;
+        acc = restore_sedna(&network, &state, height + 1).unwrap();
+        assert_eq!(acc.has_deferred(), height == 2);
+    }
 }
 
 #[test]

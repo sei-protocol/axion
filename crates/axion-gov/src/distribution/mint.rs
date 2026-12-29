@@ -56,7 +56,7 @@ pub fn write_release_schedule(
 }
 
 impl DistributionStore<'_> {
-    pub(super) fn mint(&mut self, time: u64) -> Result<Wide, String> {
+    pub fn mint(&mut self, time: u64) -> Result<Wide, String> {
         let periods = self.release_schedule()?;
         let mut cursor = self.mint_state();
         let minted = advance(&periods, &mut cursor, time);

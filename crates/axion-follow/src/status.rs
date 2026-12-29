@@ -7,13 +7,13 @@
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 use crate::cli::CliErr;
+use crate::config::Role;
 use crate::http::{http_get, json_rpc_batch, PrometheusMetrics};
 
 /// Minimum refresh interval for `--watch` so the CLI cannot hammer `/metrics`.
@@ -26,7 +26,6 @@ pub(crate) struct StatusOpts {
     pub interval_ms: u64,
     pub timeout_secs: u64,
     pub json: bool,
-    pub offline_data: Option<PathBuf>,
 }
 
 /// Complete point-in-time status snapshot (also the `--json` / NDJSON schema).
@@ -240,16 +239,6 @@ pub(crate) fn parse_interval_ms(raw: &str) -> Result<u64, CliErr> {
 }
 
 pub(crate) fn run_status(opts: StatusOpts) -> Result<ExitCode, CliErr> {
-    if opts.timeout_secs == 0 {
-        return Err(CliErr::config("timeout must be greater than 0"));
-    }
-    if opts.offline_data.is_some() && opts.watch {
-        return Err(CliErr::config("--offline cannot be combined with --watch"));
-    }
-    if let Some(ref data_dir) = opts.offline_data {
-        return crate::db_snap::run_db_inspect(data_dir, None, opts.json);
-    }
-
     let timeout = Duration::from_secs(opts.timeout_secs);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliErr::runtime(e.to_string()))?;
 
@@ -542,13 +531,17 @@ pub(crate) fn build_snapshot(
 
     let is_validator =
         m.get("axion_validator_road").is_some() || m.get("axion_validator_mempool_txs").is_some();
-    let role = if is_validator {
-        "validator".to_owned()
-    } else if m.get("axion_rpc_connections_limit").is_some() {
-        "rpc".to_owned()
-    } else {
-        "node".to_owned()
-    };
+    // Archive nodes can serve RPC too. Prefer the configured role when available.
+    let reported_role = build
+        .and_then(|s| s.labels.get("role"))
+        .and_then(|label| label.parse::<Role>().ok());
+    let role = match reported_role {
+        Some(role) => role.as_str(),
+        _ if is_validator => "validator",
+        _ if m.get("axion_rpc_connections_limit").is_some() => "rpc",
+        _ => "node",
+    }
+    .to_owned();
 
     let next_road = m.get_u64("axion_next_road");
     let checked_road = m.get_u64("axion_checked_road");
@@ -1121,6 +1114,24 @@ mod tests {
         apply_rates(&mut s3, &prev2, t0 + Duration::from_secs(4));
         assert!(s3.restarted);
         assert!(s3.throughput.tx_per_s.is_none());
+    }
+
+    #[test]
+    fn prefers_exported_role_and_falls_back_to_metrics() {
+        let role = |body: &str| {
+            let m = PrometheusMetrics::parse(body);
+            build_snapshot(1000, "127.0.0.1:9090", true, true, None, &m, None).role
+        };
+        assert_eq!(
+            role("axion_build_info{role=\"archive\"} 1\naxion_rpc_connections_limit 100\n"),
+            "archive"
+        );
+        assert_eq!(role("axion_build_info{role=\"archive\"} 1\n"), "archive");
+        assert_eq!(role("axion_rpc_connections_limit 100\n"), "rpc");
+        assert_eq!(
+            role("axion_build_info{role=\"none\"} 1\naxion_validator_road 10\n"),
+            "validator"
+        );
     }
 
     #[test]

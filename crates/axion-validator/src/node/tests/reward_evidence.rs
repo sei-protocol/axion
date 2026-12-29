@@ -7,11 +7,14 @@ const REWARDS: RewardConfig = RewardConfig {
 };
 
 fn committee(seed: &[u8; 32], joined: u64) -> Committee {
-    Committee::new(vec![Member {
-        key: ed25519::public(seed),
-        joined,
-        weight: 1,
-    }])
+    Committee::new(
+        713715,
+        vec![Member {
+            key: ed25519::public(seed),
+            joined,
+            weight: 1,
+        }],
+    )
     .unwrap()
 }
 
@@ -103,7 +106,11 @@ async fn reward_relay_carries_a_departed_members_votes_alongside_transactions() 
     old.app_vote(1, [6; 32]);
     let records = published(&old, 1).await;
     assert!(old.submit_reward_evidence(records[0].clone()).is_err());
-    let wrong_domain = Evidence::app([0; 32], &old.seed, app::vote(&old.seed, 0, 1, [6; 32]));
+    let wrong_domain = Evidence::app(
+        [0; 32],
+        &old.seed,
+        app::vote(&old.seed, 713715, 0, 1, [6; 32]),
+    );
     assert!(new.submit_reward_evidence(wrong_domain.to_bytes()).is_err());
     assert!(new.submit_reward_evidence(vec![0]).is_err());
     for bytes in &records {

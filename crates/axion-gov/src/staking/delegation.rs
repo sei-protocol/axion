@@ -226,6 +226,8 @@ fn unbond(
     };
     let mut v = validator(st, op, ERR_NO_VALIDATOR_FOUND)?;
     if remaining.is_zero() {
+        st.hooks
+            .before_delegation_removed(st.s.state, delegator, op);
         st.remove_delegation(delegator, op);
     } else {
         st.set_delegation(delegator, op, remaining);

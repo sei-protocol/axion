@@ -45,6 +45,8 @@ pub struct BlockHeader {
     pub parent_hash: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "4")]
     pub payload_hash: Option<Vec<u8>>,
+    #[prost(uint64, optional, tag = "5")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -95,6 +97,8 @@ pub struct RoadBlockHeader {
     /// The hash of the previous road's header; absent on the first road.
     #[prost(bytes = "vec", optional, tag = "6")]
     pub parent_hash: Option<Vec<u8>>,
+    #[prost(uint64, optional, tag = "7")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -129,6 +133,8 @@ pub struct AppProposal {
     pub epoch_index: Option<u64>,
     #[prost(uint64, optional, tag = "7")]
     pub road_index: Option<u64>,
+    #[prost(uint64, optional, tag = "8")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -139,16 +145,15 @@ pub struct AppQc {
     pub sigs: Vec<Signature>,
 }
 
-/// A road block and the AppQC of the state after it, as sei-chain writes it
-/// beside a FlatKV snapshot.
+/// A commit QC and the AppQC of the state after its road block (chapter 02 §2.7).
 #[derive(Clone, PartialEq, Message)]
 pub struct StateSyncProof {
-    #[prost(message, optional, tag = "1")]
-    pub commit_qc: Option<FullCommitQc>,
     #[prost(message, optional, tag = "3")]
     pub app_qc: Option<AppQc>,
-    #[prost(message, repeated, tag = "4")]
-    pub lane_blocks: Vec<Block>,
+    #[prost(bytes = "vec", optional, tag = "5")]
+    pub app_hash_data: Option<Vec<u8>>,
+    #[prost(message, optional, tag = "6")]
+    pub commit_qc_v2: Option<CommitQc>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -183,6 +188,8 @@ pub struct TimeoutVote {
     pub view: Option<View>,
     #[prost(uint64, optional, tag = "2")]
     pub latest_prepare_qc_view_number: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub chain_id: Option<u64>,
 }
 
 macro_rules! signed {
@@ -237,7 +244,7 @@ pub fn lane_proposal_hash(block: &Block, epoch_index: Option<u64>) -> Hash {
                 + block_len as usize;
             let mut wrapper = Vec::with_capacity(proposal_len + 12);
             encode_key(
-                MsgKind::LaneProposalV3 as u32,
+                MsgKind::LaneProposalV3.tag(),
                 WireType::LengthDelimited,
                 &mut wrapper,
             );
@@ -314,11 +321,11 @@ pub struct FullProposal {
     pub proposal: Option<SignedProposal>,
     /// On a post-quantum committee, the tip votes that stand in for the
     /// signatures of every LaneQC, at most one per member.
-    #[prost(message, repeated, tag = "6")]
+    #[prost(message, repeated, tag = "100")]
     pub tip_votes: Vec<SignedTipVote>,
     /// The headers that chain each lane's voted tips back to its LaneQC's
     /// block: lane by lane, each lane's ascending from the block after it.
-    #[prost(message, repeated, tag = "7")]
+    #[prost(message, repeated, tag = "101")]
     pub tip_headers: Vec<BlockHeader>,
 }
 
@@ -344,6 +351,8 @@ pub struct TipVote {
     /// The tip of each committee member's lane, in the committee's order.
     #[prost(message, repeated, tag = "3")]
     pub tips: Vec<Tip>,
+    #[prost(uint64, optional, tag = "4")]
+    pub chain_id: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -405,6 +414,56 @@ pub struct StreamQcsReq {
     pub next_block: u64,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct NodePublicKey {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub ed25519: Option<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct HostPort {
+    #[prost(string, optional, tag = "1")]
+    pub hostname: Option<String>,
+    #[prost(uint32, optional, tag = "2")]
+    pub port: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValidatorAddr {
+    #[prost(message, optional, tag = "1")]
+    pub node_key: Option<NodePublicKey>,
+    #[prost(message, optional, tag = "2")]
+    pub host_port: Option<HostPort>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValidatorAddrAnnouncement {
+    #[prost(uint64, optional, tag = "1")]
+    pub version: Option<u64>,
+    #[prost(message, optional, tag = "4")]
+    pub addr: Option<ValidatorAddr>,
+    #[prost(uint64, optional, tag = "5")]
+    pub chain_id: Option<u64>,
+    #[prost(uint64, optional, tag = "100")]
+    pub epoch_index: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SignedValidatorAddrAnnouncement {
+    #[prost(message, optional, tag = "1")]
+    pub msg: Option<ValidatorAddrAnnouncement>,
+    #[prost(message, optional, tag = "2")]
+    pub sig: Option<Signature>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValidatorAddrMsg {
+    #[prost(uint64, optional, tag = "1")]
+    pub epoch: Option<u64>,
+    #[prost(message, optional, tag = "2")]
+    pub announcement: Option<SignedValidatorAddrAnnouncement>,
+}
+
 pub type Hash = [u8; 32];
 
 /// The hash of a canonically encoded message.
@@ -415,16 +474,36 @@ pub fn hash(msg: &impl Message) -> Hash {
 /// The kinds of signed message, each a field of the `Msg` oneof.
 #[derive(Clone, Copy)]
 pub enum MsgKind {
-    Proposal = 3,
-    TimeoutVote = 6,
-    AppVote = 7,
-    PrepareVote = 8,
-    CommitVote = 9,
-    LaneProposal = 10,
-    LaneVote = 12,
+    Proposal,
+    TimeoutVote,
+    AppVote,
+    PrepareVote,
+    CommitVote,
+    LaneProposal,
+    LaneVote,
     /// Not a sei-tendermint kind: the tip vote of a post-quantum committee.
-    TipVote = 13,
-    LaneProposalV3 = 14,
+    TipVote,
+    LaneProposalV3,
+    Challenge,
+    ValidatorAddrAnnouncement,
+}
+
+impl MsgKind {
+    pub const fn tag(self) -> u32 {
+        match self {
+            Self::Proposal => 3,
+            Self::TimeoutVote => 6,
+            Self::AppVote => 7,
+            Self::PrepareVote => 8,
+            Self::CommitVote => 9,
+            Self::LaneProposal => 10,
+            Self::LaneVote => 12,
+            Self::TipVote => 101,
+            Self::Challenge => 13,
+            Self::LaneProposalV3 => 100,
+            Self::ValidatorAddrAnnouncement => 14,
+        }
+    }
 }
 
 /// The hash validators sign: that of `msg` wrapped in the `Msg` oneof.
@@ -443,7 +522,7 @@ fn digest_wrapper(buf: &[u8]) -> Hash {
 }
 
 fn encode_wrapper(kind: MsgKind, msg: &impl Message, buf: &mut Vec<u8>) {
-    prost::encoding::encode_key(kind as u32, prost::encoding::WireType::LengthDelimited, buf);
+    prost::encoding::encode_key(kind.tag(), prost::encoding::WireType::LengthDelimited, buf);
     prost::encoding::encode_varint(msg.encoded_len() as u64, buf);
     msg.encode(buf).expect("Vec grows");
 }

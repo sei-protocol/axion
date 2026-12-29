@@ -403,9 +403,16 @@ pub struct StorageLayer {
     pub store: Option<StoreBackend>,
     pub history: Option<HistorySpec>,
     pub min_free_gib: Option<u64>,
-    pub snapshots_dir: Option<PathBuf>,
     pub state_sync_dir: Option<PathBuf>,
     pub snapshot_every: Option<u64>,
+    pub state_sync_mirrors: Option<Vec<String>>,
+    pub state_sync_road: Option<u64>,
+    pub state_sync_manifest_id: Option<String>,
+    pub state_sync_app_hash: Option<String>,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_history: Option<u64>,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_cache_mib: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,9 +551,29 @@ impl ConfigFile {
         take!(self.storage.store, overlay.storage.store);
         take!(self.storage.history, overlay.storage.history);
         take!(self.storage.min_free_gib, overlay.storage.min_free_gib);
-        take!(self.storage.snapshots_dir, overlay.storage.snapshots_dir);
         take!(self.storage.state_sync_dir, overlay.storage.state_sync_dir);
         take!(self.storage.snapshot_every, overlay.storage.snapshot_every);
+        take!(
+            self.storage.state_sync_mirrors,
+            overlay.storage.state_sync_mirrors
+        );
+        take!(
+            self.storage.state_sync_road,
+            overlay.storage.state_sync_road
+        );
+        take!(
+            self.storage.state_sync_manifest_id,
+            overlay.storage.state_sync_manifest_id
+        );
+        take!(
+            self.storage.state_sync_app_hash,
+            overlay.storage.state_sync_app_hash
+        );
+        #[cfg(feature = "bud-proofs")]
+        {
+            take!(self.storage.bud_history, overlay.storage.bud_history);
+            take!(self.storage.bud_cache_mib, overlay.storage.bud_cache_mib);
+        }
 
         if let Some(ov) = overlay.validator {
             let v = self.validator.get_or_insert_with(ValidatorLayer::default);
@@ -657,9 +684,30 @@ impl ConfigFile {
         cfg.storage.store = parse_typed(&lookup, "AXION_STORE")?;
         cfg.storage.history = parse_typed(&lookup, "AXION_HISTORY")?;
         cfg.storage.min_free_gib = parse_typed(&lookup, "AXION_MIN_FREE_GIB")?;
-        cfg.storage.snapshots_dir = get("AXION_SNAPSHOTS_DIR").map(PathBuf::from);
+        if get("AXION_SNAPSHOTS_DIR").is_some() {
+            return Err(ConfigError::Env {
+                name: "AXION_SNAPSHOTS_DIR",
+                message:
+                    "removed along with legacy .tar.zst snapshots; use AXION_STATE_SYNC_DIR instead"
+                        .into(),
+            });
+        }
         cfg.storage.state_sync_dir = get("AXION_STATE_SYNC_DIR").map(PathBuf::from);
         cfg.storage.snapshot_every = parse_typed(&lookup, "AXION_SNAPSHOT_EVERY")?;
+        cfg.storage.state_sync_mirrors = get("AXION_STATE_SYNC_MIRRORS").map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        cfg.storage.state_sync_road = parse_typed(&lookup, "AXION_STATE_SYNC_ROAD")?;
+        cfg.storage.state_sync_manifest_id = get("AXION_STATE_SYNC_MANIFEST_ID");
+        cfg.storage.state_sync_app_hash = get("AXION_STATE_SYNC_APP_HASH");
+        #[cfg(feature = "bud-proofs")]
+        {
+            cfg.storage.bud_history = parse_typed(&lookup, "AXION_BUD_HISTORY")?;
+            cfg.storage.bud_cache_mib = parse_typed(&lookup, "AXION_BUD_CACHE_MIB")?;
+        }
 
         let v = ValidatorLayer {
             key: get("AXION_VALIDATOR_KEY").map(PathBuf::from),
@@ -769,9 +817,20 @@ pub struct StorageConfig {
     /// Defaults never prune longer history already on disk.
     pub prune_history: bool,
     pub min_free_gib: Option<u64>,
-    pub snapshots_dir: Option<PathBuf>,
     pub state_sync_dir: Option<PathBuf>,
     pub snapshot_every: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_sync_mirrors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sync_road: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sync_manifest_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sync_app_hash: Option<String>,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_history: u64,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_cache_mib: usize,
 }
 
 impl StorageConfig {
@@ -839,6 +898,18 @@ fn require_positive_u64(name: &str, v: u64) -> Result<u64, ConfigError> {
     Ok(v)
 }
 
+fn parse_hex32(name: &str, s: &str) -> Result<[u8; 32], ConfigError> {
+    let raw = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    let bytes = hex::decode(raw)
+        .map_err(|e| ConfigError::Validation(format!("{name} is not valid hex: {e}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| ConfigError::Validation(format!("{name} must be 32 bytes (64 hex chars)")))
+}
+
 fn require_positive_usize(name: &str, v: usize) -> Result<usize, ConfigError> {
     if v == 0 {
         return Err(ConfigError::Validation(format!("{name} must be above 0")));
@@ -888,18 +959,6 @@ pub fn resolve(
     }
 
     let store = merged.storage.store.unwrap_or_default();
-    if merged.storage.snapshots_dir.is_some() {
-        if data.is_none() {
-            return Err(ConfigError::Validation(
-                "storage.snapshots_dir requires node.data".into(),
-            ));
-        }
-        if store == StoreBackend::Changelog {
-            return Err(ConfigError::Validation(
-                "storage.snapshots_dir requires storage.store = \"redb\"".into(),
-            ));
-        }
-    }
     if merged.storage.state_sync_dir.is_some() {
         if data.is_none() {
             return Err(ConfigError::Validation(
@@ -923,13 +982,41 @@ pub fn resolve(
         ));
     }
 
+    let state_sync_mirrors = merged.storage.state_sync_mirrors.unwrap_or_default();
+    let state_sync_road = merged.storage.state_sync_road;
+    let state_sync_manifest_id = merged.storage.state_sync_manifest_id;
+    let state_sync_app_hash = merged.storage.state_sync_app_hash;
+    if !state_sync_mirrors.is_empty() {
+        if data.is_none() {
+            return Err(ConfigError::Validation(
+                "storage.state_sync_mirrors requires node.data".into(),
+            ));
+        }
+        let road = state_sync_road.ok_or_else(|| {
+            ConfigError::Validation(
+                "storage.state_sync_mirrors requires storage.state_sync_road".into(),
+            )
+        })?;
+        require_positive_u64("storage.state_sync_road", road)?;
+    } else if state_sync_road.is_some()
+        || state_sync_manifest_id.is_some()
+        || state_sync_app_hash.is_some()
+    {
+        return Err(ConfigError::Validation(
+            "storage.state_sync_road/manifest_id/app_hash require storage.state_sync_mirrors"
+                .into(),
+        ));
+    }
+    if let Some(ref h) = state_sync_manifest_id {
+        parse_hex32("storage.state_sync_manifest_id", h)?;
+    }
+    if let Some(ref h) = state_sync_app_hash {
+        parse_hex32("storage.state_sync_app_hash", h)?;
+    }
+
     let snapshot_every = match merged.storage.snapshot_every {
         Some(n) => require_positive_u64("storage.snapshot_every", n)?,
-        None if merged.storage.state_sync_dir.is_some()
-            && merged.storage.snapshots_dir.is_none() =>
-        {
-            axion_state_sync::SNAPSHOT_INTERVAL
-        }
+        None if merged.storage.state_sync_dir.is_some() => axion_state_sync::SNAPSHOT_INTERVAL,
         None => SNAPSHOT_EVERY,
     };
 
@@ -939,6 +1026,30 @@ pub fn resolve(
         home.as_deref(),
         data.is_some(),
     )?;
+
+    #[cfg(feature = "bud-proofs")]
+    let bud_history = {
+        let bud_history = merged.storage.bud_history.unwrap_or(0);
+        if bud_history > 0 {
+            if data.is_none() {
+                return Err(ConfigError::Validation(
+                    "storage.bud_history requires node.data".into(),
+                ));
+            }
+            if merged.node.role == Some(Role::Validator) || validator_cfg.is_some() {
+                return Err(ConfigError::Validation(
+                    "storage.bud_history is not supported on validators".into(),
+                ));
+            }
+        }
+        bud_history
+    };
+
+    #[cfg(feature = "bud-proofs")]
+    let bud_cache_mib = merged
+        .storage
+        .bud_cache_mib
+        .unwrap_or(axion_pipeline::bud_cache::DEFAULT_BUD_CACHE_MIB);
 
     let explicit_history = merged.storage.history.is_some();
     let history = resolve_history(
@@ -1002,9 +1113,16 @@ pub fn resolve(
             history,
             prune_history: explicit_history,
             min_free_gib: merged.storage.min_free_gib,
-            snapshots_dir: merged.storage.snapshots_dir,
             state_sync_dir: merged.storage.state_sync_dir,
             snapshot_every,
+            state_sync_mirrors,
+            state_sync_road,
+            state_sync_manifest_id,
+            state_sync_app_hash,
+            #[cfg(feature = "bud-proofs")]
+            bud_history,
+            #[cfg(feature = "bud-proofs")]
+            bud_cache_mib,
         },
         validator: validator_cfg,
         upgrades: UpgradesConfig {
@@ -1146,6 +1264,13 @@ fn resolve_validator(
                 .into(),
         ));
     };
+    let host = axion_p2p::handshake::check_evm_rpc_url(&evm_rpc)
+        .map_err(|e| ConfigError::Validation(format!("validator.evm_rpc: {e}")))?;
+    if host.is_empty() {
+        return Err(ConfigError::Validation(
+            "validator.evm_rpc: missing host".into(),
+        ));
+    }
     if !has_data {
         return Err(ConfigError::Validation(
             "validator mode requires node.data".into(),
@@ -1413,6 +1538,14 @@ format = "text"
         file.rpc.forward = Some("http://127.0.0.1:8545".into());
         assert!(resolve(None, file, ConfigFile::default(), ConfigFile::default()).is_err());
 
+        // A validator advertises a websocket URL that names a host.
+        for url in ["http://v:8545", "ws://:8545", "ws://v:port"] {
+            let mut file = ConfigFile::parse_toml(validator_toml()).unwrap();
+            file.validator.as_mut().unwrap().evm_rpc = Some(url.into());
+            let e = resolve(None, file, ConfigFile::default(), ConfigFile::default());
+            assert!(e.unwrap_err().to_string().contains("evm_rpc"), "{url}");
+        }
+
         // Archive with numeric history is rejected.
         let mut archive = ConfigFile::default();
         archive.node.role = Some(Role::Archive);
@@ -1587,5 +1720,98 @@ slh_sign_threads = 0
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn state_sync_mirror_config_validation() {
+        let base = |toml: &str| {
+            let file = ConfigFile::parse_toml(toml).unwrap();
+            resolve(
+                Some(PathBuf::from("/h")),
+                file,
+                ConfigFile::default(),
+                ConfigFile::default(),
+            )
+        };
+        let valid = base(&format!(
+            "[storage]\nstate_sync_mirrors = ['http://m1', 'http://m2']\nstate_sync_road = 42\nstate_sync_manifest_id = '0x{}'\nstate_sync_app_hash = '{}'\n",
+            "aa".repeat(32),
+            "bb".repeat(32),
+        ))
+        .unwrap();
+        assert_eq!(valid.storage.state_sync_mirrors.len(), 2);
+        assert_eq!(valid.storage.state_sync_road, Some(42));
+
+        for bad in [
+            "[storage]\nstate_sync_mirrors = ['http://m1']\n",
+            "[storage]\nstate_sync_mirrors = ['http://m1']\nstate_sync_road = 0\n",
+            "[storage]\nstate_sync_road = 10\n",
+            "[storage]\nstate_sync_mirrors = ['http://m1']\nstate_sync_road = 10\nstate_sync_manifest_id = 'abcd'\n",
+            "[storage]\nstate_sync_mirrors = ['http://m1']\nstate_sync_road = 10\nstate_sync_app_hash = 'zzzz'\n",
+        ] {
+            assert!(base(bad).is_err(), "expected validation failure for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_retired_snapshots_dir_env_var() {
+        let err = ConfigFile::from_env_lookup(|k| {
+            (k == "AXION_SNAPSHOTS_DIR").then(|| "/tmp/legacy".to_owned())
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("AXION_SNAPSHOTS_DIR"), "{msg}");
+        assert!(msg.contains("AXION_STATE_SYNC_DIR"), "{msg}");
+    }
+
+    #[cfg(feature = "bud-proofs")]
+    #[test]
+    fn bud_history_defaults_and_validator_rejection() {
+        let rpc_toml = "[node]\nrole = 'rpc'\ndata = '/tmp/data'\n";
+        let rpc_cfg = resolve(
+            Some(PathBuf::from("/h")),
+            ConfigFile::parse_toml(rpc_toml).unwrap(),
+            ConfigFile::default(),
+            ConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(rpc_cfg.storage.bud_history, 0);
+        assert_eq!(
+            rpc_cfg.storage.bud_cache_mib,
+            axion_pipeline::bud_cache::DEFAULT_BUD_CACHE_MIB
+        );
+
+        let rpc_on =
+            "[node]\nrole = 'rpc'\ndata = '/tmp/data'\n[storage]\nbud_history = 1000\nbud_cache_mib = 128\n";
+        let rpc_on_cfg = resolve(
+            Some(PathBuf::from("/h")),
+            ConfigFile::parse_toml(rpc_on).unwrap(),
+            ConfigFile::default(),
+            ConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(rpc_on_cfg.storage.bud_history, 1000);
+        assert_eq!(rpc_on_cfg.storage.bud_cache_mib, 128);
+
+        // Validators must reject bud_history > 0.
+        let mut val_file = ConfigFile::parse_toml(validator_toml()).unwrap();
+        val_file.storage.bud_history = Some(100);
+        let err =
+            resolve(None, val_file, ConfigFile::default(), ConfigFile::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("not supported on validators"),
+            "{err}"
+        );
+
+        // bud_history > 0 without node.data is rejected.
+        let no_data = "[node]\ngenesis = '/tmp/g.json'\n[storage]\nbud_history = 100\n";
+        let err = resolve(
+            None,
+            ConfigFile::parse_toml(no_data).unwrap(),
+            ConfigFile::default(),
+            ConfigFile::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requires node.data"), "{err}");
     }
 }

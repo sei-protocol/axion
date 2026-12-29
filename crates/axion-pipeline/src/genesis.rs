@@ -67,6 +67,7 @@ pub fn epoch_params(
         .map(|m| (m.key, m.weight))
         .collect();
     EpochParams {
+        chain_id: committee.chain_id(),
         first_road,
         params,
         weights,
@@ -85,7 +86,7 @@ pub fn committee(genesis: &NativeGenesis) -> Result<Committee> {
             weight: 1,
         })
         .collect();
-    Committee::new(members).map_err(invalid)
+    Committee::new(genesis.evm_chain_id, members).map_err(invalid)
 }
 
 fn registry_slot(alloc: &Alloc) -> impl Fn(U256) -> U256 + '_ {
@@ -143,6 +144,7 @@ pub fn network_from_genesis(
     let committee = committee(genesis)?;
     let mut network = Network::giga_testnet_0(genesis.block_gas_limit);
     network.evm.chain_id = genesis.evm_chain_id;
+    network.evm.forks = genesis.forks;
     #[cfg(feature = "pq")]
     {
         network.evm.h_batch = genesis.pq.as_ref().and_then(|pq| pq.h_batch);
@@ -179,6 +181,10 @@ pub fn network_from_genesis(
         genesis.epoch,
         &committee,
     )));
+    #[cfg(feature = "zero-downtime-upgrades")]
+    {
+        network.genesis_protocol_version = genesis.protocol_version;
+    }
     Ok((network, committee, alloc))
 }
 

@@ -83,6 +83,8 @@ impl SenderRatchet {
 
     /// Samples `lane_count` eligible lanes and encodes fresh repair/initial
     /// bundles for `payload` starting at `next_symbol_index`.
+    /// If the row count varies, quote [`SendParams::minimum_fee_per_byte_with_repairs`]
+    /// before the first round and keep the same bid throughout.
     pub fn build_round(
         &mut self,
         sk: &SigningKey,

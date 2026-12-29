@@ -11,6 +11,8 @@ pub mod staged;
 pub mod storage;
 mod validator;
 
+#[cfg(feature = "zero-downtime-upgrades")]
+use alloy_primitives::B256;
 use alloy_primitives::{address, keccak256, Address, U256};
 use axion_engine::NativeState;
 
@@ -18,14 +20,17 @@ use crate::params;
 
 pub use delegation::Block;
 pub use endblock::end_block;
-pub(crate) use endblock::end_block_with_distribution;
-pub(crate) use genesis::write_genesis_with_distribution;
+pub(crate) use endblock::end_block_with_hooks;
+pub(crate) use genesis::write_genesis_with_hooks;
 pub use genesis::{
     add_genesis_validator, default_params, write_genesis, Genesis, GenesisValidator,
 };
 pub(crate) use methods::run_with_creation_policy;
 pub use methods::{required_gas, run};
-pub use reads::{delegation_tokens, delegator_validators, read_validator_stake, ValidatorStake};
+pub use reads::{
+    bonded_stakes, delegation_count, delegation_shares, delegation_tokens, delegator_validators,
+    read_validator_stake, started, ValidatorStake,
+};
 pub use storage::BondedValidator;
 
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001005");
@@ -54,6 +59,13 @@ pub fn bonded_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValida
 /// set does not add up.
 pub fn epoch_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValidator>, String> {
     storage::StakingStore::new(state).epoch_validators()
+}
+
+/// The 32-byte consensus key registered for validator operator `op`, or zero
+/// when `op` is not a registered validator.
+#[cfg(feature = "zero-downtime-upgrades")]
+pub fn consensus_pubkey(state: &mut dyn NativeState, op: Address) -> B256 {
+    storage::StakingStore::new(state).consensus_pubkey(op)
 }
 
 /// Writes `p` as the params precompile's staking params and as the params

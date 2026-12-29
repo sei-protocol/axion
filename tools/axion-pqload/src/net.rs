@@ -143,7 +143,7 @@ fn write_local(flags: &HashMap<&str, &str>) -> Result<(), String> {
         let node_pub = hex::encode(axion_p2p::ed25519::public(&node));
         let port = base + 10 * i as u16;
         let address = format!("127.0.0.1:{port}");
-        let evm_rpc = format!("http://127.0.0.1:{}", port + 1);
+        let evm_rpc = format!("ws://127.0.0.1:{}", port + 1);
 
         let mut gen_val = json!({
             "validator_key": format!("0x{val_pub}"),
@@ -232,7 +232,12 @@ fn write_local(flags: &HashMap<&str, &str>) -> Result<(), String> {
     )
     .unwrap();
     if let Some(first) = peers.first() {
-        writeln!(follower_toml, "forward = \"{}\"", first.evm_rpc).unwrap();
+        writeln!(
+            follower_toml,
+            "forward = \"{}\"",
+            first.evm_rpc.replacen("ws", "http", 1)
+        )
+        .unwrap();
     }
     writeln!(follower_toml).unwrap();
     writeln!(follower_toml, "[metrics]").unwrap();

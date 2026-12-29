@@ -5,7 +5,7 @@ use alloy_primitives::{hex, keccak256, U256};
 use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
     decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    DecodedTxs, Dropped, FlatState, Path, Pending, Planned, RowChange, SpecId, View,
+    DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned, RowChange, View,
 };
 use axion_gov::distribution::{Participation, ParticipationRoad};
 use axion_gov::Governance;
@@ -22,13 +22,15 @@ use crate::apphash::{
     bud_hash, bud_payload, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash,
     Receipt,
 };
+#[cfg(feature = "bud-proofs")]
+use crate::apphash::{BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
     GENESIS_ALLOC_KEY,
 };
-use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
+use crate::epochs::{ConsensusParams, EpochError, EpochParams, Registry, EPOCH_KEY, EPOCH_STORE};
 
 #[cfg(feature = "sedna")]
 mod sedna;
@@ -44,9 +46,9 @@ pub const SEDNA_STORE: &str = "sedna";
 pub const SEDNA_ACTIVATION: &[u8] = b"activation";
 
 /// Bind genesis, local stores and imported snapshots to the same rules.
-/// V3 binds the signed bounty and the contributing lane in every symbol row.
+/// V4 charges each bundle for its share of the signed execution gas limit.
 pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
-    [b"sedna-height-v3".as_slice(), &height.to_be_bytes()].concat()
+    [b"sedna-height-v4".as_slice(), &height.to_be_bytes()].concat()
 }
 
 /// What a network fixes for every block.
@@ -70,6 +72,12 @@ pub struct Network {
     /// The epochs of an Autobahn network, whose registry row its roads
     /// write, or `None` for a chain that writes none.
     pub epochs: Option<Arc<EpochParams>>,
+    /// Genesis `protocol_version` (`0` = legacy, `1` = zero-downtime upgrades opt-in).
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub genesis_protocol_version: u64,
+    /// Shared `[V_min, V_max]` protocol version range supported by this binary.
+    #[cfg(feature = "zero-downtime-upgrades")]
+    pub supported_protocol_versions: crate::epochs::SupportedProtocolVersions,
     /// Genesis hash signed by reward contributors on a participating chain.
     pub reward_domain: Option<Hash>,
 }
@@ -128,7 +136,7 @@ impl Network {
         Self {
             evm: ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::AMSTERDAM,
+                forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
                 h_batch: None,
             },
             missing_account_balance: Some(missing_account_balance()),
@@ -138,6 +146,10 @@ impl Network {
             sedna_height: None,
             alloc: None,
             epochs: None,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            genesis_protocol_version: 0,
+            #[cfg(feature = "zero-downtime-upgrades")]
+            supported_protocol_versions: crate::epochs::SupportedProtocolVersions::compiled(),
             reward_domain: None,
         }
     }
@@ -182,6 +194,47 @@ pub fn prevrandao(seconds: u64, nanos: u32) -> Hash {
     keccak256(unix_nanos(seconds, nanos).to_be_bytes()).0
 }
 
+/// Retained BUD tree and sorted budlets from sealing one road, so proofs
+/// can be served without re-hashing the block's mutations.
+#[cfg(feature = "bud-proofs")]
+#[derive(Debug, Clone)]
+pub struct BudBlock {
+    pub app_data: AppHashData,
+    pub budlets: Vec<OwnedBudlet>,
+    pub tree: BudTree,
+}
+
+#[cfg(feature = "bud-proofs")]
+impl BudBlock {
+    /// Generates a BUD inclusion proof for `key`, or `None` if `key` was not
+    /// modified in this road.
+    pub fn prove(&self, key: &[u8]) -> Result<Option<BudProof>, BudError> {
+        self.tree.prove_owned(&self.budlets, key)
+    }
+
+    /// Generates a BUD state proof for `key`, or `None` if `key` was not
+    /// modified in this road.
+    pub fn state_proof(&self, key: &[u8]) -> Result<Option<BudStateProof>, BudError> {
+        let Some(proof) = self.prove(key)? else {
+            return Ok(None);
+        };
+        BudStateProof::new(self.app_data, proof).map(Some)
+    }
+
+    /// Approximate heap footprint in bytes for cache accounting.
+    pub fn heap_bytes(&self) -> usize {
+        let budlets_bytes: usize = self
+            .budlets
+            .iter()
+            .map(OwnedBudlet::heap_bytes)
+            .sum::<usize>()
+            .saturating_add(self.budlets.capacity() * std::mem::size_of::<OwnedBudlet>());
+        std::mem::size_of::<Self>()
+            .saturating_add(budlets_bytes)
+            .saturating_add(self.tree.heap_bytes())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Executed {
     pub output: BlockOutput,
@@ -189,12 +242,16 @@ pub struct Executed {
     pub bud_hash: Hash,
     pub receipt_hash: Hash,
     pub app_data: AppHashData,
+    #[cfg(feature = "bud-proofs")]
+    pub bud_block: Option<Arc<BudBlock>>,
     pub tip: Tip,
     /// The base fee schedule the block's cursor row holds: its own base fee,
     /// then those of the blocks after it.
     pub base_fees: Vec<U256>,
     /// The transactions the canonical order left out, by reason.
     pub removed: Removed,
+    /// Whether this road wrote an updated epoch registry row.
+    pub epoch_written: bool,
 }
 
 /// Why [`execute`] failed, and so what `state` holds afterwards.
@@ -354,6 +411,7 @@ pub struct Plan {
     base_fees: Vec<U256>,
     pending: Pending,
     removed: Removed,
+    epoch_written: bool,
 }
 
 impl Plan {
@@ -371,8 +429,23 @@ pub struct Seal {
     bud_hash: Hash,
     receipt_hash: Hash,
     app_data: AppHashData,
+    #[cfg(feature = "bud-proofs")]
+    bud_block: Option<Arc<BudBlock>>,
     tip: Tip,
     cursor: Pending,
+}
+
+impl Seal {
+    /// The 177-byte `AppHashData` record sealed for this road.
+    pub fn app_data(&self) -> AppHashData {
+        self.app_data
+    }
+
+    /// The retained BUD tree and sorted budlets, when sealed with retention enabled.
+    #[cfg(feature = "bud-proofs")]
+    pub fn bud_block(&self) -> Option<&Arc<BudBlock>> {
+        self.bud_block.as_ref()
+    }
 }
 
 /// Executes `block` on `state` without changing it, for [`commit`] to apply.
@@ -434,14 +507,23 @@ fn plan_on(
         }
         road
     };
+    let epoch_registry = match &network.epochs {
+        Some(_) => crate::epochs::read(state).map_err(|e| internal(e.to_string()))?,
+        None => None,
+    };
     // A programmatically assembled network need not have gone through
-    // genesis validation. Check its actual schedule before executing a road.
+    // genesis validation. Check the active epoch's length before executing a road.
     if let Some(d) = network
         .governance
         .as_ref()
         .and_then(|gov| gov.distribution.as_ref())
     {
-        let length = network.epochs.as_ref().map_or(0, |e| e.params.epoch_length);
+        let length = epoch_registry
+            .as_ref()
+            .and_then(|r| r.epoch_at(block.height))
+            .map(|e| e.params.epoch_length)
+            .or_else(|| network.epochs.as_ref().map(|e| e.params.epoch_length))
+            .unwrap_or(0);
         d.validate_epoch_length(length)
             .map_err(|e| ExecuteError::Invalid(BlockError::Internal(e)))?;
     }
@@ -451,13 +533,49 @@ fn plan_on(
     };
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
-    let context = block_context(network, &block, parent_hash, base_fee);
+    let context = block_context(
+        network,
+        epoch_registry.as_ref(),
+        &block,
+        parent_hash,
+        base_fee,
+    );
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let (active_protocol_version, next_protocol_version) = match &network.epochs {
+        Some(params) => {
+            let (v, next_v) = params
+                .active_and_next_protocol_versions(
+                    state,
+                    block.height,
+                    network.genesis_protocol_version,
+                )
+                .map_err(|e| internal(e.to_string()))?;
+            network
+                .supported_protocol_versions
+                .check(v)
+                .map_err(|e| internal(e.to_string()))?;
+            (v, next_v)
+        }
+        None => (0, 0),
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let block_gov = network
+        .governance
+        .as_deref()
+        .map(|g| g.for_protocol_version(active_protocol_version, next_protocol_version));
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let base_natives: &dyn Natives = match &block_gov {
+        Some(g) => g,
+        None => &NoNatives,
+    };
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let base_natives: &dyn Natives = network.natives();
     let (production, participation) = activities(
         network,
-        state,
+        epoch_registry.as_ref(),
         &block,
         parent_app_hash,
         producers.as_deref(),
@@ -471,13 +589,13 @@ fn plan_on(
             .alloc
             .as_deref()
             .filter(|a| a.height == block.height),
-        natives: network.natives(),
+        natives: base_natives,
     };
     let natives =
         if genesis.protocol_accounts || genesis.alloc.is_some() || genesis.production.is_some() {
             &genesis as &dyn Natives
         } else {
-            network.natives()
+            base_natives
         };
     #[cfg(feature = "sedna")]
     let charged = sedna::Charge::new(natives, state, &sedna.fees)?;
@@ -488,7 +606,8 @@ fn plan_on(
         &charged
     };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
-    let (planned, removed) = plan_cut(
+    #[allow(unused_mut)]
+    let (mut planned, removed) = plan_cut(
         engine,
         natives,
         state,
@@ -502,9 +621,33 @@ fn plan_on(
     // Stage writes for the next road to read while this one is being hashed.
     // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
     // `apply` so `legacy_hash` overlaps with the next road's execution.
-    let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+    #[cfg(not(feature = "zero-downtime-upgrades"))]
+    let (epochs, staged) = {
+        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+        let epochs = epoch_writes(
+            network,
+            state,
+            epoch_registry,
+            block.height,
+            &planned.writes,
+        )?;
+        (epochs, staged)
+    };
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let (epochs, staged) = {
+        let (epochs, upgrade_clears) = epoch_writes(
+            network,
+            state,
+            epoch_registry,
+            block.height,
+            &planned.writes,
+        )?;
+        planned.writes.extend(upgrade_clears);
+        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+        (epochs, staged)
+    };
+    let epoch_written = !epochs.is_empty();
     let misc = misc_writes(network, &block);
-    let epochs = epoch_writes(network, state, block.height, &planned.writes)?;
     let pending = staged
         .and_then(|staged| {
             state.stage_onto(
@@ -527,6 +670,7 @@ fn plan_on(
         base_fees,
         pending,
         removed,
+        epoch_written,
     })
 }
 
@@ -539,7 +683,7 @@ type Activities<'a> = (
 /// or application certificate, whose selection of signers can vary by node.
 fn activities<'a>(
     network: &Network,
-    state: View<'_>,
+    registry: Option<&Registry>,
     block: &Block,
     parent_app_hash: Option<Hash>,
     producers: Option<&'a [[u8; 32]]>,
@@ -564,34 +708,22 @@ fn activities<'a>(
         .epochs
         .as_ref()
         .ok_or_else(|| internal("missing production epochs".into()))?;
-    let road_in_epoch = height
-        .checked_sub(epochs.first_road)
-        .and_then(|n| n.checked_rem(epochs.params.epoch_length))
+    // Only the first road runs before the registry is written. Production
+    // and evidence must use the same schedule as the block context.
+    let genesis;
+    let registry = match registry {
+        Some(row) => row,
+        None if height == epochs.first_road => {
+            genesis = epochs.genesis().map_err(|e| internal(e.to_string()))?;
+            &genesis
+        }
+        None => return Err(internal("missing production registry".into())),
+    };
+    let epoch = registry
+        .epoch_at(height)
         .ok_or_else(|| internal("production road outside the epoch schedule".into()))?;
-    let registry = if road_in_epoch == 0 || evidence.as_ref().is_some_and(|v| !v.is_empty()) {
-        Some(if height == epochs.first_road {
-            epochs.genesis().map_err(|e| internal(e.to_string()))?
-        } else {
-            crate::epochs::read(state)
-                .map_err(|e| internal(e.to_string()))?
-                .ok_or_else(|| internal("missing production registry".into()))?
-        })
-    } else {
-        None
-    };
-    let members = if road_in_epoch == 0 {
-        let epoch = registry
-            .as_ref()
-            .and_then(|r| {
-                r.epochs()
-                    .iter()
-                    .find(|e| e.first_road == height && Some(e.index) == epochs.epoch_of(height))
-            })
-            .ok_or_else(|| internal("missing production committee".into()))?;
-        Some(&epoch.members)
-    } else {
-        None
-    };
+    let road_in_epoch = height - epoch.first_road;
+    let members = (road_in_epoch == 0).then_some(&epoch.members);
     let production = axion_gov::distribution::Production {
         road_in_epoch,
         committee: members.map(|ms| ms.iter().map(|m| m.key).collect()),
@@ -604,8 +736,8 @@ fn activities<'a>(
         let parent_app_hash = parent_app_hash
             .ok_or_else(|| internal("participation requires the sealed parent app hash".into()))?;
         let votes = verify_evidence(
-            registry.as_ref(),
-            epochs,
+            registry,
+            epochs.first_road,
             height,
             params.evidence_grace,
             domain,
@@ -630,8 +762,8 @@ fn activities<'a>(
 /// The registry retained in application state includes the previous
 /// committee at rollover. Both signatures use the source epoch's keys.
 fn verify_evidence(
-    registry: Option<&crate::epochs::Registry>,
-    epochs: &EpochParams,
+    registry: &Registry,
+    first_road: u64,
     height: u64,
     grace: u64,
     domain: Hash,
@@ -652,15 +784,16 @@ fn verify_evidence(
         else {
             continue;
         };
-        let Some(index) = epochs.epoch_of(road) else {
-            continue;
-        };
-        if sources.contains_key(&index) || record.epoch() != Some(index) {
+        if road < first_road {
             continue;
         }
         let epoch = registry
-            .and_then(|r| r.epochs().iter().find(|e| e.index == index))
+            .epoch_at(road)
             .ok_or_else(|| internal("missing reward source committee".into()))?;
+        let index = epoch.index;
+        if sources.contains_key(&index) || record.epoch() != Some(index) {
+            continue;
+        }
         let members = epoch
             .members
             .iter()
@@ -670,7 +803,7 @@ fn verify_evidence(
                 weight: m.weight,
             })
             .collect();
-        let committee = Committee::new(members)
+        let committee = Committee::new(epoch.chain_id, members)
             .map_err(|e| internal(e.to_string()))?
             .with_lane_limits(epoch.params.lanes);
         sources.insert(
@@ -705,10 +838,22 @@ fn verify_evidence(
 
 fn block_context(
     network: &Network,
+    epoch_registry: Option<&Registry>,
     block: &Block,
     parent_hash: &Hash,
     base_fee: U256,
 ) -> BlockContext {
+    let (epoch, closing_epoch) = match (epoch_registry, &network.epochs) {
+        (Some(registry), _) => (
+            registry.epoch_of(block.height),
+            registry.closing_epoch(block.height),
+        ),
+        (None, Some(params)) => (
+            params.epoch_of(block.height),
+            params.closing_epoch(block.height),
+        ),
+        (None, None) => (None, None),
+    };
     BlockContext {
         number: block.height,
         timestamp: block.timestamp,
@@ -719,14 +864,8 @@ fn block_context(
         base_fee: base_fee.to_be_bytes(),
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
-        epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.epoch_of(block.height)),
-        closing_epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.closing_epoch(block.height)),
+        epoch,
+        closing_epoch,
     }
 }
 
@@ -744,18 +883,37 @@ fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
     misc
 }
 
-/// The new committee depends on staking changes made by this very block.
+/// The new committee and epoch params depend on staking and governance changes
+/// made by this very block.
+#[cfg(not(feature = "zero-downtime-upgrades"))]
 fn epoch_writes(
     network: &Network,
     state: View<'_>,
+    before: Option<Registry>,
     height: u64,
     writes: &[Write],
 ) -> Result<Vec<Write>, ExecuteError> {
     Ok(match &network.epochs {
         Some(params) => params
-            .row_on(state, height, |slot| {
-                staking_storage_after(state, writes, slot)
-            })
+            .row_on_with_params(
+                before,
+                height,
+                |slot| {
+                    storage_after(
+                        state,
+                        writes,
+                        axion_gov::staking::ADDRESS.into_array(),
+                        slot,
+                    )
+                    .map(U256::from_be_bytes)
+                },
+                || {
+                    let stored = axion_gov::params::read_autobahn_with(|slot| {
+                        storage_after(state, writes, axion_gov::params::ADDRESS.into_array(), slot)
+                    })?;
+                    stored.map(ConsensusParams::from_autobahn).transpose()
+                },
+            )
             .map_err(|e| internal(e.to_string()))?
             .map(|row| Write {
                 key: EPOCH_KEY.to_vec(),
@@ -767,27 +925,149 @@ fn epoch_writes(
     })
 }
 
-/// The staking address's storage `slot` once the block whose EVM writes are
-/// `writes` has executed on `state`.
-fn staking_storage_after(
+/// The new committee and epoch params depend on staking and governance changes
+/// made by this very block.
+/// Returns `(epoch_store_writes, evm_upgrade_slot_clears)`.
+#[cfg(feature = "zero-downtime-upgrades")]
+fn epoch_writes(
+    network: &Network,
+    state: View<'_>,
+    before: Option<Registry>,
+    height: u64,
+    writes: &[Write],
+) -> Result<(Vec<Write>, Vec<Write>), ExecuteError> {
+    let Some(params) = &network.epochs else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let closing = match before.as_ref() {
+        Some(reg) => reg
+            .epochs()
+            .iter()
+            .any(|e| e.next_road.checked_sub(1) == Some(height)),
+        None => params.closing_epoch(height).is_some(),
+    };
+    let Some(registry) = params
+        .registry_on_with_params(
+            before,
+            height,
+            network.genesis_protocol_version,
+            |slot| {
+                storage_after(
+                    state,
+                    writes,
+                    axion_gov::staking::ADDRESS.into_array(),
+                    slot,
+                )
+                .map(U256::from_be_bytes)
+            },
+            || {
+                let stored = axion_gov::params::read_autobahn_with(|slot| {
+                    storage_after(state, writes, axion_gov::params::ADDRESS.into_array(), slot)
+                })?;
+                stored.map(ConsensusParams::from_autobahn).transpose()
+            },
+        )
+        .map_err(|e| internal(e.to_string()))?
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut evm_clears = Vec::new();
+    let registry = if closing {
+        let upgrade_addr = axion_gov::upgrade::ADDRESS.into_array();
+        let read_u64 = |slot: U256| -> Result<u64, ExecuteError> {
+            storage_after(state, writes, upgrade_addr, slot)
+                .map(|b| U256::from_be_bytes(b).as_limbs()[0])
+                .map_err(|e| internal(e.to_string()))
+        };
+        let pending = axion_gov::upgrade::PendingProtocolUpgrade {
+            plan_id: read_u64(U256::from(axion_gov::upgrade::SLOT_PENDING_PLAN_ID))?,
+            version: read_u64(U256::from(axion_gov::upgrade::SLOT_PENDING_VERSION))?,
+            earliest_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EARLIEST_EPOCH))?,
+            expiry_epoch: read_u64(U256::from(axion_gov::upgrade::SLOT_EXPIRY_EPOCH))?,
+            min_readiness_bps: read_u64(U256::from(axion_gov::upgrade::SLOT_MIN_READINESS_BPS))?,
+        };
+        let newest = registry
+            .epochs()
+            .last()
+            .ok_or_else(|| internal("empty epoch registry".to_owned()))?;
+        let current_version = newest.protocol_version;
+        let target_epoch = newest.index;
+        let weights: Vec<([u8; 32], u64)> =
+            newest.members.iter().map(|m| (m.key, m.weight)).collect();
+        let plan_id = pending.plan_id;
+        let mut signal_err: Option<ExecuteError> = None;
+        let outcome = axion_gov::upgrade::evaluate_readiness_pure(
+            current_version,
+            target_epoch,
+            pending,
+            &weights,
+            |key| match read_u64(axion_gov::upgrade::validator_signal_slot(plan_id, key)) {
+                Ok(v) => v,
+                Err(e) => {
+                    if signal_err.is_none() {
+                        signal_err = Some(e);
+                    }
+                    0
+                }
+            },
+        );
+        if let Some(err) = signal_err {
+            return Err(err);
+        }
+        if outcome.cleared {
+            for slot_num in [
+                axion_gov::upgrade::SLOT_PENDING_VERSION,
+                axion_gov::upgrade::SLOT_EARLIEST_EPOCH,
+                axion_gov::upgrade::SLOT_EXPIRY_EPOCH,
+                axion_gov::upgrade::SLOT_MIN_READINESS_BPS,
+                axion_gov::upgrade::SLOT_PENDING_PLAN_ID,
+            ] {
+                let slot = U256::from(slot_num).to_be_bytes::<32>();
+                evm_clears.push(Write {
+                    key: storage_key(&upgrade_addr, &slot).to_vec(),
+                    value: None,
+                });
+            }
+        }
+        if outcome.activated {
+            registry
+                .with_newest_protocol_version(outcome.next_version)
+                .map_err(|e| internal(e.to_string()))?
+        } else {
+            registry
+        }
+    } else {
+        registry
+    };
+    Ok((
+        vec![Write {
+            key: EPOCH_KEY.to_vec(),
+            value: Some(registry.encode()),
+        }],
+        evm_clears,
+    ))
+}
+
+/// `address`'s storage `slot` once the block whose EVM writes are `writes` has
+/// executed on `state`.
+fn storage_after(
     state: View<'_>,
     writes: &[Write],
+    address: [u8; 20],
     slot: U256,
-) -> Result<U256, EpochError> {
-    let address = axion_gov::staking::ADDRESS.into_array();
+) -> Result<[u8; 32], EpochError> {
     let slot = slot.to_be_bytes::<32>();
     let key = storage_key(&address, &slot);
-    let value = match writes.iter().rev().find(|w| w.key[..] == key[..]) {
-        Some(write) => write.value.as_deref().map_or([0; 32], |v| {
+    match writes.iter().rev().find(|w| w.key[..] == key[..]) {
+        Some(write) => Ok(write.value.as_deref().map_or([0; 32], |v| {
             let mut word = [0; 32];
             word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
             word
-        }),
+        })),
         None => state
             .storage(&address, &slot)
-            .map_err(|e| EpochError::from(e.to_string()))?,
-    };
-    Ok(U256::from_be_bytes(value))
+            .map_err(|e| EpochError::from(e.to_string())),
+    }
 }
 
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks
@@ -820,6 +1100,29 @@ pub fn seal(
     network: &Network,
     tip: &Tip,
     plan: &Plan,
+) -> Result<Seal, ExecuteError> {
+    seal_inner(state, network, tip, plan, false)
+}
+
+/// Like [`seal`], and when `retain_bud` is true also keeps the sorted budlets
+/// and built BUD Merkle tree on the returned [`Seal`] with zero extra hashing.
+#[cfg(feature = "bud-proofs")]
+pub fn seal_with_bud(
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    retain_bud: bool,
+) -> Result<Seal, ExecuteError> {
+    seal_inner(state, network, tip, plan, retain_bud)
+}
+
+fn seal_inner(
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    #[cfg_attr(not(feature = "bud-proofs"), allow(unused_variables))] retain_bud: bool,
 ) -> Result<Seal, ExecuteError> {
     state
         .check_staged(&plan.pending)
@@ -911,6 +1214,18 @@ pub fn seal(
         }
     }
     let evm_lattice = lattice.checksum();
+    #[cfg(feature = "bud-proofs")]
+    let (bud_hash, bud_tree) = if retain_bud {
+        let (budlets, tree) =
+            budlets_tree(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
+        (tree.bud_hash(), Some((budlets, tree)))
+    } else {
+        (
+            budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?,
+            None,
+        )
+    };
+    #[cfg(not(feature = "bud-proofs"))]
     let bud_hash = budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
     let app_data = AppHashData {
         chain_id: network.evm.chain_id,
@@ -922,12 +1237,22 @@ pub fn seal(
         previous: tip.app_hash,
     };
     let app_hash = app_data.hash();
+    #[cfg(feature = "bud-proofs")]
+    let bud_block = bud_tree.map(|(budlets, tree)| {
+        Arc::new(BudBlock {
+            app_data,
+            budlets,
+            tree,
+        })
+    });
     Ok(Seal {
         evm_lattice,
         state_hash,
         bud_hash,
         receipt_hash,
         app_data,
+        #[cfg(feature = "bud-proofs")]
+        bud_block,
         tip: Tip {
             app_hash,
             legacy_hash: legacy,
@@ -945,6 +1270,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         base_fees,
         pending,
         removed,
+        epoch_written,
         ..
     } = plan;
     if seal.tip.block_hash != hash {
@@ -968,9 +1294,12 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         bud_hash: seal.bud_hash,
         receipt_hash: seal.receipt_hash,
         app_data: seal.app_data,
+        #[cfg(feature = "bud-proofs")]
+        bud_block: seal.bud_block,
         tip: seal.tip,
         base_fees,
         removed,
+        epoch_written,
     })
 }
 
@@ -1037,11 +1366,42 @@ pub fn seal_and_plan(
     plan: &Plan,
     next: Decoded,
 ) -> (Timed<Seal>, Timed<Plan>) {
+    seal_and_plan_inner(engine, sealer, state, network, tip, plan, next, false)
+}
+
+/// Like [`seal_and_plan`], and when `retain_bud` is true keeps the sorted
+/// budlets and built BUD Merkle tree on the returned [`Seal`].
+#[cfg(feature = "bud-proofs")]
+#[allow(clippy::too_many_arguments)]
+pub fn seal_and_plan_with_bud(
+    engine: &dyn Engine,
+    sealer: &ThreadPool,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    next: Decoded,
+    retain_bud: bool,
+) -> (Timed<Seal>, Timed<Plan>) {
+    seal_and_plan_inner(engine, sealer, state, network, tip, plan, next, retain_bud)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_and_plan_inner(
+    engine: &dyn Engine,
+    sealer: &ThreadPool,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    next: Decoded,
+    retain_bud: bool,
+) -> (Timed<Seal>, Timed<Plan>) {
     // A vote in r+1 may refer to the exact post-state of r. Make that
     // dependency explicit only for chains that pay for attestations.
     if network.participation().is_some() {
         let began = Instant::now();
-        let sealed = sealer.install(|| seal(state, network, tip, plan));
+        let sealed = sealer.install(|| seal_inner(state, network, tip, plan, retain_bud));
         let elapsed = began.elapsed();
         let started = Instant::now();
         let following = match &sealed {
@@ -1058,7 +1418,7 @@ pub fn seal_and_plan(
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| {
             let started = Instant::now();
-            let seal = seal(state, network, tip, plan);
+            let seal = seal_inner(state, network, tip, plan, retain_bud);
             sealed = Some((seal, started.elapsed(), began.elapsed()));
         });
         let started = Instant::now();
@@ -1107,6 +1467,48 @@ fn budlets_hash(changes: &[RowChange], extra: &[RowChange]) -> Result<Hash, Bloc
         })
         .collect();
     bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))
+}
+
+/// Builds the sorted owned budlets and retained BUD Merkle tree for the rows a
+/// block changes, merging `extra` (sorted) into `changes` (sorted) in key order.
+#[cfg(feature = "bud-proofs")]
+fn budlets_tree(
+    changes: &[RowChange],
+    extra: &[RowChange],
+) -> Result<(Vec<OwnedBudlet>, BudTree), BlockError> {
+    let malformed = |key: &[u8]| {
+        BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
+    };
+    let mut budlets = Vec::with_capacity(changes.len() + extra.len());
+    let (mut i, mut j) = (0, 0);
+    while i < changes.len() || j < extra.len() {
+        let row = if j >= extra.len() || (i < changes.len() && changes[i].0 <= extra[j].0) {
+            let r = &changes[i];
+            i += 1;
+            r
+        } else {
+            let r = &extra[j];
+            j += 1;
+            r
+        };
+        let (key, old, new) = row;
+        let value = match new {
+            Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
+            None => Vec::new(),
+        };
+        let (previous, since) = match old {
+            Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
+            None => (Vec::new(), 0),
+        };
+        budlets.push(OwnedBudlet {
+            key: key.clone(),
+            value,
+            previous,
+            not_modified_since: since,
+        });
+    }
+    let tree = BudTree::from_owned(&budlets).map_err(|e| BlockError::Internal(e.to_string()))?;
+    Ok((budlets, tree))
 }
 
 #[cfg(test)]

@@ -5,6 +5,173 @@
 use super::*;
 use axion_storage::history::tests::road;
 
+#[cfg(feature = "sedna")]
+#[test]
+fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
+    check_sedna_rpc_quota(20_999, false);
+    check_sedna_rpc_quota(21_000, true);
+}
+
+#[cfg(feature = "sedna")]
+fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
+    use axion_rpc::Chain as _;
+    use axion_sedna::{build_bundles, fee_address, SendParams, Variant};
+
+    let v = Validators::new(3);
+    let mut chain = chain();
+    chain.epochs = v.epochs.clone();
+    chain.next = 1;
+    chain.network.sedna_height = Some(chain.next);
+    let mut cfg = member_config(v.seeds[0], v.dir(0), &v.epochs, v.genesis);
+    // A contested lane gives Sedna one quarter of its gas budget.
+    cfg.limits.gas_wanted = 4 * lane_quota;
+    cfg.limits.gas_estimated = 4 * lane_quota;
+    let node = axion_validator::node::Node::open(cfg).unwrap();
+    chain.validator = Some(node.clone());
+
+    let lanes: Vec<_> = v.seeds.iter().map(axion_p2p::ed25519::public).collect();
+    let params = SendParams {
+        variant: Variant::Mds,
+        nonce: 1,
+        expiry: chain.next + 1,
+        fee_per_byte: 1_000_000_000_000_000,
+        gas_limit: 63_000,
+        bounty: 0,
+        symbol_len: 64,
+        decode_threshold: 3,
+        symbols_per_lane: 1,
+        lanes: &lanes,
+        sigma: [7; 32],
+    };
+    let key = k256::ecdsa::SigningKey::from_slice(&[4; 32]).unwrap();
+    let tx = transfer_with_gas(&key, 0, params.gas_limit);
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let (id, bundles) = build_bundles(&signer, &params, &tx).unwrap();
+    let raw = bundles[0].encode();
+    let payer = fee_address(chain.network.evm.chain_id, &id);
+    let fee = U256::from(params.fee_per_byte) * U256::from(raw.len());
+    chain.state = FlatState::with_account(chain.next - 1, payer, fee, 0, vec![], []).unwrap();
+
+    // The full 63k limit must pass before reserving the 21k share.
+    chain.network.gas_limit = params.gas_limit - 1;
+    let rpc = Rpc::new(chain);
+    let error = Chain::submit_sedna(&rpc, raw.clone()).unwrap_err();
+    assert_eq!(error, "Sedna gas reservation exceeds transaction limit");
+    assert_eq!(node.mempool_counts(), (0, 0));
+    rpc.chain_mut().network.gas_limit = 96_000;
+    let result = Chain::submit_sedna(&rpc, raw);
+    if fits {
+        assert_eq!(result, Ok(id));
+        assert_eq!(node.mempool_counts(), (1, 1));
+    } else {
+        assert_eq!(result.unwrap_err(), "mempool refused bundle: TooLarge");
+        assert_eq!(node.mempool_counts(), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn switches_primary_when_the_verified_road_does_not_advance() {
+    check_stalled_download(false).await;
+    check_stalled_download(true).await;
+}
+
+async fn check_stalled_download(buffering: bool) {
+    use axion_p2p::autobahn::{AppQc, StreamQcsReq};
+    use axion_p2p::ed25519::public;
+    use axion_p2p::giga::{server_config, STREAM_APP_QCS, STREAM_FULL_COMMIT_QCS};
+    use axion_p2p::handshake::{handshake_as_validator, node_id, Giga, Validator};
+    use tokio::net::TcpListener;
+
+    let chain = production_chain(public(&[1; 32]), false);
+    let chain_id = chain.network.evm.chain_id;
+    let rpc = Rpc::new(chain);
+    let accept = Giga::accept(chain_id);
+    let (requests, mut seen) = mpsc::channel(2);
+    let mut peers = vec![];
+    for seed in [[1; 32], [2; 32]] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let addr = format!("mconn://{}@{address}", node_id(&public(&seed)));
+        peers.push(crate::following::Peer {
+            address,
+            node_key: public(&seed),
+            validator_key: public(&seed),
+            tls_rpk: None,
+        });
+        let (tx, accept) = (requests.clone(), accept.clone());
+        tokio::spawn(async move {
+            while let Ok((io, _)) = listener.accept().await {
+                let val = Validator {
+                    seed: &seed,
+                    evm_rpc: "ws://v",
+                };
+                let (conn, _) = handshake_as_validator(io, &seed, &addr, val, &accept)
+                    .await
+                    .unwrap();
+                let mux = Mux::new(server_config());
+                let stall = async {
+                    let s = STREAM_FULL_COMMIT_QCS.serve(&mux).await?;
+                    let req = s.recv_msg::<StreamQcsReq>().await?;
+                    let app = STREAM_APP_QCS.serve(&mux).await?;
+                    let from = app.recv_msg::<StreamQcsReq>().await?.next_block;
+                    if buffering && seed[0] == 1 {
+                        let vote = axion_validator::app::vote(&seed, chain_id, 0, 1, [1; 32]);
+                        app.send_msg(&AppQc {
+                            vote: vote.msg,
+                            sigs: vec![vote.sig.unwrap()],
+                        })
+                        .await?;
+                    }
+                    tx.send((seed[0], req.next_block, from)).await.unwrap();
+                    std::future::pending::<Result<()>>().await
+                };
+                tokio::select! {
+                    _ = mux.run(conn.reader, conn.writer) => (),
+                    _ = stall => (),
+                }
+            }
+        });
+    }
+    let (mut streams, following) = if buffering {
+        let chain = rpc.chain();
+        let (roads, qcs, task) = crate::following::spawn_road_buffer_streams(
+            peers,
+            [3; 32],
+            chain.network.evm.chain_id,
+            chain.epochs.clone(),
+            chain.next,
+            false,
+        );
+        (Some((roads, qcs)), task)
+    } else {
+        let task = tokio::spawn(async move {
+            let _ = crate::following::follow_peers(&rpc, &peers, &[3; 32], None).await;
+        });
+        (None, task)
+    };
+    let limit = Duration::from_secs(10);
+    assert_eq!(
+        tokio::time::timeout(limit, seen.recv()).await.unwrap(),
+        Some((1, 1, 1))
+    );
+    if let Some((_, qcs)) = &mut streams {
+        let qc = tokio::time::timeout(limit, qcs.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(qc.road, 1);
+    }
+    tokio::time::pause();
+    tokio::time::advance(crate::decoding::STALL + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(limit, seen.recv()).await.unwrap(),
+        Some((2, 1, if buffering { 2 } else { 1 }))
+    );
+    following.abort();
+}
+
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
     check_decoded_roads(false, false).await;
@@ -51,6 +218,10 @@ fn reward_relay_keeps_source_committee_after_a_checked_checkpoint() {
 }
 
 fn production_chain(key: [u8; 32], score: bool) -> Chain {
+    chain_from_genesis(&production_genesis(key, score))
+}
+
+pub(super) fn production_genesis(key: [u8; 32], score: bool) -> Value {
     let operator = "0x1111111111111111111111111111111111111111";
     let stake = "1000000000000000000";
     let mut doc = serde_json::json!({
@@ -86,6 +257,10 @@ fn production_chain(key: [u8; 32], score: bool) -> Chain {
             doc["sedna_height"] = 3.into();
         }
     }
+    doc
+}
+
+pub(super) fn chain_from_genesis(doc: &Value) -> Chain {
     let genesis = axion_giga::genesis::Genesis::from_bytes(doc.to_string().as_bytes()).unwrap();
     let (network, committee, _) =
         crate::genesis::network_from_genesis(&genesis, 1, governance::RELEASE_NAMES, vec![], false)
@@ -155,7 +330,9 @@ async fn check_decoded_roads(idle: bool, score: bool) {
     v.tasks.push(tokio::spawn(async move {
         drop(axion_validator::node::serve(&server, key, node).await)
     }));
-    let follower = Follower::new(client, v.epochs.clone(), 1).await.unwrap();
+    let follower = Follower::new(client, v.epochs.clone(), 1, score)
+        .await
+        .unwrap();
     let (roads_tx, mut roads_rx) = mpsc::channel(1);
     let saved_rows: SavedRows = Arc::new(Mutex::new(None));
     let decoder = tokio::spawn(decode_roads(
@@ -270,11 +447,14 @@ async fn a_stopped_member_makes_app_qcs_again() {
     let mut chain = chain();
     chain.epochs = Registry::open(
         Genesis {
-            committee: Committee::new(vec![Member {
-                key: axion_p2p::ed25519::public(&seed),
-                joined: 0,
-                weight: 1,
-            }])
+            committee: Committee::new(
+                713715,
+                vec![Member {
+                    key: axion_p2p::ed25519::public(&seed),
+                    joined: 0,
+                    weight: 1,
+                }],
+            )
             .unwrap(),
             first_road: 1,
             length: DEFAULT_EPOCH_LENGTH,
@@ -422,7 +602,7 @@ fn committee_of(seeds: &[[u8; 32]]) -> Registry {
         weight: 1,
     });
     let genesis = Genesis {
-        committee: Committee::new(members.collect()).unwrap(),
+        committee: Committee::new(713715, members.collect()).unwrap(),
         first_road: 1,
         length: DEFAULT_EPOCH_LENGTH,
     };
@@ -771,6 +951,7 @@ fn a_follower_publishes_future_committees_at_the_closing_road() {
     let mut chain = chain();
     let closing = DEFAULT_EPOCH_LENGTH;
     let params = EpochParams {
+        chain_id: 713715,
         first_road: 1,
         params: ConsensusParams::default(),
         weights: vec![([1; 32], 1)],

@@ -198,7 +198,7 @@ impl Chain {
         };
         let chain = ChainSpec {
             chain_id: CHAIN_ID,
-            spec: SpecId::AMSTERDAM,
+            forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: self.h_batch,
         };
         self.height += 1;
@@ -1404,7 +1404,7 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
 fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
     let spec = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let context = BlockContext {

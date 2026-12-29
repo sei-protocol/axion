@@ -26,13 +26,26 @@ pub fn version_string() -> &'static str {
     };
     static ONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
-        let fees = if cfg!(feature = "legacy-fees") {
+        let legacy = if cfg!(feature = "legacy-fees") {
             ", legacy-fees"
         } else {
             ""
         };
+        let weighted = if cfg!(feature = "weighted-fees") {
+            ", weighted-fees"
+        } else {
+            ""
+        };
         let pq = if cfg!(feature = "pq") { ", pq" } else { "" };
-        format!("{} ({SHA}{fees}{pq})", env!("CARGO_PKG_VERSION"))
+        let bud = if cfg!(feature = "bud-proofs") {
+            ", bud-proofs"
+        } else {
+            ""
+        };
+        format!(
+            "{} ({SHA}{legacy}{weighted}{bud}{pq})",
+            env!("CARGO_PKG_VERSION")
+        )
     })
 }
 
@@ -128,7 +141,7 @@ pub enum Command {
         /// Inspect a stopped node's local data directory read-only instead of querying HTTP.
         #[arg(long)]
         offline: bool,
-        /// Data directory for --offline inspection (defaults to <home>/data).
+        /// Data directory for --offline (defaults to AXION_DATA, [node].data, then <home>/data).
         #[arg(long)]
         data: Option<PathBuf>,
     },
@@ -315,13 +328,18 @@ pub struct NodeArgs {
     #[arg(long)]
     pub history: Option<HistorySpec>,
 
+    /// Roads of BUD proof history kept in bud.redb beyond the last save (0 = disabled; followers only).
+    #[cfg(feature = "bud-proofs")]
+    #[arg(long)]
+    pub bud_history: Option<u64>,
+    /// Memory budget in MiB for the in-memory BUD Merkle tree LRU cache.
+    #[cfg(feature = "bud-proofs")]
+    #[arg(long)]
+    pub bud_cache_mib: Option<usize>,
+
     /// Minimum free disk space in GiB before halting saves.
     #[arg(long)]
     pub min_free_gib: Option<u64>,
-
-    /// Directory for periodic full snapshots.
-    #[arg(long)]
-    pub snapshots_dir: Option<PathBuf>,
 
     /// Directory for state-sync snapshots.
     #[arg(long)]
@@ -330,6 +348,22 @@ pub struct NodeArgs {
     /// Roads between snapshots.
     #[arg(long)]
     pub snapshot_every: Option<u64>,
+
+    /// HTTP/S3/CDN mirror base URL for chapter 04 state-sync restore on startup (repeatable).
+    #[arg(long = "state-sync-mirror")]
+    pub state_sync_mirrors: Vec<String>,
+
+    /// Target snapshot road height for `--state-sync-mirror`.
+    #[arg(long)]
+    pub state_sync_road: Option<u64>,
+
+    /// Optional pinned 32-byte manifest ID (64 hex chars) for `--state-sync-mirror`.
+    #[arg(long)]
+    pub state_sync_manifest_id: Option<String>,
+
+    /// Optional pinned 32-byte app hash (64 hex chars) for `--state-sync-mirror`.
+    #[arg(long)]
+    pub state_sync_app_hash: Option<String>,
 
     /// Validator signing key (PKCS#8 PEM).
     #[arg(long)]
@@ -473,10 +507,23 @@ pub enum SnapshotCmd {
         /// Path to the chapter 04 state-sync snapshot directory.
         path: PathBuf,
     },
-    /// Restore a chapter 04 snapshot directory or zstd/tar archive into a data directory.
+    /// Restore a chapter 04 snapshot directory or HTTP/S3 mirrors into a data directory.
     Restore {
-        /// Path to a chapter 04 snapshot directory, zstd/tar archive, or "-" for stdin.
-        path: PathBuf,
+        /// Path to a chapter 04 snapshot directory.
+        /// Omit when restoring from `--mirror`.
+        path: Option<PathBuf>,
+        /// HTTP/S3/CDN mirror base URL for chapter 04 state-sync restore (repeatable).
+        #[arg(long = "mirror")]
+        mirrors: Vec<String>,
+        /// Snapshot road height to fetch when using `--mirror`.
+        #[arg(long)]
+        road: Option<u64>,
+        /// Staging directory for resumable `--mirror` downloads (defaults to `<data>/state-sync-stage`).
+        #[arg(long)]
+        stage_dir: Option<PathBuf>,
+        /// Optional pinned 32-byte manifest ID (64 hex chars) for `--mirror`.
+        #[arg(long)]
+        manifest_id: Option<String>,
         /// Optional pinned 32-byte app hash (64 hex chars) for chapter 04 restore.
         #[arg(long)]
         app_hash: Option<String>,
@@ -767,19 +814,29 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
             data,
         } => {
             let interval_ms = crate::status::parse_interval_ms(&interval)?;
-            let offline_data = if offline {
-                Some(
-                    data.or_else(|| cli.home.as_ref().map(|h| h.join("data")))
-                        .ok_or_else(|| {
-                            CliErr::config("--offline requires --data <dir> or --home <dir>")
-                        })?,
-                )
-            } else {
-                None
-            };
-            let need_cfg = !offline
-                && (cli.config.is_some()
-                    || (cli.home.is_some() && (metrics.is_none() || rpc.is_none())));
+            if timeout == 0 {
+                return Err(CliErr::config("timeout must be greater than 0"));
+            }
+            if offline {
+                if watch {
+                    return Err(CliErr::config("--offline cannot be combined with --watch"));
+                }
+                // Read the configured backend even with --data. An offline
+                // inspection can run without a genesis or a complete node config.
+                let (file, env) = load_config_layers(cli.home.as_deref(), cli.config.as_deref())?;
+                let cfg = file.merge(env);
+                let data = data
+                    .or(cfg.node.data)
+                    .or_else(|| cli.home.map(|h| h.join("data")))
+                    .ok_or_else(|| {
+                        CliErr::config(
+                            "status --offline requires --data, AXION_DATA, [node].data or --home",
+                        )
+                    })?;
+                return crate::db_snap::run_db_inspect(&data, cfg.storage.store, cli.json);
+            }
+            let need_cfg = cli.config.is_some()
+                || (cli.home.is_some() && (metrics.is_none() || rpc.is_none()));
             let (cfg_metrics, cfg_rpc) = if need_cfg {
                 let has_file = cli.config.is_some()
                     || cli
@@ -818,7 +875,6 @@ fn dispatch(cli: Cli) -> Result<ExitCode, CliErr> {
                 interval_ms,
                 timeout_secs: timeout,
                 json: cli.json,
-                offline_data,
             })
         }
         Command::Peers { metrics, timeout } => {
@@ -1064,6 +1120,29 @@ fn resolve_optional_config(
     .map(Some)
 }
 
+fn load_config_layers(
+    home: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Result<(ConfigFile, ConfigFile), CliErr> {
+    let file = match config_path {
+        Some(path) => ConfigFile::load(path).map_err(|e| CliErr::config(e.to_string()))?,
+        None => match home.map(|h| h.join("axion.toml")) {
+            Some(default_path) => match default_path.try_exists() {
+                Ok(true) => {
+                    ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
+                }
+                Ok(false) => ConfigFile::default(),
+                Err(e) => {
+                    return Err(CliErr::config(format!("{}: {e}", default_path.display())));
+                }
+            },
+            None => ConfigFile::default(),
+        },
+    };
+    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
+    Ok((file, env))
+}
+
 /// Offline database commands auto-detect the store unless one was explicitly selected.
 fn load_and_resolve_with_store(
     home: Option<PathBuf>,
@@ -1079,22 +1158,7 @@ fn load_and_resolve_with_store(
         cli_layer.logging.format = log_format;
     }
 
-    let file = match config_path {
-        Some(path) => ConfigFile::load(&path).map_err(|e| CliErr::config(e.to_string()))?,
-        None => match home.as_ref().map(|h| h.join("axion.toml")) {
-            Some(default_path) => match default_path.try_exists() {
-                Ok(true) => {
-                    ConfigFile::load(&default_path).map_err(|e| CliErr::config(e.to_string()))?
-                }
-                Ok(false) => ConfigFile::default(),
-                Err(e) => {
-                    return Err(CliErr::config(format!("{}: {e}", default_path.display())));
-                }
-            },
-            None => ConfigFile::default(),
-        },
-    };
-    let env = ConfigFile::from_env().map_err(|e| CliErr::config(e.to_string()))?;
+    let (file, env) = load_config_layers(home.as_deref(), config_path.as_deref())?;
     let explicit_store = cli_layer.storage.store.is_some()
         || env.storage.store.is_some()
         || file.storage.store.is_some();
@@ -1177,9 +1241,19 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     cfg.storage.store = args.store;
     cfg.storage.history = args.history;
     cfg.storage.min_free_gib = args.min_free_gib;
-    cfg.storage.snapshots_dir = args.snapshots_dir;
     cfg.storage.state_sync_dir = args.state_sync_dir;
     cfg.storage.snapshot_every = args.snapshot_every;
+    if !args.state_sync_mirrors.is_empty() {
+        cfg.storage.state_sync_mirrors = Some(args.state_sync_mirrors);
+    }
+    cfg.storage.state_sync_road = args.state_sync_road;
+    cfg.storage.state_sync_manifest_id = args.state_sync_manifest_id;
+    cfg.storage.state_sync_app_hash = args.state_sync_app_hash;
+    #[cfg(feature = "bud-proofs")]
+    {
+        cfg.storage.bud_history = args.bud_history;
+        cfg.storage.bud_cache_mib = args.bud_cache_mib;
+    }
 
     let v = ValidatorLayer {
         key: args.validator_key,
@@ -1254,6 +1328,10 @@ fn run_snapshot(
         SnapshotCmd::Inspect { path } => crate::db_snap::run_snapshot_inspect(&path, json),
         SnapshotCmd::Restore {
             path,
+            mirrors,
+            road,
+            stage_dir,
+            manifest_id,
             app_hash,
             genesis,
             data,
@@ -1266,7 +1344,35 @@ fn run_snapshot(
             layer.storage.store = store;
             layer.storage.history = history;
             let resolved = load_and_resolve(home, config_path, log_level, log_format, layer)?;
-            crate::db_snap::run_snapshot_restore(&resolved, path, app_hash.as_deref(), json)
+            if !mirrors.is_empty() {
+                if path.is_some() {
+                    return Err(CliErr::config(
+                        "pass either a local snapshot path or --mirror, not both",
+                    ));
+                }
+                let road = road.ok_or_else(|| {
+                    CliErr::config("--road is required when restoring from --mirror")
+                })?;
+                crate::db_snap::run_snapshot_restore_mirrors(
+                    &resolved,
+                    mirrors,
+                    road,
+                    stage_dir,
+                    manifest_id.as_deref(),
+                    app_hash.as_deref(),
+                    json,
+                )
+            } else {
+                if road.is_some() || stage_dir.is_some() || manifest_id.is_some() {
+                    return Err(CliErr::config(
+                        "--road, --stage-dir, and --manifest-id require --mirror",
+                    ));
+                }
+                let path = path.ok_or_else(|| {
+                    CliErr::config("provide a snapshot path or one or more --mirror URLs")
+                })?;
+                crate::db_snap::run_snapshot_restore(&resolved, path, app_hash.as_deref(), json)
+            }
         }
         SnapshotCmd::Import {
             path,
@@ -1291,12 +1397,27 @@ fn run_snapshot(
 /// and the devnet translator. Never rewrite the network's consensus rules.
 pub(crate) fn parse_genesis(bytes: &[u8]) -> Result<Genesis, String> {
     let genesis = Genesis::from_bytes(bytes)?;
-    if cfg!(feature = "legacy-fees")
-        && genesis.evm_distribution.as_ref().is_some_and(|d| {
-            d.track_collected_fees || d.settlement_offset.is_some() || d.production_window.is_some()
-        })
-    {
-        return Err("this genesis requires tracked fees. Rebuild axion without legacy-fees".into());
+    if let Some(d) = &genesis.evm_distribution {
+        // Networks without distribution have no fee split to select. Keep
+        // both feature flags visible in --version even for a conflicting build.
+        if cfg!(all(feature = "legacy-fees", feature = "weighted-fees")) {
+            return Err(
+                "legacy-fees and weighted-fees conflict. Rebuild with only one fee feature".into(),
+            );
+        }
+        if cfg!(feature = "legacy-fees")
+            && (d.track_collected_fees
+                || d.settlement_offset.is_some()
+                || d.production_window.is_some())
+        {
+            return Err(
+                "this genesis requires tracked fees. Rebuild axion without legacy-fees".into(),
+            );
+        }
+        // Genesis validation already checks the full profile and deadlines.
+        if cfg!(feature = "weighted-fees") && d.participation.is_none() {
+            return Err("weighted-fees requires evm_distribution.participation. Rebuild axion without weighted-fees for this genesis".into());
+        }
     }
     Ok(genesis)
 }

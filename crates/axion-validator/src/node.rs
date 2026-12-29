@@ -397,6 +397,11 @@ impl Node {
         self.lock().consensus.index()
     }
 
+    /// The road after the last one executed since this member opened, or 0.
+    pub fn executed_below(&self) -> u64 {
+        self.lock_mempool().executed_below()
+    }
+
     /// What this member has done since it opened.
     pub fn stats(&self) -> &Stats {
         &self.stats
@@ -621,7 +626,13 @@ impl Node {
         let Some(epoch) = self.epochs.epoch(road) else {
             return;
         };
-        let v = app::vote(&self.seed, epoch.index, road, app_hash);
+        let v = app::vote(
+            &self.seed,
+            epoch.committee.chain_id(),
+            epoch.index,
+            road,
+            app_hash,
+        );
         if let Some(rewards) = &self.rewards {
             if epoch.committee.member(&self.key).is_some() {
                 rewards.capture_app(self, road, &v);

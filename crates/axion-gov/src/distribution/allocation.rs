@@ -12,7 +12,7 @@ pub(super) fn share(pool: U256, stake: U256, total: U256) -> U256 {
 /// Apply the score before the only downward rounding. Three u64 denominators
 /// and the sum of three u32 weights need fewer than 226 bits. Each term is
 /// bounded by its contribution to that denominator.
-pub(super) fn weighted_share(
+pub fn weighted_share(
     pool: U256,
     stake: U256,
     total: U256,

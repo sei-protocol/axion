@@ -39,7 +39,7 @@ pub(super) fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, HashedRoad) {
     };
     let env = Env {
         chain_id: chain.network.evm.chain_id,
-        spec: chain.network.evm.spec,
+        spec: chain.network.evm.spec_at(1_700_000_000),
         number: due.height - 1,
         timestamp: 1_700_000_000,
         time_nanos: 1_700_000_000_000_000_000,
@@ -187,7 +187,7 @@ fn follows_a_road_calling_the_inactive_staking_address() {
     assert!(receipt.status);
     assert!(receipt.logs.is_empty());
     assert_eq!(chain.next, number + 1);
-    let app_hash = hex!("095a7a15d1d853c8a1a0dc9ffec458ef07d1276f9e89f06862947260e6b877a8");
+    let app_hash = hex!("b53361ea57682369f10c52428b738fc70da15f8dc66acad41226dfc18594e2b8");
     chain.receive(number, app_hash).unwrap();
     assert_eq!(chain.hashes.checked, number);
 }

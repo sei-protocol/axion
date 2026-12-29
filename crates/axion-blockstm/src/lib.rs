@@ -799,7 +799,7 @@ mod tests {
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{keccak256, Bytes, Signature, TxKind, B256};
     use axion_engine::NoNatives;
-    use axion_executor::{decode_block, ChainSpec, FlatState, SpecId};
+    use axion_executor::{decode_block, ChainSpec, FlatState, ForkSchedule};
     use axion_state_layout::{balance_key, flat};
     use k256::ecdsa::SigningKey;
 
@@ -807,7 +807,7 @@ mod tests {
     fn independent_transfers_run_in_parallel_on_both_interpreters() {
         let chain = ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         };
         let keys = (1..=8u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
@@ -841,7 +841,7 @@ mod tests {
         let txs = decode_block(&raw, &chain).txs;
         let env = Env {
             chain_id: chain.chain_id,
-            spec: chain.spec,
+            spec: chain.spec_at(0),
             number: 5,
             timestamp: 1_700_000_000,
             time_nanos: 1_700_000_000_000_000_000,

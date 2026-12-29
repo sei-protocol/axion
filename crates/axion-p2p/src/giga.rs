@@ -5,13 +5,16 @@
 use std::collections::BTreeMap;
 use std::io::Result;
 
+use prost::encoding::{
+    decode_key, decode_varint, encode_key, encode_varint, skip_field, DecodeContext, WireType,
+};
 use prost::Message;
 
 use crate::autobahn::{
     self as ab, Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, LaneQc, SignedAppVote,
     SignedBlock, SignedLaneProposal, SignedLaneVote, SignedTipVote, StreamQcsReq,
 };
-use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
+use crate::mux::{invalid, Config, Kind, KindConfig, Mux, Stream};
 
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
@@ -64,17 +67,23 @@ pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (512 * KB, 20));
 pub const CONSENSUS: Rpc = rpc(6, 10, (3 * MB, 1), (KB, 1));
 pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (800 * KB, 20));
 pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (LANE_MESSAGE, 1));
+pub const STREAM_VALIDATOR_ADDRS: Rpc = rpc(9, 2, (4 * KB, 64), (4 * KB, 64));
+// Keep each window within the classical 256 KiB budget.
+const PQ_ADDRS: Rpc = rpc(STREAM_VALIDATOR_ADDRS.kind, 2, (40 * KB, 6), (40 * KB, 6));
 
 /// The stream kinds that carry live validator lane blocks, which travel on
 /// the bulk connection where a peer has one.
 pub const BULK_KINDS: [Kind; 1] = [STREAM_LANE_PROPOSALS.kind];
 
-/// The stream kinds that carry road catch-up for followers and lagging
-/// peers, which travel on the sync connection where a peer has one.
-/// Kind 9 (`STREAM_VALIDATOR_ADDRS` in SIP-9) is reserved on Sync.
-pub const SYNC_KINDS: [Kind; 3] = [STREAM_FULL_COMMIT_QCS.kind, GET_BLOCK.kind, 9];
+/// The stream kinds that carry road catch-up and validator address streams,
+/// which travel on the sync connection where a peer has one.
+pub const SYNC_KINDS: [Kind; 3] = [
+    STREAM_FULL_COMMIT_QCS.kind,
+    GET_BLOCK.kind,
+    STREAM_VALIDATOR_ADDRS.kind,
+];
 
-const ALL: [Rpc; 9] = [
+const ALL: [Rpc; 10] = [
     PING,
     STREAM_LANE_PROPOSALS,
     STREAM_LANE_VOTES,
@@ -84,6 +93,7 @@ const ALL: [Rpc; 9] = [
     CONSENSUS,
     STREAM_FULL_COMMIT_QCS,
     GET_BLOCK,
+    STREAM_VALIDATOR_ADDRS,
 ];
 
 /// The name of each RPC in `ALL`, in the same order.
@@ -97,6 +107,7 @@ const NAMES: [&str; ALL.len()] = [
     "consensus",
     "full_commit_qcs",
     "get_block",
+    "validator_addrs",
 ];
 
 /// The name of the RPC whose stream kind is `kind`, or `other`.
@@ -132,10 +143,22 @@ pub fn server_config() -> Config {
     })
 }
 
+/// Only the streams used by `serve::serve` for finalized roads and liveness.
+pub fn sync_only(mut config: Config) -> Config {
+    let kinds = [PING, STREAM_FULL_COMMIT_QCS, STREAM_APP_QCS, GET_BLOCK];
+    config
+        .kinds
+        .retain(|kind, _| kinds.iter().any(|r| r.kind == *kind));
+    config
+}
+
 impl Rpc {
     // A 40-member SHAKE QC carries up to 40 signatures of 35,664 bytes.
     // Keep the receive windows small enough for roughly the same queued bytes.
-    fn limits(&self) -> Self {
+    pub(crate) fn limits(&self) -> Self {
+        if self.kind == STREAM_VALIDATOR_ADDRS.kind && crate::hot::enabled() {
+            return PQ_ADDRS;
+        }
         #[cfg(feature = "pq")]
         if crate::hot::shake_scheduled() {
             let mut rpc = *self;
@@ -195,7 +218,7 @@ pub struct StreamLaneProposalsReq {
 pub struct LaneProposal {
     #[prost(message, optional, tag = "3")]
     pub lane_proposal: Option<SignedBlock>,
-    #[prost(message, optional, tag = "4")]
+    #[prost(message, optional, tag = "100")]
     pub lane_proposal_v4: Option<SignedLaneProposal>,
 }
 
@@ -249,7 +272,7 @@ pub struct LaneVote {
     #[prost(message, optional, tag = "5")]
     pub lane_qc: Option<LaneQc>,
     /// The vote of a member of a post-quantum committee, for all lanes.
-    #[prost(message, optional, tag = "6")]
+    #[prost(message, optional, tag = "100")]
     pub tip_vote: Option<SignedTipVote>,
 }
 
@@ -294,7 +317,7 @@ pub async fn consensus(mux: &Mux) -> Result<Stream> {
 }
 
 /// Opens a stream of the blocks of `lane` from `first` on; read them with
-/// `recv_msg::<LaneProposal>`.
+/// `recv_lane_proposal`.
 pub async fn stream_lane_proposals(mux: &Mux, lane: LaneId, first: u64) -> Result<Stream> {
     let s = STREAM_LANE_PROPOSALS.call(mux).await?;
     s.send_msg(&StreamLaneProposalsReq {
@@ -303,6 +326,75 @@ pub async fn stream_lane_proposals(mux: &Mux, lane: LaneId, first: u64) -> Resul
     })
     .await?;
     Ok(s)
+}
+
+/// The number of [`ab::Payload::reward_evidence`].
+const REWARD_EVIDENCE: u32 = 100;
+
+/// Receives a message whose lane block payloads are at one of `payloads`, each
+/// a path of field numbers. Without `participation` a payload has no reward
+/// evidence, so its field is as unknown as any other.
+// TODO: seid does not define this field, so it is dropped to match. Revisit
+// once participation rewards are agreed across clients.
+async fn recv_payloads<M: Message + Default>(
+    s: &Stream,
+    payloads: &[&[u32]],
+    participation: bool,
+) -> Result<M> {
+    let mut raw = s.recv().await?;
+    if !participation {
+        for payload in payloads {
+            if let Some(known) = without_field(&raw, payload, REWARD_EVIDENCE) {
+                raw = known;
+            }
+        }
+    }
+    M::decode(raw.as_slice()).map_err(invalid)
+}
+
+/// `msg` without the fields numbered `field`, of any wire type, in the messages
+/// at `path`. `None` if it has none or is malformed, which decoding it reports.
+fn without_field(msg: &[u8], path: &[u32], field: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut copied = 0;
+    let mut rest = msg;
+    while !rest.is_empty() {
+        let start = msg.len() - rest.len();
+        let (tag, wire) = decode_key(&mut rest).ok()?;
+        let inner = match path.split_first() {
+            Some((&next, path)) if tag == next && wire == WireType::LengthDelimited => {
+                let len = usize::try_from(decode_varint(&mut rest).ok()?).ok()?;
+                let (body, after) = rest.split_at_checked(len)?;
+                rest = after;
+                without_field(body, path, field)
+            }
+            _ => {
+                skip_field(wire, tag, &mut rest, DecodeContext::default()).ok()?;
+                (path.is_empty() && tag == field).then(Vec::new)
+            }
+        };
+        let Some(inner) = inner else { continue };
+        out.extend_from_slice(&msg[copied..start]);
+        copied = msg.len() - rest.len();
+        if !path.is_empty() {
+            encode_key(tag, wire, &mut out);
+            encode_varint(inner.len() as u64, &mut out);
+            out.extend_from_slice(&inner);
+        }
+    }
+    (copied > 0).then(|| {
+        out.extend_from_slice(&msg[copied..]);
+        out
+    })
+}
+
+/// The payload of either lane proposal encoding.
+const LANE_PROPOSAL_PAYLOADS: [&[u32]; 2] = [&[3, 1, 2], &[100, 1, 2, 2]];
+
+/// Receives a lane block from a stream of `stream_lane_proposals`. Its reward
+/// evidence is dropped without `participation`.
+pub async fn recv_lane_proposal(s: &Stream, participation: bool) -> Result<LaneProposal> {
+    recv_payloads(s, &LANE_PROPOSAL_PAYLOADS, participation).await
 }
 
 /// Opens a stream of a committee member's lane votes; read them with
@@ -330,15 +422,22 @@ async fn open(rpc: &Rpc, mux: &Mux) -> Result<Stream> {
 }
 
 /// Fetches the lane block at `offset` among the headers of road `index`'s
-/// FullCommitQC, or `None` if the peer does not have it.
-pub async fn get_block(mux: &Mux, index: u64, offset: u64) -> Result<Option<Block>> {
+/// FullCommitQC, or `None` if the peer does not have it. Its reward evidence is
+/// dropped without `participation`.
+pub async fn get_block(
+    mux: &Mux,
+    index: u64,
+    offset: u64,
+    participation: bool,
+) -> Result<Option<Block>> {
     let s = GET_BLOCK.call(mux).await?;
     let pos = LaneBlockPos {
         index: Some(index),
         offset: Some(offset),
     };
     s.send_msg(&GetBlockReq { pos: Some(pos) }).await?;
-    Ok(s.recv_msg::<GetBlockResp>().await?.block)
+    let resp: GetBlockResp = recv_payloads(&s, &[&[2, 2]], participation).await?;
+    Ok(resp.block)
 }
 
 #[cfg(test)]
@@ -389,10 +488,72 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn drops_unknown_payload_fields_as_seid_does() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/unknown_payload_fields.json")).unwrap();
+        let message =
+            |v: &serde_json::Value| hex::decode(v["get_block_resp"].as_str().unwrap()).unwrap();
+        let sent_on = message(&file["output"]);
+        let cases = file["cases"].as_array().unwrap();
+        let (server, client) = pair().await;
+        let served: Vec<_> = cases.iter().map(message).collect();
+        tokio::spawn(async move {
+            loop {
+                let s = GET_BLOCK.serve(&server).await.unwrap();
+                let pos = s.recv_msg::<GetBlockReq>().await.unwrap().pos.unwrap();
+                let block = &served[pos.offset.unwrap() as usize];
+                s.send(block).await.unwrap();
+            }
+        });
+        for (offset, case) in cases.iter().enumerate() {
+            let block = get_block(&client, 1, offset as u64, false).await.unwrap();
+            let encoded = GetBlockResp { block }.encode_to_vec();
+            assert_eq!(encoded, sent_on, "{}", case["name"]);
+        }
+        let block = get_block(&client, 1, 0, true).await.unwrap().unwrap();
+        assert_eq!(block.payload.unwrap().reward_evidence, [[8, 1, 1]]);
+        for offset in 1..cases.len() as u64 {
+            let refused = get_block(&client, 1, offset, true).await.unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn finds_the_payload_of_each_lane_proposal_encoding() {
+        for (epoch_index, path) in [None, Some(3)].into_iter().zip(LANE_PROPOSAL_PAYLOADS) {
+            let proposal = |reward_evidence| {
+                LaneProposal::from_block(SignedBlock {
+                    msg: Some(Block {
+                        payload: Some(Payload {
+                            txs: vec![vec![1], vec![2; 300]],
+                            reward_evidence,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    sig: Some(ab::Signature::default()),
+                    epoch_index,
+                })
+                .encode_to_vec()
+            };
+            let known = proposal(vec![]);
+            let carried = proposal(vec![vec![4; 200], vec![]]);
+            assert_eq!(without_field(&known, path, REWARD_EVIDENCE), None);
+            assert_eq!(without_field(&carried, path, REWARD_EVIDENCE), Some(known));
+            for cut in 1..carried.len() {
+                let cut = &carried[..cut];
+                assert_eq!(without_field(cut, path, REWARD_EVIDENCE), None);
+                assert!(LaneProposal::decode(cut).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn fetches_qcs_and_blocks() {
         let (server, client) = pair().await;
         let qc = |index| AppQc {
             vote: Some(AppProposal {
+                chain_id: Some(713715),
                 road_index: Some(index),
                 ..Default::default()
             }),
@@ -432,7 +593,7 @@ pub(crate) mod tests {
         for i in 5..30 {
             assert_eq!(s.recv_msg::<AppQc>().await.unwrap(), qc(i));
         }
-        assert_eq!(get_block(&client, 1, 0).await.unwrap(), Some(block));
-        assert_eq!(get_block(&client, 1, 1).await.unwrap(), None);
+        assert_eq!(get_block(&client, 1, 0, true).await.unwrap(), Some(block));
+        assert_eq!(get_block(&client, 1, 1, true).await.unwrap(), None);
     }
 }

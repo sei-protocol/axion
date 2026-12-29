@@ -14,7 +14,7 @@ use axion_engine::{
 };
 use axion_executor::{
     decode_block, execute_block, execute_block_over, execute_block_with, AccountInfo, ChainSpec,
-    FlatState, SpecId,
+    FlatState, ForkSchedule,
 };
 use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use axion_types::{BlockContext, OrderedBlock};
@@ -276,7 +276,7 @@ fn case(seed: u64) -> Case {
 fn chain() -> ChainSpec {
     ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     }
 }
@@ -314,7 +314,7 @@ fn production_block_stm_accepts_wide_base_fee() {
         &block,
         &ChainSpec {
             chain_id: 713_700,
-            spec: SpecId::AMSTERDAM,
+            forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: None,
         },
     )
@@ -354,7 +354,7 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     let context = &block.context;
     let env = Env {
         chain_id: CHAIN_ID,
-        spec: chain().spec,
+        spec: chain().spec_at(0),
         number: context.number,
         timestamp: context.timestamp,
         time_nanos: context.time_nanos,
@@ -814,7 +814,7 @@ fn balance_credit_overflow_halts_all_engines() {
 
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
         h_batch: Some(0),
     };
     let blockstm = BlockStm {

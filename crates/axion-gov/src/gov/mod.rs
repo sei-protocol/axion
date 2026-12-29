@@ -39,7 +39,7 @@ const WEI_PER_USEI: u64 = 1_000_000_000_000;
 const PAGE_LIMIT: u64 = 100;
 const PAGE_KEY_LENGTH: usize = 8;
 
-const UNKNOWN_METHOD_GAS: u64 = 3_000;
+pub(crate) const UNKNOWN_METHOD_GAS: u64 = 3_000;
 const TRANSACTION_GAS: u64 = 2_000;
 const TRANSACTION_BYTE_GAS: u64 = 30;
 const QUERY_GAS: u64 = 1_000;
@@ -56,9 +56,12 @@ pub fn escrow() -> Address {
 }
 
 /// The validators that vote, by `evm_voter`, each at its consensus power.
+/// When `staking` is true, once staking bonds its first set, votes are weighted
+/// by staking's bonded validators and delegations instead of `validators`.
 #[derive(Debug, Clone, Default)]
 pub struct Electorate {
     validators: Vec<(Address, U256)>,
+    staking: bool,
 }
 
 impl Electorate {
@@ -66,17 +69,121 @@ impl Electorate {
         let voters: BTreeMap<_, _> = voters.into_iter().collect();
         Self {
             validators: voters.into_iter().filter(|(_, w)| !w.is_zero()).collect(),
+            staking: false,
         }
     }
 
-    fn contains(&self, voter: Address) -> bool {
-        self.validators
-            .binary_search_by_key(&voter, |(a, _)| *a)
-            .is_ok()
+    /// Switches this electorate to read staking's bonded set once staking starts,
+    /// falling back to the genesis `evm_voter` set before then.
+    pub fn with_staking(mut self) -> Self {
+        self.staking = true;
+        self
     }
 
-    fn total(&self) -> U256 {
-        self.validators.iter().map(|(_, w)| *w).sum()
+    pub(crate) fn may_change(&self, closing_epoch: bool, state: &mut dyn NativeState) -> bool {
+        if !self.staking {
+            return false;
+        }
+        closing_epoch || !crate::staking::started(state)
+    }
+
+    pub(crate) fn bonded_validators(
+        &self,
+        state: &mut dyn NativeState,
+    ) -> Result<Vec<store::ElectorateValidator>, String> {
+        if self.staking && crate::staking::started(state) {
+            let stakes = crate::staking::bonded_stakes(state)?;
+            return Ok(stakes
+                .into_iter()
+                .filter(|(_, tokens, shares)| !tokens.is_zero() && !shares.is_zero())
+                .map(|(operator, tokens, shares)| store::ElectorateValidator {
+                    operator,
+                    tokens,
+                    shares,
+                })
+                .collect());
+        }
+        Ok(self
+            .validators
+            .iter()
+            .map(|&(operator, weight)| store::ElectorateValidator {
+                operator,
+                tokens: weight,
+                shares: weight,
+            })
+            .collect())
+    }
+
+    pub(crate) fn delegation_count(&self, state: &mut dyn NativeState, delegator: Address) -> u64 {
+        if self.staking && crate::staking::started(state) {
+            crate::staking::delegation_count(state, delegator)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn delegation(
+        &self,
+        state: &mut dyn NativeState,
+        delegator: Address,
+        validator: Address,
+    ) -> U256 {
+        if self.staking && crate::staking::started(state) {
+            crate::staking::delegation_shares(state, delegator, validator)
+        } else {
+            U256::ZERO
+        }
+    }
+
+    pub(crate) fn delegations(
+        &self,
+        state: &mut dyn NativeState,
+        delegator: Address,
+    ) -> Vec<(Address, U256)> {
+        if !self.staking || !crate::staking::started(state) {
+            return Vec::new();
+        }
+        let ops = crate::staking::delegator_validators(state, delegator);
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            let shares = crate::staking::delegation_shares(state, delegator, op);
+            if !shares.is_zero() {
+                out.push((op, shares));
+            }
+        }
+        out
+    }
+}
+
+/// Freezes `delegator`'s pre-change shares in `validator` for every held
+/// electorate that includes `validator` and has not already frozen the pair.
+pub fn freeze_delegation(state: &mut dyn NativeState, delegator: Address, validator: Address) {
+    let mut g = GovStore::new(state);
+    let (first, last) = g.held_electorates();
+    if first > last {
+        return;
+    }
+    let mut shares = None;
+    let val_key = address_key(validator);
+    let del_key = address_key(delegator);
+    let mut k = first;
+    while k <= last && k - first < store::MAX_HELD_ELECTORATES {
+        if g.in_electorate(k, validator)
+            && GovStore::frozen_validators(k, delegator)
+                .add(&mut g.s, val_key)
+                .is_some()
+        {
+            let s = *shares.get_or_insert_with(|| {
+                if crate::staking::started(g.state()) {
+                    crate::staking::delegation_shares(g.state(), delegator, validator)
+                } else {
+                    U256::ZERO
+                }
+            });
+            g.set_frozen_shares(k, delegator, validator, s);
+            GovStore::frozen_delegators(k).add(&mut g.s, del_key);
+        }
+        k += 1;
     }
 }
 
@@ -87,27 +194,35 @@ pub struct Genesis {
     /// The first proposal's id; 0 means 1.
     pub starting_proposal_id: u64,
     pub applied_upgrades: Vec<String>,
+    /// Autobahn epoch consensus parameters written into the params contract.
+    pub autobahn: Option<params::Autobahn>,
 }
 
-/// Writes `genesis` into state unless gov's params are already there.
+/// Writes `genesis` into state unless gov's params are already there, and
+/// writes `genesis.autobahn` when set and not yet written.
 pub fn write_genesis(
     state: &mut dyn NativeState,
     genesis: &Genesis,
     number: u64,
 ) -> Result<(), String> {
-    if params::has_gov(state) {
-        return Ok(());
-    }
-    params::write_gov(state, &genesis.params)?;
-    params::write_evm(state, &params::Evm::genesis())?;
-    if genesis.starting_proposal_id != 0 {
-        let mut g = GovStore::new(state);
-        if g.last_proposal_id() != 0 {
-            return Err("gov already has proposals".into());
+    if !params::has_gov(state) {
+        params::write_gov(state, &genesis.params)?;
+        params::write_evm(state, &params::Evm::genesis())?;
+        if genesis.starting_proposal_id != 0 {
+            let mut g = GovStore::new(state);
+            if g.last_proposal_id() != 0 {
+                return Err("gov already has proposals".into());
+            }
+            g.set_starting_proposal_id(genesis.starting_proposal_id);
         }
-        g.set_starting_proposal_id(genesis.starting_proposal_id);
+        upgrade::write_genesis(state, &genesis.applied_upgrades, number)?;
     }
-    upgrade::write_genesis(state, &genesis.applied_upgrades, number)
+    if !params::has_autobahn(state) {
+        if let Some(autobahn) = &genesis.autobahn {
+            params::write_autobahn(state, autobahn)?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs gov's end block, returning the failures it moved past.
@@ -120,6 +235,27 @@ pub fn end_block(
     end::end_block(electorate, &mut GovStore::new(state), number, now)
 }
 
+/// Runs gov's end block with the active epoch and protocol version for Chapter 06 proposals.
+pub fn end_block_with_protocol(
+    electorate: &Electorate,
+    state: &mut dyn NativeState,
+    number: u64,
+    now: u64,
+    closing_epoch: bool,
+    current_epoch: u64,
+    active_version: u64,
+) -> Vec<Failure> {
+    end::end_block_with_protocol(
+        electorate,
+        &mut GovStore::new(state),
+        number,
+        now,
+        closing_epoch,
+        current_epoch,
+        active_version,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
     Vote,
@@ -129,6 +265,10 @@ enum Method {
     SubmitParamChange,
     SubmitUpgrade,
     SubmitCancel,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    SubmitProtocolUpgrade,
+    #[cfg(feature = "zero-downtime-upgrades")]
+    SubmitCancelProtocolUpgrade,
     Proposal,
     Proposals,
     GetVote,
@@ -149,6 +289,10 @@ static METHODS: LazyLock<Vec<([u8; 4], Method)>> = LazyLock::new(|| {
         ("submitParamChangeProposal(string,string,bool,(string,string,bytes)[])", Method::SubmitParamChange),
         ("submitSoftwareUpgradeProposal(string,string,bool,(string,uint64,string))", Method::SubmitUpgrade),
         ("submitCancelSoftwareUpgradeProposal(string,string,bool,string)", Method::SubmitCancel),
+        #[cfg(feature = "zero-downtime-upgrades")]
+        ("submitProtocolUpgradeProposal(string,string,bool,uint64,uint64,uint64,uint64)", Method::SubmitProtocolUpgrade),
+        #[cfg(feature = "zero-downtime-upgrades")]
+        ("submitCancelProtocolUpgradeProposal(string,string,bool,uint64)", Method::SubmitCancelProtocolUpgrade),
         ("proposal(uint64)", Method::Proposal),
         ("proposals(int32,address,address,bytes)", Method::Proposals),
         ("getVote(uint64,address)", Method::GetVote),
@@ -193,8 +337,25 @@ impl Method {
         matches!(
             self,
             Deposit | SubmitText | SubmitParamChange | SubmitUpgrade | SubmitCancel
-        )
+        ) || {
+            #[cfg(feature = "zero-downtime-upgrades")]
+            {
+                matches!(self, SubmitProtocolUpgrade | SubmitCancelProtocolUpgrade)
+            }
+            #[cfg(not(feature = "zero-downtime-upgrades"))]
+            {
+                false
+            }
+        }
     }
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+pub(crate) fn is_zero_downtime_method(input: &[u8]) -> bool {
+    matches!(
+        method(input),
+        Some(Method::SubmitProtocolUpgrade | Method::SubmitCancelProtocolUpgrade)
+    )
 }
 
 pub fn required_gas(input: &[u8]) -> u64 {
@@ -239,19 +400,17 @@ pub fn run(
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
 ) -> NativeOutcome {
-    let deferred = crate::distribution::storage::DistributionStore::new(state)
-        .settlement_offset()
-        .is_some();
-    run_with_settlement(electorate, call, state, deferred)
+    let offset = crate::distribution::storage::DistributionStore::new(state).settlement_offset();
+    run_with_settlement(electorate, call, state, offset)
 }
 
 pub(crate) fn run_with_settlement(
     electorate: &Electorate,
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
-    deferred: bool,
+    settlement_offset: Option<u64>,
 ) -> NativeOutcome {
-    match dispatch(electorate, call, state, deferred) {
+    match dispatch(electorate, call, state, settlement_offset) {
         Ok(out) => NativeOutcome::Return(out.into()),
         Err(Stop::Halt(message)) => NativeOutcome::Halt(message),
         Err(Stop::Revert(message)) => NativeOutcome::Revert(abi::revert(&message).into()),
@@ -277,7 +436,7 @@ fn dispatch(
     electorate: &Electorate,
     call: &NativeCall<'_>,
     state: &mut dyn NativeState,
-    deferred: bool,
+    settlement_offset: Option<u64>,
 ) -> Res<Vec<u8>> {
     if !params::has_gov(state) {
         return Err(halt("gov starts after the first block"));
@@ -372,8 +531,8 @@ fn dispatch(
                 decode::<(sol_data::Bytes, sol_data::Bytes, Bool, Array<ParamChange>)>(args)?;
             content::check_text(&title, &description).map_err(revert)?;
             let params = content::changes(&changes);
-            if deferred {
-                params::check_deferred_changes(&params).map_err(revert)?;
+            if let Some(offset) = settlement_offset {
+                params::check_deferred_changes(&params, offset).map_err(revert)?;
             } else {
                 params::check_changes(&params).map_err(revert)?;
             }
@@ -419,6 +578,63 @@ fn dispatch(
                     title,
                     description,
                     name,
+                    isExpedited: is_expedited,
+                }),
+            )
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        Method::SubmitProtocolUpgrade => {
+            let (
+                title,
+                description,
+                is_expedited,
+                version,
+                earliest_epoch,
+                expiry_epoch,
+                min_readiness_bps,
+            ) = decode::<(
+                sol_data::Bytes,
+                sol_data::Bytes,
+                Bool,
+                Uint<64>,
+                Uint<64>,
+                Uint<64>,
+                Uint<64>,
+            )>(args)?;
+            content::check_text(&title, &description).map_err(revert)?;
+            upgrade::validate_protocol_upgrade_basic(
+                version,
+                earliest_epoch,
+                expiry_epoch,
+                min_readiness_bps,
+            )
+            .map_err(revert)?;
+            submit(
+                &ctx,
+                &mut g,
+                Content::ProtocolUpgrade(ProtocolUpgradeContent {
+                    title,
+                    description,
+                    version,
+                    earliestEpoch: earliest_epoch,
+                    expiryEpoch: expiry_epoch,
+                    minReadinessBps: min_readiness_bps,
+                    isExpedited: is_expedited,
+                }),
+            )
+        }
+        #[cfg(feature = "zero-downtime-upgrades")]
+        Method::SubmitCancelProtocolUpgrade => {
+            let (title, description, is_expedited, plan_id) =
+                decode::<(sol_data::Bytes, sol_data::Bytes, Bool, Uint<64>)>(args)?;
+            content::check_text(&title, &description).map_err(revert)?;
+            submit(
+                &ctx,
+                &mut g,
+                Content::CancelProtocolUpgrade(CancelProtocolUpgradeContent {
+                    title,
+                    description,
+                    planId: plan_id,
                     isExpedited: is_expedited,
                 }),
             )
@@ -542,7 +758,7 @@ fn dispatch(
                 .proposal(id)
                 .ok_or_else(|| halt(format!("unknown proposal: {id}")))?;
             if prop.status == STATUS_VOTING_PERIOD {
-                tally::live(electorate, &mut g, id)
+                tally::live(electorate, &mut g, id, prop.voting_end_time)
                     .map_err(halt)?
                     .record(&mut prop);
             }

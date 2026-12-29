@@ -13,6 +13,7 @@ pub mod metrics;
 use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::panic;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 #[cfg(feature = "pq")]
 use std::sync::OnceLock;
@@ -335,6 +336,8 @@ pub struct Published {
     /// The base fee a transaction must pay to be eligible at every road the
     /// head schedules one for.
     base_fee: RwLock<U256>,
+    /// The head block timestamp (Unix seconds) used to resolve the active fork.
+    timestamp: AtomicU64,
 }
 
 impl Published {
@@ -346,6 +349,7 @@ impl Published {
             view: RwLock::default(),
             merge,
             base_fee: RwLock::new(U256::ZERO),
+            timestamp: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&published);
         thread::Builder::new()
@@ -412,6 +416,14 @@ impl Published {
             #[cfg(feature = "pq")]
             params: OnceLock::new(),
         });
+    }
+
+    pub fn set_timestamp(&self, timestamp: u64) {
+        self.timestamp.store(timestamp, Ordering::Relaxed);
+    }
+
+    pub fn timestamp(&self) -> u64 {
+        self.timestamp.load(Ordering::Relaxed)
     }
 
     pub fn set_base_fee(&self, base_fee: U256) {
@@ -704,11 +716,12 @@ impl Gate {
     /// The context of the next block, as far as admission checks a
     /// transaction against it.
     fn env(&self) -> Env {
+        let timestamp = self.published.timestamp();
         Env {
             chain_id: self.evm.chain_id,
-            spec: self.evm.spec,
+            spec: self.evm.spec_at(timestamp),
             number: 0,
-            timestamp: 0,
+            timestamp,
             time_nanos: 0,
             gas_limit: self.gas_limit,
             coinbase: Address::ZERO,
@@ -1574,5 +1587,43 @@ mod tests {
         assert_eq!(balance(&absent(3), Address::ZERO), U256::ZERO);
         assert_eq!(balance(&absent(4), SENDER), U256::ZERO);
         assert_eq!(balance(&view(4, Some(0)), SENDER), U256::ZERO);
+    }
+
+    #[test]
+    fn admission_uses_published_timestamp_for_fork_schedule() {
+        let mut gate = admission(None);
+        gate.evm.forks = axion_executor::ForkSchedule {
+            osaka_time: Some(1_000),
+            sei_amsterdam_time: Some(2_000),
+        };
+        gate.gas_limit = 30_000_000;
+
+        let env_before = gate.env();
+        assert_eq!(env_before.spec, SpecId::PRAGUE);
+        assert_eq!(env_before.timestamp, 0);
+
+        let high_gas = decoded(
+            TxEip1559 {
+                chain_id: gate.evm.chain_id,
+                gas_limit: 20_000_000,
+                to: TxKind::Call(Address::repeat_byte(0xaa)),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature())
+            .into(),
+        );
+        assert_eq!(check_tx(&high_gas, &env_before), Ok(()));
+
+        gate.published.set_timestamp(1_000);
+        let env_osaka = gate.env();
+        assert_eq!(env_osaka.spec, SpecId::OSAKA);
+        assert!(check_tx(&high_gas, &env_osaka).is_err());
+
+        gate.published.set_timestamp(2_000);
+        assert_eq!(gate.env().spec, SpecId::AMSTERDAM);
+
+        gate.evm.forks = axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS;
+        gate.published.set_timestamp(0);
+        assert_eq!(gate.env().spec, SpecId::AMSTERDAM);
     }
 }

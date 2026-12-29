@@ -18,6 +18,7 @@ import (
 
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/gov"
+	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/params"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
 	atypes "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/types"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/config"
@@ -367,6 +368,246 @@ func stakingCases(seed int64, chains int) []tcase {
 	var cases []tcase
 	for c := range chains {
 		cases = append(cases, stakingChain(seed, c)...)
+	}
+	cases = append(cases, autobahnParamsChain()...)
+	cases = append(cases, govStakingElectorateChain()...)
+	return cases
+}
+
+// autobahnParamsChain runs a governed chain that updates the autobahn params
+// subspace via governance and reads the updated value back from 0x1013.
+func autobahnParamsChain() []tcase {
+	voter := newStakingAccount("autobahn-params/voter/0")
+	fc := stakingConfig("autobahn-params", []stakingAccount{voter}, []int64{10}, nil)
+	fc.EVMStaking = utils.None[evmStaking]()
+	fc.Validators[0].EVMStake = utils.None[evmGenesisStake]()
+	govParams := gov.DefaultParams()
+	fc.Validators[0].EVMVoter = utils.Some(voter.addr)
+	deposit := new(big.Int).Set(govParams.MinDeposit)
+	fc.EVMAlloc[voter.addr] = genesisAccount{
+		Balance: utils.Some(hexAmount(new(big.Int).Add(deposit, sei(100)))),
+		Nonce:   0,
+	}
+	raw := marshalAutobahn(fc)
+	nativeGenesis := marshalNativeGenesis(fc, nil)
+	if _, err := loadAutobahn(string(raw)); err != nil {
+		panic(fmt.Errorf("autobahn params chain: %w", err))
+	}
+	signer := ethtypes.LatestSignerForChainID(big.NewInt(chainID))
+	type paramChange struct {
+		Subspace string
+		Key      string
+		Value    []byte
+	}
+	word := func(v uint64) []byte { return common.BigToHash(new(big.Int).SetUint64(v)).Bytes() }
+	submitData, err := gov.ABI.Pack(
+		gov.SubmitParamChangeProposalMethod,
+		"autobahn",
+		"update autobahn params",
+		false,
+		[]paramChange{
+			{Subspace: params.SubspaceAutobahn, Key: params.KeyAutobahnEpochLength, Value: word(54_000)},
+			{Subspace: params.SubspaceAutobahn, Key: params.KeyAutobahnLaneRangeCap, Value: word(12)},
+			{Subspace: params.SubspaceAutobahn, Key: params.KeyAutobahnMaxTxs, Value: word(1_500)},
+		},
+	)
+	if err != nil {
+		panic(err)
+	}
+	voteData, err := gov.ABI.Pack(gov.VoteMethod, uint64(1), int32(1))
+	if err != nil {
+		panic(err)
+	}
+	queryData, err := params.ABI.Pack(params.ParamMethod, params.SubspaceAutobahn, params.KeyAutobahnEpochLength)
+	if err != nil {
+		panic(err)
+	}
+	sign := func(nonce uint64, to common.Address, value *big.Int, data []byte) string {
+		tx := &ethtypes.DynamicFeeTx{
+			ChainID:   big.NewInt(chainID),
+			Nonce:     nonce,
+			GasTipCap: new(big.Int),
+			GasFeeCap: big.NewInt(1),
+			Gas:       5_000_000,
+			To:        &to,
+			Value:     value,
+			Data:      data,
+		}
+		b, err := ethtypes.MustSignNewTx(voter.key, signer, tx).MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		return hexutil.Encode(b)
+	}
+	steps := []struct {
+		number uint64
+		ts     uint64
+		txs    []string
+	}{
+		{1, stakingStart + 1, []string{}},
+		{2, stakingStart + 2, []string{
+			sign(0, gov.Address, deposit, submitData),
+			sign(1, gov.Address, new(big.Int), voteData),
+			sign(2, params.Address, new(big.Int), queryData),
+		}},
+	}
+	var (
+		pre   = []account{}
+		cases []tcase
+	)
+	epoch := uint64(0)
+	for _, step := range steps {
+		ctx := blockCtx{
+			Number:     step.number,
+			Timestamp:  step.ts,
+			GasLimit:   30_000_000,
+			Coinbase:   "0x00000000000000000000000000000000000000fe",
+			BaseFee:    common.Hash{}.Hex(),
+			Prevrandao: common.Hash{}.Hex(),
+			ParentHash: common.Hash{}.Hex(),
+			Epoch:      &epoch,
+		}
+		in := input{ChainID: chainID, Fork: "sei-amsterdam", Context: ctx, PreState: pre, Txs: step.txs, Autobahn: string(raw), Genesis: nativeGenesis}
+		o, err := run(in)
+		if err != nil || !o.Valid {
+			panic(fmt.Errorf("autobahn params block %d: err=%v valid=%v msg=%s", step.number, err, o.Valid, o.Error))
+		}
+		for i, rc := range o.Receipts {
+			if rc == nil || rc.Status != 1 {
+				panic(fmt.Errorf("autobahn params block %d tx %d reverted", step.number, i))
+			}
+		}
+		cases = append(cases, tcase{Name: fmt.Sprintf("autobahn-params/%d", step.number), Input: in, Output: o})
+		pre = o.PostState
+	}
+	return cases
+}
+
+// govStakingElectorateChain runs a staking-enabled governed chain where votes
+// end across delegation changes and an epoch close while votes are counted.
+func govStakingElectorateChain() []tcase {
+	op0 := newStakingAccount("gov-staking/op/0")
+	op1 := newStakingAccount("gov-staking/op/1")
+	del0 := newStakingAccount("gov-staking/del/0")
+	fc := stakingConfig("gov-staking", []stakingAccount{op0, op1}, []int64{10, 100}, []stakingAccount{del0})
+	govParams := gov.DefaultParams()
+	govParams.VotingPeriod = uint64(2 * stakingBlockSeconds * time.Second)
+	govParams.ExpeditedVotingPeriod = uint64(stakingBlockSeconds * time.Second)
+	govParams.MinDeposit = sei(1)
+	govParams.MinExpeditedDeposit = sei(2)
+	fc.EVMGovernance = utils.Some(evmGovernance{
+		Params: newEVMGovernanceParams(govParams),
+	})
+	raw := marshalAutobahn(fc)
+	nativeGenesis := marshalNativeGenesis(fc, nil)
+	if _, err := loadAutobahn(string(raw)); err != nil {
+		panic(fmt.Errorf("gov staking electorate chain: %w", err))
+	}
+	signer := ethtypes.LatestSignerForChainID(big.NewInt(chainID))
+	nonces := map[common.Address]uint64{op0.addr: 3}
+	sign := func(from stakingAccount, to common.Address, value *big.Int, data []byte) string {
+		tx := &ethtypes.DynamicFeeTx{
+			ChainID:   big.NewInt(chainID),
+			Nonce:     nonces[from.addr],
+			GasTipCap: new(big.Int),
+			GasFeeCap: big.NewInt(1),
+			Gas:       5_000_000,
+			To:        &to,
+			Value:     value,
+			Data:      data,
+		}
+		nonces[from.addr]++
+		b, err := ethtypes.MustSignNewTx(from.key, signer, tx).MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		return hexutil.Encode(b)
+	}
+	pack := func(abiFn func() ([]byte, error)) []byte {
+		b, err := abiFn()
+		if err != nil {
+			panic(err)
+		}
+		return b
+	}
+	delOp0 := pack(func() ([]byte, error) { return staking.ABI.Pack(staking.DelegateMethod, op0.addr) })
+	undelOp0 := pack(func() ([]byte, error) { return staking.ABI.Pack(staking.UndelegateMethod, op0.addr, sei(25)) })
+	submit1 := pack(func() ([]byte, error) { return gov.ABI.Pack(gov.SubmitTextProposalMethod, "p1", "staking electorate", false) })
+	submit2 := pack(func() ([]byte, error) { return gov.ABI.Pack(gov.SubmitTextProposalMethod, "p2", "across epoch close", true) })
+	vote1Yes := pack(func() ([]byte, error) { return gov.ABI.Pack(gov.VoteMethod, uint64(1), int32(1)) })
+	vote1No := pack(func() ([]byte, error) { return gov.ABI.Pack(gov.VoteMethod, uint64(1), int32(3)) })
+	vote2Yes := pack(func() ([]byte, error) { return gov.ABI.Pack(gov.VoteMethod, uint64(2), int32(1)) })
+	vote2No := pack(func() ([]byte, error) { return gov.ABI.Pack(gov.VoteMethod, uint64(2), int32(3)) })
+	tally1 := pack(func() ([]byte, error) { return gov.ABI.Pack(gov.TallyResultMethod, uint64(1)) })
+
+	const epochLength = uint64(3)
+	type step struct {
+		number uint64
+		txs    []string
+	}
+	// Block 1 (epoch 0): genesis setup.
+	// Block 2 (epoch 0): del0 delegates 25 SEI to op0 (activates after epoch 1 closes at block 6).
+	// Blocks 3..6: advance through epoch 0 and epoch 1 closes.
+	// Block 7 (epoch 2): submit p1 (ends at block 9, closing epoch 2); op0 & del0 vote YES, op1 votes NO.
+	// Block 8 (epoch 2): del0 stages undelegation of 25 SEI from op0; submit expedited p2 (ends at block 9).
+	// Block 9 (closing epoch 2): p1 & p2 settle with staking electorate; query tallyResult(1).
+	// Blocks 10..12 (closing epoch 3): undelegation takes effect at epoch 3 close; settle release work.
+	steps := []step{
+		{1, []string{}},
+		{2, []string{sign(del0, staking.Address, sei(25), delOp0)}},
+		{3, []string{}},
+		{4, []string{}},
+		{5, []string{}},
+		{6, []string{}},
+		{7, []string{
+			sign(op0, gov.Address, sei(1), submit1),
+			sign(op0, gov.Address, new(big.Int), vote1Yes),
+			sign(del0, gov.Address, new(big.Int), vote1Yes),
+			sign(op1, gov.Address, new(big.Int), vote1No),
+		}},
+		{8, []string{
+			sign(del0, staking.Address, new(big.Int), undelOp0),
+			sign(op0, gov.Address, sei(2), submit2),
+			sign(op0, gov.Address, new(big.Int), vote2Yes),
+			sign(del0, gov.Address, new(big.Int), vote2Yes),
+			sign(op1, gov.Address, new(big.Int), vote2No),
+		}},
+		{9, []string{sign(op0, gov.Address, new(big.Int), tally1)}},
+		{10, []string{}},
+		{11, []string{}},
+		{12, []string{}},
+	}
+	var (
+		pre   = []account{}
+		cases []tcase
+	)
+	for _, s := range steps {
+		epoch := (s.number - 1) / epochLength
+		ctx := blockCtx{
+			Number:     s.number,
+			Timestamp:  stakingStart + s.number*stakingBlockSeconds,
+			GasLimit:   30_000_000,
+			Coinbase:   "0x00000000000000000000000000000000000000fe",
+			BaseFee:    common.Hash{}.Hex(),
+			Prevrandao: common.Hash{}.Hex(),
+			ParentHash: common.Hash{}.Hex(),
+			Epoch:      &epoch,
+		}
+		if s.number%epochLength == 0 {
+			ctx.ClosingEpoch = &epoch
+		}
+		in := input{ChainID: chainID, Fork: "sei-amsterdam", Context: ctx, PreState: pre, Txs: s.txs, Autobahn: string(raw), Genesis: nativeGenesis}
+		o, err := run(in)
+		if err != nil || !o.Valid {
+			panic(fmt.Errorf("gov staking electorate block %d: err=%v valid=%v msg=%s", s.number, err, o.Valid, o.Error))
+		}
+		for i, rc := range o.Receipts {
+			if rc == nil || rc.Status != 1 {
+				panic(fmt.Errorf("gov staking electorate block %d tx %d reverted", s.number, i))
+			}
+		}
+		cases = append(cases, tcase{Name: fmt.Sprintf("gov-staking-electorate/%d", s.number), Input: in, Output: o})
+		pre = o.PostState
 	}
 	return cases
 }

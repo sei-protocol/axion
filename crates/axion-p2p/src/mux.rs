@@ -235,7 +235,7 @@ fn is_connect(id: u64) -> bool {
     id & 1 == 0
 }
 
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+pub(crate) fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::new(ErrorKind::InvalidData, error)
 }
 

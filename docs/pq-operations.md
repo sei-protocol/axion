@@ -69,6 +69,12 @@ Set `pq_consensus` to `mldsa44` (`0x01`), `mldsa65` (`0x08`), `mldsa87` (`0x09`)
 
 List changes in increasing epoch order and never repeat a scheme. The schedule is fixed at startup and pinned to the data directory, not selected by governance or by a timeout. To generate a local test network with that switch, add `--consensus mldsa65 --fallback-epoch 5` to `axion-pqload net`.
 
+## Move a validator
+
+Stop the old instance before moving its keys and current data directory. Keep both `validator/addr-version.a` and `validator/addr-version.b` if present. They record the last address version reserved across restarts. Do not roll back consensus state.
+
+If the address records are missing, check the system clock before restarting. Axion uses Unix milliseconds as a floor. If a peer still has a higher version for the old endpoint, Axion republishes above that version when it receives the signed announcement. Keep a configured peer reachable for that exchange.
+
 ## Peer transport
 
 `AXION_TRANSPORT=tls` (or `[p2p].transport = "tls"` in `axion.toml`) carries peer connections over mutually authenticated TLS 1.3 across three sockets (control, bulk, and sync), instead of the SecretConnection that sei-chain uses. It works in both classical and `--features pq` builds, uses post-quantum algorithms only (ML-KEM-1024, AES-256-GCM-SHA384, and RFC 7250 raw public keys derived from the node seed), and supports optional `tls_rpk` hex pins per peer in `[[p2p.peers]]` of `axion.toml`. `AXION_TLS_SIG_ALG` selects `ml-dsa-65` or `ml-dsa-87` (default `ml-dsa-87`). Every node in the network must enable `AXION_TRANSPORT=tls` and set the same `AXION_TLS_SIG_ALG` (restarting together when upgrading); it is experimental and off by default.

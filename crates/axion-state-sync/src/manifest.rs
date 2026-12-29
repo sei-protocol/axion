@@ -3,6 +3,7 @@
 use axion_giga::apphash::{AppHashData, Hash, DATA_LEN};
 use axion_lthash::{framed_entry_hash, LtHash};
 use axion_state_layout::flat::Database;
+use rayon::prelude::*;
 
 use crate::chunk::{cut_database, object_id, Cutter};
 use crate::rows::{database_of, db_index, parse_chunk_rows, DATABASES};
@@ -185,12 +186,23 @@ pub fn build_snapshot<'a>(
     params: &Params,
 ) -> Result<BuiltSnapshot, Error> {
     let mut writer = SnapshotWriter::new(*params);
-    let mut chunks = Vec::new();
+    let mut raw = Vec::new();
     for (db_idx, (&db, rows)) in DATABASES.iter().zip(by_db.iter()).enumerate() {
-        for chunk in cut_database(db, rows.iter().copied(), params)? {
-            chunks.push(writer.seal(db_idx, chunk)?);
+        for bytes in cut_database(db, rows.iter().copied(), params)? {
+            let seq = writer.pushed_seq[db_idx];
+            writer.pushed_seq[db_idx] = seq + 1;
+            raw.push(RawChunk {
+                db: db_idx,
+                seq,
+                bytes,
+            });
         }
     }
+    let chunks = writer
+        .seal_batch(raw)?
+        .into_iter()
+        .map(|chunk| chunk.bytes)
+        .collect();
     let built = writer.manifest(app_data)?;
     Ok(BuiltSnapshot {
         manifest: built.manifest,
@@ -202,13 +214,28 @@ pub fn build_snapshot<'a>(
     })
 }
 
-/// Builds a chapter 04 snapshot from rows that arrive one database after
-/// another in canonical order, each in strictly ascending key order. It holds
-/// at most one chunk, and hands each chunk to its caller to store.
+/// A sealed chunk with its content-addressed `Blake3-256` ID and raw bytes.
+pub struct SealedChunk {
+    pub id: ObjectId,
+    pub bytes: Vec<u8>,
+}
+
+/// An unsealed chunk closed by [`SnapshotWriter::push`], ready to be hashed
+/// and indexed by [`SnapshotWriter::seal_batch`].
+pub struct RawChunk {
+    db: usize,
+    seq: u64,
+    bytes: Vec<u8>,
+}
+
+/// Builds a chapter 04 snapshot from rows that arrive in any database
+/// interleaving, provided each database's rows arrive in strictly ascending
+/// key order. Holds at most one open chunk per database.
 pub struct SnapshotWriter {
     params: Params,
-    db: usize,
-    cutter: Cutter,
+    cutters: [Cutter; 4],
+    pushed_seq: [u64; 4],
+    sealed_seq: [u64; 4],
     lattice: LtHash,
     sections: [Vec<ChunkRef>; 4],
 }
@@ -217,69 +244,102 @@ impl SnapshotWriter {
     pub fn new(params: Params) -> Self {
         Self {
             params,
-            db: 0,
-            cutter: Cutter::new(DATABASES[0], params),
+            cutters: std::array::from_fn(|i| Cutter::new(DATABASES[i], params)),
+            pushed_seq: [0; 4],
+            sealed_seq: [0; 4],
             lattice: LtHash::new(),
             sections: Default::default(),
         }
     }
 
     /// Adds a row and returns the chunk that it closes, if any.
-    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<RawChunk>, Error> {
         let db = database_of(key).map(db_index).ok_or_else(|| {
             Error::new(
                 Step::C4,
                 "row key is empty or under forbidden _meta/ prefix",
             )
         })?;
-        if db < self.db {
-            return Err(Error::new(
-                Step::C4,
-                "rows are not in canonical database order",
-            ));
-        }
-        // A database ends its last chunk; the first row of the next one
-        // cannot close a chunk, so at most one chunk closes here.
-        let mut closed = None;
-        if db > self.db {
-            closed = self.next_cutter(db).map(|chunk| (self.db, chunk));
-            self.db = db;
-        }
-        if let Some(chunk) = self.cutter.push(key, value)? {
-            closed = Some((db, chunk));
-        }
-        closed.map(|(db, chunk)| self.seal(db, chunk)).transpose()
+        Ok(self.cutters[db].push(key, value)?.map(|bytes| {
+            let seq = self.pushed_seq[db];
+            self.pushed_seq[db] = seq + 1;
+            RawChunk { db, seq, bytes }
+        }))
     }
 
-    /// Returns the last chunk, if any, and the manifest over every chunk.
+    /// Seals `chunks` in parallel (LtHash, object ID, and first key), folds
+    /// them into the manifest in order, and returns the sealed chunks.
+    pub fn seal_batch(&mut self, chunks: Vec<RawChunk>) -> Result<Vec<SealedChunk>, Error> {
+        let mut expected = self.sealed_seq;
+        for raw in &chunks {
+            if raw.seq != expected[raw.db] {
+                return Err(Error::new(
+                    Step::W1,
+                    "unsealed chunks dropped or passed to seal_batch out of order",
+                ));
+            }
+            expected[raw.db] += 1;
+        }
+
+        let sealed = chunks
+            .into_par_iter()
+            .map(|raw| -> Result<_, Error> {
+                let parsed = parse_chunk_rows(&raw.bytes)?;
+                let mut lattice = LtHash::new();
+                for row in &parsed {
+                    lattice.add(&framed_entry_hash(row.framed));
+                }
+                let first_key = parsed[0].key.to_vec();
+                let length = u32::try_from(raw.bytes.len())
+                    .map_err(|_| Error::new(Step::W1, "chunk length exceeds u32::MAX"))?;
+                let id = object_id(&raw.bytes);
+                Ok((
+                    raw.db,
+                    lattice,
+                    ChunkRef {
+                        id,
+                        length,
+                        first_key,
+                    },
+                    raw.bytes,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        let mut out = Vec::with_capacity(sealed.len());
+        for (db, lattice, chunk_ref, bytes) in sealed {
+            let id = chunk_ref.id;
+            self.lattice.merge(&lattice);
+            self.sections[db].push(chunk_ref);
+            self.sealed_seq[db] += 1;
+            out.push(SealedChunk { id, bytes });
+        }
+        Ok(out)
+    }
+
+    /// Closes any remaining open chunks across all four databases and builds
+    /// the manifest over every sealed chunk.
     pub fn finish(
         mut self,
         app_data: AppHashData,
-    ) -> Result<(Option<Vec<u8>>, BuiltManifest), Error> {
-        let last = self.next_cutter(self.db);
-        let last = last.map(|chunk| self.seal(self.db, chunk)).transpose()?;
-        Ok((last, self.manifest(app_data)?))
-    }
-
-    fn next_cutter(&mut self, db: usize) -> Option<Vec<u8>> {
-        let next = Cutter::new(DATABASES[db], self.params);
-        std::mem::replace(&mut self.cutter, next).finish()
-    }
-
-    fn seal(&mut self, db: usize, chunk: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let parsed = parse_chunk_rows(&chunk)?;
-        for row in &parsed {
-            self.lattice.add(&framed_entry_hash(row.framed));
+    ) -> Result<(Vec<SealedChunk>, BuiltManifest), Error> {
+        if self.sealed_seq != self.pushed_seq {
+            return Err(Error::new(
+                Step::W1,
+                "SnapshotWriter::finish called with unsealed chunks from push",
+            ));
         }
-        let first_key = parsed[0].key.to_vec();
-        let length = u32::try_from(chunk.len())
-            .map_err(|_| Error::new(Step::W1, "chunk length exceeds u32::MAX"))?;
-        self.sections[db].push(ChunkRef {
-            id: object_id(&chunk),
-            length,
-            first_key,
-        });
-        Ok(chunk)
+        let mut raw = Vec::new();
+        for (db, cutter) in self.cutters.iter_mut().enumerate() {
+            let next = Cutter::new(DATABASES[db], self.params);
+            if let Some(bytes) = std::mem::replace(cutter, next).finish() {
+                let seq = self.pushed_seq[db];
+                self.pushed_seq[db] = seq + 1;
+                raw.push(RawChunk { db, seq, bytes });
+            }
+        }
+        let last = self.seal_batch(raw)?;
+        Ok((last, self.manifest(app_data)?))
     }
 
     fn manifest(self, mut app_data: AppHashData) -> Result<BuiltManifest, Error> {
@@ -300,5 +360,126 @@ impl SnapshotWriter {
             state_hash,
             app_hash,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Params;
+
+    #[test]
+    fn streaming_interleaved_multi_chunk_matches_build_snapshot() {
+        let params = Params {
+            min_chunk: 64,
+            max_chunk: 256,
+            boundary_bits: 1,
+            max_manifest: 1 << 20,
+        };
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0u16..40 {
+            let mut acc_key = b"evm/\x0a".to_vec();
+            acc_key.extend_from_slice(&[0u8; 18]);
+            acc_key.extend_from_slice(&i.to_be_bytes());
+            rows.push((acc_key, vec![0x11; 49]));
+
+            let mut sto_key = b"evm/\x03".to_vec();
+            sto_key.extend_from_slice(&[0u8; 50]);
+            sto_key.extend_from_slice(&i.to_be_bytes());
+            rows.push((sto_key, vec![0x22; 40]));
+
+            let misc_key = format!("misc/{i:04}").into_bytes();
+            rows.push((misc_key, vec![0x33; 32]));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let app_data = AppHashData {
+            chain_id: 1,
+            height: 10,
+            block_hash: [0u8; 32],
+            state_hash: [0u8; 32],
+            bud_hash: [0u8; 32],
+            receipt_hash: [0u8; 32],
+            previous: [0u8; 32],
+        };
+        let mut by_db_vecs: [Vec<(&[u8], &[u8])>; 4] = Default::default();
+        for (k, v) in &rows {
+            let idx = db_index(database_of(k).unwrap());
+            by_db_vecs[idx].push((k.as_slice(), v.as_slice()));
+        }
+        let expected_built = build_snapshot(
+            app_data,
+            [
+                by_db_vecs[0].as_slice(),
+                by_db_vecs[1].as_slice(),
+                by_db_vecs[2].as_slice(),
+                by_db_vecs[3].as_slice(),
+            ],
+            &params,
+        )
+        .unwrap();
+
+        let mut writer = SnapshotWriter::new(params);
+        let mut batch = Vec::new();
+        let mut sealed_ids = Vec::new();
+        let mut flushes = 0usize;
+        for (k, v) in &rows {
+            if let Some(raw) = writer.push(k, v).unwrap() {
+                batch.push(raw);
+                if batch.len() >= 2 {
+                    for chunk in writer.seal_batch(std::mem::take(&mut batch)).unwrap() {
+                        sealed_ids.push(chunk.id);
+                    }
+                    flushes += 1;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            for chunk in writer.seal_batch(batch).unwrap() {
+                sealed_ids.push(chunk.id);
+            }
+        }
+        let (last, built) = writer.finish(app_data).unwrap();
+        for chunk in last {
+            sealed_ids.push(chunk.id);
+        }
+
+        assert!(flushes >= 1, "test should exercise mid-stream seal_batch");
+        assert_eq!(built.manifest_id, expected_built.manifest_id);
+        assert_eq!(built.manifest_bytes, expected_built.manifest_bytes);
+        let mut expected_ids: Vec<ObjectId> =
+            expected_built.chunks.iter().map(|c| object_id(c)).collect();
+        expected_ids.sort_unstable();
+        sealed_ids.sort_unstable();
+        assert_eq!(sealed_ids, expected_ids);
+    }
+
+    #[test]
+    fn finish_rejects_dropped_unsealed_chunk() {
+        let params = Params {
+            min_chunk: 32,
+            max_chunk: 96,
+            boundary_bits: 1,
+            max_manifest: 1 << 20,
+        };
+        let mut writer = SnapshotWriter::new(params);
+        let mut closed = 0;
+        for i in 0u16..20 {
+            let key = format!("misc/{i:04}").into_bytes();
+            if writer.push(&key, &[0x44; 40]).unwrap().is_some() {
+                closed += 1;
+            }
+        }
+        assert!(closed > 0);
+        let app_data = AppHashData {
+            chain_id: 1,
+            height: 1,
+            block_hash: [0u8; 32],
+            state_hash: [0u8; 32],
+            bud_hash: [0u8; 32],
+            receipt_hash: [0u8; 32],
+            previous: [0u8; 32],
+        };
+        assert!(writer.finish(app_data).is_err());
     }
 }

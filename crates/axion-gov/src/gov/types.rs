@@ -41,6 +41,23 @@ alloy_sol_types::sol! {
         bool isExpedited;
     }
 
+    struct ProtocolUpgradeContent {
+        bytes title;
+        bytes description;
+        uint64 version;
+        uint64 earliestEpoch;
+        uint64 expiryEpoch;
+        uint64 minReadinessBps;
+        bool isExpedited;
+    }
+
+    struct CancelProtocolUpgradeContent {
+        bytes title;
+        bytes description;
+        uint64 planId;
+        bool isExpedited;
+    }
+
     struct WeightedVoteOption {
         int32 option;
         uint256 weight;

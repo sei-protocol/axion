@@ -214,16 +214,37 @@ async fn serves_the_ethereum_api() {
 
     assert_eq!(get("eth_chainId", rpc_params![]).await, json!("0xae3f2"));
     assert_eq!(get("eth_blockNumber", rpc_params![]).await, json!("0x0"));
-    let fees = get("eth_feeHistory", rpc_params!["0x4", "latest", [50]]).await;
+    let method = "eth_feeHistory";
+    let fees = get(method, rpc_params!["0x4", "latest", [0.0, 12.5, 100.0]]).await;
     assert_eq!(fees["oldestBlock"], json!("0x0"));
-    assert_eq!(fees["reward"], json!([["0x3b9aca00"]]));
-    assert!(client
-        .request::<Value, _>(
-            "eth_feeHistory",
-            rpc_params!["0x1", "latest", vec![50; 101]]
-        )
-        .await
-        .is_err());
+    assert_eq!(
+        fees["reward"],
+        json!([["0x3b9aca00", "0x3b9aca00", "0x3b9aca00"]])
+    );
+    assert_eq!(
+        get(method, rpc_params!["0x0", "0x1", [50, 10]]).await,
+        json!({"oldestBlock": "0x0", "gasUsedRatio": []})
+    );
+    let too_many = (0..=100).collect::<Vec<_>>();
+    for (count, last, percentiles) in [
+        ("0x0", json!({}), json!([])),
+        ("0x0", json!("latest"), json!(50)),
+        ("0x0", json!("latest"), json!(["50"])),
+        ("0x1", json!("0x1"), json!([])),
+        ("0x1", json!("latest"), json!([50, 10])),
+        ("0x1", json!("latest"), json!([50, 50])),
+        ("0x1", json!("latest"), json!([-1])),
+        ("0x1", json!("latest"), json!([100.1])),
+        ("0x1", json!("latest"), json!(["50"])),
+        ("0x1", json!("latest"), json!(50)),
+        ("0x1", json!("latest"), json!(too_many)),
+    ] {
+        let params = rpc_params![count, &last, &percentiles];
+        let Err(ClientError::Call(error)) = client.request::<Value, _>(method, params).await else {
+            panic!("{method} should reject {last} {percentiles}");
+        };
+        assert_eq!(error.code(), -32602, "{last} {percentiles}");
+    }
     let call = json!({"to": hex20(answer)});
     assert_eq!(
         get("eth_call", rpc_params![call.clone(), "latest"]).await,
@@ -231,9 +252,71 @@ async fn serves_the_ethereum_api() {
     );
     let transfer = json!({"from": hex20(address(&alice)), "to": hex20(bob), "value": "0x1"});
     assert_eq!(
-        get("eth_estimateGas", rpc_params![transfer]).await,
+        get("eth_estimateGas", rpc_params![transfer.clone()]).await,
         json!("0x5208")
     );
+    let empty = json!({hex20(address(&alice)): {}});
+    let zero = json!({hex20(address(&alice)): {"balance": "0x0"}});
+    let sender = alloy_primitives::Address::from(address(&alice)).to_checksum(None);
+    for (method, expected) in [("eth_call", "0x"), ("eth_estimateGas", "0x5208")] {
+        let params = rpc_params![transfer.clone(), "latest", empty.clone()];
+        assert_eq!(get(method, params).await, json!(expected));
+        let params = rpc_params![transfer.clone(), "latest", zero.clone()];
+        let err = client
+            .request::<Value, _>(method, params)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Call(e) if e.code() == -32000));
+
+        let mut tx = transfer.clone();
+        tx["chainId"] = json!("0xae3f2");
+        tx["gasPrice"] = Value::Null;
+        tx["maxFeePerGas"] = json!("0x0");
+        assert_eq!(get(method, rpc_params![tx]).await, json!(expected));
+        for (key, value, message) in [
+            ("chainId", "0x1", "chainId does not match"),
+            ("maxFeePerGas", "0x0", "both gasPrice"),
+            ("maxPriorityFeePerGas", "0x0", "both gasPrice"),
+        ] {
+            let mut tx = transfer.clone();
+            tx["gasPrice"] = json!("0x0");
+            tx[key] = json!(value);
+            let params = rpc_params![tx];
+            let result = client.request::<Value, _>(method, params).await;
+            let Err(ClientError::Call(error)) = result else {
+                panic!("{method} should reject {key}");
+            };
+            assert_eq!(error.code(), -32000);
+            assert!(error.message().contains(message), "{error}");
+        }
+
+        let mut tx = transfer.clone();
+        tx["maxPriorityFeePerGas"] = json!("0x0");
+        assert_eq!(get(method, rpc_params![&tx]).await, json!(expected));
+        tx["maxPriorityFeePerGas"] = json!("0x2");
+        tx["maxFeePerGas"] = json!("0x2");
+        assert_eq!(get(method, rpc_params![tx]).await, json!(expected));
+        for cap in [None, Some(1)] {
+            let mut tx = transfer.clone();
+            tx["maxPriorityFeePerGas"] = json!("0x2");
+            if let Some(cap) = cap {
+                tx["maxFeePerGas"] = json!(format!("0x{cap:x}"));
+            }
+            let result = client.request::<Value, _>(method, rpc_params![tx]).await;
+            let Err(ClientError::Call(error)) = result else {
+                panic!("{method} should reject a tip above the fee cap");
+            };
+            assert_eq!(error.code(), -32000);
+            let cap = cap.unwrap_or_default();
+            assert_eq!(
+                error.message(),
+                format!(
+                    "max priority fee per gas higher than max fee per gas: address {sender}, \
+                     maxPriorityFeePerGas: 2, maxFeePerGas: {cap}"
+                )
+            );
+        }
+    }
     let unfunded = json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5"});
     let funded = json!({hex20([0xf0; 20]): {"balance": "0x5"}});
     assert_eq!(
@@ -629,8 +712,8 @@ impl axion_rpc::Chain for Routed {
     fn chain_id(&self) -> u64 {
         self.node.chain_id()
     }
-    fn spec(&self) -> axion_executor::SpecId {
-        self.node.spec()
+    fn forks(&self) -> axion_executor::ForkSchedule {
+        self.node.forks()
     }
     fn gas_limit(&self) -> u64 {
         self.node.gas_limit()

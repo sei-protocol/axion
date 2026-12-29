@@ -12,7 +12,7 @@ use alloy_primitives::{keccak256, U256};
 use axion_blockstm::BlockStm;
 use axion_evm_tx::{check_chain_id, decode, DecodedTx};
 use axion_executor::{
-    execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId, StateReadError,
+    execute_block_with, BlockOutput, ChainSpec, FlatState, ForkSchedule, StateReadError,
 };
 use axion_ordering::{order, TxMeta};
 use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
@@ -59,9 +59,28 @@ impl Node {
                 .as_u64()
                 .ok_or_else(|| format!("genesis {name} missing"))
         };
+        let fork_time = |name: &str| -> Result<Option<u64>, String> {
+            match genesis.get(name) {
+                None => Ok(Some(0)),
+                Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_i64() {
+                    Some(t) if t < 0 => Ok(None),
+                    Some(t) => Ok(Some(t as u64)),
+                    None => v
+                        .as_u64()
+                        .map(Some)
+                        .ok_or_else(|| format!("genesis {name} must be an integer")),
+                },
+            }
+        };
+        let forks = ForkSchedule {
+            osaka_time: fork_time("osaka_time")?,
+            sei_amsterdam_time: fork_time("sei_amsterdam_time")?,
+        };
+        forks.validate().map_err(str::to_owned)?;
         let chain = ChainSpec {
             chain_id: field("chain_id")?,
-            spec: SpecId::AMSTERDAM,
+            forks,
             h_batch: genesis["h_batch"].as_u64(),
         };
         let gas_limit = field("gas_limit")?;
@@ -304,8 +323,8 @@ impl Chain for Node {
         self.chain.chain_id
     }
 
-    fn spec(&self) -> SpecId {
-        self.chain.spec
+    fn forks(&self) -> ForkSchedule {
+        self.chain.forks
     }
 
     /// Admits a raw transaction to the mempool and returns its hash.

@@ -123,7 +123,8 @@ mod tests {
         for (prefix, compatible) in [
             (b"".as_slice(), false),
             (b"sedna-height-v2".as_slice(), false),
-            (b"sedna-height-v3".as_slice(), true),
+            (b"sedna-height-v3".as_slice(), false),
+            (b"sedna-height-v4".as_slice(), true),
         ] {
             let mut state = FlatState::new();
             state

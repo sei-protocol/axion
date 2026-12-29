@@ -1209,4 +1209,106 @@ mod pq_sedna {
         assert!(executed.output.receipts[0].status);
         assert_eq!(executed.output.txs, vec![good_index]);
     }
+
+    #[test]
+    fn initial_height_pq_alloc_activates_sedna_pq_rules_before_begin_block() {
+        use std::sync::Arc;
+
+        let mut network = active_network(250_000);
+        network.initial_height = Some(1);
+
+        let key_a = Key::from_seed(ML_DSA_44, &[0x51; 32]).unwrap();
+        let key_b = Key::from_seed(ML_DSA_44, &[0x52; 32]).unwrap();
+        let sender_a = pq_address(ML_DSA_44, &key_a.public());
+        let sender_b = pq_address(ML_DSA_44, &key_b.public());
+        let secp = SecpSigningKey::from_slice(&[0x53; 32]).unwrap();
+
+        let ordinary_pq = sign_mldsa44(&key_a, sender_a, network.evm.chain_id, 0, 10, PQ_GAS);
+        let deferred_pq = sign_mldsa44(&key_b, sender_b, network.evm.chain_id, 0, 10, PQ_GAS);
+        let classical_sedna = sign_eip1559(&secp, network.evm.chain_id, 0, 10);
+
+        let b_deferred = make_bundles(&deferred_pq, 1, PQ_GAS, 10);
+        let b_classical = make_bundles(&classical_sedna, 2, 21_000, 10);
+
+        let mut storage: Vec<(U256, U256)> = Params::genesis(0, 0).allowing(ML_DSA_44).words();
+        for &(addr, key) in &[(sender_a, &key_a), (sender_b, &key_b)] {
+            let pk = key.public();
+            let binding = Binding {
+                alg: ML_DSA_44,
+                transition_mode: SOLO,
+                migration_nonce: 0,
+                activate_height: 0,
+                key_hash: *keccak256(&pk),
+            };
+            storage.extend(binding.words(addr, &pk, None));
+        }
+        storage.sort_by_key(|&(slot, _)| slot);
+        let mut accounts = vec![
+            (
+                REGISTRY,
+                axion_giga::autobahn::Account {
+                    storage,
+                    ..Default::default()
+                },
+            ),
+            (
+                sender_a,
+                axion_giga::autobahn::Account {
+                    balance: Some(U256::from(FUNDING)),
+                    ..Default::default()
+                },
+            ),
+        ];
+        accounts.sort_by_key(|&(addr, _)| addr);
+        network.alloc = Some(Arc::new(axion_giga::autobahn::Alloc {
+            height: 1,
+            accounts,
+        }));
+
+        // Parent state has no SIP-5 registry yet; only bundle fee escrows are funded.
+        let mut state = FlatState::new();
+        let escrow_writes: Vec<_> = b_deferred
+            .iter()
+            .chain(&b_classical)
+            .map(|raw| Bundle::decode(raw).unwrap())
+            .map(|b| fee_address(network.evm.chain_id, &b.tx_id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|account| Write {
+                key: balance_key(&account).to_vec(),
+                value: Some(U256::from(FUNDING).to_be_bytes::<32>().to_vec()),
+            })
+            .collect();
+        state.apply(0, &escrow_writes).unwrap();
+
+        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let txs = vec![
+            ordinary_pq,
+            b_classical[0].clone(),
+            b_deferred[0].clone(),
+            b_classical[1].clone(),
+            b_deferred[1].clone(),
+        ];
+        let mut lanes = vec![(lane_id_for(lane_key(1)), 3), (lane_id_for(lane_key(2)), 2)];
+        // Ordinary PQ tx reserves 150k of 250k gas via alloc, so the 21k classical
+        // Sedna bundle decodes (and is stripped before PQ auth) while the 150k PQ
+        // Sedna bundle defers.
+        let decoded = decode_sedna(
+            &network,
+            road(1, txs),
+            &mut lanes,
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert!(acc.has_deferred());
+
+        let tip = Tip::default();
+        let planned = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, planned).unwrap();
+        assert_eq!(executed.output.receipts.len(), 1);
+        assert!(executed.output.receipts[0].status);
+        assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::from(7));
+    }
 }

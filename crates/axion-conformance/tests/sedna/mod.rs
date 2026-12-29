@@ -151,6 +151,13 @@ fn road_gas_reservation(input: &Value) -> Result<u64, String> {
     let parents = input["parent_nonces"]
         .as_object()
         .ok_or("parent_nonces missing")?;
+    let mut nonces = HashMap::new();
+    for (address, nonce) in parents {
+        let sender = fixed_hex::<20>(&json!(address), "parent nonce address")?;
+        if nonces.insert(sender, u64_of(nonce)?).is_some() {
+            return Err(format!("duplicate parent nonce for {address}"));
+        }
+    }
     let mut metas = Vec::new();
     let mut limits = Vec::new();
     for tx in list(&input["txs"])? {
@@ -172,7 +179,7 @@ fn road_gas_reservation(input: &Value) -> Result<u64, String> {
     gas.remaining(
         &metas,
         |i| limits[i],
-        |sender| parents.get(&hex::encode(sender)).map_or(Ok(0), u64_of),
+        |sender| Ok(nonces.get(&sender).copied().unwrap_or(0)),
     )
 }
 

@@ -139,6 +139,7 @@ mod tests {
         let planned = plan(&Sequential, &state, &network, &tip, road).unwrap();
         commit(&mut state, &network, &tip, planned).unwrap();
         network.check_sedna_state(&state, 2).unwrap();
+        assert!(network.pq_active(state.view(), 2).unwrap());
     }
 
     #[test]

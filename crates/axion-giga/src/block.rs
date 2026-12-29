@@ -641,7 +641,7 @@ fn finish_plan(
         rules,
         context,
         #[cfg(feature = "zero-downtime-upgrades")]
-        versions: (active_protocol_version, next_protocol_version),
+            versions: (active_protocol_version, next_protocol_version),
         #[cfg(feature = "sedna")]
         sedna,
         #[cfg(all(feature = "pq", feature = "sedna"))]

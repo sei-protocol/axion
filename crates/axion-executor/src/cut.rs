@@ -76,16 +76,27 @@ impl Cut {
         } else {
             allowed.len()
         };
-        let metas: Vec<_> = (0..n)
-            .into_par_iter()
-            .map(|i| meta(&self.txs[candidate(i)], base_fee))
-            .collect();
-        let nonces = metas
-            .par_iter()
-            .map(|m| state.nonce(&m.sender))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| BlockError::Internal(e.to_string()))?;
-        let mut ordered = order(&metas, |i| Ok::<_, BlockError>(nonces[i]))?;
+        // Only candidates() fills positions before ordering. Its priority
+        // order survives the removal of unauthorized entries.
+        let mut ordered = if self.positions.is_empty() {
+            let metas: Vec<_> = (0..n)
+                .into_par_iter()
+                .map(|i| meta(&self.txs[candidate(i)], base_fee))
+                .collect();
+            let nonces = metas
+                .par_iter()
+                .map(|m| state.nonce(&m.sender))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| BlockError::Internal(e.to_string()))?;
+            order(&metas, |i| Ok::<_, BlockError>(nonces[i]))?
+        } else {
+            let ranked = (0..n).map(|i| {
+                let tx = &self.txs[candidate(i)];
+                (tx.sender, tx.nonce())
+            });
+            axion_ordering::order_ranked(ranked, |sender| state.nonce(sender))
+                .map_err(|e| BlockError::Internal(e.to_string()))?
+        };
         for (total, count) in self.removed.iter_mut().zip(ordered.removed) {
             *total += count;
         }

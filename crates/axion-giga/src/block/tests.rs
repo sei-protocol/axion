@@ -1849,6 +1849,30 @@ fn app_evidence(domain: Hash, epoch: u64, road: u64, app: Hash) -> Evidence {
 }
 
 #[test]
+fn failed_parent_seal_takes_precedence_over_child_preparation() {
+    let (network, ..) = weighted_network();
+    let tip = Tip::default();
+    let sealer = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let road = decode(&network, test_block(1, vec![]))
+        .with_producers(vec![])
+        .with_reward_evidence(vec![]);
+    let p = plan(&Sequential, &FlatState::new(), &network, &tip, road).unwrap();
+    // A different revision rejects both the seal and the post-parent view.
+    let state = FlatState::new();
+    let next = decode(&network, test_block(2, vec![]));
+    let ((sealed, ..), (child, ..)) =
+        seal_and_plan(&Sequential, &sealer, &state, &network, &tip, &p, next);
+    assert!(sealed.is_err());
+    assert!(matches!(
+        child,
+        Err(ExecuteError::Apply(BlockError::Internal(why))) if why == "parent seal failed"
+    ));
+}
+
+#[test]
 fn weighted_rewards_follow_changed_epoch_lengths() {
     use axion_gov::{distribution, staking::POWER_REDUCTION};
 
@@ -1870,6 +1894,7 @@ fn weighted_rewards_follow_changed_epoch_lengths() {
         };
         let (mut state, mut tip) = (FlatState::new(), Tip::default());
         let close = 6 + length;
+        let mut piped = None;
         for height in 1..=close + 2 {
             let txs = match height {
                 2 => autobahn_param_change(length),
@@ -1894,6 +1919,27 @@ fn weighted_rewards_follow_changed_epoch_lengths() {
                 .with_producers(lanes)
                 .with_reward_evidence(votes);
             let p = plan(&Sequential, &state, &network, &tip, road).unwrap();
+            if height == close {
+                // Sign the reference hash before running the overlapping path.
+                let app = seal(&state, &network, &tip, &p).unwrap().app_data().hash();
+                let mut child = test_block(close + 1, vec![]);
+                child.timestamp = timestamp(close + 1);
+                child.time_nanos = child.timestamp * 1_000_000_000;
+                let next = decode(&network, child)
+                    .with_producers(vec![])
+                    .with_reward_evidence(vec![app_evidence(domain, 2, close, app)]);
+                let sealer = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap();
+                let ((sealed, ..), (next, ..)) =
+                    seal_and_plan(&Sequential, &sealer, &state, &network, &tip, &p, next);
+                assert_eq!(sealed.unwrap().app_data().hash(), app);
+                piped = Some(next.unwrap());
+            } else if height == close + 1 {
+                let piped = piped.take().unwrap();
+                assert_eq!(piped.pending().changes(), p.pending().changes());
+            }
             let result = commit(&mut state, &network, &tip, p).unwrap();
             tip = result.tip;
             if height == 2 {

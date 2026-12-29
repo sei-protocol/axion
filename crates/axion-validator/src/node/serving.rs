@@ -4,6 +4,7 @@ use super::commits::road_of;
 use super::peers::{Checked, Connected};
 use super::state::State;
 use super::{kind, lane_id, lane_of, other, Node};
+use crate::lanes::HeldBlock;
 use crate::persister::Point;
 use crate::served::{self, Found, Served};
 use crate::stats::Signed;
@@ -15,6 +16,7 @@ use axion_p2p::giga::LaneVote;
 use axion_p2p::mux::Mux;
 use axion_p2p::serve::{self, Routed, Validator, Votes};
 use axion_p2p::verify::{block_header_hash, lane_range, verify_full_commit_qc, Epoch};
+use prost::bytes::Bytes;
 use prost::Message;
 use std::future::Future;
 use std::io::{Error, ErrorKind, Result};
@@ -295,10 +297,8 @@ impl Node {
             self.fill_changed.send_modify(|n| *n += 1);
         }
     }
-}
 
-impl Validator for Node {
-    async fn lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
+    async fn held_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<Arc<HeldBlock>>> {
         let joined = self
             .lock()
             .epoch
@@ -312,16 +312,11 @@ impl Validator for Node {
         loop {
             {
                 own.borrow_and_update();
-                let st = self.lock();
+                let mut st = self.lock();
                 if st.unsynced != Some(number) {
-                    if let Some(b) = st.lanes.block(&self.key, number) {
-                        #[cfg(feature = "pq")]
-                        if b.epoch_index.is_some_and(|signed| signed < st.epoch.index) {
-                            let mut st = st;
-                            let epoch = st.epoch.index;
-                            return Ok(st.lanes.resign_own_block(lane, number, epoch));
-                        }
-                        return Ok(Some(b.clone()));
+                    let epoch = st.epoch.index;
+                    if let Some(block) = st.lanes.own_proposal(lane, number, epoch) {
+                        return Ok(Some(block));
                     }
                     if st.lanes.next(&self.key).is_some_and(|n| number < n) {
                         return Ok(None);
@@ -330,6 +325,19 @@ impl Validator for Node {
             }
             own.changed().await.map_err(other)?;
         }
+    }
+}
+
+impl Validator for Node {
+    async fn lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
+        let held = self.held_proposal(lane, number).await?;
+        Ok(held.map(|b| b.signed.clone()))
+    }
+
+    async fn encoded_lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<Bytes>> {
+        // Encode once outside the consensus lock, even when peers wake together.
+        let held = self.held_proposal(lane, number).await?;
+        Ok(held.map(|b| b.encoded()))
     }
 
     fn lane_votes(&self) -> Votes<Routed> {

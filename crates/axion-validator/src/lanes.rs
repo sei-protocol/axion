@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use axion_p2p::autobahn::{
     lane_proposal_hash, Block, BlockHeader, Hash, LaneId, LaneVote, Payload, SignedBlock,
@@ -11,7 +12,9 @@ use axion_p2p::autobahn::{
 };
 use axion_p2p::giga;
 use axion_p2p::hot;
+use axion_p2p::serve::encode_lane_proposal;
 use axion_p2p::verify::{block_header_hash, lane_vote_hash, verify_block};
+use prost::bytes::Bytes;
 
 use crate::Signer;
 
@@ -53,15 +56,38 @@ impl Error {
     }
 }
 
+/// Only our own lane fills the wire cache. It leaves the lane with the block,
+/// and in-flight sends can finish with the signed version they took.
+#[derive(Clone)]
+pub(crate) struct HeldBlock {
+    pub(crate) signed: SignedBlock,
+    wire: OnceLock<Bytes>,
+}
+
+impl HeldBlock {
+    fn shared(signed: SignedBlock) -> Arc<Self> {
+        Arc::new(Self {
+            signed,
+            wire: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn encoded(&self) -> Bytes {
+        self.wire
+            .get_or_init(|| encode_lane_proposal(self.signed.clone()))
+            .clone()
+    }
+}
+
 /// A block that `Lanes::check` passed, with its header hash.
 pub struct Checked {
-    block: SignedBlock,
+    block: Arc<HeldBlock>,
     hash: Hash,
 }
 
 impl Checked {
     pub fn block(&self) -> &SignedBlock {
-        &self.block
+        &self.block.signed
     }
 }
 
@@ -84,7 +110,7 @@ struct Lane {
     /// The header hash of the block at `first - 1`, zero at block 0, or none
     /// if it is unknown.
     parent_of_first: Option<Hash>,
-    blocks: VecDeque<(Hash, SignedBlock)>,
+    blocks: VecDeque<(Hash, Arc<HeldBlock>)>,
 }
 
 impl Lane {
@@ -183,29 +209,34 @@ impl Lanes {
     pub fn block(&self, validator: &[u8; 32], number: u64) -> Option<&SignedBlock> {
         let lane = self.lanes.get(validator)?;
         let i = number.checked_sub(lane.first)?;
-        lane.blocks.get(usize::try_from(i).ok()?).map(|(_, b)| b)
+        let (_, block) = lane.blocks.get(usize::try_from(i).ok()?)?;
+        Some(&block.signed)
     }
 
-    /// Updates the serving signature in place so it shares the held block's lifetime.
-    #[cfg(feature = "pq")]
-    pub(crate) fn resign_own_block(
+    /// A carried block gets a new signature and a fresh cache together.
+    pub(crate) fn own_proposal(
         &mut self,
         id: &LaneId,
         number: u64,
         epoch: u64,
-    ) -> Option<SignedBlock> {
+    ) -> Option<Arc<HeldBlock>> {
         let lane = self
             .lanes
             .get_mut(&self.signer.key)
             .filter(|lane| lane.id == *id)?;
         let i = usize::try_from(number.checked_sub(lane.first)?).ok()?;
-        let (_, block) = lane.blocks.get_mut(i)?;
-        let msg = block.msg.as_ref()?;
-        block.epoch_index = Some(epoch);
-        block.sig = self
-            .signer
-            .signature(epoch, &lane_proposal_hash(msg, block.epoch_index));
-        Some(block.clone())
+        let (_, held) = lane.blocks.get_mut(i)?;
+        if held.signed.epoch_index.is_some_and(|e| e < epoch) {
+            let block = Arc::make_mut(held);
+            let signed = &mut block.signed;
+            let msg = signed.msg.as_ref()?;
+            signed.epoch_index = Some(epoch);
+            signed.sig = self
+                .signer
+                .signature(epoch, &lane_proposal_hash(msg, signed.epoch_index));
+            block.wire.take();
+        }
+        Some(Arc::clone(held))
     }
 
     /// Whether this member's lane can take another block: it has room, and
@@ -250,7 +281,8 @@ impl Lanes {
             sig,
             epoch_index,
         };
-        lane.blocks.push_back((hash, signed.clone()));
+        lane.blocks
+            .push_back((hash, HeldBlock::shared(signed.clone())));
         Ok(signed)
     }
 
@@ -303,14 +335,14 @@ impl Lanes {
             });
         }
         Ok(Checked {
-            block: signed,
+            block: HeldBlock::shared(signed),
             hash,
         })
     }
 
     /// Takes a block that `check` passed.
     pub fn push_checked(&mut self, checked: &Checked) -> Result<Pushed> {
-        let header = checked.block.msg.as_ref().and_then(|b| b.header.as_ref());
+        let header = checked.block().msg.as_ref().and_then(|b| b.header.as_ref());
         let Some((header, id)) = header.and_then(|h| Some((h, h.lane_id.as_ref()?))) else {
             return err("block without a lane");
         };
@@ -372,7 +404,7 @@ impl Lanes {
         let drop = skip.min(lane.blocks.len() as u64);
         let mut last = None;
         for (h, b) in lane.blocks.drain(..drop as usize) {
-            if let Some(msg) = b.msg {
+            if let Some(msg) = Arc::unwrap_or_clone(b).signed.msg {
                 keep(h, msg);
             }
             last = Some(h);

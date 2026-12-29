@@ -8,6 +8,7 @@ use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use prost::bytes::Bytes;
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
@@ -104,9 +105,7 @@ struct Header {
 #[derive(Default)]
 struct Frame {
     header: Header,
-    payload: Vec<u8>,
-    /// How much of `payload` earlier frames already carried.
-    sent: usize,
+    payload: Bytes,
 }
 
 #[derive(Default)]
@@ -206,16 +205,11 @@ impl Inner {
     /// Takes the next frame of stream `id`, splitting payloads above `frame_size`.
     fn pop(&mut self, id: u64, frame_size: usize) -> Frame {
         let f = self.queue.get_mut(&id).expect("queued stream");
-        if f.payload.len() - f.sent <= frame_size {
-            let mut f = self.queue.remove(&id).unwrap();
-            if f.sent > 0 {
-                f.payload.drain(..f.sent);
-                f.header.payload_size = Some(f.payload.len() as u64);
-            }
-            return f;
+        if f.payload.len() <= frame_size {
+            return self.queue.remove(&id).unwrap();
         }
-        let payload = f.payload[f.sent..][..frame_size].to_vec();
-        f.sent += frame_size;
+        let payload = f.payload.split_to(frame_size);
+        f.header.payload_size = Some(f.payload.len() as u64);
         Frame {
             header: Header {
                 id,
@@ -226,7 +220,6 @@ impl Inner {
                 ..Default::default()
             },
             payload,
-            sent: 0,
         }
     }
 }
@@ -681,6 +674,17 @@ pub struct Stream {
 impl Stream {
     /// Sends one message, waiting for the peer to have room for it.
     pub async fn send(&self, msg: &[u8]) -> Result<()> {
+        self.send_payload(msg.len(), || Bytes::copy_from_slice(msg))
+            .await
+    }
+
+    /// Queue immutable bytes shared by the streams carrying the same proposal.
+    pub(crate) async fn send_bytes(&self, mut msg: Bytes) -> Result<()> {
+        self.send_payload(msg.len(), || std::mem::take(&mut msg))
+            .await
+    }
+
+    async fn send_payload(&self, len: usize, mut take: impl FnMut() -> Bytes) -> Result<()> {
         let id = self.id;
         self.mux
             .wait(|inner| {
@@ -688,18 +692,18 @@ impl Stream {
                     return Some(Err(closed()));
                 };
                 if s.send_buf_begin == s.send_begin && s.send_begin < s.send_end {
-                    if msg.len() as u64 > s.send_max {
+                    if len as u64 > s.send_max {
                         return Some(Err(Error::new(
                             ErrorKind::InvalidInput,
                             "message above the peer's limit",
                         )));
                     }
                     s.send_begin += 1;
-                    count(&SENT, s.kind, msg.len());
+                    count(&SENT, s.kind, len);
                     let f = inner.frame(id);
-                    f.header.payload_size = Some(msg.len() as u64);
+                    f.header.payload_size = Some(len as u64);
                     f.header.msg_end = Some(true);
-                    f.payload = msg.to_vec();
+                    f.payload = take();
                     return Some(Ok(()));
                 }
                 s.closed_remote.then(|| Err(closed()))
@@ -748,7 +752,7 @@ impl Stream {
     }
 
     pub async fn send_msg(&self, msg: &impl Message) -> Result<()> {
-        self.send(&msg.encode_to_vec()).await
+        self.send_bytes(msg.encode_to_vec().into()).await
     }
 
     pub async fn recv_msg<M: Message + Default>(&self) -> Result<M> {
@@ -796,6 +800,27 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    #[test]
+    fn splitting_a_shared_message_keeps_its_storage_and_final_flags() {
+        let wire = Bytes::from(vec![7; 23]);
+        let mut inner = Inner::default();
+        let f = inner.frame(3);
+        f.payload = wire.clone();
+        f.header.payload_size = Some(23);
+        f.header.msg_end = Some(true);
+        f.header.close = Some(true);
+        for (start, end) in [(0, 10), (10, 20), (20, 23)] {
+            let frame = inner.pop(3, 10);
+            assert_eq!(frame.payload.as_ptr(), wire[start..end].as_ptr());
+            assert_eq!(frame.payload.len(), end - start);
+            assert_eq!(frame.header.payload_size, Some((end - start) as u64));
+            let last = (end == wire.len()).then_some(true);
+            assert_eq!(frame.header.msg_end, last);
+            assert_eq!(frame.header.close, last);
+        }
+        assert!(inner.queue.is_empty());
     }
 
     async fn pair() -> (Mux, Mux) {

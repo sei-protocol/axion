@@ -1164,7 +1164,10 @@ mod pq_sedna {
         assert_eq!(exec2.output.receipts.len(), 1);
         assert!(exec2.output.receipts[0].status);
         let received = if authorized { 14 } else { 7 };
-        assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::from(received));
+        assert_eq!(
+            state.balance(&RECIPIENT.0 .0).unwrap(),
+            U256::from(received)
+        );
     }
 
     #[test]

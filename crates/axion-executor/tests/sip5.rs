@@ -1402,6 +1402,10 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
 }
 
 fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
+    plan_cut_counted(chain, raw).0
+}
+
+fn plan_cut_counted(chain: &Chain, raw: &[Vec<u8>]) -> (Planned, axion_ordering::Removed) {
     let spec = ChainSpec {
         chain_id: CHAIN_ID,
         forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
@@ -1431,7 +1435,54 @@ fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
         &spec,
     )
     .unwrap()
-    .0
+}
+
+#[test]
+fn ranked_cut_matches_generic_order_after_a_mid_priority_refusal() {
+    let (a, b) = (address(&classical(1)), address(&classical(2)));
+    let (ka, kb) = (pq(ML_DSA_65, 1), pq(ML_DSA_65, 2));
+    let mut chain = Chain::new();
+    chain.bind_genesis(a, &ka, 1);
+    chain.bind_genesis(b, &kb, 1);
+    let bid = |from, key: &Key, nonce, tip| {
+        let raw = pq_transfer(from, key, None, nonce, address(&classical(3)));
+        let Tx::Auth(mut tx) = Tx::decode(&raw).unwrap() else {
+            unreachable!()
+        };
+        tx.fees.max_priority_fee_per_gas = tip;
+        tx.fees.max_fee_per_gas = 20;
+        tx.pq_signature = key.sign(tx.message().as_slice()).into();
+        tx.encode()
+    };
+    let mut raw = Vec::new();
+    let mut metas = Vec::new();
+    for (sender, key, nonce, tip) in [
+        (a, &ka, 1, 2),
+        (a, &ka, 2, 9),
+        (a, &ka, 1, 4),
+        (b, &kb, 1, 5),
+        (a, &ka, 4, 3),
+    ] {
+        let bytes = bid(sender, key, nonce, tip);
+        metas.push(axion_ordering::TxMeta {
+            hash: keccak256(&bytes).0,
+            sender: sender.into_array(),
+            nonce,
+            tip: Some(U256::from(tip)),
+        });
+        raw.push(bytes);
+    }
+    raw.push(raw[1].clone());
+    metas.push(metas[1]);
+    let expected = axion_ordering::order(&metas, |_| Ok::<_, ()>(1)).unwrap();
+    // Wrong key. This last input ranks second and would win nonce 1.
+    raw.push(bid(a, &kb, 1, 8));
+    let (plan, removed) = plan_cut_counted(&chain, &raw);
+    assert_eq!(plan.rejected.len(), 1);
+    assert_eq!(plan.rejected[0].hash, keccak256(&raw[6]).0);
+    assert_eq!(plan.txs, [3, 2, 1]);
+    assert_eq!(plan.txs, expected.txs);
+    assert_eq!(removed, expected.removed);
 }
 
 #[test]

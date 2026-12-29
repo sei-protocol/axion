@@ -434,6 +434,9 @@ impl Node {
     /// Build a proposal from the lane certificates available under the state lock.
     /// The caller handles the local vote before queuing the proposal for broadcast.
     pub(super) fn proposal(&self, st: &mut State) -> Result<Option<autobahn::FullProposal>> {
+        if !st.consensus.can_propose() {
+            return Ok(None);
+        }
         let (mut cuts, tip_votes) = if hot::enabled() {
             let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
             st.tips.cuts(&st.epoch, &st.lanes, first)

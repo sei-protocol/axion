@@ -163,6 +163,9 @@ async fn check_stalled_download(buffering: bool) {
         assert_eq!(qc.road, 1);
     }
     tokio::time::pause();
+    // A paused sleep ends only once every task is idle and no blocking work
+    // runs, so the download timeout has started before the clock jumps.
+    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::advance(crate::decoding::STALL + Duration::from_secs(1)).await;
     tokio::time::resume();
     assert_eq!(

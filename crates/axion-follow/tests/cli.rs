@@ -70,6 +70,10 @@ fn version_reports_feature_gate() {
         cfg!(feature = "weighted-fees")
     );
     assert_eq!(stdout.contains("bud-proofs"), cfg!(feature = "bud-proofs"));
+    assert_eq!(
+        stdout.contains("exact-repair"),
+        cfg!(feature = "exact-repair")
+    );
     #[cfg(feature = "pq")]
     assert!(stdout.contains("pq)"), "expected pq in version: {stdout}");
     #[cfg(not(feature = "pq"))]
@@ -77,6 +81,54 @@ fn version_reports_feature_gate() {
         !stdout.contains("pq"),
         "classical build must not report pq: {stdout}"
     );
+}
+
+#[test]
+fn exact_repair_flag_is_feature_gated() {
+    let output = axion().args(["node", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).contains("--exact-repair"),
+        cfg!(feature = "exact-repair")
+    );
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn exact_repair_is_opt_in_and_conflicts_with_sequential_across_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = |enabled: bool| {
+        let mut cmd = axion();
+        cmd.arg("--home")
+            .arg(dir.path())
+            .env_remove("AXION_CONFIG")
+            .env_remove("AXION_SEQUENTIAL")
+            .env_remove("AXION_EXACT_REPAIR");
+        if enabled {
+            cmd.env("AXION_EXACT_REPAIR", "true");
+        }
+        cmd
+    };
+    for enabled in [false, true] {
+        let out = node(enabled)
+            .args(["--json", "config", "show"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["node"]["exact_repair"], enabled);
+    }
+    let out = node(false)
+        .env("AXION_SEQUENTIAL", "true")
+        .args(["node", "--exact-repair"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("node.exact_repair conflicts"));
 }
 
 #[test]

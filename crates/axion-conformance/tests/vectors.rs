@@ -376,6 +376,8 @@ fn check_pq_block(case: &Value) -> Result<(), String> {
         &Evm2Sequential,
         &stm(Interpreter::Revm),
         &stm(Interpreter::Evm2),
+        #[cfg(feature = "exact-repair")]
+        &repair_engine(),
     ] {
         check_pq_execution(case, engine)?;
     }
@@ -526,8 +528,20 @@ fn check_dropped(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("got {got}, dropped {:?}", decoded.dropped))
 }
 
+#[cfg(feature = "exact-repair")]
+fn repair_engine() -> axion_blockstm::ExactRepair {
+    axion_blockstm::ExactRepair::new(axion_blockstm::BlockStm {
+        workers: std::num::NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
+        ..Default::default()
+    })
+}
+
 fn check_evm_only(case: &Value) -> Result<(), String> {
     check_evm_only_with(&Sequential, case)?;
+    #[cfg(feature = "exact-repair")]
+    check_evm_only_with(&repair_engine(), case).map_err(|e| format!("exact-repair: {e}"))?;
     check_evm_only_with(&Evm2Sequential, case).map_err(|e| format!("evm2: {e}"))
 }
 
@@ -2208,6 +2222,9 @@ fn check_staking(case: &Value) -> Result<(), String> {
         }
         "staking_scenario" => {
             check_staking_scenario_with(&Sequential, case)?;
+            #[cfg(feature = "exact-repair")]
+            check_staking_scenario_with(&repair_engine(), case)
+                .map_err(|e| format!("exact-repair: {e}"))?;
             check_staking_scenario_with(&Evm2Sequential, case)
         }
         other => Err(format!("unknown computes {other}")),

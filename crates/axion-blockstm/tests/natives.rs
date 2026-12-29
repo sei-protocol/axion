@@ -245,6 +245,12 @@ fn native_contracts_run_alike_on_both_engines() {
             min_gas: 0,
             interpreter,
         };
+        #[cfg(feature = "exact-repair")]
+        {
+            let (output, state) = run(&axion_blockstm::ExactRepair::new(engine));
+            assert_eq!(output, sequential, "exact-repair {interpreter:?}");
+            assert_eq!(state.entries(), sequential_state.entries());
+        }
         for _ in 0..20 {
             let (parallel, parallel_state) = run(&engine);
             assert_eq!(parallel, sequential, "{interpreter:?}");
@@ -376,6 +382,11 @@ fn undone_native_writes_keep_no_refund() {
     assert!(sequential.receipts.iter().all(|receipt| receipt.status));
     let gas: Vec<_> = sequential.receipts.iter().map(|r| r.gas_used).collect();
     assert_eq!(gas[0], gas[1], "{gas:?}");
+    #[cfg(feature = "exact-repair")]
+    assert_eq!(
+        run_undo(&axion_blockstm::ExactRepair::new(engine), &undo).0,
+        sequential
+    );
     assert_eq!(run_undo(&engine, &undo).0, sequential);
     assert_eq!(run_undo(&evm2_engine, &undo).0, sequential);
     assert_eq!(run_undo(&axion_engine::Evm2Sequential, &undo).0, sequential);

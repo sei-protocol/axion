@@ -42,8 +42,13 @@ pub fn version_string() -> &'static str {
         } else {
             ""
         };
+        let repair = if cfg!(feature = "exact-repair") {
+            ", exact-repair"
+        } else {
+            ""
+        };
         format!(
-            "{} ({SHA}{legacy}{weighted}{bud}{pq})",
+            "{} ({SHA}{legacy}{weighted}{bud}{repair}{pq})",
             env!("CARGO_PKG_VERSION")
         )
     })
@@ -416,6 +421,11 @@ pub struct NodeArgs {
     /// Run EVM execution sequentially instead of Block-STM.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub sequential: Option<bool>,
+
+    /// Use the experimental exact-repair scheduler. Incompatible with --sequential.
+    #[cfg(feature = "exact-repair")]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub exact_repair: Option<bool>,
 
     /// First road height to execute.
     #[arg(long)]
@@ -1224,6 +1234,10 @@ fn node_args_to_layer(args: NodeArgs) -> ConfigFile {
     cfg.node.data = args.data;
     cfg.node.node_key = args.node_key;
     cfg.node.sequential = args.sequential;
+    #[cfg(feature = "exact-repair")]
+    {
+        cfg.node.exact_repair = args.exact_repair;
+    }
     cfg.node.first_road = args.first_road;
 
     cfg.p2p.peer = args.peer;

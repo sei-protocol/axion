@@ -320,6 +320,7 @@ Common flags:
 | `--max-simulations N` | `runtime.cpus` | Concurrent `eth_call` / `eth_estimateGas` simulations. |
 | `--min-free-gib N` | 10 | Warns at startup when `--data` has less free space (`0` disables). |
 | `--sequential` | off | Executes with sequential revm instead of Block-STM. |
+| `--exact-repair` | off | Selects the [experimental ordered executor](exact-repair.md) in builds with `--features exact-repair`. Conflicts with `--sequential`. |
 | `--cpu-profile` | off | Serves CPU profiles on `/debug/pprof/profile` to loopback callers. |
 
 Validator flags (for `--role validator`): `--validator-key`, `--validator-listen`, `--validator-addr`, `--evm-rpc`, `--tick-ms` (default 50), `--mempool-txs` (default 10,000), `--served-mib` (4096), `--served-roads` (65,536), and `--served-disk-gib` (32).

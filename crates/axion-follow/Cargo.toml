@@ -11,6 +11,7 @@ path = "src/bin/axion.rs"
 
 [features]
 default = ["tui"]
+exact-repair = ["axion-blockstm/exact-repair"]
 bud-proofs = [
     "axion-giga/bud-proofs",
     "axion-storage/bud-proofs",

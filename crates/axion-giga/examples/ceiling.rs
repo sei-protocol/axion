@@ -7,6 +7,7 @@
 //! gas, so at 200,000 each order runs out of gas.
 //! `SEQUENTIAL` runs without Block-STM, `EVM2` sequentially on evm2,
 //! `EVM2_BLOCK_STM` Block-STM on evm2, and `MIN_GAS` overrides the gas floor.
+//! `EXACT_REPAIR=1` selects ordered speculative execution with --features exact-repair.
 //! `PIPELINE=n` seals each road on `n` more threads while the next executes;
 //! `seal` is the time sealing took, and `wait` the part of it execution
 //! waited on, which is also in `plan`.
@@ -114,6 +115,20 @@ fn run(dir: &str, txs: &[Vec<u8>], road: usize, threads: usize, mut state: FlatS
         &Sequential
     } else {
         &block_stm
+    };
+    #[cfg(feature = "exact-repair")]
+    let repair = axion_blockstm::ExactRepair::new(block_stm);
+    let engine: &dyn Engine = if env::var_os("EXACT_REPAIR").is_some() {
+        assert!(
+            env::var_os("SEQUENTIAL").is_none() && env::var_os("EVM2").is_none(),
+            "choose only one execution engine"
+        );
+        #[cfg(not(feature = "exact-repair"))]
+        panic!("rebuild with --features exact-repair");
+        #[cfg(feature = "exact-repair")]
+        &repair
+    } else {
+        engine
     };
     let sealer = env::var("PIPELINE").ok().map(|n| {
         rayon::ThreadPoolBuilder::new()

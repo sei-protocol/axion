@@ -357,6 +357,8 @@ pub struct NodeLayer {
     pub data: Option<PathBuf>,
     pub node_key: Option<PathBuf>,
     pub sequential: Option<bool>,
+    #[cfg(feature = "exact-repair")]
+    pub exact_repair: Option<bool>,
     pub first_road: Option<u64>,
 }
 
@@ -533,6 +535,8 @@ impl ConfigFile {
         take!(self.node.data, overlay.node.data);
         take!(self.node.node_key, overlay.node.node_key);
         take!(self.node.sequential, overlay.node.sequential);
+        #[cfg(feature = "exact-repair")]
+        take!(self.node.exact_repair, overlay.node.exact_repair);
         take!(self.node.first_road, overlay.node.first_road);
 
         take!(self.p2p.peer, overlay.p2p.peer);
@@ -667,6 +671,10 @@ impl ConfigFile {
         cfg.node.data = get("AXION_DATA").map(PathBuf::from);
         cfg.node.node_key = get("AXION_NODE_KEY").map(PathBuf::from);
         cfg.node.sequential = parse_bool(&lookup, "AXION_SEQUENTIAL")?;
+        #[cfg(feature = "exact-repair")]
+        {
+            cfg.node.exact_repair = parse_bool(&lookup, "AXION_EXACT_REPAIR")?;
+        }
         cfg.node.first_road = parse_typed(&lookup, "AXION_FIRST_ROAD")?;
 
         cfg.p2p.peer = get("AXION_PEER");
@@ -784,6 +792,8 @@ pub struct NodeConfig {
     pub data: Option<PathBuf>,
     pub node_key: Option<PathBuf>,
     pub sequential: bool,
+    #[cfg(feature = "exact-repair")]
+    pub exact_repair: bool,
     pub first_road: u64,
 }
 
@@ -926,6 +936,13 @@ pub fn resolve(
 ) -> Result<ResolvedConfig, ConfigError> {
     let merged = file.merge(env).merge(cli);
     let pq = resolve_pq(merged.pq)?;
+
+    #[cfg(feature = "exact-repair")]
+    if merged.node.sequential == Some(true) && merged.node.exact_repair == Some(true) {
+        return Err(ConfigError::Validation(
+            "node.exact_repair conflicts with node.sequential".into(),
+        ));
+    }
 
     let first_road = require_positive_u64("node.first_road", merged.node.first_road.unwrap_or(1))?;
     let genesis = merged
@@ -1090,6 +1107,8 @@ pub fn resolve(
             data,
             node_key: merged.node.node_key,
             sequential: merged.node.sequential.unwrap_or(false),
+            #[cfg(feature = "exact-repair")]
+            exact_repair: merged.node.exact_repair.unwrap_or(false),
             first_road,
         },
         p2p: P2pConfig {

@@ -31,7 +31,11 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
+    #[cfg(feature = "exact-repair")]
+    let repair = axion_blockstm::ExactRepair::new(block_stm);
     let engine: &dyn Engine = match engine.as_deref() {
+        #[cfg(feature = "exact-repair")]
+        Some("exact-repair") => &repair,
         None | Some("sequential") => &Sequential,
         Some("evm2") => &Evm2Sequential,
         Some("block-stm") => &block_stm,

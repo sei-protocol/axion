@@ -34,6 +34,8 @@ pub(super) struct Flags {
     pub(super) metrics: Option<String>,
     pub(super) cpu_profile: bool,
     pub(super) sequential: bool,
+    #[cfg(feature = "exact-repair")]
+    pub(super) exact_repair: bool,
     pub(super) rpc_addr: Option<SocketAddr>,
     pub(super) forward: Option<String>,
     pub(super) backend: Backend,
@@ -125,6 +127,8 @@ impl Flags {
             metrics: cfg.metrics.listen.clone(),
             cpu_profile: cfg.metrics.cpu_profile,
             sequential: cfg.node.sequential,
+            #[cfg(feature = "exact-repair")]
+            exact_repair: cfg.node.exact_repair,
             rpc_addr: cfg.rpc.listen,
             forward: cfg.rpc.forward.clone(),
             backend: cfg.storage.store.into(),

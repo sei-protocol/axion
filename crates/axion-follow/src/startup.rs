@@ -524,6 +524,18 @@ fn store_has_existing_tip(
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+fn execution_engine(flags: &Flags) -> Box<dyn axion_engine::Engine + Send> {
+    if flags.sequential {
+        return Box::new(Sequential);
+    }
+    #[cfg(feature = "exact-repair")]
+    if flags.exact_repair {
+        info!("using experimental exact-repair scheduler");
+        return Box::new(axion_blockstm::ExactRepair::new(BlockStm::default()));
+    }
+    Box::new(BlockStm::default())
+}
+
 fn open_chain(
     flags: &Flags,
     config: ChainConfig,
@@ -559,11 +571,7 @@ fn open_chain(
     #[cfg(not(feature = "zero-downtime-upgrades"))]
     let epochs = Registry::with_params(genesis.clone(), params, None).map_err(|e| e.to_string())?;
     let mut chain = Chain {
-        engine: if flags.sequential {
-            Box::new(Sequential)
-        } else {
-            Box::new(BlockStm::default())
-        },
+        engine: execution_engine(flags),
         network,
         epochs,
         state: FlatState::new(),

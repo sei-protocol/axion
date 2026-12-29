@@ -40,7 +40,19 @@ fn main() -> ExitCode {
         interpreter: Interpreter::Evm2,
         ..block_stm
     };
+    #[cfg(feature = "exact-repair")]
+    let repair = axion_blockstm::ExactRepair::new(block_stm);
     let engine: &dyn Engine = match args.first().map(String::as_str) {
+        #[cfg(feature = "exact-repair")]
+        Some("--exact-repair") => {
+            args.remove(0);
+            &repair
+        }
+        #[cfg(not(feature = "exact-repair"))]
+        Some("--exact-repair") => {
+            eprintln!("rebuild with --features exact-repair");
+            return ExitCode::from(2);
+        }
         Some("--block-stm") => {
             args.remove(0);
             &block_stm

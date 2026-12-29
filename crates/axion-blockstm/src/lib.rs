@@ -9,6 +9,10 @@
 
 mod codes;
 mod evm2_vm;
+#[cfg(feature = "exact-repair")]
+mod exact_repair;
+#[cfg(feature = "exact-repair")]
+pub use exact_repair::{ExactRepair, RepairStats};
 mod memory;
 pub mod metrics;
 mod scheduler;
@@ -123,6 +127,14 @@ impl Engine for BlockStm {
 }
 
 impl BlockStm {
+    fn parallel(&self, txs: &[DecodedTx]) -> bool {
+        let gas = txs
+            .iter()
+            .map(|tx| tx.gas_limit().saturating_sub(21_000))
+            .fold(0u64, u64::saturating_add);
+        self.workers.get() > 1 && txs.len() >= self.min_txs.max(2) && gas >= self.min_gas
+    }
+
     /// Runs the block in parallel, or `None` when it needs the sequential
     /// engine instead.
     fn speculate(
@@ -132,32 +144,11 @@ impl BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<Option<EngineOutput>, EngineError> {
-        let gas = txs
-            .iter()
-            .map(|tx| tx.gas_limit().saturating_sub(21_000))
-            .fold(0u64, u64::saturating_add);
-        if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
+        if !self.parallel(txs) {
             METRICS.record_sequential();
             return Ok(None);
         }
-        let pq_active =
-            axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
-                .map_err(EngineError::State)?;
-        let mut block = Block {
-            interpreter: self.interpreter,
-            env,
-            natives,
-            txs,
-            pq_active,
-            memory: Memory::new(state, txs.len(), env.coinbase),
-            scheduler: Scheduler::new(txs.len()),
-            runs: (0..txs.len()).map(|_| Mutex::new(None)).collect(),
-            error: Mutex::new(None),
-            executions: AtomicUsize::new(0),
-            aborts: AtomicUsize::new(0),
-            conflicts: [const { AtomicUsize::new(0) }; ConflictKind::ALL.len()],
-            contended: AtomicBool::new(false),
-        };
+        let mut block = Block::new(self.interpreter, env, txs, state, natives, txs.len())?;
         // A sender's next transaction reads the nonce its previous one writes.
         let mut last: HashMap<[u8; 20], usize, Fx> =
             HashMap::with_capacity_and_hasher(txs.len(), Fx::default());
@@ -261,7 +252,36 @@ struct Block<'a> {
     contended: AtomicBool,
 }
 
-impl Block<'_> {
+impl<'a> Block<'a> {
+    // The ordered publisher uses the same VM and memory without scheduling STM jobs.
+    fn new(
+        interpreter: Interpreter,
+        env: &'a Env,
+        txs: &'a [DecodedTx],
+        state: &'a dyn PreState,
+        natives: &'a dyn Natives,
+        stm_jobs: usize,
+    ) -> Result<Self, EngineError> {
+        let pq_active =
+            axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
+                .map_err(EngineError::State)?;
+        Ok(Self {
+            interpreter,
+            env,
+            natives,
+            txs,
+            pq_active,
+            memory: Memory::new(state, txs.len(), env.coinbase),
+            scheduler: Scheduler::new(stm_jobs),
+            runs: (0..stm_jobs).map(|_| Mutex::new(None)).collect(),
+            error: Mutex::new(None),
+            executions: AtomicUsize::new(0),
+            aborts: AtomicUsize::new(0),
+            conflicts: [const { AtomicUsize::new(0) }; ConflictKind::ALL.len()],
+            contended: AtomicBool::new(false),
+        })
+    }
+
     fn with_worker<R>(&self, f: impl FnOnce(&mut dyn Worker) -> R) -> R {
         match self.interpreter {
             Interpreter::Revm => f(&mut self.evm()),

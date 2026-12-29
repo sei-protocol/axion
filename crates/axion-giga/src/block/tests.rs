@@ -497,7 +497,17 @@ fn commits_the_epoch_registry_at_genesis_and_rollover() {
     );
 }
 
-/// Runs each block of `expected` under both engines from an empty state
+#[cfg(feature = "exact-repair")]
+fn repair_engine() -> axion_blockstm::ExactRepair {
+    axion_blockstm::ExactRepair::new(BlockStm {
+        workers: std::num::NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
+        ..BlockStm::default()
+    })
+}
+
+/// Runs each block of `expected` under each engine from an empty state
 /// and checks its legacy, state, BUD, receipt and app hashes.
 fn check<const N: usize>(network: &Network, expected: [Expected<'_>; N]) {
     let block_stm = BlockStm {
@@ -511,6 +521,8 @@ fn check<const N: usize>(network: &Network, expected: [Expected<'_>; N]) {
     for (name, engine) in [
         ("sequential", &Sequential as &dyn Engine),
         ("block-stm", &block_stm),
+        #[cfg(feature = "exact-repair")]
+        ("exact-repair", &repair_engine()),
         ("evm2-block-stm", &evm2_block_stm),
     ] {
         let mut state = FlatState::new();
@@ -568,7 +580,12 @@ fn pipelined_roads_commit_as_sequential_ones() {
         .num_threads(2)
         .build()
         .expect("sealer");
-    for engine in [&Sequential as &dyn Engine, &BlockStm::default()] {
+    for engine in [
+        &Sequential as &dyn Engine,
+        &BlockStm::default(),
+        #[cfg(feature = "exact-repair")]
+        &repair_engine(),
+    ] {
         let (mut state, mut tip) = (FlatState::new(), Tip::default());
         let mut sequential = Vec::new();
         for road in decoded() {
@@ -708,6 +725,8 @@ fn governed_blocks_match_across_engines() {
         out
     };
     let sequential = run(&Sequential, &network);
+    #[cfg(feature = "exact-repair")]
+    assert_eq!(sequential, run(&repair_engine(), &network));
     assert_eq!(sequential, run(&BlockStm::default(), &network));
     assert_eq!(sequential, run(&BlockStm::default(), &network));
     let ungoverned = Network::giga_testnet_0(GAS_LIMIT);
@@ -1193,6 +1212,11 @@ fn production_windows_follow_canonical_roads_across_restart_without_changing_rew
             ..BlockStm::default()
         };
         assert_eq!(run(&engine, true, true), expected);
+        #[cfg(feature = "exact-repair")]
+        assert_eq!(
+            run(&axion_blockstm::ExactRepair::new(engine), true, true),
+            expected
+        );
     }
 }
 

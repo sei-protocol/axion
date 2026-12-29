@@ -344,15 +344,8 @@ fn engine(interpreter: Interpreter) -> BlockStm {
     }
 }
 
-/// Runs both engines on `block` over `state` and returns the sequential
-/// engine's output. They must give the same outcomes and leave every account
-/// the same, code included: `AccountInfo` equality skips code. An engine may
-/// list an unchanged account or slot the other leaves out, and an account
-/// without code may hold `None` or empty code.
-fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<EngineOutput> {
-    let txs = decode_block(&block.txs, &chain()).txs;
-    let context = &block.context;
-    let env = Env {
+fn execution_env(context: &BlockContext) -> Env {
+    Env {
         chain_id: CHAIN_ID,
         spec: chain().spec_at(0),
         number: context.number,
@@ -365,13 +358,31 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         parent_hash: context.parent_hash.into(),
         epoch: None,
         closing_epoch: None,
-    };
+    }
+}
+
+/// Runs all engines on `block` over `state` and returns the sequential
+/// engine's output. They must give the same outcomes and leave every account
+/// the same, code included: `AccountInfo` equality skips code. An engine may
+/// list an unchanged account or slot the other leaves out, and an account
+/// without code may hold `None` or empty code.
+fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<EngineOutput> {
+    let txs = decode_block(&block.txs, &chain()).txs;
+    let env = execution_env(&block.context);
     // Built from entries, so the state indexes its code as a node's does.
     let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
     let sequential = Sequential.execute(&env, &txs, &state, &NoNatives);
     let (block_stm, evm2_block_stm) = (engine(Interpreter::Revm), engine(Interpreter::Evm2));
+    #[cfg(feature = "exact-repair")]
+    let repair = axion_blockstm::ExactRepair::new(block_stm);
+    #[cfg(feature = "exact-repair")]
+    let evm2_repair = axion_blockstm::ExactRepair::new(evm2_block_stm);
     for (name, other) in [
         ("block-stm", &block_stm as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("exact-repair", &repair as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("evm2-exact-repair", &evm2_repair as &dyn Engine),
         ("evm2", &Evm2Sequential as &dyn Engine),
         ("evm2-block-stm", &evm2_block_stm as &dyn Engine),
     ] {
@@ -430,6 +441,100 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         }
     }
     sequential.ok()
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn exact_repair_distinguishes_shifts_zero_transitions_and_reverts() {
+    let target = [0xc0; 20];
+    let mut senders = Vec::new();
+    let mut raw = Vec::new();
+    // Distinct senders isolate the shared slot from sender nonce conflicts.
+    for i in 1..=16u8 {
+        let key = SigningKey::from_slice(&[i; 32]).expect("key");
+        senders.extend(account_writes(
+            address(&key),
+            U256::from(10u64.pow(18)),
+            &[],
+        ));
+        raw.push(sign(
+            &key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit: 150_000,
+                to: TxKind::Call(target.into()),
+                ..Default::default()
+            },
+        ));
+    }
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xd2; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: raw,
+    };
+    let env = execution_env(&block.context);
+    let txs = decode_block(&block.txs, &chain()).txs;
+    assert_eq!(txs.len(), block.txs.len());
+    for (code, opening) in [(COUNTER, 11u64), (COUNTER, 0), (REVERTER, 11)] {
+        let mut writes = account_writes(target, U256::ZERO, code);
+        if opening != 0 {
+            writes.push(flat::Write {
+                key: axion_state_layout::storage_key(&target, &[0; 32]).to_vec(),
+                value: Some(U256::from(opening).to_be_bytes::<32>().to_vec()),
+            });
+        }
+        let mut state = FlatState::new();
+        writes.extend_from_slice(&senders);
+        state.apply(0, &writes).expect("pre-state");
+        let expected = engines_agree(&state, &block, "shared counter").expect("engines");
+        let repair = axion_blockstm::ExactRepair::new(engine(Interpreter::Revm));
+        let (actual, stats) = repair
+            .execute_with_stats(&env, &txs, &state, &NoNatives)
+            .expect("exact repair");
+        assert_eq!(actual.outcomes, expected.outcomes);
+        assert!(!stats.sequential);
+        assert_eq!(stats.accepted + stats.repaired + stats.retried, txs.len());
+        if code == REVERTER {
+            assert_eq!(stats.accepted, txs.len());
+            assert_eq!(stats.repaired, 0);
+            for outcome in &actual.outcomes {
+                let Outcome::Executed(ExecutionResult::Revert { .. }) = outcome else {
+                    panic!("expected revert, got {outcome:?}");
+                };
+            }
+        } else {
+            assert_eq!(
+                actual.changes[&Address::from(target)].storage[&U256::ZERO],
+                U256::from(opening + txs.len() as u64)
+            );
+            if opening == 0 {
+                assert_eq!(
+                    stats.retried,
+                    txs.len() - 1,
+                    "zero-to-nonzero invalidates gas"
+                );
+            } else {
+                assert_eq!(
+                    stats.repaired,
+                    txs.len() - 1,
+                    "expected actual storage repairs"
+                );
+            }
+        }
+    }
 }
 
 #[test]

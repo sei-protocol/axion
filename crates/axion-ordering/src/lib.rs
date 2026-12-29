@@ -220,7 +220,7 @@ pub fn order_ranked<E: Send>(
     let mut txs = Vec::with_capacity(bids.len());
     for (rank, &(id, _)) in bids.iter().enumerate() {
         let pending = &mut chains[id].slots;
-        while !pending.is_empty() {
+        while pending.start < pending.end {
             let (winner, count) = slots[pending.start];
             if winner > rank {
                 break;

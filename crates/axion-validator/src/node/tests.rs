@@ -642,7 +642,11 @@ async fn peers_share_a_lane_proposal_only_after_sync() {
     assert_eq!(first.as_ptr(), again.as_ptr());
     let expected = node.lane_proposal(&lane, 0).await.unwrap();
     node.lock().lanes.prune(&node.key, 1, None);
-    assert!(node.encoded_lane_proposal(&lane, 0).await.unwrap().is_none());
+    assert!(node
+        .encoded_lane_proposal(&lane, 0)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(LaneProposal::decode(first).unwrap().into_block(), expected);
 }
 

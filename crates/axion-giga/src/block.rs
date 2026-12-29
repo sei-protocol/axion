@@ -108,10 +108,22 @@ impl Network {
                     == Some(sedna_activation_marker(first).as_slice()) => {}
             _ => return Err("Sedna activation mismatch in restored state".into()),
         }
+        #[cfg(not(feature = "pq"))]
         if self.sedna_height.is_some() {
             axion_executor::require_classical_state(state.view()).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Whether `state` has an active SIP-5 registry.
+    pub fn pq_active(state: View<'_>) -> Result<bool, BlockError> {
+        let params = axion_executor::RegistryParameterWords::read(|slot| {
+            state
+                .storage(&axion_executor::REGISTRY.into_array(), &slot.to_be_bytes())
+                .map(U256::from_be_bytes)
+        })
+        .map_err(|e| BlockError::Engine(axion_engine::EngineError::State(e)))?;
+        Ok(params.active())
     }
 
     /// Canonical roads per production opportunity, if tracking is enabled.
@@ -299,8 +311,13 @@ impl Decoded {
         payloads: impl Iterator<Item = (Vec<u8>, u64)>,
         fees: std::collections::BTreeMap<[u8; 20], u128>,
     ) -> Self {
-        self.sedna = Some(sedna::Road { changes, fees });
         let first = self.block.txs.len();
+        self.sedna = Some(sedna::Road {
+            changes,
+            fees,
+            #[cfg(feature = "pq")]
+            first_tx: first,
+        });
         let mut limits = Vec::new();
         for (raw, limit) in payloads {
             self.block.txs.push(raw);
@@ -497,6 +514,7 @@ fn plan_on(
     let sedna = {
         let mut road = sedna.unwrap_or_default();
         if resolved {
+            #[cfg(not(feature = "pq"))]
             axion_executor::require_classical_state(state).map_err(ExecuteError::Invalid)?;
             if network.sedna_height == Some(block.height) {
                 road.changes.push(Write {
@@ -605,6 +623,17 @@ fn plan_on(
     } else {
         &charged
     };
+    // On Axion PQ, Sedna payloads are hidden until post-finality reconstruction,
+    // so malformed, over-gas, or classical reconstructed payloads are dropped
+    // without invalidating the road block.
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    let mut txs = txs;
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    let sedna_remap = if resolved && Network::pq_active(state).map_err(ExecuteError::Invalid)? {
+        strip_sedna_invalid_pq(&mut txs, sedna.first_tx)
+    } else {
+        None
+    };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
     #[allow(unused_mut)]
     let (mut planned, removed) = plan_cut(
@@ -617,6 +646,12 @@ fn plan_on(
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    if let Some(remap) = sedna_remap {
+        for position in &mut planned.txs {
+            *position = remap[*position];
+        }
+    }
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     // Stage writes for the next road to read while this one is being hashed.
     // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
@@ -672,6 +707,33 @@ fn plan_on(
         removed,
         epoch_written,
     })
+}
+
+#[cfg(all(feature = "pq", feature = "sedna"))]
+fn strip_sedna_invalid_pq(txs: &mut DecodedTxs, first_tx: usize) -> Option<Vec<usize>> {
+    let total = txs.txs.len() + txs.dropped.len();
+    let mut dropped = txs.dropped.iter().map(|d| d.index).peekable();
+    let orig_indices: Vec<usize> = (0..total)
+        .filter(|index| dropped.next_if_eq(index).is_none())
+        .collect();
+    let mut kept_txs = Vec::with_capacity(txs.txs.len());
+    let mut remap = Vec::with_capacity(txs.txs.len());
+    let mut stripped = false;
+    for (orig, tx) in orig_indices.into_iter().zip(std::mem::take(&mut txs.txs)) {
+        if orig >= first_tx && !matches!(tx.tx_type(), 0x70 | 0x71 | 0x72 | 0x74 | 0x76) {
+            stripped = true;
+            continue;
+        }
+        kept_txs.push(tx);
+        remap.push(orig);
+    }
+    txs.txs = kept_txs;
+    let before = txs.dropped.len();
+    txs.dropped.retain(|d| d.index < first_tx);
+    if txs.dropped.len() != before {
+        stripped = true;
+    }
+    stripped.then_some(remap)
 }
 
 type Activities<'a> = (

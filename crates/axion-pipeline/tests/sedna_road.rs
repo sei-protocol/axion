@@ -901,3 +901,312 @@ fn junk_0x7e_envelope_does_not_read_parent_state() {
     assert_eq!(outcome.decoded.len(), 1);
     assert!(!acc.has_deferred());
 }
+
+#[cfg(feature = "pq")]
+mod pq_sedna {
+    use super::*;
+    use alloy_primitives::{keccak256, Bytes};
+    use axion_pq::account::Key;
+    use axion_pq_auth::state::{Binding, Params};
+    use axion_pq_auth::tx::{Fees, PqAuthTx, KECCAK_256};
+    use axion_pq_auth::{pq_address, ML_DSA_44, REGISTRY, SOLO};
+    use axion_state_layout::storage_key;
+
+    const PQ_GAS: u64 = 150_000;
+    const RECIPIENT: Address = Address::repeat_byte(0xcd);
+
+    fn sign_mldsa44(
+        key: &Key,
+        sender: Address,
+        chain_id: u64,
+        nonce: u64,
+        priority_fee: u128,
+        gas_limit: u64,
+    ) -> Vec<u8> {
+        let mut tx = PqAuthTx {
+            fees: Fees {
+                chain_id,
+                nonce,
+                max_priority_fee_per_gas: priority_fee,
+                max_fee_per_gas: priority_fee + 1_000_000_000,
+                gas_limit,
+            },
+            to: TxKind::Call(RECIPIENT),
+            value: U256::from(7),
+            data: Bytes::new(),
+            access_list: Default::default(),
+            authorization_list: Vec::new(),
+            sender,
+            alg_id: ML_DSA_44,
+            classical_signature: Bytes::new(),
+            pq_signature: Bytes::new(),
+            batch: None,
+            hash_id: KECCAK_256,
+            leaves: Bytes::new(),
+            relay: None,
+        };
+        tx.pq_signature = key.sign(tx.message().as_slice()).into();
+        tx.encode()
+    }
+
+    fn pq_state(
+        network: &Network,
+        bindings: &[(Address, &Key)],
+        funded_accounts: &[Address],
+        bundles: &[&Vec<u8>],
+    ) -> FlatState {
+        let mut state = FlatState::new();
+        let params = Params::genesis(0, 0).allowing(ML_DSA_44);
+        let mut writes = Vec::new();
+        for (slot, word) in params.words() {
+            writes.push(Write {
+                key: storage_key(&REGISTRY.into_array(), &slot.to_be_bytes()).to_vec(),
+                value: Some(word.to_be_bytes::<32>().to_vec()),
+            });
+        }
+        for &(addr, key) in bindings {
+            let pk = key.public();
+            let binding = Binding {
+                alg: ML_DSA_44,
+                transition_mode: SOLO,
+                migration_nonce: 0,
+                activate_height: 0,
+                key_hash: *keccak256(&pk),
+            };
+            for (slot, word) in binding.words(addr, &pk, None) {
+                writes.push(Write {
+                    key: storage_key(&REGISTRY.into_array(), &slot.to_be_bytes()).to_vec(),
+                    value: Some(word.to_be_bytes::<32>().to_vec()),
+                });
+            }
+        }
+        let mut accounts: BTreeSet<[u8; 20]> = funded_accounts.iter().map(|a| a.0 .0).collect();
+        for raw in bundles {
+            if let Ok(b) = Bundle::decode(raw) {
+                accounts.insert(fee_address(network.evm.chain_id, &b.tx_id));
+            }
+        }
+        for account in accounts {
+            writes.push(Write {
+                key: balance_key(&account).to_vec(),
+                value: Some(U256::from(FUNDING).to_be_bytes::<32>().to_vec()),
+            });
+        }
+        state.apply(0, &writes).unwrap();
+        state
+    }
+
+    fn make_bundles(payload: &[u8], nonce: u64, gas_limit: u64, expiry: u64) -> Vec<Vec<u8>> {
+        let sender = SigningKey::from_bytes(&[0x55; 32]);
+        let lanes = [lane_key(1), lane_key(2)];
+        let params = SendParams {
+            variant: Variant::Mds,
+            nonce,
+            expiry,
+            fee_per_byte: FEE_PER_BYTE,
+            symbol_len: 1024,
+            decode_threshold: 4,
+            gas_limit,
+            bounty: 0,
+            lanes: &lanes,
+            symbols_per_lane: 2,
+            sigma: [0x99; 32],
+        };
+        let (_, bundles) = build_bundles(&sender, &params, payload).unwrap();
+        bundles.into_iter().map(|b| b.encode()).collect()
+    }
+
+    #[test]
+    fn sedna_reconstructed_mldsa44_tx_executes_and_restores_state() {
+        let network = active_network(30_000_000);
+        let key = Key::from_seed(ML_DSA_44, &[0x11; 32]).unwrap();
+        let sender = pq_address(ML_DSA_44, &key.public());
+        let raw_tx = sign_mldsa44(&key, sender, network.evm.chain_id, 0, 10, PQ_GAS);
+        let bundles = make_bundles(&raw_tx, 1, PQ_GAS, 10);
+        let mut state = pq_state(
+            &network,
+            &[(sender, &key)],
+            &[sender],
+            &bundles.iter().collect::<Vec<_>>(),
+        );
+
+        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut lanes = vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 1)];
+        let decoded = decode_sedna(
+            &network,
+            road(1, bundles),
+            &mut lanes,
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(decoded.txs().len(), 1);
+        assert_eq!(decoded.txs()[0].tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
+
+        let tip = Tip::default();
+        let planned = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, planned).unwrap();
+        assert_eq!(executed.output.receipts.len(), 1);
+        assert!(executed.output.receipts[0].status);
+        assert_ne!(executed.tip.app_hash, [0u8; 32]);
+        assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::from(7));
+        assert_eq!(state.nonce(&sender.0 .0).unwrap(), 1);
+        assert!(state.balance(&FEE_COLLECTOR).unwrap() > U256::ZERO);
+        network.check_sedna_state(&state, 2).unwrap();
+    }
+
+    #[test]
+    fn unauthorized_sedna_mldsa44_tx_is_refused_without_invalidating_road() {
+        let network = active_network(30_000_000);
+        let bound_key = Key::from_seed(ML_DSA_44, &[0x21; 32]).unwrap();
+        let wrong_key = Key::from_seed(ML_DSA_44, &[0x22; 32]).unwrap();
+        let sender = pq_address(ML_DSA_44, &bound_key.public());
+        let raw_tx = sign_mldsa44(&wrong_key, sender, network.evm.chain_id, 0, 10, PQ_GAS);
+        let bundles = make_bundles(&raw_tx, 1, PQ_GAS, 10);
+        let mut state = pq_state(
+            &network,
+            &[(sender, &bound_key)],
+            &[sender],
+            &bundles.iter().collect::<Vec<_>>(),
+        );
+
+        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut lanes = vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 1)];
+        let decoded = decode_sedna(
+            &network,
+            road(1, bundles),
+            &mut lanes,
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        let tip = Tip::default();
+        let planned = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, planned).unwrap();
+        assert!(executed.output.receipts.is_empty());
+        assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::ZERO);
+        assert_eq!(state.nonce(&sender.0 .0).unwrap(), 0);
+    }
+
+    #[test]
+    fn remaining_gas_reserves_ordinary_pq_txs_on_axion_pq() {
+        let network = active_network(250_000);
+        let key_a = Key::from_seed(ML_DSA_44, &[0x31; 32]).unwrap();
+        let key_b = Key::from_seed(ML_DSA_44, &[0x32; 32]).unwrap();
+        let sender_a = pq_address(ML_DSA_44, &key_a.public());
+        let sender_b = pq_address(ML_DSA_44, &key_b.public());
+
+        let ordinary_pq = sign_mldsa44(&key_a, sender_a, network.evm.chain_id, 0, 10, PQ_GAS);
+        let sedna_pq = sign_mldsa44(&key_b, sender_b, network.evm.chain_id, 0, 10, PQ_GAS);
+        let bundles = make_bundles(&sedna_pq, 1, PQ_GAS, 10);
+
+        let mut state = pq_state(
+            &network,
+            &[(sender_a, &key_a), (sender_b, &key_b)],
+            &[sender_a, sender_b],
+            &bundles.iter().collect::<Vec<_>>(),
+        );
+
+        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut r1_txs = vec![ordinary_pq];
+        r1_txs.extend(bundles);
+        let mut lanes1 = vec![(lane_id_for(lane_key(1)), 2), (lane_id_for(lane_key(2)), 1)];
+        // Road 1: ordinary PQ tx reserves 150k of 250k gas, leaving 100k < 150k,
+        // so the ready Sedna bundle must defer to road 2.
+        let decoded1 = decode_sedna(
+            &network,
+            road(1, r1_txs),
+            &mut lanes1,
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(decoded1.txs().len(), 1);
+        assert!(acc.has_deferred());
+
+        let tip = Tip::default();
+        let p1 = plan(&Sequential, &state, &network, &tip, decoded1).unwrap();
+        let exec1 = commit(&mut state, &network, &tip, p1).unwrap();
+        assert_eq!(exec1.output.receipts.len(), 1);
+        let tip = exec1.tip;
+
+        // Road 2: empty ordinary cut leaves full 250k gas; deferred Sedna PQ tx decodes and executes.
+        let decoded2 = decode_sedna(
+            &network,
+            road(2, vec![]),
+            &mut vec![],
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(decoded2.txs().len(), 1);
+        assert!(!acc.has_deferred());
+
+        let p2 = plan(&Sequential, &state, &network, &tip, decoded2).unwrap();
+        let exec2 = commit(&mut state, &network, &tip, p2).unwrap();
+        assert_eq!(exec2.output.receipts.len(), 1);
+        assert!(exec2.output.receipts[0].status);
+        assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::from(14));
+    }
+
+    #[test]
+    fn malformed_overgas_and_classical_sedna_payloads_drop_without_invalidating_pq_road() {
+        let network = active_network(30_000_000);
+        let key = Key::from_seed(ML_DSA_44, &[0x41; 32]).unwrap();
+        let sender = pq_address(ML_DSA_44, &key.public());
+        let secp = SecpSigningKey::from_slice(&[0x42; 32]).unwrap();
+
+        let bad_bytes = vec![0xde, 0xad, 0xbe, 0xef];
+        let over_gas_pq = sign_mldsa44(&key, sender, network.evm.chain_id, 1, 10, PQ_GAS + 1);
+        let classical_tx = sign_eip1559(&secp, network.evm.chain_id, 0, 10);
+        let good_pq = sign_mldsa44(&key, sender, network.evm.chain_id, 0, 10, PQ_GAS);
+
+        let b_bad = make_bundles(&bad_bytes, 1, 21_000, 10);
+        let b_over = make_bundles(&over_gas_pq, 2, PQ_GAS, 10);
+        let b_classical = make_bundles(&classical_tx, 3, 21_000, 10);
+        let b_good = make_bundles(&good_pq, 4, PQ_GAS, 10);
+
+        let mut all_txs = Vec::new();
+        let mut lanes = Vec::new();
+        for pair in [&b_bad, &b_over, &b_classical, &b_good] {
+            all_txs.push(pair[0].clone());
+            lanes.push((lane_id_for(lane_key(1)), 1));
+            all_txs.push(pair[1].clone());
+            lanes.push((lane_id_for(lane_key(2)), 1));
+        }
+
+        let mut state = pq_state(
+            &network,
+            &[(sender, &key)],
+            &[sender],
+            &all_txs.iter().collect::<Vec<_>>(),
+        );
+        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let decoded = decode_sedna(
+            &network,
+            road(1, all_txs),
+            &mut lanes,
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        let good_index = decoded
+            .block()
+            .txs
+            .iter()
+            .position(|raw| raw == &good_pq)
+            .expect("good reconstructed tx present in block.txs");
+
+        let tip = Tip::default();
+        let planned = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, planned).unwrap();
+        assert_eq!(executed.output.receipts.len(), 1);
+        assert!(executed.output.receipts[0].status);
+        assert_eq!(executed.output.txs, vec![good_index]);
+    }
+}

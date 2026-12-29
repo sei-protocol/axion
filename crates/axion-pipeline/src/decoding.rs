@@ -608,6 +608,7 @@ fn remaining_gas(
     limit: u64,
     base_fee: alloy_primitives::U256,
     ledger: &impl SednaLedger,
+    pq_active: bool,
 ) -> std::result::Result<u64, String> {
     use std::collections::hash_map::Entry;
 
@@ -618,10 +619,13 @@ fn remaining_gas(
     let metas: Vec<_> = txs
         .iter()
         .map(|tx| {
-            // Phase 1 has no active SIP-5 registry. Ignore PQ envelopes even
-            // when this build can decode them, as classical nodes do.
             let cap = tx.fee_cap();
-            let tip = if matches!(tx.tx_type(), 0 | 1 | 2 | 4) && tx.gas_limit() <= limit {
+            let eligible = if pq_active {
+                matches!(tx.tx_type(), 0x70 | 0x71 | 0x72 | 0x74 | 0x76)
+            } else {
+                matches!(tx.tx_type(), 0 | 1 | 2 | 4)
+            };
+            let tip = if eligible && tx.gas_limit() <= limit {
                 cap.checked_sub(base_fee)
                     .map(|room| room.min(tx.tip_cap().unwrap_or(cap)))
             } else {
@@ -760,16 +764,18 @@ fn finish_sedna_road(
         .map(|(key, raw)| (*key, raw.as_slice()))
         .collect();
     let mut balances = std::collections::BTreeMap::new();
-    let base_fee = if refs.is_empty() && plain.txs().is_empty() {
-        alloy_primitives::U256::ZERO
+    let (base_fee, pq_active) = if refs.is_empty() && plain.txs().is_empty() {
+        (alloy_primitives::U256::ZERO, false)
     } else {
         ledger.read_parent(height, |state| {
             let schedule = axion_giga::block::scheduled_base_fees(state.view())
                 .map_err(|e| format!("Sedna base fee read failed: {e:?}"))?;
-            Ok(schedule[1])
+            let pq_active = axion_giga::block::Network::pq_active(state.view())
+                .map_err(|e| format!("Sedna registry read failed: {e:?}"))?;
+            Ok((schedule[1], pq_active))
         })?
     };
-    let after_plain = remaining_gas(&plain, network.gas_limit, base_fee, ledger)?;
+    let after_plain = remaining_gas(&plain, network.gas_limit, base_fee, ledger, pq_active)?;
     let base_fee = base_fee.saturating_to::<u128>();
     // Quote each candidate against the same starting balance. The accumulator
     // charges only after signature verification, in finalized lane order.

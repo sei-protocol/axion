@@ -717,6 +717,17 @@ impl Consensus {
         self.on_timeout_qc(qc)
     }
 
+    /// Whether this member may propose now. Check before assembling lane
+    /// certificates under the node lock and again before signing.
+    pub(crate) fn can_propose(&self) -> bool {
+        // A prepare vote in our own view survives a restart. A stale
+        // TimeoutQC cannot justify a proposal peers would accept.
+        self.leader() == self.signer.key
+            && self.proposed != Some(self.view())
+            && self.inner.prepare_vote.is_none()
+            && !self.inner.timeout_qc.as_ref().is_some_and(stale_timeout_qc)
+    }
+
     /// The proposal for the current view if this validator leads it and has
     /// not proposed in it yet. `lane_qcs` are verified LaneQCs by lane
     /// validator; the caller then hands the proposal to `on_proposal` too,
@@ -727,17 +738,10 @@ impl Consensus {
         now: SystemTime,
         lane_qcs: &HashMap<[u8; 32], LaneQc>,
     ) -> Result<Option<FullProposal>> {
-        let view = self.view();
-        // A prepare vote in its own view means this leader proposed before a
-        // restart; proposing again would sign a second proposal. A stale
-        // TimeoutQC, which peers reject, justifies no proposal.
-        if self.leader() != self.signer.key
-            || self.proposed == Some(view)
-            || self.inner.prepare_vote.is_some()
-            || self.inner.timeout_qc.as_ref().is_some_and(stale_timeout_qc)
-        {
+        if !self.can_propose() {
             return Ok(None);
         }
+        let view = self.view();
         let timeout_qc = self.inner.timeout_qc.clone();
         let (header, qcs) = match timeout_qc
             .as_ref()
@@ -941,6 +945,25 @@ mod tests {
     }
 
     const ALL: [usize; 4] = [0, 1, 2, 3];
+
+    #[test]
+    fn only_the_leader_can_propose_once_per_view() {
+        let mut net = Net::new();
+        let leader = net.leader();
+        for (i, member) in net.nodes.iter().enumerate() {
+            assert_eq!(member.can_propose(), i == leader);
+        }
+
+        let qcs = HashMap::new();
+        let member = &mut net.nodes[leader];
+        let proposal = member.propose(now(), &qcs).unwrap().unwrap();
+        assert!(!member.can_propose());
+        assert!(member.propose(now(), &qcs).unwrap().is_none());
+
+        let stored = member.on_proposal(proposal).unwrap().persist.unwrap();
+        let restored = node(&net.seeds, leader, Some(stored));
+        assert!(!restored.can_propose());
+    }
 
     #[test]
     fn sums_up_a_view_short_of_a_quorum() {

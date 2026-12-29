@@ -9,6 +9,8 @@ use std::io::{Error, Result};
 use std::sync::Arc;
 use std::time::Duration;
 
+use prost::bytes::Bytes;
+use prost::Message;
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
@@ -155,6 +157,11 @@ pub struct Votes<T> {
 /// goes to every member.
 pub type Routed = (LaneVote, Option<[u8; 32]>);
 
+/// Encodes the same envelope for a cached proposal and a one-off response.
+pub fn encode_lane_proposal(block: SignedBlock) -> Bytes {
+    LaneProposal::from_block(block).encode_to_vec().into()
+}
+
 /// The consensus and availability state a committee member serves to the
 /// other members, besides the finalised data it serves every node.
 pub trait Validator: Data {
@@ -165,6 +172,16 @@ pub trait Validator: Data {
         lane: &LaneId,
         number: u64,
     ) -> impl Future<Output = Result<Option<SignedBlock>>> + Send;
+
+    /// Implementations that retain their own proposals can share the encoding.
+    fn encoded_lane_proposal(
+        &self,
+        lane: &LaneId,
+        number: u64,
+    ) -> impl Future<Output = Result<Option<Bytes>>> + Send {
+        let block = self.lane_proposal(lane, number);
+        async move { Ok(block.await?.map(encode_lane_proposal)) }
+    }
 
     /// The lane votes and LaneQCs this validator holds for its peers, and
     /// those it signs or forms from now on.
@@ -218,10 +235,10 @@ async fn lane_proposals<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
         .lane_id
         .ok_or_else(|| invalid("StreamLaneProposalsReq without a lane"))?;
     for number in req.first_block_number.. {
-        let Some(block) = v.lane_proposal(&lane, number).await? else {
+        let Some(wire) = v.encoded_lane_proposal(&lane, number).await? else {
             break;
         };
-        s.send_msg(&LaneProposal::from_block(block)).await?;
+        s.send_bytes(wire).await?;
     }
     s.close();
     Ok(())

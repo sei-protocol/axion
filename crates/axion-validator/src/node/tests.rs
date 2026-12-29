@@ -613,6 +613,39 @@ async fn votes_finalise_lane_blocks_in_later_epochs() {
         .expect("a later epoch finalises a lane block");
 }
 
+#[tokio::test]
+async fn peers_share_a_lane_proposal_only_after_sync() {
+    use axion_p2p::giga::LaneProposal;
+    use std::task::{Context, Waker};
+
+    let net = Net::new();
+    let node = net.open(0);
+    let lane = lane_id(&node.key, 0);
+    let tx = Tx {
+        raw: vec![7; 24 * 1024],
+        sender: [7; 20],
+        gas_wanted: 21_000,
+        gas_estimated: 21_000,
+        ..Default::default()
+    };
+    node.submit(tx, 0, U256::ZERO, 0, false).unwrap();
+    let written = node
+        .produce_lane_block(true, &mut None, &mut None)
+        .unwrap()
+        .unwrap();
+    let mut first = std::pin::pin!(node.encoded_lane_proposal(&lane, 0));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    node.sync_and_vote(written).await.unwrap();
+    let first = first.await.unwrap().unwrap();
+    let again = node.encoded_lane_proposal(&lane, 0).await.unwrap().unwrap();
+    assert_eq!(first.as_ptr(), again.as_ptr());
+    let expected = node.lane_proposal(&lane, 0).await.unwrap();
+    node.lock().lanes.prune(&node.key, 1, None);
+    assert!(node.encoded_lane_proposal(&lane, 0).await.unwrap().is_none());
+    assert_eq!(LaneProposal::decode(first).unwrap().into_block(), expected);
+}
+
 /// A peer waiting for a member's next lane block gets it once the member
 /// produces and syncs it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1892,6 +1925,8 @@ async fn lane_proposals_follow_the_epoch_boundary() {
     let carried = peer_block(&peer);
     let header = committed.msg.as_ref().unwrap().header.as_ref().unwrap();
     let lane = header.lane_id.as_ref().unwrap();
+    let old_wire = peer.encoded_lane_proposal(lane, 2).await.unwrap().unwrap();
+    assert_eq!(old_wire, serve::encode_lane_proposal(carried.clone()));
     assert_eq!(
         committed.sig.as_ref().unwrap().sig.as_ref().unwrap().len(),
         old.signature_len()
@@ -1941,7 +1976,10 @@ async fn lane_proposals_follow_the_epoch_boundary() {
     {
         peer.lock().epoch = net.epochs.epoch(2).unwrap();
     }
+    let new_wire = peer.encoded_lane_proposal(lane, 2).await.unwrap().unwrap();
     let current = peer.lane_proposal(lane, 2).await.unwrap().unwrap();
+    assert_ne!(old_wire, new_wire);
+    assert_eq!(new_wire, serve::encode_lane_proposal(current.clone()));
     assert_eq!(current.msg, carried.msg);
     assert_eq!(current.epoch_index, Some(1));
     assert_eq!(

@@ -288,6 +288,28 @@ impl Scheduler {
         Task::Execute(tx, self.wake(tx, Status::Executing))
     }
 
+    /// Keep the usual handoff for workers blocked in the VM. A sender
+    /// successor can be far ahead of work that no worker has claimed yet.
+    /// Check the hint and at most one bitmap word before jumping to it.
+    fn handoff(&self, dependents: &Dependents) -> Option<usize> {
+        let blocked = dependents.blocked.iter().copied().min();
+        let Some(next) = dependents.sender_next else {
+            return blocked;
+        };
+        let tx = next.get();
+        if blocked.is_some_and(|earlier| earlier < tx) {
+            return blocked;
+        }
+        let word = tx / 64;
+        let first = self.min_exec_word.load(SeqCst);
+        let mask = (1u64 << (tx % 64)) - 1;
+        if first < word || (first == word && self.ready_exec[word].load(SeqCst) & mask != 0) {
+            // A stale low hint only puts the successor on the normal queue.
+            return blocked;
+        }
+        Some(tx)
+    }
+
     pub(crate) fn finish_execution(
         &self,
         tx: usize,
@@ -309,23 +331,23 @@ impl Scheduler {
             }
         }
         self.mark_executed_once(tx);
-        if next.is_none() {
-            if let Some(min) = dependents.iter().min() {
-                for dependent in dependents.iter() {
-                    if dependent != min {
-                        self.set_ready(dependent);
-                    }
-                }
-                return Some(self.incarnate_directly(min));
-            }
+        let direct = if next.is_none() {
+            self.handoff(&dependents)
         } else {
-            for dependent in dependents.iter() {
+            None
+        };
+        for dependent in dependents.iter() {
+            if Some(dependent) != direct {
                 self.set_ready(dependent);
             }
-            return next;
         }
-        self.num_active.fetch_sub(1, SeqCst);
-        None
+        if let Some(tx) = direct {
+            return Some(self.incarnate_directly(tx));
+        }
+        if next.is_none() {
+            self.num_active.fetch_sub(1, SeqCst);
+        }
+        next
     }
 
     pub(crate) fn try_validation_abort(&self, tx: usize, incarnation: usize) -> bool {
@@ -499,6 +521,27 @@ mod tests {
         }
         assert_eq!(scheduler.next_task(), None);
         assert!(scheduler.done());
+    }
+
+    #[test]
+    fn sender_handoff_respects_lower_ready_work() {
+        for successor in [2, 100] {
+            let mut scheduler = Scheduler::new(successor + 1);
+            scheduler.park_sender(0, successor);
+            assert_eq!(scheduler.next_task(), Some(Task::Execute(0, 0)));
+            // Tx 1 is still ready, in either the same word or an earlier one.
+            assert_eq!(scheduler.finish_execution(0, 0, true), None);
+            for tx in 0..=successor {
+                if tx > 0 {
+                    assert_eq!(scheduler.next_task(), Some(Task::Execute(tx, 0)));
+                    assert_eq!(scheduler.finish_execution(tx, 0, true), None);
+                }
+                assert_eq!(scheduler.next_task(), Some(Task::Validate(tx, 0)));
+                assert_eq!(scheduler.finish_validation(tx, false), None);
+            }
+            assert_eq!(scheduler.next_task(), None);
+            assert!(scheduler.done());
+        }
     }
 
     #[test]

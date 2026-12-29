@@ -809,23 +809,25 @@ mod tests {
 
     #[test]
     fn independent_transfers_run_in_parallel_on_both_interpreters() {
-        check_transfers(&[0]);
+        check_transfers(&[(0, true)]);
     }
 
     #[test]
     fn interleaved_senders_continue_after_a_stale_nonce() {
-        check_transfers(&[0, 0, 1, 2]);
+        check_transfers(&[(0, true), (0, false), (1, true), (2, true)]);
     }
 
-    fn check_transfers(nonces: &[u64]) {
+    /// Each round gives the submitted nonce and whether it should succeed.
+    fn check_transfers(cases: &[(u64, bool)]) {
+        const SENDERS: usize = 8;
         let chain = ChainSpec {
             chain_id: 713_715,
             forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         };
-        let keys = (1..=8u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+        let keys = (1..=SENDERS as u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
         let mut writes = Vec::new();
-        let mut rounds = vec![Vec::new(); nonces.len()];
+        let mut rounds = vec![Vec::new(); cases.len()];
         for (i, key) in keys.enumerate() {
             let point = key.verifying_key().to_encoded_point(false);
             let sender = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
@@ -833,7 +835,7 @@ mod tests {
                 key: balance_key(&sender.into()).to_vec(),
                 value: Some(U256::from(10u64.pow(18)).to_be_bytes::<32>().to_vec()),
             });
-            for (round, &nonce) in rounds.iter_mut().zip(nonces) {
+            for (round, &(nonce, _)) in rounds.iter_mut().zip(cases) {
                 let tx = TxEip1559 {
                     chain_id: chain.chain_id,
                     nonce,
@@ -887,7 +889,20 @@ mod tests {
                 .execute(&env, &txs, &state, &NoNatives)
                 .expect("sequential");
             assert_eq!(parallel.outcomes, sequential.outcomes, "{interpreter:?}");
-            for tx in &txs {
+            assert_eq!(parallel.outcomes.len(), cases.len() * SENDERS);
+            let rounds = parallel.outcomes.chunks_exact(SENDERS);
+            for (round, &(_, succeeds)) in rounds.zip(cases) {
+                for outcome in round {
+                    match outcome {
+                        Outcome::Executed(result) => assert!(succeeds && result.is_success()),
+                        Outcome::Rejected(reason) => {
+                            assert!(!succeeds);
+                            assert_eq!(reason.reason(), axion_engine::Rejection::NonceTooLow);
+                        }
+                    }
+                }
+            }
+            for tx in &txs[..SENDERS] {
                 let sender = Address::from(tx.sender);
                 assert_eq!(parallel.changes[&sender], sequential.changes[&sender]);
             }

@@ -149,6 +149,93 @@ pub fn order<E>(
     })
 }
 
+/// Order a subsequence of the SIP-5 candidate list. Its hashes must already
+/// be distinct and its fees valid, with higher tips first and ties in
+/// increasing hash order. Filtering refusals preserves that order. The
+/// returned indices refer to this subsequence, as in [`order`].
+///
+/// Each sender with k bids can reach at most k consecutive nonces starting
+/// at the parent nonce. Give it k slots in a flat array, independent of the
+/// size of any nonce gap. Work is expected linear, space is linear.
+pub fn order_ranked<E: Send>(
+    ranked: impl ExactSizeIterator<Item = (Address, u64)>,
+    next_nonce: impl Fn(&Address) -> Result<u64, E> + Sync,
+) -> Result<Ordered, E> {
+    use rayon::prelude::*;
+
+    struct Chain {
+        sender: Address,
+        first: u64,
+        slots: std::ops::Range<usize>,
+    }
+
+    let mut ids: HashMap<Address, usize> =
+        HashMap::with_capacity_and_hasher(ranked.len(), Default::default());
+    let mut chains = Vec::new();
+    let mut bids = Vec::with_capacity(ranked.len());
+    for (sender, nonce) in ranked {
+        let id = *ids.entry(sender).or_insert_with(|| {
+            chains.push(Chain {
+                sender,
+                first: 0,
+                slots: 0..0,
+            });
+            chains.len() - 1
+        });
+        chains[id].slots.end += 1;
+        bids.push((id, nonce));
+    }
+    drop(ids);
+    let mut start = 0;
+    for chain in &mut chains {
+        chain.slots.start = start;
+        chain.slots.end += start;
+        start = chain.slots.end;
+    }
+    chains.par_iter_mut().try_for_each(|chain| {
+        chain.first = next_nonce(&chain.sender)?;
+        Ok::<_, E>(())
+    })?;
+
+    // The first bid wins its slot. Only count the others as conflicts
+    // when the slot is reached. All bids beyond a hole are gaps.
+    let mut slots = vec![(usize::MAX, 0u64); bids.len()];
+    let mut removed = Removed::default();
+    for (rank, &(id, nonce)) in bids.iter().enumerate() {
+        let chain = &chains[id];
+        let Some(offset) = nonce.checked_sub(chain.first) else {
+            removed[Removal::NonceTooLow as usize] += 1;
+            continue;
+        };
+        if offset < chain.slots.len() as u64 {
+            let (winner, count) = &mut slots[chain.slots.start + offset as usize];
+            *winner = (*winner).min(rank);
+            *count += 1;
+        }
+    }
+
+    // A winner's effective rank is the maximum rank in its nonce prefix.
+    // Only the current sender can acquire a new prefix at this rank. Drain
+    // all winners it unlocks in nonce order, stopping at a gap or later bid.
+    let mut txs = Vec::with_capacity(bids.len());
+    for (rank, &(id, _)) in bids.iter().enumerate() {
+        let pending = &mut chains[id].slots;
+        while !pending.is_empty() {
+            let (winner, count) = slots[pending.start];
+            if winner > rank {
+                break;
+            }
+            txs.push(winner);
+            removed[Removal::NonceConflict as usize] += count - 1;
+            pending.start += 1;
+        }
+    }
+    removed[Removal::NonceGap as usize] = (bids.len() - txs.len()) as u64
+        - removed[Removal::NonceTooLow as usize]
+        - removed[Removal::NonceConflict as usize];
+    Ok(Ordered { txs, removed })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,7 +357,53 @@ mod tests {
         assert_eq!(at(&txs, u64::MAX), [1]);
     }
 
+    #[test]
+    fn ranked_bids_unlock_a_prefix_and_read_each_parent_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let a = [1; 20];
+        let b = [2; 20];
+        let bids = [
+            (a, 6),
+            (b, u64::MAX),
+            (a, 5),
+            (b, u64::MAX - 1),
+            (a, 4),
+            (a, 5),        // conflict
+            (a, 3),        // stale
+            (a, 8),        // gap at 7
+            (a, 8),        // still a gap
+            (a, u64::MAX), // unreachable
+            (b, 0),        // stale, no wraparound
+        ];
+        let reads = AtomicUsize::new(0);
+        let got = order_ranked(bids.into_iter(), |sender| {
+            reads.fetch_add(1, Relaxed);
+            Ok::<_, Infallible>(if *sender == a { 4 } else { u64::MAX - 1 })
+        })
+        .unwrap();
+        assert_eq!(reads.load(Relaxed), 2);
+        assert_eq!(got.txs, [3, 1, 4, 2, 0]);
+        assert_eq!(got.removed, [0, 0, 1, 2, 3]);
+        assert_eq!(order_ranked(bids.into_iter(), |_| Err("read")), Err("read"));
+    }
+
     proptest! {
+        #[test]
+        fn ranked_matches_both_sorts_including_removals(
+            raw in prop::collection::vec((0u8..4, 0u64..16, 0u64..5), 0..128),
+            parent in prop::array::uniform4(0u64..5),
+        ) {
+            let mut candidates: Vec<_> = raw.into_iter().enumerate()
+                .map(|(i, (s, n, tip))| tx(s, n, tip, i as u8))
+                .collect();
+            candidates.sort_unstable_by_key(|t| (Reverse(t.tip), t.hash));
+            let nonce = |s: &Address| Ok::<_, Infallible>(parent[s[0] as usize]);
+            let expected = order(&candidates, |i| nonce(&candidates[i].sender)).unwrap();
+            let ranked = candidates.iter().map(|t| (t.sender, t.nonce));
+            prop_assert_eq!(order_ranked(ranked, nonce).unwrap(), expected);
+        }
+
         #[test]
         fn matches_the_ready_set_and_ignores_input_order(
             raw in prop::collection::vec((0u8..4, 0u64..5, 0u64..4, any::<bool>()), 0..32),

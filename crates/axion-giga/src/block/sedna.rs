@@ -117,6 +117,30 @@ mod tests {
         decode(network, block).with_sedna(network, &|_| None, vec![], std::iter::empty(), fees)
     }
 
+    #[cfg(feature = "pq")]
+    #[test]
+    fn active_registry_survives_sedna_activation() {
+        use axion_state_layout::{registry, storage_key};
+
+        let mut network = Network::giga_testnet_0(30_000_000);
+        network.sedna_height = Some(1);
+        let mut state = FlatState::new();
+        let slot = U256::from(registry::MAX_AUTH_BYTES).to_be_bytes();
+        let param = Write {
+            key: storage_key(&registry::REGISTRY.into_array(), &slot).to_vec(),
+            value: Some(U256::from(1_000_000).to_be_bytes::<32>().to_vec()),
+        };
+        state.apply(0, &[param]).unwrap();
+        assert!(network.pq_active(state.view(), 1).unwrap());
+        network.check_sedna_state(&state, 1).unwrap();
+
+        let tip = Tip::default();
+        let road = charge(&network, 1, BTreeMap::new());
+        let planned = plan(&Sequential, &state, &network, &tip, road).unwrap();
+        commit(&mut state, &network, &tip, planned).unwrap();
+        network.check_sedna_state(&state, 2).unwrap();
+    }
+
     #[test]
     fn recovery_rejects_older_sedna_checkpoints_even_at_the_same_height() {
         let mut network = Network::giga_testnet_0(30_000_000);

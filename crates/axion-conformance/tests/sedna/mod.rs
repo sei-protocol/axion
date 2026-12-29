@@ -128,6 +128,7 @@ fn check_current(case: &Value) -> Result<(), String> {
             }
             .hash()
         )),
+        Some("road_gas_reservation") => json!(road_gas_reservation(i)?),
         Some("accumulator_trace") => trace(i)?,
         other => return Err(format!("unknown Sedna computes {other:?}")),
     };
@@ -135,6 +136,44 @@ fn check_current(case: &Value) -> Result<(), String> {
         return Err(format!("got {got}"));
     }
     Ok(())
+}
+
+fn road_gas_reservation(input: &Value) -> Result<u64, String> {
+    use alloy_primitives::U256;
+    use axion_ordering::TxMeta;
+    use axion_pipeline::decoding::RoadGas;
+
+    let gas = RoadGas {
+        limit: u64_of(&input["block_gas_limit"])?,
+        base_fee: U256::from(u64_of(&input["base_fee"])?),
+        pq_active: input["axion_pq"].as_bool().ok_or("axion_pq missing")?,
+    };
+    let parents = input["parent_nonces"]
+        .as_object()
+        .ok_or("parent_nonces missing")?;
+    let mut metas = Vec::new();
+    let mut limits = Vec::new();
+    for tx in list(&input["txs"])? {
+        let ty = u8::try_from(u64_of(&tx["tx_type"])?).map_err(|_| "invalid tx_type")?;
+        let limit = u64_of(&tx["gas_limit"])?;
+        let cap = U256::from(u64_of(&tx["fee_cap"])?);
+        let tip_cap = match &tx["tip_cap"] {
+            Value::Null => None,
+            tip => Some(U256::from(u64_of(tip)?)),
+        };
+        metas.push(TxMeta {
+            hash: fixed_hex(&tx["hash"], "hash")?,
+            sender: fixed_hex(&tx["sender"], "sender")?,
+            nonce: u64_of(&tx["nonce"])?,
+            tip: gas.tip(ty, limit, cap, tip_cap),
+        });
+        limits.push(limit);
+    }
+    gas.remaining(
+        &metas,
+        |i| limits[i],
+        |sender| parents.get(&hex::encode(sender)).map_or(Ok(0), u64_of),
+    )
 }
 
 fn reject_v3_checkpoint(height: u64, marker: Vec<u8>) -> Result<(), String> {

@@ -8,8 +8,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use alloy_primitives::U256;
 use axion_executor::{Dropped, Rows};
 use axion_giga::block::{prevrandao, unix_nanos, Block, Decoded, Network};
+use axion_ordering::TxMeta;
 use axion_p2p::autobahn::{LaneId, LaneRange};
 use axion_p2p::follow::{Epochs, Follower, RoadBlock};
 use axion_p2p::rewards::{Evidence, MAX_LANE_BYTES, MAX_LANE_RECORDS};
@@ -600,63 +602,93 @@ pub fn decode_sedna(
     ))
 }
 
-/// Reserve gas only for the ordinary SIP-6 cut at the applied parent. The
-/// final cut runs again with reconstructed transactions in their real slots.
+/// Chapter 07 section 7.9.1 budgets the ordinary cut before SIP-5 authorization.
+/// This calculation only needs transaction metadata and applied parent nonces.
+pub struct RoadGas {
+    pub limit: u64,
+    pub base_fee: U256,
+    pub pq_active: bool,
+}
+
+impl RoadGas {
+    /// An excluded transaction cannot win a nonce conflict or fill a gap.
+    pub fn tip(&self, ty: u8, gas: u64, cap: U256, tip_cap: Option<U256>) -> Option<U256> {
+        let eligible = if self.pq_active {
+            matches!(ty, 0x70 | 0x71 | 0x72 | 0x74 | 0x76)
+        } else {
+            matches!(ty, 0 | 1 | 2 | 4)
+        };
+        if !eligible || gas > self.limit {
+            return None;
+        }
+        cap.checked_sub(self.base_fee)
+            .map(|room| room.min(tip_cap.unwrap_or(cap)))
+    }
+
+    /// Subtract only the gas limits kept by SIP-6, reading each sender once.
+    pub fn remaining(
+        &self,
+        metas: &[TxMeta],
+        gas_limit: impl Fn(usize) -> u64,
+        parent_nonce: impl Fn([u8; 20]) -> std::result::Result<u64, String>,
+    ) -> std::result::Result<u64, String> {
+        use std::collections::hash_map::Entry;
+
+        let mut nonces = std::collections::HashMap::new();
+        let cut = axion_ordering::order(metas, |i| {
+            let sender = metas[i].sender;
+            match nonces.entry(sender) {
+                Entry::Occupied(e) => Ok::<_, String>(*e.get()),
+                Entry::Vacant(e) => {
+                    let nonce = parent_nonce(sender)?;
+                    e.insert(nonce);
+                    Ok(nonce)
+                }
+            }
+        })?;
+        Ok(cut
+            .txs
+            .into_iter()
+            .fold(self.limit, |gas, i| gas.saturating_sub(gas_limit(i))))
+    }
+}
+
+/// The final cut runs again with reconstructed transactions in their real slots.
 #[cfg(feature = "sedna")]
 fn remaining_gas(
     plain: &Decoded,
     limit: u64,
-    base_fee: alloy_primitives::U256,
+    base_fee: U256,
     ledger: &impl SednaLedger,
     pq_active: bool,
 ) -> std::result::Result<u64, String> {
-    use std::collections::hash_map::Entry;
-
     let txs = plain.txs();
     if txs.is_empty() {
         return Ok(limit);
     }
+    let gas = RoadGas {
+        limit,
+        base_fee,
+        pq_active,
+    };
     let metas: Vec<_> = txs
         .iter()
-        .map(|tx| {
-            let cap = tx.fee_cap();
-            let eligible = if pq_active {
-                matches!(tx.tx_type(), 0x70 | 0x71 | 0x72 | 0x74 | 0x76)
-            } else {
-                matches!(tx.tx_type(), 0 | 1 | 2 | 4)
-            };
-            let tip = if eligible && tx.gas_limit() <= limit {
-                cap.checked_sub(base_fee)
-                    .map(|room| room.min(tx.tip_cap().unwrap_or(cap)))
-            } else {
-                None
-            };
-            axion_ordering::TxMeta {
-                hash: tx.hash,
-                sender: tx.sender,
-                nonce: tx.nonce(),
-                tip,
-            }
+        .map(|tx| TxMeta {
+            hash: tx.hash,
+            sender: tx.sender,
+            nonce: tx.nonce(),
+            tip: gas.tip(tx.tx_type(), tx.gas_limit(), tx.fee_cap(), tx.tip_cap()),
         })
         .collect();
-    let mut nonces = std::collections::HashMap::new();
-    let cut = axion_ordering::order(&metas, |i| {
-        let sender = metas[i].sender;
-        match nonces.entry(sender) {
-            Entry::Occupied(e) => Ok::<_, String>(*e.get()),
-            Entry::Vacant(e) => {
-                let nonce = ledger.read_parent(plain.block().height, |state| {
-                    state.nonce(&sender).map_err(|e| e.to_string())
-                })?;
-                e.insert(nonce);
-                Ok(nonce)
-            }
-        }
-    })?;
-    Ok(cut
-        .txs
-        .into_iter()
-        .fold(limit, |gas, i| gas.saturating_sub(txs[i].gas_limit())))
+    gas.remaining(
+        &metas,
+        |i| txs[i].gas_limit(),
+        |sender| {
+            ledger.read_parent(plain.block().height, |state| {
+                state.nonce(&sender).map_err(|e| e.to_string())
+            })
+        },
+    )
 }
 
 /// Partition plain transactions from `0x7e` Sedna candidates without touching
@@ -765,7 +797,7 @@ fn finish_sedna_road(
         .collect();
     let mut balances = std::collections::BTreeMap::new();
     let (base_fee, pq_active) = if refs.is_empty() && plain.txs().is_empty() {
-        (alloy_primitives::U256::ZERO, false)
+        (U256::ZERO, false)
     } else {
         ledger.read_parent(height, |state| {
             let schedule = axion_giga::block::scheduled_base_fees(state.view())

@@ -40,6 +40,8 @@ use serde_json::Value;
 
 #[cfg(feature = "pq")]
 use batches::Batches;
+#[cfg(feature = "pq")]
+pub use batches::DecodedBatch;
 #[cfg(feature = "bud-proofs")]
 pub use bud::{BudRpcError, MAX_BUD_KEY_BYTES};
 use calls::Counted;
@@ -184,6 +186,11 @@ pub trait Admission: Send + Sync {
     fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String>;
     /// As [`Admission::submit`], for a transaction already decoded.
     fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
+    /// As [`Admission::submit`], for an already decoded SIP-8 batch.
+    #[cfg(feature = "pq")]
+    fn submit_batch(&self, batch: DecodedBatch, started: Instant) -> Result<[u8; 32], String> {
+        self.submit(batch.envelope(), started)
+    }
     /// Hands `done` the [`Signed::decode`] of `raw`, by default at once. An
     /// admission may recover the sender elsewhere, off the RPC's workers, and
     /// refuses `raw` when it has no room to; it drops `done` uncalled if
@@ -1037,6 +1044,103 @@ mod tests {
     }
 
     #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn local_batches_reuse_the_rpc_decoding() {
+        use axion_pq_auth::tx::{encode_batch, sign_batch, Fees, PqAuthTx};
+        use axion_pq_auth::{lengths, MAX_BATCH, ML_DSA_65};
+
+        struct Local;
+        impl Admission for Local {
+            fn refusal(&self) -> Option<&'static str> {
+                None
+            }
+
+            fn owner(&self, sender: &[u8; 20]) -> Option<String> {
+                assert_eq!(*sender, [7; 20]);
+                None
+            }
+
+            fn submit(&self, _: Vec<u8>, _: Instant) -> Result<[u8; 32], String> {
+                panic!("batch sent for a second decode")
+            }
+
+            fn submit_signed(&self, _: Signed, _: Instant) -> Result<[u8; 32], String> {
+                panic!("batch submitted as a single transaction")
+            }
+
+            fn submit_batch(&self, batch: DecodedBatch, _: Instant) -> Result<[u8; 32], String> {
+                let (raws, txs) = batch.into_parts();
+                assert_eq!(txs.len(), usize::from(MAX_BATCH));
+                assert_eq!(raws.len(), txs.len());
+                for (i, (raw, tx)) in raws.iter().zip(&txs).enumerate() {
+                    assert_eq!(tx.hash, keccak256(raw).0);
+                    assert_eq!(tx.nonce(), i as u64);
+                }
+                Ok(txs[0].hash)
+            }
+
+            fn nonce(&self, _: &[u8; 20]) -> Result<u64, StateReadError> {
+                unreachable!()
+            }
+
+            fn pending_nonce(&self, _: &[u8; 20]) -> Result<u64, StateReadError> {
+                unreachable!()
+            }
+
+            fn balance(&self, _: Address) -> Result<U256, StateReadError> {
+                unreachable!()
+            }
+        }
+
+        let mut txs: Vec<_> = (0..u64::from(MAX_BATCH))
+            .map(|nonce| PqAuthTx {
+                fees: Fees {
+                    chain_id: 1,
+                    nonce,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 1,
+                    gas_limit: 100_000,
+                },
+                to: alloy_primitives::TxKind::Call(Address::ZERO),
+                value: U256::ZERO,
+                data: Default::default(),
+                access_list: Default::default(),
+                authorization_list: Vec::new(),
+                sender: Address::repeat_byte(7),
+                alg_id: ML_DSA_65,
+                batch: None,
+                relay: None,
+                hash_id: axion_pq_auth::tx::KECCAK_256,
+                leaves: Default::default(),
+                classical_signature: Default::default(),
+                pq_signature: Default::default(),
+            })
+            .collect();
+        let size = lengths(ML_DSA_65).unwrap().1;
+        assert!(sign_batch(&mut txs, |_| vec![0; size]));
+        let raws: Vec<_> = txs.iter().map(PqAuthTx::encode).collect();
+        let hashes: Vec<_> = raws.iter().map(|raw| data(&keccak256(raw).0)).collect();
+        let mut rpc = test_rpc(FlatState::new());
+        Arc::get_mut(&mut rpc).unwrap().admission = Some(Arc::new(Local));
+        let api = module(rpc.clone()).unwrap();
+        let method = "sei_sendRawTransactionBatch";
+        let short = data(&encode_batch(&raws[1..]));
+        let rejected: Result<Value, _> = api.call(method, [short]).await;
+        assert!(rejected.is_err());
+        assert!(rpc.batches.of(&keccak256(&raws[1]).0).is_none());
+        let raw = data(&encode_batch(&raws));
+        let all: Vec<Value> = api.call(method, [raw.clone()]).await.unwrap();
+        assert_eq!(all, hashes);
+        let first: Value = api.call("eth_sendRawTransaction", [raw]).await.unwrap();
+        assert_eq!(first, hashes[0]);
+        for (i, raw) in raws.iter().enumerate() {
+            let (sent, at) = rpc.batches.of(&keccak256(raw).0).unwrap();
+            assert_eq!(at, i);
+            assert_eq!(&sent.raws[at], raw);
+        }
+    }
+
+    #[cfg(feature = "pq")]
     fn batch_rpc(
         raws: &[Vec<u8>],
         included: &[Vec<u8>],
@@ -1075,13 +1179,13 @@ mod tests {
         if expired {
             at -= batches::BATCH_TTL + Duration::from_secs(1);
         }
-        rpc.batches.remember(Sent {
+        rpc.batches.remember(Arc::new(Sent {
             raws: raws.to_vec(),
             hashes: raws.iter().map(|raw| keccak256(raw).0).collect(),
             sender,
             first_nonce: 0,
             at,
-        });
+        }));
         rpc
     }
 

@@ -696,6 +696,24 @@ impl axion_rpc::Admission for Gate {
         })
     }
 
+    #[cfg(feature = "pq")]
+    fn submit_batch(
+        &self,
+        batch: axion_rpc::DecodedBatch,
+        started: Instant,
+    ) -> Result<[u8; 32], String> {
+        counted(started, || {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            let base_fee = self.published.base_fee();
+            let (raws, txs) = batch.into_parts();
+            let admit = |tx| {
+                axion_executor::admit_decoded(tx, &self.evm, base_fee).map_err(|e| format!("{e:?}"))
+            };
+            let txs = txs.into_iter().map(admit).collect::<Result<Vec<_>, _>>()?;
+            self.pool_batch(node, raws, txs)
+        })
+    }
+
     fn decode(&self, raw: Vec<u8>, done: Decoded) -> Result<(), &'static str> {
         self.recovering.push(raw, done)
     }

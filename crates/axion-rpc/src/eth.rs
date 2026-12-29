@@ -633,10 +633,13 @@ async fn send_batch<C: Chain>(
     rpc: &Arc<Rpc<C>>,
     raw: Vec<u8>,
 ) -> Result<Arc<Sent>, ErrorObjectOwned> {
-    let sent = Sent::decode(&raw).map_err(invalid)?;
+    let (sent, batch) = Sent::decode(&raw).map_err(invalid)?;
     let send = || vec![data(&raw)];
     let taken = match &rpc.forward {
-        Some(client) => relay(client, "eth_sendRawTransaction", send()).await?,
+        Some(client) => {
+            drop(batch);
+            relay(client, "eth_sendRawTransaction", send()).await?
+        }
         None => {
             let refusal = match &rpc.admission {
                 Some(admission) => admission.refusal(),
@@ -649,10 +652,11 @@ async fn send_batch<C: Chain>(
             match (asked.await, &rpc.admission) {
                 (Some(answer), _) => answer?,
                 (None, Some(admission)) => {
-                    let submitted = admission.submit(raw, Instant::now());
+                    let submitted = admission.submit_batch(batch, Instant::now());
                     data(&submitted.map_err(failed)?)
                 }
                 (None, None) => {
+                    drop(batch);
                     let submitted = read(rpc.clone(), move |chain| Ok(chain.submit(raw))).await?;
                     data(&submitted.map_err(failed)?)
                 }

@@ -29,23 +29,43 @@ pub struct Sent {
     pub(super) at: Instant,
 }
 
+/// A complete SIP-8 batch paired with the bytes each transaction came
+/// from. Admission still checks the chain, fees and authorization.
+pub struct DecodedBatch {
+    sent: Arc<Sent>,
+    txs: Vec<DecodedTx>,
+}
+
+impl DecodedBatch {
+    /// The pool owns its copy of the bytes. RPC retains the originals for
+    /// pending lookups, but does not keep the decoded transactions.
+    pub fn into_parts(self) -> (Vec<Vec<u8>>, Vec<DecodedTx>) {
+        (self.sent.raws.clone(), self.txs)
+    }
+
+    pub(super) fn envelope(&self) -> Vec<u8> {
+        axion_pq_auth::tx::encode_batch(&self.sent.raws)
+    }
+}
+
 impl Sent {
     /// The transactions of the envelope `raw`, if it is one whole batch of
     /// one sender, each of which decodes.
-    pub fn decode(raw: &[u8]) -> Result<Self, String> {
+    pub fn decode(raw: &[u8]) -> Result<(Arc<Self>, DecodedBatch), String> {
         let raws = axion_pq_auth::tx::decode_batch(raw).ok_or("not a batch of transactions")?;
         let txs = raws.iter().map(|raw| super::served(raw));
         let txs: Vec<DecodedTx> = (txs.collect::<Result<_, _>>()).map_err(|e| e.to_string())?;
         if axion_evm_tx::batch_len(&txs) != txs.len() {
             return Err("not one whole batch".into());
         }
-        Ok(Self {
+        let sent = Arc::new(Self {
             hashes: txs.iter().map(|tx| tx.hash).collect(),
             raws,
             sender: txs[0].sender,
             first_nonce: txs[0].nonce(),
             at: Instant::now(),
-        })
+        });
+        Ok((sent.clone(), DecodedBatch { sent, txs }))
     }
 
     pub fn expired(&self) -> bool {
@@ -66,8 +86,7 @@ struct Index {
 pub struct Batches(Mutex<Index>);
 
 impl Batches {
-    pub fn remember(&self, sent: Sent) -> Arc<Sent> {
-        let sent = Arc::new(sent);
+    pub fn remember(&self, sent: Arc<Sent>) -> Arc<Sent> {
         let mut index = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // The same batch sent again takes the place it had, not another, and
         // makes room for none.

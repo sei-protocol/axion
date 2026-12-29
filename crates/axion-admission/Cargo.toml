@@ -10,6 +10,7 @@ pq = [
     "axion-evm-tx/pq",
     "axion-executor/pq",
     "axion-giga/pq",
+    "axion-rpc/pq",
     "axion-validator/pq",
 ]
 

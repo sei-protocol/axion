@@ -374,6 +374,7 @@ impl Account {
 }
 
 struct Payload {
+    sender_idx: usize,
     raw: Vec<u8>,
     round: Option<PreparedRound>,
     visible: BTreeSet<LaneKey>,
@@ -630,7 +631,7 @@ impl Benchmark<'_> {
                 .await?
                 .saturating_add(args.expiry_window);
             let mut batch = Vec::with_capacity(len);
-            for (sender, sk, next) in &mut senders[..len] {
+            for (sender_idx, (sender, sk, next)) in senders[..len].iter_mut().enumerate() {
                 let nonce = *next;
                 *next = nonce.checked_add(1).ok_or("payload nonce overflow")?;
                 let raw = sender.sign(
@@ -658,6 +659,7 @@ impl Benchmark<'_> {
                     }
                 };
                 batch.push(Payload {
+                    sender_idx,
                     raw,
                     round,
                     visible: BTreeSet::new(),
@@ -688,26 +690,50 @@ impl Benchmark<'_> {
         for &step in ramp {
             let step_txs = step.target_txs();
             let step_start = Instant::now();
+            let step_end = step_start + step.hold;
+            let wave_size = if matches!(args.mode, Mode::Sedna) {
+                // Keep each wave's pacing span well inside expiry_window so bundles
+                // are prepared and funded close to when they are due.
+                let safe_secs = args.expiry_window.saturating_sub(2) as f64 * 0.25;
+                ((safe_secs * step.target_tps).floor() as usize).clamp(1, batch_size)
+            } else {
+                batch_size
+            };
             let mut step_attempted = 0usize;
             let mut step_submitted = 0usize;
             let mut receipt_tasks: JoinSet<rpc::Receipts> = JoinSet::new();
+            let mut setup_err: Option<String> = None;
 
-            for offset in (0..step_txs).step_by(batch_size) {
-                let len = (step_txs - offset).min(batch_size);
+            for offset in (0..step_txs).step_by(wave_size) {
+                let len = (step_txs - offset).min(wave_size);
                 let wave_target =
                     step_start + Duration::from_secs_f64(offset as f64 / step.target_tps);
                 if let Some(wait) = wave_target.checked_duration_since(Instant::now()) {
                     tokio::time::sleep(wait).await;
                 }
-                let quote = gas_price_rpc(&self.observer).await?;
+                let quote = match gas_price_rpc(&self.observer).await {
+                    Ok(q) => q,
+                    Err(e) => {
+                        setup_err = Some(e);
+                        break;
+                    }
+                };
                 let price = quote.max(2_000_000_000);
-                let expiry = rpc::number(&self.observer, "eth_blockNumber")
-                    .await?
-                    .saturating_add(args.expiry_window);
+                let expiry = match rpc::number(&self.observer, "eth_blockNumber").await {
+                    Ok(head) => head.saturating_add(args.expiry_window),
+                    Err(e) => {
+                        setup_err = Some(e);
+                        break;
+                    }
+                };
                 let mut batch = Vec::with_capacity(len);
-                for (sender, sk, next) in &mut senders[..len] {
+                let mut prep_err = None;
+                for (sender_idx, (sender, sk, next)) in senders[..len].iter_mut().enumerate() {
                     let nonce = *next;
-                    *next = nonce.checked_add(1).ok_or("payload nonce overflow")?;
+                    let Some(next_nonce) = nonce.checked_add(1) else {
+                        prep_err = Some("payload nonce overflow".to_string());
+                        break;
+                    };
                     let raw = sender.sign(
                         nonce,
                         price,
@@ -716,36 +742,59 @@ impl Benchmark<'_> {
                         1,
                         calldata.clone(),
                     );
-                    let round =
-                        match args.mode {
-                            Mode::Plain => None,
-                            Mode::Sedna => {
-                                let plan =
-                                    client.plan_for_payload(raw.len(), byz).ok_or_else(|| {
-                                        format!(
-                                        "no certified plan for {} eligible lanes (byzantine={byz})",
-                                        client.eligible_count()
-                                    )
-                                    })?;
-                                let sigma = derive_sigma(sk, nonce, &raw);
-                                Some(client.prepare_round(
-                                    sk, &raw, nonce, expiry, sigma, &plan, 1, quote,
-                                )?)
+                    let round = match args.mode {
+                        Mode::Plain => None,
+                        Mode::Sedna => {
+                            let Some(plan) = client.plan_for_payload(raw.len(), byz) else {
+                                prep_err = Some(format!(
+                                    "no certified plan for {} eligible lanes (byzantine={byz})",
+                                    client.eligible_count()
+                                ));
+                                break;
+                            };
+                            let sigma = derive_sigma(sk, nonce, &raw);
+                            match client
+                                .prepare_round(sk, &raw, nonce, expiry, sigma, &plan, 1, quote)
+                            {
+                                Ok(r) => Some(r),
+                                Err(e) => {
+                                    prep_err = Some(e);
+                                    break;
+                                }
                             }
-                        };
+                        }
+                    };
+                    *next = next_nonce;
                     batch.push(Payload {
+                        sender_idx,
                         raw,
                         round,
                         visible: BTreeSet::new(),
                         failed_reads: BTreeSet::new(),
                     });
                 }
-                if matches!(args.mode, Mode::Sedna) {
-                    self.fund(&mut batch, expiry, price).await?;
+                if let Some(e) = prep_err {
+                    for p in &batch {
+                        senders[p.sender_idx].2 -= 1;
+                    }
+                    setup_err = Some(e);
+                    break;
                 }
-                let (hashes, attempted, submitted, err) = self
+                if matches!(args.mode, Mode::Sedna) {
+                    if let Err(e) = self.fund(&mut batch, expiry, price).await {
+                        for p in &batch {
+                            senders[p.sender_idx].2 -= 1;
+                        }
+                        setup_err = Some(e);
+                        break;
+                    }
+                }
+                let (hashes, attempted, submitted, unsent, err) = self
                     .submit_paced(client, batch, step_start, offset, step.target_tps)
                     .await;
+                for sender_idx in unsent {
+                    senders[sender_idx].2 -= 1;
+                }
                 step_attempted += attempted;
                 step_submitted += submitted;
                 if let Some(e) = err {
@@ -759,7 +808,12 @@ impl Benchmark<'_> {
                 }
             }
 
-            let submit_elapsed = step_start.elapsed();
+            if setup_err.is_none() {
+                if let Some(remaining) = step_end.checked_duration_since(Instant::now()) {
+                    tokio::time::sleep(remaining).await;
+                }
+            }
+            let submit_window = step_start.elapsed().max(step.hold);
             let mut step_executed = 0usize;
             let mut step_reverted = 0usize;
             let mut step_timed_out = 0usize;
@@ -783,7 +837,7 @@ impl Benchmark<'_> {
                     }
                 }
             }
-            let total_elapsed = step_start.elapsed();
+            let total_elapsed = step_start.elapsed().max(step.hold);
             self.summary.ramp_steps.push(StepSummary {
                 target_tps: step.target_tps,
                 hold_ms: step.hold.as_millis(),
@@ -794,10 +848,14 @@ impl Benchmark<'_> {
                 txs_timed_out: step_timed_out,
                 elapsed_ms: total_elapsed.as_millis(),
                 achieved_submission_tps: step_submitted as f64
-                    / submit_elapsed.as_secs_f64().max(1e-9),
+                    / submit_window.as_secs_f64().max(1e-9),
                 achieved_execution_tps: step_executed as f64
                     / total_elapsed.as_secs_f64().max(1e-9),
             });
+            if let Some(e) = setup_err {
+                first_error.get_or_insert(e);
+                break;
+            }
         }
         match first_error {
             Some(err) => Err(err),
@@ -812,9 +870,10 @@ impl Benchmark<'_> {
         step_start: Instant,
         offset: usize,
         target_tps: f64,
-    ) -> (Vec<B256>, usize, usize, Option<String>) {
+    ) -> (Vec<B256>, usize, usize, Vec<usize>, Option<String>) {
         let start = Instant::now();
         let mut hashes = Vec::with_capacity(batch.len());
+        let mut unsent = Vec::new();
         let mut failure = None;
         let mut attempted = 0usize;
         let mut submitted = 0usize;
@@ -853,12 +912,13 @@ impl Benchmark<'_> {
                 }
             }
             self.submission_time += start.elapsed();
-            return (hashes, attempted, submitted, failure);
+            return (hashes, attempted, submitted, unsent, failure);
         }
 
         for (
             idx,
             Payload {
+                sender_idx,
                 raw,
                 round,
                 visible,
@@ -875,6 +935,7 @@ impl Benchmark<'_> {
             };
             if visible.len() < round.required_lanes() {
                 stats.bundles_skipped += round.lanes().count();
+                unsent.push(sender_idx);
                 failure.get_or_insert_with(|| {
                     "too few lanes observed the deposit to reach the decoding threshold".into()
                 });
@@ -919,7 +980,7 @@ impl Benchmark<'_> {
             submitted += 1;
         }
         self.submission_time += start.elapsed();
-        (hashes, attempted, submitted, failure)
+        (hashes, attempted, submitted, unsent, failure)
     }
 
     async fn submit(
@@ -936,6 +997,7 @@ impl Benchmark<'_> {
             round,
             visible,
             failed_reads,
+            ..
         } in batch
         {
             // These independent senders have already paid for the whole batch.

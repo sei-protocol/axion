@@ -770,7 +770,8 @@ fn finish_sedna_road(
         ledger.read_parent(height, |state| {
             let schedule = axion_giga::block::scheduled_base_fees(state.view())
                 .map_err(|e| format!("Sedna base fee read failed: {e:?}"))?;
-            let pq_active = axion_giga::block::Network::pq_active(state.view())
+            let pq_active = network
+                .pq_active(state.view(), height)
                 .map_err(|e| format!("Sedna registry read failed: {e:?}"))?;
             Ok((schedule[1], pq_active))
         })?

@@ -115,8 +115,29 @@ impl Network {
         Ok(())
     }
 
-    /// Whether `state` has an active SIP-5 registry.
-    pub fn pq_active(state: View<'_>) -> Result<bool, BlockError> {
+    /// Whether `state` (or genesis `alloc` at `initial_height`) has an active SIP-5 registry.
+    pub fn pq_active(&self, state: View<'_>, height: u64) -> Result<bool, BlockError> {
+        if self.initial_height == Some(height) {
+            if let Some(alloc) = &self.alloc {
+                let storage = alloc
+                    .accounts
+                    .iter()
+                    .find(|(address, _)| *address == axion_executor::REGISTRY)
+                    .map(|(_, account)| &account.storage[..])
+                    .unwrap_or_default();
+                let active = axion_executor::RegistryParameterWords::read(
+                    |slot| -> Result<U256, std::convert::Infallible> {
+                        Ok(storage
+                            .binary_search_by_key(&slot, |&(key, _)| key)
+                            .map_or(U256::ZERO, |index| storage[index].1))
+                    },
+                )
+                .is_ok_and(|params| params.active());
+                if active {
+                    return Ok(true);
+                }
+            }
+        }
         let params = axion_executor::RegistryParameterWords::read(|slot| {
             state
                 .storage(&axion_executor::REGISTRY.into_array(), &slot.to_be_bytes())
@@ -629,7 +650,11 @@ fn plan_on(
     #[cfg(all(feature = "pq", feature = "sedna"))]
     let mut txs = txs;
     #[cfg(all(feature = "pq", feature = "sedna"))]
-    let sedna_remap = if resolved && Network::pq_active(state).map_err(ExecuteError::Invalid)? {
+    let sedna_remap = if resolved
+        && network
+            .pq_active(state, block.height)
+            .map_err(ExecuteError::Invalid)?
+    {
         strip_sedna_invalid_pq(&mut txs, sedna.first_tx)
     } else {
         None
@@ -712,6 +737,9 @@ fn plan_on(
 #[cfg(all(feature = "pq", feature = "sedna"))]
 fn strip_sedna_invalid_pq(txs: &mut DecodedTxs, first_tx: usize) -> Option<Vec<usize>> {
     let total = txs.txs.len() + txs.dropped.len();
+    if first_tx >= total {
+        return None;
+    }
     let mut dropped = txs.dropped.iter().map(|d| d.index).peekable();
     let orig_indices: Vec<usize> = (0..total)
         .filter(|index| dropped.next_if_eq(index).is_none())

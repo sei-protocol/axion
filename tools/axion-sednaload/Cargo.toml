@@ -8,6 +8,8 @@ license.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+axion-pq = { path = "../../crates/axion-pq", features = ["pq"] }
+axion-pq-auth = { path = "../../crates/axion-pq-auth" }
 axion-sedna = { path = "../../crates/axion-sedna" }
 clap.workspace = true
 ed25519-dalek.workspace = true
@@ -18,6 +20,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+axion-evm-tx = { path = "../../crates/axion-evm-tx", features = ["pq"] }
 
 [lints]
 workspace = true

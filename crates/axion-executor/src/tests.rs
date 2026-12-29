@@ -493,6 +493,34 @@ fn genesis_setup_enables_pq_before_authorizing_the_first_block() {
         execute(signed_transfer().0),
         Err(BlockError::InvalidTx { .. })
     ));
+
+    // Rank before genesis installs the registry. The higher bid replaces
+    // nonce zero and must keep its original position through authorization.
+    let low = tx.encode();
+    tx.fees.max_priority_fee_per_gas = 2;
+    tx.pq_signature = key.sign(tx.message().as_slice()).into();
+    let proposal = block(vec![low.clone(), tx.encode(), low]);
+    let run = |rank: bool| {
+        let mut cut = PreparedCut::from(decode_block(&proposal.txs, &chain));
+        if rank {
+            cut.rank(U256::from_be_bytes(proposal.context.base_fee));
+            assert!(cut.candidates.is_some());
+        }
+        plan_cut(
+            &axion_engine::Sequential,
+            &genesis,
+            FlatState::new().view(),
+            &|_| None,
+            &proposal.context,
+            cut,
+            &chain,
+        )
+        .unwrap()
+    };
+    let (plan, removed) = run(false);
+    assert_eq!(plan.txs, [1]);
+    assert_eq!(removed[axion_ordering::Removal::Duplicate as usize], 1);
+    assert_eq!(run(true), (plan, removed));
 }
 
 #[test]

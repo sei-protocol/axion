@@ -890,8 +890,8 @@ mod tests {
                 .expect("sequential");
             assert_eq!(parallel.outcomes, sequential.outcomes, "{interpreter:?}");
             assert_eq!(parallel.outcomes.len(), cases.len() * SENDERS);
-            let rounds = parallel.outcomes.chunks_exact(SENDERS);
-            for (round, &(_, succeeds)) in rounds.zip(cases) {
+            let (rounds, _) = parallel.outcomes.as_chunks::<SENDERS>();
+            for (round, &(_, succeeds)) in rounds.iter().zip(cases) {
                 for outcome in round {
                     match outcome {
                         Outcome::Executed(result) => assert!(succeeds && result.is_success()),

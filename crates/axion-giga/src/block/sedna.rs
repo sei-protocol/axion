@@ -14,6 +14,8 @@ use super::{internal, ExecuteError};
 pub(super) struct Road {
     pub changes: Vec<Write>,
     pub fees: BTreeMap<[u8; 20], u128>,
+    #[cfg(feature = "pq")]
+    pub first_tx: usize,
 }
 
 pub(super) struct Charge<'a> {

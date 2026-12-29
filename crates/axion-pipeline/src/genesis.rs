@@ -108,9 +108,6 @@ fn check_genesis_registry(genesis: &NativeGenesis, pq_committee: bool) -> Result
     let params =
         axion_executor::RegistryParameterWords::read(|key| -> Result<_> { Ok(slot(key)) })?;
     let active = params.active();
-    if active && genesis.sedna_height.is_some() {
-        return Err(invalid("Sedna does not support an active SIP-5 registry"));
-    }
     if active && !cfg!(feature = "pq") {
         return Err(invalid("SIP-5 genesis requires --features pq"));
     }
@@ -366,23 +363,26 @@ mod tests {
         #[cfg(feature = "sedna")]
         {
             #[cfg(feature = "pq")]
-            let native = {
-                // Even a valid PQ committee cannot use the Phase 1 Sedna format.
+            {
                 let mut doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
                 doc["pq"] = serde_json::json!({"consensus_schedule": [[0, "shake192f"]]});
                 doc["validators"][0]["pq_root_key"] =
                     serde_json::json!(format!("0x{}", "ab".repeat(48)));
-                let matched =
+                let mut enabled =
                     NativeGenesis::from_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
-                check_genesis_registry(&matched, true).unwrap();
-                matched
-            };
-            let mut enabled = native;
-            enabled.sedna_height = Some(1);
-            let err = build(&enabled).unwrap_err();
-            assert!(err
-                .to_string()
-                .contains("Sedna does not support an active SIP-5 registry"));
+                enabled.sedna_height = Some(1);
+                let (network, _, _) = build(&enabled).unwrap();
+                assert_eq!(network.sedna_height, Some(1));
+            }
+            #[cfg(not(feature = "pq"))]
+            {
+                let mut enabled = native;
+                enabled.sedna_height = Some(1);
+                let err = build(&enabled).unwrap_err();
+                assert!(err
+                    .to_string()
+                    .contains("SIP-5 genesis requires --features pq"));
+            }
         }
     }
 }

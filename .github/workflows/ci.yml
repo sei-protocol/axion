@@ -49,7 +49,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: d8d7b37451dc3b11cde68849447e7aa3b5a9d407
+          ref: 5e4ccab9810d7a21d1ad76223a55b9b052398919
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
@@ -112,6 +112,13 @@ jobs:
           done
           cargo test --locked -p axion-follow --features legacy-fees,weighted-fees --test cli -- \
             version_reports_feature_gate genesis_validate_and_hash fee_build_accepts_only_compatible_genesis
+
+      # A joint build with axion-pipeline also enables axion-executor/pq.
+      - name: Test Sedna with axion-giga alone
+        if: matrix.name == 'check-pq'
+        run: >-
+          cargo test --locked -p axion-giga --lib --features pq,sedna
+          block::sedna::tests::active_registry_survives_sedna_activation -- --exact
 
       - name: Test Sedna with the PQ decoder
         if: matrix.name == 'check-pq'
@@ -321,7 +328,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: d8d7b37451dc3b11cde68849447e7aa3b5a9d407
+          ref: 5e4ccab9810d7a21d1ad76223a55b9b052398919
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false

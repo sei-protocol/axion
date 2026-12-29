@@ -1092,13 +1092,24 @@ mod pq_sedna {
 
     #[test]
     fn remaining_gas_reserves_ordinary_pq_txs_on_axion_pq() {
+        check_pq_reservation(true);
+    }
+
+    #[test]
+    fn ordinary_pq_reservation_precedes_key_authorization() {
+        check_pq_reservation(false);
+    }
+
+    fn check_pq_reservation(authorized: bool) {
         let network = active_network(250_000);
         let key_a = Key::from_seed(ML_DSA_44, &[0x31; 32]).unwrap();
         let key_b = Key::from_seed(ML_DSA_44, &[0x32; 32]).unwrap();
         let sender_a = pq_address(ML_DSA_44, &key_a.public());
         let sender_b = pq_address(ML_DSA_44, &key_b.public());
 
-        let ordinary_pq = sign_mldsa44(&key_a, sender_a, network.evm.chain_id, 0, 10, PQ_GAS);
+        // Chapter 07 reserves the same gas even if SIP-5 later refuses this signature.
+        let signer = if authorized { &key_a } else { &key_b };
+        let ordinary_pq = sign_mldsa44(signer, sender_a, network.evm.chain_id, 0, 10, PQ_GAS);
         let sedna_pq = sign_mldsa44(&key_b, sender_b, network.evm.chain_id, 0, 10, PQ_GAS);
         let bundles = make_bundles(&sedna_pq, 1, PQ_GAS, 10);
 
@@ -1130,7 +1141,9 @@ mod pq_sedna {
         let tip = Tip::default();
         let p1 = plan(&Sequential, &state, &network, &tip, decoded1).unwrap();
         let exec1 = commit(&mut state, &network, &tip, p1).unwrap();
-        assert_eq!(exec1.output.receipts.len(), 1);
+        assert_eq!(exec1.output.receipts.len(), usize::from(authorized));
+        assert_eq!(exec1.output.rejected.len(), usize::from(!authorized));
+        assert_eq!(state.nonce(&sender_a.0 .0).unwrap(), u64::from(authorized));
         let tip = exec1.tip;
 
         // Road 2: empty ordinary cut leaves full 250k gas; deferred Sedna PQ tx decodes and executes.
@@ -1150,7 +1163,11 @@ mod pq_sedna {
         let exec2 = commit(&mut state, &network, &tip, p2).unwrap();
         assert_eq!(exec2.output.receipts.len(), 1);
         assert!(exec2.output.receipts[0].status);
-        assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::from(14));
+        let received = if authorized { 14 } else { 7 };
+        assert_eq!(
+            state.balance(&RECIPIENT.0 .0).unwrap(),
+            U256::from(received)
+        );
     }
 
     #[test]

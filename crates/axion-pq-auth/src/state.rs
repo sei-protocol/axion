@@ -6,7 +6,7 @@
 //! `base + 2..` with `pk_pq` in 32-byte words, the last padded with zeros.
 //! A binding is never erased, as SIP-5 requires.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
@@ -235,18 +235,15 @@ impl Binding {
         address: Address,
         slot: impl FnMut(U256) -> Result<U256, E>,
     ) -> Result<Option<Arc<Vec<u8>>>, E> {
-        if let Some(key) = keys().lock().unwrap().get(&self.key_hash) {
-            return Ok(Some(key.clone()));
+        let shard = key_shard(&self.key_hash);
+        if let Some(key) = shard.get(&self.key_hash) {
+            return Ok(Some(key));
         }
-        let Some(key) = self.stored_key(address, slot)?.map(Arc::new) else {
+        // Read and validate all the words outside the shard lock.
+        let Some(key) = self.stored_key(address, slot)? else {
             return Ok(None);
         };
-        let mut keys = keys().lock().unwrap();
-        if keys.len() >= MAX_CACHED_KEYS {
-            keys.clear();
-        }
-        keys.insert(self.key_hash, key.clone());
-        Ok(Some(key))
+        Ok(Some(shard.insert(self.key_hash, key)))
     }
 
     /// [`Binding::key`] read from every slot of the key on every call, so
@@ -297,12 +294,63 @@ impl Binding {
 
 /// About 124 MiB of ML-DSA-87 keys.
 const MAX_CACHED_KEYS: usize = 50_000;
+const KEY_SHARDS: usize = 64;
+type KeyHash = [u8; 32];
 
-type Keys = Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>>;
+struct KeyShard {
+    limit: usize,
+    entries: Mutex<Entries>,
+}
 
-fn keys() -> &'static Keys {
-    static KEYS: OnceLock<Keys> = OnceLock::new();
-    KEYS.get_or_init(Default::default)
+struct Entries {
+    keys: HashMap<KeyHash, Arc<Vec<u8>>>,
+    fifo: VecDeque<KeyHash>,
+}
+
+impl KeyShard {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: Mutex::new(Entries {
+                keys: HashMap::with_capacity(limit),
+                fifo: VecDeque::with_capacity(limit),
+            }),
+        }
+    }
+
+    fn get(&self, hash: &KeyHash) -> Option<Arc<Vec<u8>>> {
+        self.entries.lock().unwrap().keys.get(hash).cloned()
+    }
+
+    fn insert(&self, hash: KeyHash, key: Vec<u8>) -> Arc<Vec<u8>> {
+        let key = Arc::new(key);
+        let mut entries = self.entries.lock().unwrap();
+        // Another reader may have filled the miss while we read the slots.
+        // Keep one FIFO position per hash, even when the shard is full.
+        if let Some(cached) = entries.keys.get(&hash) {
+            return Arc::clone(cached);
+        }
+        let evicted = if entries.keys.len() == self.limit {
+            let oldest = entries.fifo.pop_front().expect("full key shard");
+            entries.keys.remove(&oldest)
+        } else {
+            None
+        };
+        entries.fifo.push_back(hash);
+        entries.keys.insert(hash, Arc::clone(&key));
+        drop(entries);
+        drop(evicted);
+        key
+    }
+}
+
+fn key_shard(hash: &KeyHash) -> &'static KeyShard {
+    static SHARDS: [OnceLock<KeyShard>; KEY_SHARDS] = [const { OnceLock::new() }; KEY_SHARDS];
+    let i = usize::from(hash[0]) % KEY_SHARDS;
+    SHARDS[i].get_or_init(|| {
+        let extra = usize::from(i < MAX_CACHED_KEYS % KEY_SHARDS);
+        KeyShard::new(MAX_CACHED_KEYS / KEY_SHARDS + extra)
+    })
 }
 
 #[cfg(test)]
@@ -316,6 +364,31 @@ mod tests {
 
     fn read(store: &Store) -> impl FnMut(U256) -> Result<U256, Infallible> + '_ {
         |slot| Ok(store.get(&slot).copied().unwrap_or_default())
+    }
+
+    #[test]
+    fn key_shards_split_the_full_cache_budget() {
+        let mut total = 0;
+        for i in 0..KEY_SHARDS {
+            total += key_shard(&[i as u8; 32]).limit;
+        }
+        assert_eq!(total, MAX_CACHED_KEYS);
+    }
+
+    #[test]
+    fn a_late_duplicate_insert_keeps_the_original_fifo_position() {
+        let shard = KeyShard::new(2);
+        let first = shard.insert([1; 32], vec![1]);
+        let second = shard.insert([2; 32], vec![2]);
+        // A second miss for the first key completes after the shard fills.
+        let again = shard.insert([1; 32], vec![1]);
+        assert!(Arc::ptr_eq(&again, &first));
+        assert_eq!(shard.get(&[2; 32]), Some(second.clone()));
+
+        let third = shard.insert([3; 32], vec![3]);
+        assert_eq!(shard.get(&[1; 32]), None);
+        assert_eq!(shard.get(&[2; 32]), Some(second));
+        assert_eq!(shard.get(&[3; 32]), Some(third));
     }
 
     #[test]
@@ -380,7 +453,9 @@ mod tests {
                 .as_slice(),
             long
         );
-        // The key is cached by now, and a metered read still reads it all.
+        // A warm lookup needs no slots. A metered read still reads them all.
+        let cached = binding.key(address, |_| Err(())).unwrap();
+        assert_eq!(cached.as_deref(), Some(&long));
         let mut reads = 0;
         let counted = |slot| {
             reads += 1;

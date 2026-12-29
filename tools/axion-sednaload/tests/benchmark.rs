@@ -356,3 +356,193 @@ fn plain_acknowledgement_does_not_count_as_execution() {
         assert!(mock.receipts.iter().all(|hash| *hash == sent));
     }
 }
+
+#[test]
+fn mldsa44_sedna_and_plain_ramp_end_to_end() {
+    use alloy_primitives::keccak256;
+    use std::collections::BTreeMap;
+
+    struct RunOut {
+        raw_txs: Vec<Vec<u8>>,
+        bundles: Vec<(LaneKey, Vec<u8>)>,
+        output: Output,
+    }
+
+    fn run_custom(extra_args: &[&str], lanes: usize) -> RunOut {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_axion-sednaload"));
+        cmd.args(extra_args).arg("--json");
+        for i in 1..=lanes {
+            cmd.arg("--lane")
+                .arg(format!("{}=http://{addr}", hex::encode([i as u8; 32])));
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut raw_txs: Vec<Vec<u8>> = Vec::new();
+        let mut bundles: Vec<(LaneKey, Vec<u8>)> = Vec::new();
+        let mut deposits: BTreeMap<String, String> = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("CLI timed out: {:?}", child.wait_with_output().unwrap());
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                length = v.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    let req: Value = serde_json::from_slice(&bytes).unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let result = match method {
+                        "eth_chainId" => json!(format!("{CHAIN:#x}")),
+                        "eth_gasPrice" => json!(format!("{QUOTE:#x}")),
+                        "eth_blockNumber" => json!("0x10"),
+                        "eth_getTransactionCount" => json!("0x0"),
+                        "eth_getBalance" => {
+                            let who = req["params"][0].as_str().unwrap().to_ascii_lowercase();
+                            if let Some(bal) = deposits.get(&who) {
+                                json!(bal)
+                            } else {
+                                json!("0xffffffffffffffffffff")
+                            }
+                        }
+                        "eth_sendRawTransaction" => {
+                            let hex_tx = req["params"][0].as_str().unwrap();
+                            let raw = hex::decode(hex_tx.trim_start_matches("0x")).unwrap();
+                            let hash = keccak256(&raw);
+                            if let Ok(axion_pq_auth::tx::Tx::Auth(pq)) =
+                                axion_pq_auth::tx::Tx::decode(&raw)
+                            {
+                                if let Some(to) = pq.to.to() {
+                                    deposits.insert(format!("{to:#x}"), format!("{:#x}", pq.value));
+                                }
+                            }
+                            raw_txs.push(raw);
+                            json!(format!("{hash:#x}"))
+                        }
+                        "eth_getTransactionReceipt" => {
+                            let h = req["params"][0].as_str().unwrap();
+                            json!({"transactionHash": h, "status": "0x1"})
+                        }
+                        "sedna_sendBundle" => {
+                            let hex_b = req["params"][0].as_str().unwrap();
+                            let raw = hex::decode(hex_b.trim_start_matches("0x")).unwrap();
+                            let bundle = axion_sedna::Bundle::decode(&raw).unwrap();
+                            let id = format!("0x{}", hex::encode(bundle.tx_id));
+                            bundles.push((bundle.lane, raw));
+                            json!(id)
+                        }
+                        other => panic!("unexpected RPC method {other}"),
+                    };
+                    let body =
+                        json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        RunOut {
+            raw_txs,
+            bundles,
+            output: child.wait_with_output().unwrap(),
+        }
+    }
+
+    // 1. Sedna + ML-DSA-44: reconstructed payload decodes as SIP-5 0x70 ML-DSA-44 tx.
+    let RunOut {
+        bundles, output, ..
+    } = run_custom(
+        &[
+            "--mode",
+            "sedna",
+            "--auth",
+            "mldsa44",
+            "--seed",
+            "1",
+            "--count",
+            "1",
+            "--payload-bytes",
+            "64",
+        ],
+        4,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["auth"], "mldsa44");
+    assert_eq!(summary["txs_executed"], 1);
+    let refs: Vec<_> = bundles
+        .iter()
+        .map(|(lane, bytes)| (*lane, bytes.as_slice()))
+        .collect();
+    let road = Accumulator::new(MIN_FEE_PER_BYTE)
+        .ingest_paid_road(17, &refs, u64::MAX, |bundle| {
+            Ok(Some(FeeQuote {
+                payer: fee_address(CHAIN, &bundle.tx_id),
+                amount: bundle.fee(QUOTE).unwrap(),
+                balance: u128::MAX,
+            }))
+        })
+        .unwrap();
+    assert_eq!(road.decoded.len(), 1);
+    let decoded = axion_evm_tx::decode(&road.decoded[0].payload).unwrap();
+    assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
+
+    // 2. Plain + ML-DSA-44 + --ramp: two steps, all 6 txs decode as 0x70.
+    let RunOut {
+        raw_txs: raws,
+        output,
+        ..
+    } = run_custom(
+        &[
+            "--mode",
+            "plain",
+            "--auth",
+            "mldsa44",
+            "--seed",
+            "1,3",
+            "--payload-bytes",
+            "32",
+            "--ramp",
+            "20:100ms,40:100ms",
+        ],
+        1,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["auth"], "mldsa44");
+    assert_eq!(summary["txs_requested"], 6);
+    assert_eq!(summary["txs_submitted"], 6);
+    assert_eq!(summary["txs_executed"], 6);
+    assert_eq!(summary["ramp_steps"].as_array().unwrap().len(), 2);
+    assert_eq!(raws.len(), 6);
+    for raw in &raws {
+        let decoded = axion_evm_tx::decode(raw).unwrap();
+        assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
+    }
+}

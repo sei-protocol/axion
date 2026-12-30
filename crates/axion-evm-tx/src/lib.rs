@@ -1,6 +1,7 @@
 //! Decodes raw EIP-2718 Ethereum transactions and recovers their senders for
 //! the Giga node executor (chapter 03 §3.1).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -147,6 +148,28 @@ pub static RECOVERED: [Recovered; 4] = [
     Recovered::new(),
 ];
 
+// Keep a small signing buffer per decoder thread. Large calldata must not
+// determine the amount of memory retained by each worker.
+const MAX_SIGNING_BUFFER: usize = 4096;
+thread_local! {
+    static SIGNING_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+fn recover_envelope(tx: &TxEnvelope, raw_len: usize) -> Result<Address, RecoveryError> {
+    if raw_len > MAX_SIGNING_BUFFER {
+        return tx.recover_signer();
+    }
+    let mut buf = SIGNING_BUFFER.take();
+    buf.reserve_exact(raw_len);
+    // Alloy's checked recovery re-encodes this transaction and enforces EIP-2.
+    let sender = tx.recover_with_buf(&mut buf);
+    buf.clear();
+    if buf.capacity() <= MAX_SIGNING_BUFFER {
+        SIGNING_BUFFER.set(buf);
+    }
+    sender
+}
+
 /// [`decode`], taking the sender from `known` by transaction hash instead
 /// of recovering it when `known` has one. A sender `known` returns must be
 /// the one recovered from the transaction with that hash.
@@ -188,7 +211,7 @@ pub fn decode_with(
             tx.check_cost()?;
             tx.sender = match known(&tx.hash) {
                 Some(sender) => sender,
-                None => recover(&|| tx.tx.recover_signer())?,
+                None => recover(&|| recover_envelope(&tx.tx, raw.len()))?,
             };
             tx
         }
@@ -764,6 +787,29 @@ mod tests {
         assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
         assert!(decoded.is_protected());
         assert_eq!(check_chain_id(&decoded, CHAIN_ID), Ok(()));
+    }
+
+    #[test]
+    fn signing_buffer_reuse_preserves_senders_across_calldata_sizes() {
+        SIGNING_BUFFER.set(Vec::new());
+        for (byte, len) in [(1, 512), (2, 1), (3, MAX_SIGNING_BUFFER + 1), (4, 0)] {
+            let signer = key(byte);
+            let tx = TxLegacy {
+                chain_id: Some(CHAIN_ID),
+                gas_limit: 100_000,
+                input: Bytes::from(vec![byte; len]),
+                ..TxLegacy::default()
+            };
+            let hash = tx.signature_hash();
+            let signed = TxEnvelope::Legacy(tx.into_signed(ecdsa(&signer, hash)));
+            let (raw, decoded) = roundtrip(signed);
+            assert_eq!(decoded.sender, sender_of(&signer));
+            assert_eq!(decoded.hash, keccak256(&raw).0);
+            let buf = SIGNING_BUFFER.take();
+            assert!(buf.is_empty());
+            assert!((512..=MAX_SIGNING_BUFFER).contains(&buf.capacity()));
+            SIGNING_BUFFER.set(buf);
+        }
     }
 
     #[test]

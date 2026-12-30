@@ -298,17 +298,20 @@ pub fn decode_block_with(
     } else {
         txs.par_iter().enumerate().map(decode_one).collect()
     };
-    let mut out = DecodedTxs {
-        txs: Vec::with_capacity(txs.len()),
-        dropped: Vec::new(),
-    };
-    for tx in decoded {
-        match tx {
-            Ok(tx) => out.txs.push(tx),
-            Err(dropped) => out.dropped.push(dropped),
-        }
-    }
-    out
+    // Consuming the ordered results lets Vec compact successes in place
+    // when the layouts allow it. Each failure keeps its original index.
+    let mut dropped = Vec::new();
+    let txs = decoded
+        .into_iter()
+        .filter_map(|result| match result {
+            Ok(tx) => Some(tx),
+            Err(error) => {
+                dropped.push(error);
+                None
+            }
+        })
+        .collect();
+    DecodedTxs { txs, dropped }
 }
 
 /// Decodes a transaction offered for blocks at up to `base_fee`, refusing

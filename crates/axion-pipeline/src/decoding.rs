@@ -322,7 +322,9 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
         }
     }));
     #[cfg(feature = "sedna")]
-    let sedna = Arc::new(Mutex::new(accumulator));
+    let sedna = Arc::new(Mutex::new(
+        accumulator.with_ingress_cache(Arc::clone(&ledger.chain().sedna_ingress)),
+    ));
     while let Some(block) = fetched_rx.recv().await {
         let decoded = match block {
             Ok((block, lanes, producers, evidence, proving, created, received, span)) => {
@@ -347,10 +349,12 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                         let started = Instant::now();
                         let mut lanes = lanes;
                         let take = |hash: &[u8; 32]| senders1.take(hash);
-                        let (plain_block, bundles, invalid_bundles) =
-                            split_sedna_block(block, &mut lanes);
-                        let plain = recoverer1.install(|| {
-                            axion_giga::block::decode_with(&network1, plain_block, &take)
+                        let (plain, bundles, invalid_bundles) = recoverer1.install(|| {
+                            let (plain_block, bundles, invalid) =
+                                split_sedna_block(block, &mut lanes);
+                            let plain =
+                                axion_giga::block::decode_with(&network1, plain_block, &take);
+                            (plain, bundles, invalid)
                         });
                         (plain, lanes, bundles, invalid_bundles, started.elapsed())
                     })
@@ -365,7 +369,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                             if !sedna_parent_ready(
                                 &mut applied,
                                 height,
-                                bundles.len(),
+                                !bundles.is_empty(),
                                 plain.txs().len(),
                                 deferred,
                             )
@@ -387,7 +391,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                                             &network,
                                             plain,
                                             &mut lanes,
-                                            &bundles,
+                                            bundles,
                                             invalid_bundles,
                                             &mut acc,
                                             ledger.as_ref(),
@@ -504,11 +508,9 @@ pub fn restore_sedna(
 ) -> std::result::Result<axion_sedna::Accumulator, String> {
     network.check_sedna_state(state, next)?;
     if !network.sedna_active(next.saturating_sub(1)) {
-        return Ok(axion_sedna::Accumulator::new(axion_sedna::MIN_FEE_PER_BYTE));
+        return Ok(axion_sedna::Accumulator::new());
     }
-    axion_sedna::Accumulator::restore(axion_sedna::MIN_FEE_PER_BYTE, next, |key| {
-        read_sedna_row(state, key)
-    })
+    axion_sedna::Accumulator::restore(next, |key| read_sedna_row(state, key))
 }
 
 #[cfg(feature = "sedna")]
@@ -529,7 +531,7 @@ pub(super) fn read_sedna_row(
     .transpose()
 }
 
-/// Read fees from an applied parent without holding a chain lock over
+/// Read ordinary gas scheduling inputs from an applied parent without holding a chain lock over
 /// signature verification, EVM decoding or elimination.
 #[cfg(feature = "sedna")]
 pub trait SednaLedger {
@@ -560,7 +562,7 @@ impl SednaLedger for Rpc<Chain> {
     ) -> std::result::Result<T, String> {
         let chain = self.chain();
         if chain.next != height {
-            return Err("Sedna fee ledger is not the applied parent".into());
+            return Err("Sedna gas ledger is not the applied parent".into());
         }
         read(&chain.state)
     }
@@ -577,11 +579,28 @@ pub fn decode_sedna(
     ledger: &impl SednaLedger,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> std::result::Result<Decoded, String> {
-    use axion_state_layout::flat::Write;
     if !network.sedna_active(block.height) {
         return Ok(axion_giga::block::decode_with(network, block, known));
     }
     let (plain, outcome) = resolve_sedna_road(network, block, lanes, acc, ledger, known)?;
+    Ok(attach_sedna(
+        network, plain, lanes, acc, outcome, known, false,
+    ))
+}
+
+/// Keep one ID, commitment and set of pivotal shares per coded payload.
+/// Only the EVM suffix expands, in payload ID order then member wire order.
+#[cfg(feature = "sedna")]
+fn attach_sedna(
+    network: &Network,
+    plain: Decoded,
+    lanes: &mut Vec<(LaneId, usize)>,
+    acc: &mut axion_sedna::Accumulator,
+    mut outcome: axion_sedna::RoadOutcome,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+    live: bool,
+) -> Decoded {
+    use axion_state_layout::flat::Write;
     let changes = acc
         .take_changes()
         .into_iter()
@@ -590,16 +609,38 @@ pub fn decode_sedna(
             value: row.value,
         })
         .collect();
-    Ok(plain.with_sedna(
-        network,
-        known,
-        changes,
-        outcome
-            .decoded
-            .into_iter()
-            .map(|tx| (tx.payload, tx.gas_limit)),
-        outcome.fees,
-    ))
+    let mut members = Vec::with_capacity(outcome.decoded.len());
+    let limit = network.epochs.as_ref().map_or(network.gas_limit, |e| {
+        network
+            .gas_limit
+            .min(e.params.max_gas_wanted)
+            .min(e.params.max_gas)
+    });
+    if !outcome.decoded.is_empty() {
+        // resolve_sedna_road records the number of reconstructed envelopes.
+        // Replace that count with the exact number of raw EVM positions.
+        lanes.pop();
+        for tx in &mut outcome.decoded {
+            match axion_sedna::decode_microbatch(&tx.payload, tx.gas_limit) {
+                Ok(None) if tx.gas_limit <= limit => {
+                    members.push((std::mem::take(&mut tx.payload), tx.gas_limit));
+                }
+                Ok(Some(items)) if items.iter().all(|(_, gas)| *gas <= limit) => {
+                    members.extend(items.into_iter().map(|(raw, gas)| (raw.to_vec(), gas)));
+                }
+                // A failed frame is already closed and cannot be reinterpreted
+                // as one transaction, or release a valid prefix.
+                _ => outcome.dropped_invalid += 1,
+            }
+        }
+        if !members.is_empty() {
+            lanes.push((LaneId::default(), members.len()));
+        }
+    }
+    if live {
+        METRICS.record_sedna(&outcome);
+    }
+    plain.with_sedna(network, known, changes, members.into_iter())
 }
 
 /// Chapter 07 section 7.9.1 budgets the ordinary cut before SIP-5 authorization.
@@ -697,7 +738,7 @@ fn remaining_gas(
 fn split_sedna_block(
     mut block: Block,
     lanes: &mut Vec<(LaneId, usize)>,
-) -> (Block, Vec<(axion_sedna::LaneKey, Vec<u8>)>, usize) {
+) -> (Block, axion_sedna::PreparedRoad, usize) {
     let mut bundles = Vec::new();
     let mut invalid = 0;
     if block
@@ -733,43 +774,38 @@ fn split_sedna_block(
         if block.txs.len() > mapped {
             lanes.push((LaneId::default(), block.txs.len() - mapped));
         }
-        // If any candidate survives, preserve all original positions for
-        // the accumulator's finalized-order scheduling and accounting.
-        if !has_valid_sedna_candidate(block.height, &bundles) {
-            invalid += bundles.len();
-            bundles.clear();
-        }
     }
-    (block, bundles, invalid)
+    // Parse, deduplicate and bind IDs on the recovery pool while the
+    // previous road is applying. Preserve the finalized lane order.
+    let refs: Vec<_> = bundles
+        .iter()
+        .map(|(lane, raw)| (*lane, raw.as_slice()))
+        .collect();
+    let mut prepared = axion_sedna::PreparedRoad::new(block.height, &refs);
+    // Both the applied-parent wait and the later gas calculation use
+    // is_empty(). A road of structural rejects needs neither unless an
+    // earlier payload is already waiting to be decoded.
+    invalid += prepared.discard_if_all_rejected();
+    (block, prepared, invalid)
 }
 
-#[cfg(feature = "sedna")]
-fn has_valid_sedna_candidate(height: u64, bundles: &[(axion_sedna::LaneKey, Vec<u8>)]) -> bool {
-    bundles.iter().any(|(lane, raw)| {
-        // Even a zero base fee is priced at one by Bundle::fee.
-        axion_sedna::Bundle::decode(raw).is_ok_and(|b| {
-            b.check_accounting(Some(*lane), height, axion_sedna::MIN_FEE_PER_BYTE)
-                .is_ok()
-                && b.fee(1).is_some()
-                && b.check_id().is_ok()
-        })
-    })
-}
-
-/// New bundles need balances. Deferred work needs the parent's fee and
-/// nonces only when plain transactions compete for gas.
+/// Only the ordinary prefix needs parent nonces and the scheduled gas price.
+/// A pure shard road can reconstruct while its predecessor is applying.
 #[cfg(feature = "sedna")]
 async fn sedna_parent_ready(
     applied: &mut tokio::sync::watch::Receiver<u64>,
     height: u64,
-    bundles: usize,
+    has_bundles: bool,
     plain: usize,
     deferred: bool,
 ) -> bool {
-    if bundles == 0 && (plain == 0 || !deferred) {
+    if plain == 0 || (!has_bundles && !deferred) {
         return true;
     }
-    applied.wait_for(|&next| next >= height).await.is_ok()
+    let started = Instant::now();
+    let ready = applied.wait_for(|&next| next >= height).await.is_ok();
+    Metrics::add_nanos(&METRICS.sedna_parent_wait_nanos, started.elapsed());
+    ready
 }
 
 #[cfg(feature = "sedna")]
@@ -777,7 +813,7 @@ fn finish_sedna_road(
     network: &Network,
     plain: Decoded,
     lanes: &mut Vec<(LaneId, usize)>,
-    bundles: &[(axion_sedna::LaneKey, Vec<u8>)],
+    bundles: axion_sedna::PreparedRoad,
     invalid: usize,
     acc: &mut axion_sedna::Accumulator,
     ledger: &impl SednaLedger,
@@ -791,12 +827,7 @@ fn finish_sedna_road(
         };
         return Ok((plain, outcome));
     }
-    let refs: Vec<_> = bundles
-        .iter()
-        .map(|(key, raw)| (*key, raw.as_slice()))
-        .collect();
-    let mut balances = std::collections::BTreeMap::new();
-    let (base_fee, pq_active) = if refs.is_empty() && plain.txs().is_empty() {
+    let (base_fee, pq_active) = if plain.txs().is_empty() {
         (U256::ZERO, false)
     } else {
         ledger.read_parent(height, |state| {
@@ -809,30 +840,7 @@ fn finish_sedna_road(
         })?
     };
     let after_plain = remaining_gas(&plain, network.gas_limit, base_fee, ledger, pq_active)?;
-    let base_fee = base_fee.saturating_to::<u128>();
-    // Quote each candidate against the same starting balance. The accumulator
-    // charges only after signature verification, in finalized lane order.
-    let mut outcome = acc.ingest_paid_road(height, &refs, after_plain, |bundle| {
-        use std::collections::btree_map::Entry;
-        let Some(fee) = bundle.fee(base_fee) else {
-            return Ok(None);
-        };
-        let payer = axion_sedna::fee_address(network.evm.chain_id, &bundle.tx_id);
-        let balance = match balances.entry(payer) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(ledger.read_parent(height, |state| {
-                state
-                    .balance(&payer)
-                    .map(|b| b.saturating_to::<u128>())
-                    .map_err(|e| e.to_string())
-            })?),
-        };
-        Ok(Some(axion_sedna::FeeQuote {
-            payer,
-            amount: fee,
-            balance: *balance,
-        }))
-    })?;
+    let mut outcome = acc.ingest_prepared_road(bundles, after_plain);
     outcome.dropped_invalid += invalid;
     if !outcome.decoded.is_empty() {
         lanes.push((LaneId::default(), outcome.decoded.len()));
@@ -846,31 +854,15 @@ fn finish_sedna_decode(
     network: &Network,
     plain: Decoded,
     lanes: &mut Vec<(LaneId, usize)>,
-    bundles: &[(axion_sedna::LaneKey, Vec<u8>)],
+    bundles: axion_sedna::PreparedRoad,
     invalid: usize,
     acc: &mut axion_sedna::Accumulator,
     ledger: &impl SednaLedger,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> std::result::Result<Decoded, String> {
-    use axion_state_layout::flat::Write;
     let (plain, outcome) = finish_sedna_road(network, plain, lanes, bundles, invalid, acc, ledger)?;
-    let changes = acc
-        .take_changes()
-        .into_iter()
-        .map(|row| Write {
-            key: row.key,
-            value: row.value,
-        })
-        .collect();
-    Ok(plain.with_sedna(
-        network,
-        known,
-        changes,
-        outcome
-            .decoded
-            .into_iter()
-            .map(|tx| (tx.payload, tx.gas_limit)),
-        outcome.fees,
+    Ok(attach_sedna(
+        network, plain, lanes, acc, outcome, known, true,
     ))
 }
 
@@ -888,7 +880,7 @@ pub fn resolve_sedna_road(
 ) -> std::result::Result<(Decoded, axion_sedna::RoadOutcome), String> {
     let (plain_block, bundles, invalid) = split_sedna_block(block, lanes);
     let plain = axion_giga::block::decode_with(network, plain_block, known);
-    finish_sedna_road(network, plain, lanes, &bundles, invalid, acc, ledger)
+    finish_sedna_road(network, plain, lanes, bundles, invalid, acc, ledger)
 }
 
 #[cfg(feature = "sedna")]
@@ -933,8 +925,9 @@ async fn empty_deferred_road_can_run_ahead_of_the_applied_parent() {
     // A closed, lagging watch fails any attempt to wait for the parent.
     let (sender, mut applied) = tokio::sync::watch::channel(1);
     drop(sender);
-    assert!(sedna_parent_ready(&mut applied, 2, 0, 0, true).await);
-    assert!(sedna_parent_ready(&mut applied, 2, 0, 1, false).await);
-    assert!(!sedna_parent_ready(&mut applied, 2, 0, 1, true).await);
-    assert!(!sedna_parent_ready(&mut applied, 2, 1, 0, false).await);
+    assert!(sedna_parent_ready(&mut applied, 2, false, 0, true).await);
+    assert!(sedna_parent_ready(&mut applied, 2, false, 1, false).await);
+    assert!(!sedna_parent_ready(&mut applied, 2, false, 1, true).await);
+    assert!(sedna_parent_ready(&mut applied, 2, true, 0, false).await);
+    assert!(!sedna_parent_ready(&mut applied, 2, true, 1, false).await);
 }

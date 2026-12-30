@@ -46,9 +46,9 @@ pub const SEDNA_STORE: &str = "sedna";
 pub const SEDNA_ACTIVATION: &[u8] = b"activation";
 
 /// Bind genesis, local stores and imported snapshots to the same rules.
-/// V4 charges each bundle for its share of the signed execution gas limit.
+/// V5 expands coded microbatches and charges only ordinary execution fees.
 pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
-    [b"sedna-height-v4".as_slice(), &height.to_be_bytes()].concat()
+    [b"sedna-height-v5".as_slice(), &height.to_be_bytes()].concat()
 }
 
 /// What a network fixes for every block.
@@ -319,10 +319,9 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    /// Each reconstructed envelope occupies a position at the end of the
-    /// compacted block. Check its signed reservation after normal EVM decoding
+    /// Append reconstructed transactions in wire order, including each member
+    /// of a microbatch. Check their individual reservations after EVM decoding
     /// so sender recovery runs once and receipt positions stay aligned.
-    /// Fees cover the funded bundles in this road even if none reconstruct.
     #[cfg(feature = "sedna")]
     pub fn with_sedna(
         mut self,
@@ -330,16 +329,16 @@ impl Decoded {
         known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
         changes: Vec<Write>,
         payloads: impl Iterator<Item = (Vec<u8>, u64)>,
-        fees: std::collections::BTreeMap<[u8; 20], u128>,
     ) -> Self {
         let first = self.block.txs.len();
         self.sedna = Some(sedna::Road {
             changes,
-            fees,
             #[cfg(feature = "pq")]
             first_tx: first,
         });
-        let mut limits = Vec::new();
+        let count = payloads.size_hint().0;
+        self.block.txs.reserve(count);
+        let mut limits = Vec::with_capacity(count);
         for (raw, limit) in payloads {
             self.block.txs.push(raw);
             limits.push(limit);
@@ -348,6 +347,22 @@ impl Decoded {
             return self;
         }
         let suffix = decode_block_with(&self.block.txs[first..], &network.evm, Path::Follow, known);
+        // A valid suffix has one decoded transaction per limit. On shard-only
+        // roads keep the decoder's allocation instead of moving the whole cut.
+        if suffix.dropped.is_empty()
+            && suffix
+                .txs
+                .iter()
+                .zip(&limits)
+                .all(|(tx, &limit)| tx.gas_limit() <= limit)
+        {
+            if self.txs.txs.is_empty() {
+                self.txs.txs = suffix.txs;
+            } else {
+                self.txs.txs.extend(suffix.txs);
+            }
+            return self;
+        }
         let mut dropped = suffix.dropped.into_iter().peekable();
         let mut txs = suffix.txs.into_iter();
         for (offset, limit) in limits.into_iter().enumerate() {
@@ -696,14 +711,6 @@ fn finish_plan(
         } else {
             base_natives
         };
-    #[cfg(feature = "sedna")]
-    let charged = sedna::Charge::new(natives, state, &sedna.fees)?;
-    #[cfg(feature = "sedna")]
-    let natives: &dyn Natives = if sedna.fees.is_empty() {
-        natives
-    } else {
-        &charged
-    };
     // On Axion PQ, Sedna payloads are hidden until post-finality reconstruction,
     // so malformed, over-gas, or classical reconstructed payloads are dropped
     // without invalidating the road block.
@@ -800,6 +807,12 @@ fn strip_sedna_invalid_pq(txs: &mut DecodedTxs, first_tx: usize) -> Option<Vec<u
     if first_tx >= total {
         return None;
     }
+    // The usual PQ-only suffix leaves every position unchanged. Avoid
+    // allocating two index vectors and moving the entire ordinary prefix.
+    let allowed = |tx: &DecodedTx| matches!(tx.tx_type(), 0x70 | 0x71 | 0x72 | 0x74 | 0x76);
+    if txs.dropped.is_empty() && txs.txs[first_tx..].iter().all(allowed) {
+        return None;
+    }
     let mut dropped = txs.dropped.iter().map(|d| d.index).peekable();
     let orig_indices: Vec<usize> = (0..total)
         .filter(|index| dropped.next_if_eq(index).is_none())
@@ -808,7 +821,7 @@ fn strip_sedna_invalid_pq(txs: &mut DecodedTxs, first_tx: usize) -> Option<Vec<u
     let mut remap = Vec::with_capacity(txs.txs.len());
     let mut stripped = false;
     for (orig, tx) in orig_indices.into_iter().zip(std::mem::take(&mut txs.txs)) {
-        if orig >= first_tx && !matches!(tx.tx_type(), 0x70 | 0x71 | 0x72 | 0x74 | 0x76) {
+        if orig >= first_tx && !allowed(&tx) {
             stripped = true;
             continue;
         }
@@ -1329,6 +1342,14 @@ fn seal_inner(
             &[(CURSOR_STORE, std::slice::from_ref(&cursor))],
         )
         .map_err(|error| ExecuteError::Apply(error.into()))?;
+    // Split the current road's Sedna rows before filling the full delta
+    // cache. The parent lattice is the starting point for both hashes.
+    #[cfg(feature = "sedna")]
+    let without_sedna = if network.sedna_active(plan.height) {
+        plan.pending.delta_without_prefix(b"sedna/")
+    } else {
+        None
+    };
     let mut lattice = state.lattice().clone();
     lattice.merge(plan.pending.delta());
     let mut state_lattice = lattice.clone();
@@ -1336,6 +1357,11 @@ fn seal_inner(
     let state_hash = state_lattice.checksum();
     // The EVM lattice is the state's without the misc rows (cursor is not in
     // `plan.pending`).
+    #[cfg(feature = "sedna")]
+    if let Some(delta) = without_sedna {
+        lattice.clone_from(state.lattice());
+        lattice.merge(&delta);
+    }
     let changes = plan.pending.changes();
     let misc = [CHAIN_ID_KEY, GENESIS_ALLOC_KEY]
         .map(|key| (CURSOR_STORE, key))
@@ -1348,19 +1374,6 @@ fn seal_inner(
             let new = new.as_ref().map(|(_, value)| value.as_slice());
             let old = old.as_ref().map(|(_, value)| value.as_slice());
             lattice.update(&key, new, old);
-        }
-    }
-    #[cfg(feature = "sedna")]
-    if network.sedna_active(plan.height) {
-        let prefix = b"sedna/".as_slice();
-        let start = changes.partition_point(|(key, _, _)| key.as_slice() < prefix);
-        for (key, old, new) in changes[start..]
-            .iter()
-            .take_while(|(key, _, _)| key.starts_with(prefix))
-        {
-            let new = new.as_ref().map(|(_, value)| value.as_slice());
-            let old = old.as_ref().map(|(_, value)| value.as_slice());
-            lattice.update(key, new, old);
         }
     }
     let evm_lattice = lattice.checksum();

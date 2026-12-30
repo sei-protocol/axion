@@ -1,167 +1,216 @@
-//! Drive the real CLI against a local RPC and settle its captured bundles.
+//! Exercise the real CLI against a local RPC and reconstruct its accepted shards.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
-use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{keccak256, Address, B256};
-use axion_sedna::{fee_address, Accumulator, Bundle, FeeQuote, LaneKey, MIN_FEE_PER_BYTE};
-use k256::ecdsa::SigningKey;
+use axion_evm_tx::DecodedTx;
+use axion_sedna::{decode_microbatch, Accumulator, Bundle, LaneKey};
 use serde_json::{json, Value};
 
 const CHAIN: u64 = 1328;
-const QUOTE: u128 = 1_100_000_000;
-
-fn account(seed: u8) -> Address {
-    Address::from_private_key(&SigningKey::from_slice(&[seed; 32]).unwrap())
-}
+const START_NONCE: u64 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
-    Sedna,
-    UnavailableLane,
-    SlowLane,
-    FirstRoundFails,
-    RevertedDeposit,
-    PendingSponsor,
-    NearExpiry,
-    PlainRevert,
-    PlainPending,
-    PlainWrongHash,
-}
-
-impl Case {
-    fn sedna(self) -> bool {
-        matches!(
-            self,
-            Self::Sedna
-                | Self::UnavailableLane
-                | Self::SlowLane
-                | Self::FirstRoundFails
-                | Self::RevertedDeposit
-                | Self::PendingSponsor
-                | Self::NearExpiry
-        )
-    }
+    Normal,
+    RejectOnePayload,
+    ShortReply,
+    WrongId,
+    RevertFirst,
+    Pending,
+    WrongReceipt,
 }
 
 #[derive(Default)]
 struct Mock {
-    head_reads: usize,
-    first_id: Option<[u8; 32]>,
-    visibility_reads: usize,
-    sponsor_tags: Vec<String>,
-    sent: Option<TxEnvelope>,
-    receipts: Vec<B256>,
+    senders: BTreeSet<Address>,
+    plain: Vec<Vec<u8>>,
     bundles: Vec<(LaneKey, Vec<u8>)>,
+    single_requests: usize,
+    batch_sizes: Vec<usize>,
+    rejected: Option<[u8; 32]>,
+    receipts_before_send: BTreeMap<[u8; 32], usize>,
+    receipts: Vec<B256>,
+    block_reads: usize,
+}
+
+fn raw(value: &Value) -> Vec<u8> {
+    hex::decode(value.as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
 }
 
 impl Mock {
+    /// Preserve the payload boundary so tests can check both the signed gas
+    /// reservation and the senders included in each wave.
+    fn reconstruct(&self) -> BTreeMap<[u8; 32], Vec<DecodedTx>> {
+        let wires: Vec<_> = self
+            .bundles
+            .iter()
+            .map(|(lane, bytes)| (*lane, bytes.as_slice()))
+            .collect();
+        let road = Accumulator::new().ingest_road(17, &wires);
+        assert_eq!(road.verified_bundles, wires.len());
+        assert_eq!(road.dropped_invalid, 0);
+        let mut payloads = BTreeMap::new();
+        for p in road.decoded {
+            let members = decode_microbatch(&p.payload, p.gas_limit)
+                .unwrap()
+                .unwrap_or_else(|| vec![(p.payload.as_slice(), p.gas_limit)]);
+            let mut senders = BTreeSet::new();
+            let txs = members
+                .into_iter()
+                .map(|(bytes, gas)| {
+                    let tx = axion_evm_tx::decode(bytes).unwrap();
+                    assert_eq!(tx.gas_limit(), gas);
+                    assert!(senders.insert(tx.sender));
+                    tx
+                })
+                .collect();
+            assert!(payloads.insert(p.tx_id, txs).is_none());
+        }
+        payloads
+    }
+
+    fn transactions(&self) -> Vec<DecodedTx> {
+        if self.plain.is_empty() {
+            self.reconstruct().into_values().flatten().collect()
+        } else {
+            assert!(self.bundles.is_empty());
+            self.plain
+                .iter()
+                .map(|bytes| axion_evm_tx::decode(bytes).unwrap())
+                .collect()
+        }
+    }
+
+    fn assert_receipts(&self, txs: &[DecodedTx]) {
+        let mut expected = BTreeSet::new();
+        for tx in txs {
+            assert_eq!(tx.chain_id(), Some(CHAIN));
+            assert!(self.senders.contains(&Address::from(tx.sender)));
+            assert!(expected.insert(B256::from(tx.hash)));
+        }
+        assert_eq!(expected.len(), self.receipts.len());
+        assert_eq!(
+            expected,
+            self.receipts.iter().copied().collect::<BTreeSet<_>>()
+        );
+    }
+
+    fn admit(&mut self, value: &Value, case: Case) -> Value {
+        let wire = raw(value);
+        let bundle = Bundle::decode(&wire).unwrap();
+        assert_eq!(bundle.header.pre.fee_per_byte, 0);
+        let id = bundle.tx_id;
+        self.receipts_before_send
+            .entry(id)
+            .or_insert(self.receipts.len());
+        if case == Case::RejectOnePayload && *self.rejected.get_or_insert(id) == id {
+            return json!([null, "mempool refused bundle: Full"]);
+        }
+        if case == Case::WrongId {
+            return json!([format!("{:#x}", B256::ZERO), null]);
+        }
+        self.bundles.push((bundle.lane, wire));
+        json!([format!("0x{}", hex::encode(id)), null])
+    }
+
     fn reply(&mut self, req: &Value, case: Case) -> Value {
-        let first = || req["params"][0].as_str().unwrap();
-        let raw = || hex::decode(first().strip_prefix("0x").unwrap()).unwrap();
+        let param = &req["params"][0];
+        let first = || param.as_str().unwrap();
         match req["method"].as_str().unwrap() {
             "eth_chainId" => json!(format!("{CHAIN:#x}")),
-            "eth_gasPrice" => json!(format!("{QUOTE:#x}")),
-            "eth_blockNumber" => {
-                self.head_reads += 1;
-                if case == Case::NearExpiry && self.head_reads > 1 {
-                    json!("0x2f")
-                } else {
-                    json!("0x10")
-                }
-            }
+            "eth_gasPrice" => json!("0x4190ab00"),
+            "eth_blockNumber" => json!("0x10"),
             "eth_getTransactionCount" => {
-                let tag = req["params"][1].as_str().unwrap();
-                assert!(matches!(tag, "latest" | "pending"));
-                if first().parse::<Address>().unwrap() == account(2) {
-                    self.sponsor_tags.push(tag.to_owned());
-                    if case == Case::PendingSponsor && tag == "latest" {
-                        return json!("0x6");
-                    }
-                    json!("0x7")
-                } else {
-                    json!("0x0")
-                }
+                assert_eq!(req["params"][1], "pending");
+                self.senders.insert(first().parse().unwrap());
+                json!(format!("{START_NONCE:#x}"))
             }
             "eth_getBalance" => {
-                let addr = first().parse::<Address>().unwrap();
-                if case == Case::FirstRoundFails || [account(1), account(2)].contains(&addr) {
-                    return json!("0x56bc75e2d63100000");
-                }
-                assert_ne!(
-                    case,
-                    Case::PendingSponsor,
-                    "read deposit with a pending sponsor"
-                );
-                if matches!(
-                    case,
-                    Case::Sedna | Case::UnavailableLane | Case::SlowLane | Case::FirstRoundFails
-                ) && !self.receipts.is_empty()
-                {
-                    self.visibility_reads += 1;
-                    if case == Case::SlowLane && self.visibility_reads > 2 {
-                        return json!("0x0");
-                    }
-                    if case == Case::UnavailableLane && self.visibility_reads == 1 {
-                        return Value::Null;
-                    }
-                    let tx = self.sent.as_ref().unwrap();
-                    assert_eq!(tx.to(), Some(addr));
-                    return json!(format!("{:#x}", tx.value()));
-                }
-                json!("0x0")
+                assert!(self.senders.contains(&first().parse::<Address>().unwrap()));
+                json!("0xffffffffffffffffffff")
             }
             "eth_sendRawTransaction" => {
-                let tx = TxEnvelope::decode_2718_exact(&raw()).unwrap();
-                let (seed, nonce) = if case.sedna() { (2, 7) } else { (1, 0) };
-                assert_eq!(tx.recover_signer().unwrap(), account(seed));
-                assert_eq!(tx.chain_id(), Some(CHAIN));
-                assert_eq!(tx.nonce(), nonce);
-                assert_eq!(tx.input().is_empty(), case.sedna());
-                let hash = *tx.tx_hash();
-                assert!(self.sent.replace(tx).is_none());
+                let wire = raw(param);
+                let hash = keccak256(&wire);
+                self.plain.push(wire);
                 json!(format!("{hash:#x}"))
             }
+            "sedna_sendBundle" => {
+                self.single_requests += 1;
+                self.admit(param, case)[0].clone()
+            }
+            "sedna_sendBundles" => {
+                let input = param.as_array().unwrap();
+                assert!((1..=64).contains(&input.len()));
+                let mut lanes = BTreeSet::new();
+                let mut bytes = 0;
+                for item in input {
+                    let wire = raw(item);
+                    bytes += wire.len();
+                    lanes.insert(Bundle::decode(&wire).unwrap().lane);
+                }
+                assert_eq!(lanes.len(), 1);
+                assert!(bytes <= 1 << 20);
+                self.batch_sizes.push(input.len());
+                let mut replies: Vec<_> = input.iter().map(|item| self.admit(item, case)).collect();
+                if case == Case::ShortReply {
+                    replies.pop();
+                }
+                Value::Array(replies)
+            }
             "eth_getTransactionReceipt" => {
-                self.receipts.push(first().parse().unwrap());
+                let hash = first().parse().unwrap();
+                // Explicit refusals have no receipt. A truncated reply can
+                // follow successful admission of every shard.
+                if case == Case::WrongId
+                    || (case == Case::RejectOnePayload
+                        && !self
+                            .transactions()
+                            .iter()
+                            .any(|tx| B256::from(tx.hash) == hash))
+                {
+                    return Value::Null;
+                }
+                self.receipts.push(hash);
                 match case {
-                    Case::PlainPending => Value::Null,
-                    Case::PlainWrongHash => {
-                        json!({"transactionHash": format!("{:#x}", B256::ZERO), "status": "0x1"})
+                    Case::Pending => Value::Null,
+                    Case::WrongReceipt => {
+                        json!({"transactionHash": format!("{:#x}", B256::ZERO), "status":"0x1"})
                     }
-                    Case::PlainRevert | Case::RevertedDeposit => {
-                        json!({"transactionHash": first(), "status": "0x0"})
+                    Case::RevertFirst if self.receipts.len() == 1 => {
+                        json!({"transactionHash":first(), "status":"0x0"})
                     }
-                    Case::Sedna
-                    | Case::UnavailableLane
-                    | Case::SlowLane
-                    | Case::FirstRoundFails => {
-                        json!({"transactionHash": first(), "status": "0x1"})
-                    }
-                    Case::PendingSponsor | Case::NearExpiry => panic!("unexpected deposit"),
+                    _ => json!({"transactionHash":first(), "status":"0x1"}),
                 }
             }
-            "sedna_sendBundle" => {
-                assert!(matches!(
-                    case,
-                    Case::Sedna | Case::UnavailableLane | Case::SlowLane | Case::FirstRoundFails
-                ));
-                if case != Case::FirstRoundFails {
-                    assert_eq!(self.receipts, [*self.sent.as_ref().unwrap().tx_hash()]);
+            "eth_getBlockReceipts" => {
+                self.block_reads += 1;
+                let row = |hash: B256, status: &str| json!({"blockNumber":first(), "transactionHash":format!("{hash:#x}"), "status":status});
+                match first() {
+                    // A missing block must be retried. Empty and unrelated
+                    // blocks must not credit any requested transactions.
+                    "0x11" if self.block_reads == 1 => Value::Null,
+                    "0x11" => json!([]),
+                    "0x12" => json!([row(B256::ZERO, "0x1")]),
+                    "0x13" | "0x14" => {
+                        let mut rows = Vec::new();
+                        for (i, tx) in self.transactions().iter().enumerate() {
+                            if (first() == "0x13") == (i == 0) {
+                                let hash = B256::from(tx.hash);
+                                self.receipts.push(hash);
+                                let reverted = case == Case::RevertFirst && i == 0;
+                                rows.push(row(hash, if reverted { "0x0" } else { "0x1" }));
+                            }
+                        }
+                        Value::Array(rows)
+                    }
+                    _ => panic!("read past receipt block"),
                 }
-                let bytes = raw();
-                let bundle = Bundle::decode(&bytes).unwrap();
-                self.bundles.push((bundle.lane, bytes));
-                if case == Case::FirstRoundFails
-                    && *self.first_id.get_or_insert(bundle.tx_id) == bundle.tx_id
-                {
-                    return json!("0x00");
-                }
-                json!(format!("0x{}", hex::encode(bundle.tx_id)))
             }
             method => panic!("unexpected RPC {method}"),
         }
@@ -196,24 +245,15 @@ impl Mock {
     }
 }
 
-fn run(case: Case) -> (Mock, Output) {
+fn run(args: &[&str], case: Case) -> (Mock, Value) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_axion-sednaload"));
-    if case == Case::FirstRoundFails {
-        cmd.args(["--seed", "1,3", "--count", "4", "--json"]);
-    } else {
-        cmd.args(["--seed", "1", "--count", "1", "--json"]);
-    }
-    let lanes = if case.sedna() {
-        cmd.args(["--funding-seed", "2", "--max-misses", "1"]);
-        4
-    } else {
-        cmd.args(["--mode", "plain", "--receipt-timeout-ms", "200"]);
-        1
-    };
-    for i in 1..=lanes {
+    cmd.env("TOKIO_WORKER_THREADS", "2")
+        .args(args)
+        .arg("--json");
+    for i in 1..=5 {
         cmd.arg("--lane")
             .arg(format!("{}=http://{addr}", hex::encode([i; 32])));
     }
@@ -223,7 +263,7 @@ fn run(case: Case) -> (Mock, Output) {
         .spawn()
         .unwrap();
     let mut mock = Mock::default();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -237,328 +277,276 @@ fn run(case: Case) -> (Mock, Output) {
             Err(e) => panic!("{e}"),
         }
     }
-    (mock, child.wait_with_output().unwrap())
-}
-
-#[test]
-fn pays_for_all_lanes_and_observes_the_reconstructed_transaction() {
-    let (mock, output) = run(Case::Sedna);
-    assert!(output.status.success(), "{output:?}");
-    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(summary["txs_submitted"], 1);
-    assert_eq!(summary["txs_executed"], 1);
-    assert_eq!(summary["funding_txs"], 1);
-
-    let funding = mock.sent.unwrap();
-    let bundles: Vec<_> = mock
-        .bundles
-        .iter()
-        .map(|(lane, bytes)| (*lane, bytes.as_slice()))
-        .collect();
-    assert!(bundles.len() > 1);
-    let balance = funding.value().to::<u128>();
-    let road = Accumulator::new(MIN_FEE_PER_BYTE)
-        .ingest_paid_road(17, &bundles, u64::MAX, |bundle| {
-            let payer = fee_address(CHAIN, &bundle.tx_id);
-            assert_eq!(funding.to(), Some(Address::from(payer)));
-            Ok(Some(FeeQuote {
-                payer,
-                amount: bundle.fee(QUOTE).unwrap(),
-                balance,
-            }))
-        })
-        .unwrap();
-    assert_eq!(road.verified_bundles, bundles.len());
-    assert_eq!(road.fees.values().sum::<u128>(), balance);
-    assert_eq!(road.decoded.len(), 1);
+    let output = child.wait_with_output().unwrap();
+    let summary: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("missing summary: {output:?}"));
     assert_eq!(
-        mock.receipts,
-        [*funding.tx_hash(), keccak256(&road.decoded[0].payload)]
+        output.status.success(),
+        case == Case::Normal,
+        "{case:?}: {summary}"
     );
-}
-
-#[test]
-fn pending_sponsor_or_insufficient_time_stops_before_deposit() {
-    for case in [Case::PendingSponsor, Case::NearExpiry] {
-        let (mock, output) = run(case);
-        assert!(!output.status.success(), "{case:?}: {output:?}");
-        assert!(mock.sent.is_none());
-        assert!(mock.bundles.is_empty());
-        if case == Case::PendingSponsor {
-            assert_eq!(mock.sponsor_tags, ["latest", "pending"]);
-        } else {
-            assert!(mock.head_reads >= 2);
-        }
+    if !args.contains(&"plain") {
+        assert!(mock.plain.is_empty());
+        assert_eq!(
+            summary["shard_requests"],
+            mock.single_requests + mock.batch_sizes.len()
+        );
+        assert_eq!(
+            summary["bundles_sent"],
+            mock.single_requests + mock.batch_sizes.iter().sum::<usize>()
+        );
     }
+    (mock, summary)
 }
 
 #[test]
-fn a_failed_balance_read_does_not_block_a_decodable_round() {
-    let (mock, output) = run(Case::UnavailableLane);
-    assert!(output.status.success(), "{output:?}");
-    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(summary["bundles_skipped"], 1);
-    assert_eq!(summary["excluded_lanes"], 1);
-    assert_eq!(summary["bundles_sent"], mock.bundles.len());
-    assert_eq!(summary["txs_executed"], 1);
-    let b = Bundle::decode(&mock.bundles[0].1).unwrap();
-    assert!(mock.bundles.len() * b.symbols.len() >= usize::from(b.header.pre.decode_threshold));
+fn single_shard_rpc_preserves_unframed_transactions() {
+    let (mock, stats) = run(
+        &[
+            "--seed",
+            "1,2",
+            "--count",
+            "2",
+            "--microbatch-size",
+            "1",
+            "--shard-batch-size",
+            "1",
+        ],
+        Case::Normal,
+    );
+    assert!(mock.batch_sizes.is_empty());
+    assert_eq!(mock.single_requests, mock.bundles.len());
+    assert_eq!(stats["coded_payloads"], 2);
+    assert_eq!(stats["txs_executed"], 2);
+    let payloads = mock.reconstruct();
+    assert_eq!(payloads.len(), 2);
+    assert!(payloads.values().all(|members| members.len() == 1));
+    mock.assert_receipts(&payloads.into_values().flatten().collect::<Vec<_>>());
 }
 
 #[test]
-fn a_lagging_lane_is_skipped_without_an_rpc_miss() {
-    let (_, output) = run(Case::SlowLane);
-    assert!(output.status.success(), "{output:?}");
-    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(summary["bundles_skipped"], 1);
-    assert_eq!(summary["excluded_lanes"], 0);
-}
-
-#[test]
-fn finishes_funded_batch_and_stops_before_the_next() {
-    let (mock, output) = run(Case::FirstRoundFails);
-    assert!(!output.status.success(), "{output:?}");
-    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(summary["txs_attempted"], 2);
-    assert_eq!(summary["txs_submitted"], 1);
-    assert_eq!(summary["txs_executed"], 2);
-    assert_eq!(mock.receipts.len(), 2);
-    assert!(summary["stop_reason"]
-        .as_str()
-        .unwrap()
-        .contains("threshold"));
-}
-
-#[test]
-fn reverted_deposit_stops_before_fanout() {
-    let (mock, output) = run(Case::RevertedDeposit);
-    assert!(!output.status.success(), "{output:?}");
-    assert_eq!(mock.receipts, [*mock.sent.unwrap().tx_hash()]);
-    assert!(mock.bundles.is_empty());
-}
-
-#[test]
-fn plain_acknowledgement_does_not_count_as_execution() {
-    for (case, counter) in [
-        (Case::PlainRevert, "txs_reverted"),
-        (Case::PlainPending, "txs_timed_out"),
-        (Case::PlainWrongHash, "receipt_errors"),
-    ] {
-        let (mock, output) = run(case);
-        assert!(!output.status.success(), "{case:?}: {output:?}");
-        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(summary["txs_submitted"], 1, "{summary}");
-        assert_eq!(summary["txs_executed"], 0, "{summary}");
-        assert_eq!(summary["funding_txs"], 0, "{summary}");
-        assert_eq!(summary[counter], 1, "{summary}");
-        let sent = *mock.sent.unwrap().tx_hash();
-        assert!(!mock.receipts.is_empty());
-        assert!(mock.receipts.iter().all(|hash| *hash == sent));
-    }
-}
-
-#[test]
-fn pq_sedna_and_plain_ramp_end_to_end() {
-    use alloy_primitives::keccak256;
-    use std::collections::BTreeMap;
-
-    struct RunOut {
-        raw_txs: Vec<Vec<u8>>,
-        bundles: Vec<(LaneKey, Vec<u8>)>,
-        output: Output,
-    }
-
-    fn run_custom(extra_args: &[&str], lanes: usize) -> RunOut {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_axion-sednaload"));
-        cmd.args(extra_args).arg("--json");
-        for i in 1..=lanes {
-            cmd.arg("--lane")
-                .arg(format!("{}=http://{addr}", hex::encode([i as u8; 32])));
-        }
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut raw_txs: Vec<Vec<u8>> = Vec::new();
-        let mut bundles: Vec<(LaneKey, Vec<u8>)> = Vec::new();
-        let mut deposits: BTreeMap<String, String> = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                panic!("CLI timed out: {:?}", child.wait_with_output().unwrap());
-            }
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut length = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" || line.is_empty() {
-                            break;
-                        }
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                length = v.trim().parse().unwrap();
-                            }
-                        }
-                    }
-                    let mut bytes = vec![0; length];
-                    reader.read_exact(&mut bytes).unwrap();
-                    let req: Value = serde_json::from_slice(&bytes).unwrap();
-                    let method = req["method"].as_str().unwrap();
-                    let result = match method {
-                        "eth_chainId" => json!(format!("{CHAIN:#x}")),
-                        "eth_gasPrice" => json!(format!("{QUOTE:#x}")),
-                        "eth_blockNumber" => json!("0x10"),
-                        "eth_getTransactionCount" => json!("0x0"),
-                        "eth_getBalance" => {
-                            let who = req["params"][0].as_str().unwrap().to_ascii_lowercase();
-                            if let Some(bal) = deposits.get(&who) {
-                                json!(bal)
-                            } else {
-                                json!("0xffffffffffffffffffff")
-                            }
-                        }
-                        "eth_sendRawTransaction" => {
-                            let hex_tx = req["params"][0].as_str().unwrap();
-                            let raw = hex::decode(hex_tx.trim_start_matches("0x")).unwrap();
-                            let hash = keccak256(&raw);
-                            if let Ok(axion_pq_auth::tx::Tx::Auth(pq)) =
-                                axion_pq_auth::tx::Tx::decode(&raw)
-                            {
-                                if let Some(to) = pq.to.to() {
-                                    deposits.insert(format!("{to:#x}"), format!("{:#x}", pq.value));
-                                }
-                            }
-                            raw_txs.push(raw);
-                            json!(format!("{hash:#x}"))
-                        }
-                        "eth_getTransactionReceipt" => {
-                            let h = req["params"][0].as_str().unwrap();
-                            json!({"transactionHash": h, "status": "0x1"})
-                        }
-                        "sedna_sendBundle" => {
-                            let hex_b = req["params"][0].as_str().unwrap();
-                            let raw = hex::decode(hex_b.trim_start_matches("0x")).unwrap();
-                            let bundle = axion_sedna::Bundle::decode(&raw).unwrap();
-                            let id = format!("0x{}", hex::encode(bundle.tx_id));
-                            bundles.push((bundle.lane, raw));
-                            json!(id)
-                        }
-                        other => panic!("unexpected RPC method {other}"),
-                    };
-                    let body =
-                        json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string();
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-        RunOut {
-            raw_txs,
-            bundles,
-            output: child.wait_with_output().unwrap(),
-        }
-    }
-
-    for (auth, expected_alg) in [
+fn batched_shards_keep_transactions_and_receipts_independent() {
+    for (auth, alg) in [
         ("mldsa65", axion_pq_auth::ML_DSA_65),
         ("mldsa44", axion_pq_auth::ML_DSA_44),
     ] {
-        // 1. Sedna + PQ: reconstructed payload decodes as SIP-5 0x70 tx with the chosen alg.
-        let RunOut {
-            bundles, output, ..
-        } = run_custom(
+        let (mock, stats) = run(
             &[
-                "--mode",
-                "sedna",
                 "--auth",
                 auth,
                 "--seed",
-                "1",
+                "1,2,3,4,5,6",
                 "--count",
-                "1",
-                "--payload-bytes",
-                "64",
+                "6",
+                "--microbatch-size",
+                "2",
+                "--shard-batch-size",
+                "2",
             ],
-            4,
+            Case::Normal,
         );
-        assert!(output.status.success(), "{output:?}");
-        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(summary["auth"], auth);
-        assert_eq!(summary["txs_executed"], 1);
-        let refs: Vec<_> = bundles
-            .iter()
-            .map(|(lane, bytes)| (*lane, bytes.as_slice()))
-            .collect();
-        let road = Accumulator::new(MIN_FEE_PER_BYTE)
-            .ingest_paid_road(17, &refs, u64::MAX, |bundle| {
-                Ok(Some(FeeQuote {
-                    payer: fee_address(CHAIN, &bundle.tx_id),
-                    amount: bundle.fee(QUOTE).unwrap(),
-                    balance: u128::MAX,
-                }))
-            })
-            .unwrap();
-        assert_eq!(road.decoded.len(), 1);
-        let decoded = axion_evm_tx::decode(&road.decoded[0].payload).unwrap();
-        assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
-        let axion_pq_auth::tx::Tx::Auth(pq) =
-            axion_pq_auth::tx::Tx::decode(&road.decoded[0].payload).unwrap()
-        else {
-            panic!("expected PqAuthTx");
-        };
-        assert_eq!(pq.alg_id, expected_alg);
+        assert_eq!(stats["auth"], auth);
+        assert_eq!(stats["txs_attempted"], 6);
+        assert_eq!(stats["txs_submitted"], 6);
+        assert_eq!(stats["txs_executed"], 6);
+        assert_eq!(stats["coded_payloads"], 3);
+        assert_eq!(mock.single_requests, 0);
+        assert!(mock.batch_sizes.contains(&2));
+        assert!(mock.batch_sizes.iter().all(|&n| n <= 2));
+        assert!(mock.batch_sizes.len() < mock.bundles.len());
+        let payloads = mock.reconstruct();
+        assert_eq!(payloads.len(), 3);
+        assert!(payloads.values().all(|members| members.len() == 2));
+        let txs: Vec<_> = payloads.into_values().flatten().collect();
+        mock.assert_receipts(&txs);
+        for tx in txs {
+            assert_eq!(tx.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
+            let Some(axion_pq_auth::tx::Tx::Auth(pq)) = tx.pq.as_deref() else {
+                panic!("expected an independently signed PQ transaction");
+            };
+            assert_eq!(pq.alg_id, alg);
+            assert!(!pq.pq_signature.is_empty());
+        }
+    }
+}
 
-        // 2. Plain + PQ + --ramp: two steps, all 6 txs decode as 0x70 with the chosen alg.
-        let RunOut {
-            raw_txs: raws,
-            output,
-            ..
-        } = run_custom(
+#[test]
+fn one_refused_payload_does_not_discard_its_batch_peers() {
+    let (mock, stats) = run(
+        &[
+            "--seed",
+            "1,2,3,4",
+            "--count",
+            "8",
+            "--microbatch-size",
+            "2",
+            "--receipt-timeout-ms",
+            "500",
+        ],
+        Case::RejectOnePayload,
+    );
+    assert!(mock.batch_sizes.contains(&2));
+    assert_eq!(stats["txs_attempted"], 4);
+    assert_eq!(stats["txs_submitted"], 2);
+    assert_eq!(stats["txs_executed"], 2);
+    assert_eq!(stats["txs_timed_out"], 2);
+    assert_eq!(stats["bundles_accepted"], mock.bundles.len());
+    assert!(stats["bundles_failed"].as_u64().unwrap() > 0);
+    assert_eq!(stats["mempool_full"], stats["bundles_failed"]);
+    let accepted = mock.reconstruct();
+    assert_eq!(accepted.len(), 1);
+    assert!(!accepted.contains_key(&mock.rejected.unwrap()));
+    mock.assert_receipts(&accepted.into_values().flatten().collect::<Vec<_>>());
+}
+
+#[test]
+fn receipt_outcomes_are_independent_of_missing_or_invalid_shard_replies() {
+    for (case, blocks) in [
+        (Case::ShortReply, false),
+        (Case::ShortReply, true),
+        (Case::WrongId, false),
+    ] {
+        let mut args = vec![
+            "--seed",
+            "1,2",
+            "--count",
+            "4",
+            "--microbatch-size",
+            "1",
+            "--receipt-timeout-ms",
+            "500",
+        ];
+        if blocks {
+            args.push("--block-receipts");
+        }
+        let (mock, stats) = run(&args, case);
+        assert!(mock.batch_sizes.contains(&2));
+        // No retries or sender reuse after the submission failure.
+        assert_eq!(stats["txs_attempted"], 2);
+        assert_eq!(stats["txs_submitted"], 0);
+        let executed = if case == Case::ShortReply { 2 } else { 0 };
+        assert_eq!(stats["txs_executed"], executed);
+        assert_eq!(stats["txs_timed_out"], 2 - executed);
+        assert_eq!(stats["bundles_failed"], stats["bundles_sent"]);
+        assert!(stats["stop_reason"]
+            .as_str()
+            .unwrap()
+            .contains("below Sedna submission threshold"));
+        mock.assert_receipts(&mock.transactions());
+    }
+}
+
+#[test]
+fn sedna_ramp_waits_for_receipts_before_reusing_a_sender() {
+    let (mock, stats) = run(&["--seed", "1,2", "--ramp", "50:100ms"], Case::Normal);
+    assert_eq!(stats["txs_executed"], 5);
+    assert_eq!(stats["coded_payloads"], 3);
+    assert_eq!(mock.single_requests, 0);
+    let payloads = mock.reconstruct();
+    assert_eq!(payloads.len(), 3);
+    let mut nonces = BTreeMap::<_, BTreeSet<_>>::new();
+    for (id, members) in &payloads {
+        for tx in members {
+            let previous = (tx.nonce() - START_NONCE) as usize;
+            assert_eq!(mock.receipts_before_send[id], 2 * previous);
+            assert!(nonces.entry(tx.sender).or_default().insert(tx.nonce()));
+        }
+    }
+    assert_eq!(nonces.len(), 2);
+    for values in nonces.values() {
+        assert!(values
+            .iter()
+            .copied()
+            .eq(START_NONCE..START_NONCE + values.len() as u64));
+    }
+    mock.assert_receipts(&payloads.into_values().flatten().collect::<Vec<_>>());
+}
+
+#[test]
+fn plain_pq_ramp_uses_individual_transaction_hashes() {
+    let (mock, stats) = run(
+        &[
+            "--mode",
+            "plain",
+            "--auth",
+            "mldsa65",
+            "--seed",
+            "1,2",
+            "--ramp",
+            "20:100ms,40:100ms",
+        ],
+        Case::Normal,
+    );
+    assert_eq!(stats["ramp_steps"].as_array().unwrap().len(), 2);
+    assert_eq!(stats["txs_requested"], 6);
+    assert_eq!(stats["txs_submitted"], 6);
+    assert_eq!(stats["txs_executed"], 6);
+    assert_eq!(mock.plain.len(), 6);
+    mock.assert_receipts(&mock.transactions());
+}
+
+#[test]
+fn receipt_failure_stops_the_next_wave_without_losing_successful_members() {
+    for mode in ["plain", "sedna"] {
+        let (mock, stats) = run(
+            &["--mode", mode, "--seed", "1,2", "--count", "4"],
+            Case::RevertFirst,
+        );
+        assert_eq!(stats["txs_attempted"], 2);
+        assert_eq!(stats["txs_submitted"], 2);
+        assert_eq!(stats["txs_reverted"], 1);
+        assert_eq!(stats["txs_executed"], 1);
+        mock.assert_receipts(&mock.transactions());
+    }
+}
+
+#[test]
+fn pending_or_unrelated_receipts_are_never_counted() {
+    for (case, counter) in [
+        (Case::Pending, "txs_timed_out"),
+        (Case::WrongReceipt, "receipt_errors"),
+    ] {
+        let (mock, stats) = run(
             &[
                 "--mode",
                 "plain",
-                "--auth",
-                auth,
-                "--seed",
-                "1,3",
-                "--payload-bytes",
-                "32",
-                "--ramp",
-                "20:100ms,40:100ms",
+                "--count",
+                "1",
+                "--receipt-timeout-ms",
+                "250",
             ],
-            1,
+            case,
         );
-        assert!(output.status.success(), "{output:?}");
-        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(summary["auth"], auth);
-        assert_eq!(summary["txs_requested"], 6);
-        assert_eq!(summary["txs_submitted"], 6);
-        assert_eq!(summary["txs_executed"], 6);
-        assert_eq!(summary["ramp_steps"].as_array().unwrap().len(), 2);
-        assert_eq!(raws.len(), 6);
-        for raw in &raws {
-            let decoded = axion_evm_tx::decode(raw).unwrap();
-            assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
-            let axion_pq_auth::tx::Tx::Auth(pq) = axion_pq_auth::tx::Tx::decode(raw).unwrap()
-            else {
-                panic!("expected PqAuthTx");
-            };
-            assert_eq!(pq.alg_id, expected_alg);
-        }
+        assert_eq!(stats["txs_submitted"], 1);
+        assert_eq!(stats["txs_executed"], 0);
+        assert_eq!(stats[counter], 1);
+        assert!(!mock.receipts.is_empty());
+        assert!(mock
+            .receipts
+            .iter()
+            .all(|hash| *hash == keccak256(&mock.plain[0])));
+    }
+}
+
+#[test]
+fn block_receipts_match_member_hashes_across_missing_and_unrelated_blocks() {
+    for (mode, case) in [("plain", Case::Normal), ("sedna", Case::RevertFirst)] {
+        let (mock, stats) = run(
+            &[
+                "--mode",
+                mode,
+                "--seed",
+                "1,2",
+                "--count",
+                "2",
+                "--block-receipts",
+            ],
+            case,
+        );
+        assert_eq!(mock.block_reads, 5);
+        let reverted = usize::from(case == Case::RevertFirst);
+        assert_eq!(stats["txs_reverted"], reverted);
+        assert_eq!(stats["txs_executed"], 2 - reverted);
+        mock.assert_receipts(&mock.transactions());
     }
 }

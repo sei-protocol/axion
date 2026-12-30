@@ -93,6 +93,9 @@ pub struct Chain {
     pub published: Arc<Published>,
     /// The senders of transactions this node admitted, for decoding roads.
     pub senders: Arc<Senders>,
+    /// Successful signature checks for locally admitted bundles only.
+    #[cfg(feature = "sedna")]
+    pub sedna_ingress: Arc<axion_sedna::IngressCache>,
     /// Writes chapter 04 state-sync snapshots, with `--state-sync-dir`.
     pub state_sync: Option<state_sync::Producer>,
     /// Hashes a road while the next one executes.

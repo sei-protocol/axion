@@ -15,7 +15,7 @@ fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
 #[cfg(feature = "sedna")]
 fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
     use axion_rpc::Chain as _;
-    use axion_sedna::{build_bundles, fee_address, SendParams, Variant};
+    use axion_sedna::{build_bundles, SendParams, Variant};
 
     let v = Validators::new(3);
     let mut chain = chain();
@@ -26,15 +26,16 @@ fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
     // A contested lane gives Sedna one quarter of its gas budget.
     cfg.limits.gas_wanted = 4 * lane_quota;
     cfg.limits.gas_estimated = 4 * lane_quota;
+    cfg.mempool = 2;
     let node = axion_validator::node::Node::open(cfg).unwrap();
     chain.validator = Some(node.clone());
 
     let lanes: Vec<_> = v.seeds.iter().map(axion_p2p::ed25519::public).collect();
-    let params = SendParams {
+    let mut params = SendParams {
         variant: Variant::Mds,
         nonce: 1,
         expiry: chain.next + 1,
-        fee_per_byte: 1_000_000_000_000_000,
+        fee_per_byte: 0,
         gas_limit: 63_000,
         bounty: 0,
         symbol_len: 64,
@@ -48,21 +49,68 @@ fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
     let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
     let (id, bundles) = build_bundles(&signer, &params, &tx).unwrap();
     let raw = bundles[0].encode();
-    let payer = fee_address(chain.network.evm.chain_id, &id);
-    let fee = U256::from(params.fee_per_byte) * U256::from(raw.len());
-    chain.state = FlatState::with_account(chain.next - 1, payer, fee, 0, vec![], []).unwrap();
-
     // The full 63k limit must pass before reserving the 21k share.
     chain.network.gas_limit = params.gas_limit - 1;
     let rpc = Rpc::new(chain);
     let error = Chain::submit_sedna(&rpc, raw.clone()).unwrap_err();
-    assert_eq!(error, "Sedna gas reservation exceeds transaction limit");
+    assert_eq!(error, "Sedna gas reservation exceeds road limit");
     assert_eq!(node.mempool_counts(), (0, 0));
     rpc.chain_mut().network.gas_limit = 96_000;
-    let result = Chain::submit_sedna(&rpc, raw);
+    // No sponsor, gas quote or deposit lookup can gate dissemination.
+    // The inner transaction still faces the normal fee checks at execution.
+    rpc.chain().published.set_base_fee(U256::MAX);
+    let result = Chain::submit_sedna(&rpc, raw.clone());
     if fits {
         assert_eq!(result, Ok(id));
         assert_eq!(node.mempool_counts(), (1, 1));
+        let cache = Arc::clone(&rpc.chain().sedna_ingress);
+        let mut acc = axion_sedna::Accumulator::new().with_ingress_cache(cache);
+        let wire: Vec<_> = bundles.iter().map(|b| b.encode()).collect();
+        let refs: Vec<_> = lanes
+            .iter()
+            .copied()
+            .zip(wire.iter().map(Vec::as_slice))
+            .collect();
+        let out = acc.ingest_road(1, &refs);
+        assert_eq!(out.reused_checks, 1);
+        assert_eq!(out.decoded[0].payload, tx);
+
+        // Only one slot remains. Admission commits in request order, even
+        // when an invalid signature or an exact retry precedes valid wires.
+        params.nonce += 1;
+        let (second_id, second) = build_bundles(&signer, &params, &tx).unwrap();
+        let mut forged = second[0].clone();
+        forged.bundle_sig[0] ^= 1;
+        params.nonce += 1;
+        let (_, third) = build_bundles(&signer, &params, &tx).unwrap();
+        let answers = Chain::submit_sedna_batch(
+            &rpc,
+            vec![
+                Ok(raw.clone()),
+                Ok(forged.encode()),
+                Ok(second[1].encode()),
+                Ok(second[0].encode()),
+                Ok(third[0].encode()),
+                Ok(second[0].encode()),
+                Ok(vec![]),
+                Err("bad hex".into()),
+            ],
+        );
+        assert_eq!(answers.len(), 8);
+        assert_eq!(answers[0], Ok(id));
+        assert!(answers[1]
+            .as_ref()
+            .unwrap_err()
+            .contains("invalid bundle signature"));
+        assert!(answers[2].as_ref().unwrap_err().contains("bundle rejected"));
+        assert_eq!(answers[3], Ok(second_id));
+        assert_eq!(answers[4], Err("mempool refused bundle: Full".into()));
+        assert_eq!(answers[5], Ok(second_id));
+        assert!(answers[6].as_ref().unwrap_err().contains("invalid bundle"));
+        assert_eq!(answers[7], Err("bad hex".into()));
+        assert_eq!(node.mempool_counts(), (2, 2));
+        rpc.chain_mut().next = params.expiry + 1;
+        assert!(Chain::submit_sedna(&rpc, raw).is_err());
     } else {
         assert_eq!(result.unwrap_err(), "mempool refused bundle: TooLarge");
         assert_eq!(node.mempool_counts(), (0, 0));
@@ -341,7 +389,7 @@ async fn check_decoded_roads(idle: bool, score: bool) {
         follower,
         chain.network.clone(),
         #[cfg(feature = "sedna")]
-        axion_sedna::Accumulator::new(axion_sedna::MIN_FEE_PER_BYTE),
+        axion_sedna::Accumulator::new(),
         #[cfg(feature = "sedna")]
         axion_rpc::Rpc::new(crate::tests::chain()),
         #[cfg(feature = "sedna")]

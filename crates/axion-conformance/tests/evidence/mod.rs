@@ -31,14 +31,14 @@ pub fn check(case: &Value) -> Result<(), String> {
         other => return Err(format!("unknown evidence computes {other:?}")),
     };
     let mut want = &case["output"];
-    // The pinned Chapter 03 input is still valid. Only its Sedna v3
-    // fingerprint predates proportional gas. Compare against v4 instead.
+    // Keep the pinned Chapter 03 inputs. Only the exact retired Sedna
+    // fingerprints need the execution-only V5 activation marker.
     let fixtures;
     if case["computes"] == "genesis_hash" && !i["sedna_height"].is_null() {
-        fixtures = serde_json::from_str::<Value>(include_str!("../sedna/v4.json")).unwrap();
+        fixtures = serde_json::from_str::<Value>(include_str!("../sedna/v5.json")).unwrap();
         let genesis = &fixtures["genesis"];
-        if case["name"] == genesis["name"] && *want == genesis["v3"] {
-            want = &genesis["v4"];
+        if case["name"] == genesis["name"] && (*want == genesis["v3"] || *want == genesis["v4"]) {
+            want = &genesis["v5"];
         }
     }
     // The binding digest is under the record's second signature.

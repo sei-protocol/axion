@@ -594,6 +594,8 @@ fn open_chain(
         routes: Arc::new(routes),
         published: Published::new(),
         senders: Arc::default(),
+        #[cfg(feature = "sedna")]
+        sedna_ingress: Arc::default(),
         state_sync: None,
         sealer: sealer()?,
         recovering: SenderRecovery::new(recoverer.clone()),

@@ -50,8 +50,8 @@ use crate::encoding::{
 };
 use crate::filters::{held, not_held, numeric_bound};
 use crate::{
-    receipts_body, served, Absent, Block, Chain, Head, Lookup, Method, Owner, Rpc, RpcResult, Slot,
-    GAS_PRICE, MAX_PERCENTILES, MAX_RAW_TX, REDIAL, SNAPSHOT_ROWS, UNLOCKED_RUNS,
+    receipts_body, served, Absent, Block, BlockRef, Chain, Head, Lookup, Method, Owner, Rpc,
+    RpcResult, Slot, GAS_PRICE, MAX_PERCENTILES, MAX_RAW_TX, REDIAL, SNAPSHOT_ROWS, UNLOCKED_RUNS,
 };
 
 /// Sends `raw` on if it decodes, passing back the server's answer and errors.
@@ -294,6 +294,59 @@ fn account(chain: &dyn Chain, address: Address) -> Result<Option<AccountInfo>, S
 
 fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> {
     Ok(account(chain, address)?.map_or(U256::ZERO, |info| info.balance))
+}
+
+/// Bound both count and decoded bytes before submitting any bundle.
+/// Malformed hex and oversized individual wires are positional refusals.
+#[cfg(feature = "sedna")]
+struct SednaWires(Vec<Result<Vec<u8>, String>>);
+
+#[cfg(feature = "sedna")]
+impl<'de> serde::Deserialize<'de> for SednaWires {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, SeqAccess, Visitor};
+        // Borrow ordinary hex directly. JSON escapes require owned, unescaped
+        // text so the same byte limits and per-item errors apply to both.
+        #[derive(serde::Deserialize)]
+        #[serde(transparent)]
+        struct Wire<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+        struct Wires;
+        impl<'de> Visitor<'de> for Wires {
+            type Value = SednaWires;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("1 to 64 Sedna bundles with at most 1 MiB of wire data")
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let mut wires = Vec::new();
+                let mut remaining = 1 << 20;
+                while let Some(Wire(encoded)) = seq.next_element::<Wire<'_>>()? {
+                    if wires.len() == 64 {
+                        return Err(S::Error::invalid_length(65, &self));
+                    }
+                    let digits = encoded.strip_prefix("0x").unwrap_or(&encoded);
+                    let size = digits.len().div_ceil(2);
+                    if size > remaining {
+                        return Err(S::Error::custom("Sedna batch exceeds 1 MiB"));
+                    }
+                    remaining -= size;
+                    wires.push(if size > MAX_RAW_TX {
+                        Err(format!(
+                            "oversized data: bundle size {size}, limit {MAX_RAW_TX}"
+                        ))
+                    } else {
+                        hex::decode(digits).map_err(|e| format!("invalid bundle hex: {e}"))
+                    });
+                }
+                if wires.is_empty() {
+                    return Err(S::Error::invalid_length(0, &self));
+                }
+                Ok(SednaWires(wires))
+            }
+        }
+        deserializer.deserialize_seq(Wires)
+    }
 }
 
 pub(crate) fn register<C: Chain>(
@@ -555,6 +608,30 @@ pub(crate) fn register<C: Chain>(
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
         send_transaction(&rpc, &params).await
+    })?;
+    #[cfg(feature = "sedna")]
+    module.register_async_method("sedna_sendBundles", |params, rpc, _| async move {
+        // Share the single-wire concurrency limit. Hold the permit on the
+        // blocking worker even if the caller disconnects during verification.
+        let permit = Arc::clone(&rpc.sedna_verifiers)
+            .try_acquire_owned()
+            .map_err(|_| failed("Sedna verification busy"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let SednaWires(wires) = params.one()?;
+            let replies = C::submit_sedna_batch(&rpc, wires);
+            Ok::<_, ErrorObjectOwned>(
+                replies
+                    .into_iter()
+                    .map(|reply| match reply {
+                        Ok(id) => (Some(data(&id)), None),
+                        Err(message) => (None, Some(message)),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))?
     })?;
     #[cfg(feature = "sedna")]
     module.register_async_method("sedna_sendBundle", |params, rpc, _| async move {
@@ -920,9 +997,9 @@ fn held_later<'a>(
 }
 
 /// What `lookup` finds on the chain as `answer` puts it, or null, on a
-/// thread that may block. A block held is answered with in place, and a
-/// stored one is read and answered with once the chain is released.
-async fn found<C: Chain, T: Send + 'static>(
+/// thread that may block. Only borrowed blocks need the read guard
+/// during encoding. Shared and stored blocks can be answered off-lock.
+pub(super) async fn found<C: Chain, T: Send + 'static>(
     rpc: Arc<Rpc<C>>,
     lookup: impl for<'a> FnOnce(&'a C) -> Result<Option<Lookup<'a, T>>, ErrorObjectOwned>
         + Send
@@ -931,15 +1008,17 @@ async fn found<C: Chain, T: Send + 'static>(
 ) -> RpcResult {
     let found = move || {
         let chain = rpc.chain();
-        let read = match lookup(&chain)? {
+        let block = match lookup(&chain)? {
             None => return Ok(Value::Null),
-            Some(Lookup::Held(block, with)) => return Ok(answer(&block, with)),
-            Some(Lookup::Stored(read)) => read,
+            Some(Lookup::Held(BlockRef::Borrowed(block), with)) => return Ok(answer(block, with)),
+            Some(lookup) => lookup.shared(),
         };
         drop(chain);
-        Ok(read()
-            .map_err(history_failed)?
-            .map_or(Value::Null, |(block, with)| answer(&block, with)))
+        let held = match block {
+            Ok(held) => Some(held),
+            Err(read) => read().map_err(history_failed)?,
+        };
+        Ok(held.map_or(Value::Null, |(block, with)| answer(&block, with)))
     };
     tokio::task::spawn_blocking(found)
         .await

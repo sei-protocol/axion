@@ -44,6 +44,13 @@ pub fn inv(a: u8) -> u8 {
     t.exp[255 - usize::from(t.log[usize::from(a)])]
 }
 
+// A row uses the same factor for every byte. Build just its 256 products
+// on first use so the inner loop needs one lookup, including for zero.
+fn multiples(factor: u8) -> &'static [u8; 256] {
+    static ROWS: [OnceLock<[u8; 256]>; 256] = [const { OnceLock::new() }; 256];
+    ROWS[usize::from(factor)].get_or_init(|| std::array::from_fn(|i| mul(factor, i as u8)))
+}
+
 /// `dst[i] ^= mul(factor, src[i])`.
 pub fn add_scaled_row(dst: &mut [u8], src: &[u8], factor: u8) {
     debug_assert_eq!(dst.len(), src.len());
@@ -56,12 +63,9 @@ pub fn add_scaled_row(dst: &mut [u8], src: &[u8], factor: u8) {
         }
         return;
     }
-    let t = tables();
-    let lf = usize::from(t.log[usize::from(factor)]);
+    let products = multiples(factor);
     for (d, &s) in dst.iter_mut().zip(src) {
-        if s != 0 {
-            *d ^= t.exp[lf + usize::from(t.log[usize::from(s)])];
-        }
+        *d ^= products[usize::from(s)];
     }
 }
 
@@ -74,13 +78,47 @@ pub fn scale_row(dst: &mut [u8], factor: u8) {
         dst.fill(0);
         return;
     }
-    let t = tables();
-    let lf = usize::from(t.log[usize::from(factor)]);
+    let products = multiples(factor);
     for d in dst.iter_mut() {
-        if *d != 0 {
-            *d = t.exp[lf + usize::from(t.log[usize::from(*d)])];
+        *d = products[usize::from(*d)];
+    }
+}
+
+/// Interpolate the monomial coefficients of a polynomial from distinct
+/// GF(256) evaluation points. Each byte column is a separate polynomial.
+/// The caller checks all indices and lengths before selecting these rows.
+pub(crate) fn interpolate(points: &[(u32, &[u8])], width: usize) -> Vec<u8> {
+    let k = points.len();
+    debug_assert!((1..=255).contains(&k));
+    let mut rows = Vec::with_capacity(k * width);
+    for &(_, row) in points {
+        rows.extend_from_slice(row);
+    }
+
+    // Newton divided differences. Descending row order keeps the previous
+    // difference available until its final use. Subtraction is XOR here.
+    for order in 1..k {
+        for i in (order..k).rev() {
+            let divisor = (points[i].0 ^ points[i - order].0) as u8;
+            let products = multiples(inv(divisor));
+            let (left, right) = rows.split_at_mut(i * width);
+            let previous = &left[left.len() - width..];
+            for (d, &s) in right[..width].iter_mut().zip(previous) {
+                *d = products[usize::from(*d ^ s)];
+            }
         }
     }
+
+    // Expand the Newton form in place, from the highest degree down.
+    // At step i the suffix becomes a_i + (x + x_i) times the old suffix.
+    for i in (0..k - 1).rev() {
+        let x = points[i].0 as u8;
+        for j in i..k - 1 {
+            let (left, right) = rows.split_at_mut((j + 1) * width);
+            add_scaled_row(&mut left[j * width..], &right[..width], x);
+        }
+    }
+    rows
 }
 
 /// Solves `A * X = B` over GF(256) where `A` has `m >= k` rows and `k` columns,
@@ -158,6 +196,19 @@ pub fn solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_rows_match_field_products_for_all_bytes() {
+        let src: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for factor in 0..=u8::MAX {
+            let mut scaled = src;
+            scale_row(&mut scaled, factor);
+            assert_eq!(scaled, src.map(|x| mul(factor, x)));
+            let mut sum = [0x5a; 256];
+            add_scaled_row(&mut sum, &src, factor);
+            assert_eq!(sum, scaled.map(|x| 0x5a ^ x));
+        }
+    }
 
     #[test]
     fn field_inverses_cover_all_nonzero_elements() {

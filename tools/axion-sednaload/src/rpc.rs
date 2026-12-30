@@ -1,7 +1,8 @@
-//! RPC observations shared by plain payloads, coded payloads and funding transfers.
+//! RPC observations shared by plain and coded payloads.
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use alloy_primitives::{keccak256, Address, B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use axion_sednaload::client::{receipt_status_pooled, send_plain_tx_pooled};
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::core::traits::ToRpcParams;
@@ -53,13 +54,12 @@ pub async fn balance(rpc: &HttpClient, account: Address) -> Result<U256, String>
     .await
 }
 
-pub async fn send(rpc: &HttpClient, raw: &[u8]) -> Result<B256, String> {
-    let hash = keccak256(raw);
+pub async fn send(rpc: &HttpClient, raw: &[u8], hash: B256) -> Result<(), String> {
     let ack = send_plain_tx_pooled(rpc, raw).await?;
     if ack.parse::<B256>() != Ok(hash) {
         return Err("eth_sendRawTransaction returned a different hash".into());
     }
-    Ok(hash)
+    Ok(())
 }
 
 /// Poll the whole batch concurrently. A null result is pending, never a success.
@@ -72,7 +72,104 @@ pub struct Receipts {
     pub failure: Option<String>,
 }
 
-pub async fn receipts(rpc: &HttpClient, hashes: Vec<B256>, limit: Duration) -> Receipts {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockReceipt {
+    transaction_hash: String,
+    block_number: String,
+    status: String,
+}
+
+/// Validate the complete block before crediting any requested transaction.
+fn statuses(height: &str, rows: Vec<BlockReceipt>) -> Result<HashMap<B256, bool>, String> {
+    let mut results = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if row.block_number != height || !row.transaction_hash.starts_with("0x") {
+            return Err("invalid block receipt identity".into());
+        }
+        let hash = row
+            .transaction_hash
+            .parse::<B256>()
+            .map_err(|_| "invalid receipt hash")?;
+        let success = match row.status.as_str() {
+            "0x1" => true,
+            "0x0" => false,
+            _ => return Err("invalid block receipt status".into()),
+        };
+        if results.insert(hash, success).is_some() {
+            return Err("duplicate transaction in block receipts".into());
+        }
+    }
+    Ok(results)
+}
+
+/// Start at the successor of a head observed before the first send. A
+/// missing block is still pending. Never skip forward to the latest block.
+async fn scan_blocks(
+    rpc: &HttpClient,
+    hashes: Vec<B256>,
+    limit: Duration,
+    mut head: u64,
+) -> Receipts {
+    let mut out = Receipts::default();
+    let count = hashes.len();
+    let mut pending: HashSet<_> = hashes.into_iter().collect();
+    if pending.len() != count {
+        out.errors = count;
+        out.failure = Some("duplicate requested receipt hash".into());
+        return out;
+    }
+    let scan = async {
+        while !pending.is_empty() {
+            let next = head.checked_add(1).ok_or("receipt height overflow")?;
+            let height = format!("{next:#x}");
+            let rows: Option<Vec<BlockReceipt>> = rpc
+                .request("eth_getBlockReceipts", [&height])
+                .await
+                .map_err(|e| format!("eth_getBlockReceipts failed ({e})"))?;
+            let Some(rows) = rows else {
+                sleep(POLL).await;
+                continue;
+            };
+            for (hash, success) in statuses(&height, rows)? {
+                if pending.remove(&hash) {
+                    if success {
+                        out.succeeded += 1;
+                    } else {
+                        out.reverted += 1;
+                        out.failure
+                            .get_or_insert_with(|| format!("{hash:#x} reverted"));
+                    }
+                }
+            }
+            head = next;
+        }
+        Ok::<_, String>(())
+    };
+    match timeout(limit, scan).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            out.errors = pending.len();
+            out.failure.get_or_insert(err);
+        }
+        Err(_) => {
+            out.timed_out = pending.len();
+            out.failure
+                .get_or_insert_with(|| format!("receipt timeout after block {head}"));
+        }
+    }
+    out
+}
+
+pub async fn receipts(
+    rpc: &HttpClient,
+    hashes: Vec<B256>,
+    limit: Duration,
+    receipt_head: Option<u64>,
+) -> Receipts {
+    if let Some(head) = receipt_head {
+        return scan_blocks(rpc, hashes, limit, head).await;
+    }
     let mut tasks = JoinSet::new();
     for hash in hashes {
         let rpc = rpc.clone();
@@ -116,4 +213,23 @@ pub async fn receipts(rpc: &HttpClient, hashes: Vec<B256>, limit: Duration) -> R
         out.failure.get_or_insert(reason);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn block_receipts_reject_conflicts_and_malformed_rows() {
+        let row = |status: &str| BlockReceipt {
+            transaction_hash: format!("{:#x}", B256::ZERO),
+            block_number: "0xc".into(),
+            status: status.into(),
+        };
+        assert!(statuses("0xc", vec![row("0x1"), row("0x0")]).is_err());
+        assert!(statuses("0xc", vec![row("1")]).is_err());
+        assert!(statuses("0xd", vec![row("0x1")]).is_err());
+        let mut bad = row("0x1");
+        bad.transaction_hash = "0x00".into();
+        assert!(statuses("0xc", vec![bad]).is_err());
+    }
 }

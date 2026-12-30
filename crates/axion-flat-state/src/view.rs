@@ -67,27 +67,73 @@ impl Pending {
 
     /// What applying these changes adds to the lattice, computed once.
     pub fn delta(&self) -> &LtHash {
-        self.delta.get_or_init(|| {
-            let add = |mut delta: LtHash, (key, old, new): &RowChange| {
+        self.delta.get_or_init(|| row_delta(&self.changes))
+    }
+
+    /// The delta without changes to physical keys starting with `prefix`,
+    /// or `None` if no changes match. Call before [`Self::delta`] to compute
+    /// both deltas while hashing each changed value only once.
+    pub fn delta_without_prefix(&self, prefix: &[u8]) -> Option<LtHash> {
+        let start = self
+            .changes
+            .partition_point(|(key, _, _)| key.as_slice() < prefix);
+        let (before, rest) = self.changes.split_at(start);
+        if !rest.first()?.0.starts_with(prefix) {
+            return None;
+        }
+        let (matching, after) =
+            rest.split_at(rest.partition_point(|(key, _, _)| key.starts_with(prefix)));
+
+        // If another caller already populated the full delta, undo a small
+        // matching range rather than rehashing a much larger remainder.
+        if let Some(full) = self
+            .delta
+            .get()
+            .filter(|_| matching.len() < before.len() + after.len())
+        {
+            let mut kept = full.clone();
+            for (key, old, new) in matching {
                 let old = old.as_ref().map(|(_, value)| value.as_slice());
                 let new = new.as_ref().map(|(_, value)| value.as_slice());
                 if old != new {
-                    delta.update(key, old, new);
+                    kept.update(key, new, old);
                 }
-                delta
-            };
-            if self.changes.len() < PARALLEL_WRITES {
-                self.changes.iter().fold(LtHash::new(), add)
-            } else {
-                self.changes.par_iter().fold(LtHash::new, add).reduce(
-                    LtHash::new,
-                    |mut left, right| {
-                        left.merge(&right);
-                        left
-                    },
-                )
             }
-        })
+            return Some(kept);
+        }
+
+        let mut kept = row_delta(before);
+        if !after.is_empty() {
+            kept.merge(&row_delta(after));
+        }
+        self.delta.get_or_init(|| {
+            let mut full = row_delta(matching);
+            full.merge(&kept);
+            full
+        });
+        Some(kept)
+    }
+}
+
+fn row_delta(changes: &[RowChange]) -> LtHash {
+    let add = |mut delta: LtHash, (key, old, new): &RowChange| {
+        let old = old.as_ref().map(|(_, value)| value.as_slice());
+        let new = new.as_ref().map(|(_, value)| value.as_slice());
+        if old != new {
+            delta.update(key, old, new);
+        }
+        delta
+    };
+    if changes.len() < PARALLEL_WRITES {
+        changes.iter().fold(LtHash::new(), add)
+    } else {
+        changes
+            .par_iter()
+            .fold(LtHash::new, add)
+            .reduce(LtHash::new, |mut left, right| {
+                left.merge(&right);
+                left
+            })
     }
 }
 

@@ -83,7 +83,7 @@ fn compare_naive_mds_rateless() {
                         variant: Variant::Mds,
                         nonce,
                         expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
-                        fee_per_byte: 1,
+                        fee_per_byte: 0,
                         gas_limit: 21_000,
                         bounty: 0,
                         symbol_len: mds.share_bytes as u16,
@@ -104,7 +104,7 @@ fn compare_naive_mds_rateless() {
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
                 // Measure the full batch independent of per-road scheduling.
-                let mut acc = Accumulator::with_decode_budget(0, u64::MAX);
+                let mut acc = Accumulator::with_decode_budget(u64::MAX);
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();
@@ -140,7 +140,7 @@ fn compare_naive_mds_rateless() {
                         variant: Variant::Rateless,
                         nonce,
                         expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
-                        fee_per_byte: 1,
+                        fee_per_byte: 0,
                         gas_limit: 21_000,
                         bounty: 0,
                         symbol_len: rtl.symbol_len as u16,
@@ -161,7 +161,7 @@ fn compare_naive_mds_rateless() {
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
                 // Measure the full batch independent of per-road scheduling.
-                let mut acc = Accumulator::with_decode_budget(0, u64::MAX);
+                let mut acc = Accumulator::with_decode_budget(u64::MAX);
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();
@@ -202,7 +202,7 @@ fn bench_poa_verify_cost() {
         variant: Variant::Rateless,
         nonce: 1,
         expiry: 100,
-        fee_per_byte: 1,
+        fee_per_byte: 0,
         gas_limit: 21_000,
         bounty: 0,
         symbol_len: 128,
@@ -242,4 +242,91 @@ fn bench_poa_verify_cost() {
         dt_par.as_secs_f64() * 1e6 / n_bundles as f64,
         n_bundles as f64 / dt_par.as_secs_f64(),
     );
+}
+
+/// Isolate accumulator work on one road. The payloads have the sizes of
+/// unbatched PQ transfers. No RPC or EVM execution.
+#[test]
+#[ignore = "five-lane rateless A/B; run in release mode"]
+fn compare_five_lane_plans() {
+    use axion_sedna::{plan_rateless_compact, plan_rateless_with_gas, SenderRatchet};
+
+    const COUNT: usize = 300;
+    let sk = SigningKey::from_bytes(&[7; 32]);
+    let committee: Vec<LaneKey> = (0..5).map(|i| [i; 32]).collect();
+    // Representative 44/65 sizes with empty calldata, then with the
+    // loader's default 1024 bytes. RLP length also depends on fees and nonce.
+    for (len, gas) in [
+        (2493, 200_000),
+        (3382, 250_000),
+        (3519, 200_000),
+        (4408, 250_000),
+    ] {
+        let payload: Vec<_> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        let grid = &[64, 128, 256, 512, 1024];
+        let old = plan_rateless_with_gas(5, 1, 1e-4, 0.0, 0.05, len, gas, grid).unwrap();
+        let compact = plan_rateless_compact(5, 1, 1e-4, 0.0, 0.05, len, gas, grid).unwrap();
+        for (name, plan) in [("grid", old), ("compact", compact)] {
+            // Distinct expiries isolate CPU work. A shared expiry exercises the
+            // actual accumulator quota with all lane blocks in the same road.
+            for shared in [false, true] {
+                let mut sender = SenderRatchet::new(&committee, [1; 32]);
+                let mut wire = Vec::with_capacity(COUNT * plan.lanes);
+                for nonce in 0..COUNT as u64 {
+                    let lanes = sender.sample_lanes(plan.lanes);
+                    let params = SendParams {
+                        variant: Variant::Rateless,
+                        nonce,
+                        expiry: if shared { 100 } else { 100 + nonce },
+                        fee_per_byte: 0,
+                        gas_limit: gas,
+                        bounty: 0,
+                        symbol_len: plan.symbol_len as u16,
+                        decode_threshold: plan.decode_threshold as u16,
+                        symbols_per_lane: plan.symbols_per_lane,
+                        lanes: &lanes,
+                        sigma: [(nonce & 255) as u8; 32],
+                    };
+                    let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+                    wire.extend(bundles.into_iter().map(|b| (b.lane, b.encode())));
+                }
+                wire.sort_by_key(|(lane, _)| *lane);
+                let refs: Vec<_> = wire
+                    .iter()
+                    .map(|(lane, raw)| (*lane, raw.as_slice()))
+                    .collect();
+                let mut samples = Vec::new();
+                let mut counts = None;
+                for _ in 0..7 {
+                    let mut acc = Accumulator::default();
+                    let start = Instant::now();
+                    let mut out = acc.ingest_road(1, &refs);
+                    // The largest grid plan can exhaust the per-road work
+                    // budget even without capacity drops. Time the deferred
+                    // solves too, and report how many finished on road one.
+                    let first = out.decoded.len();
+                    if acc.has_deferred() {
+                        out.decoded.extend(acc.ingest_road(2, &[]).decoded);
+                    }
+                    samples.push(start.elapsed());
+                    assert!(!acc.has_deferred());
+                    assert_eq!(out.verified_bundles, refs.len());
+                    assert!(out.decoded.iter().all(|tx| tx.payload == payload));
+                    let observed = (first, out.decoded.len(), out.dropped_capacity);
+                    assert_eq!(*counts.get_or_insert(observed), observed);
+                    if plan == compact {
+                        assert_eq!(observed, (COUNT, COUNT, 0));
+                    } else if !shared {
+                        assert_eq!(observed, (first, COUNT, 0));
+                    }
+                }
+                samples.sort_unstable();
+                let (first, decoded, drops) = counts.unwrap();
+                println!(
+                    "{len}B {name} shared_expiry={shared} bytes={} first_road={first} decoded={decoded}/{COUNT} capacity_drops={drops} median={:?}",
+                    plan.total_bytes, samples[samples.len()/2]
+                );
+            }
+        }
+    }
 }

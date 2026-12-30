@@ -215,24 +215,22 @@ impl Accumulator {
 
     /// An indexed row missing from the applied state is a fatal storage error.
     pub fn restore(
-        min_fee_per_byte: u64,
         next: u64,
         read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, String>,
     ) -> Result<Self, String> {
-        Self::restore_with_capacity(min_fee_per_byte, next, Capacity::INITIAL, read)
+        Self::restore_with_capacity(next, Capacity::INITIAL, read)
     }
 
     // Rebuild byte usage from authenticated entries. Never truncate a
     // checkpoint to fit, which would change the next road's execution.
     fn restore_with_capacity(
-        min_fee_per_byte: u64,
         next: u64,
         capacity: Capacity,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, String>,
     ) -> Result<Self, String> {
         let mut acc = Self {
             capacity,
-            ..Self::new(min_fee_per_byte)
+            ..Self::new()
         };
         for expiry in next..=next.saturating_add(MAX_EXPIRY_WINDOW - 1) {
             let mut page = 0;
@@ -294,7 +292,7 @@ mod tests {
             variant: Variant::Mds,
             nonce,
             expiry,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty,
             symbol_len: 128,
@@ -311,8 +309,8 @@ mod tests {
     const ROW_BYTES: usize = 128 + 4 + 32;
 
     #[test]
-    fn preflight_binds_the_id_and_only_verified_inclusions_spend_the_deposit() {
-        use crate::{Bundle, FeeQuote};
+    fn preflight_binds_the_id_and_only_verified_rows_reach_the_checkpoint() {
+        use crate::Bundle;
 
         let (_, a) = pair(1, 8);
         let mut bad = Bundle::decode(&a[0]).unwrap();
@@ -321,41 +319,25 @@ mod tests {
         bad.tx_id[0] ^= 1;
         let wrong_id = bad.encode();
         let mut acc = Accumulator::default();
-        let mut quoted = 0;
-        let out = acc
-            .ingest_paid_road(
-                1,
-                &[
-                    ([0; 32], &wrong_id),
-                    ([0; 32], &invalid),
-                    ([1; 32], &a[0]),
-                    ([0; 32], &a[0]),
-                    ([0; 32], &a[0]),
-                ],
-                u64::MAX,
-                |_| {
-                    quoted += 1;
-                    Ok(Some(FeeQuote {
-                        payer: [9; 20],
-                        amount: 7,
-                        balance: 7,
-                    }))
-                },
-            )
-            .unwrap();
-        assert_eq!(quoted, 2); // One valid and one invalid signature, each checked once.
-        assert_eq!(out.fees, BTreeMap::from([([9; 20], 7)]));
-        assert_eq!(out.verified_bundles, 1);
-        assert_eq!(out.dropped_invalid, 4);
+        let out = acc.ingest_road(
+            1,
+            &[
+                ([0; 32], &wrong_id),
+                ([0; 32], &invalid),
+                ([1; 32], &a[0]),
+                ([0; 32], &a[0]),
+                ([0; 32], &a[0]),
+            ],
+        );
+        assert_eq!(out.verified_bundles, 2);
+        assert_eq!(out.dropped_invalid, 3);
         assert_eq!(acc.pending_count(), 1);
-
-        // A storage failure aborts before changing even the unsaved writes.
-        assert!(acc
-            .ingest_paid_road(2, &[([1; 32], &a[1])], u64::MAX, |_| Err(
-                "read failed".into()
-            ))
-            .is_err());
-        assert_eq!(acc.take_changes().len(), 3);
+        let mut clean = Accumulator::default();
+        clean.ingest_road(1, &[([0; 32], &a[0])]);
+        assert_eq!(acc.take_changes(), clean.take_changes());
+        assert_eq!(acc.ingest_road(2, &[([1; 32], &a[1])]).decoded.len(), 1);
+        assert_eq!(clean.ingest_road(2, &[([1; 32], &a[1])]).decoded.len(), 1);
+        assert_eq!(acc.take_changes(), clean.take_changes());
     }
 
     #[test]
@@ -381,7 +363,7 @@ mod tests {
                 .extend(closed);
             rows.insert(entry_key(&closed), vec![0]);
         }
-        let mut acc = Accumulator::restore(0, 2, |k| Ok(rows.get(k).cloned())).unwrap();
+        let mut acc = Accumulator::restore(2, |k| Ok(rows.get(k).cloned())).unwrap();
         let out = acc.ingest_road(2, &[([0; 32], &b[0]), ([0; 32], &c[0]), ([1; 32], &a[1])]);
         assert_eq!(out.dropped_capacity, 1);
         assert_eq!(out.decoded[0].tx_id, id);
@@ -401,7 +383,7 @@ mod tests {
             .unwrap()
             .extend([255; 32]);
         rows.insert(entry_key(&[255; 32]), vec![0]);
-        assert!(Accumulator::restore(0, 2, |k| Ok(rows.get(k).cloned()))
+        assert!(Accumulator::restore(2, |k| Ok(rows.get(k).cloned()))
             .is_err_and(|e| e.contains("per-expiry")));
     }
 
@@ -467,7 +449,7 @@ mod tests {
             max_ids: 2,
             free_symbol_bytes: 2 * ROW_BYTES,
         };
-        let mut live = Accumulator::with_decode_budget(0, 1);
+        let mut live = Accumulator::with_decode_budget(1);
         live.capacity = limits;
         live.ingest_road(1, &initial);
         let mut saved: BTreeMap<_, _> = live
@@ -476,8 +458,7 @@ mod tests {
             .map(|c| (c.key, c.value.unwrap()))
             .collect();
         let mut restored =
-            Accumulator::restore_with_capacity(0, 2, limits, |k| Ok(saved.get(k).cloned()))
-                .unwrap();
+            Accumulator::restore_with_capacity(2, limits, |k| Ok(saved.get(k).cloned())).unwrap();
         restored.decode_ops_budget = 1;
         let result = live.ingest_road(2, &finish);
         assert_eq!(result, restored.ingest_road(2, &finish));
@@ -500,8 +481,7 @@ mod tests {
             }
         }
         let mut again =
-            Accumulator::restore_with_capacity(0, 3, limits, |k| Ok(saved.get(k).cloned()))
-                .unwrap();
+            Accumulator::restore_with_capacity(3, limits, |k| Ok(saved.get(k).cloned())).unwrap();
         assert_eq!(again.capacity.free_symbol_bytes, ROW_BYTES);
         let retry = again.ingest_road(3, &finish[1..]);
         assert_eq!(retry, live.ingest_road(3, &finish[1..]));
@@ -518,7 +498,7 @@ mod tests {
             variant: Variant::Rateless,
             nonce: 77,
             expiry: 100,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             symbol_len: 128,
@@ -568,7 +548,7 @@ mod tests {
         let (_, b) = pair(2, 10);
         let (_, c) = pair(3, 10);
         let (_, d) = pair(4, 10);
-        let mut live = Accumulator::with_decode_budget(0, 1);
+        let mut live = Accumulator::with_decode_budget(1);
         live.ingest_road(
             1,
             &[
@@ -589,7 +569,6 @@ mod tests {
             .collect();
         let restore = |max_ids, free_symbol_bytes| {
             Accumulator::restore_with_capacity(
-                0,
                 2,
                 Capacity {
                     max_ids,
@@ -632,7 +611,7 @@ mod tests {
             .into_iter()
             .map(|row| (row.key, row.value.unwrap()))
             .collect();
-        let mut acc = Accumulator::restore(0, 2, |k| Ok(saved.get(k).cloned())).unwrap();
+        let mut acc = Accumulator::restore(2, |k| Ok(saved.get(k).cloned())).unwrap();
         assert!(acc.ingest_road_with_gas(2, &[], 20_999).decoded.is_empty());
         let next = acc.ingest_road_with_gas(3, &[([0; 32], &b[0]), ([1; 32], &b[1])], 21_000);
         assert_eq!(next.decoded.len(), 1);
@@ -647,7 +626,7 @@ mod tests {
         let mut items = [pair(1, 10), pair(2, 10), pair(3, 10)];
         items.sort_by_key(|p| p.0);
         let [(low, a), (mid, b), (high, c)] = items;
-        let mut acc = Accumulator::with_decode_budget(0, 520);
+        let mut acc = Accumulator::with_decode_budget(520);
         // Lane 0 completes the largest ID first and then the smallest.
         // Lane 1 must get its first turn before lane 0 gets a second.
         acc.ingest_road(1, &[([1; 32], &c[1]), ([1; 32], &a[1]), ([0; 32], &b[0])]);
@@ -665,7 +644,7 @@ mod tests {
                 saved.remove(&row.key);
             }
         }
-        let mut restored = Accumulator::restore(0, 3, |k| Ok(saved.get(k).cloned())).unwrap();
+        let mut restored = Accumulator::restore(3, |k| Ok(saved.get(k).cloned())).unwrap();
         restored.decode_ops_budget = 520;
         assert_eq!(restored.ingest_road(3, &[]).decoded[0].tx_id, mid);
         assert_eq!(restored.ingest_road(4, &[]).decoded[0].tx_id, low);
@@ -678,7 +657,7 @@ mod tests {
                 variant: Variant::Mds,
                 nonce,
                 expiry: 3,
-                fee_per_byte: 1,
+                fee_per_byte: 0,
                 gas_limit: 21_000,
                 bounty: 0,
                 symbol_len: 128,
@@ -696,7 +675,7 @@ mod tests {
             .flat_map(|(_, b)| b[..2].iter().map(|b| (b.lane, b.encode())))
             .collect();
         let road: Vec<_> = raw.iter().map(|(l, b)| (*l, b.as_slice())).collect();
-        let mut live = Accumulator::with_decode_budget(0, 1);
+        let mut live = Accumulator::with_decode_budget(1);
         let first = live.ingest_road_with_gas(1, &road, 84_000);
         assert_eq!(first.decoded[0].tx_id, txs[1].0);
         let saved: BTreeMap<_, _> = live
@@ -704,7 +683,7 @@ mod tests {
             .into_iter()
             .map(|row| (row.key, row.value.unwrap()))
             .collect();
-        let mut acc = Accumulator::restore(0, 2, |k| Ok(saved.get(k).cloned())).unwrap();
+        let mut acc = Accumulator::restore(2, |k| Ok(saved.get(k).cloned())).unwrap();
         acc.decode_ops_budget = 1;
         let repair = txs[2].1[2].encode();
         // A bundle addressed to another lane cannot reserve gas.
@@ -736,7 +715,7 @@ mod tests {
             variant: Variant::Mds,
             nonce: 11,
             expiry: 4,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             symbol_len: 64,
@@ -777,11 +756,11 @@ mod tests {
                 saved.insert(c.key, c.value.unwrap());
             }
             assert_eq!(saved[&symbol_key(&id, 61 + n)].len(), 100);
-            acc = Accumulator::restore(0, u64::from(n) + 2, |k| Ok(saved.get(k).cloned())).unwrap();
+            acc = Accumulator::restore(u64::from(n) + 2, |k| Ok(saved.get(k).cloned())).unwrap();
         }
         let mut incomplete = saved.clone();
         incomplete.insert(symbol_key(&id, 1), saved[&symbol_key(&id, 2)].clone());
-        assert!(Accumulator::restore(0, 4, |k| Ok(incomplete.get(k).cloned())).is_err());
+        assert!(Accumulator::restore(4, |k| Ok(incomplete.get(k).cloned())).is_err());
         // Close and expire in the same road. No intermediate append survives.
         let last = acc.ingest_road(4, &refs[64..]);
         assert_eq!(last.decoded[0].payload, payload);
@@ -795,7 +774,7 @@ mod tests {
 
     #[test]
     fn appending_an_id_rewrites_only_the_last_small_index_page() {
-        let mut acc = Accumulator::new(0);
+        let mut acc = Accumulator::new();
         let mut saved = BTreeMap::new();
         for i in 0..=PAGE {
             let (_, pair) = pair(i as u64, 80);
@@ -812,7 +791,7 @@ mod tests {
             }
         }
         let mut restored =
-            Accumulator::restore(0, PAGE as u64 + 2, |k| Ok(saved.get(k).cloned())).unwrap();
+            Accumulator::restore(PAGE as u64 + 2, |k| Ok(saved.get(k).cloned())).unwrap();
         assert_eq!(restored.prune_expired(80), PAGE + 1);
         for c in restored.take_changes() {
             assert!(c.value.is_none());
@@ -833,8 +812,8 @@ mod tests {
             .expect("find nonce with id_a < id_b");
         assert!(id_a < id_b);
         let mut stored = BTreeMap::new();
-        let mut live = Accumulator::with_decode_budget(0, 1);
-        let mut replay = Accumulator::with_decode_budget(0, 1);
+        let mut live = Accumulator::with_decode_budget(1);
+        let mut replay = Accumulator::with_decode_budget(1);
         live.ingest_road(1, &[([0; 32], &a[0])]);
         for row in live.take_changes() {
             stored.insert(row.key, row.value.unwrap());
@@ -855,8 +834,7 @@ mod tests {
                 stored.remove(&row.key);
             }
         }
-        let mut restored =
-            Accumulator::restore(0, end + 1, |k| Ok(stored.get(k).cloned())).unwrap();
+        let mut restored = Accumulator::restore(end + 1, |k| Ok(stored.get(k).cloned())).unwrap();
         restored.decode_ops_budget = 1;
         let expected = live.ingest_road(end + 1, &[]);
         assert_eq!(expected.decoded.len(), 1);
@@ -872,7 +850,7 @@ mod tests {
         pairs.sort_by_key(|p| p.0);
         let [(low, c), (mid, a), (high, b)] = pairs;
         // A solve costs 2 * 2 * (2 + 128) = 520 including the symbols.
-        let mut acc = Accumulator::with_decode_budget(0, 520);
+        let mut acc = Accumulator::with_decode_budget(520);
         let first = acc.ingest_road(
             1,
             &[
@@ -889,7 +867,7 @@ mod tests {
             .into_iter()
             .map(|c| (c.key, c.value.unwrap()))
             .collect();
-        let mut acc = Accumulator::restore(0, 2, |k| Ok(saved.get(k).cloned())).unwrap();
+        let mut acc = Accumulator::restore(2, |k| Ok(saved.get(k).cloned())).unwrap();
         acc.decode_ops_budget = 520;
         let second = acc.ingest_road(2, &[([0; 32], &c[0]), ([1; 32], &c[1])]);
         assert_eq!(second.decoded.len(), 1);
@@ -904,7 +882,7 @@ mod tests {
             variant: Variant::Rateless,
             nonce: 1,
             expiry,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             symbol_len: 64,
@@ -921,7 +899,7 @@ mod tests {
             .enumerate()
             .map(|(i, b)| (params.lanes[i], b.as_slice()))
             .collect();
-        let mut acc = Accumulator::new(0);
+        let mut acc = Accumulator::new();
         acc.ingest_road(1, &input[..2]);
         let mut stored: BTreeMap<_, _> = acc
             .take_changes()
@@ -929,7 +907,7 @@ mod tests {
             .map(|w| (w.key, w.value.unwrap()))
             .collect();
         let mut after_restart =
-            Accumulator::restore(0, 2, |key| Ok(stored.get(key).cloned())).unwrap();
+            Accumulator::restore(2, |key| Ok(stored.get(key).cloned())).unwrap();
         assert_eq!(after_restart.pending_count(), 1);
         let finished = acc.ingest_road(2, &input[2..]);
         assert_eq!(finished.decoded.len(), 1);
@@ -941,7 +919,7 @@ mod tests {
                 stored.remove(&row.key);
             }
         }
-        let mut closed = Accumulator::restore(0, 3, |key| Ok(stored.get(key).cloned())).unwrap();
+        let mut closed = Accumulator::restore(3, |key| Ok(stored.get(key).cloned())).unwrap();
         assert!(closed.ingest_road(3, &input).decoded.is_empty());
         assert_eq!(closed.ingest_road(expiry, &[]).expired, 1);
         for row in closed.take_changes() {
@@ -950,7 +928,7 @@ mod tests {
         }
         assert!(stored.is_empty());
         stored.insert(index_key(expiry, 0), id.to_vec());
-        assert!(Accumulator::restore(0, 3, |key| Ok(stored.get(key).cloned())).is_err());
+        assert!(Accumulator::restore(3, |key| Ok(stored.get(key).cloned())).is_err());
     }
 
     #[test]
@@ -960,7 +938,7 @@ mod tests {
             variant: Variant::Rateless,
             nonce: 9,
             expiry: 50,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             symbol_len: 320,
@@ -972,7 +950,7 @@ mod tests {
         let (id, bundles) =
             build_bundles(&SigningKey::from_bytes(&[2; 32]), &params, &[9; 54_048]).unwrap();
         let raw: Vec<_> = bundles.iter().map(|b| b.encode()).collect();
-        let mut acc = Accumulator::new(0);
+        let mut acc = Accumulator::new();
         let first: Vec<_> = raw[..99]
             .iter()
             .enumerate()
@@ -998,11 +976,11 @@ mod tests {
         for row in delta {
             stored.insert(row.key, row.value.unwrap());
         }
-        let restored = Accumulator::restore(0, 3, |k| Ok(stored.get(k).cloned())).unwrap();
+        let restored = Accumulator::restore(3, |k| Ok(stored.get(k).cloned())).unwrap();
         assert_eq!(restored.pending_count(), 1);
         assert!(restored.entries.contains_key(&id));
         // Missing symbol row must fail restore.
         stored.remove(&symbol_key(&id, 199));
-        assert!(Accumulator::restore(0, 3, |k| Ok(stored.get(k).cloned())).is_err());
+        assert!(Accumulator::restore(3, |k| Ok(stored.get(k).cloned())).is_err());
     }
 }

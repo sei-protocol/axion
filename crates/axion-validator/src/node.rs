@@ -7,6 +7,8 @@
 use crate::app::{self, AppVotes};
 use crate::blocks::Blocks;
 use crate::consensus::Consensus;
+#[cfg(feature = "sedna")]
+use crate::mempool::SednaWire;
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::Persisted;
 use crate::persister::Persister;
@@ -204,6 +206,39 @@ pub(crate) fn kind(m: &ConsensusMsg) -> usize {
         Some(Msg::CommitVote(_)) => 2,
         Some(Msg::TimeoutVote(_)) => 3,
         Some(Msg::TimeoutQc(_)) | None => 4,
+    }
+}
+
+/// A short-lived admission guard for one validator lane. Release before
+/// verifying signatures or doing any other off-chain work.
+#[cfg(feature = "sedna")]
+pub struct SednaLane<'a> {
+    pub key: [u8; 32],
+    pool: std::sync::MutexGuard<'a, Mempool>,
+}
+
+#[cfg(feature = "sedna")]
+impl SednaLane<'_> {
+    /// Only pending byte-for-byte retries can skip verification.
+    pub fn check(
+        &mut self,
+        wire: &SednaWire,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+    ) -> std::result::Result<bool, Refused> {
+        self.pool.check_sedna(wire, next, expiry, gas)
+    }
+
+    /// Submit a verified bundle, rechecking exact retries and available space.
+    pub fn submit(
+        &mut self,
+        wire: SednaWire,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+    ) -> std::result::Result<(), Refused> {
+        self.pool.insert_sedna(wire, next, expiry, gas)
     }
 }
 
@@ -539,43 +574,16 @@ impl Node {
         mempool.insert_batch(txs, executed, balance)
     }
 
-    /// Sedna addresses the full validator key carried in the lane header.
+    /// Acquire once per batch for preflight, then again after verification.
     #[cfg(feature = "sedna")]
-    pub fn sedna_lane_id(&self) -> [u8; 32] {
-        self.key
-    }
-
-    /// Returns true for a pending exact retry. A fresh bundle still
-    /// needs verification and a final capacity check at insertion.
-    #[cfg(feature = "sedna")]
-    pub fn check_sedna(
-        &self,
-        raw: &Vec<u8>,
-        next: u64,
-        expiry: u64,
-        gas: u64,
-    ) -> std::result::Result<bool, Refused> {
+    pub fn sedna_lane(&self) -> std::result::Result<SednaLane<'_>, Refused> {
         if !self.is_member(&self.key) {
             return Err(Refused::NotMember);
         }
-        self.lock_mempool().check_sedna(raw, next, expiry, gas)
-    }
-
-    /// Queues a verified Sedna bundle directly on this validator's lane.
-    #[cfg(feature = "sedna")]
-    pub fn submit_sedna(
-        &self,
-        raw: Vec<u8>,
-        next: u64,
-        expiry: u64,
-        gas: u64,
-        payment: crate::mempool::SednaPayment,
-    ) -> std::result::Result<(), Refused> {
-        if !self.is_member(&self.key) {
-            return Err(Refused::NotMember);
-        }
-        self.lock_mempool()
-            .insert_sedna(raw, next, expiry, gas, payment)
+        Ok(SednaLane {
+            key: self.key,
+            pool: self.lock_mempool(),
+        })
     }
 
     /// The next nonce of `sender`, whose nonce is `executed` in the state that

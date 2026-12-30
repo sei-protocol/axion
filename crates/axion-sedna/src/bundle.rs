@@ -3,7 +3,9 @@
 //! Bundles travel inside Autobahn lane payloads (`Payload.txs`) prefixed by
 //! [`BUNDLE_TYPE_BYTE`] so no consensus changes are needed.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -98,8 +100,9 @@ pub struct PreHeader {
     pub sender: [u8; 32],
     pub nonce: u64,
     pub expiry: u64,
+    /// Legacy signed field. V5 sends zero and never debits it.
     pub fee_per_byte: u64,
-    /// Full EVM transaction gas limit. Each lane reserves only its
+    /// Full gas limit (sum of member reservations for a microbatch). Each lane reserves its
     /// proportional share via [`PreHeader::bundle_gas_reservation`].
     pub gas_limit: u64,
     /// Declared PIVOT-K bounty budget `B` (arXiv:2603.17614v1 §5).
@@ -249,7 +252,6 @@ pub enum BundleError {
     TxIdMismatch,
     HeaderSignatureInvalid,
     BundleSignatureInvalid,
-    FeeBelowFloor { got: u64, min: u64 },
     Expired { expiry: u64, height: u64 },
     WrongLane { expected: LaneKey, actual: LaneKey },
     Codec(CodecError),
@@ -288,9 +290,6 @@ impl fmt::Display for BundleError {
             Self::TxIdMismatch => write!(f, "txID does not match H(H_pre || C)"),
             Self::HeaderSignatureInvalid => write!(f, "header signature failed verification"),
             Self::BundleSignatureInvalid => write!(f, "bundle signature failed verification"),
-            Self::FeeBelowFloor { got, min } => {
-                write!(f, "bundle fee_per_byte {got} below floor {min}")
-            }
             Self::Expired { expiry, height } => {
                 write!(f, "bundle expired at height {expiry} (current {height})")
             }
@@ -350,6 +349,104 @@ pub fn bundle_signing_digest(
 
 pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
     BUNDLE_HEADER_OVERHEAD + rows * (SYMBOL_META_OVERHEAD + usize::from(symbol_len))
+}
+
+/// The exact inputs of two successful strict Ed25519 checks. Only
+/// Bundle::verify_for_admission can issue a receipt. It grants no credit
+/// towards expiry, lane assignment or spending authorization.
+#[derive(Clone, Copy)]
+pub struct VerifiedBundle {
+    key: VerifyingKey,
+    tx_id: [u8; 32],
+    header_sig: [u8; 64],
+    digest: [u8; 32],
+    bundle_sig: [u8; 64],
+}
+
+#[derive(Default)]
+struct Recent {
+    by_signature: HashMap<[u8; 64], VerifiedBundle>,
+    order: VecDeque<[u8; 64]>,
+}
+
+/// Bounded, per-validator cache of accepted RPC signature checks. Only
+/// fixed-size inputs are retained. Eviction just restores the cold path.
+#[derive(Default)]
+pub struct IngressCache(Mutex<Recent>);
+
+impl IngressCache {
+    const CAPACITY: usize = 1024;
+
+    pub fn remember(&self, verified: VerifiedBundle) {
+        let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let sig = verified.bundle_sig;
+        if recent.by_signature.contains_key(&sig) {
+            return;
+        }
+        if recent.order.len() == Self::CAPACITY {
+            let oldest = recent.order.pop_front().unwrap();
+            recent.by_signature.remove(&oldest);
+        }
+        recent.order.push_back(sig);
+        recent.by_signature.insert(sig, verified);
+    }
+
+    fn lookup(&self, bundle: &Bundle) -> Option<VerifyingKey> {
+        // The signature is only an index. Check both signed messages and
+        // the signer as well. Hash the lane and rows outside the lock.
+        let hit = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_signature
+            .get(&bundle.bundle_sig)
+            .copied()?;
+        (hit.key.as_bytes() == &bundle.header.pre.sender
+            && hit.tx_id == bundle.tx_id
+            && hit.header_sig == bundle.header.header_sig
+            && hit.digest == bundle_signing_digest(&bundle.tx_id, bundle.lane, &bundle.symbols))
+        .then_some(hit.key)
+    }
+}
+
+// Exact inputs to the header check. The signature itself is outside tx_id.
+type HeaderInputs<'a> = (&'a [u8; 32], &'a [u8; 32], &'a [u8; 64]);
+
+/// Share header verification across lanes for one road. Each bundle must
+/// already have passed check_id.
+pub(crate) struct RoadSignatures<'a> {
+    headers: HashMap<HeaderInputs<'a>, OnceLock<Option<VerifyingKey>>>,
+}
+
+impl<'a> RoadSignatures<'a> {
+    pub(crate) fn new(bundles: impl Iterator<Item = &'a Bundle>) -> Self {
+        let mut headers = HashMap::new();
+        for bundle in bundles {
+            headers.entry(bundle.header_inputs()).or_default();
+        }
+        Self { headers }
+    }
+
+    /// Prime an exact header match before scheduling lane verification.
+    pub(crate) fn seed(&self, bundle: &Bundle, cache: &IngressCache) -> bool {
+        let Some(key) = cache.lookup(bundle) else {
+            return false;
+        };
+        let Some(check) = self.headers.get(&bundle.header_inputs()) else {
+            return false;
+        };
+        check.get_or_init(|| Some(key)).is_some()
+    }
+
+    pub(crate) fn verify(&self, bundle: &Bundle) -> bool {
+        let Some(check) = self.headers.get(&bundle.header_inputs()) else {
+            return false;
+        };
+        check
+            .get_or_init(|| bundle.verify_header_signature().ok())
+            .as_ref()
+            .is_some_and(|key| bundle.verify_bundle_signature(key).is_ok())
+    }
 }
 
 impl Bundle {
@@ -461,6 +558,33 @@ impl Bundle {
     }
 
     pub fn verify_signatures(&self) -> Result<(), BundleError> {
+        self.verify_bundle_signature(&self.verify_header_signature()?)
+            .map(|_| ())
+    }
+
+    /// Check the full envelope and return a receipt to retain after admission.
+    pub fn verify_for_admission(&self) -> Result<VerifiedBundle, BundleError> {
+        self.check_id()?;
+        let key = self.verify_header_signature()?;
+        let digest = self.verify_bundle_signature(&key)?;
+        Ok(VerifiedBundle {
+            key,
+            tx_id: self.tx_id,
+            header_sig: self.header.header_sig,
+            digest,
+            bundle_sig: self.bundle_sig,
+        })
+    }
+
+    fn header_inputs(&self) -> HeaderInputs<'_> {
+        (
+            &self.header.pre.sender,
+            &self.tx_id,
+            &self.header.header_sig,
+        )
+    }
+
+    fn verify_header_signature(&self) -> Result<VerifyingKey, BundleError> {
         let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
             .map_err(|_| BundleError::InvalidSenderKey)?;
         if vk.is_weak() {
@@ -469,11 +593,15 @@ impl Bundle {
         let h_sig = Signature::from_bytes(&self.header.header_sig);
         vk.verify_strict(&self.tx_id, &h_sig)
             .map_err(|_| BundleError::HeaderSignatureInvalid)?;
+        Ok(vk)
+    }
+
+    fn verify_bundle_signature(&self, vk: &VerifyingKey) -> Result<[u8; 32], BundleError> {
         let b_digest = bundle_signing_digest(&self.tx_id, self.lane, &self.symbols);
         let b_sig = Signature::from_bytes(&self.bundle_sig);
         vk.verify_strict(&b_digest, &b_sig)
             .map_err(|_| BundleError::BundleSignatureInvalid)?;
-        Ok(())
+        Ok(b_digest)
     }
 
     /// Proportional lane gas reservation for this bundle's symbol count.
@@ -481,13 +609,11 @@ impl Bundle {
         self.header.pre.bundle_gas_reservation(self.symbols.len())
     }
 
-    /// Stateless accounting checks. The caller enforces payer solvency
-    /// separately against the applicable state.
+    /// Stateless lane and expiry checks.
     pub fn check_accounting(
         &self,
         expected_lane: Option<LaneKey>,
         current_height: u64,
-        min_fee_per_byte: u64,
     ) -> Result<(), BundleError> {
         if let Some(lane) = expected_lane {
             if self.lane != lane {
@@ -505,12 +631,6 @@ impl Bundle {
                 height: current_height,
             });
         }
-        if self.header.pre.fee_per_byte < min_fee_per_byte {
-            return Err(BundleError::FeeBelowFloor {
-                got: self.header.pre.fee_per_byte,
-                min: min_fee_per_byte,
-            });
-        }
         check_reservation(self.gas_reservation(), self.encoded_len())
     }
 }
@@ -520,12 +640,16 @@ pub struct SendParams<'a> {
     pub variant: Variant,
     pub nonce: u64,
     pub expiry: u64,
+    /// Legacy signed field. V5 sends zero and never debits it.
     pub fee_per_byte: u64,
-    /// Full EVM transaction gas limit. Each lane reserves only its
-    /// proportional share via [`PreHeader::bundle_gas_reservation`].
+    /// A singleton's signed gas limit must fit the network transaction cap.
+    /// For a microbatch, use the checked sum of the member reservations.
+    /// Each member must reserve at least 21,000 gas and fit the transaction
+    /// cap. The sum must fit one road. Each lane reserves its proportional
+    /// share via [`PreHeader::bundle_gas_reservation`].
     pub gas_limit: u64,
     /// Declared PIVOT-K budget. Use zero to disable provisional payouts.
-    /// Funding and settlement are separate from bandwidth fees.
+    /// No settlement is performed by Sedna.
     pub bounty: u64,
     pub symbol_len: u16,
     pub decode_threshold: u16,
@@ -707,14 +831,14 @@ mod tests {
         let b = &mut bundles[0];
         assert_eq!(b.encode().len(), 376);
         assert_eq!(b.gas_reservation(), max);
-        b.check_accounting(Some(b.lane), 1, 1).unwrap();
+        b.check_accounting(Some(b.lane), 1).unwrap();
         for gas in [max + 1, 50_000_000] {
             let error = BundleError::ExcessiveGasReservation { gas, max };
             params.gas_limit = gas;
             assert_eq!(build_bundles(&sk, &params, &[1]).unwrap_err(), error);
             b.header.pre.gas_limit = gas;
             assert_eq!(Bundle::decode(&b.encode()).unwrap_err(), error);
-            assert_eq!(b.check_accounting(Some(b.lane), 1, 1).unwrap_err(), error);
+            assert_eq!(b.check_accounting(Some(b.lane), 1).unwrap_err(), error);
         }
     }
 
@@ -743,7 +867,7 @@ mod tests {
         for b in &bundles {
             let decoded = Bundle::decode(&b.encode()).unwrap();
             assert_eq!(decoded.gas_reservation(), 40_001);
-            b.check_accounting(Some(b.lane), 1, 1).unwrap();
+            b.check_accounting(Some(b.lane), 1).unwrap();
         }
         // Overshooting the proportional cap is still rejected.
         let max = bundles[0].encoded_len() as u64 * MAX_GAS_PER_BYTE;
@@ -763,6 +887,61 @@ mod tests {
     }
 
     #[test]
+    fn ingress_cache_requires_both_exact_signed_inputs_and_is_bounded() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let (_, mut b) = build_bundles(&sk, &single_symbol(), &[1]).unwrap();
+        let original = b.remove(0);
+        let cache = IngressCache::default();
+        let receipt = original.verify_for_admission().unwrap();
+        cache.remember(receipt);
+        cache.remember(receipt);
+        assert_eq!(cache.lookup(&original), Some(sk.verifying_key()));
+        let mut changes = vec![original.clone(); 7];
+        changes[0].tx_id[0] ^= 1;
+        changes[1].header.pre.sender[0] ^= 1;
+        changes[2].header.header_sig[0] ^= 1;
+        changes[3].bundle_sig[0] ^= 1;
+        changes[4].lane[0] ^= 1;
+        changes[5].symbols[0].0 += 1;
+        changes[6].symbols[0].1[0] ^= 1;
+        for changed in changes {
+            assert!(cache.lookup(&changed).is_none());
+            assert!(changed.verify_for_admission().is_err());
+        }
+        // Exercise FIFO bookkeeping with synthetic indices, without signing
+        // a thousand messages. Real receipts have private fields.
+        for n in 0..IngressCache::CAPACITY {
+            let mut extra = receipt;
+            extra.bundle_sig[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            cache.remember(extra);
+        }
+        assert!(cache.lookup(&original).is_none());
+        let recent = cache.0.lock().unwrap();
+        assert_eq!(recent.order.len(), IngressCache::CAPACITY);
+        assert_eq!(recent.by_signature.len(), IngressCache::CAPACITY);
+    }
+
+    #[test]
+    fn road_checks_only_share_identical_headers_and_still_authenticate_each_lane() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let params = SendParams {
+            lanes: &[[1; 32], [2; 32], [3; 32], [4; 32]],
+            ..single_symbol()
+        };
+        let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
+        bundles[0].header.header_sig[0] ^= 1;
+        bundles[2].symbols[0].1[0] ^= 1;
+        let checks = RoadSignatures::new(bundles.iter());
+        assert_eq!(checks.headers.len(), 2);
+        assert!(checks.headers.values().all(|cell| cell.get().is_none()));
+        assert!(!checks.verify(&bundles[0]));
+        assert!(checks.verify(&bundles[1]));
+        assert!(!checks.verify(&bundles[2]));
+        assert!(checks.verify(&bundles[3]));
+        assert!(checks.headers.values().all(|cell| cell.get().is_some()));
+    }
+
+    #[test]
     fn weak_senders_are_rejected_before_admission_or_accumulation() {
         let sk = SigningKey::from_bytes(&[7; 32]);
         let (_, mut bundles) = build_bundles(&sk, &single_symbol(), &[1]).unwrap();
@@ -776,7 +955,7 @@ mod tests {
         b.header.pre.sender = identity;
         b.tx_id = compute_tx_id(&b.header.pre, &b.header.commitment);
         assert_eq!(b.verify_crypto(), Err(BundleError::InvalidSenderKey));
-        let mut acc = crate::Accumulator::new(0);
+        let mut acc = crate::Accumulator::new();
         let outcome = acc.ingest_road(1, &[(b.lane, &b.encode())]);
         assert_eq!(outcome.dropped_invalid, 1);
         assert!(outcome.decoded.is_empty());
@@ -814,7 +993,7 @@ mod tests {
             let parsed = Bundle::decode(&raw).unwrap();
             assert_eq!(parsed.tx_id, tx_id);
             parsed.verify_crypto().unwrap();
-            parsed.check_accounting(Some(b.lane), 50, 1).unwrap();
+            parsed.check_accounting(Some(b.lane), 50).unwrap();
         }
     }
 
@@ -842,9 +1021,9 @@ mod tests {
         let bundle = Bundle::decode(&raw).unwrap();
         assert_eq!(bundle.lane, recipient);
         bundle.verify_crypto().unwrap();
-        bundle.check_accounting(Some(recipient), 1, 1).unwrap();
+        bundle.check_accounting(Some(recipient), 1).unwrap();
         assert_eq!(
-            bundle.check_accounting(Some(other), 1, 1),
+            bundle.check_accounting(Some(other), 1),
             Err(BundleError::WrongLane {
                 expected: other,
                 actual: recipient

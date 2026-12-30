@@ -120,6 +120,8 @@ pub(super) fn chain() -> Chain {
         routes: Arc::default(),
         published: Published::new(),
         senders: Arc::default(),
+        #[cfg(feature = "sedna")]
+        sedna_ingress: Arc::default(),
         state_sync: None,
         sealer: sealer().unwrap(),
         recovering: SenderRecovery::new(recoverer.clone()),

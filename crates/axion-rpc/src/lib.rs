@@ -338,6 +338,23 @@ pub trait Chain: Send + Sync + 'static {
         Err("sedna bundle submission is not enabled on this node".into())
     }
 
+    /// One positional result per wire, including any hex errors already
+    /// detected by the RPC. Validators can verify these together while
+    /// retaining input order for capacity checks and insertion.
+    #[cfg(feature = "sedna")]
+    fn submit_sedna_batch(
+        rpc: &Rpc<Self>,
+        wires: Vec<Result<Vec<u8>, String>>,
+    ) -> Vec<Result<[u8; 32], String>>
+    where
+        Self: Sized,
+    {
+        wires
+            .into_iter()
+            .map(|wire| wire.and_then(|raw| Self::submit_sedna(rpc, raw)))
+            .collect()
+    }
+
     /// Resolves a BUD proof for `(height, key)` off the chain lock.
     #[cfg(feature = "bud-proofs")]
     fn bud_proof(
@@ -800,12 +817,15 @@ mod tests {
         }
 
         #[cfg(feature = "sedna")]
-        fn submit_sedna(rpc: &Rpc<Self>, _: Vec<u8>) -> Result<[u8; 32], String> {
+        fn submit_sedna(rpc: &Rpc<Self>, raw: Vec<u8>) -> Result<[u8; 32], String> {
+            if raw.first() != Some(&0x7e) {
+                return Err("wrong wire".into());
+            }
             let chain = rpc.chain.try_write().map_err(|_| "chain lock held")?;
             let probe = chain.native.0.lock().unwrap();
             let check = probe.as_ref().ok_or("no Sedna test handler")?;
             check();
-            Ok([7; 32])
+            Ok([raw.get(1).copied().unwrap_or(7); 32])
         }
 
         fn natives(&self) -> Arc<dyn Natives + Send> {
@@ -890,6 +910,84 @@ mod tests {
 
     #[cfg(feature = "sedna")]
     #[tokio::test]
+    async fn sedna_batch_preserves_positions_on_individual_failures() {
+        let rpc = test_rpc(FlatState::new());
+        let runtime = std::thread::current().id();
+        *rpc.chain().native.0.lock().unwrap() = Some(Box::new(move || {
+            assert_ne!(runtime, std::thread::current().id());
+        }));
+        let api = module(rpc).unwrap();
+        let big = "00".repeat(MAX_RAW_TX + 1);
+        let answers: Vec<(Option<String>, Option<String>)> = api
+            .call(
+                "sedna_sendBundles",
+                [["0x7e02", "0xzz", "0x7d", &big, "0x7e01", "0x7e02"]],
+            )
+            .await
+            .unwrap();
+        assert_eq!(answers.len(), 6);
+        assert_eq!(answers[0], (Some(format!("0x{}", "02".repeat(32))), None));
+        assert_eq!(answers[5], answers[0]);
+        assert_eq!(answers[4], (Some(format!("0x{}", "01".repeat(32))), None));
+        assert_eq!(answers[2], (None, Some("wrong wire".into())));
+        assert!(answers[1..4]
+            .iter()
+            .all(|(id, msg)| id.is_none() && msg.is_some()));
+        let full: Vec<Value> = api
+            .call("sedna_sendBundles", [vec!["0x7e"; 64]])
+            .await
+            .unwrap();
+        assert_eq!(full, vec![json!([data(&[7; 32]), null]); 64]);
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
+    async fn sedna_batch_accepts_json_escapes_and_keeps_hex_errors_positional() {
+        let rpc = test_rpc(FlatState::new());
+        *rpc.chain().native.0.lock().unwrap() = Some(Box::new(|| {}));
+        let api = module(rpc).unwrap();
+        // Raw JSON keeps escapes intact until they reach the batch parser.
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"sedna_sendBundles","params":[["0x7e02","0x7\u006502","0x\u007a\u007a","0\u00787e01"]]}"#;
+        let (reply, _) = api.raw_json_request(request, 1).await.unwrap();
+        let reply: Value = serde_json::from_str(reply.get()).unwrap();
+        let answers = &reply["result"];
+        assert_eq!(answers[0], json!([data(&[2; 32]), null]));
+        assert_eq!(answers[1], answers[0]);
+        assert!(answers[2][0].is_null());
+        assert!(answers[2][1]
+            .as_str()
+            .unwrap()
+            .contains("invalid bundle hex"));
+        assert_eq!(answers[3], json!([data(&[1; 32]), null]));
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
+    async fn sedna_batch_rejects_bad_shape_or_excess_total_before_submission() {
+        use jsonrpsee::core::server::MethodsError;
+        let rpc = test_rpc(FlatState::new());
+        *rpc.chain().native.0.lock().unwrap() = Some(Box::new(|| panic!("unexpected admission")));
+        let api = module(rpc).unwrap();
+        let big = "7e".repeat(MAX_RAW_TX);
+        for args in [
+            vec![],
+            vec![json!([])],
+            vec![json!("0x7e")],
+            vec![json!(["0x7e"]), json!(["0x7e"])],
+            vec![json!(["0x7e", null])],
+            vec![json!(vec!["0x7e"; 65])],
+            vec![json!(vec![big; 9])],
+        ] {
+            let result: Result<Value, _> = api.call("sedna_sendBundles", args).await;
+            let MethodsError::JsonRpc(error) = result.unwrap_err() else {
+                panic!("expected invalid parameters");
+            };
+            assert_eq!(error.code(), -32602);
+        }
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
     async fn sedna_submission_is_bounded_and_runs_unlocked_off_the_runtime() {
         let rpc = test_rpc(FlatState::new());
         let runtime = std::thread::current().id();
@@ -901,6 +999,8 @@ mod tests {
         let held = rpc.sedna_verifiers.try_acquire_many(slots as u32).unwrap();
         let busy: Result<Value, _> = api.call("sedna_sendBundle", ["0x7e"]).await;
         assert!(busy.is_err());
+        let batch: Result<Value, _> = api.call("sedna_sendBundles", [["0x7e"]]).await;
+        assert!(batch.is_err());
         drop(held);
         let accepted: Value = api.call("sedna_sendBundle", ["0x7e"]).await.unwrap();
         assert_eq!(accepted, data(&[7; 32]));
@@ -1504,6 +1604,24 @@ mod tests {
         let second = second.blocking_recv().unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(*first, expected);
+    }
+
+    #[tokio::test]
+    async fn encoding_shared_receipts_releases_the_chain() {
+        let rpc = test_rpc(FlatState::new());
+        let block = Arc::new(transfer_block());
+        let expected = receipt_json(&block, 0);
+        let result = eth::found(
+            rpc.clone(),
+            move |_| Ok(Some(Lookup::Held(BlockRef::Shared(block), 0))),
+            move |block, index| {
+                assert!(rpc.chain.try_write().is_ok());
+                receipt_json(block, index)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, expected);
     }
 
     #[test]

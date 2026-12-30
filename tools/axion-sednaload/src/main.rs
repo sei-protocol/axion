@@ -199,6 +199,14 @@ struct Args {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=axion_pq_auth::MAX_BATCH as i64))]
     funding_batch_size: u16,
 
+    /// Read up to 64 actual deposits per request. Requires sedna_getDeposits on every lane.
+    #[arg(long)]
+    bulk_deposits: bool,
+
+    /// Prepay this many waves together in Sedna ramp mode, up to 256 payloads per group.
+    #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u16).range(1..=16))]
+    fund_ahead: u16,
+
     /// Fixed Sedna bid (wei per wire byte). Zero quotes from eth_gasPrice.
     #[arg(long, default_value_t = 0)]
     fee_per_byte: u64,
@@ -244,6 +252,8 @@ struct StepSummary {
     elapsed_ms: u128,
     preparation_ms: u128,
     funding_ms: u128,
+    funding_groups: usize,
+    nonce_wait_ms: u128,
     funding_txs: usize,
     funding_submissions: usize,
     submission_ms: u128,
@@ -581,7 +591,16 @@ impl Benchmark<'_> {
                 (Address::from(payer), amount)
             })
             .collect();
-        let balances = rpc::balances(&self.observer, deposits.iter().map(|d| d.0)).await?;
+        let balances = if self.args.bulk_deposits {
+            let accounts: Vec<_> = deposits.iter().map(|d| d.0).collect();
+            let mut replies = Vec::with_capacity(accounts.len());
+            for page in accounts.chunks(rpc::DEPOSIT_PAGE) {
+                replies.extend(rpc::deposits(&self.observer, page).await?);
+            }
+            replies
+        } else {
+            rpc::balances(&self.observer, deposits.iter().map(|d| d.0)).await?
+        };
         let mut transfers = Vec::new();
         for ((payer, amount), balance) in deposits.into_iter().zip(balances) {
             let balance = balance.saturating_to::<u128>();
@@ -656,38 +675,67 @@ impl Benchmark<'_> {
     async fn wait_for_deposits(&self, batch: &mut [Payload]) -> Result<(), String> {
         use tokio::time::{timeout_at, Instant};
 
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut remaining = batch.len();
-        let mut deadline = Instant::now() + self.receipt_timeout;
+        let mut lanes = BTreeMap::<_, Vec<_>>::new();
         for (i, tx) in batch.iter().enumerate() {
             let round = tx.round.as_ref().expect("Sedna batch");
             let (payer, amount) = round.deposit(self.args.chain_id);
             for lane in round.lanes() {
-                let client = self.lanes[&lane].clone();
-                tasks.spawn(async move {
-                    loop {
-                        match rpc::balance(&client, Address::from(payer)).await {
-                            Ok(balance) if balance >= U256::from(amount) => return (i, lane, true),
-                            Ok(_) => tokio::time::sleep(rpc::POLL).await,
-                            Err(_) => return (i, lane, false),
-                        }
-                    }
-                });
+                lanes
+                    .entry(lane)
+                    .or_default()
+                    .push((i, Address::from(payer), U256::from(amount)));
+            }
+        }
+        let bulk = self.args.bulk_deposits;
+        let width = if bulk { rpc::DEPOSIT_PAGE } else { 1 };
+        let mut tasks = JoinSet::new();
+        let mut remaining = batch.len();
+        let mut deadline = Instant::now() + self.receipt_timeout;
+        let read = |lane: LaneKey, page: Vec<(usize, Address, U256)>, retry: bool| {
+            let client = self.lanes[&lane].clone();
+            async move {
+                if retry {
+                    tokio::time::sleep(rpc::POLL).await;
+                }
+                let result = if bulk {
+                    let keys: Vec<_> = page.iter().map(|row| row.1).collect();
+                    rpc::deposits(&client, &keys).await
+                } else {
+                    rpc::balance(&client, page[0].1).await.map(|b| vec![b])
+                };
+                (lane, page, result)
+            }
+        };
+        for (lane, entries) in lanes {
+            for page in entries.chunks(width) {
+                tasks.spawn(read(lane, page.to_vec(), false));
             }
         }
         while let Ok(Some(result)) = timeout_at(deadline, tasks.join_next()).await {
-            let (i, lane, visible) = result.map_err(|e| e.to_string())?;
-            let tx = &mut batch[i];
-            if !visible {
-                tx.failed_reads.insert(lane);
-                continue;
-            }
-            tx.visible.insert(lane);
-            if tx.visible.len() == tx.round.as_ref().unwrap().required_lanes() {
-                remaining -= 1;
-                if remaining == 0 {
-                    deadline = deadline.min(Instant::now() + rpc::POLL);
+            let (lane, page, balances) = result.map_err(|e| e.to_string())?;
+            let Ok(balances) = balances else {
+                for (i, _, _) in page {
+                    batch[i].failed_reads.insert(lane);
                 }
+                continue;
+            };
+            let mut retry = Vec::new();
+            for ((i, payer, amount), balance) in page.into_iter().zip(balances) {
+                if balance < amount {
+                    retry.push((i, payer, amount));
+                    continue;
+                }
+                let tx = &mut batch[i];
+                tx.visible.insert(lane);
+                if tx.visible.len() == tx.round.as_ref().unwrap().required_lanes() {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        deadline = deadline.min(Instant::now() + rpc::POLL);
+                    }
+                }
+            }
+            if !retry.is_empty() {
+                tasks.spawn(read(lane, retry, true));
             }
         }
         Ok(())
@@ -701,6 +749,16 @@ impl Benchmark<'_> {
         let args = self.args;
         if matches!(args.mode, Mode::Plain) && self.sponsor.is_some() {
             return Err("--funding-seed only applies to Sedna".into());
+        }
+        if args.bulk_deposits && args.mode != Mode::Sedna {
+            return Err("--bulk-deposits only applies to Sedna".into());
+        }
+        if args.fund_ahead > 1
+            && (args.mode != Mode::Sedna || ramp.is_empty() || args.max_misses.is_some())
+        {
+            return Err(
+                "--fund-ahead above one needs a Sedna ramp without adaptive lane exclusion".into(),
+            );
         }
         if args.funding_batch_size > 1
             && (self.sponsor.is_none() || args.auth == AuthChoice::Classical)
@@ -844,6 +902,7 @@ impl Benchmark<'_> {
         let batch_size = senders.len();
         let mut first_error: Option<String> = None;
 
+        let ahead = usize::from(args.fund_ahead);
         for &step in ramp {
             let step_txs = step.target_txs();
             let step_start = Instant::now();
@@ -853,18 +912,28 @@ impl Benchmark<'_> {
             let deposits_before = self.summary.funding_txs;
             let submissions_before = self.summary.funding_submissions;
             let submission_before = self.submission_time;
-            let wave_size = if matches!(args.mode, Mode::Sedna) {
-                // Keep each wave's pacing span well inside expiry_window so bundles
-                // are prepared and funded close to when they are due.
-                let safe_secs = args.expiry_window.saturating_sub(2) as f64 * 0.25;
-                ((safe_secs * step.target_tps).floor() as usize).clamp(1, batch_size)
+            // Bound both the pacing span and the memory held in prepaid
+            // bundles. Only group whole waves until the final partial one.
+            let pacing_limit =
+                (args.expiry_window.saturating_sub(2) as f64 * 0.25 * step.target_tps).floor()
+                    as usize;
+            let wave_size = if args.mode == Mode::Sedna {
+                pacing_limit.clamp(1, batch_size)
             } else {
                 batch_size
             };
+            let depth = ahead.min((pacing_limit.min(256) / wave_size).max(1));
+            let mut pending = VecDeque::new();
+            let mut expiry = 0;
+            let mut funding_groups = 0;
+            let mut nonce_wait = Duration::ZERO;
             let mut step_attempted = 0usize;
             let mut step_submitted = 0usize;
             let mut receipt_tasks: JoinSet<rpc::Receipts> = JoinSet::new();
             let mut setup_err: Option<String> = None;
+            let mut step_executed = 0usize;
+            let mut step_reverted = 0usize;
+            let mut step_timed_out = 0usize;
 
             for offset in (0..step_txs).step_by(wave_size) {
                 let len = (step_txs - offset).min(wave_size);
@@ -873,52 +942,75 @@ impl Benchmark<'_> {
                 if let Some(wait) = wave_target.checked_duration_since(Instant::now()) {
                     tokio::time::sleep(wait).await;
                 }
-                let quote = match gas_price_rpc(&self.observer).await {
-                    Ok(q) => q,
-                    Err(e) => {
-                        setup_err = Some(e);
-                        break;
-                    }
-                };
-                let price = quote.max(2_000_000_000);
-                let expiry = match rpc::number(&self.observer, "eth_blockNumber").await {
-                    Ok(head) => head.saturating_add(args.expiry_window),
-                    Err(e) => {
-                        setup_err = Some(e);
-                        break;
-                    }
-                };
-                let started = Instant::now();
-                let prepared = Wave {
-                    mode: args.mode,
-                    calldata,
-                    gas_limit,
-                    byz,
-                    expiry,
-                    quote,
-                }
-                .prepare(client, &mut senders[..len])
-                .await;
-                preparation += started.elapsed();
-                let mut batch = match prepared {
-                    Ok(batch) => batch,
-                    Err(e) => {
-                        setup_err = Some(e);
-                        break;
-                    }
-                };
-                if matches!(args.mode, Mode::Sedna) {
-                    let started = Instant::now();
-                    let funded = self.fund(&mut batch, expiry, price).await;
-                    funding += started.elapsed();
-                    if let Err(e) = funded {
-                        for p in &batch {
-                            senders[p.sender_idx].2 -= 1;
+                if pending.is_empty() {
+                    let quote = match gas_price_rpc(&self.observer).await {
+                        Ok(q) => q,
+                        Err(e) => {
+                            setup_err = Some(e);
+                            break;
                         }
-                        setup_err = Some(e);
+                    };
+                    expiry = match rpc::number(&self.observer, "eth_blockNumber").await {
+                        Ok(head) => head.saturating_add(args.expiry_window),
+                        Err(e) => {
+                            setup_err = Some(e);
+                            break;
+                        }
+                    };
+                    let started = Instant::now();
+                    let wave = Wave {
+                        mode: args.mode,
+                        calldata,
+                        gas_limit,
+                        byz,
+                        expiry,
+                        quote,
+                    };
+                    let group_len = (step_txs - offset).min(wave_size * depth);
+                    let mut group = Vec::with_capacity(group_len);
+                    while group.len() < group_len {
+                        let n = (group_len - group.len()).min(wave_size);
+                        match wave.prepare(client, &mut senders[..n]).await {
+                            Ok(w) => group.extend(w),
+                            Err(e) => {
+                                setup_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    preparation += started.elapsed();
+                    if setup_err.is_some() {
                         break;
                     }
+                    if args.mode == Mode::Sedna {
+                        let started = Instant::now();
+                        let funded = self
+                            .fund(&mut group, expiry, quote.max(2_000_000_000))
+                            .await;
+                        funding_groups += 1;
+                        funding += started.elapsed();
+                        if let Err(e) = funded {
+                            setup_err = Some(e);
+                            break;
+                        }
+                    }
+                    pending = group.into();
+                } else {
+                    // The deposit wait checked the first wave. Later waves
+                    // also need room to land after the current applied head.
+                    match rpc::number(&self.observer, "eth_blockNumber").await {
+                        Ok(head) if head < expiry => {}
+                        Ok(_) => {
+                            setup_err = Some("prepaid wave expired before submission".into());
+                            break;
+                        }
+                        Err(e) => {
+                            setup_err = Some(e);
+                            break;
+                        }
+                    }
                 }
+                let batch = pending.drain(..len).collect();
                 let (hashes, attempted, submitted, unsent, err) = self
                     .submit_paced(client, batch, step_start, offset, step.target_tps)
                     .await;
@@ -930,7 +1022,25 @@ impl Benchmark<'_> {
                 if let Some(e) = err {
                     first_error.get_or_insert(e);
                 }
-                if !hashes.is_empty() {
+                if ahead > 1 && offset + len < step_txs {
+                    // Without another applied funding road between waves,
+                    // a later nonce could reach its threshold first. Require
+                    // successful receipts before reusing a sender.
+                    let started = Instant::now();
+                    let receipts =
+                        rpc::receipts(&self.observer, hashes, self.receipt_timeout).await;
+                    nonce_wait += started.elapsed();
+                    step_executed += receipts.succeeded;
+                    step_reverted += receipts.reverted;
+                    step_timed_out += receipts.timed_out;
+                    self.summary.receipt_errors += receipts.errors;
+                    if let Some(e) = receipts.failure {
+                        first_error.get_or_insert(e);
+                    }
+                    if first_error.is_some() {
+                        break;
+                    }
+                } else if !hashes.is_empty() {
                     let observer = self.observer.clone();
                     let timeout = self.receipt_timeout;
                     receipt_tasks
@@ -938,25 +1048,19 @@ impl Benchmark<'_> {
                 }
             }
 
-            if setup_err.is_none() {
+            if setup_err.is_none() && !(ahead > 1 && first_error.is_some()) {
                 if let Some(remaining) = step_end.checked_duration_since(Instant::now()) {
                     tokio::time::sleep(remaining).await;
                 }
             }
             let submit_window = step_start.elapsed().max(step.hold);
             let drain = Instant::now();
-            let mut step_executed = 0usize;
-            let mut step_reverted = 0usize;
-            let mut step_timed_out = 0usize;
             while let Some(res) = receipt_tasks.join_next().await {
                 match res {
                     Ok(receipts) => {
                         step_executed += receipts.succeeded;
                         step_reverted += receipts.reverted;
                         step_timed_out += receipts.timed_out;
-                        self.summary.txs_executed += receipts.succeeded;
-                        self.summary.txs_reverted += receipts.reverted;
-                        self.summary.txs_timed_out += receipts.timed_out;
                         self.summary.receipt_errors += receipts.errors;
                         if let Some(e) = receipts.failure {
                             first_error.get_or_insert(e);
@@ -968,6 +1072,9 @@ impl Benchmark<'_> {
                     }
                 }
             }
+            self.summary.txs_executed += step_executed;
+            self.summary.txs_reverted += step_reverted;
+            self.summary.txs_timed_out += step_timed_out;
             let total_elapsed = step_start.elapsed().max(step.hold);
             self.summary.ramp_steps.push(StepSummary {
                 target_tps: step.target_tps,
@@ -980,6 +1087,8 @@ impl Benchmark<'_> {
                 elapsed_ms: total_elapsed.as_millis(),
                 preparation_ms: preparation.as_millis(),
                 funding_ms: funding.as_millis(),
+                funding_groups,
+                nonce_wait_ms: nonce_wait.as_millis(),
                 funding_txs: self.summary.funding_txs - deposits_before,
                 funding_submissions: self.summary.funding_submissions - submissions_before,
                 submission_ms: (self.submission_time - submission_before).as_millis(),
@@ -991,6 +1100,9 @@ impl Benchmark<'_> {
             });
             if let Some(e) = setup_err {
                 first_error.get_or_insert(e);
+                break;
+            }
+            if ahead > 1 && first_error.is_some() {
                 break;
             }
         }

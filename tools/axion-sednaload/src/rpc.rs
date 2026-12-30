@@ -145,3 +145,63 @@ pub async fn receipts(rpc: &HttpClient, hashes: Vec<B256>, limit: Duration) -> R
     }
     out
 }
+
+pub const DEPOSIT_PAGE: usize = 64;
+
+/// Bind each reported amount to the queried deposit. Never turn a missing
+/// or reordered response into a shortfall that would trigger a transfer.
+pub async fn deposits(rpc: &HttpClient, accounts: &[Address]) -> Result<Vec<U256>, String> {
+    let addresses: Vec<_> = accounts.iter().map(|a| format!("{a:#x}")).collect();
+    let rows: Vec<(String, String)> = rpc
+        .request("sedna_getDeposits", rpc_params![addresses])
+        .await
+        .map_err(|e| format!("sedna_getDeposits failed ({e})"))?;
+    parse_deposits(accounts, rows)
+}
+
+fn parse_deposits(accounts: &[Address], rows: Vec<(String, String)>) -> Result<Vec<U256>, String> {
+    if rows.len() != accounts.len() {
+        return Err("wrong number of Sedna deposit balances".into());
+    }
+    accounts
+        .iter()
+        .zip(rows)
+        .map(|(expected, (address, value))| {
+            if address.parse::<Address>() != Ok(*expected) {
+                return Err("unexpected Sedna deposit address".into());
+            }
+            let hex = value
+                .strip_prefix("0x")
+                .ok_or("invalid Sedna deposit balance")?;
+            if hex.is_empty() || hex.len() > 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid Sedna deposit balance".into());
+            }
+            U256::from_str_radix(hex, 16).map_err(|_| "invalid Sedna deposit balance".into())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn deposit_answers_must_match_each_requested_address() {
+        let accounts = [Address::repeat_byte(1), Address::repeat_byte(2)];
+        let rows: Vec<_> = accounts
+            .iter()
+            .map(|a| (format!("{a:#x}"), "0x2a".to_owned()))
+            .collect();
+        assert_eq!(
+            parse_deposits(&accounts, rows.clone()).unwrap(),
+            [U256::from(42); 2]
+        );
+        assert!(parse_deposits(&accounts, rows[..1].to_vec()).is_err());
+        assert!(parse_deposits(&accounts[..1], rows.clone()).is_err());
+        assert!(parse_deposits(&accounts, rows.iter().rev().cloned().collect()).is_err());
+        for value in ["0x", "0xgg", "", "42"] {
+            let mut bad = rows.clone();
+            bad[0].1 = value.to_owned();
+            assert!(parse_deposits(&accounts, bad).is_err());
+        }
+    }
+}

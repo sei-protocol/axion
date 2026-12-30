@@ -60,6 +60,16 @@ target/release/axion-sednaload --lanes-file lanes.json --auth mldsa65 \
 
 Only sponsor transfers are grouped. A single remaining transfer uses the ordinary SIP-5 encoding. Each transfer keeps its own destination, amount, gas limit, nonce and receipt. The RPC must acknowledge the first member's hash and every receipt must succeed before payload submission. A rejected batch ends the run without an automatic retry. Each payload remains independently signed and coded.
 
+### Reducing funding round trips
+
+Use `--bulk-deposits` when every validator supports `sedna_getDeposits`. It reads up to 64 real balances per call, checks the returned addresses in order and polls only outstanding deposits on each lane. A malformed preflight response stops funding. During visibility checks an RPC error counts against the affected lane, while a lagging balance is polled again. The default uses separate `eth_getBalance` requests for older nodes.
+
+In ramp mode, `--fund-ahead 4` prepares up to four waves of exact signed IDs for one funding pass. Each ID retains its own deposit. Transfers across waves can share a SIP-8 signature. The client caps a group at 16 waves and 256 payloads, shortens it for the expiry window and never crosses a ramp step. Each later wave checks the current height before submission. The client waits for successful receipts before reusing a sender and stops on a failure. The default of one retains the original overlapping receipt collection. Adaptive lane exclusion with `--max-misses` requires the default because exclusions change the next signed plan.
+
+**Funding ahead can strand deposits.** A fee increase, expiry or earlier failed transaction can leave paid IDs unused. The benchmark includes all preparation, funding, submission and receipt time. Compare `funding_groups` and `funding_ms` with `nonce_wait_ms` (time waiting to reuse senders), `receipt_drain_ms` and successful payload receipts. A shorter funding phase can move the wait to payload execution.
+
+For an A/B run on fresh chains, hold the SIP-8 batch size, number of senders, payloads and ramp fixed. Compare the default flags, `--bulk-deposits` alone, and `--bulk-deposits --fund-ahead 4`. Use a step with at least four payloads per sender to exercise the full window.
+
 ## Reading the result
 
 - In JSON output with `--ramp`, each step records `preparation_ms` for payload signing and coding, `funding_ms` for deposit checks, transfers, funding receipts and visibility, `submission_ms` for paced payload submissions and `receipt_drain_ms` for remaining receipts at the end of the step. The times omit wave scheduling waits and price and height queries outside those phases. The receipt drain overlaps no earlier work. It excludes time already spent waiting in the background.

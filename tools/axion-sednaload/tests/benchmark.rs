@@ -384,9 +384,13 @@ mod pq_rpc {
         RequireOverlap,
         RevertFollower,
         WrongBatchAck,
+        RevertPayload,
+        ExpireNextWave,
+        IncompletePage,
     }
 
     pub(super) struct RunOut {
+        pub(super) deposit_reads: usize,
         pub(super) funding_bytes: usize,
         pub(super) receipts: BTreeSet<B256>,
         pub(super) raw_txs: Vec<Vec<u8>>,
@@ -397,6 +401,7 @@ mod pq_rpc {
 
     pub(super) fn run_custom(extra_args: &[&str], lanes: usize, case: Case) -> RunOut {
         let mut require_overlap = case == Case::RequireOverlap;
+        let mut deposit_reads = 0;
         let mut funding_bytes = 0;
         let mut receipts = BTreeSet::new();
         let mut held: Option<(String, TcpStream, String)> = None;
@@ -450,7 +455,29 @@ mod pq_rpc {
                     let result = match method {
                         "eth_chainId" => json!(format!("{CHAIN:#x}")),
                         "eth_gasPrice" => json!(format!("{QUOTE:#x}")),
+                        "eth_blockNumber"
+                            if case == Case::ExpireNextWave && !bundles.is_empty() =>
+                        {
+                            json!("0x40")
+                        }
                         "eth_blockNumber" => json!("0x10"),
+                        "sedna_getDeposits" => {
+                            deposit_reads += 1;
+                            let keys = req["params"][0].as_array().unwrap();
+                            assert!((1..=64).contains(&keys.len()));
+                            let mut rows: Vec<_> = keys
+                                .iter()
+                                .map(|addr| {
+                                    let who = addr.as_str().unwrap().parse::<Address>().unwrap();
+                                    let amount = deposits.entry(who).or_insert(0u128);
+                                    json!([addr, format!("{amount:#x}")])
+                                })
+                                .collect();
+                            if case == Case::IncompletePage {
+                                rows.pop();
+                            }
+                            json!(rows)
+                        }
                         "eth_getTransactionCount" => {
                             let who = req["params"][0]
                                 .as_str()
@@ -519,8 +546,10 @@ mod pq_rpc {
                             let h = req["params"][0].as_str().unwrap();
                             let hash = h.parse::<B256>().unwrap();
                             receipts.insert(hash);
-                            let failed =
-                                case == Case::RevertFollower && hash == keccak256(&raw_txs[1]);
+                            let failed = (case == Case::RevertFollower
+                                && hash == keccak256(&raw_txs[1]))
+                                || (case == Case::RevertPayload
+                                    && !raw_txs.iter().any(|tx| keccak256(tx) == hash));
                             let status = if failed { "0x0" } else { "0x1" };
                             json!({"transactionHash": h, "status": status})
                         }
@@ -573,12 +602,85 @@ mod pq_rpc {
             }
         }
         RunOut {
+            deposit_reads,
             funding_bytes,
             receipts,
             raw_txs,
             bundles,
             initial,
             output: child.wait_with_output().unwrap(),
+        }
+    }
+}
+
+#[test]
+fn prepaid_waves_need_matched_deposits_unexpired_ids_and_ordered_nonce_receipts() {
+    use pq_rpc::{run_custom, Case};
+    for case in [
+        Case::Normal,
+        Case::RevertPayload,
+        Case::ExpireNextWave,
+        Case::IncompletePage,
+    ] {
+        let run = run_custom(
+            &[
+                "--auth",
+                "mldsa65",
+                "--payload-bytes",
+                "1024",
+                "--seed",
+                "1,3",
+                "--funding-seed",
+                "2",
+                "--bulk-deposits",
+                "--fund-ahead",
+                "3",
+                "--funding-batch-size",
+                "16",
+                "--ramp",
+                "50:100ms",
+            ],
+            5,
+            case,
+        );
+        let stats: Value = serde_json::from_slice(&run.output.stdout).unwrap();
+        assert_eq!(run.output.status.success(), case == Case::Normal, "{stats}");
+        if case == Case::IncompletePage {
+            assert!(run.raw_txs.is_empty());
+            assert!(run.bundles.is_empty());
+            assert_eq!(run.deposit_reads, 1);
+            continue;
+        }
+        let step = &stats["ramp_steps"][0];
+        assert_eq!(step["funding_groups"], 1);
+        assert_eq!(step["funding_submissions"], 1);
+        assert_eq!(run.raw_txs.len(), 5);
+        assert_eq!(run.deposit_reads, 6);
+        let mut nonces = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+        for (_, raw) in &run.bundles {
+            let b = axion_sedna::Bundle::decode(raw).unwrap();
+            nonces
+                .entry(b.header.pre.sender)
+                .or_default()
+                .insert(b.header.pre.nonce);
+        }
+        assert_eq!(nonces.len(), 2);
+        if case == Case::Normal {
+            assert_eq!(run.bundles.len(), 25);
+            assert_eq!(stats["txs_executed"], 5);
+            assert_eq!(run.receipts.len(), 10);
+            assert!(nonces
+                .values()
+                .all(|n| n.iter().copied().eq(0..n.len() as u64)));
+        } else {
+            assert_eq!(run.bundles.len(), 10);
+            assert!(nonces.values().all(|n| n.iter().copied().eq([0])));
+            assert_eq!(stats["txs_attempted"], 2);
+            if case == Case::RevertPayload {
+                assert_eq!(stats["txs_reverted"], 2);
+            } else {
+                assert!(stats["stop_reason"].as_str().unwrap().contains("expired"));
+            }
         }
     }
 }

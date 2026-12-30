@@ -401,6 +401,7 @@ mod pq_rpc {
 
     pub(super) fn run_custom(extra_args: &[&str], lanes: usize, case: Case) -> RunOut {
         let mut require_overlap = case == Case::RequireOverlap;
+        let mut block_reads = 0;
         let mut deposit_reads = 0;
         let mut funding_bytes = 0;
         let mut receipts = BTreeSet::new();
@@ -542,7 +543,36 @@ mod pq_rpc {
                             }
                             json!(format!("{hash:#x}"))
                         }
+                        "eth_getBlockReceipts" => {
+                            block_reads += 1;
+                            let height = req["params"][0].as_str().unwrap();
+                            let row = |hash: B256, status: &str| json!({"blockNumber":height, "transactionHash":format!("{hash:#x}"), "status":status});
+                            // Missing, empty and unrelated blocks must not advance
+                            // the requested transaction count.
+                            match height {
+                                "0x11" if block_reads == 1 => Value::Null,
+                                "0x11" => json!([]),
+                                "0x12" => json!([row(B256::ZERO, "0x1")]),
+                                "0x13" | "0x14" => {
+                                    let mut rows = Vec::new();
+                                    for (i, tx) in raw_txs.iter().enumerate() {
+                                        if (height == "0x13") == (i == 0) {
+                                            let hash = keccak256(tx);
+                                            receipts.insert(hash);
+                                            let failed = i == 1 && case == Case::RevertFollower;
+                                            rows.push(row(
+                                                hash,
+                                                if failed { "0x0" } else { "0x1" },
+                                            ));
+                                        }
+                                    }
+                                    json!(rows)
+                                }
+                                _ => panic!("read past receipt block"),
+                            }
+                        }
                         "eth_getTransactionReceipt" => {
+                            assert!(!extra_args.contains(&"--block-receipts"));
                             let h = req["params"][0].as_str().unwrap();
                             let hash = h.parse::<B256>().unwrap();
                             receipts.insert(hash);
@@ -683,6 +713,51 @@ fn prepaid_waves_need_matched_deposits_unexpired_ids_and_ordered_nonce_receipts(
             }
         }
     }
+}
+
+#[test]
+fn block_receipts_match_plain_hashes_and_stop_fanout_on_a_reverted_deposit() {
+    use pq_rpc::{run_custom, Case};
+    let args = [
+        "--mode",
+        "plain",
+        "--auth",
+        "mldsa65",
+        "--seed",
+        "1,3",
+        "--block-receipts",
+        "--ramp",
+        "20:100ms",
+    ];
+    let plain = run_custom(&args, 5, Case::Normal);
+    let stats: Value = serde_json::from_slice(&plain.output.stdout).unwrap();
+    assert!(plain.output.status.success(), "{stats}");
+    assert_eq!(stats["txs_executed"], 2);
+    assert_eq!(plain.receipts.len(), 2);
+
+    let run = run_custom(
+        &[
+            "--auth",
+            "mldsa65",
+            "--seed",
+            "1,3",
+            "--funding-seed",
+            "2",
+            "--bulk-deposits",
+            "--funding-batch-size",
+            "2",
+            "--block-receipts",
+            "--ramp",
+            "20:100ms",
+        ],
+        5,
+        Case::RevertFollower,
+    );
+    let stats: Value = serde_json::from_slice(&run.output.stdout).unwrap();
+    assert!(!run.output.status.success());
+    assert_eq!(run.receipts.len(), 2);
+    assert!(run.bundles.is_empty());
+    assert!(stats["stop_reason"].as_str().unwrap().contains("reverted"));
 }
 
 #[test]

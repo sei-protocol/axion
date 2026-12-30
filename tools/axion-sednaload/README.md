@@ -38,6 +38,8 @@ To compare signing, envelope construction, PQ verification, local admission chec
 RAYON_NUM_THREADS=1 cargo test --release --locked -p axion-sednaload --bin axion-sednaload costs::five_lane_costs -- --ignored --nocapture
 ```
 
+For isolated test networks, add `--block-receipts` to **both** arms. Each batch scans `eth_getBlockReceipts` starting immediately after the head observed before its first submission. The client retries a missing block and counts only the requested transaction hashes. It still checks every sponsor member. This cuts polling on wide batches but also downloads unrelated receipts and can read overlapping blocks for concurrent waves. The default polls each transaction hash individually.
+
 On a live validator compare changes in `axion_sedna_verified_bundles_total`, `axion_sedna_dropped_capacity_total`, `axion_sedna_dropped_invalid_total` and `axion_sedna_decoded_payloads_total`. The counter `axion_sedna_reused_checks_total` counts distinct local bundles that reused both signature checks. A capacity drop can be a surplus bundle. Only successful payload receipts count as executed transactions. Parent-state wait time is recorded separately in `axion_stage_wait_seconds_total{stage="decode",on="sedna_parent"}`.
 
 ## Funding
@@ -62,7 +64,7 @@ Only sponsor transfers are grouped. A single remaining transfer uses the ordinar
 
 ### Reducing funding round trips
 
-Use `--bulk-deposits` when every validator supports `sedna_getDeposits`. It reads up to 64 real balances per call, checks the returned addresses in order and polls only outstanding deposits on each lane. A malformed preflight response stops funding. During visibility checks an RPC error counts against the affected lane, while a lagging balance is polled again. The default uses separate `eth_getBalance` requests for older nodes.
+Use `--bulk-deposits` when every validator supports `sedna_getDeposits`. It reads up to 64 real balances per call, queues pages within each lane, checks the returned addresses in order and polls only outstanding deposits on each lane. A malformed preflight response stops funding. During visibility checks an RPC error counts against the affected lane, while a lagging balance is polled again. The default uses separate `eth_getBalance` requests for older nodes.
 
 In ramp mode, `--fund-ahead 4` prepares up to four waves of exact signed IDs for one funding pass. Each ID retains its own deposit. Transfers across waves can share a SIP-8 signature. The client caps a group at 16 waves and 256 payloads, shortens it for the expiry window and never crosses a ramp step. Each later wave checks the current height before submission. The client waits for successful receipts before reusing a sender and stops on a failure. The default of one retains the original overlapping receipt collection. Adaptive lane exclusion with `--max-misses` requires the default because exclusions change the next signed plan.
 

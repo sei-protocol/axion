@@ -203,6 +203,10 @@ struct Args {
     #[arg(long)]
     bulk_deposits: bool,
 
+    /// Fetch each block's receipts for a batch instead of polling each hash (isolated devnets).
+    #[arg(long)]
+    block_receipts: bool,
+
     /// Prepay this many waves together in Sedna ramp mode, up to 256 payloads per group.
     #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u16).range(1..=16))]
     fund_ahead: u16,
@@ -566,12 +570,13 @@ struct Benchmark<'a> {
 }
 
 impl Benchmark<'_> {
+    /// Return the last observed head before payload submission.
     async fn fund(
         &mut self,
         batch: &mut [Payload],
         expiry: u64,
         price: u128,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         // A retry may have the same signed ID. Never top it up against a
         // stale balance while the previous transfer is still in the pool.
         let funding = if let Some(sponsor) = &self.sponsor {
@@ -637,9 +642,13 @@ impl Benchmark<'_> {
             // Only signatures may run ahead. Preserve the sponsor's nonce
             // order and wait for every member's own execution receipt.
             let mut hashes = Vec::with_capacity(transfers.len());
+            let mut receipt_head = None;
             for tx in signed {
                 // Funding must apply at least one road before inclusion.
                 let head = rpc::number(&self.observer, "eth_blockNumber").await?;
+                if self.args.block_receipts {
+                    receipt_head.get_or_insert(head);
+                }
                 if expiry.saturating_sub(head) < 2 {
                     return Err("not enough roads left to fund and include the bundle".into());
                 }
@@ -652,22 +661,24 @@ impl Benchmark<'_> {
                 self.summary.funding_wire_bytes += tx.wire.len();
                 hashes.extend(tx.hashes);
             }
-            if let Some(err) = rpc::receipts(&self.observer, hashes, self.receipt_timeout)
-                .await
-                .failure
+            if let Some(err) =
+                rpc::receipts(&self.observer, hashes, self.receipt_timeout, receipt_head)
+                    .await
+                    .failure
             {
                 return Err(format!("deposit failed ({err})"));
             }
         }
 
         self.wait_for_deposits(batch).await?;
-        if rpc::number(&self.observer, "eth_blockNumber").await? >= expiry {
+        let head = rpc::number(&self.observer, "eth_blockNumber").await?;
+        if head >= expiry {
             return Err(
                 "bundle expired during funding. Increase --expiry-window or use fewer senders"
                     .into(),
             );
         }
-        Ok(())
+        Ok(head)
     }
 
     // Check visibility concurrently. Once every payload has enough rows,
@@ -691,14 +702,22 @@ impl Benchmark<'_> {
         let mut tasks = JoinSet::new();
         let mut remaining = batch.len();
         let mut deadline = Instant::now() + self.receipt_timeout;
+        // Some validators allow only one bulk read. Queue pages within
+        // a lane and keep different validators independent.
+        let gates: BTreeMap<_, _> = lanes
+            .keys()
+            .map(|&lane| (lane, Arc::new(tokio::sync::Mutex::new(()))))
+            .collect();
         let read = |lane: LaneKey, page: Vec<(usize, Address, U256)>, retry: bool| {
             let client = self.lanes[&lane].clone();
+            let gate = gates[&lane].clone();
             async move {
                 if retry {
                     tokio::time::sleep(rpc::POLL).await;
                 }
                 let result = if bulk {
                     let keys: Vec<_> = page.iter().map(|row| row.1).collect();
+                    let _permit = gate.lock().await;
                     rpc::deposits(&client, &keys).await
                 } else {
                     rpc::balance(&client, page[0].1).await.map(|b| vec![b])
@@ -868,9 +887,8 @@ impl Benchmark<'_> {
                     ));
                 }
             }
-            let expiry = rpc::number(&self.observer, "eth_blockNumber")
-                .await?
-                .saturating_add(args.expiry_window);
+            let mut head = rpc::number(&self.observer, "eth_blockNumber").await?;
+            let expiry = head.saturating_add(args.expiry_window);
             let mut batch = Wave {
                 mode: args.mode,
                 calldata: &calldata,
@@ -882,9 +900,10 @@ impl Benchmark<'_> {
             .prepare(&mut client, &mut senders[..len])
             .await?;
             if matches!(args.mode, Mode::Sedna) {
-                self.fund(&mut batch, expiry, price).await?;
+                head = self.fund(&mut batch, expiry, price).await?;
             }
-            self.submit(&mut client, batch).await?;
+            self.submit(&mut client, batch, args.block_receipts.then_some(head))
+                .await?;
         }
         Ok(())
     }
@@ -942,6 +961,7 @@ impl Benchmark<'_> {
                 if let Some(wait) = wave_target.checked_duration_since(Instant::now()) {
                     tokio::time::sleep(wait).await;
                 }
+                let mut head;
                 if pending.is_empty() {
                     let quote = match gas_price_rpc(&self.observer).await {
                         Ok(q) => q,
@@ -950,13 +970,14 @@ impl Benchmark<'_> {
                             break;
                         }
                     };
-                    expiry = match rpc::number(&self.observer, "eth_blockNumber").await {
-                        Ok(head) => head.saturating_add(args.expiry_window),
+                    head = match rpc::number(&self.observer, "eth_blockNumber").await {
+                        Ok(height) => height,
                         Err(e) => {
                             setup_err = Some(e);
                             break;
                         }
                     };
+                    expiry = head.saturating_add(args.expiry_window);
                     let started = Instant::now();
                     let wave = Wave {
                         mode: args.mode,
@@ -989,9 +1010,12 @@ impl Benchmark<'_> {
                             .await;
                         funding_groups += 1;
                         funding += started.elapsed();
-                        if let Err(e) = funded {
-                            setup_err = Some(e);
-                            break;
+                        match funded {
+                            Ok(height) => head = height,
+                            Err(e) => {
+                                setup_err = Some(e);
+                                break;
+                            }
                         }
                     }
                     pending = group.into();
@@ -999,7 +1023,7 @@ impl Benchmark<'_> {
                     // The deposit wait checked the first wave. Later waves
                     // also need room to land after the current applied head.
                     match rpc::number(&self.observer, "eth_blockNumber").await {
-                        Ok(head) if head < expiry => {}
+                        Ok(height) if height < expiry => head = height,
                         Ok(_) => {
                             setup_err = Some("prepaid wave expired before submission".into());
                             break;
@@ -1010,6 +1034,7 @@ impl Benchmark<'_> {
                         }
                     }
                 }
+                let receipt_head = args.block_receipts.then_some(head);
                 let batch = pending.drain(..len).collect();
                 let (hashes, attempted, submitted, unsent, err) = self
                     .submit_paced(client, batch, step_start, offset, step.target_tps)
@@ -1028,7 +1053,8 @@ impl Benchmark<'_> {
                     // successful receipts before reusing a sender.
                     let started = Instant::now();
                     let receipts =
-                        rpc::receipts(&self.observer, hashes, self.receipt_timeout).await;
+                        rpc::receipts(&self.observer, hashes, self.receipt_timeout, receipt_head)
+                            .await;
                     nonce_wait += started.elapsed();
                     step_executed += receipts.succeeded;
                     step_reverted += receipts.reverted;
@@ -1043,8 +1069,9 @@ impl Benchmark<'_> {
                 } else if !hashes.is_empty() {
                     let observer = self.observer.clone();
                     let timeout = self.receipt_timeout;
-                    receipt_tasks
-                        .spawn(async move { rpc::receipts(&observer, hashes, timeout).await });
+                    receipt_tasks.spawn(async move {
+                        rpc::receipts(&observer, hashes, timeout, receipt_head).await
+                    });
                 }
             }
 
@@ -1249,6 +1276,7 @@ impl Benchmark<'_> {
         &mut self,
         client: &mut SednaClient,
         batch: Vec<Payload>,
+        receipt_head: Option<u64>,
     ) -> Result<(), String> {
         let start = Instant::now();
         let mut hashes = Vec::with_capacity(batch.len());
@@ -1324,7 +1352,8 @@ impl Benchmark<'_> {
             stats.txs_submitted += 1;
         }
         self.submission_time += start.elapsed();
-        let receipts = rpc::receipts(&self.observer, hashes, self.receipt_timeout).await;
+        let receipts =
+            rpc::receipts(&self.observer, hashes, self.receipt_timeout, receipt_head).await;
         stats.txs_executed += receipts.succeeded;
         stats.txs_reverted += receipts.reverted;
         stats.txs_timed_out += receipts.timed_out;

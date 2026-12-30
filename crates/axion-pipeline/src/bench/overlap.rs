@@ -1,0 +1,250 @@
+//! Controlled replay using the follower's sender cache, pools and Chain.
+//! No networking, AppQCs, disk recording or external arrival delays.
+use super::{bench_chain, decode_apart, genesis, txs, Block, Chain, Network, Tip, DECODED_AHEAD};
+use crate::metrics::METRICS;
+use alloy_primitives::keccak256;
+use axion_blockstm::{BlockStm, ExactRepair};
+use axion_engine::Sequential;
+use axion_evm_tx::{Path, Signed, RECOVERED};
+use axion_giga::block::execute;
+use axion_storage::Computed;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{sync_channel, TryRecvError, TrySendError};
+use std::time::{Duration, Instant};
+use std::{env, fs};
+
+#[derive(Default)]
+struct Times {
+    first: Duration,
+    empty: Duration,
+    stalls: usize,
+    ready: usize,
+    full: Duration,
+    decode: Duration,
+    wall: Duration,
+}
+
+fn block(i: usize, txs: &[Vec<u8>]) -> Block {
+    let height = i as u64 + 1;
+    Block {
+        height,
+        timestamp: 1_700_000_000 + height,
+        time_nanos: (1_700_000_000 + height) * 1_000_000_000,
+        prevrandao: [0; 32],
+        hash: keccak256(height.to_be_bytes()).0,
+        txs: txs.to_vec(),
+    }
+}
+
+fn reference(text: &str, blocks: &[Block]) -> Vec<(Tip, Computed, u64)> {
+    let mut state = genesis(text);
+    let mut tip = Tip::default();
+    let network = Network::giga_testnet_0(u64::MAX / 4);
+    blocks
+        .iter()
+        .map(|b| {
+            let out = execute(&Sequential, &mut state, &network, &tip, b.clone()).unwrap();
+            assert_eq!(out.output.receipts.len(), b.txs.len());
+            tip = out.tip;
+            (
+                tip,
+                Computed {
+                    app: tip.app_hash,
+                    state: out.state_hash,
+                    bud: out.bud_hash,
+                    receipts: out.receipt_hash,
+                },
+                out.output.gas_used,
+            )
+        })
+        .collect()
+}
+
+// The inline control decodes the next road synchronously before sealing.
+// Both paths keep the usual overlap between sealing and planning.
+fn replay(
+    chain: &mut Chain,
+    blocks: Vec<Block>,
+    inline: bool,
+    expected: &[(Tip, Computed, u64)],
+) -> Times {
+    let recoverer = chain.recoverer.clone();
+    let network = chain.network.clone();
+    let senders = chain.senders.clone();
+    let decode = move |block| decode_apart(&recoverer, &network, block, &|h| senders.take(h));
+    let mut times = Times::default();
+    let n = blocks.len();
+    let (send, receive) = sync_channel(DECODED_AHEAD);
+    let mut input = blocks.into_iter();
+    let mut ahead = None;
+    let start = Instant::now();
+    let producer = if inline {
+        None
+    } else {
+        let decode = decode.clone();
+        let pending = std::mem::take(&mut input);
+        Some(std::thread::spawn(move || {
+            let (mut decoding, mut full) = (Duration::ZERO, Duration::ZERO);
+            for b in pending {
+                let t = Instant::now();
+                let decoded = decode(b);
+                decoding += t.elapsed();
+                match send.try_send(decoded) {
+                    Ok(()) => (),
+                    Err(TrySendError::Full(road)) => {
+                        let t = Instant::now();
+                        send.send(road).unwrap();
+                        full += t.elapsed();
+                    }
+                    Err(TrySendError::Disconnected(_)) => panic!("consumer stopped"),
+                }
+            }
+            (decoding, full)
+        }))
+    };
+    for (i, (tip, computed, gas)) in expected.iter().enumerate() {
+        let mut sync_decode = || {
+            let t = Instant::now();
+            let road = decode(input.next().unwrap());
+            times.decode += t.elapsed();
+            road
+        };
+        let planned = match ahead.take() {
+            Some(plan) => plan,
+            None => {
+                let road = if i == 0 {
+                    let road = if inline {
+                        sync_decode()
+                    } else {
+                        receive.recv().unwrap()
+                    };
+                    times.first = start.elapsed();
+                    road
+                } else {
+                    match receive.try_recv() {
+                        Ok(road) => road,
+                        Err(TryRecvError::Empty) => {
+                            let t = Instant::now();
+                            let road = receive.recv().unwrap();
+                            times.empty += t.elapsed();
+                            times.stalls += 1;
+                            road
+                        }
+                        Err(TryRecvError::Disconnected) => panic!("missing road"),
+                    }
+                };
+                chain.execute_road(road)
+            }
+        };
+        let next = if i + 1 == n {
+            None
+        } else if inline {
+            Some(sync_decode())
+        } else {
+            let next = receive.try_recv().ok();
+            times.ready += usize::from(next.is_some());
+            next
+        };
+        let (sealed, next) = chain.hash_and_execute_next(planned, next);
+        ahead = next;
+        chain.apply_road(sealed).map_err(|_| "apply").unwrap();
+        chain.settle().map_err(|_| "settle").unwrap();
+        chain.hand_off().map_err(|_| "hand off").unwrap();
+        assert_eq!(&chain.tip, tip);
+        let head = chain.head.as_ref().unwrap();
+        assert_eq!(head.number, i as u64 + 1);
+        assert_eq!(head.gas_used, *gas);
+        assert_eq!(chain.hashes.computed.get(&head.number), Some(computed));
+    }
+    if let Some(thread) = producer {
+        (times.decode, times.full) = thread.join().unwrap();
+    }
+    times.wall = start.elapsed();
+    times
+}
+
+#[test]
+#[ignore = "set AXION_FOLLOW_BENCH to signed fixture directories and run alone"]
+fn signed_overlap() {
+    let number = |name, default| env::var(name).map_or(default, |v| v.parse::<usize>().unwrap());
+    let road = number("ROAD", 500);
+    let mode = number("ENGINE", 51);
+    let passes = number("PASSES", 4);
+    assert!(matches!(mode, 1 | 51) && passes > 0 && road > 0);
+    let profiles = env::var("PROFILES").unwrap_or_else(|_| "inline,0,50,100".into());
+    let profiles: Vec<_> = profiles.split(',').collect();
+    for dir in env::var("AXION_FOLLOW_BENCH").unwrap().split(',') {
+        let name = dir.rsplit('/').next().unwrap();
+        let txs = txs(dir);
+        assert!(!txs.is_empty());
+        let text = fs::read_to_string(format!("{dir}/genesis.txt")).unwrap();
+        let blocks: Vec<_> = txs
+            .chunks(road)
+            .enumerate()
+            .map(|(i, x)| block(i, x))
+            .collect();
+        let expected = reference(&text, &blocks);
+        let signed: Vec<_> = txs
+            .into_iter()
+            .map(|raw| Signed::decode(raw).unwrap())
+            .collect();
+        for pass in 0..passes {
+            for j in 0..profiles.len() {
+                let at = if j % 2 == 0 {
+                    j / 2
+                } else {
+                    profiles.len() - j.div_ceil(2)
+                };
+                let profile = profiles[(at + pass) % profiles.len()];
+                let inline = profile == "inline";
+                let known = if inline {
+                    0
+                } else {
+                    profile.parse::<usize>().unwrap()
+                };
+                assert!(known <= 100);
+                let mut chain = bench_chain(genesis(&text), None);
+                if mode == 51 {
+                    chain.engine = Box::new(ExactRepair::with_mode(BlockStm::default(), mode));
+                }
+                // Model successful RPCs verified before the first road arrives.
+                for (i, tx) in signed.iter().enumerate() {
+                    if i * known / 100 != (i + 1) * known / 100 {
+                        chain.senders.keep_forwarded(tx, 1);
+                    }
+                }
+                let recovered = &RECOVERED[Path::Follow as usize].count;
+                let taken = &axion_admission::METRICS.forwarded_senders_taken;
+                let (r, h) = (recovered.load(Relaxed), taken.load(Relaxed));
+                let stages = || {
+                    [
+                        METRICS.plan_nanos.load(Relaxed),
+                        METRICS.seal_nanos.load(Relaxed),
+                        METRICS.apply_nanos.load(Relaxed),
+                        METRICS.plan_seal_wait_nanos.load(Relaxed),
+                        METRICS.seal_plan_wait_nanos.load(Relaxed),
+                    ]
+                };
+                let before = stages();
+                let times = replay(&mut chain, blocks.clone(), inline, &expected);
+                let mut elapsed = stages();
+                for (value, start) in elapsed.iter_mut().zip(before) {
+                    *value -= start;
+                }
+                let [plan, seal, apply, wait_seal, wait_plan] = elapsed;
+                let misses = recovered.load(Relaxed) - r;
+                let hits = taken.load(Relaxed) - h;
+                assert_eq!((misses + hits) as usize, signed.len());
+                assert_eq!(
+                    hits as usize,
+                    signed.len() * known / 100,
+                    "expected distinct classical transactions fitting the forwarding cache"
+                );
+                println!("overlap,{name},{mode},{pass},{profile},{},{hits},{misses},{},{},{},{},{},{},{},{plan},{seal},{apply},{wait_seal},{wait_plan}",
+                    blocks.len(), times.ready, times.stalls, times.wall.as_nanos(),
+                    times.first.as_nanos(), times.empty.as_nanos(), times.decode.as_nanos(),
+                    times.full.as_nanos());
+            }
+        }
+    }
+}

@@ -7,6 +7,9 @@
 //! senders up front, as a member that admitted them; `STORE=1` records into
 //! a history database as a validator does.
 
+#[cfg(feature = "exact-repair")]
+mod overlap;
+
 use std::sync::mpsc::sync_channel;
 
 use alloy_primitives::{keccak256, U256};

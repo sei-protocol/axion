@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+exact-repair = ["axion-blockstm/exact-repair"]
 bud-proofs = ["axion-giga/bud-proofs", "axion-rpc/bud-proofs", "axion-storage/bud-proofs"]
 pq = [
     "dep:axion-pq",

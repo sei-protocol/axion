@@ -551,6 +551,7 @@ struct Coded {
 
 #[derive(Default)]
 struct Submission {
+    acknowledged: usize,
     hashes: Vec<B256>,
     failure: Option<String>,
 }
@@ -761,9 +762,9 @@ impl Benchmark<'_> {
             stats.submission_ms += elapsed.as_millis();
             submit_window = start.elapsed();
             self.summary.txs_attempted += len;
-            self.summary.txs_submitted += submission.hashes.len();
+            self.summary.txs_submitted += submission.acknowledged;
             stats.txs_attempted += len;
-            stats.txs_submitted += submission.hashes.len();
+            stats.txs_submitted += submission.acknowledged;
             let drain = Instant::now();
             let receipts = rpc::receipts(
                 &self.observer,
@@ -820,12 +821,14 @@ impl Benchmark<'_> {
             self.summary.total_wire_bytes += raw.len();
             self.summary.bundles_sent += 1;
             let rpc = self.observer.clone();
-            tasks.spawn(async move { rpc::send(&rpc, &raw).await });
+            let hash = keccak256(&raw);
+            result.hashes.push(hash);
+            tasks.spawn(async move { rpc::send(&rpc, &raw, hash).await });
         }
         while let Some(joined) = tasks.join_next().await {
             match joined.map_err(|e| e.to_string()).and_then(|r| r) {
-                Ok(hash) => {
-                    result.hashes.push(hash);
+                Ok(()) => {
+                    result.acknowledged += 1;
                     self.summary.bundles_accepted += 1;
                 }
                 Err(e) => {
@@ -876,6 +879,10 @@ impl Benchmark<'_> {
                         continue;
                     }
                 };
+                // Poll the original hashes even if the lane responses get lost.
+                for (_, hashes) in &ids {
+                    result.hashes.extend_from_slice(hashes);
+                }
                 let job = async move { (batch.finish().await, ids) };
                 if self.args.max_misses.is_some() {
                     ordered.push_back(job);
@@ -909,7 +916,7 @@ impl Benchmark<'_> {
                     stats.excluded_lanes += client.observe_report(&report).len();
                 }
                 if report.accepted.len() >= needed {
-                    result.hashes.extend(hashes);
+                    result.acknowledged += hashes.len();
                 } else {
                     let reason = report
                         .failed

@@ -27,7 +27,7 @@ args=(--lanes-file lanes.json --auth mldsa65 --seed 1,2,3,4,5,6,7,8,9,10,11,12,1
 | `--variant` | rateless | Use `mds` for a fixed-threshold comparison. |
 | `--fixed-symbol-grid` | disabled | Compare against the original fixed widths. A nonzero informational bounty also selects this grid. |
 
-Each transaction keeps its own signature, nonce, gas limit and hash. The first sender's dissemination key signs the outer envelope. A group reserves the sum of its members' gas limits. The client shrinks groups that exceed 128 KiB or have no certified plan. Choose a size whose combined reservation fits the network road and lane limits. A group can fail to reconstruct as a whole. A well-framed group can contain a mix of successful, reverted and dropped transactions.
+Each transaction keeps its own signature, nonce, gas limit and hash. The first sender's dissemination key signs the outer envelope. Keep `--gas-limit` within the network transaction cap for both singletons and individual group members. RPC admission can accept a larger outer reservation because a group reserves the sum of its members' gas limits. A singleton above the transaction cap is dropped after reconstruction. The client shrinks groups that exceed 128 KiB or have no certified plan. Choose a size whose combined reservation fits the network road and lane limits. A group can fail to reconstruct as a whole. A well-framed group can contain a mix of successful, reverted and dropped transactions.
 
 The loader signs up to four independent transactions concurrently. A wave uses at most one nonce per sender and waits for receipts before reusing a sender. **With only the default seed, every wave contains one transaction.** Use enough distinct seeds to exercise both levels of batching. The count is the total across all senders. An explicit `--start-nonce` must match each pending nonce.
 
@@ -35,7 +35,7 @@ For paced tests pass `--ramp 100:2s,500:2s` in place of `--count`. The loader li
 
 ## Measurements
 
-Compare `txs_executed` and elapsed time. Only successful receipts for original member hashes count as executions. `coded_payloads` counts commitments, `bundles_sent` counts addressed shards, and `shard_requests` counts the submission RPCs after paging. `total_wire_bytes` counts raw submissions before JSON hex encoding. RPC acknowledgement alone does not establish inclusion. For groups that miss the reconstruction threshold the loader records the failure, drains accepted groups and stops before reusing nonces.
+Compare `txs_executed` and elapsed time. Only successful receipts for original member hashes count as executions. `coded_payloads` counts commitments, `bundles_sent` counts addressed shards, and `shard_requests` counts the submission RPCs after paging. `total_wire_bytes` counts raw submissions before JSON hex encoding. RPC acknowledgement alone does not establish inclusion. If replies fall short of the acknowledgement threshold, the loader reports a submission failure and stops sending. It still checks receipts for every dispatched hash until completion or timeout. A lost reply can therefore leave `txs_executed` higher than `txs_submitted`.
 
 The default polls each transaction hash. On isolated devnets, add `--block-receipts` to all runs to scan `eth_getBlockReceipts` from the first block after the head observed before submission. The client retries missing blocks and credits only requested hashes. This can also download unrelated receipts.
 

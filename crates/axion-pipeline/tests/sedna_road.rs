@@ -916,7 +916,7 @@ fn unfunded_evm_sender_cannot_spend_through_sedna() {
 }
 
 #[test]
-fn shard_only_roads_need_no_parent_reads() {
+fn sedna_parent_reads_require_plain_work_and_a_candidate_or_backlog() {
     struct NoParentRead;
     impl axion_pipeline::decoding::SednaLedger for NoParentRead {
         fn read_parent<T>(
@@ -924,7 +924,7 @@ fn shard_only_roads_need_no_parent_reads() {
             _: u64,
             _: impl FnOnce(&FlatState) -> Result<T, String>,
         ) -> Result<T, String> {
-            Err("unexpected parent read for a shard-only road".into())
+            Err("unexpected Sedna parent read".into())
         }
     }
 
@@ -953,6 +953,21 @@ fn shard_only_roads_need_no_parent_reads() {
         .collect();
     acc.ingest_road_with_gas(1, &refs, 0);
     assert!(acc.has_deferred());
+
+    // Even if all new bundles are malformed, deferred work competes with
+    // valid ordinary transactions and must still consult the parent.
+    let signer = SecpSigningKey::from_slice(&[3; 32]).unwrap();
+    let plain = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
+    let read = resolve_sedna_road(
+        &network,
+        road(2, vec![plain.clone(), vec![BUNDLE_TYPE_BYTE]]),
+        &mut vec![(lane_id_for(lane_key(1)), 2)],
+        &mut acc,
+        &NoParentRead,
+        &|_| None,
+    );
+    assert_eq!(read.err().as_deref(), Some("unexpected Sedna parent read"));
+
     let partial = fixture_for(&network, 21_000, 2).remove(0);
     let (_, outcome) = resolve_sedna_road(
         &network,
@@ -967,6 +982,33 @@ fn shard_only_roads_need_no_parent_reads() {
     assert_eq!(outcome.verified_bundles, 1);
     assert_eq!(outcome.decoded.len(), 1);
     assert!(!acc.has_deferred());
+
+    // With no backlog, a repeated malformed wire, wrong lane, bad ID and
+    // unmapped wire all count individually, without reading the parent.
+    let mut bad_id = Bundle::decode(&raw[0]).unwrap();
+    bad_id.tx_id[0] ^= 1;
+    let inputs = vec![
+        plain,
+        vec![BUNDLE_TYPE_BYTE],
+        vec![BUNDLE_TYPE_BYTE],
+        raw[1].clone(),
+        bad_id.encode(),
+        raw[0].clone(),
+    ];
+    let (decoded, outcome) = resolve_sedna_road(
+        &network,
+        road(4, inputs),
+        &mut vec![(lane_id_for(lane_key(1)), 5)],
+        &mut acc,
+        &NoParentRead,
+        &|_| None,
+    )
+    .unwrap();
+    assert_eq!(decoded.txs().len(), 1);
+    assert_eq!(outcome.dropped_invalid, 5);
+    assert_eq!(outcome.verified_bundles, 0);
+    assert_eq!(outcome.expired, 2); // Closed ID and the incomplete second payload.
+    assert_eq!(acc.pending_count(), 0);
 }
 
 #[cfg(feature = "pq")]

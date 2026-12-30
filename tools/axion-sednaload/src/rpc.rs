@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use alloy_primitives::{keccak256, Address, B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use axion_sednaload::client::{receipt_status_pooled, send_plain_tx_pooled};
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::core::traits::ToRpcParams;
@@ -54,13 +54,12 @@ pub async fn balance(rpc: &HttpClient, account: Address) -> Result<U256, String>
     .await
 }
 
-pub async fn send(rpc: &HttpClient, raw: &[u8]) -> Result<B256, String> {
-    let hash = keccak256(raw);
+pub async fn send(rpc: &HttpClient, raw: &[u8], hash: B256) -> Result<(), String> {
     let ack = send_plain_tx_pooled(rpc, raw).await?;
     if ack.parse::<B256>() != Ok(hash) {
         return Err("eth_sendRawTransaction returned a different hash".into());
     }
-    Ok(hash)
+    Ok(())
 }
 
 /// Poll the whole batch concurrently. A null result is pending, never a success.

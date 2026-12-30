@@ -66,6 +66,15 @@
       },
       "name": "an insufficient reservation rejects the entire frame",
       "output": false
+    },
+    {
+      "computes": "microbatch_valid",
+      "input": {
+        "raw": "7d53444e010200000000000055f10000000302c180000000000000520700000004f8028080",
+        "reservation": 43000
+      },
+      "name": "a 20999-gas member invalidates the frame even when its total is exact",
+      "output": false
     }
   ]
 }

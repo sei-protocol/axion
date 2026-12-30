@@ -800,6 +800,12 @@ fn strip_sedna_invalid_pq(txs: &mut DecodedTxs, first_tx: usize) -> Option<Vec<u
     if first_tx >= total {
         return None;
     }
+    // The usual PQ-only suffix leaves every position unchanged. Avoid
+    // allocating two index vectors and moving the entire ordinary prefix.
+    let allowed = |tx: &DecodedTx| matches!(tx.tx_type(), 0x70 | 0x71 | 0x72 | 0x74 | 0x76);
+    if txs.dropped.is_empty() && txs.txs[first_tx..].iter().all(allowed) {
+        return None;
+    }
     let mut dropped = txs.dropped.iter().map(|d| d.index).peekable();
     let orig_indices: Vec<usize> = (0..total)
         .filter(|index| dropped.next_if_eq(index).is_none())
@@ -808,7 +814,7 @@ fn strip_sedna_invalid_pq(txs: &mut DecodedTxs, first_tx: usize) -> Option<Vec<u
     let mut remap = Vec::with_capacity(txs.txs.len());
     let mut stripped = false;
     for (orig, tx) in orig_indices.into_iter().zip(std::mem::take(&mut txs.txs)) {
-        if orig >= first_tx && !matches!(tx.tx_type(), 0x70 | 0x71 | 0x72 | 0x74 | 0x76) {
+        if orig >= first_tx && !allowed(&tx) {
             stripped = true;
             continue;
         }

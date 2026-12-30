@@ -374,6 +374,25 @@ fn run(args: &[&str], case: Case) -> (Mock, Value) {
 }
 
 #[test]
+fn explicit_cpu_affinity_takes_precedence_and_fails_before_network_setup() {
+    let out = Command::new(env!("CARGO_BIN_EXE_axion-sednaload"))
+        .env("AXION_CPU_AFFINITY", "0")
+        .args(["--cpu-affinity", "3-1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    let expected = if !cfg!(feature = "cpu-pinning") {
+        "--features cpu-pinning"
+    } else if cfg!(target_os = "linux") {
+        "reversed CPU range"
+    } else {
+        "requires Linux"
+    };
+    assert!(err.contains(expected), "{err}");
+}
+
+#[test]
 fn single_shard_rpc_preserves_unframed_transactions() {
     let (mock, stats) = run(
         &[

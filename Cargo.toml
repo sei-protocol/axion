@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/axion-affinity",
     "crates/axion-crypto",
     "crates/axion-pq",
     "tools/axion-pqload",

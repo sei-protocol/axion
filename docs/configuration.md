@@ -344,6 +344,16 @@ Offline restore and import live under `axion snapshot restore <path>` and `axion
 
 At build time, `GIT_SHA` sets the commit reported by `axion --version` and the `axion_build_info` metric.
 
+## Optional Linux CPU pinning
+
+Build with `cargo build --locked --release -p axion-follow --bin axion --features cpu-pinning`. Add the feature to any other features you use. For example, a PQ Sedna validator uses `--features pq,sedna,cpu-pinning`.
+
+For `axion node`, pass `--cpu-affinity 2,4-6` or set `AXION_CPU_AFFINITY=2,4-6`. The flag overrides the environment variable. Use decimal Linux logical CPU IDs and inclusive ranges separated by commas without spaces. Omit both to keep the launcher's placement, even in a build with the feature.
+
+The main thread applies the mask before starting workers. All workers inherit the same set and the scheduler can move them within it. This does not reserve CPUs. Automatic pool sizing observes the new mask. Explicit thread counts such as `AXION_CPUS` and `TOKIO_WORKER_THREADS` still apply.
+
+Check `Cpus_allowed_list` in `/proc/self/status` inside the container or launcher. Every requested CPU must be in the inherited set. Startup fails on an invalid mask, a partial kernel result, a platform other than Linux or a build without the feature when affinity is requested.
+
 ## Docker
 
 The Docker image contains `/usr/bin/axion` as its entrypoint. To follow the [local network](../README.md#quick-start) on Linux:

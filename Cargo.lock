@@ -870,6 +870,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-affinity"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "axion-blockstm"
 version = "0.1.0"
 dependencies = [
@@ -1006,6 +1013,7 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "axion-admission",
+ "axion-affinity",
  "axion-blockstm",
  "axion-crypto",
  "axion-engine",
@@ -1334,6 +1342,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
+ "axion-affinity",
  "axion-evm-tx",
  "axion-pq",
  "axion-pq-auth",

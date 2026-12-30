@@ -36,6 +36,11 @@ pub fn version_string() -> &'static str {
         } else {
             ""
         };
+        let affinity = if cfg!(feature = "cpu-pinning") {
+            ", cpu-pinning"
+        } else {
+            ""
+        };
         let pq = if cfg!(feature = "pq") { ", pq" } else { "" };
         let bud = if cfg!(feature = "bud-proofs") {
             ", bud-proofs"
@@ -43,7 +48,7 @@ pub fn version_string() -> &'static str {
             ""
         };
         format!(
-            "{} ({SHA}{legacy}{weighted}{bud}{pq})",
+            "{} ({SHA}{legacy}{weighted}{bud}{affinity}{pq})",
             env!("CARGO_PKG_VERSION")
         )
     })
@@ -268,6 +273,10 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct NodeArgs {
+    /// Restrict this process to Linux logical CPUs (e.g. 0,2-4) before starting workers.
+    #[arg(long, env = "AXION_CPU_AFFINITY", hide = !cfg!(feature = "cpu-pinning"))]
+    pub cpu_affinity: Option<String>,
+
     /// Node role: validator, rpc, or archive.
     #[arg(long)]
     pub role: Option<Role>,
@@ -1175,6 +1184,14 @@ fn run_node(
     log_format: Option<LogFormat>,
     args: NodeArgs,
 ) -> Result<ExitCode, CliErr> {
+    if let Some(cpus) = args.cpu_affinity.as_deref() {
+        #[cfg(feature = "cpu-pinning")]
+        axion_affinity::apply(cpus).map_err(CliErr::config)?;
+        #[cfg(not(feature = "cpu-pinning"))]
+        return Err(CliErr::config(format!(
+            "--cpu-affinity={cpus} requires a build with --features cpu-pinning"
+        )));
+    }
     let cli_layer = node_args_to_layer(args);
     let resolved = load_and_resolve(home, config_path, log_level, log_format, cli_layer)?;
 

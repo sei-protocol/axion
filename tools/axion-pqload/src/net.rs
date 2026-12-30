@@ -1265,4 +1265,43 @@ mod tests {
         }
         assert!(!dir.path().join("funders").join("3").exists());
     }
+
+    #[test]
+    fn default_pq_genesis_is_mldsa65_and_mldsa44_remains_selectable() {
+        for (explicit, expected_scheme, expected_alg) in [
+            (None, "mldsa65", ML_DSA_65),
+            (Some("mldsa44"), "mldsa44", ML_DSA_44),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut flags = HashMap::from([
+                ("dir", dir.path().to_str().unwrap()),
+                ("validators", "1"),
+                ("accounts", "1"),
+            ]);
+            if let Some(scheme) = explicit {
+                flags.insert("auth", scheme);
+                flags.insert("consensus", scheme);
+            }
+            write(&flags).unwrap();
+            let raw_genesis = fs::read(dir.path().join("genesis.json")).unwrap();
+            let genesis: serde_json::Value = serde_json::from_slice(&raw_genesis).unwrap();
+            assert_eq!(
+                genesis["pq"]["consensus_schedule"],
+                json!([[0, expected_scheme]])
+            );
+            let parsed = axion_giga::genesis::Genesis::from_bytes(&raw_genesis)
+                .expect("PQ local genesis parses strictly");
+            let reg = parsed
+                .evm_alloc
+                .accounts
+                .iter()
+                .find(|(addr, _)| *addr == axion_pq_auth::REGISTRY)
+                .expect("SIP-5 registry present");
+            let storage: HashMap<U256, U256> = reg.1.storage.iter().copied().collect();
+            let slot =
+                |s: U256| Ok::<_, Infallible>(storage.get(&s).copied().unwrap_or(U256::ZERO));
+            let params = axion_pq_auth::state::Params::read(slot).unwrap();
+            assert!(params.allowed(expected_alg));
+        }
+    }
 }

@@ -358,7 +358,7 @@ fn plain_acknowledgement_does_not_count_as_execution() {
 }
 
 #[test]
-fn mldsa44_sedna_and_plain_ramp_end_to_end() {
+fn pq_sedna_and_plain_ramp_end_to_end() {
     use alloy_primitives::keccak256;
     use std::collections::BTreeMap;
 
@@ -474,75 +474,91 @@ fn mldsa44_sedna_and_plain_ramp_end_to_end() {
         }
     }
 
-    // 1. Sedna + ML-DSA-44: reconstructed payload decodes as SIP-5 0x70 ML-DSA-44 tx.
-    let RunOut {
-        bundles, output, ..
-    } = run_custom(
-        &[
-            "--mode",
-            "sedna",
-            "--auth",
-            "mldsa44",
-            "--seed",
-            "1",
-            "--count",
-            "1",
-            "--payload-bytes",
-            "64",
-        ],
-        4,
-    );
-    assert!(output.status.success(), "{output:?}");
-    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(summary["auth"], "mldsa44");
-    assert_eq!(summary["txs_executed"], 1);
-    let refs: Vec<_> = bundles
-        .iter()
-        .map(|(lane, bytes)| (*lane, bytes.as_slice()))
-        .collect();
-    let road = Accumulator::new(MIN_FEE_PER_BYTE)
-        .ingest_paid_road(17, &refs, u64::MAX, |bundle| {
-            Ok(Some(FeeQuote {
-                payer: fee_address(CHAIN, &bundle.tx_id),
-                amount: bundle.fee(QUOTE).unwrap(),
-                balance: u128::MAX,
-            }))
-        })
-        .unwrap();
-    assert_eq!(road.decoded.len(), 1);
-    let decoded = axion_evm_tx::decode(&road.decoded[0].payload).unwrap();
-    assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
-
-    // 2. Plain + ML-DSA-44 + --ramp: two steps, all 6 txs decode as 0x70.
-    let RunOut {
-        raw_txs: raws,
-        output,
-        ..
-    } = run_custom(
-        &[
-            "--mode",
-            "plain",
-            "--auth",
-            "mldsa44",
-            "--seed",
-            "1,3",
-            "--payload-bytes",
-            "32",
-            "--ramp",
-            "20:100ms,40:100ms",
-        ],
-        1,
-    );
-    assert!(output.status.success(), "{output:?}");
-    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(summary["auth"], "mldsa44");
-    assert_eq!(summary["txs_requested"], 6);
-    assert_eq!(summary["txs_submitted"], 6);
-    assert_eq!(summary["txs_executed"], 6);
-    assert_eq!(summary["ramp_steps"].as_array().unwrap().len(), 2);
-    assert_eq!(raws.len(), 6);
-    for raw in &raws {
-        let decoded = axion_evm_tx::decode(raw).unwrap();
+    for (auth, expected_alg) in [
+        ("mldsa65", axion_pq_auth::ML_DSA_65),
+        ("mldsa44", axion_pq_auth::ML_DSA_44),
+    ] {
+        // 1. Sedna + PQ: reconstructed payload decodes as SIP-5 0x70 tx with the chosen alg.
+        let RunOut {
+            bundles, output, ..
+        } = run_custom(
+            &[
+                "--mode",
+                "sedna",
+                "--auth",
+                auth,
+                "--seed",
+                "1",
+                "--count",
+                "1",
+                "--payload-bytes",
+                "64",
+            ],
+            4,
+        );
+        assert!(output.status.success(), "{output:?}");
+        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(summary["auth"], auth);
+        assert_eq!(summary["txs_executed"], 1);
+        let refs: Vec<_> = bundles
+            .iter()
+            .map(|(lane, bytes)| (*lane, bytes.as_slice()))
+            .collect();
+        let road = Accumulator::new(MIN_FEE_PER_BYTE)
+            .ingest_paid_road(17, &refs, u64::MAX, |bundle| {
+                Ok(Some(FeeQuote {
+                    payer: fee_address(CHAIN, &bundle.tx_id),
+                    amount: bundle.fee(QUOTE).unwrap(),
+                    balance: u128::MAX,
+                }))
+            })
+            .unwrap();
+        assert_eq!(road.decoded.len(), 1);
+        let decoded = axion_evm_tx::decode(&road.decoded[0].payload).unwrap();
         assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
+        let axion_pq_auth::tx::Tx::Auth(pq) =
+            axion_pq_auth::tx::Tx::decode(&road.decoded[0].payload).unwrap()
+        else {
+            panic!("expected PqAuthTx");
+        };
+        assert_eq!(pq.alg_id, expected_alg);
+
+        // 2. Plain + PQ + --ramp: two steps, all 6 txs decode as 0x70 with the chosen alg.
+        let RunOut {
+            raw_txs: raws,
+            output,
+            ..
+        } = run_custom(
+            &[
+                "--mode",
+                "plain",
+                "--auth",
+                auth,
+                "--seed",
+                "1,3",
+                "--payload-bytes",
+                "32",
+                "--ramp",
+                "20:100ms,40:100ms",
+            ],
+            1,
+        );
+        assert!(output.status.success(), "{output:?}");
+        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(summary["auth"], auth);
+        assert_eq!(summary["txs_requested"], 6);
+        assert_eq!(summary["txs_submitted"], 6);
+        assert_eq!(summary["txs_executed"], 6);
+        assert_eq!(summary["ramp_steps"].as_array().unwrap().len(), 2);
+        assert_eq!(raws.len(), 6);
+        for raw in &raws {
+            let decoded = axion_evm_tx::decode(raw).unwrap();
+            assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
+            let axion_pq_auth::tx::Tx::Auth(pq) = axion_pq_auth::tx::Tx::decode(raw).unwrap()
+            else {
+                panic!("expected PqAuthTx");
+            };
+            assert_eq!(pq.alg_id, expected_alg);
+        }
     }
 }

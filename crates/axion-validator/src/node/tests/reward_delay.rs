@@ -180,13 +180,24 @@ fn install_pq(net: &Net) -> bool {
         assert!(status.success());
         return false;
     }
-    let schedule = hot::Schedule::new(vec![(0, Scheme::MlDsa44)]).unwrap();
+    let scheme = match std::env::var("AXION_PQ_SCHEME") {
+        Ok(name) => {
+            Scheme::parse(&name).unwrap_or_else(|| panic!("unknown AXION_PQ_SCHEME={name:?}"))
+        }
+        Err(_) => Scheme::MlDsa65,
+    };
+    let schedule = hot::Schedule::new(vec![(0, scheme)]).unwrap();
     let keys = net.seeds.iter().flat_map(|seed| {
-        [Scheme::MlDsa44, Scheme::Shake192f].map(|scheme| {
-            let key = hot::hot_key(scheme, seed);
+        let schemes: Vec<Scheme> = if scheme == Scheme::Shake192f {
+            vec![Scheme::Shake192f]
+        } else {
+            vec![scheme, Scheme::Shake192f]
+        };
+        schemes.into_iter().map(|s| {
+            let key = hot::hot_key(s, seed);
             (
                 ed25519::public(seed),
-                Public::new(scheme, &key.public()).unwrap(),
+                Public::new(s, &key.public()).unwrap(),
             )
         })
     });

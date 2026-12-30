@@ -32,9 +32,19 @@ fn reward_cost() {
     #[cfg(feature = "pq")]
     {
         use axion_pq::hot::{Public, Scheme};
-        let schemes = [Scheme::MlDsa44, Scheme::MlDsa87, Scheme::Shake192f];
-        let schedule =
-            hot::Schedule::new(vec![(0, schemes[0]), (1, schemes[1]), (2, schemes[2])]).unwrap();
+        let schemes = [
+            Scheme::MlDsa65,
+            Scheme::MlDsa44,
+            Scheme::MlDsa87,
+            Scheme::Shake192f,
+        ];
+        let schedule = hot::Schedule::new(vec![
+            (0, schemes[0]),
+            (1, schemes[1]),
+            (2, schemes[2]),
+            (3, schemes[3]),
+        ])
+        .unwrap();
         let keys = (0..axion_types::MAX_VALIDATORS).flat_map(|i| {
             schemes.map(|scheme| {
                 let key = hot::hot_key(scheme, &seed(i));
@@ -46,9 +56,10 @@ fn reward_cost() {
         });
         hot::install(1, schedule, keys).unwrap();
         for n in [4, axion_types::MAX_VALIDATORS] {
-            measure("ML-DSA-44", 0, n, 128);
-            measure("ML-DSA-87", 1, n, 128);
-            measure("SLH-DSA-SHAKE-192f", 2, n, 16);
+            measure("ML-DSA-65", 0, n, 128);
+            measure("ML-DSA-44", 1, n, 128);
+            measure("ML-DSA-87", 2, n, 128);
+            measure("SLH-DSA-SHAKE-192f", 3, n, 16);
         }
     }
 }

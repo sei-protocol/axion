@@ -88,6 +88,8 @@ for variant in ("classical", "sip5"):
     assert row["variant"] == variant
     assert row["harness_commit"] == report["commit"]
     assert row["parameters"]["--rates"] == "10,20"
+    assert row["parameters"]["--auth"] == ("classical" if variant == "classical" else "mldsa65")
+    assert row["parameters"]["--consensus"] == ("classical" if variant == "classical" else "mldsa65")
     assert row.get("baseline_commit") == (sys.argv[2] if variant == "classical" else None)
 PY
 
@@ -95,7 +97,7 @@ PY
 race RATES=99
 reject parameters VARIANTS=sip5 STEP_SECS=45
 reject parameters VARIANTS=sip5 RATES_6=30
-reject parameters VARIANTS=sip5 PQ_CONSENSUS=mldsa65
+reject parameters VARIANTS=sip5 PQ_CONSENSUS=mldsa44
 reject "used baseline" BASELINE_REF=HEAD
 [ "$(wc -l <runs)" -eq 2 ]
 

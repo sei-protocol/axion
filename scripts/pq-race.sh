@@ -7,13 +7,15 @@
 # network included. It does so for three variants:
 #   classical  BASELINE_REF built from a worktree: secp256k1 accounts and an
 #              ed25519 committee
-#   sip5       this tree: SIP-5 ML-DSA-87 accounts and a post-quantum
+#   sip5       this tree: SIP-5 ML-DSA-65 accounts and a post-quantum
 #              committee
 #   sip5-slh   this tree: SIP-5 SLH-DSA-SHAKE-192f accounts and the same
 #              committee
-#   sip5-65    this tree: SIP-5 ML-DSA-65 accounts allowed at genesis
-#   sip5-batch, sip5-slh-batch
-#              sip5 and sip5-slh whose makers sign what they send in each
+#   sip5-44    this tree: SIP-5 ML-DSA-44 accounts allowed at genesis
+#   sip5-65    alias for sip5 (ML-DSA-65 accounts)
+#   sip5-87    this tree: SIP-5 ML-DSA-87 accounts allowed at genesis
+#   sip5-batch, sip5-44-batch, sip5-65-batch, sip5-87-batch, sip5-slh-batch
+#              batched variants whose makers sign what they send in each
 #              BATCH_MS under one signature
 #
 # Environment:
@@ -31,8 +33,8 @@
 #   MAKER_SHARE   percentage of each step sent by makers (default 0)
 #   MAKER_RATE    tx/s each maker sends             (default 200)
 #   BATCH_MS      how long a maker gathers a batch  (default 100)
-#   PQ_CONSENSUS  committee signatures of the SIP-5 variants: mldsa87,
-#                 mldsa65, classical                (default mldsa87)
+#   PQ_CONSENSUS  committee signatures of the SIP-5 variants: mldsa65,
+#                 mldsa44, mldsa87, classical       (default mldsa65)
 #   BASELINE_REF  the classical baseline, must include the `axion` CLI binary
 #                 with native genesis/PEM support   (default origin/main)
 #   PQ_RACE_DIR   where networks and logs go        (default target/pq-race)
@@ -67,7 +69,7 @@ SLH_RATES=${SLH_RATES:-50 100 200 400 800}
 SLH_RATES_25=${SLH_RATES_25:-25 50 100 200 400}
 step_secs=${STEP_SECS:-30}
 accounts=${ACCOUNTS:-2000}
-pq_consensus=${PQ_CONSENSUS:-mldsa87}
+pq_consensus=${PQ_CONSENSUS:-mldsa65}
 maker_share=${MAKER_SHARE:-0}
 maker_rate=${MAKER_RATE:-200}
 batch_ms=${BATCH_MS:-100}
@@ -243,10 +245,13 @@ workloads_for_run() {
             node=
         else
             case $variant in
-            sip5) auth=mldsa87 prefix=RATES ;;
+            sip5|sip5-65) auth=mldsa65 prefix=RATES ;;
+            sip5-44) auth=mldsa44 prefix=RATES ;;
+            sip5-87) auth=mldsa87 prefix=RATES ;;
             sip5-slh) auth=shake192f prefix=SLH_RATES ;;
-            sip5-65) auth=mldsa65 prefix=RATES ;;
-            sip5-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
+            sip5-batch|sip5-65-batch) auth=mldsa65 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
+            sip5-44-batch) auth=mldsa44 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
+            sip5-87-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
             sip5-slh-batch) auth=shake192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
             *) echo "unknown variant $variant" >&2; exit 1 ;;
             esac

@@ -297,14 +297,30 @@ fn follow_bench() {
 
 #[cfg(feature = "pq")]
 #[test]
-#[ignore = "set SENDERS=<n> BATCH=<k> ROADS=<r> and run with --features pq --release"]
+#[ignore = "set SCHEME=mldsa65|mldsa44|mldsa87|shake192f SENDERS=<n> BATCH=<k> ROADS=<r> and run with --features pq --release"]
 fn pq_follow_bench() {
     use alloy_primitives::{Address, Bytes, TxKind};
     use axion_pq::account::Key;
     use axion_pq_auth::state::{Binding, Params};
     use axion_pq_auth::tx::{self, Fees, PqAuthTx};
-    use axion_pq_auth::{ML_DSA_44, REGISTRY, SOLO};
+    use axion_pq_auth::{ML_DSA_44, ML_DSA_65, ML_DSA_87, REGISTRY, SLH_DSA_SHAKE_192F, SOLO};
     use rayon::prelude::*;
+
+    let scheme_name = env::var("SCHEME").unwrap_or_else(|_| "mldsa65".into());
+    let alg = match scheme_name.as_str() {
+        "mldsa44" => ML_DSA_44,
+        "mldsa65" => ML_DSA_65,
+        "mldsa87" => ML_DSA_87,
+        "shake192f" => SLH_DSA_SHAKE_192F,
+        other => panic!("unsupported SCHEME={other:?} (use mldsa65, mldsa44, mldsa87, shake192f)"),
+    };
+    let gas_limit = match alg {
+        ML_DSA_44 => 200_000,
+        ML_DSA_65 => 250_000,
+        ML_DSA_87 => 300_000,
+        SLH_DSA_SHAKE_192F => 1_500_000,
+        _ => unreachable!(),
+    };
 
     let senders_n: usize = env::var("SENDERS")
         .ok()
@@ -325,14 +341,14 @@ fn pq_follow_bench() {
         .map(|i| {
             let mut seed = [0u8; 32];
             seed[..8].copy_from_slice(&((i + 1) as u64).to_be_bytes());
-            let key = Key::from_seed(ML_DSA_44, &seed).unwrap();
+            let key = Key::from_seed(alg, &seed).unwrap();
             let mut addr = [0u8; 20];
             addr[12..].copy_from_slice(&((i + 1) as u64).to_be_bytes());
             (Address::from(addr), key)
         })
         .collect();
 
-    let params = Params::genesis(0, 0).allowing(ML_DSA_44);
+    let params = Params::genesis(0, 0).allowing(alg);
     let mut writes: Vec<Write> = params
         .words()
         .into_iter()
@@ -345,7 +361,7 @@ fn pq_follow_bench() {
     for (addr, key) in &keys {
         let public = key.public();
         let binding = Binding {
-            alg: ML_DSA_44,
+            alg,
             key_hash: keccak256(&public).0,
             migration_nonce: 0,
             activate_height: 0,
@@ -378,14 +394,14 @@ fn pq_follow_bench() {
                     let to = Address::from(to_bytes);
                     let mut txs: Vec<PqAuthTx> = (0..batch)
                         .map(|j| PqAuthTx {
-                            alg_id: ML_DSA_44,
+                            alg_id: alg,
                             hash_id: tx::KECCAK_256,
                             fees: Fees {
                                 chain_id,
                                 nonce: base_nonce + j as u64,
                                 max_priority_fee_per_gas: 1_000_000_000,
                                 max_fee_per_gas: 100_000_000_000,
-                                gas_limit: 200_000,
+                                gas_limit,
                             },
                             to: TxKind::Call(to),
                             value: U256::from(1u64),
@@ -482,7 +498,7 @@ fn pq_follow_bench() {
     s.decode = decoding.join().unwrap();
     let ms = |d: Duration| d.as_secs_f64() * 1e3 / roads_run as f64;
     println!(
-        "pq_mldsa44 senders={senders_n} batch={batch} roads={roads_run} txs={n} tx/s={:.0} ms/road: decode={:.2} wait={:.2} \
+        "pq_{scheme_name} senders={senders_n} batch={batch} roads={roads_run} txs={n} tx/s={:.0} ms/road: decode={:.2} wait={:.2} \
          seal+plan={:.2} (plan={:.2} seal={:.2}) extend={:.2} (apply={:.2}) app={}",
         n as f64 / secs,
         ms(s.decode),

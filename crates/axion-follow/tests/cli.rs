@@ -26,7 +26,7 @@ fn minimal_genesis_json(with_pq: bool) -> String {
         String::new()
     };
     let pq_section = if with_pq {
-        r#", "pq": { "consensus_schedule": [[0, "mldsa44"]] }"#
+        r#", "pq": { "consensus_schedule": [[0, "mldsa65"]] }"#
     } else {
         ""
     };
@@ -576,6 +576,13 @@ fn key_gen_show_pubkey_import_and_cert() {
             assert_eq!(doc["hot_pubkey"], expected);
         }
 
+        // Default `--scheme` for `axion key hot-pubkey` is `mldsa65`.
+        let derived_default = axion()
+            .args(["key", "hot-pubkey", ed_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(derived_default.status.success());
+
         // Certify the seed-derived mldsa65 hot public key using the offline root key.
         let derived_mldsa65 = axion()
             .args([
@@ -587,6 +594,8 @@ fn key_gen_show_pubkey_import_and_cert() {
             ])
             .output()
             .unwrap();
+        assert!(derived_mldsa65.status.success());
+        assert_eq!(derived_default.stdout, derived_mldsa65.stdout);
         let derived_hex = String::from_utf8(derived_mldsa65.stdout)
             .unwrap()
             .trim()

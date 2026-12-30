@@ -49,8 +49,8 @@ report the conflict while still accepting a network without distribution.
 cargo test --locked --release -p axion-p2p --features pq --test reward_cost -- --ignored --nocapture
 ```
 
-This measures Ed25519 before installing PQ keys, then ML-DSA-44, ML-DSA-87
-and SLH-DSA-SHAKE-192f. Omit `--features pq` for Ed25519 alone. One sample
+This measures Ed25519 before installing PQ keys, then ML-DSA-65, ML-DSA-44,
+ML-DSA-87 and SLH-DSA-SHAKE-192f. Omit `--features pq` for Ed25519 alone. One sample
 pairs a commit vote with an app vote from one signer. Each commit header
 includes one nonempty range per validator. Road numbers start at 10,000.
 The fixture holds varint widths constant and discards one warm-up pair.
@@ -76,7 +76,8 @@ Four validators use in-memory links, persistent consensus state, a 100 ms
 road interval, a stub executor and no user traffic. After eight warm-up
 roads, the follower observes 32 source roads and eight more for delivery.
 The harness offers one extra copy of each available record to the next
-validator one road after its source. The PQ run uses ML-DSA-44.
+validator one road after its source. The PQ run defaults to ML-DSA-65 (set
+`AXION_PQ_SCHEME=mldsa44|mldsa65|mldsa87|shake192f` to measure another scheme).
 
 For each source, signer and duty, delay is the first committed inclusion
 road minus the source road. Percentiles include deliveries after the

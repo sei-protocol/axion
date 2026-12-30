@@ -582,6 +582,17 @@ fn four_key_calls(
     code: &[u8],
     repeat_sender: bool,
 ) -> (FlatState, Vec<axion_evm_tx::DecodedTx>, Env) {
+    keyed_calls(code, repeat_sender, |i| {
+        [1 + i % 4, if i <= 21 { 1 + (i / 4) % 2 } else { i }]
+    })
+}
+
+#[cfg(feature = "exact-repair")]
+fn keyed_calls(
+    code: &[u8],
+    repeat_sender: bool,
+    arguments: impl Fn(u8) -> [u8; 2],
+) -> (FlatState, Vec<axion_evm_tx::DecodedTx>, Env) {
     let target = [0xc0; 20];
     let mut writes = account_writes(target, U256::ZERO, code);
     let mut raw = Vec::new();
@@ -597,8 +608,9 @@ fn four_key_calls(
             ));
         }
         let mut input = vec![0; 68];
-        input[67] = if i <= 21 { 1 + (i / 4) % 2 } else { i };
-        input[35] = 1 + i % 4;
+        let [first, second] = arguments(i);
+        input[35] = first;
+        input[67] = second;
         raw.push(sign(
             &key,
             TxEip1559 {
@@ -641,6 +653,107 @@ fn four_key_calls(
 
 #[cfg(feature = "exact-repair")]
 #[test]
+fn adaptive_projection_is_only_a_queue_hint() {
+    // All samples modify slot[arg0]. Vary the multiplicity after the
+    // retained prefix. In the last case the suffix actually increments
+    // slot[arg1], although the only surviving hypothesis predicts arg0.
+    for (private, hidden) in [(false, false), (true, false), (true, true)] {
+        let code = if hidden {
+            // If arg0 <= 20 load arg0. Otherwise load arg1.
+            hex!("601460043511600f576004356013565b6024355b8054600101805f52905560205ff3").to_vec()
+        } else {
+            hex!("6004358054600101805f52905560205ff3").to_vec()
+        };
+        let (state, txs, mut env) = keyed_calls(&code, hidden, |i| {
+            let first = match (private, i <= 20) {
+                (true, true) => i,
+                (true, false) => 21 + i % 4,
+                (false, true) => 1 + i % 4,
+                (false, false) => 1,
+            };
+            [first, 30 + (i / 4) % 2]
+        });
+        env.gas_limit = 30_000_000;
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        assert!(oracle
+            .outcomes
+            .iter()
+            .all(|o| matches!(o, Outcome::Executed(r) if r.is_success())));
+        for vm in INTERPRETERS {
+            for mode in [33, 34, 35] {
+                let engine = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+                let (out, st) = engine
+                    .execute_with_stats(&env, &txs, &state, &NoNatives)
+                    .unwrap();
+                assert_eq!(out.outcomes, oracle.outcomes);
+                assert_eq!(out.changes, oracle.changes);
+                assert_eq!(st.route, if private { 26 } else { 32 });
+                assert_eq!(st.sparse, usize::from(private && mode >= 34));
+                if !private {
+                    assert_eq!(st.largest, 113);
+                    assert!(st.detached > 0);
+                } else if mode >= 34 {
+                    assert_eq!((st.projection, st.chains), (1, 4));
+                    if !hidden {
+                        assert_eq!(st.ordered, if mode == 35 { 4 } else { 20 });
+                    }
+                    if hidden {
+                        // Sender 21's second nonce forces a missing update
+                        // before the next speculative read of slot 31.
+                        assert!(st.retried > 0);
+                    } else {
+                        assert_eq!(st.retried, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn adaptive_models_survive_switches_and_repeated_senders() {
+    // Reuse each model across shuffled, separately initialized batches.
+    // The target and code hash remain the same. A call uses its first
+    // argument for values <= 20, and its second argument otherwise.
+    let code = hex!("601460043511600f576004356013565b6024355b8054600101805f52905560205ff3");
+    let engines = INTERPRETERS
+        .into_iter()
+        .flat_map(|vm| {
+            [33, 34, 35].map(|mode| axion_blockstm::ExactRepair::with_mode(engine(vm), mode))
+        })
+        .collect::<Vec<_>>();
+    let mut rng = Rng(0x6125);
+    for seed in 0..16 {
+        let values: [[u8; 2]; 128] = std::array::from_fn(|j| {
+            let first = match (seed % 4, j < 20) {
+                (0, true) => j as u8 + 1,
+                (1, true) => 1 + j as u8 % 4,
+                (1, false) => 1,
+                (2, _) => 21 + rng.below(9) as u8,
+                _ => 1 + rng.below(24) as u8,
+            };
+            [first, 30 + rng.below(3) as u8]
+        });
+        let (state, txs, mut env) =
+            keyed_calls(&code, seed % 3 == 2, |i| values[usize::from(i - 1)]);
+        if seed % 3 != 0 {
+            env.gas_limit = 30_000_000;
+        }
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        for executor in &engines {
+            let (out, stats) = executor
+                .execute_with_stats(&env, &txs, &state, &NoNatives)
+                .unwrap();
+            assert_eq!(stats.admission, 9);
+            assert_eq!(out.outcomes, oracle.outcomes, "seed {seed}");
+            assert_eq!(out.changes, oracle.changes, "seed {seed}");
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
 fn gas_refusal_invalidates_a_prevalidated_suffix() {
     // All four paths are independent except for their own previous writes.
     // The oversized order fits at the snapshot but fails at its actual
@@ -675,7 +788,7 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
     }
     for (vm, mode) in INTERPRETERS
         .into_iter()
-        .flat_map(|vm| [26, 29, 30, 31, 32].map(|mode| (vm, mode)))
+        .flat_map(|vm| [26, 29, 30, 31, 32, 33, 34].map(|mode| (vm, mode)))
     {
         let prefix = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
         let mut ample = env;
@@ -706,7 +819,8 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
                 assert_eq!(st.projection, 1);
                 assert_eq!(st.refit, usize::from(cold));
                 assert_eq!(st.samples, 0);
-                if context == &ample && mode >= 30 {
+                assert_eq!(st.route, if mode >= 33 { 26 } else { mode });
+                if context == &ample && st.route >= 30 {
                     assert!(st.certified > 0);
                     if mode == 32 {
                         assert!(st.detached > 0);
@@ -723,7 +837,7 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
                     } else {
                         assert!(st.verified > 0);
                         assert!(st.retried > 0);
-                        assert_eq!(st.restores, usize::from(mode >= 29));
+                        assert_eq!(st.restores, usize::from(st.route >= 29));
                     }
                 }
             }
@@ -743,34 +857,48 @@ fn observing_another_sender_forces_publication_of_account_updates() {
     code.extend_from_slice(&hex!("315f52")); // BALANCE and store it at memory 0
     assert_eq!(code.len(), 0x2c);
     code.extend_from_slice(&hex!("5b60205ff3")); // return one word
-    let (state, txs, mut env) = four_key_calls(&code, false);
-    env.gas_limit = 20_000_000;
-    let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
-    let balance = |i: usize| {
-        let Outcome::Executed(result) = &oracle.outcomes[i] else {
-            panic!("unexpected refusal")
+    for mode in [32, 33, 34, 35] {
+        let (state, txs, mut env) = if mode == 32 {
+            four_key_calls(&code, false)
+        } else {
+            // Use the same first 20 calls and a dominant label in the suffix.
+            // This reaches the deferred sender path through the selector.
+            keyed_calls(&code, false, |i| {
+                [
+                    if i <= 20 { 1 + i % 4 } else { 1 },
+                    if i <= 21 { 1 + (i / 4) % 2 } else { i },
+                ]
+            })
         };
-        U256::from_be_slice(result.output().unwrap())
-    };
-    assert_eq!(balance(62), U256::ZERO);
-    let debited = oracle.changes[&Address::from(watched)]
-        .info
-        .as_ref()
-        .unwrap()
-        .balance;
-    assert!(debited < U256::from(10u64.pow(18)));
-    assert_eq!(balance(63), debited);
-    assert_eq!(balance(127), debited);
-    for vm in INTERPRETERS {
-        let executor = axion_blockstm::ExactRepair::with_mode(engine(vm), 32);
-        for _ in 0..2 {
-            let (out, st) = executor
-                .execute_with_stats(&env, &txs, &state, &NoNatives)
-                .unwrap();
-            assert_eq!(st.admission, 9);
-            assert_eq!(st.detached, 0);
-            assert_eq!(out.outcomes, oracle.outcomes);
-            assert_eq!(out.changes, oracle.changes);
+        env.gas_limit = 20_000_000;
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        let balance = |i: usize| {
+            let Outcome::Executed(result) = &oracle.outcomes[i] else {
+                panic!("unexpected refusal")
+            };
+            U256::from_be_slice(result.output().unwrap())
+        };
+        assert_eq!(balance(62), U256::ZERO);
+        let debited = oracle.changes[&Address::from(watched)]
+            .info
+            .as_ref()
+            .unwrap()
+            .balance;
+        assert!(debited < U256::from(10u64.pow(18)));
+        assert_eq!(balance(63), debited);
+        assert_eq!(balance(127), debited);
+        for vm in INTERPRETERS {
+            let executor = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+            for _ in 0..2 {
+                let (out, st) = executor
+                    .execute_with_stats(&env, &txs, &state, &NoNatives)
+                    .unwrap();
+                assert_eq!(st.admission, 9);
+                assert_eq!(st.route, 32);
+                assert_eq!(st.detached, 0);
+                assert_eq!(out.outcomes, oracle.outcomes);
+                assert_eq!(out.changes, oracle.changes);
+            }
         }
     }
 }
@@ -807,7 +935,7 @@ fn learned_lanes_must_validate_hidden_suffix_writes() {
             );
         }
         for vm in INTERPRETERS {
-            for mode in 29..=32 {
+            for mode in 29..=34 {
                 let executor = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
                 let (out, st) = executor
                     .execute_with_stats(&env, &txs, &state, &NoNatives)
@@ -819,7 +947,7 @@ fn learned_lanes_must_validate_hidden_suffix_writes() {
                     // Call 22 is the second nonce of sender 21. Speculative
                     // call 23 must therefore omit it and write stale 0x401.
                     assert!(st.retried > 0);
-                    assert_eq!(st.restores, 1);
+                    assert_eq!(st.restores, usize::from(st.route >= 29));
                 }
             }
         }

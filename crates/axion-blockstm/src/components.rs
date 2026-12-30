@@ -46,6 +46,7 @@ pub(super) struct Plan {
     roles: Vec<Role>,
     pub chains: usize,
     pub linked: usize,
+    pub largest: usize,
     pub staged: usize,
     pub probes: usize,
 }
@@ -217,6 +218,7 @@ pub(super) fn plan(
         roles,
         chains: used.into_iter().filter(|v| *v).count(),
         linked,
+        largest: 0,
         staged,
         probes,
     })
@@ -248,6 +250,7 @@ impl Plan {
             roles: vec![Role::Free; n],
             chains: 0,
             linked: 0,
+            largest: 0,
             staged: 0,
             probes: 0,
         }
@@ -267,6 +270,7 @@ impl Plan {
         if linked * 8 < n || linked == n && counts.len() == 1 {
             return None;
         }
+        let largest = counts.values().copied().max().unwrap_or_default();
         for (i, v) in counts.values_mut().enumerate() {
             *v = i;
         }
@@ -281,6 +285,7 @@ impl Plan {
             roles,
             chains: counts.len(),
             linked,
+            largest,
             staged: 0,
             probes: 0,
         })
@@ -434,6 +439,7 @@ mod tests {
             let labels = (0..k * 64).map(|i| Some((i % k) as u64)).collect();
             let plan = Plan::from_labels(labels).unwrap();
             assert_eq!(plan.chains, k);
+            assert_eq!(plan.largest, 64);
             for start in [20, 2068] {
                 if start >= k * 64 {
                     continue;
@@ -469,6 +475,7 @@ mod tests {
             roles,
             chains: 2,
             linked: 6,
+            largest: 0,
             staged: 1,
             probes: 0,
         };

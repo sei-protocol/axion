@@ -492,3 +492,102 @@ full checks skipped during successful prevalidation, even if a later
 refusal invalidated the shortcut. Detached counts sender updates carried
 to the final merge and restores counts reverse-index reconstructions.
 The separate raw checks add a sequential execution and never supply timings.
+
+## Choosing a strategy and learning from sparse samples
+
+Modes 33 through 35 use the existing retained prefix. The decision runs once,
+before suffix execution, and has no access to the workload name, other
+engines, future results or elapsed times. If prefix screening declines a
+road, the earlier component and repair paths remain available.
+
+| Mode | Additional scheduling decision |
+|---|---|
+| 33 | Use 32 for a learned partition with 2,049 to 8,192 remaining calls, or when one retained label covers at least seven eighths of the road and at least 64 calls remain. Use 26 otherwise. |
+| 34 | Apply the same decision after trying the sparse inference rule below when the ordinary fit abstains. |
+| 35 | Try to shorten the cold prefix when only one single-word candidate predicts fewer than four edges. |
+
+The wide case removes a window boundary. The concentration test estimates
+how many reads might pass the lane check because most writes belong to
+one lane. Both thresholds are heuristics. Neither controls validation.
+The CSV records the selected strategy in `route` (zero outside this path),
+the maximum retained group size in `largest` and a new fit by elimination
+in `sparse`. A warm reuse of a sparse fit does not increment that counter.
+
+### Using missing edges
+
+Let E be the observed set of pairs (i,j) with i earlier than j, where i
+writes a slot that j reads. Let P(k) be the pairs with equal values in ABI
+word k. When E is empty, the empirical mutual information between the edge
+indicator and any projected equality test is zero. But a deterministic
+hypothesis E = P(k) is inconsistent with the sample as soon as one of its
+predicted pairs is absent. This distinction can matter on a private prefix
+followed by repeated keys.
+
+On a full, successful prefix with fewer than four edges, require a common
+selector and one written storage slot per call which that call also read.
+Check every varying single word among the first four, keeping only masks
+for which P(k) = E. Use a mask only if exactly one survives and another
+candidate was rejected. The ordinary label frequency screen still applies.
+This adds no EVM evaluations. The candidate class can omit the true rule,
+and the suffix can switch fields. All tentative reads still require validation.
+The differential tests include a suffix that switches to the rejected field.
+A sparse fit leaves the ordinary information score at zero.
+
+### Shortening the prefix
+
+For mode 35 consider the short cold screen of 20 calls. If exactly one
+varying word k predicts fewer than four edges and at least one other
+word varies, calculate the earliest pair on which each alternative
+disagrees with k. For each alternative, the second index in that pair
+gives the earliest observation that can rule it out, conditional on k.
+Take the maximum of these indices plus one using zero-based indices,
+with a minimum prefix of four calls. This is the shortest distinguishing
+prefix subject to that minimum. The candidate must match every observed
+edge and pass the same slot and selector checks. Failure continues the
+ordinary fit on the remaining prefix without restarting. Ambiguous
+samples and extended screens keep the previous budget.
+
+### Reproduction
+
+After generating the signed fixtures used by `lanes.sh`, run
+
+```sh
+bash "$lab/adaptive.sh" target/adaptive-results
+```
+
+The held-out schedule interleaves signed calls from flow-cross and
+flow-shift in 32 batches of 500 calls, retaining one transaction per
+sender index. The sources share accounts and contract code. The generator
+verifies the input and output checksums and merges their storage credits.
+This holds out the schedule only. The same signed frames appeared in earlier
+experiments. There is no live-chain data in this test.
+
+Each timed comparison rotates four engines over four fresh passes.
+The first three experiments compare STM, 26, 32 and 33. The sparse
+experiments compare STM, 26, 33 and 34. Blend varies the number of shared
+keys. Control uses private calls, bursts and changes in the relevant word.
+Cold uses one 256-call batch for each of 16 consecutive seeds, with a
+fresh model and one quarter of the calls using shared keys. Early compares
+STM and modes 33, 34 and 35 on another 16 seeds with the same design.
+Separate replays compare raw outcomes as well as committed outputs.
+
+For each pass the report divides the summed reference time by the summed
+candidate time. Wall and engine columns are medians, with the wall range
+across passes. The reference column names the direct comparator. Similar
+arms can differ materially on a noisy host. The order subsets condition on
+the choice made by 33 before execution. They are descriptive and share
+a single time series. Retry counts sum over all passes.
+
+The secondary summaries for Cold and Early first sum all four repetitions of each
+seed separately. They then report the median paired ratio across seeds and
+the number of seeds with a ratio above one. The primary table pools each
+pass as in the other workloads. Both include the time taken by slow batches.
+
+The share rows regroup the same Blend and Control observations after
+timing by the fraction of calls using shared keys and the configured key
+count. For Control the fully shared rows include the middle of Burst and
+all of Switch. The zero-share rows include Random and the ends of Burst.
+These are exploratory subdivisions of the existing samples. Fixture
+profiles, configured key counts and traffic phases are available only to
+the offline analysis. The last two columns count stock re-executions and
+fallbacks over the same batches.

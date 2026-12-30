@@ -92,6 +92,42 @@ pub struct RepairStats {
     pub restores: usize,
     pub certified: usize,
     pub detached: usize,
+    /// Inferred prefix strategy (zero if the prefix path was bypassed).
+    pub route: usize,
+    /// Largest retained label, measured before scheduling the suffix.
+    pub largest: usize,
+    /// Fitted a sparse singleton projection by eliminating alternatives.
+    pub sparse: usize,
+}
+
+// Shared by the selector and the window builder. No execution timers, code
+// identities, post-execution statistics or benchmark metadata are inputs.
+const STANDARD_WINDOW: usize = 2048;
+const WIDE_WINDOW: usize = 8192;
+
+fn choose_path(n: usize, prefix: usize, largest: usize) -> usize {
+    let suffix = n - prefix;
+    // A single wide window can avoid extra barriers. With a dominant
+    // label, few other lanes can invalidate its reads. These are cost
+    // hints only. Actual validation and detachment guards still apply.
+    let wide = suffix > STANDARD_WINDOW && suffix <= WIDE_WINDOW && largest > 0;
+    let concentrated = suffix >= 64 && largest >= n - n / 8;
+    if wide || concentrated {
+        32
+    } else {
+        26
+    }
+}
+
+#[test]
+fn route_uses_the_retained_prefix_and_rounded_up_threshold() {
+    assert_eq!(choose_path(500, 20, 437), 26);
+    assert_eq!(choose_path(500, 20, 438), 32);
+    assert_eq!(choose_path(2112, 64, 64), 26);
+    assert_eq!(choose_path(2112, 63, 64), 32);
+    assert_eq!(choose_path(8200, 8, 64), 32);
+    assert_eq!(choose_path(8200, 7, 64), 26);
+    assert_eq!(choose_path(2304, 64, 0), 26);
 }
 
 impl Engine for ExactRepair {
@@ -128,8 +164,11 @@ impl ExactRepair {
     /// 29 installs writes once and builds the withdrawal index on demand.
     /// 30 also checks lane write summaries. 31 uses wider windows.
     /// 32 also keeps independent sender updates outside the version map.
+    /// 33 dispatches between 26 and 32 after fitting the prefix.
+    /// 34 also tries single-field elimination on sparse samples.
+    /// 35 also stops cold training at a distinguishing observation.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=32));
+        assert!(matches!(mode, 2..=16 | 18..=35));
         Self {
             config,
             mode,
@@ -145,7 +184,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=32) || !self.config.parallel(txs) {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=35) || !self.config.parallel(txs) {
             let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
@@ -158,8 +197,8 @@ impl ExactRepair {
             } else {
                 self.config.interpreter
             };
-            if matches!(self.mode, 26 | 29..=32) {
-                if let Some(screen) = inference::Prefix::new(txs, state, natives) {
+            if matches!(self.mode, 26 | 29..=35) {
+                if let Some(screen) = inference::Prefix::new(txs, state, natives, self.mode) {
                     let planned = start.elapsed().as_nanos() as u64;
                     let (out, mut st) =
                         self.sliced(env, txs, state, natives, None, Some(&screen))?;
@@ -420,12 +459,20 @@ impl ExactRepair {
         let plan = learned.as_ref().or(plan);
         let skip = outcomes.len();
         let peel = skip + usize::from(skip == 0 && block.txs.len() >= 64);
-        let direct = prefix.is_some() && self.mode >= 29;
+        let mut path = self.mode;
+        if let Some(inferred) = &learned {
+            stats.largest = inferred.largest;
+            if path >= 33 {
+                path = choose_path(block.txs.len(), skip, stats.largest);
+            }
+            stats.route = path;
+        }
+        let direct = prefix.is_some() && path >= 29;
         let mut final_accounts = lanes::Accounts::default();
-        let width = if direct && self.mode >= 31 {
-            8192.min(block.txs.len())
+        let width = if direct && path >= 31 {
+            WIDE_WINDOW.min(block.txs.len())
         } else if block.txs.len() >= 64 {
-            2048
+            STANDARD_WINDOW
         } else {
             workers * 4
         };
@@ -458,7 +505,7 @@ impl ExactRepair {
                         &mut trials,
                         lanes::Options {
                             workers,
-                            mode: self.mode,
+                            mode: path,
                             remaining,
                             first_window: start == skip,
                         },

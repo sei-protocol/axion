@@ -94,7 +94,7 @@ impl Sample {
             print!(",{v}");
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.context,
             s.hint,
             s.mbits,
@@ -118,7 +118,10 @@ impl Sample {
             s.prefix_ns,
             s.restores,
             s.certified,
-            s.detached
+            s.detached,
+            s.route,
+            s.largest,
+            s.sparse
         );
     }
 }

@@ -434,7 +434,7 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
             print!(",{v}")
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             st.context,
             st.hint,
             st.mbits,
@@ -458,7 +458,10 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
             st.prefix_ns,
             st.restores,
             st.certified,
-            st.detached
+            st.detached,
+            st.route,
+            st.largest,
+            st.sparse
         );
     }
 }
@@ -481,7 +484,7 @@ fn main() {
         pool.install(scan::bench);
         return;
     }
-    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns,chains,linked,staged,diagnostics,verified,projection,samples,refit,disagreement,collision_mbits,prefix_ns,restores,certified,detached");
+    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns,chains,linked,staged,diagnostics,verified,projection,samples,refit,disagreement,collision_mbits,prefix_ns,restores,certified,detached,route,largest,sparse");
     for name in args[1].split(',') {
         pool.install(|| {
             let f = if std::path::Path::new(name).is_dir() {

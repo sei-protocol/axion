@@ -320,6 +320,70 @@ fn observed<const K: usize>(out: &[Footprint; K]) -> Edges<K> {
     edges
 }
 
+// Use only the calldata to derive a candidate stopping point, then
+// demand exact agreement with every observed edge up to that point.
+// Only a single low-support partition qualifies. A dense alternative
+// still consistent with the shorter prefix would be indistinguishable.
+fn distinguish<const K: usize>(fields: &[Fields; K]) -> Option<(usize, u8)> {
+    if K != N || fields.iter().any(|f| f.0[4] != fields[0].0[4]) {
+        return None;
+    }
+    let mut masks = (0..4)
+        .filter(|&i| fields.iter().any(|f| f.0[i] != fields[0].0[i]))
+        .map(|i| (1 << i, predict(fields, 1 << i)))
+        .collect::<Vec<_>>();
+    if masks.len() < 2 {
+        return None;
+    }
+    let idx = masks.iter().position(|(_, e)| count(e) < 4)?;
+    let (mask, candidate) = masks.swap_remove(idx);
+    let mut end = 4;
+    for (_, other) in masks {
+        if count(&other) < 4 {
+            return None;
+        }
+        let j = (1..K).find(|&j| candidate[j] != other[j])?;
+        end = end.max(j + 1);
+    }
+    (end < K).then_some((end, mask))
+}
+
+// A private prefix carries information even when its edge entropy is
+// zero. A repeated value with no matching storage edge falsifies a
+// single-word hypothesis for a read/modify/write kernel. Restrict this
+// experiment to one selector and one observed slot update per call.
+// The surviving hypothesis need not explain future calls or hidden inputs.
+// It is used solely for queue assignment and is subject to normal eviction.
+fn by_elimination<const K: usize>(
+    fields: &[Fields; K],
+    footprints: &[Footprint; K],
+    actual: &Edges<K>,
+    end: usize,
+) -> Option<u8> {
+    if count(actual) >= 4
+        || fields.iter().any(|f| f.0[4] != fields[0].0[4])
+        || footprints[..end]
+            .iter()
+            .any(|f| f.written.len() != 1 || !f.read.contains(&f.written[0]))
+    {
+        return None;
+    }
+    let mut survivor = None;
+    let mut rejected = false;
+    for i in 0..4 {
+        if fields.iter().all(|f| f.0[i] == fields[0].0[i]) {
+            continue;
+        }
+        let mask = 1 << i;
+        if predict(fields, mask)[..end] != actual[..end] {
+            rejected = true;
+        } else if survivor.replace(mask).is_some() {
+            return None;
+        }
+    }
+    survivor.filter(|_| rejected)
+}
+
 fn agrees<const K: usize>(indices: u32, expected: &Edges<K>, actual: &Edges<K>) -> bool {
     let indices = u64::from(indices);
     (0..K).all(|i| indices & (1 << i) == 0 || (expected[i] ^ actual[i]) & indices == 0)
@@ -340,6 +404,7 @@ impl ExactRepair {
             mut fields,
             mut choices,
             key,
+            ..
         } = Screen::<N>::new(txs, state, natives, false)?;
         signal.context = Some(key);
         let book = || self.projections.lock().unwrap_or_else(|e| e.into_inner());
@@ -478,6 +543,7 @@ pub(super) struct Screen<const K: usize> {
     fields: [Fields; K],
     choices: Vec<Rule<K>>,
     pub key: Context,
+    mode: usize,
 }
 
 // At low collision rates a short sample can carry too few edges even
@@ -489,11 +555,20 @@ pub(super) enum Prefix {
 }
 
 impl Prefix {
-    pub fn new(txs: &[DecodedTx], state: &dyn PreState, natives: &dyn Natives) -> Option<Self> {
+    pub fn new(
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        mode: usize,
+    ) -> Option<Self> {
         if txs.len() > 2048 {
-            Screen::<64>::new(txs, state, natives, true).map(|s| Self::Extended(Box::new(s)))
+            let mut s = Screen::<64>::new(txs, state, natives, true)?;
+            s.mode = mode;
+            Some(Self::Extended(Box::new(s)))
         } else {
-            Screen::<N>::new(txs, state, natives, true).map(|s| Self::Short(Box::new(s)))
+            let mut s = Screen::<N>::new(txs, state, natives, true)?;
+            s.mode = mode;
+            Some(Self::Short(Box::new(s)))
         }
     }
     pub fn key(&self) -> Context {
@@ -587,6 +662,7 @@ impl<const K: usize> Screen<K> {
             fields,
             choices,
             key,
+            mode: 0,
         })
     }
 
@@ -604,6 +680,11 @@ impl<const K: usize> Screen<K> {
         let start = Instant::now();
         let lock = || book.lock().unwrap_or_else(|e| e.into_inner());
         let prior = lock().cached(self.key);
+        let early = if self.mode == 35 && prior.is_none() {
+            distinguish(&self.fields)
+        } else {
+            None
+        };
         let expected = prior
             .filter(|&m| m != 0)
             .map_or([0; K], |mask| predict(&self.fields, mask));
@@ -631,6 +712,18 @@ impl<const K: usize> Screen<K> {
             block.memory.record(i, writes);
             outcomes.push(run.outcome);
             stats.ordered += 1;
+            if let Some((stop, mask)) = early {
+                if valid && i + 1 == stop {
+                    let actual = observed(&footprints);
+                    if by_elimination(&self.fields, &footprints, &actual, stop) == Some(mask) {
+                        signal.mask = mask;
+                        signal.refresh = true;
+                        stats.sparse = 1;
+                        lock().save(self.key, mask);
+                        break;
+                    }
+                }
+            }
             if i + 1 == end && prior.is_some() && valid {
                 if agrees((1 << end) - 1, &expected, &observed(&footprints)) {
                     signal.mask = prior.unwrap_or_default();
@@ -643,6 +736,12 @@ impl<const K: usize> Screen<K> {
             let actual = observed(&footprints);
             signal.refresh = true;
             (signal.mask, signal.info) = fit(&self.choices, &actual);
+            if self.mode >= 34 && signal.mask == 0 {
+                if let Some(mask) = by_elimination(&self.fields, &footprints, &actual, K) {
+                    signal.mask = mask;
+                    stats.sparse = 1;
+                }
+            }
             lock().save(self.key, signal.mask);
         }
         signal.apply(stats);
@@ -664,6 +763,51 @@ mod tests {
             let i = i as u64;
             Fields([1 + i % 4, 1 + i / 4 % 2, 1 + i / 8 % 2, 0, 1])
         })
+    }
+
+    #[test]
+    fn early_stop_waits_for_the_last_distinguishing_pair() {
+        let mut f: [Fields; N] = std::array::from_fn(|i| {
+            Fields([1 + i as u64, 1 + (i % 7) as u64, 1 + (i % 3) as u64, 0, 0])
+        });
+        assert_eq!(distinguish(&f), Some((8, 1)));
+        for row in &mut f {
+            row.0[2] = row.0[0] + 1;
+        }
+        assert_eq!(distinguish(&f), None);
+    }
+
+    #[test]
+    fn sparse_rule_needs_a_unique_survivor_and_actual_slot_updates() {
+        let mut f = crossed();
+        let mut rows: [Footprint; N] = std::array::from_fn(|i| {
+            let key = Location::Slot(Address::ZERO, U256::from(i));
+            f[i].0[1] = 100 + i as u64;
+            Footprint {
+                read: vec![key],
+                written: vec![key],
+            }
+        });
+        let sparse = |f: &[Fields; N], r: &[Footprint; N]| by_elimination(f, r, &observed(r), N);
+        assert_eq!(fit(&rules(&f), &observed(&rows)), (0, 0));
+        assert_eq!(sparse(&f, &rows), Some(2));
+        for row in &mut f {
+            row.0[2] = row.0[1] + 1;
+        }
+        assert_eq!(sparse(&f, &rows), None);
+        let key = rows[0].written[0];
+        rows[1] = Footprint {
+            read: vec![key],
+            written: vec![key],
+        };
+        assert_eq!(sparse(&f, &rows), None);
+        f[1].0[1] = f[0].0[1];
+        assert_eq!(sparse(&f, &rows), Some(2));
+        f[1].0[4] = 2;
+        assert_eq!(sparse(&f, &rows), None);
+        rows[2].written.clear();
+        f[1].0[4] = f[0].0[4];
+        assert_eq!(sparse(&f, &rows), None);
     }
 
     #[test]

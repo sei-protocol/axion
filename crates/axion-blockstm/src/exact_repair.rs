@@ -94,7 +94,7 @@ pub struct RepairStats {
     pub restores: usize,
     pub certified: usize,
     pub detached: usize,
-    /// 1 for the STM bypass, 26, 29 or 32 for lanes, 50 or 51 for private storage, 0 for other actions.
+    /// 1 for the STM bypass, 26, 29 or 32 for lanes, 50–52 for private storage, 0 for other actions.
     pub route: usize,
     /// Largest retained label, measured before scheduling the suffix.
     pub largest: usize,
@@ -206,8 +206,9 @@ impl ExactRepair {
     /// 50 merges worker-private storage only after proving disjointness.
     /// 51 uses the private map as the read set and tries cached partitions
     /// without an ordered prefix. Failed certificates evict cached guesses.
+    /// 52 also certifies fully assigned component plans for one selector.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=51));
+        assert!(matches!(mode, 2..=16 | 18..=52));
         Self {
             config,
             mode,
@@ -223,7 +224,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=51) || !self.config.parallel(txs) {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=52) || !self.config.parallel(txs) {
             let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
@@ -236,7 +237,7 @@ impl ExactRepair {
             } else {
                 self.config.interpreter
             };
-            if matches!(self.mode, 26 | 29..=51) {
+            if matches!(self.mode, 26 | 29..=52) {
                 if let Some(mut screen) = inference::Prefix::new(txs, state, natives, self.mode) {
                     let dispatch =
                         screen.dispatch(&self.projections, txs, self.config.workers.get(), state);
@@ -309,7 +310,7 @@ impl ExactRepair {
                             .unwrap_or_else(|e| e.into_inner())
                             .forget(screen.key());
                     } else if st.retried > txs.len() / 8
-                        || (matches!(self.mode, 47 | 51)
+                        || (matches!(self.mode, 47 | 51 | 52)
                             && st.miss != 0
                             && st.address_fit == 0
                             && st.refit == 0)
@@ -561,7 +562,16 @@ impl ExactRepair {
             .transpose()?;
         let plan = learned.as_ref().or(plan);
         let skip = outcomes.len();
-        let peel = skip + usize::from(skip == 0 && prefix.is_none() && block.txs.len() >= 64);
+        // The component planner can identify whole chains on calls for
+        // which the prefix learner has no competing fields. Keep all of
+        // them in the same window so the private check covers every call.
+        let whole = self.mode == 52
+            && prefix.is_none()
+            && matches!(block.interpreter, Interpreter::Revm)
+            && plan.is_some_and(|p| p.chains >= 2 && p.linked == block.txs.len())
+            && private::one_selector(block);
+        let peel =
+            skip + usize::from(skip == 0 && prefix.is_none() && !whole && block.txs.len() >= 64);
         let mut path = self.mode;
         if let Some(inferred) = &learned {
             stats.largest = inferred.largest;
@@ -623,13 +633,13 @@ impl ExactRepair {
             // A private attempt covers the full suffix of a clean prefix.
             // No gas refusal, repeated sender or interrupted batch can be
             // pending here. All calls still have to pass the ordered gas check.
-            if matches!(self.mode, 50 | 51)
+            if matches!(self.mode, 50..=52)
                 && start == skip
                 && start + window.len() == block.txs.len()
                 && window.len() >= 64
                 && !eligible.contains(&false)
                 && matches!(block.interpreter, Interpreter::Revm)
-                && prefix.is_some_and(inference::Prefix::mixed)
+                && (whole || prefix.is_some_and(inference::Prefix::mixed))
             {
                 if let Some(plan) = plan.filter(|p| p.chains > 0) {
                     if let Some(changes) = private::attempt(
@@ -639,7 +649,7 @@ impl ExactRepair {
                         remaining,
                         &mut outcomes,
                         &mut stats.discarded,
-                        self.mode == 51,
+                        self.mode >= 51,
                     )? {
                         stats.route = self.mode;
                         stats.verified = window.len();
@@ -650,7 +660,7 @@ impl ExactRepair {
             }
             // A cached private plan that could not be certified must not
             // skip training again, even if ordinary validation succeeds.
-            if self.mode == 51 && start == 0 && prefix.is_some_and(inference::Prefix::mixed) {
+            if self.mode >= 51 && start == 0 && prefix.is_some_and(inference::Prefix::mixed) {
                 stats.miss = 1;
             }
             let mut trials: Vec<Option<Trial>> = (0..window.len()).map(|_| None).collect();

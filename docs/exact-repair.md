@@ -13,6 +13,11 @@ that includes the experiment. A node can also select the engine through
 `AXION_EXACT_REPAIR=true` or `exact_repair = true` in the `[node]` section.
 Selecting both sequential execution and exact repair is an error.
 
+The node switch selects mode 2. The numbered scheduling experiments,
+including the private storage comparisons, use the
+[frontier replay](../crates/axion-giga/examples/frontier/README.md#private-storage-and-cached-partitions)
+or `ExactRepair::with_mode`. They do not change the default engine.
+
 ## Execution
 
 The engine shares Axion's VM workers, multiversion memory and fee accounting.

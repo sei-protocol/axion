@@ -8,6 +8,29 @@ use axion_engine::AccountChange;
 use revm::{context::JournalTr, state::AccountInfo};
 use std::collections::{BTreeMap, HashMap};
 
+// Component plans can span contracts, direct transfers and selectors.
+// Here we only extend the single-destination proof to one ABI family.
+pub(super) fn one_selector(block: &Block<'_>) -> bool {
+    if block.txs.len() > STANDARD_WINDOW {
+        return false;
+    }
+    let Some(target) = block.txs[0].to() else {
+        return false;
+    };
+    let selector = block.txs[0].input().get(..4);
+    Address::from(target) != block.env.coinbase
+        && Address::from(target) != axion_evm_tx::PQ_REGISTRY
+        && !block.natives.addresses().contains(&Address::from(target))
+        && block.txs.iter().all(|tx| {
+            tx.to() == Some(target)
+                && tx.value().is_zero()
+                && tx.input().len() >= 36
+                && tx.input().get(..4) == selector
+                && !tx.is_registry()
+                && tx.authorization_list().is_none()
+        })
+}
+
 struct Cell {
     value: U256,
     written: bool,

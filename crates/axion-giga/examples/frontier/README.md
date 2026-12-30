@@ -938,3 +938,120 @@ On the holdout alone, the median wall ratio was 0.903 in the first
 four passes and 1.153 in the last six. Mode 47 reduced ordered calls
 from 5,970 to 2,070 in those last six passes but usually took longer
 than mode 45. These timings apply only to the local replay.
+
+## Private storage and cached partitions
+
+These modes are selected by number in the Rust replay or with
+`ExactRepair::with_mode`. The node's `--exact-repair` switch still
+constructs mode 2. Block-STM remains the node default.
+
+| Mode | Work attempted on a short batch |
+|---|---|
+| 48 | Install tentative versions once on eligible mixed-selector batches and defer the reverse index. |
+| 49 | Also detach eligible sender accounts, allocate one version for a fresh key, and validate ambiguous reads individually. |
+| 50 | Execute the complete suffix of a supported mixed-selector plan in private storage. Keep the usual training prefix. |
+| 51 | Reuse a cached mixed-selector partition without serial training when eligible. Track destination reads in the private map. |
+| 52 | Also try private storage when the component planner assigns the entire batch to at least two chains with a common destination and selector. |
+
+### Why private execution can commit
+
+The unit of ownership is an actual destination storage slot. A predicted
+key only tells the scheduler where to run a call. Each worker visits its
+queue in increasing transaction order. It reads a slot from the end of
+the published prefix on first access, then forwards its own latest write.
+An update to zero is a write. Read-only entries remain in the map,
+including reads from reverted calls. Modes 51 and 52 can omit a duplicate
+read log entry only for a destination slot already tracked this way.
+A read from any other contract, including a history lookup by BLOCKHASH,
+still reaches the rejection check.
+
+Let R(i) and W(i) be the slots read and written in lane i. Before
+publishing, require W(i) to be disjoint from R(j) and W(j) for all
+distinct i and j. Sorting one entry per lane and slot puts equal keys
+next to one another. A run of equal keys is allowed only if none is
+marked written. Any writer in such a run has at least one equal neighbour.
+
+For a transaction in lane i, assume all earlier transactions match serial
+execution. Every observed slot has the same value as in serial order
+because another lane cannot have written it. Each sender occurs once
+in the suffix and can only change its own account. The destination
+account cannot change. Fees add to the coinbase, which the suffix
+cannot observe. Account deletion, reset, creation, other account writes
+and unsupported reads abort the attempt. Registry writes are excluded,
+and transaction authorisation still runs in the VM path. The ordered
+gas check uses each actual gas result and the remaining limit at that
+position. All calls must have executed. This proves the induction step
+and also permits merging just the last value of each written slot.
+
+Only a complete single window of at least 64 calls on revm qualifies.
+An unsuccessful attempt leaves the ordered prefix in place and runs the
+ordinary publisher on the suffix. `discarded` counts attempted VM calls
+on the abandoned lanes, including parallel work that finished before
+cancellation. Early cancellation can vary this diagnostic across runs.
+It has no effect on the committed output.
+
+On a supported cache hit, mode 51 can start with an empty prefix. It
+keeps the seven-use lifetime and the concentration guard from mode 47.
+Failure to certify a cached placement evicts that hint, even if ordinary
+validation then succeeds with no retries. An expired hint never renews
+itself from a constant sample. Mode 52 retains the same mixed-selector
+policy. The additional component path requires at most 2,048 zero-value
+calls, a common non-native target, at least one argument word per call and
+no registry calls or authorisation lists. It still checks all actual
+accesses. In particular, different arguments can lead to the same slot.
+
+### Reproduce the private-storage comparisons
+
+Use the signed fixtures from the short-queue experiment and generate the
+two-, four- and eight-market controls with the same pinned sei-load checkout.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+export LOADS="$PWD/target/signed-fixtures"
+python3 -B "$lab/markets.py" /path/to/sei-load "$LOADS"
+bash "$lab/private.sh" target/private-results
+```
+
+The three comparisons each use eight workers, 500 calls per batch and
+four passes with balanced engine order. The first two comparisons use
+the same 56,000 mixed-selector orders per pass. The third uses 60,000
+single-selector orders per pass. Engine 17 is a second independent
+instance of stock Block-STM. A reference labelled `1+17` uses their
+mean total time in each pass. The report checks batch identity, gas,
+receipt success and phase accounting before taking ratios. Each timed
+batch must match the complete committed result of the sequential run.
+Separate `CHECK_OUTPUT` passes also compare raw outcomes.
+
+`decode_ns`, `plan_ns` and `commit_ns` sum to `wall`. Planning contains
+the engine interval. The report subtracts it to show the rest of planning.
+The phase columns give arithmetic means per batch. Speedups are medians
+of the four ratios of pass totals. A ratio above one favours the candidate.
+These are constructed, signed CLOBv1 inputs. No consensus, network,
+block propagation or state persistence cost is measured.
+
+### Measured results on signed orders
+
+The first comparison used the recovered implementation before the phase
+timers were added. The second compared the cached implementation against
+both earlier modes in the same process. Comparisons are paired within
+each run. Absolute times varied substantially on the shared machine.
+
+| Mixed-selector run | Reference | Candidate | Median engine | Median wall | Wall range | Wall wins |
+|---|---|---|---:|---:|---:|---:|
+| First | Stock | 50 | 1.956 | 1.207 | 1.189 to 1.216 | 4/4 |
+| First | 45 | 49 | 1.009 | 0.956 | 0.917 to 1.029 | 1/4 |
+| First | 45 | 50 | 1.107 | 0.983 | 0.952 to 1.031 | 1/4 |
+| Cached | Stock | 51 | 2.048 | 1.334 | 1.258 to 1.386 | 4/4 |
+| Cached | 45 | 51 | 1.665 | 1.173 | 1.059 to 1.406 | 4/4 |
+| Cached | 50 | 51 | 1.289 | 1.145 | 1.049 to 1.229 | 4/4 |
+
+Mode 51 certified all 448 suffixes with no discarded calls or retries.
+It executed 303 calls per pass in the ordered prefix, down from 995 in
+mode 50. The median wall ratio against mode 50 was 1.227 on Tail,
+1.039 on Zipf and 0.994 on Holdout. Tail accounted for most of the
+incremental gain. These fixtures were used during development.
+
+Across the four passes the engine accounted for 26.0% of mode 51's
+elapsed time, decoding for 24.4%, the rest of planning for 26.7% and
+commit for 22.9%. Improving the engine alone has a smaller effect on
+total time now. The separate raw check matched all 56,000 outcomes.

@@ -209,6 +209,7 @@ struct Net {
     dirs: Vec<PathBuf>,
     _temp: Option<tempfile::TempDir>,
     pace: Duration,
+    tick: Duration,
     view_timeout: Duration,
     /// Whether each member sends its lane votes to the lane's owner alone.
     to_owner: [bool; 4],
@@ -245,6 +246,7 @@ impl Net {
             _temp: None,
             seeds,
             pace: Duration::ZERO,
+            tick: Duration::from_millis(20),
             view_timeout: Duration::from_secs(2),
             to_owner: [false; 4],
             served_bytes: usize::MAX,
@@ -300,7 +302,7 @@ impl Net {
                 gas_estimated: u64::MAX,
             },
             mempool: 1000,
-            tick: Duration::from_millis(20),
+            tick: self.tick,
             served_bytes: self.served_bytes,
             served_disk_roads: self.served_disk_roads,
             served_disk_bytes: u64::MAX,
@@ -623,6 +625,18 @@ fn consensus_waits_out_the_road_interval() {
     assert!(st.heard.is_empty());
     assert!(st.held.is_none() && st.waiting.is_empty());
     assert_eq!(st.refused.len(), 2);
+}
+
+/// Paced roads follow their interval, however long the tick is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paced_roads_do_not_wait_for_the_tick() {
+    let _one = COMMITTEE.lock().await;
+    let mut net = Net::new();
+    net.pace = Duration::from_millis(50);
+    net.tick = Duration::from_secs(3600);
+    net.view_timeout = Duration::from_secs(3600);
+    let up = start(&net, 0..4).await;
+    reach(&up[0].0, u64::from(PACE_BURST) + 5).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

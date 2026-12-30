@@ -94,7 +94,7 @@ impl Sample {
             print!(",{v}");
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.context,
             s.hint,
             s.mbits,
@@ -109,7 +109,13 @@ impl Sample {
             s.linked,
             s.staged,
             s.diagnostics,
-            s.verified
+            s.verified,
+            s.projection,
+            s.samples,
+            s.refit,
+            s.miss,
+            s.collision_mbits,
+            s.prefix_ns
         );
     }
 }

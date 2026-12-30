@@ -1,0 +1,745 @@
+//! Infer a partition of current calls, rather than a table of literal slots.
+//! A trial in a disposable block can provide evidence for scheduling only.
+//! Every installed version still goes through the normal prefix checks.
+use super::*;
+use alloy_primitives::B256;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+
+const N: usize = 20;
+const LIMIT: usize = 64;
+const SELECTOR: u8 = 16;
+const OMIT_ZERO: u8 = 32;
+// Separate a measured absence of edges from a failed fit (mask 0).
+const QUIET: u8 = 128;
+const MAX_CONTEXTS: usize = 128;
+type Context = ([u8; 20], B256);
+
+#[derive(Default, Debug)]
+pub(super) struct Book(HashMap<Context, (u8, u8), Fx>);
+
+#[derive(Default)]
+pub(super) struct Signal {
+    pub mask: u8,
+    pub quiet: bool,
+    pub calls: usize,
+    pub refresh: bool,
+    pub changed: bool,
+    pub info: u64,
+    pub context: Option<Context>,
+}
+
+impl Signal {
+    pub fn apply(&self, st: &mut RepairStats) {
+        st.projection = self.mask as usize;
+        st.samples = self.calls;
+        st.refit = usize::from(self.refresh);
+        st.miss = usize::from(self.changed);
+        st.collision_mbits = self.info;
+    }
+}
+
+impl Book {
+    pub fn forget(&mut self, key: Context) {
+        self.0.remove(&key);
+    }
+
+    pub fn invalidate(&mut self, signal: &Signal) {
+        if let Some(key) = signal.context {
+            if self
+                .0
+                .get(&key)
+                .is_some_and(|(mask, _)| *mask == if signal.quiet { QUIET } else { signal.mask })
+            {
+                self.0.remove(&key);
+            }
+        }
+    }
+
+    fn cached(&mut self, key: Context) -> Option<u8> {
+        let v = self.0.get_mut(&key)?;
+        if v.1 == 0 {
+            return None;
+        }
+        v.1 -= 1;
+        Some(v.0)
+    }
+    fn save(&mut self, key: Context, mask: u8) {
+        if self.0.len() >= MAX_CONTEXTS && !self.0.contains_key(&key) {
+            self.0.clear();
+        }
+        self.0.insert(key, (mask, 7));
+    }
+}
+
+// One or two of the first four ABI words. Optionally require the same
+// selector. An extra hypothesis treats an all-zero word as a private key.
+#[derive(Clone, Copy, Debug, Default)]
+struct Fields([u64; 5]);
+
+impl Fields {
+    fn new(input: &[u8]) -> Self {
+        let mut f = Self::default();
+        if let Some(selector) = input.get(..4) {
+            f.0[4] = u32::from_be_bytes(selector.try_into().unwrap()) as u64;
+            for (dst, word) in
+                f.0.iter_mut()
+                    .zip(input[4..].as_chunks::<32>().0.iter().take(4))
+            {
+                if word.iter().any(|b| *b != 0) {
+                    *dst = Fx::default().hash_one(word.as_slice()).max(1);
+                }
+            }
+        }
+        f
+    }
+    fn key(self, mask: u8) -> Option<u64> {
+        let mut selected = [0; 3];
+        let mut k = 0;
+        for (i, w) in self.0.into_iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                if i < 4 && w == 0 && mask & OMIT_ZERO != 0 {
+                    return None;
+                }
+                selected[k] = w;
+                k += 1;
+            }
+        }
+        Some(Fx::default().hash_one(selected))
+    }
+}
+
+// Row j stores edges from earlier calls i to j. A slot read by both
+// transactions but written by neither produces no evidence.
+type Edges<const K: usize = N> = [u64; K];
+#[derive(Clone, Copy)]
+struct Rule<const K: usize = N> {
+    mask: u8,
+    edges: Edges<K>,
+}
+
+fn predict<const K: usize>(fields: &[Fields; K], mask: u8) -> Edges<K> {
+    let keys = fields.map(|f| f.key(mask));
+    let mut edges = [0; K];
+    for j in 1..K {
+        if keys[j].is_some() {
+            for i in 0..j {
+                if keys[i] == keys[j] {
+                    edges[j] |= 1 << i;
+                }
+            }
+        }
+    }
+    edges
+}
+
+fn rules<const K: usize>(fields: &[Fields; K]) -> Vec<Rule<K>> {
+    let mut choices = Vec::<Rule<K>>::new();
+    let mixed = fields.iter().any(|f| f.0[4] != fields[0].0[4]);
+    let mut varying = 0;
+    for i in 0..4 {
+        if fields.iter().any(|f| f.0[i] != fields[0].0[i]) {
+            varying |= 1 << i;
+        }
+    }
+    // Avoid reprobing the common homogeneous and private call families.
+    if varying == 0
+        || (!mixed
+            && (1..4).all(|i| {
+                let mut w = fields.map(|f| f.0[i]);
+                w.sort_unstable();
+                w[0] == w[K - 1] || !w.windows(2).any(|p| p[0] == p[1])
+            }))
+    {
+        return choices;
+    }
+    for width in [1, 2] {
+        for mask in 1u8..16 {
+            if mask.count_ones() != width || mask & varying != mask {
+                continue;
+            }
+            for extra in [0, SELECTOR, OMIT_ZERO, SELECTOR | OMIT_ZERO] {
+                if extra & SELECTOR != 0 && !mixed {
+                    continue;
+                }
+                let mask = mask | extra;
+                let edges = predict(fields, mask);
+                if count(&edges) < 4 || choices.iter().any(|r| r.edges == edges) {
+                    continue;
+                }
+                choices.push(Rule { mask, edges });
+            }
+        }
+    }
+    choices
+}
+
+fn count<const K: usize>(edges: &Edges<K>) -> u32 {
+    edges.iter().map(|x| x.count_ones()).sum()
+}
+fn entropy(x: u32, n: u32) -> f64 {
+    if x == 0 || x == n {
+        return 0.;
+    }
+    let p = f64::from(x) / f64::from(n);
+    -p * p.log2() - (1. - p) * (1. - p).log2()
+}
+
+// Maximize sample I(collision; same projected key) subject to positive
+// association and explicit precision/recall guards. Pairs share calls,
+// so this is a score, not a significance test or an entropy lower bound.
+fn fit<const K: usize>(h: &[Rule<K>], truth: &Edges<K>) -> (u8, u64) {
+    let n = (K * (K - 1) / 2) as u32;
+    let positives = count(truth);
+    if positives < 4 || positives == n {
+        return (0, 0);
+    }
+    let mut best = (0, 0.);
+    for r in h {
+        let hits: u32 = r
+            .edges
+            .iter()
+            .zip(truth)
+            .map(|(x, y)| (x & y).count_ones())
+            .sum();
+        let same = count(&r.edges);
+        if hits * 10 < 9 * same || hits * 10 < 9 * positives || hits * n <= positives * same {
+            continue;
+        }
+        let p = f64::from(same) / f64::from(n);
+        let info = entropy(positives, n)
+            - p * entropy(hits, same)
+            - (1. - p) * entropy(positives - hits, n - same);
+        if info > best.1 + 1e-10 {
+            best = (r.mask, info);
+        }
+    }
+    (best.0, (1000. * best.1).round() as u64)
+}
+
+// A two-question experiment. Put half the prior mass on the incumbent
+// and divide the rest among its distinct competing partitions. Conditional
+// on agreement so far, maximum disagreement maximizes binary entropy.
+// Prefer a positive edge to an uninformative negative on ties.
+fn witnesses(h: &[Rule], old: &Edges) -> u32 {
+    let mut live: Vec<_> = h.iter().filter(|r| &r.edges != old).collect();
+    let mut chosen = 0;
+    for _ in 0..2 {
+        let mut best = (0, false, 0, 0);
+        for j in 1..N {
+            for i in 0..j {
+                let edge = (1 << i) | (1 << j);
+                if chosen & edge == edge {
+                    continue;
+                }
+                let positive = old[j] & (1 << i) != 0;
+                let diff = live
+                    .iter()
+                    .filter(|r| (r.edges[j] ^ old[j]) & (1 << i) != 0)
+                    .count();
+                if (diff, positive) > (best.0, best.1) {
+                    best = (diff, positive, i, j);
+                }
+            }
+        }
+        let (_, _, i, j) = best;
+        if j == 0 {
+            break;
+        }
+        chosen |= (1 << i) | (1 << j);
+        live.retain(|r| (r.edges[j] ^ old[j]) & (1 << i) == 0);
+    }
+    chosen
+}
+
+// Footprints are ephemeral. Slot addresses and input labels never enter
+// the inter-road model. Bound read and write counts as well as call count.
+#[derive(Default)]
+struct Footprint {
+    read: Vec<Location>,
+    written: Vec<Location>,
+}
+
+impl Footprint {
+    fn capture(&mut self, run: &Run, writes: &[(Location, Entry)]) -> bool {
+        if run.reads.len() > LIMIT * 2 || writes.len() > LIMIT {
+            return false;
+        }
+        for r in &run.reads {
+            if let Read::Slot { address, slot, .. } = r {
+                self.read.push(Location::Slot(*address, *slot));
+            }
+        }
+        for (location, _) in writes {
+            if matches!(location, Location::Slot(..)) {
+                self.written.push(*location);
+            }
+        }
+        true
+    }
+}
+
+fn measure(block: &Block<'_>, select: u32, workers: usize, out: &mut [Footprint; N]) -> Option<()> {
+    let width = N.div_ceil(workers);
+    out.par_chunks_mut(width)
+        .enumerate()
+        .try_for_each(|(batch, rows)| {
+            let start = batch * width;
+            if (select >> start) & ((1 << rows.len()) - 1) == 0 {
+                return Some(());
+            }
+            block.with_worker(|worker| {
+                for (offset, slot) in rows.iter_mut().enumerate() {
+                    let i = start + offset;
+                    if select & (1 << i) == 0 {
+                        continue;
+                    }
+                    let (run, writes) = worker.execute(block, i).ok()?;
+                    if !matches!(&run.outcome, Outcome::Executed(result) if result.is_success())
+                        || !slot.capture(&run, &writes)
+                    {
+                        return None;
+                    }
+                }
+                Some(())
+            })
+        })
+}
+
+fn observed<const K: usize>(out: &[Footprint; K]) -> Edges<K> {
+    let mut writers = HashMap::<Location, u64, Fx>::default();
+    let mut edges = [0; K];
+    for (i, s) in out.iter().enumerate() {
+        for k in &s.read {
+            edges[i] |= writers.get(k).copied().unwrap_or_default();
+        }
+        for &k in &s.written {
+            *writers.entry(k).or_default() |= 1 << i;
+        }
+    }
+    edges
+}
+
+fn agrees<const K: usize>(indices: u32, expected: &Edges<K>, actual: &Edges<K>) -> bool {
+    let indices = u64::from(indices);
+    (0..K).all(|i| indices & (1 << i) == 0 || (expected[i] ^ actual[i]) & indices == 0)
+}
+
+impl ExactRepair {
+    pub(super) fn infer(
+        &self,
+        vm: Interpreter,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        signal: &mut Signal,
+    ) -> Option<components::Plan> {
+        let Screen {
+            mut indices,
+            mut fields,
+            mut choices,
+            key,
+        } = Screen::<N>::new(txs, state, natives, false)?;
+        signal.context = Some(key);
+        let book = || self.projections.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = if self.mode == 23 {
+            None
+        } else {
+            book().cached(key)
+        };
+        let build = |mask| labels(mask, txs);
+        if let Some(mask) = prior {
+            if mask == QUIET {
+                signal.quiet = true;
+                return None;
+            }
+            signal.mask = mask;
+            if mask == 0 || self.mode == 24 {
+                return if mask == 0 { None } else { build(mask) };
+            }
+        }
+        if self.mode == 28
+            && prior.is_none()
+            && diversify(&mut indices, &mut fields, txs.len(), |i| {
+                Fields::new(txs[i].input())
+            })
+        {
+            choices = rules(&fields);
+            if choices.is_empty() {
+                return None;
+            }
+        }
+        if indices.iter().any(|&i| {
+            let t = &txs[i];
+            t.gas_limit() > 8_000_000
+                || t.input().len() > 8192
+                || t.access_list().is_some_and(|l| {
+                    l.len() > 8 || l.iter().any(|item| item.storage_keys.len() > 16)
+                })
+        }) {
+            return None;
+        }
+        let sample = indices.map(|i| txs[i].clone());
+        let block = Block::new(vm, env, &sample, state, natives, 0).ok()?;
+        let mut footprints = std::array::from_fn(|_| Footprint::default());
+        let mut done = 0;
+        let workers = self.config.workers.get().min(N);
+        if let Some(mask) = prior {
+            let expected = predict(&fields, mask);
+            done = witnesses(&choices, &expected);
+            if self.mode == 25 {
+                done = (1 << done.count_ones()) - 1;
+            }
+            if done != 0 {
+                signal.calls += done.count_ones() as usize;
+                measure(&block, done, workers, &mut footprints)?;
+                if agrees(done, &expected, &observed(&footprints)) {
+                    return build(mask);
+                }
+            }
+            signal.changed = true;
+        }
+        signal.refresh = true;
+        let remaining = ((1 << N) - 1) ^ done;
+        signal.calls += remaining.count_ones() as usize;
+        measure(&block, remaining, workers, &mut footprints)?;
+        let actual = observed(&footprints);
+        if self.mode >= 27 && count(&actual) == 0 {
+            signal.quiet = true;
+            book().save(key, QUIET);
+            return None;
+        }
+        let (mask, info) = fit(&choices, &actual);
+        signal.info = info;
+        signal.mask = mask;
+        book().save(key, mask);
+        if mask == 0 {
+            return None;
+        }
+        build(mask)
+    }
+}
+
+// A constant column cannot distinguish one shared key from a hidden
+// dependency. Seek two counterexamples to a near-constant column, without
+// increasing the EVM budget. Restore order for directed storage edges.
+fn diversify(
+    indices: &mut [usize; N],
+    fields: &mut [Fields; N],
+    len: usize,
+    extract: impl Fn(usize) -> Fields,
+) -> bool {
+    let mut dominant = [0; 4];
+    let mut need = [0; 4];
+    for (col, value) in dominant.iter_mut().enumerate() {
+        let mut words = fields.map(|f| f.0[col]);
+        words.sort_unstable();
+        *value = words[N / 2];
+        let outside = words.iter().filter(|&&w| w != *value).count();
+        need[col] = 2usize.saturating_sub(outside);
+    }
+    let mut changed = false;
+    let mut replaced = [false; N];
+    for i in 0..len.min(128) {
+        if need == [0; 4] {
+            break;
+        }
+        if indices.contains(&i) {
+            continue;
+        }
+        let row = extract(i);
+        if !(0..4).any(|k| need[k] > 0 && row.0[k] != dominant[k]) {
+            continue;
+        }
+        let Some(j) = (0..N).find(|&j| {
+            !replaced[j] && (0..4).all(|k| need[k] == 0 || fields[j].0[k] == dominant[k])
+        }) else {
+            break;
+        };
+        for k in 0..4 {
+            if row.0[k] != dominant[k] {
+                need[k] = need[k].saturating_sub(1);
+            }
+        }
+        indices[j] = i;
+        replaced[j] = true;
+        changed = true;
+    }
+    if changed {
+        indices.sort_unstable();
+        *fields = indices.map(extract);
+    }
+    changed
+}
+
+pub(super) struct Screen<const K: usize> {
+    indices: [usize; K],
+    fields: [Fields; K],
+    choices: Vec<Rule<K>>,
+    pub key: Context,
+}
+
+// At low collision rates a short sample can carry too few edges even
+// when the road contains many long chains. Bound the extended cold prefix
+// to one 64-bit row per call, and use it only on multi-window roads.
+pub(super) enum Prefix {
+    Short(Box<Screen<N>>),
+    Extended(Box<Screen<64>>),
+}
+
+impl Prefix {
+    pub fn new(txs: &[DecodedTx], state: &dyn PreState, natives: &dyn Natives) -> Option<Self> {
+        if txs.len() > 2048 {
+            Screen::<64>::new(txs, state, natives, true).map(|s| Self::Extended(Box::new(s)))
+        } else {
+            Screen::<N>::new(txs, state, natives, true).map(|s| Self::Short(Box::new(s)))
+        }
+    }
+    pub fn key(&self) -> Context {
+        match self {
+            Self::Short(s) => s.key,
+            Self::Extended(s) => s.key,
+        }
+    }
+    pub fn train(
+        &self,
+        book: &Mutex<Book>,
+        block: &Block<'_>,
+        worker: &mut dyn Worker,
+        remaining: &mut u64,
+        outcomes: &mut Vec<Outcome>,
+        stats: &mut RepairStats,
+    ) -> Result<components::Plan, Stop> {
+        match self {
+            Self::Short(s) => s.train(book, block, worker, remaining, outcomes, stats),
+            Self::Extended(s) => s.train(book, block, worker, remaining, outcomes, stats),
+        }
+    }
+}
+
+fn labels(mask: u8, txs: &[DecodedTx]) -> Option<components::Plan> {
+    if mask == 0 {
+        return None;
+    }
+    components::Plan::from_labels(
+        txs.iter()
+            .map(|t| Fields::new(t.input()).key(mask))
+            .collect(),
+    )
+}
+
+// A small prefix of actual transactions can distinguish two candidate rules
+// at the earliest index where their induced equivalence relations differ.
+fn boundary<const K: usize>(h: &[Rule<K>], old: &Edges<K>) -> usize {
+    let mut end = old.iter().position(|v| *v != 0).map_or(6, |j| j + 1);
+    for r in h {
+        if let Some(j) = (0..K).find(|&j| r.edges[j] != old[j]) {
+            end = end.max(j + 1);
+        }
+    }
+    end.clamp(2, 8)
+}
+
+impl<const K: usize> Screen<K> {
+    pub fn new(
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        prefix: bool,
+    ) -> Option<Self> {
+        if !(96..=65536).contains(&txs.len()) {
+            return None;
+        }
+        let target = txs[0].to()?;
+        if txs[0].input().len() < 36 || natives.addresses().contains(&Address::from(target)) {
+            return None;
+        }
+        // One observation per stratum, chosen without workload labels.
+        let indices: [usize; K] = std::array::from_fn(|i| {
+            if prefix {
+                return i;
+            }
+            let start = i * txs.len() / K;
+            let size = (i + 1) * txs.len() / K - start;
+            start + usize::from(txs[start].hash[0]) % size
+        });
+        let fields = indices.map(|i| Fields::new(txs[i].input()));
+        let choices = rules(&fields);
+        if choices.is_empty()
+            || txs.iter().any(|t| {
+                t.to() != Some(target)
+                    || t.is_registry()
+                    || t.authorization_list().is_some()
+                    || t.input().len() < 36
+            })
+        {
+            return None;
+        }
+        let account = state.account_without_code(Address::from(target)).ok()??;
+        if account.is_code_hash_empty_or_zero() {
+            return None;
+        }
+        let key = (target, account.code_hash);
+
+        Some(Self {
+            indices,
+            fields,
+            choices,
+            key,
+        })
+    }
+
+    // Consume an ordinary canonical prefix. Its outcomes and writes stay
+    // in the actual road. No diagnostic transactions are executed twice.
+    pub fn train(
+        &self,
+        book: &Mutex<Book>,
+        block: &Block<'_>,
+        worker: &mut dyn Worker,
+        remaining: &mut u64,
+        outcomes: &mut Vec<Outcome>,
+        stats: &mut RepairStats,
+    ) -> Result<components::Plan, Stop> {
+        let start = Instant::now();
+        let lock = || book.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = lock().cached(self.key);
+        let expected = prior
+            .filter(|&m| m != 0)
+            .map_or([0; K], |mask| predict(&self.fields, mask));
+        let end = if prior.is_some() {
+            boundary(&self.choices, &expected)
+        } else {
+            K
+        };
+        let mut footprints = std::array::from_fn(|_| Footprint::default());
+        let mut signal = Signal {
+            context: Some(self.key),
+            ..Signal::default()
+        };
+        let mut valid = true;
+        for i in 0..K {
+            if block.txs[i].gas_limit() > *remaining {
+                return Err(Stop::Sequential);
+            }
+            let (run, writes) = worker.execute(block, i)?;
+            let Outcome::Executed(ref result) = run.outcome else {
+                return Err(Stop::Sequential);
+            };
+            *remaining = remaining.saturating_sub(result.tx_gas_used());
+            valid &= result.is_success() && footprints[i].capture(&run, &writes);
+            block.memory.record(i, writes);
+            outcomes.push(run.outcome);
+            stats.ordered += 1;
+            if i + 1 == end && prior.is_some() && valid {
+                if agrees((1 << end) - 1, &expected, &observed(&footprints)) {
+                    signal.mask = prior.unwrap_or_default();
+                    break;
+                }
+                signal.changed = true;
+            }
+        }
+        if outcomes.len() == K && valid {
+            let actual = observed(&footprints);
+            signal.refresh = true;
+            (signal.mask, signal.info) = fit(&self.choices, &actual);
+            lock().save(self.key, signal.mask);
+        }
+        signal.apply(stats);
+        let plan = labels(signal.mask, block.txs)
+            .unwrap_or_else(|| components::Plan::free(block.txs.len()));
+        stats.chains = plan.chains;
+        stats.linked = plan.linked;
+        stats.prefix_ns = start.elapsed().as_nanos() as u64;
+        Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crossed() -> [Fields; N] {
+        std::array::from_fn(|i| {
+            let i = i as u64;
+            Fields([1 + i % 4, 1 + i / 4 % 2, 1 + i / 8 % 2, 0, 1])
+        })
+    }
+
+    #[test]
+    fn fit_recovers_joint_field_and_checks_the_change() {
+        let f = crossed();
+        let h = rules(&f);
+        let old = predict(&f, 1);
+        let new = predict(&f, 6);
+        assert_eq!(fit(&h, &new).0, 6);
+        assert_eq!(fit(&h, &[0; N]), (0, 0));
+        let selected = witnesses(&h, &old);
+        assert!((2..=4).contains(&selected.count_ones()));
+        assert!(agrees(selected, &old, &old));
+        assert!(!agrees(selected, &old, &new));
+        let end = boundary(&h, &old);
+        assert!((2..=8).contains(&end));
+        assert!(!agrees((1 << end) - 1, &old, &new));
+    }
+
+    #[test]
+    fn long_prefix_uses_high_edges_and_limits_warm_checks_to_selected_calls() {
+        let f: [Fields; 64] = std::array::from_fn(|i| Fields([1, 1 + i as u64 % 7, 0, 0, 1]));
+        let edges = predict(&f, 2);
+        assert!(edges[63] & (1 << 56) != 0);
+        assert_eq!(fit(&rules(&f), &edges).0, 2);
+        let mut partial = edges;
+        partial[32..].fill(0);
+        assert!(agrees(255, &edges, &partial));
+        partial[7] = 0;
+        assert!(!agrees(255, &edges, &partial));
+    }
+
+    #[test]
+    fn only_earlier_writes_link_to_later_reads() {
+        let k = Location::Slot(Address::ZERO, U256::from(1));
+        let mut rows: [Footprint; N] = std::array::from_fn(|_| Footprint::default());
+        for r in &mut rows[..4] {
+            r.read.push(k);
+        }
+        rows[1].written.push(k);
+        rows[2].written.push(k);
+        let edges = observed(&rows);
+        assert_eq!(&edges[..4], &[0, 0, 2, 6]);
+        assert_eq!(count(&edges), 3);
+    }
+
+    #[test]
+    fn diversity_resolves_a_hidden_private_class_for_the_same_budget() {
+        let mut idx = std::array::from_fn(|i| 5 * i);
+        let extract = |i: usize| Fields([u64::from(i != 1 && i != 6), 0, 0, 0, 1 + i as u64 % 2]);
+        let mut f = idx.map(extract);
+        assert_eq!(fit(&rules(&f), &predict(&f, 1 | OMIT_ZERO)).0, 0);
+        assert!(diversify(&mut idx, &mut f, 100, extract));
+        assert!(idx.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(f.iter().filter(|v| v.0[0] == 0).count(), 2);
+        let edges = predict(&f, 1 | OMIT_ZERO);
+        assert_eq!(fit(&rules(&f), &edges).0, 1 | OMIT_ZERO);
+    }
+
+    #[test]
+    fn cached_decisions_expire_and_can_be_evicted_early() {
+        let key = ([1; 20], B256::ZERO);
+        let mut book = Book::default();
+        for mask in [0, 6, QUIET] {
+            book.save(key, mask);
+            for _ in 0..7 {
+                assert_eq!(book.cached(key), Some(mask));
+            }
+            assert_eq!(book.cached(key), None);
+        }
+        book.save(key, QUIET);
+        book.invalidate(&Signal {
+            context: Some(key),
+            quiet: true,
+            ..Default::default()
+        });
+        assert_eq!(book.cached(key), None);
+    }
+}

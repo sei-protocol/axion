@@ -1,6 +1,7 @@
 //! Interleave dependence chains in one road. The scheduler sees ordinary
 //! signed calls with no hints about the group, profile or permutation.
-use super::{feedback, grid, hex, signed, Address, Fixture, U256};
+use super::{chain, feedback, grid, hex, keccak256, signed, Address, Fixture, U256};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 const FEEDBACK: u8 = 0xcc;
@@ -45,7 +46,98 @@ fn call(profile: &str, ticket: usize, groups: usize) -> (u8, usize) {
     }
 }
 
-// c-{hot|out|cold|skew|mix|bridge}-{EXP count}-{groups}-{shuffle seed}
+// Run with 256 transactions per road, e.g. c-switch-48-4-7 3072 256 8 4.
+// The first three ABI words are categories. Word four selects the key
+// expression and word five supplies a distinct update amount per call.
+const ROAD: usize = 256;
+
+fn arguments(profile: &str, ticket: usize, k: usize, road: usize, roads: usize) -> [usize; 4] {
+    // Disjoint labels on every road. The first category is crossed with
+    // every true key exactly ROAD / (k*k) times on second and joint.
+    let base = (road + 1) * 1024;
+    let first = base + 1 + ticket % k;
+    let mut second = base + 33 + (ticket / k) % k;
+    let mut third = base + 65 + (ticket / (k * k)) % k;
+    let flag = match profile {
+        "first" => 1,
+        "switch" if (roads / 3..roads - roads / 3).contains(&road) => 1,
+        "switch" | "second" => 3,
+        "joint" => {
+            // Both categories must match. Together they identify k chains.
+            second = base + 33 + (ticket / k) % 2;
+            third = base + 65 + (ticket / (2 * k)) % (k / 2);
+            2
+        }
+        "random" => {
+            second = base + 257 + ticket;
+            3
+        }
+        _ => unreachable!(),
+    };
+    [first, second, third, flag]
+}
+
+fn argument_fixture(
+    name: &str,
+    profile: &str,
+    ops: usize,
+    k: usize,
+    seed: u64,
+    n: usize,
+) -> Fixture {
+    assert!(matches!(k, 2 | 4 | 8 | 16) && (profile != "joint" || k >= 4));
+    assert!(
+        n.is_multiple_of(ROAD),
+        "argument fixtures use whole 256-call roads"
+    );
+    // A single contract for every profile. Copy 32 bytes from offset 4
+    // for flag 1, 64 bytes from offset 36 for flag 2, otherwise 32 bytes
+    // from offset 36. Hash the copied bytes and keep the slot at memory 0.
+    let key = concat!(
+        "60643560021460200260200180", // length, length
+        "606435600114602002602403",   // source
+        "600037600020600052",         // CALLDATACOPY, KECCAK256, MSTORE
+    );
+    let work = chain("60005154", ops, 32);
+    // Store and return the EXP chain's result plus twice the fifth word.
+    let code = format!("{key}{work}60205160843560020201806000515560005260206000f3");
+    let target = Address::repeat_byte(FEEDBACK);
+    let addr = hex::encode(target);
+    let mut text = format!("A {addr} 00 {code}\n");
+    let mut txs = Vec::with_capacity(n);
+    let mut initialized = BTreeSet::new();
+    let roads = n / ROAD;
+    for road in 0..roads {
+        let shuffle = seed.wrapping_add((road as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for ticket in tickets(ROAD, shuffle) {
+            let i = txs.len();
+            let words = arguments(profile, ticket, k, road, roads);
+            let mut input = vec![0x11, 0x22, 0x33, 0x44];
+            for value in words.into_iter().chain([i + 1]) {
+                input.extend(U256::from(value).to_be_bytes::<32>());
+            }
+            // Seed all slots nonzero so first touches and private calls
+            // incur the same SSTORE class as subsequent updates.
+            let slot = keccak256(match words[3] {
+                1 => &input[4..36],
+                2 => &input[36..100],
+                _ => &input[36..68],
+            });
+            if initialized.insert(slot) {
+                writeln!(text, "S {addr} {} 0b", hex::encode(slot)).unwrap();
+            }
+            txs.push(signed(target, i, input));
+        }
+    }
+    Fixture {
+        name: name.to_string(),
+        text,
+        txs,
+        prefix: Vec::new(),
+    }
+}
+
+// c-{profile}-{EXP count}-{groups}-{shuffle seed}
 pub(super) fn generated(name: &str, n: usize) -> Fixture {
     let parts: Vec<_> = name.split('-').collect();
     assert_eq!(parts.len(), 5);
@@ -54,6 +146,9 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
     let groups: usize = parts[3].parse().unwrap();
     let seed: u64 = parts[4].parse().unwrap();
     assert!(ops <= 3090 && (1..=n).contains(&groups));
+    if matches!(profile, "first" | "second" | "switch" | "joint" | "random") {
+        return argument_fixture(name, profile, ops, groups, seed, n);
+    }
     let terminal = grid(ops, 100);
     let mut stateful = feedback(&terminal);
     if profile == "bridge" {
@@ -116,6 +211,41 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn argument_roads_have_fresh_balanced_categories_and_switches() {
+        for k in [4, 8, 16] {
+            let mut seen = BTreeSet::new();
+            for road in 0..12 {
+                let mut second_counts = BTreeMap::new();
+                let mut joint_counts = BTreeMap::new();
+                let mut private = BTreeSet::new();
+                let mut labels = BTreeSet::new();
+                for t in tickets(ROAD, 7 + road as u64) {
+                    let [a, b, c, flag] = arguments("second", t, k, road, 12);
+                    assert_eq!(flag, 3);
+                    *second_counts.entry((a, b)).or_insert(0) += 1;
+                    let [x, y, z, mode] = arguments("switch", t, k, road, 12);
+                    assert_eq!([x, y, z], [a, b, c]);
+                    assert_eq!(mode, if (4..8).contains(&road) { 1 } else { 3 });
+                    let [j, p, q, mode] = arguments("joint", t, k, road, 12);
+                    assert_eq!(mode, 2);
+                    *joint_counts.entry((j, p, q)).or_insert(0) += 1;
+                    let unique = arguments("random", t, k, road, 12)[1];
+                    assert!(private.insert(unique));
+                    labels.extend([a, b, c, p, q, unique]);
+                }
+                for counts in [
+                    second_counts.values().copied().collect::<Vec<_>>(),
+                    joint_counts.values().copied().collect(),
+                ] {
+                    assert_eq!(counts, vec![ROAD / (k * k); k * k]);
+                }
+                assert!(seen.is_disjoint(&labels));
+                seen.extend(labels);
+            }
+        }
+    }
 
     #[test]
     fn seeded_counts_and_disjoint_private_keys() {

@@ -311,3 +311,92 @@ Planning time includes diagnostics that did not lead to a plan. The
 isolate run compares modes 18, 21 and 20 on the same eight-market roads
 to separate reuse from parallel checking. For the incremental effect of
 reuse, compare elapsed time of mode 18 directly with mode 21 in that CSV.
+
+## Inferring shared storage from call arguments
+
+All timed code runs in Axion's Rust Giga harness. Go generates signed calls
+and genesis files offline. The new experiments use the same pinned sei-load
+checkout as above. Run from the Axion root.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+export LOADS="$PWD/target/signed-fixtures"
+python3 -B "$lab/flow.py" /path/to/sei-load "$LOADS"
+bash "$lab/inference.sh" target/inference-results
+```
+
+A Rust-only smoke test needs no external fixtures.
+
+```sh
+PAIRED=1 cargo run --locked --release -p axion-giga --features pq,exact-repair --example frontier -- c-switch-32-4-537,c-joint-32-8-537,c-random-32-4-537 3072 256 8 4 1,22,26,27
+```
+
+These modes screen roads of 96 to 65,536 calls to one deployed contract
+with repeated argument values or multiple selectors. Unsupported roads
+continue through the mode 20 planner and its fallbacks. A candidate rule
+uses one or two of the first four ABI words. It may also require the same
+selector or exclude zero-valued arguments. A hash collision or a poor fit
+can change scheduling. The publisher still checks every tentative version.
+The learned rule cannot justify a write, an algebraic correction or a slice.
+
+For each pair i before j in the sample, label an edge if i writes a storage
+slot read by j. Common reads alone do not count. Score the predicted
+same-key bit by its empirical mutual information with the edge bit. Require
+at least four observed edges, a nonconstant label, positive association and
+90% sample precision and recall. Pairs share transactions and the sample
+is selected. The score is a heuristic, with no generalization guarantee.
+Cache a rule for seven more visits by target and code hash, discard the
+call values and slot identities, and rebuild groups on the new road.
+A wrong guess can still produce speculative retries or serialize free work.
+
+| Mode | Treatment |
+|---|---|
+| 22 | Fit 20 stratified calls in disposable state. On reuse, check up to two pairs chosen to distinguish competing partitions. Refit on disagreement. |
+| 23 | Fit all 20 every time. |
+| 24 | Reuse until expiry or eviction after costly retries. Skip the warm check. |
+| 25 | Use the same warm call count as 22, taking the earliest sampled calls. |
+| 26 | Execute a real prefix in order. Retain its state and outcomes and schedule only the suffix. |
+| 27 | As in 22, send samples with zero observed edges directly to Block-STM. |
+| 28 | As in 27, seek two exceptions to nearly constant fields in up to 128 more calldata records during a cold fit. Keep the 20-call execution budget. |
+
+Mode 22 assigns half the prior probability to the incumbent and divides
+the balance among distinct alternatives. Among pairs with a binary answer,
+maximizing predicted disagreement maximizes entropy under this prior.
+The second choice conditions on agreement with the first. Both are tested
+together. Mode 26 reads 20 actual outcomes on a cold fit for roads up to
+2,048 calls and 64 on longer roads where repeated keys may be sparse.
+A warm fit starts with 2 to 8 outcomes and extends to the cold budget on
+disagreement or an unusable observation. The planner tracks up to 256
+projected groups with at least four members and at least one member per
+256 transactions. An uninformative prefix uses independent speculative calls
+with ordinary validation. A rejection during the prefix restarts serially.
+Timing for this mode includes the retained prefix in wall and engine time.
+The prefix_ns field counts its execution, fitting and assignment, while
+planning_ns counts only the initial screen on this path.
+
+The projection column is a mask with bits 0 to 3 for the four words, bit 4
+for matching selectors and bit 5 for excluding zeros. A zero mask denotes
+no selected projection. Admission 8 uses the sampled plan, 9 the retained
+prefix and 10 the zero-edge bypass. Samples counts disposable calls selected
+for measurement, refit marks a fresh fit and disagreement marks a failed
+warm check. The collision_mbits column reports a fresh score in millibits.
+The paired report divides elapsed time for the reference by candidate time,
+after summing roads per pass. Reference 1+17 averages two separate STM
+lanes. The phase experiment uses 22 as its reference. The vs22 column
+uses 22 when present and reports nan otherwise. Counts sum over all repetitions. Replaying a signed input
+four times does not provide four independent draws of transactions.
+
+The first, second, joint, switch and random profiles all run one contract
+and selector with fresh labels each 256 calls. Storage follows the first
+word, the second, a pair, a changing choice, or a unique value respectively.
+The switch profile changes from the second word to the first in the middle
+third and back in the final third. The two signed order flows use the
+unchanged CLOBv1 bytecode with place and placeNext sharing books. Each has
+20,000 distinct senders. Flow-cross uses four books. Flow-shift changes
+the number of shared books every eight roads through 1, 4, 8, 4 and 1,
+with respectively 100, 180, 36, 260 and 20 private calls in each 500.
+The long experiment combines 17 sets of 256 calls with disjoint labels
+into a single road. The 68 chains must survive the cut ordering and span
+multiple 2,048-call windows. The confirm experiment pairs only the retained
+prefix with STM on the signed order flows. These are constructed inputs.
+The tests exercise neither historical network traffic nor node consensus.

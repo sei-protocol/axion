@@ -27,6 +27,8 @@ mod sentinel;
 
 #[path = "components.rs"]
 mod components;
+#[path = "inference.rs"]
+mod inference;
 enum Trial {
     Staged(Run, Vec<(Location, Entry)>),
     Installed(Run),
@@ -40,6 +42,7 @@ pub struct ExactRepair {
     mode: usize,
     policy: Mutex<Policy>,
     history: Mutex<components::History>,
+    projections: Mutex<inference::Book>,
 }
 
 /// Mutually exclusive publication paths. A sequential restart counts the
@@ -78,6 +81,12 @@ pub struct RepairStats {
     pub staged: usize,
     pub diagnostics: usize,
     pub verified: usize,
+    pub projection: usize,
+    pub samples: usize,
+    pub refit: usize,
+    pub miss: usize,
+    pub collision_mbits: u64,
+    pub prefix_ns: u64,
 }
 
 impl Engine for ExactRepair {
@@ -106,12 +115,18 @@ impl ExactRepair {
     /// 18 schedules per component. 19 is the argument-only ablation.
     /// 20 reuses diagnostics and checks completed versions in parallel.
     /// 21 reuses diagnostics with ordered validation.
+    /// 22 infers slot collisions and checks informative pairs. 23 refits
+    /// every road. 24 reuses without checking. 25 checks untargeted calls.
+    /// 26 learns from a short canonical prefix and retains its state.
+    /// 27 routes a sample with no storage edges directly to Block-STM.
+    /// 28 also diversifies the cold sample for nearly constant ABI words.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=21));
+        assert!(matches!(mode, 2..=16 | 18..=28));
         Self {
             config,
             mode,
             history: Mutex::default(),
+            projections: Mutex::default(),
             policy: Mutex::new(Policy::new(if mode >= 18 { 13 } else { mode })),
         }
     }
@@ -122,27 +137,85 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=21) || !self.config.parallel(txs) {
-            let (out, mut st) = self.sliced(env, txs, state, natives, None)?;
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=28) || !self.config.parallel(txs) {
+            let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
         }
         let start = Instant::now();
+        let mut signal = inference::Signal::default();
         if self.mode >= 18 {
             let vm = if axion_engine::needs_wide_engine(env, txs) {
                 Interpreter::Evm2
             } else {
                 self.config.interpreter
             };
-            if let Some(plan) = components::plan(
-                vm,
-                env,
-                txs,
-                state,
-                natives,
-                self.mode == 19,
-                (self.mode >= 20).then_some(&self.history),
-            ) {
+            if self.mode == 26 {
+                if let Some(screen) = inference::Prefix::new(txs, state, natives) {
+                    let planned = start.elapsed().as_nanos() as u64;
+                    let (out, mut st) =
+                        self.sliced(env, txs, state, natives, None, Some(&screen))?;
+                    st.admission = 9;
+                    st.action = if st.sequential { 0 } else { 3 };
+                    st.planning_ns = planned;
+                    if st.sequential {
+                        self.projections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .forget(screen.key());
+                    } else if st.retried > txs.len() / 8 {
+                        self.projections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .invalidate(&inference::Signal {
+                                context: Some(screen.key()),
+                                mask: st.projection as u8,
+                                ..Default::default()
+                            });
+                    }
+                    return Ok((out, st));
+                }
+            }
+            let inferred = if matches!(self.mode, 22..=25 | 27..=28) {
+                self.infer(vm, env, txs, state, natives, &mut signal)
+            } else {
+                None
+            };
+            if signal.quiet {
+                let mut st = RepairStats {
+                    action: 1,
+                    admission: 10,
+                    planning_ns: start.elapsed().as_nanos() as u64,
+                    ..Default::default()
+                };
+                signal.apply(&mut st);
+                let before = METRICS.reruns.load(Relaxed);
+                let fallback = METRICS.roads[1].load(Relaxed);
+                let out = self.config.execute(env, txs, state, natives)?;
+                // Process-wide counters can evict a hint early. They never
+                // affect the execution result.
+                if METRICS.roads[1].load(Relaxed) != fallback
+                    || METRICS.reruns.load(Relaxed).wrapping_sub(before) > (txs.len() / 8) as u64
+                {
+                    self.projections
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate(&signal);
+                }
+                return Ok((out, st));
+            }
+            let learned = inferred.is_some();
+            if let Some(plan) = inferred.or_else(|| {
+                components::plan(
+                    vm,
+                    env,
+                    txs,
+                    state,
+                    natives,
+                    self.mode == 19,
+                    (self.mode >= 20).then_some(&self.history),
+                )
+            }) {
                 let planning = start.elapsed().as_nanos() as u64;
                 let (out, mut st) = if plan.serial() {
                     let out = vm.sequential().execute(env, txs, state, natives)?;
@@ -155,10 +228,11 @@ impl ExactRepair {
                         },
                     )
                 } else {
-                    self.sliced(env, txs, state, natives, Some(&plan))?
+                    self.sliced(env, txs, state, natives, Some(&plan), None)?
                 };
                 st.action = if st.sequential { 0 } else { 3 };
-                st.admission = 7;
+                signal.apply(&mut st);
+                st.admission = if learned { 8 } else { 7 };
                 st.planning_ns = planning;
                 st.chains = plan.chains;
                 st.linked = plan.linked;
@@ -167,6 +241,12 @@ impl ExactRepair {
                 if self.mode >= 20
                     && (st.retried > txs.len() / 8 || (st.sequential && !plan.serial()))
                 {
+                    if learned {
+                        self.projections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .invalidate(&signal);
+                    }
                     self.history
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -236,7 +316,7 @@ impl ExactRepair {
                 self.config.execute(env, txs, state, natives)?,
                 RepairStats::default(),
             ),
-            _ => self.sliced(env, txs, state, natives, None)?,
+            _ => self.sliced(env, txs, state, natives, None, None)?,
         };
         // Process counters can include overlapping roads. Only a performance hint.
         let conflicts = if d.action == 1 {
@@ -255,6 +335,7 @@ impl ExactRepair {
         st.estimate = forecast.cost.total as usize;
         st.dependent = forecast.cost.affected as usize;
         st.critical = forecast.cost.critical as usize;
+        signal.apply(&mut st);
         st.admission = forecast.source;
         st.planning_ns = planning_ns;
         st.action = d.action;
@@ -273,6 +354,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
         plan: Option<&components::Plan>,
+        prefix: Option<&inference::Prefix>,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
         let vm = if axion_engine::needs_wide_engine(env, txs) {
             Interpreter::Evm2
@@ -281,7 +363,8 @@ impl ExactRepair {
         };
         if self.config.parallel(txs) {
             let block = Block::new(vm, env, txs, state, natives, 0)?;
-            let result = block.with_worker(|publisher| self.publish(&block, publisher, plan));
+            let result =
+                block.with_worker(|publisher| self.publish(&block, publisher, plan, prefix));
             block.defer_drop();
             match result {
                 Ok(result) => return Ok(result),
@@ -306,6 +389,7 @@ impl ExactRepair {
         block: &Block<'_>,
         publisher: &mut dyn Worker,
         plan: Option<&components::Plan>,
+        prefix: Option<&inference::Prefix>,
     ) -> Result<(EngineOutput, RepairStats), Stop> {
         let mut traces = cache::Traces::default();
         let mut stats = RepairStats::default();
@@ -313,13 +397,31 @@ impl ExactRepair {
         let mut remaining = block.env.gas_limit;
         let mut interrupted = InterruptedBatches::default();
         let workers = self.config.workers.get().min(64);
-        let peel = usize::from(block.txs.len() >= 64);
-        let width = if peel == 1 { 2048 } else { workers * 4 };
+        let learned = prefix
+            .map(|screen| {
+                screen.train(
+                    &self.projections,
+                    block,
+                    publisher,
+                    &mut remaining,
+                    &mut outcomes,
+                    &mut stats,
+                )
+            })
+            .transpose()?;
+        let plan = learned.as_ref().or(plan);
+        let skip = outcomes.len();
+        let peel = skip + usize::from(skip == 0 && block.txs.len() >= 64);
+        let width = if block.txs.len() >= 64 {
+            2048
+        } else {
+            workers * 4
+        };
         let mut senders = HashSet::<_, Fx>::with_capacity_and_hasher(width, Fx::default());
 
         // Publish the opening transaction before sharing a snapshot. This
         // often stabilizes zero/nonzero SSTORE costs for the remainder.
-        for window in std::iter::once(&block.txs[..peel])
+        for window in std::iter::once(&block.txs[skip..peel])
             .chain(block.txs[peel..].chunks(width))
             .filter(|w| !w.is_empty())
         {
@@ -366,7 +468,7 @@ impl ExactRepair {
             // valid only while its entire prefix is unchanged. Every filled
             // trial must be installed. Any rejection or replacement invalidates
             // this shortcut for the suffix. Fall back on any read error.
-            let mut verified = self.mode == 20
+            let mut verified = (self.mode == 20 || self.mode >= 22)
                 && plan.is_some_and(|p| p.staged == 0)
                 && window.len() >= 64
                 && components::validate_window(block, start, workers, &trials);

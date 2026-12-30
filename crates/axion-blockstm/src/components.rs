@@ -5,6 +5,9 @@ use crate::{estimate::analyze, policy::group};
 use std::collections::HashMap;
 
 const MAX_GROUPS: usize = 16;
+// Inferred labels need no per-group VM diagnostics. A larger table can
+// preserve independent chains across a long road without more workers.
+const MAX_LABELS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
@@ -240,22 +243,78 @@ pub(super) fn validate_window(
 }
 
 impl Plan {
+    pub(super) fn free(n: usize) -> Self {
+        Self {
+            roles: vec![Role::Free; n],
+            chains: 0,
+            linked: 0,
+            staged: 0,
+            probes: 0,
+        }
+    }
+    pub(super) fn from_labels(labels: Vec<Option<u64>>) -> Option<Self> {
+        let n = labels.len();
+        let mut counts = HashMap::<u64, usize, Fx>::default();
+        for key in labels.iter().flatten() {
+            *counts.entry(*key).or_default() += 1;
+        }
+        let floor = n.div_ceil(MAX_LABELS).max(4);
+        counts.retain(|_, v| *v >= floor);
+        if counts.is_empty() || counts.len() > MAX_LABELS {
+            return None;
+        }
+        let linked = counts.values().sum::<usize>();
+        if linked * 8 < n || linked == n && counts.len() == 1 {
+            return None;
+        }
+        for (i, v) in counts.values_mut().enumerate() {
+            *v = i;
+        }
+        let roles = labels
+            .into_iter()
+            .map(|label| match label.and_then(|k| counts.get(&k)) {
+                Some(&i) => Role::Chain(i),
+                None => Role::Free,
+            })
+            .collect();
+        Some(Self {
+            roles,
+            chains: counts.len(),
+            linked,
+            staged: 0,
+            probes: 0,
+        })
+    }
+
     pub fn serial(&self) -> bool {
         self.chains == 1 && self.linked == self.roles.len()
     }
     // Pack long chains first, then fill unused capacity with independent
     // calls. Emit each queue in index order even if it owns several keys.
     fn lanes(&self, start: usize, eligible: &[bool], workers: usize) -> Vec<Vec<usize>> {
+        if self.chains > MAX_GROUPS {
+            self.pack::<MAX_LABELS>(start, eligible, workers)
+        } else {
+            self.pack::<MAX_GROUPS>(start, eligible, workers)
+        }
+    }
+
+    fn pack<const LIMIT: usize>(
+        &self,
+        start: usize,
+        eligible: &[bool],
+        workers: usize,
+    ) -> Vec<Vec<usize>> {
         let roles = &self.roles[start..start + eligible.len()];
-        let mut lengths = [0; MAX_GROUPS];
+        let mut lengths = [0; LIMIT];
         for role in roles {
             if let Role::Chain(k) = *role {
                 lengths[k] += 1;
             }
         }
-        let mut order = std::array::from_fn::<_, MAX_GROUPS, _>(|i| i);
+        let mut order = std::array::from_fn::<_, LIMIT, _>(|i| i);
         order.sort_unstable_by_key(|&k| std::cmp::Reverse(lengths[k]));
-        let mut homes = [0; MAX_GROUPS];
+        let mut homes = [0; LIMIT];
         let mut sizes = vec![0; workers];
         let lightest = |sizes: &[usize]| sizes.iter().enumerate().min_by_key(|p| p.1).unwrap().0;
         for k in order {
@@ -356,6 +415,30 @@ mod tests {
         assert_eq!(roles[0], roles[1]);
         assert_eq!(roles[0], roles[2]);
         assert_eq!(&roles[3..], &[Chain(3), Free, Repair]);
+    }
+
+    #[test]
+    fn inferred_chains_can_outnumber_diagnostic_groups() {
+        for k in [17, 36, 68, 256] {
+            let labels = (0..k * 64).map(|i| Some((i % k) as u64)).collect();
+            let plan = Plan::from_labels(labels).unwrap();
+            assert_eq!(plan.chains, k);
+            for start in [20, 2068] {
+                if start >= k * 64 {
+                    continue;
+                }
+                let n = 2048.min(k * 64 - start);
+                let lanes = plan.lanes(start, &vec![true; n], 8);
+                let mut owners = vec![None; k];
+                for (id, lane) in lanes.iter().enumerate() {
+                    assert!(lane.windows(2).all(|w| w[0] < w[1]));
+                    for &j in lane {
+                        assert_eq!(*owners[(start + j) % k].get_or_insert(id), id);
+                    }
+                }
+                assert_eq!(lanes.iter().map(Vec::len).sum::<usize>(), n);
+            }
+        }
     }
 
     #[test]

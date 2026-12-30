@@ -384,6 +384,12 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     #[cfg(feature = "exact-repair")]
     let cached = axion_blockstm::ExactRepair::with_mode(block_stm, 20);
     #[cfg(feature = "exact-repair")]
+    let quiet = axion_blockstm::ExactRepair::with_mode(block_stm, 27);
+    #[cfg(feature = "exact-repair")]
+    let evm2_prefix = axion_blockstm::ExactRepair::with_mode(evm2_block_stm, 26);
+    #[cfg(feature = "exact-repair")]
+    let projection = axion_blockstm::ExactRepair::with_mode(block_stm, 22);
+    #[cfg(feature = "exact-repair")]
     let components = axion_blockstm::ExactRepair::with_mode(block_stm, 18);
     #[cfg(feature = "exact-repair")]
     let evm2_components = axion_blockstm::ExactRepair::with_mode(evm2_block_stm, 18);
@@ -399,6 +405,12 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         ("evm2-split", &split as &dyn Engine),
         #[cfg(feature = "exact-repair")]
         ("cached", &cached as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("quiet", &quiet as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("evm2_prefix", &evm2_prefix as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("projection", &projection as &dyn Engine),
         #[cfg(feature = "exact-repair")]
         ("components", &components as &dyn Engine),
         #[cfg(feature = "exact-repair")]
@@ -581,7 +593,8 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
             U256::from(10u64.pow(18)),
             &[],
         ));
-        let mut input = vec![0; 36];
+        let mut input = vec![0; 68];
+        input[67] = 1 + (i / 4) % 2;
         input[35] = 1 + i % 4;
         raw.push(sign(
             &key,
@@ -631,6 +644,51 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
         assert!(stats.retried > 0);
         assert_eq!(actual.outcomes, expected.outcomes);
         assert_eq!(actual.changes, expected.changes);
+    }
+    for vm in [Interpreter::Revm, Interpreter::Evm2] {
+        let prefix = axion_blockstm::ExactRepair::with_mode(engine(vm), 26);
+        let mut ample = env;
+        ample.gas_limit = 20_000_000;
+        let mut tight = env;
+        tight.gas_limit = 110_000;
+        // A refusal after prevalidation must invalidate the affected suffix.
+        // A refusal in the retained prefix must restart and evict its hint.
+        for (context, cold, restart) in [
+            (&ample, true, false),
+            (&ample, false, false),
+            (&tight, false, true),
+            (&ample, true, false),
+            (&env, false, false),
+            (&env, true, false),
+        ] {
+            let oracle = Sequential
+                .execute(context, &txs, &state, &NoNatives)
+                .unwrap();
+            let (output, st) = prefix
+                .execute_with_stats(context, &txs, &state, &NoNatives)
+                .unwrap();
+            assert_eq!(output.outcomes, oracle.outcomes);
+            assert_eq!(output.changes, oracle.changes);
+            assert_eq!(st.admission, 9);
+            assert_eq!(st.sequential, restart);
+            if !restart {
+                assert_eq!(st.projection, 1);
+                assert_eq!(st.refit, usize::from(cold));
+                assert_eq!(st.samples, 0);
+                if context == &env {
+                    // After 20 calls the large order is already ineligible.
+                    // After the short warm prefix it fits speculatively,
+                    // then fails at publication and invalidates later runs.
+                    if cold {
+                        assert_eq!(st.verified, 0);
+                        assert_eq!(st.retried, 0);
+                    } else {
+                        assert!(st.verified > 0);
+                        assert!(st.retried > 0);
+                    }
+                }
+            }
+        }
     }
 }
 

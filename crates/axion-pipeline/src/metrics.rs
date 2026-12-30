@@ -91,6 +91,8 @@ pub struct Metrics {
     #[cfg(feature = "sedna")]
     pub sedna_verified_bundles: AtomicU64,
     #[cfg(feature = "sedna")]
+    pub sedna_reused_checks: AtomicU64,
+    #[cfg(feature = "sedna")]
     pub sedna_dropped_invalid: AtomicU64,
     #[cfg(feature = "sedna")]
     pub sedna_dropped_capacity: AtomicU64,
@@ -331,6 +333,8 @@ impl Metrics {
             #[cfg(feature = "sedna")]
             sedna_verified_bundles: AtomicU64::new(0),
             #[cfg(feature = "sedna")]
+            sedna_reused_checks: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
             sedna_dropped_invalid: AtomicU64::new(0),
             #[cfg(feature = "sedna")]
             sedna_dropped_capacity: AtomicU64::new(0),
@@ -381,6 +385,7 @@ impl Metrics {
     pub(crate) fn record_sedna(&self, outcome: &axion_sedna::RoadOutcome) {
         for (counter, count) in [
             (&self.sedna_verified_bundles, outcome.verified_bundles),
+            (&self.sedna_reused_checks, outcome.reused_checks),
             (&self.sedna_dropped_invalid, outcome.dropped_invalid),
             (&self.sedna_dropped_capacity, outcome.dropped_capacity),
             (&self.sedna_decoded_payloads, outcome.decoded.len()),
@@ -642,6 +647,13 @@ impl Metrics {
                 "counter",
                 "Verified Sedna bundles, including those later dropped for capacity.",
                 self.sedna_verified_bundles.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_reused_checks_total",
+                "counter",
+                "Distinct funded bundles reusing both checks from local RPC admission.",
+                self.sedna_reused_checks.load(Relaxed) as f64,
             ),
             #[cfg(feature = "sedna")]
             (
@@ -2138,6 +2150,7 @@ mod tests {
         let m = Metrics::new();
         let outcome = axion_sedna::RoadOutcome {
             verified_bundles: 7,
+            reused_checks: 2,
             dropped_capacity: 2,
             dropped_invalid: 3,
             decoded: vec![axion_sedna::DecodedPayload {
@@ -2156,6 +2169,7 @@ mod tests {
         let rendered = m.render();
         for row in [
             "axion_sedna_verified_bundles_total 14\n",
+            "axion_sedna_reused_checks_total 4\n",
             "axion_sedna_dropped_capacity_total 4\n",
             "axion_sedna_dropped_invalid_total 6\n",
             "axion_sedna_decoded_payloads_total 2\n",

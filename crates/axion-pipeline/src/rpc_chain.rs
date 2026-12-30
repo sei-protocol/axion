@@ -244,8 +244,8 @@ impl axion_rpc::Chain for Chain {
             }
             chain.sedna_fee(&bundle)?;
         }
-        bundle
-            .verify_crypto()
+        let verified = bundle
+            .verify_for_admission()
             .map_err(|e| format!("invalid bundle signature: {e}"))?;
 
         // A road may have executed while checking the signature. Recheck
@@ -270,6 +270,7 @@ impl axion_rpc::Chain for Chain {
         validator
             .submit_sedna(raw, chain.next, pre.expiry, bundle_gas, payment)
             .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
+        chain.sedna_ingress.remember(verified);
         Ok(bundle.tx_id)
     }
 

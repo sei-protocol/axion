@@ -3,9 +3,9 @@
 //! Bundles travel inside Autobahn lane payloads (`Payload.txs`) prefixed by
 //! [`BUNDLE_TYPE_BYTE`] so no consensus changes are needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -354,6 +354,64 @@ pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
     BUNDLE_HEADER_OVERHEAD + rows * (SYMBOL_META_OVERHEAD + usize::from(symbol_len))
 }
 
+/// The exact inputs of two successful strict Ed25519 checks. Only
+/// Bundle::verify_for_admission can issue a receipt. It grants no credit
+/// towards expiry, lane assignment, fee checks or spending authorization.
+#[derive(Clone, Copy)]
+pub struct VerifiedBundle {
+    key: VerifyingKey,
+    tx_id: [u8; 32],
+    header_sig: [u8; 64],
+    digest: [u8; 32],
+    bundle_sig: [u8; 64],
+}
+
+#[derive(Default)]
+struct Recent {
+    by_signature: HashMap<[u8; 64], VerifiedBundle>,
+    order: VecDeque<[u8; 64]>,
+}
+
+/// Bounded, per-validator cache of accepted RPC signature checks. Only
+/// fixed-size inputs are retained. Eviction just restores the cold path.
+#[derive(Default)]
+pub struct IngressCache(Mutex<Recent>);
+
+impl IngressCache {
+    const CAPACITY: usize = 1024;
+
+    pub fn remember(&self, verified: VerifiedBundle) {
+        let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let sig = verified.bundle_sig;
+        if recent.by_signature.contains_key(&sig) {
+            return;
+        }
+        if recent.order.len() == Self::CAPACITY {
+            let oldest = recent.order.pop_front().unwrap();
+            recent.by_signature.remove(&oldest);
+        }
+        recent.order.push_back(sig);
+        recent.by_signature.insert(sig, verified);
+    }
+
+    fn lookup(&self, bundle: &Bundle) -> Option<VerifyingKey> {
+        // The signature is only an index. Check both signed messages and
+        // the signer as well. Hash the lane and rows outside the lock.
+        let hit = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_signature
+            .get(&bundle.bundle_sig)
+            .copied()?;
+        (hit.key.as_bytes() == &bundle.header.pre.sender
+            && hit.tx_id == bundle.tx_id
+            && hit.header_sig == bundle.header.header_sig
+            && hit.digest == bundle_signing_digest(&bundle.tx_id, bundle.lane, &bundle.symbols))
+        .then_some(hit.key)
+    }
+}
+
 // Exact inputs to the header check. The signature itself is outside tx_id.
 type HeaderInputs<'a> = (&'a [u8; 32], &'a [u8; 32], &'a [u8; 64]);
 
@@ -370,6 +428,18 @@ impl<'a> RoadSignatures<'a> {
             headers.entry(bundle.header_inputs()).or_default();
         }
         Self { headers }
+    }
+
+    /// Prime a shared header before scheduling any payer. Never mark
+    /// the position as paid here, even if its lane check also matched.
+    pub(crate) fn seed(&self, bundle: &Bundle, cache: &IngressCache) -> bool {
+        let Some(key) = cache.lookup(bundle) else {
+            return false;
+        };
+        let Some(check) = self.headers.get(&bundle.header_inputs()) else {
+            return false;
+        };
+        check.get_or_init(|| Some(key)).is_some()
     }
 
     pub(crate) fn verify(&self, bundle: &Bundle) -> bool {
@@ -493,6 +563,21 @@ impl Bundle {
 
     pub fn verify_signatures(&self) -> Result<(), BundleError> {
         self.verify_bundle_signature(&self.verify_header_signature()?)
+            .map(|_| ())
+    }
+
+    /// Check the full envelope and return a receipt to retain after admission.
+    pub fn verify_for_admission(&self) -> Result<VerifiedBundle, BundleError> {
+        self.check_id()?;
+        let key = self.verify_header_signature()?;
+        let digest = self.verify_bundle_signature(&key)?;
+        Ok(VerifiedBundle {
+            key,
+            tx_id: self.tx_id,
+            header_sig: self.header.header_sig,
+            digest,
+            bundle_sig: self.bundle_sig,
+        })
     }
 
     fn header_inputs(&self) -> HeaderInputs<'_> {
@@ -515,12 +600,12 @@ impl Bundle {
         Ok(vk)
     }
 
-    fn verify_bundle_signature(&self, vk: &VerifyingKey) -> Result<(), BundleError> {
+    fn verify_bundle_signature(&self, vk: &VerifyingKey) -> Result<[u8; 32], BundleError> {
         let b_digest = bundle_signing_digest(&self.tx_id, self.lane, &self.symbols);
         let b_sig = Signature::from_bytes(&self.bundle_sig);
         vk.verify_strict(&b_digest, &b_sig)
             .map_err(|_| BundleError::BundleSignatureInvalid)?;
-        Ok(())
+        Ok(b_digest)
     }
 
     /// Proportional lane gas reservation for this bundle's symbol count.
@@ -807,6 +892,41 @@ mod tests {
         // Carrying >= K symbols clamps to gas_limit rather than over-reserving.
         assert_eq!(bundles[0].header.pre.bundle_gas_reservation(4), gas_limit);
         assert_eq!(bundles[0].header.pre.bundle_gas_reservation(8), gas_limit);
+    }
+
+    #[test]
+    fn ingress_cache_requires_both_exact_signed_inputs_and_is_bounded() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let (_, mut b) = build_bundles(&sk, &single_symbol(), &[1]).unwrap();
+        let original = b.remove(0);
+        let cache = IngressCache::default();
+        let receipt = original.verify_for_admission().unwrap();
+        cache.remember(receipt);
+        cache.remember(receipt);
+        assert_eq!(cache.lookup(&original), Some(sk.verifying_key()));
+        let mut changes = vec![original.clone(); 7];
+        changes[0].tx_id[0] ^= 1;
+        changes[1].header.pre.sender[0] ^= 1;
+        changes[2].header.header_sig[0] ^= 1;
+        changes[3].bundle_sig[0] ^= 1;
+        changes[4].lane[0] ^= 1;
+        changes[5].symbols[0].0 += 1;
+        changes[6].symbols[0].1[0] ^= 1;
+        for changed in changes {
+            assert!(cache.lookup(&changed).is_none());
+            assert!(changed.verify_for_admission().is_err());
+        }
+        // Exercise FIFO bookkeeping with synthetic indices, without signing
+        // a thousand messages. Real receipts have private fields.
+        for n in 0..IngressCache::CAPACITY {
+            let mut extra = receipt;
+            extra.bundle_sig[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            cache.remember(extra);
+        }
+        assert!(cache.lookup(&original).is_none());
+        let recent = cache.0.lock().unwrap();
+        assert_eq!(recent.order.len(), IngressCache::CAPACITY);
+        assert_eq!(recent.by_signature.len(), IngressCache::CAPACITY);
     }
 
     #[test]

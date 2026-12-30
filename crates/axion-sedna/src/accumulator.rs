@@ -1,7 +1,7 @@
 //! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
 
 use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) const MAX_REPAIR_ROWS: usize = 16;
 
@@ -62,6 +62,9 @@ pub struct RoadOutcome {
     pub dropped_capacity: usize,
     /// Verified finalized bundles processed (charged bandwidth fees in full spec).
     pub verified_bundles: usize,
+    /// Distinct funded bundles reusing a complete local signature check.
+    /// Telemetry only. Never persisted or included in fee decisions.
+    pub reused_checks: usize,
     /// Total serialized bytes of verified finalized bundles.
     pub verified_bytes: usize,
     /// Pending and closed IDs pruned at the end of their expiry road.
@@ -219,6 +222,63 @@ fn verify_payer(
     }
 }
 
+/// Stateless, owned inputs for one finalized road, safe to prepare while
+/// its parent is executing. Raw wire buffers can be dropped before the wait.
+/// No signature is checked and no ledger balance is read at this stage.
+pub struct PreparedRoad {
+    height: u64,
+    order: Vec<(usize, usize)>,
+    candidates: Vec<Option<(Bundle, FeeQuote)>>,
+}
+
+impl PreparedRoad {
+    pub fn new(height: u64, bundles: &[(LaneKey, &[u8])]) -> Self {
+        // Preserve every finalized position for payment and scheduling, but
+        // parse and verify an exact repeat only once. Include the actual lane
+        // so a misplaced copy cannot borrow another lane's successful check.
+        let mut distinct = Vec::new();
+        let mut seen = HashMap::new();
+        let mut order = Vec::with_capacity(bundles.len());
+        for &input in bundles {
+            let index = seen.entry(input).or_insert_with(|| {
+                distinct.push(input);
+                distinct.len() - 1
+            });
+            order.push((*index, input.1.len()));
+        }
+        drop(seen);
+        // Bind the ID to its header before looking up any deposit. Reject
+        // cheap failures before either Ed25519 check. No funds are reserved yet.
+        let candidates: Vec<_> = distinct
+            .par_iter()
+            .map(|&(lane, raw)| {
+                let b = Bundle::decode(raw).ok()?;
+                b.check_accounting(Some(lane), height, 0).ok()?;
+                b.check_id().ok()?;
+                Some((b, FeeQuote::default()))
+            })
+            .collect();
+
+        Self {
+            height,
+            order,
+            candidates,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// At the absolute price floor, could any candidate need a balance?
+    pub fn needs_ledger(&self) -> bool {
+        self.candidates
+            .iter()
+            .flatten()
+            .any(|(b, _)| b.fee(1).is_some())
+    }
+}
+
 /// Deterministic Sedna state machine held alongside chain execution state.
 pub struct Accumulator {
     entries: HashMap<[u8; 32], Entry>,
@@ -227,6 +287,7 @@ pub struct Accumulator {
     deferred: BTreeSet<(Ready, [u8; 32])>,
     min_fee_per_byte: u64,
     decode_ops_budget: u64,
+    ingress: Option<Arc<bundle::IngressCache>>,
     // Append in consensus order, rewriting only new and expired pages.
     expiry: BTreeMap<u64, ExpiryBucket>,
     dirty: BTreeSet<[u8; 32]>,
@@ -260,7 +321,15 @@ impl Accumulator {
             pages: BTreeSet::new(),
             min_fee_per_byte,
             decode_ops_budget,
+            ingress: None,
         }
+    }
+
+    /// Supply only this validator's local successes. Replay and recovery
+    /// use the same validation rules with an empty cache.
+    pub fn with_ingress_cache(mut self, ingress: Arc<bundle::IngressCache>) -> Self {
+        self.ingress = Some(ingress);
+        self
     }
 
     pub fn has_deferred(&self) -> bool {
@@ -308,40 +377,32 @@ impl Accumulator {
         &mut self,
         height: u64,
         bundles: &[(LaneKey, &[u8])],
+        gas: u64,
+        quote: impl FnMut(&Bundle) -> Result<Option<FeeQuote>, String>,
+    ) -> Result<RoadOutcome, String> {
+        self.ingest_prepared_road(PreparedRoad::new(height, bundles), gas, quote)
+    }
+
+    /// Finish a prepared road after the applied parent's balances are available.
+    pub fn ingest_prepared_road(
+        &mut self,
+        prepared: PreparedRoad,
         mut gas: u64,
         mut quote: impl FnMut(&Bundle) -> Result<Option<FeeQuote>, String>,
     ) -> Result<RoadOutcome, String> {
-        // Preserve every finalized position for payment and scheduling, but
-        // parse and verify an exact repeat only once. Include the actual lane
-        // so a misplaced copy cannot borrow another lane's successful check.
-        let mut distinct = Vec::new();
-        let mut seen = HashMap::new();
-        let mut order = Vec::with_capacity(bundles.len());
-        for &input in bundles {
-            let index = seen.entry(input).or_insert_with(|| {
-                distinct.push(input);
-                distinct.len() - 1
-            });
-            order.push(*index);
-        }
-        drop(seen);
-        // Bind the ID to its header before looking up any deposit. Reject
-        // cheap failures before either Ed25519 check. No funds are reserved yet.
-        let min_fee = self.min_fee_per_byte;
-        let mut candidates: Vec<_> = distinct
-            .par_iter()
-            .map(|&(lane, raw)| {
-                let b = Bundle::decode(raw).ok()?;
-                b.check_accounting(Some(lane), height, min_fee).ok()?;
-                b.check_id().ok()?;
-                Some((b, FeeQuote::default()))
-            })
-            .collect();
-
+        let PreparedRoad {
+            height,
+            order,
+            mut candidates,
+        } = prepared;
         for item in &mut candidates {
             let Some((bundle, payment)) = item else {
                 continue;
             };
+            if bundle.header.pre.fee_per_byte < self.min_fee_per_byte {
+                *item = None;
+                continue;
+            }
             match quote(bundle)? {
                 Some(q) if q.amount <= q.balance => *payment = q,
                 _ => *item = None,
@@ -351,7 +412,7 @@ impl Accumulator {
         // Different payers are independent. Free codec/replay inputs can also
         // run in parallel without serializing on the default payer.
         let mut by_payer = HashMap::<_, Vec<_>>::new();
-        for &index in &order {
+        for &(index, _) in &order {
             if let Some((_, payment)) = &candidates[index] {
                 if payment.amount > 0 {
                     by_payer
@@ -363,12 +424,24 @@ impl Accumulator {
         }
         let to_verify = candidates.iter().flatten().map(|(b, _)| b);
         let signatures = bundle::RoadSignatures::new(to_verify);
+        // Seed all matching headers before other lanes start. A cache hit
+        // can only substitute for signature work inside the funded window.
+        let cached = self.ingress.as_ref().map(|cache| {
+            candidates
+                .iter()
+                .map(|item| {
+                    item.as_ref()
+                        .is_some_and(|(b, _)| signatures.seed(b, cache))
+                })
+                .collect::<Vec<_>>()
+        });
+        let hit = |index: usize| cached.as_ref().is_some_and(|v| v[index]);
         let verified: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
         let verify = |index: usize| {
             *verified[index].get_or_init(|| {
                 candidates[index]
                     .as_ref()
-                    .is_some_and(|(b, _)| signatures.verify(b))
+                    .is_some_and(|(b, _)| hit(index) || signatures.verify(b))
             })
         };
         candidates.par_iter().enumerate().for_each(|(index, item)| {
@@ -393,23 +466,25 @@ impl Accumulator {
             });
         });
         drop(signatures);
-        for (item, result) in candidates.iter_mut().zip(verified) {
+        let mut outcome = RoadOutcome::default();
+        for (index, (item, result)) in candidates.iter_mut().zip(verified).enumerate() {
             if result.into_inner() != Some(true) {
                 *item = None;
+            } else if hit(index) {
+                outcome.reused_checks += 1;
             }
         }
         self.dirty.clear();
         self.dirty_symbols.clear();
         self.deleted_slots.clear();
         self.pages.clear();
-        let mut outcome = RoadOutcome::default();
         let mut turns = BTreeMap::<LaneKey, u32>::new();
         // When durable storage is full, lend a bounded amount of this road's
         // already verified input to solves for existing, incomplete IDs.
         // These rows never enter the checkpoint or its byte accounting.
         let mut finishing = BTreeMap::new();
         let mut scratch_left = bundle::MAX_BUNDLE_LEN;
-        for (position, index) in order.into_iter().enumerate() {
+        for (position, (index, raw_len)) in order.into_iter().enumerate() {
             let Some((b, payment)) = &mut candidates[index] else {
                 outcome.dropped_invalid += 1;
                 continue;
@@ -425,7 +500,6 @@ impl Accumulator {
                 }
                 *spent += payment.amount;
             }
-            let raw_len = distinct[index].1.len();
             outcome.verified_bundles += 1;
             outcome.verified_bytes += raw_len;
             // Only the first paid copy contributes rows. Capacity cannot
@@ -1011,6 +1085,75 @@ mod tests {
             },
         );
         assert_eq!(funded, [0, 0, 2]);
+    }
+
+    #[test]
+    fn cached_checks_preserve_payment_replay_and_checkpoint() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let lanes = [[1; 32], [2; 32], [3; 32]];
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 10,
+            fee_per_byte: 500,
+            gas_limit: 21_000,
+            bounty: 10,
+            symbol_len: 64,
+            decode_threshold: 2,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [7; SIGMA_LEN],
+        };
+        let (_, b) = build_bundles(&sk, &params, &[11; 64]).unwrap();
+        let cache = Arc::new(bundle::IngressCache::default());
+        cache.remember(b[1].verify_for_admission().unwrap());
+        let mut damaged = b[1].clone();
+        damaged.symbols[0].1[1] ^= 1;
+        let mut forged = b[1].clone();
+        forged.header.header_sig[1] ^= 1;
+        let wire = [
+            damaged.encode(),
+            forged.encode(),
+            b[0].encode(),
+            b[1].encode(),
+            b[2].encode(),
+        ];
+        let input: Vec<_> = [(1, 0), (1, 1), (2, 3), (0, 2), (1, 3), (1, 3), (2, 4)]
+            .iter()
+            .map(|&(lane, i)| (lanes[lane], wire[i].as_slice()))
+            .collect();
+        for (height, balance, expected) in
+            [(1, 9, 0), (1, 10, 0), (1, 20, 1), (1, 40, 1), (11, 40, 0)]
+        {
+            let quote = |_: &Bundle| {
+                Ok(Some(FeeQuote {
+                    payer: [8; 20],
+                    amount: 10,
+                    balance,
+                }))
+            };
+            let mut cold = Accumulator::new(1);
+            let mut warm = Accumulator::new(1).with_ingress_cache(cache.clone());
+            let reference = cold
+                .ingest_paid_road(height, &input, u64::MAX, quote)
+                .unwrap();
+            let prepared = PreparedRoad::new(height, &input);
+            assert_eq!(prepared.needs_ledger(), height <= 10);
+            let mut actual = warm
+                .ingest_prepared_road(prepared, u64::MAX, quote)
+                .unwrap();
+            assert_eq!(std::mem::take(&mut actual.reused_checks), expected);
+            assert_eq!(actual, reference);
+            assert_eq!(
+                actual.verified_bundles,
+                if height > 10 {
+                    0
+                } else {
+                    (balance / 10) as usize
+                }
+            );
+            assert_eq!(cold.take_changes(), warm.take_changes());
+        }
     }
 
     #[test]

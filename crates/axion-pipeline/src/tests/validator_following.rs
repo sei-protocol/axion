@@ -63,6 +63,17 @@ fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
     if fits {
         assert_eq!(result, Ok(id));
         assert_eq!(node.mempool_counts(), (1, 1));
+        let cache = Arc::clone(&rpc.chain().sedna_ingress);
+        let mut acc = axion_sedna::Accumulator::new(1).with_ingress_cache(cache);
+        let wire: Vec<_> = bundles.iter().map(|b| b.encode()).collect();
+        let refs: Vec<_> = lanes
+            .iter()
+            .copied()
+            .zip(wire.iter().map(Vec::as_slice))
+            .collect();
+        let out = acc.ingest_road(1, &refs);
+        assert_eq!(out.reused_checks, 1);
+        assert_eq!(out.decoded[0].payload, tx);
     } else {
         assert_eq!(result.unwrap_err(), "mempool refused bundle: TooLarge");
         assert_eq!(node.mempool_counts(), (0, 0));

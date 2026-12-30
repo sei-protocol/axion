@@ -2,7 +2,7 @@
 
 🌌 **A high-performance, post-quantum implementation of Sei Giga, written in Rust.**
 
-Axion is a second, independent client for Sei's EVM-only Giga protocol. One binary, `axion`, runs as a validator (`axion node --role validator`) that helps produce the chain, or as a follower (`axion node --role rpc|archive`) that checks it and serves the Ethereum JSON-RPC API, along with subcommands for keys, config, genesis, offline DB maintenance, snapshots, status, and a single-node devnet. It takes part in [Autobahn](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) consensus with [sei-chain](https://github.com/sei-protocol/sei-chain)'s validators on the same wire, executes the same blocks and must reach the same app hash on every road.
+Axion is a second, independent client for Sei's EVM-only Giga protocol. One binary, `axion`, runs as a validator (`axion node --role validator`) that helps produce the chain, or as a follower (`axion node --role rpc|archive`) that checks it and serves the Ethereum JSON-RPC API, along with subcommands for keys, config, genesis, offline DB maintenance, snapshots, status, and a single-node devnet. It takes part in [Autobahn](https://github.com/sei-protocol/sips/blob/main/sips/sip-0006.md) consensus with [sei-chain](https://github.com/sei-protocol/sei-chain)'s validators on the same wire, executes the same blocks and must reach the same app hash on every road.
 
 Three goals shape it:
 
@@ -18,7 +18,7 @@ Each validator has its own **lane**, a chain of blocks that only it produces. Co
 
 1. A validator checks a transaction from `eth_sendRawTransaction` against its latest state, and seals it into its next lane block.
 2. Autobahn orders certified lane blocks into roads. All validators propose lane blocks at once, and the leader orders references to them, not their bytes.
-3. Every node puts the road's transactions in [SIP-6](https://github.com/sei-protocol/sips/blob/main/sips/sip-6.md) order, executes them in parallel with Block-STM, and computes the app hash.
+3. Every node puts the road's transactions in [SIP-6](https://github.com/sei-protocol/sips/blob/main/sips/sip-0006.md) order, executes them in parallel with Block-STM, and computes the app hash.
 4. Validators sign the app hash. A quorum of matching signatures forms the road's certificate, the **AppQC**. Every node checks its own app hash against it and stops at the first difference.
 
 The [architecture overview](docs/architecture.md) covers the crates, threads, storage and benchmarks with their methods and hardware.
@@ -37,8 +37,8 @@ Both clients run the same protocol and agree on every block. They differ in how 
 | Pipelining | Seals road N while road N+1 executes; decodes and recovers senders 4 roads ahead | Up to 3 blocks in flight: one executing, the rest prepared |
 | State | FlatKV rows in redb, with the LtHash state commitment in the same commit; or sharded append-only logs in memory | FlatKV over Pebble |
 | History | Separate redb history database; validators do consensus and execution and keep 1,024 roads, while RPC and archive followers keep the rest | LittDB bodies with a Pebble index |
-| Peer transport | sei-tendermint's SecretConnection, or optional post-quantum TLS 1.3 on three sockets ([SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md)) | SecretConnection |
-| Post-quantum | Account authorization ([SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md)), same-sender batching ([SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md)) and PQ committee keys with `--features pq`; PQ TLS transport in both builds | Classical |
+| Peer transport | sei-tendermint's SecretConnection, or optional post-quantum TLS 1.3 on three sockets ([SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-0009.md)) | SecretConnection |
+| Post-quantum | Account authorization ([SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-0005.md)), same-sender batching ([SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-0008.md)) and PQ committee keys with `--features pq`; PQ TLS transport in both builds | Classical |
 
 Sei Giga in `sei-chain` is under active development, and Axion tracks new features as they land. A [parity harness](parity/README.md) runs the same blocks through both clients and reports every difference in validity, gas, receipts and post-state.
 
@@ -66,10 +66,10 @@ Axion covers post-quantum cryptography across accounts, validators and peer link
 
 | Layer | What Axion does | Proposal |
 | --- | --- | --- |
-| Accounts | An existing address binds an ML-DSA key and keeps its balance, nonce, code and contracts. After a cutoff set by governance, a bound account sends only with that key. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-5.md) (final) |
-| Batching | One signature covers 2 to 16 consecutive transactions from one sender. Each keeps its own nonce, fees and receipt. | [SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-8.md) (draft) |
+| Accounts | An existing address binds an ML-DSA key and keeps its balance, nonce, code and contracts. After a cutoff set by governance, a bound account sends only with that key. | [SIP-5](https://github.com/sei-protocol/sips/blob/main/sips/sip-0005.md) (final) |
+| Batching | One signature covers 2 to 16 consecutive transactions from one sender. Each keeps its own nonce, fees and receipt. | [SIP-8](https://github.com/sei-protocol/sips/blob/main/sips/sip-0008.md) (draft) |
 | Validators | An offline SLH-DSA root key certifies the hot keys that sign consensus messages. The committee can switch schemes at an epoch boundary. | Axion's own design |
-| Peer links | Optional mutually authenticated TLS 1.3 with ML-KEM-1024 and ML-DSA keys (`AXION_TRANSPORT=tls`, off by default), on separate sockets for control, bulk and sync traffic. | [SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-9.md) (draft) |
+| Peer links | Optional mutually authenticated TLS 1.3 with ML-KEM-1024 and ML-DSA keys (`AXION_TRANSPORT=tls`, off by default), on separate sockets for control, bulk and sync traffic. | [SIP-9](https://github.com/sei-protocol/sips/blob/main/sips/sip-0009.md) (draft) |
 
 Axion defaults to ML-DSA-65 (NIST FIPS 204 Level 3) for post-quantum accounts and committees, with SLH-DSA-SHAKE-192f as the hash-based backup. ML-DSA-44 (SIP-5's initial profile) and ML-DSA-87 remain selectable via configuration and CLI flags.
 

@@ -85,6 +85,59 @@ fn a_fresh_sender_pays_only_from_the_alloc() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn forwarding_keeps_only_the_locally_recovered_sender_of_an_acknowledged_hash() {
+    use alloy_primitives::hex::encode_prefixed;
+    use axion_executor::Signed;
+    use jsonrpsee::core::client::ClientT;
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::server::Server;
+    use jsonrpsee::types::ErrorObjectOwned;
+    use jsonrpsee::{rpc_params, RpcModule};
+
+    const METHOD: &str = "eth_sendRawTransaction";
+    let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let acknowledged = alloy_primitives::keccak256(transfer(&key, 0)).0;
+    let refused = encode_prefixed(transfer(&key, 2));
+    let mut remote = RpcModule::new(());
+    remote
+        .register_method(METHOD, move |params, _, _| {
+            if params.one::<String>()? == refused {
+                return Err(ErrorObjectOwned::owned(-32000, "refused", None::<()>));
+            }
+            // Return the first hash for the second transaction too.
+            Ok(encode_prefixed(acknowledged))
+        })
+        .unwrap();
+    let server = Server::builder().build("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let _remote = server.start(remote);
+    let rpc = Rpc::forwarding(chain(), &url).unwrap();
+    let senders = rpc.chain().senders.clone();
+    let (addr, _local) = axion_rpc::serve(rpc, ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    for nonce in 0..3 {
+        let tx = Signed::decode(transfer(&key, nonce)).unwrap();
+        let answer = client
+            .request::<String, _>(METHOD, rpc_params![encode_prefixed(tx.raw())])
+            .await;
+        if nonce == 2 {
+            assert!(answer.unwrap_err().to_string().contains("refused"));
+        } else {
+            assert_eq!(answer.unwrap(), encode_prefixed(acknowledged));
+        }
+        assert_eq!(
+            senders.take(&tx.tx().hash),
+            (nonce == 0).then_some(tx.tx().sender)
+        );
+        assert_eq!(senders.take(&acknowledged), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn admits_transactions_while_a_road_holds_the_chain() {
     use alloy_primitives::U256;
     use axion_validator::mempool::Limits;

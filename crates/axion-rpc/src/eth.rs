@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256};
 use axion_engine::{EngineError, Env, Natives, PreState, StateReadError};
-use axion_evm_tx::{decode, Signed};
+use axion_evm_tx::Signed;
 use axion_flat_state::FlatState;
 #[cfg(feature = "pq")]
 use axion_pq_auth::mode::Mode;
@@ -31,7 +31,6 @@ use axion_pq_auth::REGISTRY;
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::core::RegisterMethodError;
-use jsonrpsee::http_client::HttpClient;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::RpcModule;
 use revm::context::result::ExecutionResult;
@@ -54,10 +53,15 @@ use crate::{
     GAS_PRICE, MAX_PERCENTILES, MAX_RAW_TX, REDIAL, SNAPSHOT_ROWS, UNLOCKED_RUNS,
 };
 
-/// Sends `raw` on if it decodes, passing back the server's answer and errors.
-async fn forward(client: &HttpClient, raw: &[u8]) -> RpcResult {
-    decode(raw).map_err(|e| invalid(e.to_string()))?;
-    relay(client, "eth_sendRawTransaction", vec![data(raw)]).await
+/// Keep only the local recovery, and only if the remote node acknowledged
+/// this exact transaction. Pass through the remote answer unchanged.
+fn forwarded<C: Chain>(rpc: &Rpc<C>, tx: &Signed, answer: RpcResult) -> RpcResult {
+    if let (Some(admission), Ok(value)) = (&rpc.admission, &answer) {
+        if hash(value).ok() == Some(tx.tx().hash) {
+            admission.forwarded(tx);
+        }
+    }
+    answer
 }
 
 /// Connects to the owner at `url` in `owners`, or leaves it to be dialled
@@ -766,7 +770,11 @@ async fn send_transaction<C: Chain>(rpc: &Arc<Rpc<C>>, params: &Params<'_>) -> R
         return Ok(data(&send_batch(rpc, raw).await?.hashes[0]));
     }
     let sent = match &rpc.forward {
-        Some(client) => forward(client, &raw).await,
+        Some(client) => {
+            let tx = Signed::decode(raw).map_err(|(_, e)| invalid(e.to_string()))?;
+            let answer = relay(client, "eth_sendRawTransaction", vec![data(tx.raw())]).await;
+            forwarded(rpc, &tx, answer)
+        }
         None => submit_local(rpc, raw).await,
     }?;
     if let Ok(hash) = hash(&sent) {
@@ -803,7 +811,7 @@ async fn submit_local<C: Chain>(rpc: &Arc<Rpc<C>>, raw: Vec<u8>) -> RpcResult {
                 .ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args)
                 .await
             {
-                return answer;
+                return forwarded(rpc, &tx, answer);
             }
             let (hash, sender, nonce) = (tx.tx().hash, tx.tx().sender, tx.tx().nonce());
             if let Some(admission) = &rpc.admission {

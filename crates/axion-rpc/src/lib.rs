@@ -186,6 +186,9 @@ pub trait Admission: Send + Sync {
     fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String>;
     /// As [`Admission::submit`], for a transaction already decoded.
     fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
+    /// The remote node returned the hash of this locally decoded transaction.
+    /// Its sender may be reused during road decoding without admitting it here.
+    fn forwarded(&self, _tx: &Signed) {}
     /// As [`Admission::submit`], for an already decoded SIP-8 batch.
     #[cfg(feature = "pq")]
     fn submit_batch(&self, batch: DecodedBatch, started: Instant) -> Result<[u8; 32], String> {

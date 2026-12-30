@@ -80,12 +80,14 @@ const REGISTRY_SLOT: [u8; 25] = {
     key
 };
 
-/// How many roads of this node's own progress [`Senders`] keeps an admitted
+/// How many roads of this node's own progress [`Senders`] keeps a recovered
 /// sender for, so a node that falls behind keeps them until it catches up.
 const KEPT_ROADS: u64 = 1 << 12;
-/// How many senders [`Senders`] keeps at most, however recent: about 70 s of
+/// How many locally admitted senders [`Senders`] keeps at most: about 70 s of
 /// one validator's admissions at 15k transactions a second.
 const KEPT_SENDERS: usize = 1 << 20;
+/// Forwarding may use a further 4 s at 15k/s without displacing local admissions.
+const KEPT_FORWARDED_SENDERS: usize = 1 << 16;
 /// How many locks [`Senders`] spreads its senders across.
 const SENDER_SHARDS: usize = 16;
 
@@ -97,15 +99,24 @@ const MAX_RECOVERING_BYTES: usize = 256 << 20;
 /// The refusal of a transaction admission has no room for.
 const FULL: &str = "the lane's mempool cannot take it";
 
-/// The senders of transactions this node admitted, by transaction hash, so
+/// The senders of transactions this node admitted or forwarded, by hash, so
 /// decoding a road that holds them need not recover them again.
 pub struct Senders {
-    shards: [Mutex<KeptSenders>; SENDER_SHARDS],
+    shards: [Mutex<SenderShard>; SENDER_SHARDS],
 }
 
 #[derive(Default)]
-struct KeptSenders {
-    /// The senders kept, by hash, with the road each was kept at.
+struct SenderShard {
+    admitted: KeptSenders<KEPT_SENDERS>,
+    forwarded: KeptSenders<KEPT_FORWARDED_SENDERS>,
+}
+
+#[derive(Default)]
+struct KeptSenders<const LIMIT: usize> {
+    /// Queue position of the oldest entry. Two insertions of a hash can
+    /// happen on the same road, so a road number cannot identify an entry.
+    front: u64,
+    /// The senders kept, by hash, with their queue positions.
     senders: HashMap<[u8; 32], ([u8; 20], u64)>,
     /// The hashes kept with the road this node had reached when it kept each,
     /// oldest first; a taken one stays until it is dropped.
@@ -124,62 +135,86 @@ impl Senders {
     /// Only classical decoding consults the recovery cache. SIP-5
     /// transactions carry their origin and use separate authorization.
     fn keep_recovered(&self, tx: &DecodedTx, road: u64) {
-        #[cfg(feature = "pq")]
-        if tx.pq.is_some() {
-            return;
+        if matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
+            self.keep(tx.hash, tx.sender, road);
         }
-        self.keep(tx.hash, tx.sender, road);
     }
 
     /// Keeps `sender` for `hash`, admitted when this node had reached `road`,
     /// and drops the senders kept [`KEPT_ROADS`] roads before it, or the
     /// oldest once the shard holds its share of [`KEPT_SENDERS`].
     pub fn keep(&self, hash: [u8; 32], sender: [u8; 20], road: u64) {
-        let mut kept = self.shard(&hash);
-        if kept.senders.contains_key(&hash) {
+        let mut shard = self.shard(&hash);
+        shard.forwarded.senders.remove(&hash);
+        shard
+            .admitted
+            .keep(hash, sender, road, || METRICS.sender_dropped());
+    }
+
+    /// Retains only a sender recovered locally from the forwarded bytes.
+    /// Local admission takes precedence in either arrival order.
+    pub fn keep_forwarded(&self, tx: &Signed, road: u64) {
+        let tx = tx.tx();
+        if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
             return;
         }
-        while let Some(&(oldest, kept_at)) = kept.order.front() {
-            let full = kept.order.len() >= KEPT_SENDERS / SENDER_SHARDS;
-            if !full && kept_at.saturating_add(KEPT_ROADS) > road {
-                break;
-            }
-            kept.order.pop_front();
-            // A hash taken and kept again has a newer entry behind this one.
-            if kept
-                .senders
-                .get(&oldest)
-                .is_some_and(|&(_, at)| at == kept_at)
-            {
-                kept.senders.remove(&oldest);
-                METRICS.sender_dropped();
-            }
+        let mut shard = self.shard(&tx.hash);
+        if !shard.admitted.senders.contains_key(&tx.hash) {
+            shard.forwarded.keep(tx.hash, tx.sender, road, || {
+                METRICS.forwarded_sender_dropped()
+            });
         }
-        kept.senders.insert(hash, (sender, road));
-        kept.order.push_back((hash, road));
     }
 
     /// The sender kept for `hash`, which it forgets.
     pub fn take(&self, hash: &[u8; 32]) -> Option<[u8; 20]> {
-        let sender = self
-            .shard(hash)
-            .senders
-            .remove(hash)
-            .map(|(sender, _)| sender);
-        if sender.is_some() {
+        let mut shard = self.shard(hash);
+        if let Some((sender, _)) = shard.admitted.senders.remove(hash) {
             METRICS.sender_taken();
+            return Some(sender);
         }
-        sender
+        let (sender, _) = shard.forwarded.senders.remove(hash)?;
+        METRICS.forwarded_sender_taken();
+        Some(sender)
     }
 
-    /// Whether a sender is kept for `hash`.
+    /// Only local admission can make a repeated submission already known.
     fn knows(&self, hash: &[u8; 32]) -> bool {
-        self.shard(hash).senders.contains_key(hash)
+        self.shard(hash).admitted.senders.contains_key(hash)
     }
 
-    fn shard(&self, hash: &[u8; 32]) -> std::sync::MutexGuard<'_, KeptSenders> {
+    fn shard(&self, hash: &[u8; 32]) -> MutexGuard<'_, SenderShard> {
         let shard = &self.shards[usize::from(hash[0]) % SENDER_SHARDS];
         shard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<const LIMIT: usize> KeptSenders<LIMIT> {
+    fn keep(&mut self, hash: [u8; 32], sender: [u8; 20], road: u64, dropped: impl Fn()) {
+        if self.senders.contains_key(&hash) {
+            return;
+        }
+        while let Some(&(oldest, kept_at)) = self.order.front() {
+            let full = self.order.len() >= LIMIT / SENDER_SHARDS;
+            if !full && kept_at.saturating_add(KEPT_ROADS) > road {
+                break;
+            }
+            self.order.pop_front();
+            let position = self.front;
+            self.front = self.front.wrapping_add(1);
+            // A hash taken and kept again has a newer entry behind this one.
+            if self
+                .senders
+                .get(&oldest)
+                .is_some_and(|&(_, at)| at == position)
+            {
+                self.senders.remove(&oldest);
+                dropped();
+            }
+        }
+        let position = self.front.wrapping_add(self.order.len() as u64);
+        self.senders.insert(hash, (sender, position));
+        self.order.push_back((hash, road));
     }
 }
 
@@ -667,6 +702,10 @@ impl axion_rpc::Admission for Gate {
         self.routes.get(&owner).cloned()
     }
 
+    fn forwarded(&self, tx: &Signed) {
+        self.senders.keep_forwarded(tx, self.published.load().next);
+    }
+
     fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String> {
         counted(started, || {
             let node = self.validator.as_ref().ok_or(REFUSAL)?;
@@ -1099,7 +1138,7 @@ mod tests {
         let per_shard = KEPT_SENDERS / SENDER_SHARDS;
         let hash = |i: usize| {
             let mut hash = [0; 32];
-            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash[1..9].copy_from_slice(&(i as u64).to_be_bytes());
             hash
         };
         for i in 0..=per_shard {
@@ -1108,7 +1147,7 @@ mod tests {
         assert_eq!(senders.take(&hash(0)), None);
         assert_eq!(senders.take(&hash(1)), Some([1; 20]));
         assert_eq!(senders.take(&hash(1)), None);
-        let kept = senders.shard(&hash(0));
+        let kept = &senders.shard(&hash(0)).admitted;
         assert_eq!(
             (kept.senders.len(), kept.order.len()),
             (per_shard - 1, per_shard)
@@ -1116,11 +1155,81 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_senders_are_consumed_once_without_local_admission() {
+        use alloy_eips::eip2718::Encodable2718;
+
+        let raw = tx(21_000, 1, U256::ZERO).tx.encoded_2718();
+        let signed = Signed::decode(raw).unwrap();
+        let (hash, sender) = (signed.tx().hash, signed.tx().sender);
+        let senders = Senders::default();
+        senders.keep_forwarded(&signed, 1);
+        senders.keep_forwarded(&signed, 1);
+        assert!(!senders.knows(&hash));
+        assert_eq!(senders.shard(&hash).forwarded.order.len(), 1);
+        assert_eq!(senders.take(&hash), Some(sender));
+        assert_eq!(senders.take(&hash), None);
+
+        for local_first in [false, true] {
+            let senders = Senders::default();
+            if local_first {
+                senders.keep(hash, sender, 1);
+            }
+            senders.keep_forwarded(&signed, 1);
+            if !local_first {
+                senders.keep(hash, sender, 1);
+            }
+            assert!(senders.knows(&hash));
+            assert!(senders.shard(&hash).forwarded.senders.is_empty());
+            assert_eq!(senders.take(&hash), Some(sender));
+            assert_eq!(senders.take(&hash), None);
+        }
+    }
+
+    #[test]
+    fn forwarded_shard_evicts_only_its_own_senders() {
+        let senders = Senders::default();
+        let limit = KEPT_FORWARDED_SENDERS / SENDER_SHARDS;
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&(i as u64).to_be_bytes());
+            hash
+        };
+        senders.keep(hash(0), [1; 20], 1);
+        let dropped = METRICS.forwarded_senders_dropped.load(Ordering::Relaxed);
+        {
+            let forwarded = &mut senders.shard(&hash(0)).forwarded;
+            for i in 1..=limit + 1 {
+                forwarded.keep(hash(i), [2; 20], 1, || METRICS.forwarded_sender_dropped());
+            }
+            assert_eq!(forwarded.order.len(), limit);
+            assert_eq!(forwarded.senders.len(), limit);
+        }
+        assert!(METRICS.forwarded_senders_dropped.load(Ordering::Relaxed) > dropped);
+        assert_eq!(senders.take(&hash(1)), None);
+        assert_eq!(senders.take(&hash(2)), Some([2; 20]));
+        assert!(senders.knows(&hash(0)));
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
+    }
+
+    #[test]
+    fn evicting_an_old_entry_preserves_a_same_road_reinsertion() {
+        let mut kept = KeptSenders::<{ 2 * SENDER_SHARDS }>::default();
+        let hash = [1; 32];
+        kept.keep(hash, [7; 20], 1, || unreachable!());
+        kept.senders.remove(&hash).unwrap();
+        kept.keep(hash, [7; 20], 1, || unreachable!());
+        kept.keep([2; 32], [8; 20], 1, || unreachable!());
+        assert_eq!(kept.senders[&hash].0, [7; 20]);
+        kept.keep([3; 32], [9; 20], 1, || {});
+        assert!(!kept.senders.contains_key(&hash));
+    }
+
+    #[test]
     fn keeps_a_hash_kept_twice_once() {
         let senders = Senders::default();
         let hash = |i: usize| {
             let mut hash = [0; 32];
-            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash[1..9].copy_from_slice(&(i as u64).to_be_bytes());
             hash
         };
         senders.keep(hash(0), [1; 20], 0);
@@ -1156,7 +1265,7 @@ mod tests {
         };
         senders.keep(hash(0), [1; 20], 10);
         senders.keep(hash(1), [2; 20], 10 + KEPT_ROADS - 1);
-        assert_eq!(senders.shard(&hash(0)).senders.len(), 2);
+        assert_eq!(senders.shard(&hash(0)).admitted.senders.len(), 2);
         senders.keep(hash(2), [3; 20], 10 + KEPT_ROADS);
         assert_eq!(senders.take(&hash(0)), None);
         assert_eq!(senders.take(&hash(1)), Some([2; 20]));
@@ -1351,7 +1460,11 @@ mod tests {
         let pq = axion_evm_tx::decode(SIP5_MEMBER).unwrap();
         senders.keep_recovered(&pq, 1);
         assert!(!senders.knows(&pq.hash));
-        assert!(senders.shard(&pq.hash).order.is_empty());
+        assert!(senders.shard(&pq.hash).admitted.order.is_empty());
+        let signed = Signed::decode(SIP5_MEMBER.to_vec()).unwrap();
+        senders.keep_forwarded(&signed, 1);
+        assert!(senders.shard(&pq.hash).forwarded.order.is_empty());
+        assert_eq!(senders.take(&pq.hash), None);
 
         senders.keep_recovered(&classical, 1);
         assert_eq!(senders.take(&classical.hash), Some(classical.sender));

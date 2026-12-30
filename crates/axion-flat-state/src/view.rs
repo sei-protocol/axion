@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{map, Address, Bytes, B256, U256};
@@ -33,8 +34,8 @@ pub struct Pending {
     changes: Vec<RowChange>,
     code: BTreeMap<[u8; 32], Bytecode>,
     delta: OnceLock<LtHash>,
-    /// Where each key is in `changes`, built for a block reading through them.
-    index: OnceLock<map::HashMap<Box<[u8]>, usize>>,
+    /// A candidate row per key hash. The full keys stay in `changes`.
+    index: OnceLock<map::HashMap<u64, usize>>,
 }
 
 impl Pending {
@@ -45,23 +46,33 @@ impl Pending {
 
     /// The row at `key` once these changes apply, if they change it.
     fn get(&self, key: &[u8]) -> Option<Option<&Row>> {
-        let at = match self.index.get() {
-            Some(index) => *index.get(key)?,
-            None => self
-                .changes
-                .binary_search_by(|(changed, _, _)| changed.as_slice().cmp(key))
-                .ok()?,
-        };
+        if let Some(index) = self.index.get() {
+            let at = *index.get(&index.hasher().hash_one(key))?;
+            let (candidate, _, new) = &self.changes[at];
+            if candidate.as_slice() == key {
+                return Some(new.as_ref());
+            }
+            // A collision can hide another changed key, including a deletion.
+            // Fall back to the same exact search as an unindexed read.
+        }
+        let at = self
+            .changes
+            .binary_search_by(|(changed, _, _)| changed.as_slice().cmp(key))
+            .ok()?;
         Some(self.changes[at].2.as_ref())
     }
 
     fn index(&self) {
         self.index.get_or_init(|| {
-            self.changes
-                .par_iter()
-                .enumerate()
-                .map(|(at, (key, _, _))| (key.clone().into_boxed_slice(), at))
-                .collect()
+            let mut index = map::HashMap::<u64, usize>::with_capacity_and_hasher(
+                self.changes.len(),
+                Default::default(),
+            );
+            for (at, (key, _, _)) in self.changes.iter().enumerate() {
+                let hash = index.hasher().hash_one(key.as_slice());
+                index.insert(hash, at);
+            }
+            index
         });
     }
 
@@ -554,8 +565,8 @@ impl FlatState {
             ..
         } = pending;
         let based = self.base.is_some();
-        // A big block's index takes a while to free, so free it alongside.
-        rayon::join(|| drop(index), || self.rows.apply(changes, based));
+        drop(index);
+        self.rows.apply(changes, based);
         if !code.is_empty() {
             let index = Arc::make_mut(&mut self.code_by_hash);
             for (hash, code) in code {
@@ -598,13 +609,9 @@ impl FlatState {
             ..
         } = extra;
         let based = self.base.is_some();
-        rayon::join(
-            || drop(index),
-            || {
-                self.rows.apply(changes, based);
-                self.rows.apply(extra_changes, based);
-            },
-        );
+        drop(index);
+        self.rows.apply(changes, based);
+        self.rows.apply(extra_changes, based);
         if !code.is_empty() || !extra_code.is_empty() {
             let index = Arc::make_mut(&mut self.code_by_hash);
             for (hash, code) in code.into_iter().chain(extra_code) {
@@ -613,5 +620,39 @@ impl FlatState {
         }
         self.revision = revision;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_index_checks_full_keys_even_on_collisions() {
+        let state = FlatState::new();
+        let row = (flat::Database::Misc, vec![7]);
+        let mut pending = state.view().pending(
+            vec![
+                (vec![1], None, Some(row.clone())),
+                (vec![2], Some(row.clone()), None),
+            ],
+            BTreeMap::new(),
+        );
+        let check = |pending: &Pending| {
+            assert_eq!(pending.get(&[1]), Some(Some(&row)));
+            assert_eq!(pending.get(&[2]), Some(None));
+            assert_eq!(pending.get(&[3]), None);
+        };
+        check(&pending);
+        pending.index();
+        check(&pending);
+
+        // Simulate each lookup hitting a different key's row offset.
+        let index = pending.index.get_mut().unwrap();
+        for (byte, at) in [(1u8, 1), (2, 0), (3, 0)] {
+            let hash = index.hasher().hash_one([byte].as_slice());
+            index.insert(hash, at);
+        }
+        check(&pending);
     }
 }

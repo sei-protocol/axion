@@ -248,6 +248,7 @@ async fn admits_transactions_while_a_road_holds_the_chain() {
         format!("axion_validator_view {view}\n"),
         format!("axion_validator_app_road {app_road}\n"),
         format!("axion_validator_room {}\n", u8::from(room)),
+        "axion_validator_views_timed_out_without_room_total 0\n".to_owned(),
     ] {
         assert!(rows.contains(&row), "{row} in {rows}");
     }

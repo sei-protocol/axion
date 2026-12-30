@@ -496,6 +496,7 @@ impl Node {
         // one line stands for those since the last.
         let mut logged: Option<Instant> = None;
         let mut unlogged = 0u64;
+        let mut without_room = 0u64;
         loop {
             let mut changed = self.changed.subscribe();
             let (view, held, unreachable) = {
@@ -531,6 +532,11 @@ impl Node {
                                 Stats::bump(&self.stats.views_timed_out);
                                 *st.leader_timeouts.entry(v.leader).or_default() += 1;
                                 unlogged += 1;
+                                // Room is local. A peer with room may need our timeout vote to lead.
+                                if !room(&st, view.index) {
+                                    Stats::bump(&self.stats.views_timed_out_without_room);
+                                    without_room += 1;
+                                }
                             }
                             if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
                                 tracing::warn!(
@@ -544,10 +550,12 @@ impl Node {
                                     timeouts = v.timeouts,
                                     quorum = v.quorum,
                                     timed_out = unlogged,
+                                    without_room,
                                     "view timed out"
                                 );
                                 logged = Some(Instant::now());
                                 unlogged = 0;
+                                without_room = 0;
                             }
                             self.apply_consensus_step(&mut st, step)?;
                         }

@@ -144,6 +144,8 @@ pub struct Stats {
     pub timeout_votes: AtomicU64,
     /// Views that ran out their timeout here.
     pub views_timed_out: AtomicU64,
+    /// Of those, views that timed out with no local room for another road.
+    pub views_timed_out_without_room: AtomicU64,
     /// Lane blocks asked of peers, and the time their answers took.
     pub fetches: AtomicU64,
     pub fetch_nanos: AtomicU64,

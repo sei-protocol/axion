@@ -1154,6 +1154,59 @@ fn members_wait_for_an_app_qc_past_the_aggregate_lane_buffer() {
     assert!(room(&st, 4));
 }
 
+/// Without peers the member times out but cannot advance to another view.
+#[tokio::test]
+async fn a_timeout_with_room_counts_only_towards_total_timeouts() {
+    let mut net = Net::new();
+    net.view_timeout = Duration::from_millis(50);
+    let mut up = start(&net, 0..1).await;
+    let n = &up[0].0;
+    let sent = async {
+        while sent_timeout_vote(n).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), sent)
+        .await
+        .expect("the member sends a timeout vote");
+    assert!(has_room(&n.lock()));
+    assert_eq!(n.stats().views_timed_out.load(Relaxed), 1);
+    assert_eq!(n.stats().views_timed_out_without_room.load(Relaxed), 0);
+    stop_last(&mut up).await;
+}
+
+/// Only the restarted member has room to propose. It still needs the
+/// other members' timeout votes to reach a view it leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_member_can_lead_while_others_wait_for_app_qcs() {
+    let _one = COMMITTEE.lock().await;
+    let mut net = Net::new();
+    net.view_timeout = Duration::from_millis(200);
+    let road = MAX_ROAD_BLOCKS;
+    let leader = net.epochs.1.leader(road, 0);
+    net.seeds.sort_by_key(|s| ed25519::public(s) != leader);
+    let mut up = start(&net, 0..4).await;
+    for (n, _) in &up {
+        reach(n, road - 1).await;
+        assert!(!has_room(&n.lock()));
+    }
+    stop_last(&mut up).await;
+    let back = net.open(3);
+    assert!(has_room(&back.lock()));
+    let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
+    let tasks = join(&back, &others).await;
+    let qc = reach(&others[0], road).await;
+    assert!(qc.vote.unwrap().view_number.unwrap() > 0);
+    assert!(others
+        .iter()
+        .any(|n| n.stats().views_timed_out_without_room.load(Relaxed) > 0));
+    drop(others);
+    up.push((back, tasks));
+    while !up.is_empty() {
+        stop_last(&mut up).await;
+    }
+}
+
 /// A reopened member counts the roads without an AppQC from the AppQCs
 /// it served, not from the first road, which no vote would come for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

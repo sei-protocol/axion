@@ -400,3 +400,95 @@ into a single road. The 68 chains must survive the cut ordering and span
 multiple 2,048-call windows. The confirm experiment pairs only the retained
 prefix with STM on the signed order flows. These are constructed inputs.
 The tests exercise neither historical network traffic nor node consensus.
+
+## Checking dependencies across lanes
+
+The next four modes use mode 26 for screening, prefix training and scheduling.
+Changes to speculative memory apply only when the prefix path is active.
+The original Block-STM scheduler and the default feature selection stay in place.
+
+| Mode | Additional work or shortcut |
+|---|---|
+| 29 | Fill disjoint trial slots directly. Build the reverse write index only on withdrawal. |
+| 30 | Use summaries of actual writes to detect reads local to a lane. |
+| 31 | Raise the speculative window limit from 2,048 to 8,192 calls. |
+| 32 | Keep independent sender updates outside the version map when the entire suffix fits one window. |
+
+### Why these checks suffice
+
+A fresh installation publishes every account, storage, reset and fee effect.
+No scheduler estimates or previous versions at that transaction index exist.
+The per-transaction index of written keys is needed only to withdraw a version.
+On the first replacement of an installed trial, the publisher reconstructs the
+index for the remaining window from all shards, after the workers have joined.
+The usual replacement procedure can then remove stale writes. Fees retain
+their ordinary per-transaction entries throughout.
+
+A lane executes in increasing transaction order. At a read, its own earlier
+writes and the prefix preceding the window are visible. A new lower-index
+version can therefore come only from another lane. Each lane marks one of
+16,384 bits per actual write. For bit b let U denote the OR across lanes,
+D the bits present in two or more lanes, and L the reading lane's bits.
+A foreign write is possible only if b belongs to (U minus L) union D.
+A hash collision can add a check, never suppress a necessary one. Any storage
+reset forces full validation for storage reads. Coinbase reads, live registry
+slot checks and unresolved membership use the ordinary validator. The
+registry-unwritten observation is checked against the earliest registry write.
+A missing trial, an error or disagreement cancels the collective proof.
+Even a successful proof is usable only up to the first changed result.
+
+Mode 32 additionally requires distinct eligible senders in the suffix.
+Every transaction must read accounts only at its sender and the common
+destination. Its only account update must be to its own sender, apart from
+the normal fee credit. No detached sender may be the destination or coinbase.
+Storage remains versioned. These tests are on the actual executions. A
+transaction that accessed a deferred sender anywhere on its executed path
+would violate the read condition. Any divergence in an earlier storage read
+must still pass the ordinary validation or the lane check above. The first
+divergent operation therefore cannot depend on an omitted sender update.
+An incomplete window, a refusal, insufficient remaining gas or an unexpected
+account access restores all detached versions before ordinary publication.
+A failed storage proof also restores the versions. A successful suffix merges
+the final sender records before code hydration and change-set construction.
+
+### Replaying the experiment
+
+Use the same pinned fixture generator as above. The last generator produces
+the four-book control. Skip generation when all four fixtures already exist.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+export LOADS="$PWD/target/signed-fixtures"
+python3 -B "$lab/reproduce.py" /path/to/sei-load "$LOADS"
+python3 -B "$lab/flow.py" /path/to/sei-load "$LOADS"
+python3 -B "$lab/markets.py" /path/to/sei-load "$LOADS"
+bash "$lab/lanes.sh" target/lane-results
+```
+
+For a synthetic comparison without external inputs use
+
+```sh
+PAIRED=1 cargo run --locked --release -p axion-giga --features pq,exact-repair --example frontier -- c-second-12-4-537,c-joint-12-4-99,c-second-12-4-6341 4352 4352 8 8 1,17,26,32
+```
+
+Burst starts with private keys, switches to shared nonlinear chains for
+the middle third, then returns to private keys. Blend varies the shared
+fraction through 25%, 50%, 75% and 50% every four roads. Both fix the
+destination, selector and bytecode, vary the labels, and include a misleading
+first argument. The 4,352-call stress test combines 17 groups of 256 inputs
+before cut ordering. Some short-lived keys can fall below the planner's
+frequency threshold and deliberately exercise re-execution.
+
+The CSV report sums elapsed times within a pass before forming ratios.
+Wall includes Giga decode, plan and commit. Engine times the executor.
+When both STM arms are present the reference is their arithmetic mean
+within that pass. The control column shows the median ratio of their
+times. Values far from one indicate timing noise. The low and high columns
+give the observed range of paired wall ratios. Pooled rows sum elapsed
+times over all named inputs per pass. The vs26 columns use the earlier
+retained-prefix scheduler in the same run. Ratios above one favor the
+candidate. Counts sum over repetitions. The certified column counts
+full checks skipped during successful prevalidation, even if a later
+refusal invalidated the shortcut. Detached counts sender updates carried
+to the final merge and restores counts reverse-index reconstructions.
+The separate raw checks add a sequential execution and never supply timings.

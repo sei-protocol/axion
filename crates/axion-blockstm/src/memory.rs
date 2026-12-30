@@ -533,6 +533,13 @@ impl<'a> Memory<'a> {
 
     /// The state of every written account after the last transaction.
     pub(crate) fn changes(&self) -> Result<BTreeMap<Address, AccountChange>, EngineError> {
+        self.changes_with_accounts(std::iter::empty())
+    }
+
+    pub(crate) fn changes_with_accounts(
+        &self,
+        final_accounts: impl Iterator<Item = (Address, AccountInfo)>,
+    ) -> Result<BTreeMap<Address, AccountChange>, EngineError> {
         let latest = self
             .shards
             .par_iter()
@@ -597,6 +604,12 @@ impl<'a> Memory<'a> {
                 })?;
             infos.insert(self.coinbase, info);
         }
+        // These distinct sender accounts are newer than any prefix version.
+        // Merge before code hydration and before resolving storage-only rows.
+        for (address, info) in final_accounts {
+            debug_assert_ne!(address, self.coinbase);
+            infos.insert(address, Some(info));
+        }
         for (address, info) in &mut infos {
             changes.entry(*address).or_default();
             if let Some(info) = info
@@ -616,6 +629,64 @@ impl<'a> Memory<'a> {
             };
         }
         Ok(changes)
+    }
+}
+
+// The ordered publisher never creates estimates. On its first pass it
+// needs the version map, but the reverse index is only used to withdraw
+// a rejected or superseded version. This path is not used by Block-STM.
+#[cfg(feature = "exact-repair")]
+impl Memory<'_> {
+    /// Once per fresh (index, location), including any detached account.
+    /// No replacement writes, duplicate fees or estimates.
+    /// Call restore_suffix after joining workers before replacing any of
+    /// these versions with record(). No estimate() calls are permitted.
+    pub(crate) fn install_first(&self, tx: usize, writes: Vec<(Location, Entry)>) {
+        for (location, entry) in writes {
+            match (&location, &entry) {
+                (Location::Account(a), Entry::Credit(amount)) if *a == self.coinbase => {
+                    *self.fees[tx].lock().unwrap_or_else(|e| e.into_inner()) = Fee::Paid(*amount);
+                    continue;
+                }
+                (Location::Reset(_), _) => self.resets.store(true, Ordering::SeqCst),
+                (Location::Slot(a, _), _) if *a == axion_evm_tx::PQ_REGISTRY => {
+                    self.first_registry_writer.fetch_min(tx, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            self.shard(&location)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(location)
+                .or_default()
+                .insert(tx, entry);
+        }
+    }
+
+    /// Reconstruct the withdrawal index once, at the first replacement.
+    /// The publisher has exclusive use of memory here. Collect each shard's
+    /// keys before taking any per-transaction locks to avoid lock inversion.
+    pub(crate) fn restore_suffix(&self, start: usize, end: usize) {
+        self.shards.par_iter().for_each(|shard| {
+            let mut keys = Vec::new();
+            {
+                let map = shard.read().unwrap_or_else(|e| e.into_inner());
+                for (location, versions) in map.iter() {
+                    for (writer, _) in versions.below(end).iter().rev() {
+                        if *writer < start {
+                            break;
+                        }
+                        keys.push((*writer, *location));
+                    }
+                }
+            }
+            for (tx, key) in keys {
+                self.written[tx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key);
+            }
+        });
     }
 }
 
@@ -710,3 +781,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "exact-repair"))]
+#[path = "memory_install_tests.rs"]
+mod memory_install_tests;

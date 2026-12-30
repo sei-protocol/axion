@@ -29,6 +29,8 @@ mod sentinel;
 mod components;
 #[path = "inference.rs"]
 mod inference;
+#[path = "lanes.rs"]
+mod lanes;
 enum Trial {
     Staged(Run, Vec<(Location, Entry)>),
     Installed(Run),
@@ -87,6 +89,9 @@ pub struct RepairStats {
     pub miss: usize,
     pub collision_mbits: u64,
     pub prefix_ns: u64,
+    pub restores: usize,
+    pub certified: usize,
+    pub detached: usize,
 }
 
 impl Engine for ExactRepair {
@@ -120,8 +125,11 @@ impl ExactRepair {
     /// 26 learns from a short canonical prefix and retains its state.
     /// 27 routes a sample with no storage edges directly to Block-STM.
     /// 28 also diversifies the cold sample for nearly constant ABI words.
+    /// 29 installs writes once and builds the withdrawal index on demand.
+    /// 30 also checks lane write summaries. 31 uses wider windows.
+    /// 32 also keeps independent sender updates outside the version map.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=28));
+        assert!(matches!(mode, 2..=16 | 18..=32));
         Self {
             config,
             mode,
@@ -137,7 +145,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=28) || !self.config.parallel(txs) {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=32) || !self.config.parallel(txs) {
             let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
@@ -150,7 +158,7 @@ impl ExactRepair {
             } else {
                 self.config.interpreter
             };
-            if self.mode == 26 {
+            if matches!(self.mode, 26 | 29..=32) {
                 if let Some(screen) = inference::Prefix::new(txs, state, natives) {
                     let planned = start.elapsed().as_nanos() as u64;
                     let (out, mut st) =
@@ -412,7 +420,11 @@ impl ExactRepair {
         let plan = learned.as_ref().or(plan);
         let skip = outcomes.len();
         let peel = skip + usize::from(skip == 0 && block.txs.len() >= 64);
-        let width = if block.txs.len() >= 64 {
+        let direct = prefix.is_some() && self.mode >= 29;
+        let mut final_accounts = lanes::Accounts::default();
+        let width = if direct && self.mode >= 31 {
+            8192.min(block.txs.len())
+        } else if block.txs.len() >= 64 {
             2048
         } else {
             workers * 4
@@ -435,8 +447,27 @@ impl ExactRepair {
                 })
                 .collect();
             let mut trials: Vec<Option<Trial>> = (0..window.len()).map(|_| None).collect();
+            let mut proof = None;
             if let Some(plan) = plan {
-                plan.execute(block, start, &eligible, workers, &mut trials);
+                if direct {
+                    (proof, final_accounts) = lanes::execute(
+                        plan,
+                        block,
+                        start,
+                        &eligible,
+                        &mut trials,
+                        lanes::Options {
+                            workers,
+                            mode: self.mode,
+                            remaining,
+                            first_window: start == skip,
+                        },
+                    );
+                    stats.detached += final_accounts.len();
+                    stats.certified += proof.unwrap_or_default();
+                } else {
+                    plan.execute(block, start, &eligible, workers, &mut trials);
+                }
             } else {
                 let chunk = window.len().div_ceil(workers);
                 trials
@@ -468,11 +499,17 @@ impl ExactRepair {
             // valid only while its entire prefix is unchanged. Every filled
             // trial must be installed. Any rejection or replacement invalidates
             // this shortcut for the suffix. Fall back on any read error.
-            let mut verified = (self.mode == 20 || self.mode >= 22)
-                && plan.is_some_and(|p| p.staged == 0)
-                && window.len() >= 64
-                && components::validate_window(block, start, workers, &trials);
+            let mut unindexed = direct;
+            let mut verified = if direct {
+                proof.is_some()
+            } else {
+                (self.mode == 20 || self.mode >= 22)
+                    && plan.is_some_and(|p| p.staged == 0)
+                    && window.len() >= 64
+                    && components::validate_window(block, start, workers, &trials)
+            };
             for (j, trial) in trials.into_iter().enumerate() {
+                let tentative = matches!(trial, Some(Trial::Installed(_)));
                 let mut installed = false;
                 let index = start + j;
                 let tx = &window[j];
@@ -542,13 +579,27 @@ impl ExactRepair {
                 // writes to withdraw any account, storage and fee effects.
                 if !installed {
                     verified = false;
+                    if unindexed && tentative {
+                        // Only an installed version can have stale writes.
+                        // Workers have joined. Rebuild once for the suffix.
+                        block.memory.restore_suffix(index, start + window.len());
+                        stats.restores += 1;
+                        unindexed = false;
+                    }
                     block.memory.record(index, writes);
                 }
                 outcomes.push(run.outcome);
             }
             stats.deferred += traces.flush(block, start, &mut outcomes[start..], workers)?;
         }
-        let changes = block.memory.changes().map_err(Stop::Fatal)?;
+        let changes = if final_accounts.len() == 0 {
+            block.memory.changes()
+        } else {
+            block
+                .memory
+                .changes_with_accounts(final_accounts.into_infos(block))
+        }
+        .map_err(Stop::Fatal)?;
         Ok((EngineOutput { outcomes, changes }, stats))
     }
 }

@@ -386,7 +386,11 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     #[cfg(feature = "exact-repair")]
     let quiet = axion_blockstm::ExactRepair::with_mode(block_stm, 27);
     #[cfg(feature = "exact-repair")]
+    let certified = axion_blockstm::ExactRepair::with_mode(block_stm, 31);
+    #[cfg(feature = "exact-repair")]
     let evm2_prefix = axion_blockstm::ExactRepair::with_mode(evm2_block_stm, 26);
+    #[cfg(feature = "exact-repair")]
+    let detached = axion_blockstm::ExactRepair::with_mode(block_stm, 32);
     #[cfg(feature = "exact-repair")]
     let projection = axion_blockstm::ExactRepair::with_mode(block_stm, 22);
     #[cfg(feature = "exact-repair")]
@@ -408,7 +412,11 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         #[cfg(feature = "exact-repair")]
         ("quiet", &quiet as &dyn Engine),
         #[cfg(feature = "exact-repair")]
+        ("certified", &certified as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
         ("evm2_prefix", &evm2_prefix as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("detached", &detached as &dyn Engine),
         #[cfg(feature = "exact-repair")]
         ("projection", &projection as &dyn Engine),
         #[cfg(feature = "exact-repair")]
@@ -570,31 +578,26 @@ fn exact_repair_distinguishes_shifts_zero_transitions_and_reverts() {
 }
 
 #[cfg(feature = "exact-repair")]
-#[test]
-fn gas_refusal_invalidates_a_prevalidated_suffix() {
-    // All four paths are independent except for their own previous writes.
-    // The oversized order fits at the snapshot but fails at its actual
-    // position. Later small orders still fit and need the corrected prefix.
-    let code = [
-        &[0x7f][..],
-        &[0xef; 32],
-        &hex!("60043554600117"),
-        &hex!("81900a").repeat(4),
-        &hex!("905060020180600435555f5260205ff3"),
-    ]
-    .concat();
+fn four_key_calls(
+    code: &[u8],
+    repeat_sender: bool,
+) -> (FlatState, Vec<axion_evm_tx::DecodedTx>, Env) {
     let target = [0xc0; 20];
-    let mut writes = account_writes(target, U256::ZERO, &code);
+    let mut writes = account_writes(target, U256::ZERO, code);
     let mut raw = Vec::new();
     for i in 1..=128u8 {
-        let key = SigningKey::from_slice(&[i; 32]).unwrap();
-        writes.extend(account_writes(
-            address(&key),
-            U256::from(10u64.pow(18)),
-            &[],
-        ));
+        let again = repeat_sender && i == 22;
+        let signer = if again { 21 } else { i };
+        let key = SigningKey::from_slice(&[signer; 32]).unwrap();
+        if !again {
+            writes.extend(account_writes(
+                address(&key),
+                U256::from(10u64.pow(18)),
+                &[],
+            ));
+        }
         let mut input = vec![0; 68];
-        input[67] = 1 + (i / 4) % 2;
+        input[67] = if i <= 21 { 1 + (i / 4) % 2 } else { i };
         input[35] = 1 + i % 4;
         raw.push(sign(
             &key,
@@ -602,7 +605,14 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
                 chain_id: CHAIN_ID,
                 max_priority_fee_per_gas: 1,
                 max_fee_per_gas: 10,
-                gas_limit: if i == 45 { 7_500_000 } else { 110_000 },
+                nonce: u64::from(again),
+                gas_limit: if i == 45 {
+                    7_500_000
+                } else if i > 21 {
+                    250_000
+                } else {
+                    110_000
+                },
                 to: TxKind::Call(target.into()),
                 input: input.into(),
                 ..Default::default()
@@ -626,6 +636,24 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
         epoch: None,
         closing_epoch: None,
     });
+    (state, txs, env)
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn gas_refusal_invalidates_a_prevalidated_suffix() {
+    // All four paths are independent except for their own previous writes.
+    // The oversized order fits at the snapshot but fails at its actual
+    // position. Later small orders still fit and need the corrected prefix.
+    let code = [
+        &[0x7f][..],
+        &[0xef; 32],
+        &hex!("60043554600117"),
+        &hex!("81900a").repeat(4),
+        &hex!("905060020180600435555f5260205ff3"),
+    ]
+    .concat();
+    let (state, txs, env) = four_key_calls(&code, false);
     let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
     assert!(matches!(
         expected.outcomes[44],
@@ -645,8 +673,11 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
         assert_eq!(actual.outcomes, expected.outcomes);
         assert_eq!(actual.changes, expected.changes);
     }
-    for vm in [Interpreter::Revm, Interpreter::Evm2] {
-        let prefix = axion_blockstm::ExactRepair::with_mode(engine(vm), 26);
+    for (vm, mode) in INTERPRETERS
+        .into_iter()
+        .flat_map(|vm| [26, 29, 30, 31, 32].map(|mode| (vm, mode)))
+    {
+        let prefix = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
         let mut ample = env;
         ample.gas_limit = 20_000_000;
         let mut tight = env;
@@ -675,7 +706,14 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
                 assert_eq!(st.projection, 1);
                 assert_eq!(st.refit, usize::from(cold));
                 assert_eq!(st.samples, 0);
+                if context == &ample && mode >= 30 {
+                    assert!(st.certified > 0);
+                    if mode == 32 {
+                        assert!(st.detached > 0);
+                    }
+                }
                 if context == &env {
+                    assert_eq!(st.detached, 0);
                     // After 20 calls the large order is already ineligible.
                     // After the short warm prefix it fits speculatively,
                     // then fails at publication and invalidates later runs.
@@ -685,7 +723,103 @@ fn gas_refusal_invalidates_a_prevalidated_suffix() {
                     } else {
                         assert!(st.verified > 0);
                         assert!(st.retried > 0);
+                        assert_eq!(st.restores, usize::from(mode >= 29));
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn observing_another_sender_forces_publication_of_account_updates() {
+    // First detach sender 21. Only from call 64 onward do we look up
+    // its balance. Other lanes must see the debit from that earlier call.
+    let watched = address(&SigningKey::from_slice(&[21; 32]).unwrap());
+    let mut code = hex!("6004355460010160043555").to_vec(); // ++slot[arg0]
+    code.extend_from_slice(&hex!("604060243510602c5773")); // jump if arg1 < 64, PUSH20
+    code.extend_from_slice(&watched);
+    code.extend_from_slice(&hex!("315f52")); // BALANCE and store it at memory 0
+    assert_eq!(code.len(), 0x2c);
+    code.extend_from_slice(&hex!("5b60205ff3")); // return one word
+    let (state, txs, mut env) = four_key_calls(&code, false);
+    env.gas_limit = 20_000_000;
+    let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    let balance = |i: usize| {
+        let Outcome::Executed(result) = &oracle.outcomes[i] else {
+            panic!("unexpected refusal")
+        };
+        U256::from_be_slice(result.output().unwrap())
+    };
+    assert_eq!(balance(62), U256::ZERO);
+    let debited = oracle.changes[&Address::from(watched)]
+        .info
+        .as_ref()
+        .unwrap()
+        .balance;
+    assert!(debited < U256::from(10u64.pow(18)));
+    assert_eq!(balance(63), debited);
+    assert_eq!(balance(127), debited);
+    for vm in INTERPRETERS {
+        let executor = axion_blockstm::ExactRepair::with_mode(engine(vm), 32);
+        for _ in 0..2 {
+            let (out, st) = executor
+                .execute_with_stats(&env, &txs, &state, &NoNatives)
+                .unwrap();
+            assert_eq!(st.admission, 9);
+            assert_eq!(st.detached, 0);
+            assert_eq!(out.outcomes, oracle.outcomes);
+            assert_eq!(out.changes, oracle.changes);
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn learned_lanes_must_validate_hidden_suffix_writes() {
+    // Calls 1..21 expose four independent chains. The remaining calls share
+    // slot zero and write a marker addressed by both the lane and the value.
+    let code = [
+        &hex!("601660243510601557")[..], // if arg1 < 22, jump to the private path
+        &hex!("5f54600101805f55"),       // next = ++slot[0]
+        &hex!("806022565b"),             // duplicate next, jump to marker
+        &hex!("600435546001016004355500"), // ++slot[arg0], STOP
+        &hex!("5b8060043560081b0155"),   // slot[(arg0 << 8) + next] = next
+        &hex!("805f5260205fa060205ff3"), // emit and return next
+    ]
+    .concat();
+    for repeat in [false, true] {
+        let (state, txs, mut env) = four_key_calls(&code, repeat);
+        env.gas_limit = 30_000_000;
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        let storage = &oracle.changes[&Address::from([0xc0; 20])].storage;
+        assert_eq!(storage[&U256::ZERO], U256::from(107));
+        assert!(!storage.contains_key(&U256::from(0x401)));
+        for (i, outcome) in oracle.outcomes[21..].iter().enumerate() {
+            let Outcome::Executed(result) = outcome else {
+                panic!("unexpected refusal")
+            };
+            assert_eq!(result.logs().len(), 1);
+            assert_eq!(
+                U256::from_be_slice(result.output().unwrap()),
+                U256::from(i + 1)
+            );
+        }
+        for vm in INTERPRETERS {
+            for mode in 29..=32 {
+                let executor = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+                let (out, st) = executor
+                    .execute_with_stats(&env, &txs, &state, &NoNatives)
+                    .unwrap();
+                assert_eq!((st.admission, st.projection, st.chains), (9, 1, 4));
+                assert_eq!(out.outcomes, oracle.outcomes);
+                assert_eq!(out.changes, oracle.changes);
+                if repeat {
+                    // Call 22 is the second nonce of sender 21. Speculative
+                    // call 23 must therefore omit it and write stale 0x401.
+                    assert!(st.retried > 0);
+                    assert_eq!(st.restores, 1);
                 }
             }
         }

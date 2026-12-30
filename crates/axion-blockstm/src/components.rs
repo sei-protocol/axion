@@ -292,10 +292,22 @@ impl Plan {
     // Pack long chains first, then fill unused capacity with independent
     // calls. Emit each queue in index order even if it owns several keys.
     fn lanes(&self, start: usize, eligible: &[bool], workers: usize) -> Vec<Vec<usize>> {
+        let mut lanes = vec![Vec::new(); workers];
+        self.route(start, eligible, workers, |j, home| lanes[home].push(j));
+        lanes
+    }
+
+    pub(super) fn route(
+        &self,
+        start: usize,
+        eligible: &[bool],
+        workers: usize,
+        assign: impl FnMut(usize, usize),
+    ) {
         if self.chains > MAX_GROUPS {
-            self.pack::<MAX_LABELS>(start, eligible, workers)
+            self.pack::<MAX_LABELS>(start, eligible, workers, assign)
         } else {
-            self.pack::<MAX_GROUPS>(start, eligible, workers)
+            self.pack::<MAX_GROUPS>(start, eligible, workers, assign)
         }
     }
 
@@ -304,7 +316,8 @@ impl Plan {
         start: usize,
         eligible: &[bool],
         workers: usize,
-    ) -> Vec<Vec<usize>> {
+        mut assign: impl FnMut(usize, usize),
+    ) {
         let roles = &self.roles[start..start + eligible.len()];
         let mut lengths = [0; LIMIT];
         for role in roles {
@@ -324,7 +337,6 @@ impl Plan {
             homes[k] = lightest(&sizes);
             sizes[homes[k]] += lengths[k];
         }
-        let mut lanes = vec![Vec::new(); workers];
         for (j, role) in roles.iter().enumerate() {
             if !eligible[j] {
                 continue;
@@ -336,9 +348,8 @@ impl Plan {
                 sizes[h] += 1;
                 h
             };
-            lanes[home].push(j);
+            assign(j, home);
         }
-        lanes
     }
 
     pub fn execute(

@@ -72,6 +72,23 @@ fn arguments(profile: &str, ticket: usize, k: usize, road: usize, roads: usize) 
             second = base + 257 + ticket;
             3
         }
+        "burst" | "blend" => {
+            // Only key multiplicity changes. Keep the selector, bytecode,
+            // calldata length and choice of storage argument fixed.
+            let shared = if profile == "burst" {
+                ROAD * usize::from((roads / 3..roads - roads / 3).contains(&road))
+            } else {
+                (ROAD / 4) * [1, 2, 3, 2][road % 4]
+            };
+            second = if ticket < shared {
+                // Rotate assignments every k tickets so even a quarter
+                // road has balanced groups and a misleading first word.
+                base + 33 + (ticket + ticket / k) % k
+            } else {
+                base + 257 + ticket
+            };
+            3
+        }
         _ => unreachable!(),
     };
     [first, second, third, flag]
@@ -146,7 +163,10 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
     let groups: usize = parts[3].parse().unwrap();
     let seed: u64 = parts[4].parse().unwrap();
     assert!(ops <= 3090 && (1..=n).contains(&groups));
-    if matches!(profile, "first" | "second" | "switch" | "joint" | "random") {
+    if matches!(
+        profile,
+        "first" | "second" | "switch" | "joint" | "random" | "burst" | "blend"
+    ) {
         return argument_fixture(name, profile, ops, groups, seed, n);
     }
     let terminal = grid(ops, 100);
@@ -211,6 +231,39 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn burst_and_blend_change_multiplicity_on_the_same_argument() {
+        for k in [2, 4, 8, 16] {
+            for profile in ["burst", "blend"] {
+                let mut seen = BTreeSet::new();
+                for road in 0..12 {
+                    let shared = match profile {
+                        "blend" => [64, 128, 192, 128][road % 4],
+                        _ if (4..8).contains(&road) => 256,
+                        _ => 0,
+                    };
+                    let mut keys = BTreeMap::new();
+                    let mut first = BTreeMap::<_, BTreeSet<_>>::new();
+                    for t in tickets(ROAD, 537 + road as u64) {
+                        let [a, b, _, flag] = arguments(profile, t, k, road, 12);
+                        assert_eq!(flag, 3);
+                        *keys.entry(b).or_insert(0) += 1;
+                        if t < shared {
+                            first.entry(a).or_default().insert(b);
+                        }
+                    }
+                    assert_eq!(keys.values().filter(|&&n| n == 1).count(), ROAD - shared);
+                    if shared > 0 {
+                        assert_eq!(keys.values().filter(|&&n| n == shared / k).count(), k);
+                        assert_eq!(first.len(), k);
+                        assert!(first.values().all(|v| v.len() > 1));
+                    }
+                    assert!(keys.into_keys().all(|key| seen.insert(key)));
+                }
+            }
+        }
+    }
 
     #[test]
     fn argument_roads_have_fresh_balanced_categories_and_switches() {

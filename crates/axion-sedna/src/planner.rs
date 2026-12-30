@@ -2,7 +2,7 @@
 //! (Theorems 3–5) and adversarial early-decode probability (Lemma 7).
 
 use crate::bundle::{
-    check_reservation, fits_decode_budget, proportional_gas, BUNDLE_HEADER_OVERHEAD,
+    check_reservation, fits_decode_budget, proportional_gas, row_ops, BUNDLE_HEADER_OVERHEAD,
     MAX_BUNDLE_LEN, MAX_DECODE_OVERHEAD, MAX_GAS_PER_BYTE, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE,
     MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
@@ -386,6 +386,8 @@ pub fn plan_rateless_compact(
 /// no bounty. Seed the search with the historical 5% overhead. Once the
 /// source and inclusion thresholds are known, certified rows need no
 /// trailing padding beyond what preserves those counts and the gas bound.
+/// Then trade up to 3% more wire bytes and 11% more aggregate lane gas for
+/// fewer decode operations. Never increase fan-out or either probability.
 /// Use [`plan_rateless_compact`] for an explicit coding overhead.
 pub fn plan_rateless_first_round(
     n: usize,
@@ -420,7 +422,116 @@ pub fn plan_rateless_first_round(
             plan.total_bytes = plan.lanes * per_lane;
         }
     }
-    Some(plan)
+    Some(prefer_lower_work(
+        plan,
+        n,
+        c_e,
+        SIGMA_LEN + payload_len,
+        gas_limit,
+    ))
+}
+
+// Sender policy only. The validator still applies the existing per-bundle,
+// per-entry and per-road limits. Compare every candidate with the same seed
+// so successive improvements cannot compound either allowance.
+const EXTRA_WIRE_PERCENT: usize = 3;
+const EXTRA_LANE_GAS_PERCENT: u128 = 11;
+
+// Field order is the tie-breaking order for feasible plans.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FirstRoundCost {
+    ops: u64,
+    lanes: usize,
+    bytes: usize,
+    gas: u128,
+}
+
+fn first_round_cost(plan: RatelessPlan, msg: usize, gas_limit: u64) -> FirstRoundCost {
+    // All addressed lanes publish together. The accumulator truncates at
+    // K + MAX_REPAIR_ROWS before charging PreHeader::decode_ops.
+    let rows = (plan.lanes * plan.symbols_per_lane)
+        .min(plan.decode_threshold + crate::accumulator::MAX_REPAIR_ROWS);
+    let sources = msg.div_ceil(plan.symbol_len);
+    let ops = row_ops(sources as u64, plan.symbol_len as u64) * rows as u64;
+    let gas = proportional_gas(
+        gas_limit,
+        plan.symbols_per_lane,
+        plan.decode_threshold as u16,
+    );
+    FirstRoundCost {
+        ops,
+        lanes: plan.lanes,
+        bytes: plan.total_bytes,
+        gas: u128::from(gas) * plan.lanes as u128,
+    }
+}
+
+fn prefer_lower_work(
+    seed: RatelessPlan,
+    n: usize,
+    c_e: usize,
+    msg: usize,
+    gas_limit: u64,
+) -> RatelessPlan {
+    let honest = n - c_e;
+    let mut best = seed;
+    let mut cost = first_round_cost(seed, msg, gas_limit);
+    let max_gas = cost.gas * (100 + EXTRA_LANE_GAS_PERCENT) / 100;
+    let max_bytes = seed.total_bytes * (100 + EXTRA_WIRE_PERCENT) / 100;
+
+    // One certified row per lane. At most 255 lanes, as for the seed.
+    // For fixed k only the smallest feasible fan-out can improve the score.
+    for k in 1..=honest.min(seed.lanes) {
+        let width = msg.div_ceil(k).max(usize::from(MIN_SYMBOL_LEN));
+        if width > u16::MAX as usize || msg.div_ceil(width) != k || !fits_decode_budget(k, width, k)
+        {
+            continue;
+        }
+        let bytes = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + width;
+        let gas = proportional_gas(gas_limit, 1, k as u16);
+        if bytes > MAX_BUNDLE_LEN || check_reservation(gas, bytes).is_err() {
+            continue;
+        }
+        let limit = seed.lanes.min(max_bytes / bytes).min(k + c_e);
+        // Zero risk requires all k honest lanes even if every withholding
+        // lane is sampled. Otherwise the failure tail decreases with m.
+        let min = if seed.failure_prob == 0.0 { k + c_e } else { k };
+        if min > limit || u128::from(gas) * min as u128 > max_gas {
+            continue;
+        }
+        if hypergeom_lt(n, honest, limit, k) > seed.failure_prob {
+            continue;
+        }
+        let (mut lo, mut hi) = (min, limit);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if hypergeom_lt(n, honest, mid, k) <= seed.failure_prob {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let lanes = lo;
+        let early = early_decode_prob(n, c_e, lanes, k);
+        if early > seed.early_decode_prob {
+            continue;
+        }
+        let candidate = RatelessPlan {
+            lanes,
+            symbols_per_lane: 1,
+            symbol_len: width,
+            decode_threshold: k,
+            total_bytes: bytes * lanes,
+            failure_prob: hypergeom_lt(n, honest, lanes, k),
+            early_decode_prob: early,
+        };
+        let next = first_round_cost(candidate, msg, gas_limit);
+        if next.gas <= max_gas && next < cost {
+            best = candidate;
+            cost = next;
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -431,6 +542,84 @@ mod tests {
     use super::*;
 
     const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
+
+    #[test]
+    fn first_round_avoids_the_forty_lane_road_budget_cliff() {
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        let (len, gas) = (35_374, 2_000_000);
+        let seed = plan_rateless_compact(40, 13, 1e-4, 0.0, 0.05, len, gas, grid).unwrap();
+        let plan = plan_rateless_first_round(40, 13, 1e-4, len, gas, grid).unwrap();
+        assert_eq!((seed.decode_threshold, seed.lanes), (25, 38));
+        assert_eq!((plan.decode_threshold, plan.lanes), (19, 32));
+        assert_eq!((plan.failure_prob, plan.early_decode_prob), (0.0, 0.0));
+        let before = first_round_cost(seed, SIGMA_LEN + len, gas);
+        let after = first_round_cost(plan, SIGMA_LEN + len, gas);
+        assert!(128 * before.ops > crate::MAX_ROAD_DECODE_OPS);
+        assert!(128 * after.ops <= crate::MAX_ROAD_DECODE_OPS);
+        assert_eq!(after.bytes, 69_632);
+        assert_eq!(after.gas, 3_368_448);
+
+        let lanes: Vec<_> = (0..plan.lanes).map(|i| [i as u8; 32]).collect();
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 0,
+            expiry: 10,
+            fee_per_byte: 0,
+            gas_limit: gas,
+            bounty: 0,
+            symbol_len: plan.symbol_len as u16,
+            decode_threshold: plan.decode_threshold as u16,
+            symbols_per_lane: plan.symbols_per_lane,
+            lanes: &lanes,
+            sigma: [3; SIGMA_LEN],
+        };
+        let payload = vec![0x42; len];
+        let (_, bundles) =
+            build_bundles(&SigningKey::from_bytes(&[7; 32]), &params, &payload).unwrap();
+        assert_eq!(bundles[0].header.pre.decode_ops(plan.lanes), after.ops);
+        let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
+        let input: Vec<_> = lanes
+            .iter()
+            .zip(&raw)
+            .skip(13)
+            .map(|(lane, wire)| (*lane, wire.as_slice()))
+            .collect();
+        let result = crate::Accumulator::new().ingest_road(1, &input);
+        assert_eq!(result.decoded[0].payload, payload);
+        assert_eq!(result.dropped_invalid + result.dropped_capacity, 0);
+    }
+
+    #[test]
+    fn balanced_plans_bound_cost_and_preserve_both_probability_budgets() {
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        let gas = 250_000;
+        for (n, faults, delta) in [(5, 1, 0.0), (16, 5, 0.1), (40, 13, 1e-4), (100, 33, 1e-4)] {
+            for len in [4408, 8192, 35_374, 65_536, MAX_PAYLOAD_LEN as usize] {
+                let plan = plan_rateless_first_round(n, faults, delta, len, gas, grid).unwrap();
+                let seed =
+                    plan_rateless_compact(n, faults, delta, 0.0, 0.05, len, gas, grid).unwrap();
+                let before = first_round_cost(seed, SIGMA_LEN + len, gas);
+                let after = first_round_cost(plan, SIGMA_LEN + len, gas);
+                assert!(after.ops <= before.ops && after.lanes <= before.lanes);
+                assert!(100 * after.gas <= 111 * before.gas);
+                assert!(100 * after.bytes <= 103 * before.bytes);
+                let s = plan.symbols_per_lane;
+                assert!(plan.lanes * s <= MDS_SYMBOLS);
+                let sources = (SIGMA_LEN + len).div_ceil(plan.symbol_len);
+                assert_eq!(
+                    plan.failure_prob,
+                    hypergeom_lt(n, n - faults, plan.lanes, plan.decode_threshold.div_ceil(s))
+                );
+                assert_eq!(
+                    plan.early_decode_prob,
+                    early_decode_prob(n, faults, plan.lanes, sources.div_ceil(s))
+                );
+                assert!(plan.failure_prob <= seed.failure_prob);
+                assert!(plan.early_decode_prob <= seed.early_decode_prob);
+            }
+        }
+        assert!(plan_rateless_first_round(5, 1, 0.0, 44, 0, grid).is_none());
+    }
 
     #[test]
     fn exact_first_round_widths_recover_with_any_one_lane_missing() {

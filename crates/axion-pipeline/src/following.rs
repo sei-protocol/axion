@@ -261,6 +261,7 @@ async fn follow(
     // The road executed ahead on the state the last one left, and the
     // error that the stream ended with after it.
     let (mut ahead, mut failed) = (None, None);
+    let mut first_road = true;
     let mut lap = Lap::start();
     // When the lane blocks of each road fetched and not yet executed were
     // created, in road order, along with the road height and receive time.
@@ -292,7 +293,8 @@ async fn follow(
                 if let Some(e) = failed.take() {
                     return Err(e);
                 }
-                let road = receive_road(roads).await?;
+                let road = receive_road(roads, first_road, &METRICS).await?;
+                first_road = false;
                 lap.step(Step::Input);
                 let road = keep_proving(rpc, road, &mut executing);
                 let executed = rpc.chain().execute_road(road);
@@ -302,13 +304,13 @@ async fn follow(
         };
         // Never wait for lookahead. A stream error belongs to the next
         // iteration, after this road has been recorded and announced.
-        let next = match roads.try_recv() {
-            Ok(Ok(road)) => Some(keep_proving(rpc, road, &mut executing)),
-            Ok(Err(e)) => {
+        let next = match lookahead(roads, &METRICS) {
+            Some(Ok(road)) => Some(keep_proving(rpc, road, &mut executing)),
+            Some(Err(e)) => {
                 failed = Some(e.into());
                 None
             }
-            Err(_) => None,
+            None => None,
         };
         let (hashed, next) = rpc.chain().hash_and_execute_next(executed, next);
         lap.step(Step::Seal);
@@ -372,21 +374,40 @@ fn observe_certified(certifying: &mut VecDeque<(u64, Vec<Duration>)>, checked: u
     }
 }
 
-async fn receive_road(roads: &mut Roads) -> Result<Fetched> {
+/// A miss can be hidden entirely by sealing and applying the current road.
+fn lookahead(roads: &mut Roads, metrics: &Metrics) -> Option<Result<Fetched>> {
+    let next = roads.try_recv();
+    let counter = match &next {
+        Ok(Ok(_)) => &metrics.lookahead_ready,
+        Ok(Err(_)) => &metrics.lookahead_error,
+        Err(TryRecvError::Empty) => &metrics.lookahead_empty,
+        Err(TryRecvError::Disconnected) => &metrics.lookahead_closed,
+    };
+    counter.fetch_add(1, Relaxed);
+    next.ok()
+}
+
+async fn receive_road(roads: &mut Roads, first: bool, metrics: &Metrics) -> Result<Fetched> {
     let road = match roads.try_recv() {
         Ok(road) => Some(road),
         Err(_) => {
-            METRICS
+            metrics
                 .idle_since
                 .store(metrics::unix_now().unwrap_or(0), Relaxed);
-            roads.recv().await
+            // Start only here, after the AppQC gate and a second empty poll.
+            let started = (!first).then(Instant::now);
+            let road = roads.recv().await;
+            if let (Some(start), Some(Ok((_, _, _, fetched)))) = (started, &road) {
+                metrics.road_input_wait(start, *fetched, Instant::now());
+            }
+            road
         }
     };
     // Keep the idle mark across peer retries; readiness also checks the
     // head, road availability and AppQC lag.
     if matches!(road, Some(Ok(_))) {
-        METRICS.idle_since.store(0, Relaxed);
-        METRICS.unserved_road.store(0, Relaxed);
+        metrics.idle_since.store(0, Relaxed);
+        metrics.unserved_road.store(0, Relaxed);
     }
     road.ok_or_else(|| invalid("road stream ended"))?
 }
@@ -1366,4 +1387,65 @@ pub fn replay_buffered_roads(
     }
     chain.settle().map_err(|h| format!("{h:?}"))?;
     Ok(replayed)
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use axion_giga::block::{decode, Network};
+
+    fn fetched() -> Fetched {
+        let block = Block {
+            height: 1,
+            timestamp: 1,
+            time_nanos: 1_000_000_000,
+            prevrandao: [0; 32],
+            hash: [0; 32],
+            txs: vec![],
+        };
+        let road = decode(&Network::giga_testnet_0(1), block);
+        (road, None, vec![], Instant::now())
+    }
+
+    #[tokio::test]
+    async fn lookahead_distinguishes_ready_empty_error_and_closed() {
+        let m = Metrics::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(lookahead(&mut rx, &m).is_none());
+        tx.send(Ok(fetched())).await.unwrap();
+        tx.send(Err(invalid("next road failed"))).await.unwrap();
+        drop(tx);
+        assert!(matches!(lookahead(&mut rx, &m), Some(Ok(_))));
+        assert!(matches!(lookahead(&mut rx, &m), Some(Err(_))));
+        assert!(lookahead(&mut rx, &m).is_none());
+        assert_eq!(m.lookahead_ready.load(Relaxed), 1);
+        assert_eq!(m.lookahead_empty.load(Relaxed), 1);
+        assert_eq!(m.lookahead_error.load(Relaxed), 1);
+        assert_eq!(m.lookahead_closed.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn input_wait_excludes_startup_hidden_misses_and_stream_end() {
+        let m = Metrics::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        // Poll the receiver before the sender, without relying on a delay.
+        let (first, sent) =
+            tokio::join!(biased; receive_road(&mut rx, true, &m), tx.send(Ok(fetched())));
+        sent.unwrap();
+        first.unwrap();
+        assert!(lookahead(&mut rx, &m).is_none());
+        tx.send(Ok(fetched())).await.unwrap();
+        receive_road(&mut rx, false, &m).await.unwrap();
+        assert_eq!(m.road_input_waits.load(Relaxed), 0);
+
+        assert!(lookahead(&mut rx, &m).is_none());
+        let (next, sent) =
+            tokio::join!(biased; receive_road(&mut rx, false, &m), tx.send(Ok(fetched())));
+        sent.unwrap();
+        next.unwrap();
+        assert_eq!(m.idle_since.load(Relaxed), 0);
+        drop(tx);
+        assert!(receive_road(&mut rx, false, &m).await.is_err());
+        assert_eq!(m.road_input_waits.load(Relaxed), 1);
+    }
 }

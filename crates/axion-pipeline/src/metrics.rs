@@ -85,6 +85,16 @@ pub struct Metrics {
     pub decode_blocks_wait_nanos: AtomicU64,
     /// Time decoding waited for room for a decoded road.
     pub decode_room_wait_nanos: AtomicU64,
+    /// Result of polling for the next decoded road just before sealing.
+    pub lookahead_ready: AtomicU64,
+    pub lookahead_empty: AtomicU64,
+    pub lookahead_error: AtomicU64,
+    pub lookahead_closed: AtomicU64,
+    /// Successful waits on an empty decoded queue after the first road on
+    /// a connection. Split at the time the follower finished fetching the road.
+    pub road_input_waits: AtomicU64,
+    pub road_input_before_fetch_nanos: AtomicU64,
+    pub road_input_after_fetch_nanos: AtomicU64,
     /// Time the next road's plan waited for the seal beside it, and the
     /// seal for that plan.
     pub plan_seal_wait_nanos: AtomicU64,
@@ -284,7 +294,7 @@ fn go_seconds(nanos: i128) -> f64 {
 }
 
 impl Metrics {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             next_road: AtomicU64::new(0),
             checked_road: AtomicU64::new(0),
@@ -315,6 +325,13 @@ impl Metrics {
             decode_road_wait_nanos: AtomicU64::new(0),
             decode_blocks_wait_nanos: AtomicU64::new(0),
             decode_room_wait_nanos: AtomicU64::new(0),
+            lookahead_ready: AtomicU64::new(0),
+            lookahead_empty: AtomicU64::new(0),
+            lookahead_error: AtomicU64::new(0),
+            lookahead_closed: AtomicU64::new(0),
+            road_input_waits: AtomicU64::new(0),
+            road_input_before_fetch_nanos: AtomicU64::new(0),
+            road_input_after_fetch_nanos: AtomicU64::new(0),
             plan_seal_wait_nanos: AtomicU64::new(0),
             seal_plan_wait_nanos: AtomicU64::new(0),
             record_input_wait_nanos: AtomicU64::new(0),
@@ -348,6 +365,16 @@ impl Metrics {
 
     pub fn add_nanos(counter: &AtomicU64, d: Duration) {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
+    }
+
+    /// Only the part of the wait before the fetched road reached the decoder
+    /// belongs upstream. The rest includes queueing, read-ahead and scheduling.
+    pub(super) fn road_input_wait(&self, start: Instant, fetched: Instant, end: Instant) {
+        let wait = end.saturating_duration_since(start);
+        let upstream = fetched.saturating_duration_since(start).min(wait);
+        self.road_input_waits.fetch_add(1, Relaxed);
+        Self::add_nanos(&self.road_input_before_fetch_nanos, upstream);
+        Self::add_nanos(&self.road_input_after_fetch_nanos, wait - upstream);
     }
 
     pub fn observe_stage(&self, stage: Stage, d: Duration) {
@@ -664,6 +691,7 @@ impl Metrics {
         out += &wire_rows();
         out += &recovery_rows();
         out += &self.wait_rows();
+        out += &self.road_input_rows();
         if let Some(calls) = axion_rpc::CALLS.get() {
             out += &rpc_rows(calls);
             out += &log_rows(&axion_rpc::LOGS);
@@ -741,16 +769,49 @@ impl Metrics {
         )
     }
 
-    /// The admitted senders a road's decode took, and those dropped first.
+    /// Admitted and forwarded senders used for decoding or evicted first.
     fn sender_rows(&self) -> String {
         format!(
             "# HELP axion_admitted_senders_total Senders of admitted transactions, \
              by whether a road's decode took them or they were dropped first.\n\
              # TYPE axion_admitted_senders_total counter\n\
              axion_admitted_senders_total{{outcome=\"taken\"}} {}\n\
-             axion_admitted_senders_total{{outcome=\"dropped\"}} {}\n",
+             axion_admitted_senders_total{{outcome=\"dropped\"}} {}\n\
+             # HELP axion_forwarded_senders_total Locally recovered senders cached after successful forwarding, \
+             by whether road decoding used them or they were evicted first.\n\
+             # TYPE axion_forwarded_senders_total counter\n\
+             axion_forwarded_senders_total{{outcome=\"taken\"}} {}\n\
+             axion_forwarded_senders_total{{outcome=\"dropped\"}} {}\n",
             axion_admission::METRICS.senders_taken.load(Relaxed),
             axion_admission::METRICS.senders_dropped.load(Relaxed),
+            axion_admission::METRICS.forwarded_senders_taken.load(Relaxed),
+            axion_admission::METRICS.forwarded_senders_dropped.load(Relaxed),
+        )
+    }
+
+    fn road_input_rows(&self) -> String {
+        format!(
+            "# HELP axion_road_lookahead_total Polls for the next decoded road before sealing, by outcome.\n\
+             # TYPE axion_road_lookahead_total counter\n\
+             axion_road_lookahead_total{{outcome=\"ready\"}} {}\n\
+             axion_road_lookahead_total{{outcome=\"empty\"}} {}\n\
+             axion_road_lookahead_total{{outcome=\"error\"}} {}\n\
+             axion_road_lookahead_total{{outcome=\"closed\"}} {}\n\
+             # HELP axion_road_input_waits_total Successful waits on an empty decoded queue, excluding the first road per connection.\n\
+             # TYPE axion_road_input_waits_total counter\n\
+             axion_road_input_waits_total {}\n\
+             # HELP axion_road_input_wait_seconds_total Time in those waits before and after the follower finished fetching the road. \
+             After fetch includes decoding, queueing, read-ahead and scheduling.\n\
+             # TYPE axion_road_input_wait_seconds_total counter\n\
+             axion_road_input_wait_seconds_total{{phase=\"before_fetch\"}} {}\n\
+             axion_road_input_wait_seconds_total{{phase=\"after_fetch\"}} {}\n",
+            self.lookahead_ready.load(Relaxed),
+            self.lookahead_empty.load(Relaxed),
+            self.lookahead_error.load(Relaxed),
+            self.lookahead_closed.load(Relaxed),
+            self.road_input_waits.load(Relaxed),
+            self.road_input_before_fetch_nanos.load(Relaxed) as f64 / 1e9,
+            self.road_input_after_fetch_nanos.load(Relaxed) as f64 / 1e9,
         )
     }
 
@@ -2060,6 +2121,28 @@ mod tests {
     }
 
     #[test]
+    fn splits_road_input_waits_at_fetch_completion() {
+        let m = Metrics::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        m.road_input_wait(start, at(125), at(250));
+        // Already fetched before the wait began.
+        m.road_input_wait(at(250), at(125), at(500));
+        let rendered = m.road_input_rows();
+        for row in [
+            "axion_road_lookahead_total{outcome=\"ready\"} 0",
+            "axion_road_lookahead_total{outcome=\"empty\"} 0",
+            "axion_road_lookahead_total{outcome=\"error\"} 0",
+            "axion_road_lookahead_total{outcome=\"closed\"} 0",
+            "axion_road_input_waits_total 2",
+            "axion_road_input_wait_seconds_total{phase=\"before_fetch\"} 0.125",
+            "axion_road_input_wait_seconds_total{phase=\"after_fetch\"} 0.375",
+        ] {
+            assert!(rendered.lines().any(|line| line == row), "{rendered}");
+        }
+    }
+
+    #[test]
     fn exports_rejections_and_removals_by_reason() {
         let m = Metrics::new();
         m.removed(&[1, 2, 3, 4, 5]);
@@ -2142,11 +2225,14 @@ mod tests {
     }
 
     #[test]
-    fn exports_admitted_senders_by_outcome() {
+    fn exports_admitted_and_forwarded_senders_by_outcome() {
         let rendered = METRICS.render();
         for row in [
             "axion_admitted_senders_total{outcome=\"taken\"} ",
             "axion_admitted_senders_total{outcome=\"dropped\"} ",
+            "# TYPE axion_forwarded_senders_total counter",
+            "axion_forwarded_senders_total{outcome=\"taken\"} ",
+            "axion_forwarded_senders_total{outcome=\"dropped\"} ",
         ] {
             assert!(rendered.contains(row), "{row}");
         }

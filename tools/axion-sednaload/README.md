@@ -2,7 +2,7 @@
 
 Use a disposable devnet. The deterministic keys are public and surplus Sedna deposits cannot be withdrawn.
 
-Start committee validators with the `sedna` feature, an active `sedna_height`, an inactive SIP-5 registry, and real EVM balances in genesis. Give the payload sender enough for gas and value. Give a separate sponsor enough for deposits and transfer gas. For example, seeds 1 and 2 correspond to these addresses.
+Start committee validators with the `sedna` feature, an active `sedna_height` and real EVM balances in genesis. With an active SIP-5 registry, build validators with `pq,sedna`, bind the test accounts and choose `--auth mldsa65` or `--auth mldsa44`. The classical examples below assume an inactive registry. Give the payload sender enough for gas and value. Give a separate sponsor enough for deposits and transfer gas. For example, seeds 1 and 2 correspond to these addresses.
 
 | Seed | Role | EVM address |
 | --- | --- | --- |
@@ -18,7 +18,21 @@ target/release/axion-sednaload --lanes-file lanes.json --funding-seed 2 --varian
 target/release/axion-sednaload --lanes-file lanes.json --funding-seed 2 --variant mds --count 100 --json
 ```
 
-The default chain ID is 1328. Use equally provisioned fresh chains for like-for-like comparisons. Each sender starts at its pending nonce. An explicit `--start-nonce` must match. Independent Sedna IDs can finish out of order, so the next nonce waits for a receipt. To run several payloads per batch, supply multiple funded senders, for example `--seed 1,3,4,5`. The count is the total across senders. Use the same senders in both modes.
+The default chain ID is 1328. Use equally provisioned fresh chains for like-for-like comparisons. Each sender starts at its pending nonce. An explicit `--start-nonce` must match. In count mode the next nonce waits for a receipt. In ramp mode each wave has at most one payload per sender, with receipt collection overlapping later waves. To run several payloads per batch, supply multiple funded senders, for example `--seed 1,3,4,5`. The count is the total across senders. Use the same senders in both modes.
+
+## Comparing rateless plans
+
+The rateless client starts with the certified fixed-width plan. When feasible it sends one wider symbol per lane, preserving the fan-out and the required lane counts for both reconstruction and inclusion. It keeps the original plan if the shorter bundle cannot support its gas reservation, the width cannot be encoded, or a nonzero bounty or fixed bid was requested. Planning happens before signing and funding. Changing a plan changes the deposit address.
+
+For a matched comparison, run the same command twice on fresh chains, adding `--fixed-symbol-grid` to one run. Keep the payload size, seeds, ramp, expiry, funding and concurrency identical. The default `--payload-bytes` is 1024. Use `--payload-bytes 0` for transfers with empty calldata. In ramp mode `--sedna-in-flight` controls simultaneous funded payloads within one wave. The default is four. Use one for the original serial fan-out or if a validator has a single RPC verifier. The client processes results in submission order.
+
+To isolate the accumulator, run the five-lane benchmark with 300 synthetic payloads per road and both shared and distinct expiries.
+
+```sh
+RAYON_NUM_THREADS=4 cargo test --release --locked -p axion-sedna --test bench_compare compare_five_lane_plans -- --ignored --nocapture
+```
+
+On a live validator compare changes in `axion_sedna_verified_bundles_total`, `axion_sedna_dropped_capacity_total`, `axion_sedna_dropped_invalid_total` and `axion_sedna_decoded_payloads_total`. A capacity drop can be a surplus bundle. Only successful payload receipts count as executed transactions. Parent-state wait time is recorded separately in `axion_stage_wait_seconds_total{stage="decode",on="sedna_parent"}`.
 
 ## Funding
 

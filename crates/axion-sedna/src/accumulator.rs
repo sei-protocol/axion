@@ -361,12 +361,14 @@ impl Accumulator {
                 }
             }
         }
+        let to_verify = candidates.iter().flatten().map(|(b, _)| b);
+        let signatures = bundle::RoadSignatures::new(to_verify);
         let verified: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
         let verify = |index: usize| {
             *verified[index].get_or_init(|| {
                 candidates[index]
                     .as_ref()
-                    .is_some_and(|(b, _)| b.verify_signatures().is_ok())
+                    .is_some_and(|(b, _)| signatures.verify(b))
             })
         };
         candidates.par_iter().enumerate().for_each(|(index, item)| {
@@ -390,6 +392,7 @@ impl Accumulator {
                 }
             });
         });
+        drop(signatures);
         for (item, result) in candidates.iter_mut().zip(verified) {
             if result.into_inner() != Some(true) {
                 *item = None;
@@ -1008,6 +1011,53 @@ mod tests {
             },
         );
         assert_eq!(funded, [0, 0, 2]);
+    }
+
+    #[test]
+    fn shared_header_keeps_lane_payment_and_reconstruction_independent() {
+        let sk = SigningKey::from_bytes(&[17; 32]);
+        let lanes = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let params = SendParams {
+            variant: Variant::Mds,
+            nonce: 1,
+            expiry: 20,
+            fee_per_byte: 1,
+            gas_limit: 21_000,
+            bounty: 0,
+            symbol_len: 64,
+            decode_threshold: 2,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [6; SIGMA_LEN],
+        };
+        let payload = [0x11; 64];
+        let (_, mut bundles) = build_bundles(&sk, &params, &payload).unwrap();
+        // The first window has one valid lane and one forged header. A bad
+        // symbol in the next window must leave the last lane able to pay.
+        bundles[1].header.header_sig[0] ^= 1;
+        bundles[2].symbols[0].1[0] ^= 1;
+        let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
+        let input: Vec<_> = lanes
+            .iter()
+            .copied()
+            .zip(raw.iter().map(Vec::as_slice))
+            .collect();
+        let out = Accumulator::new(1)
+            .ingest_paid_road(1, &input, u64::MAX, |_| {
+                Ok(Some(FeeQuote {
+                    payer: [1; 20],
+                    amount: 10,
+                    balance: 20,
+                }))
+            })
+            .unwrap();
+        assert_eq!(out.verified_bundles, 2);
+        assert_eq!(out.dropped_invalid, 2);
+        assert_eq!(out.fees, BTreeMap::from([([1; 20], 20)]));
+        assert_eq!(out.decoded.len(), 1);
+        let tx = &out.decoded[0];
+        assert_eq!(tx.payload, payload);
+        assert_eq!(tx.pivotal_shares, [(lanes[0], 1), (lanes[3], 1)]);
     }
 
     #[test]

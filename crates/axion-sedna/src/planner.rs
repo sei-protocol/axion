@@ -28,7 +28,7 @@ pub struct MdsPlan {
     pub early_decode_prob: f64,
 }
 
-/// Minimum cost within the supported first-round rateless configurations.
+/// Certified first-round rateless configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RatelessPlan {
     pub lanes: usize,
@@ -319,6 +319,69 @@ pub fn plan_rateless_with_gas(
     best
 }
 
+/// Plan for senders that can use arbitrary symbol widths. Start with the
+/// certified grid plan, then try one wider symbol per contacted lane. Keep
+/// both the number of lanes needed to reconstruct and the number needed for
+/// inclusion. This preserves both probabilities and reduces the number of
+/// rows competing for space at the same expiry.
+///
+/// Choose the plan before quoting fees or signing. For a fixed set of allowed
+/// widths or a particular PIVOT-K payout granularity use [`plan_rateless_with_gas`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_rateless_compact(
+    n: usize,
+    c_e: usize,
+    delta: f64,
+    delta_code: f64,
+    epsilon: f64,
+    payload_len: usize,
+    gas_limit: u64,
+    seed_widths: &[usize],
+) -> Option<RatelessPlan> {
+    let plan = plan_rateless_with_gas(
+        n,
+        c_e,
+        delta,
+        delta_code,
+        epsilon,
+        payload_len,
+        gas_limit,
+        seed_widths,
+    )?;
+    let s = plan.symbols_per_lane;
+    if s == 1 {
+        return Some(plan);
+    }
+
+    let msg_len = SIGMA_LEN + payload_len;
+    let sources = msg_len.div_ceil(plan.symbol_len).div_ceil(s);
+    let threshold = plan.decode_threshold.div_ceil(s);
+    let padded = (1.0 + epsilon) * msg_len as f64;
+    let width = ((padded / threshold as f64).ceil() as usize)
+        .max(msg_len.div_ceil(sources))
+        .max(usize::from(MIN_SYMBOL_LEN));
+    let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + width;
+    let gas = proportional_gas(gas_limit, 1, threshold as u16);
+    // The original plan already fits the bundle and Vandermonde limits.
+    // A shorter bundle can still lose enough gas headroom to be inadmissible.
+    if width > s * plan.symbol_len
+        || width > u16::MAX as usize
+        || msg_len.div_ceil(width) != sources
+        || (padded / width as f64).ceil() as usize != threshold
+        || !fits_decode_budget(sources, width, threshold)
+        || check_reservation(gas, per_lane).is_err()
+    {
+        return Some(plan);
+    }
+    Some(RatelessPlan {
+        symbols_per_lane: 1,
+        symbol_len: width,
+        decode_threshold: threshold,
+        total_bytes: plan.lanes * per_lane,
+        ..plan
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::bundle::{build_bundles, Bundle, LaneKey, SendParams};
@@ -327,6 +390,61 @@ mod tests {
     use super::*;
 
     const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
+
+    #[test]
+    fn compact_pq_plans_preserve_three_of_four_and_fit_one_expiry() {
+        for (len, gas, width, total, ops) in [
+            (2493, 200_000, 884, 4784, 10_644),
+            (3382, 250_000, 1195, 6028, 14_376),
+        ] {
+            let plan = plan_rateless_compact(5, 1, 1e-4, 0.0, 0.05, len, gas, SYMBOL_LENS).unwrap();
+            assert_eq!((plan.lanes, plan.symbols_per_lane), (4, 1));
+            assert_eq!((plan.symbol_len, plan.decode_threshold), (width, 3));
+            assert_eq!(plan.total_bytes, total);
+            assert!(300 * (1 + plan.lanes) <= crate::accumulator::MAX_EXPIRY_ROWS);
+            let payload = vec![0x42; len];
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce: 0,
+                expiry: 10,
+                fee_per_byte: 1,
+                gas_limit: gas,
+                bounty: 0,
+                symbol_len: plan.symbol_len as u16,
+                decode_threshold: plan.decode_threshold as u16,
+                symbols_per_lane: plan.symbols_per_lane,
+                lanes: &[[1; 32], [2; 32], [3; 32], [4; 32]],
+                sigma: [9; SIGMA_LEN],
+            };
+            let sk = SigningKey::from_bytes(&[7; 32]);
+            let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+            assert_eq!(bundles[0].header.pre.decode_ops(plan.lanes), ops);
+            let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
+            assert_eq!(raw.iter().map(Vec::len).sum::<usize>(), total);
+            for missing in 0..plan.lanes {
+                let input: Vec<_> = (0..plan.lanes)
+                    .filter(|&i| i != missing)
+                    .map(|i| (params.lanes[i], raw[i].as_slice()))
+                    .collect();
+                let mut acc = crate::Accumulator::new(1);
+                assert!(acc.ingest_road(1, &input[..2]).decoded.is_empty());
+                let out = acc.ingest_road(2, &input[2..]);
+                assert_eq!(out.decoded.len(), 1);
+                assert_eq!(out.decoded[0].payload, payload);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_plan_falls_back_when_smaller_wire_loses_gas_headroom() {
+        let grid = &[64, 128, 256, 512, 1024];
+        let old = plan_rateless_with_gas(5, 1, 1e-4, 0.0, 0.05, 2493, 470_000, grid).unwrap();
+        assert_eq!(old.symbols_per_lane, 7);
+        assert_eq!(
+            plan_rateless_compact(5, 1, 1e-4, 0.0, 0.05, 2493, 470_000, grid),
+            Some(old)
+        );
+    }
 
     #[test]
     fn planners_find_encodable_alternatives_for_larger_reservations() {

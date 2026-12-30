@@ -769,7 +769,10 @@ async fn sedna_parent_ready(
     if bundles == 0 && (plain == 0 || !deferred) {
         return true;
     }
-    applied.wait_for(|&next| next >= height).await.is_ok()
+    let started = Instant::now();
+    let ready = applied.wait_for(|&next| next >= height).await.is_ok();
+    Metrics::add_nanos(&METRICS.sedna_parent_wait_nanos, started.elapsed());
+    ready
 }
 
 #[cfg(feature = "sedna")]
@@ -854,6 +857,7 @@ fn finish_sedna_decode(
 ) -> std::result::Result<Decoded, String> {
     use axion_state_layout::flat::Write;
     let (plain, outcome) = finish_sedna_road(network, plain, lanes, bundles, invalid, acc, ledger)?;
+    METRICS.record_sedna(&outcome);
     let changes = acc
         .take_changes()
         .into_iter()

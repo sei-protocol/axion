@@ -85,6 +85,17 @@ pub struct Metrics {
     pub decode_blocks_wait_nanos: AtomicU64,
     /// Time decoding waited for room for a decoded road.
     pub decode_room_wait_nanos: AtomicU64,
+    /// Time spent waiting for the applied parent before Sedna can read balances.
+    #[cfg(feature = "sedna")]
+    pub sedna_parent_wait_nanos: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_verified_bundles: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_dropped_invalid: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_dropped_capacity: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_decoded_payloads: AtomicU64,
     /// Time the next road's plan waited for the seal beside it, and the
     /// seal for that plan.
     pub plan_seal_wait_nanos: AtomicU64,
@@ -315,6 +326,16 @@ impl Metrics {
             decode_road_wait_nanos: AtomicU64::new(0),
             decode_blocks_wait_nanos: AtomicU64::new(0),
             decode_room_wait_nanos: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_parent_wait_nanos: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_verified_bundles: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_dropped_invalid: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_dropped_capacity: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_decoded_payloads: AtomicU64::new(0),
             plan_seal_wait_nanos: AtomicU64::new(0),
             seal_plan_wait_nanos: AtomicU64::new(0),
             record_input_wait_nanos: AtomicU64::new(0),
@@ -352,6 +373,22 @@ impl Metrics {
 
     pub fn observe_stage(&self, stage: Stage, d: Duration) {
         self.stage_latency[stage as usize].observe(d);
+    }
+
+    /// Observe the live decoder before ordering and EVM authorization. Capacity
+    /// drops are a subset of verified bundles, even if a payload still decodes.
+    #[cfg(feature = "sedna")]
+    pub(crate) fn record_sedna(&self, outcome: &axion_sedna::RoadOutcome) {
+        for (counter, count) in [
+            (&self.sedna_verified_bundles, outcome.verified_bundles),
+            (&self.sedna_dropped_invalid, outcome.dropped_invalid),
+            (&self.sedna_dropped_capacity, outcome.dropped_capacity),
+            (&self.sedna_decoded_payloads, outcome.decoded.len()),
+        ] {
+            if count != 0 {
+                counter.fetch_add(count as u64, Relaxed);
+            }
+        }
     }
 
     pub fn record_tx_status(&self, succeeded: u64, reverted: u64) {
@@ -406,7 +443,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 40] = [
+        let rows = [
             (
                 "next_road",
                 "gauge",
@@ -599,6 +636,34 @@ impl Metrics {
                 "Time decoding roads' transactions and recovering their senders.",
                 seconds(&self.decode_nanos),
             ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_verified_bundles_total",
+                "counter",
+                "Verified Sedna bundles, including those later dropped for capacity.",
+                self.sedna_verified_bundles.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_dropped_invalid_total",
+                "counter",
+                "Invalid or unfunded Sedna bundles dropped during road decoding.",
+                self.sedna_dropped_invalid.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_dropped_capacity_total",
+                "counter",
+                "Verified Sedna bundles dropped at accumulator capacity limits.",
+                self.sedna_dropped_capacity.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_decoded_payloads_total",
+                "counter",
+                "Sedna payloads reconstructed and commitment-checked before EVM authorization.",
+                self.sedna_decoded_payloads.load(Relaxed) as f64,
+            ),
             (
                 "app_qc_wait_seconds_total",
                 "counter",
@@ -762,6 +827,8 @@ impl Metrics {
             ("decode", "road", &self.decode_road_wait_nanos),
             ("decode", "blocks", &self.decode_blocks_wait_nanos),
             ("decode", "room", &self.decode_room_wait_nanos),
+            #[cfg(feature = "sedna")]
+            ("decode", "sedna_parent", &self.sedna_parent_wait_nanos),
             ("execute", "input", &self.step_nanos[Step::Input as usize]),
             ("execute", "app_qc", &self.step_nanos[Step::AppQc as usize]),
             ("execute", "room", &self.record_wait_nanos),
@@ -2062,6 +2129,40 @@ mod tests {
             "axion_stage_wait_seconds_total{stage=\"decode\",on=\"blocks\"} ",
         ] {
             assert!(rendered.contains(row), "{rendered}");
+        }
+    }
+
+    #[cfg(feature = "sedna")]
+    #[test]
+    fn exports_sedna_bundle_counts_separately_from_reconstructed_payloads() {
+        let m = Metrics::new();
+        let outcome = axion_sedna::RoadOutcome {
+            verified_bundles: 7,
+            dropped_capacity: 2,
+            dropped_invalid: 3,
+            decoded: vec![axion_sedna::DecodedPayload {
+                tx_id: [0; 32],
+                height: 1,
+                payload: vec![1],
+                gas_limit: 21_000,
+                pivotal_shares: vec![],
+                pivotal_payouts: vec![],
+            }],
+            ..Default::default()
+        };
+        m.record_sedna(&outcome);
+        m.record_sedna(&outcome);
+        Metrics::add_nanos(&m.sedna_parent_wait_nanos, Duration::from_millis(125));
+        let rendered = m.render();
+        for row in [
+            "axion_sedna_verified_bundles_total 14\n",
+            "axion_sedna_dropped_capacity_total 4\n",
+            "axion_sedna_dropped_invalid_total 6\n",
+            "axion_sedna_decoded_payloads_total 2\n",
+            "axion_stage_wait_seconds_total{stage=\"decode\",on=\"sedna_parent\"} 0.125\n",
+            "axion_decode_seconds_total 0\n",
+        ] {
+            assert!(rendered.contains(row), "{row}");
         }
     }
 

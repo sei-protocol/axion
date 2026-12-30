@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axion_sedna::{
-    build_bundles_from, plan_mds_with_gas, plan_rateless_with_gas, Bundle, LaneKey, SendParams,
-    SenderRatchet, Variant, SIGMA_LEN,
+    build_bundles_from, plan_mds_with_gas, plan_rateless_compact, plan_rateless_with_gas, Bundle,
+    LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
 };
 use ed25519_dalek::SigningKey;
 use jsonrpsee::core::client::ClientT;
@@ -109,6 +109,32 @@ pub struct RoundReport {
     pub total_wire_bytes: usize,
 }
 
+/// An in-flight fan-out. Dropping it cancels any outstanding RPC tasks.
+#[must_use]
+pub struct PendingRound {
+    tasks: JoinSet<(LaneKey, Result<String, String>)>,
+    report: RoundReport,
+}
+
+impl PendingRound {
+    pub async fn finish(mut self) -> Result<RoundReport, String> {
+        let report = &mut self.report;
+        while let Some(joined) = self.tasks.join_next().await {
+            match joined {
+                Ok((lane, Ok(id))) if matches_hash(&id, &report.tx_id) => {
+                    report.accepted.push(lane)
+                }
+                Ok((lane, Ok(_))) => report.failed.push((lane, "unexpected Sedna tx_id".into())),
+                Ok((lane, Err(err))) => report.failed.push((lane, err)),
+                Err(join_err) => return Err(format!("fanout task panicked: {join_err}")),
+            }
+        }
+        report.accepted.sort_unstable();
+        report.failed.sort_by_key(|(lane, _)| *lane);
+        Ok(self.report)
+    }
+}
+
 /// Result of disseminating a transaction across an initial round plus optional repairs.
 #[derive(Debug, Clone)]
 pub struct SendOutcome {
@@ -127,6 +153,7 @@ pub struct SednaClient {
     endpoints: BTreeMap<LaneKey, HttpClient>,
     ratchet: SenderRatchet,
     config: SednaPlanConfig,
+    fixed_symbol_grid: bool,
 }
 
 impl SednaClient {
@@ -145,8 +172,17 @@ impl SednaClient {
         Ok(Self {
             endpoints: map,
             ratchet,
+            // Changing K can change the granularity of PIVOT-K payouts.
+            // Fewer wire bytes can also raise the minimum bid per byte.
+            fixed_symbol_grid: config.bounty != 0 || config.fee_per_byte != 0,
             config,
         })
+    }
+
+    /// Restrict rateless plans to the original power-of-two widths for A/B runs.
+    pub fn with_fixed_symbol_grid(mut self) -> Self {
+        self.fixed_symbol_grid = true;
+        self
     }
 
     pub fn ratchet(&self) -> &SenderRatchet {
@@ -166,7 +202,12 @@ impl SednaClient {
         }
         match self.config.variant {
             Variant::Rateless => {
-                let p = plan_rateless_with_gas(
+                let planner = if self.fixed_symbol_grid {
+                    plan_rateless_with_gas
+                } else {
+                    plan_rateless_compact
+                };
+                let p = planner(
                     n,
                     byzantine,
                     self.config.epsilon,
@@ -321,6 +362,16 @@ impl SednaClient {
         prepared: PreparedRound,
         ready: impl Fn(&LaneKey) -> bool,
     ) -> Result<RoundReport, String> {
+        self.start_submission(prepared, ready)?.finish().await
+    }
+
+    /// Start the lane RPCs immediately. The caller can overlap independent
+    /// funded payloads and still apply ratchet reports in submission order.
+    pub fn start_submission(
+        &self,
+        prepared: PreparedRound,
+        ready: impl Fn(&LaneKey) -> bool,
+    ) -> Result<PendingRound, String> {
         let PreparedRound { tx_id, bundles, .. } = prepared;
         let mut contacted = Vec::new();
         let mut failed = Vec::new();
@@ -350,25 +401,16 @@ impl SednaClient {
             });
         }
 
-        let mut accepted = Vec::new();
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok((lane, Ok(id))) if matches_hash(&id, &tx_id) => accepted.push(lane),
-                Ok((lane, Ok(_))) => failed.push((lane, "unexpected Sedna tx_id".into())),
-                Ok((lane, Err(err))) => failed.push((lane, err)),
-                Err(join_err) => return Err(format!("fanout task panicked: {join_err}")),
-            }
-        }
-        accepted.sort_unstable();
-        failed.sort_by_key(|(l, _)| *l);
-
-        Ok(RoundReport {
-            tx_id,
-            issued: bundles,
-            contacted,
-            accepted,
-            failed,
-            total_wire_bytes,
+        Ok(PendingRound {
+            tasks,
+            report: RoundReport {
+                tx_id,
+                issued: bundles,
+                contacted,
+                accepted: Vec::new(),
+                failed,
+                total_wire_bytes,
+            },
         })
     }
 
@@ -730,6 +772,33 @@ mod tests {
         assert!(err.contains("no quote"), "{err}");
         client.ratchet = SenderRatchet::new(&[[1; 32]], [1; 32]);
         assert_eq!(client.gas_price().await.unwrap(), 1);
+    }
+
+    #[test]
+    fn compact_default_respects_fixed_bids_bounties_and_comparisons() {
+        let client = |bounty, fee_per_byte| {
+            let endpoints = (0..5)
+                .map(|i| LaneEndpoint {
+                    lane: [i; 32],
+                    rpc_url: "http://127.0.0.1:9000".to_string(),
+                })
+                .collect();
+            let config = SednaPlanConfig {
+                gas_limit: 250_000,
+                bounty,
+                fee_per_byte,
+                ..Default::default()
+            };
+            SednaClient::new(endpoints, [1; 32], config).unwrap()
+        };
+        let plan = client(0, 0).plan_for_payload(3382, 1).unwrap();
+        assert_eq!((plan.symbols_per_lane, plan.total_bytes), (1, 6028));
+        let fixed = client(0, 0)
+            .with_fixed_symbol_grid()
+            .plan_for_payload(3382, 1);
+        assert_eq!(fixed, client(1000, 0).plan_for_payload(3382, 1));
+        assert_eq!(fixed, client(0, 70).plan_for_payload(3382, 1));
+        assert_eq!(fixed.unwrap().symbols_per_lane, 19);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 mod rpc;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -137,6 +137,14 @@ struct Args {
     /// Codec variant used in Sedna mode.
     #[arg(long, value_enum, default_value_t = CodecChoice::Rateless)]
     variant: CodecChoice,
+
+    /// Compare against the original rateless planner with fixed symbol widths.
+    #[arg(long)]
+    fixed_symbol_grid: bool,
+
+    /// Maximum concurrent payload fan-outs within a funded Sedna ramp wave.
+    #[arg(long, default_value = "4")]
+    sedna_in_flight: std::num::NonZeroUsize,
 
     /// Validator lane endpoints as `<64-hex-lane-key>=<http-rpc-url>` (repeatable).
     #[arg(long = "lane")]
@@ -625,6 +633,9 @@ impl Benchmark<'_> {
             ..Default::default()
         };
         let mut client = SednaClient::new(endpoints, [args.seeds[0]; 32], cfg)?;
+        if args.fixed_symbol_grid {
+            client = client.with_fixed_symbol_grid();
+        }
         let calldata = Bytes::from(vec![0x42; args.payload_bytes]);
         if !ramp.is_empty() {
             return self
@@ -933,40 +944,57 @@ impl Benchmark<'_> {
             return (hashes, attempted, submitted, unsent, failure);
         }
 
-        for (
-            idx,
-            Payload {
-                sender_idx,
-                raw,
-                round,
-                visible,
-                failed_reads,
-            },
-        ) in batch.into_iter().enumerate()
-        {
-            let due = step_start + Duration::from_secs_f64((offset + idx) as f64 / target_tps);
-            if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                tokio::time::sleep(wait).await;
+        // A wave has at most one prepared payload per sender. Start their
+        // lane requests concurrently, but observe outcomes in sender order.
+        let mut pending = VecDeque::new();
+        let mut payloads = batch.into_iter().enumerate();
+        loop {
+            while pending.len() < self.args.sedna_in_flight.get() {
+                let Some((
+                    idx,
+                    Payload {
+                        sender_idx,
+                        raw,
+                        round,
+                        visible,
+                        failed_reads,
+                    },
+                )) = payloads.next()
+                else {
+                    break;
+                };
+                let due = step_start + Duration::from_secs_f64((offset + idx) as f64 / target_tps);
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    tokio::time::sleep(wait).await;
+                }
+                let Some(round) = round else {
+                    continue;
+                };
+                if visible.len() < round.required_lanes() {
+                    stats.bundles_skipped += round.lanes().count();
+                    unsent.push(sender_idx);
+                    failure.get_or_insert_with(|| {
+                        "too few lanes observed the deposit to reach the decoding threshold".into()
+                    });
+                    continue;
+                }
+                stats.txs_attempted += 1;
+                attempted += 1;
+                hashes.push(keccak256(&raw));
+                let needed = round.required_lanes();
+                let request = match client.start_submission(round, |lane| visible.contains(lane)) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        failure.get_or_insert(err);
+                        continue;
+                    }
+                };
+                pending.push_back((request, needed, visible, failed_reads));
             }
-            let Some(round) = round else {
-                continue;
+            let Some((request, needed, visible, failed_reads)) = pending.pop_front() else {
+                break;
             };
-            if visible.len() < round.required_lanes() {
-                stats.bundles_skipped += round.lanes().count();
-                unsent.push(sender_idx);
-                failure.get_or_insert_with(|| {
-                    "too few lanes observed the deposit to reach the decoding threshold".into()
-                });
-                continue;
-            }
-            stats.txs_attempted += 1;
-            attempted += 1;
-            hashes.push(keccak256(&raw));
-            let needed = round.required_lanes();
-            let mut report = match client
-                .submit_where(round, |lane| visible.contains(lane))
-                .await
-            {
+            let mut report = match request.finish().await {
                 Ok(report) => report,
                 Err(err) => {
                     failure.get_or_insert(err);

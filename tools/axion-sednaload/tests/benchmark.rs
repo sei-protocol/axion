@@ -368,7 +368,8 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
         output: Output,
     }
 
-    fn run_custom(extra_args: &[&str], lanes: usize) -> RunOut {
+    fn run_custom(extra_args: &[&str], lanes: usize, mut require_overlap: bool) -> RunOut {
+        let mut held: Option<(String, TcpStream, String)> = None;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -455,11 +456,25 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                     };
                     let body =
                         json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string();
-                    let _ = write!(
-                        stream,
+                    let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
+                    // A serial sender will time out waiting for this acknowledgement.
+                    // Another lane of the same payload cannot release it.
+                    if method == "sedna_sendBundle" {
+                        let id = result.as_str().unwrap();
+                        if require_overlap {
+                            held = Some((id.to_owned(), stream, response));
+                            require_overlap = false;
+                            continue;
+                        }
+                        if held.as_ref().is_some_and(|(first, _, _)| first != id) {
+                            let (_, mut first, reply) = held.take().unwrap();
+                            first.write_all(reply.as_bytes()).unwrap();
+                        }
+                    }
+                    let _ = stream.write_all(response.as_bytes());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(2));
@@ -472,6 +487,39 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
             bundles,
             output: child.wait_with_output().unwrap(),
         }
+    }
+
+    let overlapped = run_custom(
+        &[
+            "--auth",
+            "mldsa65",
+            "--payload-bytes",
+            "0",
+            "--seed",
+            "1,3,4",
+            "--ramp",
+            "30:100ms",
+            "--sedna-in-flight",
+            "2",
+            "--max-misses",
+            "1",
+        ],
+        5,
+        true,
+    );
+    let output = overlapped.output;
+    assert!(output.status.success(), "{output:?}");
+    let stats: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["txs_executed"], 3);
+    assert_eq!(stats["txs_submitted"], 3);
+    assert_eq!(stats["bundles_accepted"], 12);
+    assert_eq!(stats["excluded_lanes"], 0);
+    assert_eq!(overlapped.bundles.len(), 12);
+    for (_, raw) in overlapped.bundles {
+        let bundle = Bundle::decode(&raw).unwrap();
+        bundle.verify_crypto().unwrap();
+        assert_eq!(bundle.symbols.len(), 1);
+        assert_eq!(bundle.header.pre.decode_threshold, 3);
     }
 
     for (auth, expected_alg) in [
@@ -495,6 +543,7 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                 "64",
             ],
             4,
+            false,
         );
         assert!(output.status.success(), "{output:?}");
         let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -542,6 +591,7 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                 "20:100ms,40:100ms",
             ],
             1,
+            false,
         );
         assert!(output.status.success(), "{output:?}");
         let summary: Value = serde_json::from_slice(&output.stdout).unwrap();

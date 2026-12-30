@@ -3,7 +3,9 @@
 //! Bundles travel inside Autobahn lane payloads (`Payload.txs`) prefixed by
 //! [`BUNDLE_TYPE_BYTE`] so no consensus changes are needed.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -352,6 +354,35 @@ pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
     BUNDLE_HEADER_OVERHEAD + rows * (SYMBOL_META_OVERHEAD + usize::from(symbol_len))
 }
 
+// Exact inputs to the header check. The signature itself is outside tx_id.
+type HeaderInputs<'a> = (&'a [u8; 32], &'a [u8; 32], &'a [u8; 64]);
+
+/// Share header verification across lanes for one road. Each bundle must
+/// already have passed check_id. Only funded positions initialise a check.
+pub(crate) struct RoadSignatures<'a> {
+    headers: HashMap<HeaderInputs<'a>, OnceLock<Option<VerifyingKey>>>,
+}
+
+impl<'a> RoadSignatures<'a> {
+    pub(crate) fn new(bundles: impl Iterator<Item = &'a Bundle>) -> Self {
+        let mut headers = HashMap::new();
+        for bundle in bundles {
+            headers.entry(bundle.header_inputs()).or_default();
+        }
+        Self { headers }
+    }
+
+    pub(crate) fn verify(&self, bundle: &Bundle) -> bool {
+        let Some(check) = self.headers.get(&bundle.header_inputs()) else {
+            return false;
+        };
+        check
+            .get_or_init(|| bundle.verify_header_signature().ok())
+            .as_ref()
+            .is_some_and(|key| bundle.verify_bundle_signature(key).is_ok())
+    }
+}
+
 impl Bundle {
     fn encoded_len(&self) -> usize {
         bundle_len(self.header.pre.symbol_len, self.symbols.len())
@@ -461,6 +492,18 @@ impl Bundle {
     }
 
     pub fn verify_signatures(&self) -> Result<(), BundleError> {
+        self.verify_bundle_signature(&self.verify_header_signature()?)
+    }
+
+    fn header_inputs(&self) -> HeaderInputs<'_> {
+        (
+            &self.header.pre.sender,
+            &self.tx_id,
+            &self.header.header_sig,
+        )
+    }
+
+    fn verify_header_signature(&self) -> Result<VerifyingKey, BundleError> {
         let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
             .map_err(|_| BundleError::InvalidSenderKey)?;
         if vk.is_weak() {
@@ -469,6 +512,10 @@ impl Bundle {
         let h_sig = Signature::from_bytes(&self.header.header_sig);
         vk.verify_strict(&self.tx_id, &h_sig)
             .map_err(|_| BundleError::HeaderSignatureInvalid)?;
+        Ok(vk)
+    }
+
+    fn verify_bundle_signature(&self, vk: &VerifyingKey) -> Result<(), BundleError> {
         let b_digest = bundle_signing_digest(&self.tx_id, self.lane, &self.symbols);
         let b_sig = Signature::from_bytes(&self.bundle_sig);
         vk.verify_strict(&b_digest, &b_sig)
@@ -760,6 +807,26 @@ mod tests {
         // Carrying >= K symbols clamps to gas_limit rather than over-reserving.
         assert_eq!(bundles[0].header.pre.bundle_gas_reservation(4), gas_limit);
         assert_eq!(bundles[0].header.pre.bundle_gas_reservation(8), gas_limit);
+    }
+
+    #[test]
+    fn road_checks_only_share_identical_headers_and_still_authenticate_each_lane() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let params = SendParams {
+            lanes: &[[1; 32], [2; 32], [3; 32], [4; 32]],
+            ..single_symbol()
+        };
+        let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
+        bundles[0].header.header_sig[0] ^= 1;
+        bundles[2].symbols[0].1[0] ^= 1;
+        let checks = RoadSignatures::new(bundles.iter());
+        assert_eq!(checks.headers.len(), 2);
+        assert!(checks.headers.values().all(|cell| cell.get().is_none()));
+        assert!(!checks.verify(&bundles[0]));
+        assert!(checks.verify(&bundles[1]));
+        assert!(!checks.verify(&bundles[2]));
+        assert!(checks.verify(&bundles[3]));
+        assert!(checks.headers.values().all(|cell| cell.get().is_some()));
     }
 
     #[test]

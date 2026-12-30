@@ -103,6 +103,16 @@ pub struct RoundReport {
     pub total_wire_bytes: usize,
 }
 
+impl RoundReport {
+    /// Keep just the per-lane observations when earlier requests are pending.
+    pub fn rpc_results(&self) -> Vec<(LaneKey, bool)> {
+        self.issued
+            .iter()
+            .map(|b| (b.lane, self.accepted.binary_search(&b.lane).is_ok()))
+            .collect()
+    }
+}
+
 const PAGE_BYTES: usize = 1 << 20;
 type Reply = (Option<String>, Option<String>);
 type PageResult = (LaneKey, Vec<usize>, Result<Vec<Reply>, String>);
@@ -496,17 +506,12 @@ impl SednaClient {
     /// RPC-level liveness fallback that treats RPC-accepted tickets from
     /// `report` as redeemed when on-chain lane-bundle inspection is unavailable.
     pub fn observe_report(&mut self, report: &RoundReport) -> Vec<LaneKey> {
-        let accepted_wire: Vec<(LaneKey, Vec<u8>)> = report
-            .issued
-            .iter()
-            .filter(|b| report.accepted.binary_search(&b.lane).is_ok())
-            .map(|b| (b.lane, b.encode()))
-            .collect();
-        let accepted_refs: Vec<(LaneKey, &[u8])> = accepted_wire
-            .iter()
-            .map(|(lane, raw)| (*lane, raw.as_slice()))
-            .collect();
-        self.observe_and_ratchet(&report.issued, &accepted_refs)
+        self.observe_rpc_results(&report.rpc_results())
+    }
+
+    /// Apply one round's RPC results in issuance order.
+    pub fn observe_rpc_results(&mut self, results: &[(LaneKey, bool)]) -> Vec<LaneKey> {
+        self.ratchet.observe_rpc_results(results)
     }
 
     /// Disseminates `payload` and, if `observer_rpc` and `evm_tx_hash` are

@@ -115,15 +115,28 @@ impl SenderRatchet {
         issued: &[Bundle],
         finalized: &[(LaneKey, &[u8])],
     ) -> Vec<LaneKey> {
-        let mut seen = BTreeSet::new();
         let redeemed: BTreeSet<_> = finalized.iter().copied().collect();
-        let mut newly_excluded = Vec::new();
-        for ticket in issued {
+        self.record_round(issued.iter().map(|ticket| {
             let lane = ticket.lane;
+            (lane, redeemed.contains(&(lane, ticket.encode().as_slice())))
+        }))
+    }
+
+    /// Sender-side liveness fallback for a round with only RPC results.
+    /// Each pair identifies a contacted lane and whether it acknowledged
+    /// that round's ticket. These observations cannot establish finality.
+    pub fn observe_rpc_results(&mut self, results: &[(LaneKey, bool)]) -> Vec<LaneKey> {
+        self.record_round(results.iter().copied())
+    }
+
+    fn record_round(&mut self, results: impl Iterator<Item = (LaneKey, bool)>) -> Vec<LaneKey> {
+        let mut seen = BTreeSet::new();
+        let mut newly_excluded = Vec::new();
+        for (lane, accepted) in results {
             if !seen.insert(lane) {
                 continue;
             }
-            if redeemed.contains(&(lane, ticket.encode().as_slice())) {
+            if accepted {
                 self.misses.remove(&lane);
                 continue;
             }

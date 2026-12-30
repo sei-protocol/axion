@@ -942,6 +942,27 @@ mod tests {
 
     #[cfg(feature = "sedna")]
     #[tokio::test]
+    async fn sedna_batch_accepts_json_escapes_and_keeps_hex_errors_positional() {
+        let rpc = test_rpc(FlatState::new());
+        *rpc.chain().native.0.lock().unwrap() = Some(Box::new(|| {}));
+        let api = module(rpc).unwrap();
+        // Raw JSON keeps escapes intact until they reach the batch parser.
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"sedna_sendBundles","params":[["0x7e02","0x7\u006502","0x\u007a\u007a","0\u00787e01"]]}"#;
+        let (reply, _) = api.raw_json_request(request, 1).await.unwrap();
+        let reply: Value = serde_json::from_str(reply.get()).unwrap();
+        let answers = &reply["result"];
+        assert_eq!(answers[0], json!([data(&[2; 32]), null]));
+        assert_eq!(answers[1], answers[0]);
+        assert!(answers[2][0].is_null());
+        assert!(answers[2][1]
+            .as_str()
+            .unwrap()
+            .contains("invalid bundle hex"));
+        assert_eq!(answers[3], json!([data(&[1; 32]), null]));
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
     async fn sedna_batch_rejects_bad_shape_or_excess_total_before_submission() {
         use jsonrpsee::core::server::MethodsError;
         let rpc = test_rpc(FlatState::new());

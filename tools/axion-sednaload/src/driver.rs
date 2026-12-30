@@ -4,6 +4,7 @@ use axion_sednaload::client::RoundReport;
 
 const SIGN_WINDOW: usize = 4;
 const RELOAD_HEAD: Duration = Duration::from_millis(50);
+const RELOAD_PRICE: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct Signed {
@@ -63,6 +64,25 @@ impl Pool {
         Ok(())
     }
 
+    /// Check at dispatch because a job can finish or a sender can become
+    /// eligible after the quote changed. Only ready keys have a confirmed
+    /// nonce. Leave speculative jobs alone until they become eligible.
+    fn requeue_underpriced(&mut self, senders: &[Sender], size: usize, price: u128) -> bool {
+        let underpriced = |id: usize| self.signed[id].as_ref().unwrap().price < price;
+        if !self.ready.iter().take(size).copied().any(underpriced) {
+            return false;
+        }
+        self.ready.retain(|&id| {
+            if self.signed[id].as_ref().unwrap().price >= price {
+                return true;
+            }
+            self.signed[id] = None;
+            self.waiting.push_front((id, senders[id].2));
+            false
+        });
+        true
+    }
+
     fn sent(&mut self, senders: &[Sender], receipts: &mut rpc::Receipts, hash: B256, more: bool) {
         let id = self.ready.pop_front().unwrap();
         self.signed[id] = None;
@@ -91,18 +111,19 @@ enum Reply {
     },
 }
 
+type Observations = Vec<Vec<(LaneKey, bool)>>;
+
 impl Reply {
-    /// An RPC failure stops new work. Still drain every accepted peer.
+    /// An RPC failure stops new work. Still drain every attempted hash.
     fn apply(
         self,
-        benchmark: &mut Benchmark<'_>,
-        client: &mut SednaClient,
+        totals: &mut Summary,
         receipts: &mut rpc::Receipts,
+        mut observations: Option<&mut Observations>,
     ) -> Result<(), String> {
-        let totals = &mut benchmark.summary;
         match self {
             Self::Plain(hash, result) => {
-                receipts.acknowledge(hash, result.is_ok());
+                receipts.submission_finished(hash);
                 if result.is_ok() {
                     totals.txs_submitted += 1;
                     totals.bundles_accepted += 1;
@@ -116,7 +137,7 @@ impl Reply {
                     Ok(response) => response,
                     Err(err) => {
                         for hash in groups.into_iter().flat_map(|(_, hashes)| hashes) {
-                            receipts.acknowledge(hash, false);
+                            receipts.submission_finished(hash);
                         }
                         return Err(err);
                     }
@@ -125,8 +146,8 @@ impl Reply {
                 let mut problem = None;
                 for (report, (needed, hashes)) in reports.into_iter().zip(groups) {
                     totals.record_bundles(&report);
-                    if benchmark.args.max_misses.is_some() {
-                        totals.excluded_lanes += client.observe_report(&report).len();
+                    if let Some(rounds) = &mut observations {
+                        rounds.push(report.rpc_results());
                     }
                     let accepted = report.accepted.len() >= needed;
                     if accepted {
@@ -141,7 +162,7 @@ impl Reply {
                         });
                     }
                     for hash in hashes {
-                        receipts.acknowledge(hash, accepted);
+                        receipts.submission_finished(hash);
                     }
                 }
                 problem.map_or(Ok(()), Err)
@@ -153,37 +174,45 @@ impl Reply {
 #[derive(Default)]
 struct Requests {
     pending: JoinSet<(usize, Reply)>,
-    ordered: BTreeMap<usize, Reply>,
+    ordered: BTreeMap<usize, Observations>,
     issued: usize,
     observed: usize,
 }
 
 impl Requests {
-    fn len(&self) -> usize {
-        self.pending.len() + self.ordered.len()
-    }
-
-    /// The ratchet observes replies in issue order. Otherwise there is no
-    /// ordering constraint between distinct batches.
+    /// Recycle senders and free request slots as replies arrive. Only
+    /// consecutive lane misses depend on the order in which requests began.
     fn record(
         &mut self,
         (seq, reply): (usize, Reply),
-        benchmark: &mut Benchmark<'_>,
-        client: &mut SednaClient,
+        totals: &mut Summary,
+        ratchet: Option<&mut SednaClient>,
         receipts: &mut rpc::Receipts,
     ) -> Result<(), String> {
-        if benchmark.args.max_misses.is_none() {
-            return reply.apply(benchmark, client, receipts);
-        }
-        self.ordered.insert(seq, reply);
-        let mut problem = None;
-        while let Some(response) = self.ordered.remove(&self.observed) {
+        let Some(client) = ratchet else {
+            return reply.apply(totals, receipts, None);
+        };
+        let mut rounds = Vec::new();
+        let result = reply.apply(totals, receipts, Some(&mut rounds));
+        self.observe(seq, rounds, client, totals);
+        result
+    }
+
+    fn observe(
+        &mut self,
+        seq: usize,
+        rounds: Observations,
+        client: &mut SednaClient,
+        totals: &mut Summary,
+    ) {
+        // Record even an empty response to avoid leaving a sequence gap.
+        self.ordered.insert(seq, rounds);
+        while let Some(rounds) = self.ordered.remove(&self.observed) {
             self.observed += 1;
-            if let Err(e) = response.apply(benchmark, client, receipts) {
-                problem.get_or_insert(e);
+            for round in rounds {
+                totals.excluded_lanes += client.observe_rpc_results(&round).len();
             }
         }
-        problem.map_or(Ok(()), Err)
     }
 }
 
@@ -222,6 +251,16 @@ impl Dispatch<'_> {
             }
         }
         let seq = self.requests.issued;
+        // A step can span many blocks with no outstanding transactions.
+        // Snapshot before dispatch so the next deadline excludes that gap.
+        let idle_scan = args.block_receipts && self.receipts.is_empty();
+        let refresh_expiry = args.mode == Mode::Sedna && self.refreshed.elapsed() >= RELOAD_HEAD;
+        if idle_scan || refresh_expiry {
+            let head = rpc::number(&benchmark.observer, "eth_blockNumber").await?;
+            self.receipts.advance_idle_head(head);
+            self.coding.expiry = head.saturating_add(args.expiry_window);
+            self.refreshed = Instant::now();
+        }
         let count = if args.mode == Mode::Plain {
             let raw = self.pool.signed[self.pool.ready[0]].take().unwrap().raw;
             let hash = keccak256(&raw);
@@ -236,11 +275,6 @@ impl Dispatch<'_> {
             });
             1
         } else {
-            if self.refreshed.elapsed() >= RELOAD_HEAD {
-                let head = rpc::number(&benchmark.observer, "eth_blockNumber").await?;
-                self.coding.expiry = head.saturating_add(args.expiry_window);
-                self.refreshed = Instant::now();
-            }
             let keys: Vec<_> = ids.clone().map(|id| &self.senders[id]).collect();
             let raws: Vec<_> = ids
                 .map(|id| self.pool.signed[id].as_ref().unwrap().raw.as_slice())
@@ -311,6 +345,28 @@ async fn wait(delay: Duration) {
     }
 }
 
+/// A partial batch is due at its own last slot, allowing up to 1 ms to
+/// collect nearby completions. With no ready keys, time the next missed slot.
+fn batch_deadline(
+    step: Option<RampStep>,
+    attempted: usize,
+    size: usize,
+    target: usize,
+    now: Duration,
+    ready_since: &mut Option<Duration>,
+) -> Duration {
+    let due = step.map_or(Duration::ZERO, |s| {
+        let offset = attempted + size.saturating_sub(1);
+        Duration::from_secs_f64((offset as f64 / s.target_tps).min(s.hold.as_secs_f64()))
+    });
+    if size == 0 || size == target {
+        *ready_since = None;
+        return due;
+    }
+    let first = *ready_since.get_or_insert(now);
+    due.max(first + Duration::from_millis(1))
+}
+
 impl Benchmark<'_> {
     pub(super) async fn run_step(
         &mut self,
@@ -339,13 +395,19 @@ impl Benchmark<'_> {
         // never pre-code a backlog whose expiry can lapse before dispatch.
         let prep = Instant::now();
         let price = gas_price_rpc(&self.observer).await?.max(2_000_000_000);
+        let mut price_time = Instant::now();
         let mut pool = Pool::new(senders)?;
         while pool.ready.len() < width.min(capacity.max(64)) {
             pool.fill(senders, calldata, gas_limit, price);
             pool.signed_one(senders).await?;
         }
         pool.ready.make_contiguous().sort_unstable();
-        let head = rpc::number(&self.observer, "eth_blockNumber").await?;
+        // Block scanning obtains its head immediately before first dispatch.
+        let head = if args.mode == Mode::Sedna && !args.block_receipts {
+            rpc::number(&self.observer, "eth_blockNumber").await?
+        } else {
+            0
+        };
         let mut driver = Dispatch {
             pool,
             senders,
@@ -373,7 +435,6 @@ impl Benchmark<'_> {
         let mut last_send = Duration::ZERO;
         let mut last_ack = Duration::ZERO;
         let mut nonce_wait = Duration::ZERO;
-        let mut price_time = start;
         let mut ready_since = None;
         let submitted = self.summary.txs_submitted;
         let executed = self.summary.txs_executed;
@@ -383,40 +444,27 @@ impl Benchmark<'_> {
         loop {
             let remaining = count - stats.txs_attempted;
             let feeding = remaining > 0 && problem.is_none();
-            if !feeding && driver.requests.len() == 0 && driver.receipts.is_empty() {
+            if !feeding && driver.requests.pending.is_empty() && driver.receipts.is_empty() {
                 break;
             }
             if feeding {
-                if price_time.elapsed() >= Duration::from_secs(1) && !driver.pool.waiting.is_empty()
-                {
-                    match gas_price_rpc(&self.observer).await {
-                        Ok(quote) => driver.price = quote.max(2_000_000_000),
-                        Err(err) => {
-                            problem = Some(err);
-                            continue;
-                        }
-                    }
-                    price_time = Instant::now();
-                }
                 driver
                     .pool
                     .fill(driver.senders, calldata, gas_limit, driver.price);
             }
             let target = remaining.min(capacity);
             let size = target.min(driver.pool.ready.len());
-            let room = feeding && driver.requests.len() < concurrency;
-            let due = step.map_or(Duration::ZERO, |s| {
-                let offset = (stats.txs_attempted + target).saturating_sub(1);
-                Duration::from_secs_f64((offset as f64 / s.target_tps).min(s.hold.as_secs_f64()))
-            });
+            let room = feeding && driver.requests.pending.len() < concurrency;
             let now = start.elapsed();
-            let mut delay = due.saturating_sub(now);
-            if size > 0 && size < target {
-                // Coalesce nearly simultaneous receipts, but never block a
-                // ready sender on another account's slow or missing receipt.
-                let first = *ready_since.get_or_insert(now);
-                delay = delay.max((first + Duration::from_millis(1)).saturating_sub(now));
-            }
+            let due = batch_deadline(
+                step,
+                stats.txs_attempted,
+                size,
+                target,
+                now,
+                &mut ready_since,
+            );
+            let delay = due.saturating_sub(now);
             let stalled = room && driver.pool.outstanding == width;
             if room && size == 0 && driver.pool.jobs.is_empty() && driver.receipts.is_empty() {
                 problem = Some("payload nonce overflow".into());
@@ -428,13 +476,29 @@ impl Benchmark<'_> {
                 Some(joined) = driver.requests.pending.join_next(), if !driver.requests.pending.is_empty() => {
                     let response = joined.map_err(|e| format!("submission task failed ({e})"))?;
                     last_ack = start.elapsed();
-                    driver.requests.record(response, self, client, &mut driver.receipts)
+                    let ratchet = (args.mode == Mode::Sedna && args.max_misses.is_some()).then_some(&mut *client);
+                    driver.requests.record(response, &mut self.summary, ratchet, &mut driver.receipts)
                 }
                 receipt = driver.receipts.next(), if !driver.receipts.is_empty() => {
                     driver.receive(receipt, &mut self.summary)
                 }
                 _ = wait(delay), if room && size > 0 => {
                     ready_since = None;
+                    // The dispatch timer can span a long quiet period even
+                    // with an empty signing queue. Refresh after that wait.
+                    if price_time.elapsed() >= RELOAD_PRICE {
+                        match gas_price_rpc(&self.observer).await {
+                            Ok(quote) => driver.price = quote.max(2_000_000_000),
+                            Err(err) => {
+                                problem = Some(err);
+                                continue;
+                            }
+                        }
+                        price_time = Instant::now();
+                    }
+                    if driver.pool.requeue_underpriced(driver.senders, size, driver.price) {
+                        continue;
+                    }
                     driver.send(self, client, size, remaining).await.map(|n| {
                         stats.txs_attempted += n;
                         last_send = start.elapsed();
@@ -484,5 +548,90 @@ impl Benchmark<'_> {
             self.summary.ramp_steps.push(stats);
         }
         problem.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_misses_follow_issue_order_even_when_replies_arrive_out_of_order() {
+        let lane = [1; 32];
+        let config = SednaPlanConfig {
+            max_misses: 2,
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(
+            vec![LaneEndpoint {
+                lane,
+                rpc_url: "http://127.0.0.1:9000".into(),
+            }],
+            [1; 32],
+            config,
+        )
+        .unwrap();
+        let mut requests = Requests::default();
+        let mut totals = Summary::default();
+        // Completion order starts with two misses. In issue order a
+        // successful acknowledgement separates them.
+        for (seq, accepted) in [(2, false), (0, false), (1, true)] {
+            requests.observe(seq, vec![vec![(lane, accepted)]], &mut client, &mut totals);
+            assert_eq!(totals.excluded_lanes, 0);
+        }
+        assert!(requests.ordered.is_empty());
+        requests.observe(3, vec![vec![(lane, false)]], &mut client, &mut totals);
+        assert_eq!(totals.excluded_lanes, 1);
+    }
+
+    #[test]
+    fn partial_batches_use_their_own_slots_and_a_fresh_coalescing_window() {
+        let step = Some(RampStep::parse("2000:1s").unwrap());
+        let ms = Duration::from_millis;
+        let mut since = None;
+        // After the first 64 slots, one available transaction is due at
+        // 32 ms, not at the last slot of the next full batch (63.5 ms).
+        assert_eq!(batch_deadline(step, 64, 1, 64, ms(30), &mut since), ms(32));
+        assert_eq!(batch_deadline(step, 64, 3, 64, ms(31), &mut since), ms(33));
+        assert_eq!(
+            batch_deadline(step, 64, 64, 64, ms(32), &mut since),
+            Duration::from_micros(63_500)
+        );
+        assert_eq!(since, None);
+        assert_eq!(batch_deadline(step, 128, 1, 64, ms(70), &mut since), ms(71));
+        assert_eq!(batch_deadline(step, 128, 2, 64, ms(71), &mut since), ms(71));
+        assert_eq!(batch_deadline(step, 128, 0, 64, ms(73), &mut since), ms(64));
+        assert_eq!(since, None);
+    }
+
+    #[tokio::test]
+    async fn stale_presigned_successor_is_replaced_at_the_confirmed_nonce() {
+        let account = Account::new(1, 1328, AuthChoice::Mldsa44).unwrap();
+        let mut senders = [(Arc::new(account), EdSigningKey::from_bytes(&[1; 32]), 3)];
+        let mut pool = Pool::new(&senders).unwrap();
+        let old = 2_000_000_000;
+        let new = 3_000_000_000;
+        let gas = 200_000;
+        let rpc = build_rpc_client("http://127.0.0.1:9000", Duration::from_secs(1)).unwrap();
+        let mut receipts = rpc::Receipts::new(rpc, Duration::from_secs(1), None);
+        pool.fill(&senders, &Bytes::new(), gas, old);
+        pool.signed_one(&senders).await.unwrap();
+        let hash = keccak256(&pool.signed[0].as_ref().unwrap().raw);
+        pool.sent(&senders, &mut receipts, hash, true);
+        pool.fill(&senders, &Bytes::new(), gas, old);
+        pool.signed_one(&senders).await.unwrap();
+        assert!(pool.waiting.is_empty() && pool.ready.is_empty());
+
+        pool.confirmed(&mut senders, 0);
+        assert!(pool.requeue_underpriced(&senders, 1, new));
+        assert!(pool.ready.is_empty() && pool.signed[0].is_none());
+        pool.fill(&senders, &Bytes::new(), gas, new);
+        pool.signed_one(&senders).await.unwrap();
+        assert!(!pool.requeue_underpriced(&senders, 1, new));
+        assert!(!pool.requeue_underpriced(&senders, 1, old));
+        assert_eq!(pool.ready.len(), 1);
+        let tx = axion_evm_tx::decode(&pool.signed[0].as_ref().unwrap().raw).unwrap();
+        assert_eq!(tx.nonce(), 4);
+        assert_eq!(tx.max_fee_per_gas(), new);
     }
 }

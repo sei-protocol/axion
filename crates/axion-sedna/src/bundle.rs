@@ -642,8 +642,11 @@ pub struct SendParams<'a> {
     pub expiry: u64,
     /// Legacy signed field. V5 sends zero and never debits it.
     pub fee_per_byte: u64,
-    /// Full gas limit (sum of member reservations for a microbatch). Each lane reserves its
-    /// proportional share via [`PreHeader::bundle_gas_reservation`].
+    /// A singleton's signed gas limit must fit the network transaction cap.
+    /// For a microbatch, use the checked sum of the member reservations.
+    /// Each member must reserve at least 21,000 gas and fit the transaction
+    /// cap. The sum must fit one road. Each lane reserves its proportional
+    /// share via [`PreHeader::bundle_gas_reservation`].
     pub gas_limit: u64,
     /// Declared PIVOT-K budget. Use zero to disable provisional payouts.
     /// No settlement is performed by Sedna.

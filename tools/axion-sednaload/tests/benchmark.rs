@@ -24,6 +24,8 @@ enum Case {
     Pending,
     LaggingHash,
     LaggingBlock,
+    QuietGap,
+    LaggingAck,
     WrongReceipt,
 }
 
@@ -39,6 +41,7 @@ struct Mock {
     receipts_before_send: BTreeMap<[u8; 32], usize>,
     receipts: Vec<B256>,
     block_reads: usize,
+    held_reply: Option<(TcpStream, String)>,
 }
 
 fn raw(value: &Value) -> Vec<u8> {
@@ -127,6 +130,9 @@ impl Mock {
         match req["method"].as_str().unwrap() {
             "eth_chainId" => json!(format!("{CHAIN:#x}")),
             "eth_gasPrice" => json!("0x4190ab00"),
+            "eth_blockNumber" if case == Case::QuietGap && !self.receipts.is_empty() => {
+                json!("0x80")
+            }
             "eth_blockNumber" => json!("0x10"),
             "eth_getTransactionCount" => {
                 assert_eq!(req["params"][1], "pending");
@@ -177,6 +183,17 @@ impl Mock {
                 {
                     return Value::Null;
                 }
+                // Explicit refusals have no receipt. A truncated reply can
+                // follow successful admission of every shard.
+                if case == Case::WrongId
+                    || (case == Case::RejectOnePayload
+                        && !self
+                            .transactions()
+                            .iter()
+                            .any(|tx| B256::from(tx.hash) == hash))
+                {
+                    return Value::Null;
+                }
                 self.receipts.push(hash);
                 match case {
                     Case::Pending => Value::Null,
@@ -192,6 +209,18 @@ impl Mock {
             "eth_getBlockReceipts" => {
                 self.block_reads += 1;
                 let row = |hash: B256, status: &str| json!({"blockNumber":first(), "transactionHash":format!("{hash:#x}"), "status":status});
+                if case == Case::QuietGap {
+                    let i = self.receipts.len();
+                    assert_eq!(first(), ["0x11", "0x81"][i]);
+                    let tx = self
+                        .transactions()
+                        .into_iter()
+                        .find(|tx| tx.nonce() == START_NONCE + i as u64)
+                        .unwrap();
+                    let hash = B256::from(tx.hash);
+                    self.receipts.push(hash);
+                    return json!([row(hash, "0x1")]);
+                }
                 if case == Case::LaggingBlock {
                     match first() {
                         "0x11" if self.plain.len() < 2 => return Value::Null,
@@ -260,7 +289,26 @@ impl Mock {
         let req: Value = serde_json::from_slice(&bytes).unwrap();
         let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": self.reply(&req, case)})
             .to_string();
-        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        if case == Case::LaggingAck && req["method"] == "sedna_sendBundle" {
+            let b = Bundle::decode(&raw(&req["params"][0])).unwrap();
+            let first = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+            if b.header.pre.sender == first.to_bytes()
+                && self.held_reply.is_none()
+                && self.receipts_before_send.len() < 3
+            {
+                // Withhold one response to the first sender until the second
+                // sender has used its first receipt to dispatch a successor.
+                self.held_reply = Some((stream, response));
+                return;
+            }
+            if self.receipts_before_send.len() == 3 {
+                if let Some((mut held, bytes)) = self.held_reply.take() {
+                    held.write_all(bytes.as_bytes()).unwrap();
+                }
+            }
+        }
+        let _ = stream.write_all(response.as_bytes());
     }
 }
 
@@ -301,7 +349,14 @@ fn run(args: &[&str], case: Case) -> (Mock, Value) {
         .unwrap_or_else(|_| panic!("missing summary: {output:?}"));
     assert_eq!(
         output.status.success(),
-        matches!(case, Case::Normal | Case::LaggingHash | Case::LaggingBlock),
+        matches!(
+            case,
+            Case::Normal
+                | Case::LaggingHash
+                | Case::LaggingBlock
+                | Case::QuietGap
+                | Case::LaggingAck
+        ),
         "{case:?}: {summary}"
     );
     if !args.contains(&"plain") {
@@ -399,6 +454,8 @@ fn one_refused_payload_does_not_discard_its_batch_peers() {
             "8",
             "--microbatch-size",
             "2",
+            "--receipt-timeout-ms",
+            "500",
         ],
         Case::RejectOnePayload,
     );
@@ -406,6 +463,7 @@ fn one_refused_payload_does_not_discard_its_batch_peers() {
     assert_eq!(stats["txs_attempted"], 4);
     assert_eq!(stats["txs_submitted"], 2);
     assert_eq!(stats["txs_executed"], 2);
+    assert_eq!(stats["txs_timed_out"], 2);
     assert_eq!(stats["bundles_accepted"], mock.bundles.len());
     assert!(stats["bundles_failed"].as_u64().unwrap() > 0);
     assert_eq!(stats["mempool_full"], stats["bundles_failed"]);
@@ -416,17 +474,39 @@ fn one_refused_payload_does_not_discard_its_batch_peers() {
 }
 
 #[test]
-fn malformed_batch_reply_cannot_credit_any_payload() {
-    for case in [Case::ShortReply, Case::WrongId] {
-        let (mock, stats) = run(
-            &["--seed", "1,2", "--count", "2", "--microbatch-size", "1"],
-            case,
-        );
+fn receipt_outcomes_are_independent_of_missing_or_invalid_shard_replies() {
+    for (case, blocks) in [
+        (Case::ShortReply, false),
+        (Case::ShortReply, true),
+        (Case::WrongId, false),
+    ] {
+        let mut args = vec![
+            "--seed",
+            "1,2",
+            "--count",
+            "4",
+            "--microbatch-size",
+            "1",
+            "--receipt-timeout-ms",
+            "500",
+        ];
+        if blocks {
+            args.push("--block-receipts");
+        }
+        let (mock, stats) = run(&args, case);
         assert!(mock.batch_sizes.contains(&2));
+        // No retries or sender reuse after the submission failure.
+        assert_eq!(stats["txs_attempted"], 2);
         assert_eq!(stats["txs_submitted"], 0);
-        assert_eq!(stats["txs_executed"], 0);
+        let executed = if case == Case::ShortReply { 2 } else { 0 };
+        assert_eq!(stats["txs_executed"], executed);
+        assert_eq!(stats["txs_timed_out"], 2 - executed);
         assert_eq!(stats["bundles_failed"], stats["bundles_sent"]);
-        assert!(mock.receipts.is_empty());
+        assert!(stats["stop_reason"]
+            .as_str()
+            .unwrap()
+            .contains("below Sedna submission threshold"));
+        mock.assert_receipts(&mock.transactions());
     }
 }
 
@@ -595,4 +675,51 @@ fn block_receipts_match_member_hashes_across_missing_and_unrelated_blocks() {
         assert_eq!(stats["txs_executed"], 2 - reverted);
         mock.assert_receipts(&mock.transactions());
     }
+}
+
+#[test]
+fn idle_block_cursor_restarts_before_the_next_dispatch() {
+    for mode in ["plain", "sedna"] {
+        let (mock, stats) = run(
+            &[
+                "--mode",
+                mode,
+                "--seed",
+                "1",
+                "--count",
+                "2",
+                "--block-receipts",
+            ],
+            Case::QuietGap,
+        );
+        assert_eq!(mock.block_reads, 2);
+        assert_eq!(stats["txs_executed"], 2);
+        mock.assert_receipts(&mock.transactions());
+    }
+}
+
+#[test]
+fn a_slow_lane_reply_does_not_hold_other_senders_or_request_slots() {
+    let (mock, stats) = run(
+        &[
+            "--seed",
+            "1,2",
+            "--count",
+            "3",
+            "--microbatch-size",
+            "1",
+            "--shard-batch-size",
+            "1",
+            "--max-misses",
+            "2",
+            "--sedna-in-flight",
+            "2",
+        ],
+        Case::LaggingAck,
+    );
+    assert_eq!(stats["txs_submitted"], 3);
+    assert_eq!(stats["txs_executed"], 3);
+    assert_eq!(stats["bundles_failed"], 0);
+    assert!(mock.held_reply.is_none());
+    mock.assert_receipts(&mock.transactions());
 }

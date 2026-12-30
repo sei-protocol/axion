@@ -368,9 +368,10 @@ impl Chain {
 
     #[cfg(feature = "sedna")]
     fn sedna_fee(&self, bundle: &axion_sedna::Bundle) -> Result<u128, String> {
-        let scheduled = axion_giga::block::scheduled_base_fees(self.state.view())
-            .map_err(|e| format!("Sedna fee schedule unavailable: {e:?}"))?;
-        let base_fee = axion_giga::block::admission_base_fee(&scheduled).saturating_to::<u128>();
+        // Published during RPC setup, state replacement and each applied
+        // road under the chain write lock. Read again after verification.
+        // On a failed cursor read the maximum fee refuses every wire bid.
+        let base_fee = self.published.base_fee().saturating_to::<u128>();
         bundle
             .fee(base_fee)
             .ok_or_else(|| "Sedna bid is below the resource fee floor".into())

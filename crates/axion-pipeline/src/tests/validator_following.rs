@@ -59,6 +59,15 @@ fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
     assert_eq!(error, "Sedna gas reservation exceeds transaction limit");
     assert_eq!(node.mempool_counts(), (0, 0));
     rpc.chain_mut().network.gas_limit = 96_000;
+    if fits {
+        let fee = rpc.chain().published.base_fee();
+        rpc.chain().published.set_base_fee(U256::MAX);
+        assert!(Chain::submit_sedna(&rpc, raw.clone())
+            .unwrap_err()
+            .contains("fee floor"));
+        assert_eq!(node.mempool_counts(), (0, 0));
+        rpc.chain().published.set_base_fee(fee);
+    }
     let result = Chain::submit_sedna(&rpc, raw);
     if fits {
         assert_eq!(result, Ok(id));

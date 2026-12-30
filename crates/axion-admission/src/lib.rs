@@ -443,7 +443,9 @@ impl Published {
             .unwrap_or_else(PoisonError::into_inner) = base_fee;
     }
 
-    fn base_fee(&self) -> U256 {
+    /// Highest scheduled fee used for admission. A failed reset publishes
+    /// U256::MAX until the next successful state publication.
+    pub fn base_fee(&self) -> U256 {
         *self.base_fee.read().unwrap_or_else(PoisonError::into_inner)
     }
 

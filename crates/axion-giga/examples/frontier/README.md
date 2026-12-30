@@ -1055,3 +1055,46 @@ Across the four passes the engine accounted for 26.0% of mode 51's
 elapsed time, decoding for 24.4%, the rest of planning for 26.7% and
 commit for 22.9%. Improving the engine alone has a smaller effect on
 total time now. The separate raw check matched all 56,000 outcomes.
+
+| Single-selector markets | Reference | Candidate | Median engine | Median wall | Wall range | Wall wins |
+|---|---|---|---:|---:|---:|---:|
+| 2 | Mean stock | 52 | 1.556 | 1.036 | 0.863 to 1.203 | 3/4 |
+| 4 | Mean stock | 52 | 1.877 | 1.326 | 1.219 to 1.551 | 4/4 |
+| 8 | Mean stock | 52 | 2.143 | 1.281 | 1.077 to 1.492 | 4/4 |
+| All | Mean stock | 51 | 1.634 | 1.217 | 1.096 to 1.394 | 4/4 |
+| All | Mean stock | 52 | 1.806 | 1.227 | 1.115 to 1.265 | 4/4 |
+| All | 51 | 52 | 1.126 | 1.017 | 0.800 to 1.136 | 2/4 |
+| All | Stock 1 | Stock 17 | 0.888 | 0.909 | 0.885 to 0.941 | 0/4 |
+
+Mode 52 certified all 480 timed batches with no prefix, retries or
+discarded calls. Its separate raw check matched 60,000 outcomes.
+The two stock instances ran identical code. Their wall-time ratio
+of 0.909 is a warning against interpreting small differences. The
+single-selector extension shows no convincing incremental wall-time
+gain over mode 51. Even on eight markets the 1.335 median engine
+ratio against mode 51 gave only 1.065 on wall time, with two wins.
+Mode 51 is the better candidate for a controlled replication. A
+live workload would also need to measure the cost of unsuccessful
+private attempts, which these six signed schedules did not exercise.
+
+### Further differential checks
+
+With the original token and transfer fixtures from `reproduce.py`,
+the following checks take the total to 301,152 raw outcome comparisons,
+including both checks in `private.sh`. All matched sequential execution.
+There were also 2,752,000 transaction executions in the three timed
+comparisons, counting repeated passes and arms. Committed results
+matched throughout. The token and synthetic runs below are correctness
+checks only. Both modes repaired 3,048 of 3,072 calls on each of
+Nonlinear, Quartic and Pair without a retry. The private path was
+inactive on those three workloads.
+
+```sh
+export PAIRED=1 CHECK_OUTPUT=1
+bin=target/release/examples/frontier
+out=target/private-results
+"$bin" nonlinear,quartic,pair,c-tail-32-8-1234,c-switch-64-8-5491,c-blend-64-8-5491,c-depth-64-8-5491,c-decoy-64-8-5491 3072 256 8 1 51,52 > "$out/other-raw.csv"
+"$bin" "$LOADS/flow-holdout,$LOADS/flow-zipf,$LOADS/flow-tail" 20000 500 8 1 52 > "$out/mixed-raw-52.csv"
+"$bin" "$LOADS/erc20-disjoint,$LOADS/erc20-shared,$LOADS/erc20-transfer,$LOADS/transfer" 20000 500 8 1 52 > "$out/controls-raw.csv"
+unset CHECK_OUTPUT
+```

@@ -56,7 +56,7 @@ def main(root):
     for name, profiles, arms, comparisons in [
         ("first", MIXED, (1, 45, 49, 50), [((1,), 50), ((45,), 49), ((45,), 50)]),
         ("lean", MIXED, (1, 45, 50, 51), [((1,), 51), ((45,), 51), ((50,), 51)]),
-        ("markets", MARKETS, (1, 51, 52, 17), [((1,), 17), ((1, 17), 52), ((51,), 52)]),
+        ("markets", MARKETS, (1, 51, 52, 17), [((1,), 17), ((1, 17), 51), ((1, 17), 52), ((51,), 52)]),
     ]:
         rows = audit(root, name, profiles, arms, 4)
         for label in [*profiles, "all"]:

@@ -665,6 +665,15 @@ impl Memory<'_> {
     /// Call restore_suffix after joining workers before replacing any of
     /// these versions with record(). No estimate() calls are permitted.
     pub(crate) fn install_first(&self, tx: usize, writes: Vec<(Location, Entry)>) {
+        self.install::<false>(tx, writes);
+    }
+
+    /// Same first-write contract. Most fresh keys have a single version.
+    pub(crate) fn install_compact(&self, tx: usize, writes: Vec<(Location, Entry)>) {
+        self.install::<true>(tx, writes);
+    }
+
+    fn install<const COMPACT: bool>(&self, tx: usize, writes: Vec<(Location, Entry)>) {
         for (location, entry) in writes {
             match (&location, &entry) {
                 (Location::Account(a), Entry::Credit(amount)) if *a == self.coinbase => {
@@ -677,12 +686,23 @@ impl Memory<'_> {
                 }
                 _ => {}
             }
-            self.shard(&location)
+            let mut shard = self
+                .shard(&location)
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(location)
-                .or_default()
-                .insert(tx, entry);
+                .unwrap_or_else(|e| e.into_inner());
+            if COMPACT {
+                let versions = shard
+                    .entry(location)
+                    .or_insert_with(|| Versions(Vec::with_capacity(1)));
+                if versions.0.last().is_none_or(|(writer, _)| *writer < tx) {
+                    versions.0.push((tx, entry));
+                } else {
+                    // Another lane can own an alias and finish out of order.
+                    versions.insert(tx, entry);
+                }
+            } else {
+                shard.entry(location).or_default().insert(tx, entry);
+            }
         }
     }
 

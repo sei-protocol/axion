@@ -155,6 +155,7 @@ impl Accounts {
 pub(super) struct Options {
     pub workers: usize,
     pub mode: usize,
+    pub compact: bool,
     pub remaining: u64,
     pub first_window: bool,
 }
@@ -191,6 +192,7 @@ pub(super) fn execute(
     let Options {
         workers,
         mode,
+        compact,
         remaining,
         first_window,
     } = options;
@@ -226,7 +228,11 @@ pub(super) fn execute(
                         mark.add(location);
                     }
                 }
-                block.memory.install_first(i, writes);
+                if compact {
+                    block.memory.install_compact(i, writes);
+                } else {
+                    block.memory.install_first(i, writes);
+                }
                 *slot = Some(Trial::Installed(run));
             }
         });
@@ -267,7 +273,22 @@ pub(super) fn execute(
                 let Trial::Installed(run) = trial.as_ref()? else {
                     return None;
                 };
-                if summary.independent(&marks[homes[j]], block, tx, &run.reads) {
+                let own = &marks[homes[j]];
+                if compact {
+                    // A filter hit says nothing about the other reads. Check
+                    // each ambiguous location against the final version map.
+                    let mut local = true;
+                    for read in &run.reads {
+                        let one = std::slice::from_ref(read);
+                        if !summary.independent(own, block, tx, one) {
+                            local = false;
+                            if !matches!(block.memory.validate(tx, one), Ok(None)) {
+                                return None;
+                            }
+                        }
+                    }
+                    skipped += usize::from(local);
+                } else if summary.independent(own, block, tx, &run.reads) {
                     skipped += 1;
                 } else if !matches!(block.memory.validate(tx, &run.reads), Ok(None)) {
                     return None;

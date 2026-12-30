@@ -31,6 +31,8 @@ mod components;
 mod inference;
 #[path = "lanes.rs"]
 mod lanes;
+#[path = "private.rs"]
+mod private;
 enum Trial {
     Staged(Run, Vec<(Location, Entry)>),
     Installed(Run),
@@ -92,7 +94,7 @@ pub struct RepairStats {
     pub restores: usize,
     pub certified: usize,
     pub detached: usize,
-    /// 1 for the STM bypass, 26 or 32 for lanes, 0 for other actions.
+    /// 1 for the STM bypass, 26, 29 or 32 for lanes, 50 for private storage, 0 for other actions.
     pub route: usize,
     /// Largest retained label, measured before scheduling the suffix.
     pub largest: usize,
@@ -114,6 +116,8 @@ pub struct RepairStats {
     pub address_fit: usize,
     /// An opening-key witness contradicted a sparse prediction.
     pub veto: usize,
+    /// Calls run on a private overlay discarded before ordinary publication.
+    pub discarded: usize,
 }
 
 // Shared by the selector and the window builder. No execution timers, code
@@ -197,8 +201,11 @@ impl ExactRepair {
     /// 45 keeps small repeated labels together on supported projections.
     /// 46 also tries direct publication on short mixed-selector roads.
     /// 47 checks a cached mixed-selector plan after execution on path 26.
+    /// 48 installs once and defers the withdrawal index on mixed batches.
+    /// 49 also detaches senders and checks only ambiguous reads individually.
+    /// 50 merges worker-private storage only after proving disjointness.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=47));
+        assert!(matches!(mode, 2..=16 | 18..=50));
         Self {
             config,
             mode,
@@ -214,7 +221,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=47) || !self.config.parallel(txs) {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=50) || !self.config.parallel(txs) {
             let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
@@ -227,7 +234,7 @@ impl ExactRepair {
             } else {
                 self.config.interpreter
             };
-            if matches!(self.mode, 26 | 29..=47) {
+            if matches!(self.mode, 26 | 29..=50) {
                 if let Some(mut screen) = inference::Prefix::new(txs, state, natives, self.mode) {
                     let dispatch =
                         screen.dispatch(&self.projections, txs, self.config.workers.get(), state);
@@ -569,13 +576,15 @@ impl ExactRepair {
                 let changes = block.memory.changes().map_err(Stop::Fatal)?;
                 return Ok((EngineOutput { outcomes, changes }, stats));
             } else if path >= 33 {
-                path = if path == 46
-                    && inferred.chains > 0
-                    && prefix.is_some_and(inference::Prefix::mixed)
-                {
-                    32
+                let ordinary = choose_path(block.txs.len(), skip, stats.largest);
+                path = if inferred.chains > 0 && prefix.is_some_and(inference::Prefix::mixed) {
+                    match self.mode {
+                        46 | 49 => 32,
+                        48 if ordinary == 26 => 29,
+                        _ => ordinary,
+                    }
                 } else {
-                    choose_path(block.txs.len(), skip, stats.largest)
+                    ordinary
                 };
             }
             stats.route = path;
@@ -606,6 +615,33 @@ impl ExactRepair {
                     tx.gas_limit() <= remaining && senders.insert(tx.sender) && window.len() > 1
                 })
                 .collect();
+            // A private attempt covers the full suffix of a clean prefix.
+            // No gas refusal, repeated sender or interrupted batch can be
+            // pending here. All calls still have to pass the ordered gas check.
+            if self.mode == 50
+                && start == skip
+                && start + window.len() == block.txs.len()
+                && window.len() >= 64
+                && !eligible.contains(&false)
+                && matches!(block.interpreter, Interpreter::Revm)
+                && prefix.is_some_and(inference::Prefix::mixed)
+            {
+                if let Some(plan) = plan.filter(|p| p.chains > 0) {
+                    if let Some(changes) = private::attempt(
+                        block,
+                        plan,
+                        workers,
+                        remaining,
+                        &mut outcomes,
+                        &mut stats.discarded,
+                    )? {
+                        stats.route = 50;
+                        stats.verified = window.len();
+                        stats.accepted = window.len();
+                        return Ok((EngineOutput { outcomes, changes }, stats));
+                    }
+                }
+            }
             let mut trials: Vec<Option<Trial>> = (0..window.len()).map(|_| None).collect();
             let mut proof = None;
             if let Some(plan) = plan {
@@ -619,6 +655,7 @@ impl ExactRepair {
                         lanes::Options {
                             workers,
                             mode: path,
+                            compact: self.mode == 49,
                             remaining,
                             first_window: start == skip,
                         },

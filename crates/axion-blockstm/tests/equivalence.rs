@@ -737,7 +737,7 @@ fn predicted_handoffs_respect_real_sender_chains_and_refusals() {
                 gas_limit == 8_000_000
             );
             for vm in INTERPRETERS {
-                for mode in [38, 39, 40, 41, 42, 43, 44, 45, 46, 47] {
+                for mode in [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50] {
                     let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
                     let (out, st) = strategy
                         .execute_with_stats(&env, &txs, &state, &NoNatives)
@@ -765,7 +765,7 @@ fn a_wrong_handoff_can_never_substitute_for_validation() {
     env.gas_limit = 30_000_000;
     let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
     for vm in INTERPRETERS {
-        for mode in [38, 39, 40, 41, 42, 43, 44, 45, 46, 47] {
+        for mode in [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50] {
             let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
             for step in 0..3 {
                 let (out, st) = strategy
@@ -884,7 +884,7 @@ fn a_cold_sparse_guess_can_be_challenged_before_stm() {
         env.gas_limit = 30_000_000;
         let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
         for vm in INTERPRETERS {
-            for mode in [43, 44, 45, 46, 47] {
+            for mode in [43, 44, 45, 46, 47, 48, 49, 50] {
                 let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
                 let (out, st) = strategy
                     .execute_with_stats(&env, &txs, &state, &NoNatives)
@@ -1010,7 +1010,7 @@ fn short_chains_survive_publication_and_refusals() {
             ]
         });
         for vm in INTERPRETERS {
-            for mode in [44, 45, 46, 47] {
+            for mode in [44, 45, 46, 47, 48, 49, 50] {
                 let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
                 for gas_limit in [30_000_000, 8_000_000, 30_000_000] {
                     let env = Env { gas_limit, ..env };
@@ -1025,6 +1025,9 @@ fn short_chains_survive_publication_and_refusals() {
                         assert_eq!((st.chains, st.linked), (28, 128));
                         if !repeat && gas_limit == 30_000_000 {
                             assert_eq!((st.retried, st.ordered + st.verified), (0, 128));
+                            if mode == 50 && vm == Interpreter::Revm {
+                                assert_eq!((st.route, st.discarded), (50, 0));
+                            }
                         }
                     }
                 }
@@ -1131,8 +1134,10 @@ fn adaptive_models_survive_switches_and_repeated_senders() {
     let engines = INTERPRETERS
         .into_iter()
         .flat_map(|vm| {
-            [33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]
-                .map(|mode| axion_blockstm::ExactRepair::with_mode(engine(vm), mode))
+            [
+                33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+            ]
+            .map(|mode| axion_blockstm::ExactRepair::with_mode(engine(vm), mode))
         })
         .collect::<Vec<_>>();
     let mut rng = Rng(0x6125);
@@ -2038,4 +2043,69 @@ fn evm2_matches_sequential_refusals_and_halts() {
         ),
         "{priority:?}"
     );
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn private_slots_merge_reads_and_reject_cross_lane_reads() {
+    // All workers first read slot[arg1], then increment and return
+    // slot[arg0]. A late alias only affects the reader, never its writes.
+    let code = hex!("60243554506004358054600101805f52905560205ff3");
+    for alias in [false, true] {
+        let (state, txs, env) = keyed_selectors(&code, false, true, |i| {
+            let other = if alias && i > 80 { 1 + (i + 1) % 4 } else { 77 };
+            [1 + i % 4, other]
+        });
+        let env = Env {
+            gas_limit: 30_000_000,
+            ..env
+        };
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        for mode in [48, 49, 50] {
+            let strategy = axion_blockstm::ExactRepair::with_mode(engine(Interpreter::Revm), mode);
+            let (out, stats) = strategy
+                .execute_with_stats(&env, &txs, &state, &NoNatives)
+                .unwrap();
+            assert_same_effects(&state, &out, &oracle, "private read", "replay");
+            if mode == 50 {
+                assert_eq!(stats.discarded > 0, alias);
+                assert_eq!(stats.route == 50, !alias);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn private_slots_discard_before_fee_publication_on_refusal_or_miner_read() {
+    for miner in [false, true] {
+        // A late transaction exceeds remaining gas. Alternatively add a
+        // COINBASE BALANCE read to an otherwise eligible increment.
+        let code = if miner {
+            hex!("4131506004358054600101805f52905560205ff3").to_vec()
+        } else {
+            hex!("6004358054600101805f52905560205ff3").to_vec()
+        };
+        let (state, txs, mut env) = keyed_selectors(&code, false, true, |i| [1 + i % 4, 9]);
+        if miner {
+            env.gas_limit = 30_000_000;
+        } else {
+            env.gas_limit = 8_450_000;
+        }
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        let strategy = axion_blockstm::ExactRepair::with_mode(engine(Interpreter::Revm), 50);
+        let (out, stats) = strategy
+            .execute_with_stats(&env, &txs, &state, &NoNatives)
+            .unwrap();
+        assert_same_effects(&state, &out, &oracle, "private abort", "replay");
+        assert_ne!(stats.route, 50);
+        if miner {
+            assert!(stats.discarded > 0);
+        } else {
+            assert!(matches!(
+                out.outcomes[44],
+                Outcome::Rejected(Refusal::GasLimitReached)
+            ));
+        }
+    }
 }

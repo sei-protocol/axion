@@ -19,6 +19,12 @@ impl PreState for Base {
 
 #[test]
 fn restored_writes_match_ordinary_publication_at_every_prefix() {
+    for compact in [false, true] {
+        check_install(compact);
+    }
+}
+
+fn check_install(compact: bool) {
     let a = Address::repeat_byte(0x11);
     let miner = Address::repeat_byte(0x22);
     let fast = Memory::new(&Base, 5, miner);
@@ -73,7 +79,11 @@ fn restored_writes_match_ordinary_publication_at_every_prefix() {
     };
     // Install later versions first, as when independent workers finish out of order.
     for tx in [4, 2, 0, 3, 1] {
-        fast.install_first(tx, writes(tx));
+        if compact {
+            fast.install_compact(tx, writes(tx));
+        } else {
+            fast.install_first(tx, writes(tx));
+        }
         reference.record(tx, writes(tx));
     }
     check();

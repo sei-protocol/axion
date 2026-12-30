@@ -412,7 +412,12 @@ impl<'a> Block<'a> {
 
     /// A revm worker.
     fn evm(&self) -> WorkerEvm<'_> {
+        self.evm_with_slots(())
+    }
+
+    fn evm_with_slots<S: SlotView>(&self, slots: S) -> WorkerEvm<'_, S> {
         let db = MemoryDb {
+            slots,
             memory: &self.memory,
             env: self.env,
             tx: 0,
@@ -474,9 +479,9 @@ impl<'a> Block<'a> {
         })
     }
 
-    fn execute(
+    fn execute<S: SlotView>(
         &self,
-        evm: &mut WorkerEvm<'_>,
+        evm: &mut WorkerEvm<'_, S>,
         tx: usize,
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
         let decoded = &self.txs[tx];
@@ -779,10 +784,35 @@ impl std::error::Error for MemoryError {}
 
 impl revm::database_interface::DBErrorMarker for MemoryError {}
 
-type WorkerEvm<'a> = axion_engine::NativeEvm<'a, MemoryDb<'a>>;
+type WorkerEvm<'a, S = ()> = axion_engine::NativeEvm<'a, MemoryDb<'a, S>>;
+
+/// The normal worker always uses shared multi-version storage. A private
+/// worker can substitute its own slot view without changing VM semantics.
+trait SlotView {
+    fn load(
+        &mut self,
+        memory: &Memory<'_>,
+        tx: usize,
+        address: Address,
+        slot: U256,
+    ) -> Result<(U256, bool), MemoryError>;
+}
+
+impl SlotView for () {
+    fn load(
+        &mut self,
+        memory: &Memory<'_>,
+        tx: usize,
+        address: Address,
+        slot: U256,
+    ) -> Result<(U256, bool), MemoryError> {
+        memory.storage(address, slot, tx)
+    }
+}
 
 /// The view of one transaction: memory below its index, plus its reads.
-struct MemoryDb<'a> {
+struct MemoryDb<'a, S> {
+    slots: S,
     memory: &'a Memory<'a>,
     env: &'a Env,
     tx: usize,
@@ -791,7 +821,7 @@ struct MemoryDb<'a> {
     codes: Codes,
 }
 
-impl Database for MemoryDb<'_> {
+impl<S: SlotView> Database for MemoryDb<'_, S> {
     type Error = MemoryError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
@@ -824,7 +854,7 @@ impl Database for MemoryDb<'_> {
         address: Address,
         index: StorageKey,
     ) -> Result<StorageValue, MemoryError> {
-        let (value, from_pre) = self.memory.storage(address, index, self.tx)?;
+        let (value, from_pre) = self.slots.load(self.memory, self.tx, address, index)?;
         self.reads.push(Read::Slot {
             address,
             slot: index,

@@ -14,11 +14,19 @@ struct Cell {
 }
 
 struct Slots {
+    lean: bool,
+    empty_prefix: bool,
     target: Address,
     cells: HashMap<U256, Cell, Fx>,
 }
 
 impl SlotView for Slots {
+    fn tracks(&self, address: Address) -> bool {
+        // Every load inserts a cell, including reverted and read-only
+        // accesses. Other contracts must remain in the rejection check.
+        self.lean && address == self.target
+    }
+
     fn load(
         &mut self,
         memory: &Memory<'_>,
@@ -33,7 +41,17 @@ impl SlotView for Slots {
         let cell = match self.cells.entry(slot) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let (value, from_pre) = memory.storage(address, slot, tx)?;
+                let (value, from_pre) = if self.empty_prefix {
+                    // Only the lane owns suffix writes until certification.
+                    (
+                        memory
+                            .pre_storage(address, slot)
+                            .map_err(MemoryError::State)?,
+                        true,
+                    )
+                } else {
+                    memory.storage(address, slot, tx)?
+                };
                 e.insert(Cell {
                     value,
                     written: false,
@@ -60,13 +78,20 @@ impl Lane {
         block: &Block<'_>,
         target: Address,
         queue: Vec<(usize, &mut Option<Outcome>)>,
+        lean: bool,
+        empty_prefix: bool,
     ) -> Option<()> {
         if queue.is_empty() {
             return Some(());
         }
         let mut evm = block.evm_with_slots(Slots {
             target,
-            cells: HashMap::with_capacity_and_hasher(queue.len(), Fx::default()),
+            lean,
+            empty_prefix,
+            cells: HashMap::with_capacity_and_hasher(
+                if lean { queue.len() * 8 } else { queue.len() },
+                Fx::default(),
+            ),
         });
         self.accounts.reserve(queue.len());
         for (i, outcome) in queue {
@@ -87,7 +112,12 @@ impl Lane {
             {
                 return None;
             }
-            let slots = &mut evm.ctx.journaled_state.db_mut().slots.cells;
+            let db = evm.ctx.journaled_state.db_mut();
+            if lean {
+                // execute clears this buffer before its next use.
+                db.reads = run.reads;
+            }
+            let slots = &mut db.slots.cells;
             for (key, entry) in writes {
                 match (key, entry) {
                     (Location::Account(a), Entry::Account(Some(info))) if a == from => {
@@ -141,6 +171,7 @@ pub(super) fn attempt(
     mut gas: u64,
     outcomes: &mut Vec<Outcome>,
     discarded: &mut usize,
+    lean: bool,
 ) -> Result<Option<BTreeMap<Address, AccountChange>>, Stop> {
     let start = outcomes.len();
     let n = block.txs.len() - start;
@@ -161,7 +192,7 @@ pub(super) fn attempt(
     let ok: Option<()> = lanes
         .par_iter_mut()
         .zip(queues)
-        .try_for_each(|(lane, queue)| lane.run(block, target, queue));
+        .try_for_each(|(lane, queue)| lane.run(block, target, queue, lean, lean && start == 0));
     *discarded = lanes.iter().map(|lane| lane.attempted).sum();
     if ok.is_none() {
         return Ok(None);

@@ -363,9 +363,13 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
         let fallback = METRICS.roads[1].load(Relaxed);
         let start = Instant::now();
         let decoded = decode(&network, block);
+        let decode_ns = start.elapsed().as_nanos();
         let planned = plan(&probe, &state, &network, &tip, decoded).expect("plan");
+        let planned_ns = start.elapsed().as_nanos();
         let out = commit(&mut state, &network, &tip, planned).expect("commit");
         let wall = start.elapsed().as_nanos();
+        let plan_ns = planned_ns - decode_ns;
+        let commit_ns = wall - planned_ns;
         tip = out.tip;
         let reruns = METRICS.reruns.load(Relaxed) - before;
         let falls = METRICS.roads[1].load(Relaxed) - fallback;
@@ -434,7 +438,7 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
             print!(",{v}")
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{decode_ns},{plan_ns},{commit_ns}",
             st.context,
             st.hint,
             st.mbits,
@@ -493,7 +497,7 @@ fn main() {
         pool.install(scan::bench);
         return;
     }
-    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns,chains,linked,staged,diagnostics,verified,projection,samples,refit,disagreement,collision_mbits,prefix_ns,restores,certified,detached,route,largest,sparse,basis,pairs,joined,parked,peak,priority,address_fit,veto,discarded");
+    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns,chains,linked,staged,diagnostics,verified,projection,samples,refit,disagreement,collision_mbits,prefix_ns,restores,certified,detached,route,largest,sparse,basis,pairs,joined,parked,peak,priority,address_fit,veto,discarded,decode_ns,plan_ns,commit_ns");
     for name in args[1].split(',') {
         pool.install(|| {
             let f = if std::path::Path::new(name).is_dir() {

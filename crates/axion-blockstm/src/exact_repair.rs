@@ -94,7 +94,7 @@ pub struct RepairStats {
     pub restores: usize,
     pub certified: usize,
     pub detached: usize,
-    /// 1 for the STM bypass, 26, 29 or 32 for lanes, 50 for private storage, 0 for other actions.
+    /// 1 for the STM bypass, 26, 29 or 32 for lanes, 50 or 51 for private storage, 0 for other actions.
     pub route: usize,
     /// Largest retained label, measured before scheduling the suffix.
     pub largest: usize,
@@ -204,8 +204,10 @@ impl ExactRepair {
     /// 48 installs once and defers the withdrawal index on mixed batches.
     /// 49 also detaches senders and checks only ambiguous reads individually.
     /// 50 merges worker-private storage only after proving disjointness.
+    /// 51 uses the private map as the read set and tries cached partitions
+    /// without an ordered prefix. Failed certificates evict cached guesses.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=50));
+        assert!(matches!(mode, 2..=16 | 18..=51));
         Self {
             config,
             mode,
@@ -221,7 +223,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=50) || !self.config.parallel(txs) {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=51) || !self.config.parallel(txs) {
             let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
@@ -234,7 +236,7 @@ impl ExactRepair {
             } else {
                 self.config.interpreter
             };
-            if matches!(self.mode, 26 | 29..=50) {
+            if matches!(self.mode, 26 | 29..=51) {
                 if let Some(mut screen) = inference::Prefix::new(txs, state, natives, self.mode) {
                     let dispatch =
                         screen.dispatch(&self.projections, txs, self.config.workers.get(), state);
@@ -307,7 +309,10 @@ impl ExactRepair {
                             .unwrap_or_else(|e| e.into_inner())
                             .forget(screen.key());
                     } else if st.retried > txs.len() / 8
-                        || (self.mode == 47 && st.miss != 0 && st.address_fit == 0 && st.refit == 0)
+                        || (matches!(self.mode, 47 | 51)
+                            && st.miss != 0
+                            && st.address_fit == 0
+                            && st.refit == 0)
                     {
                         self.projections
                             .lock()
@@ -618,7 +623,7 @@ impl ExactRepair {
             // A private attempt covers the full suffix of a clean prefix.
             // No gas refusal, repeated sender or interrupted batch can be
             // pending here. All calls still have to pass the ordered gas check.
-            if self.mode == 50
+            if matches!(self.mode, 50 | 51)
                 && start == skip
                 && start + window.len() == block.txs.len()
                 && window.len() >= 64
@@ -634,13 +639,19 @@ impl ExactRepair {
                         remaining,
                         &mut outcomes,
                         &mut stats.discarded,
+                        self.mode == 51,
                     )? {
-                        stats.route = 50;
+                        stats.route = self.mode;
                         stats.verified = window.len();
                         stats.accepted = window.len();
                         return Ok((EngineOutput { outcomes, changes }, stats));
                     }
                 }
+            }
+            // A cached private plan that could not be certified must not
+            // skip training again, even if ordinary validation succeeds.
+            if self.mode == 51 && start == 0 && prefix.is_some_and(inference::Prefix::mixed) {
+                stats.miss = 1;
             }
             let mut trials: Vec<Option<Trial>> = (0..window.len()).map(|_| None).collect();
             let mut proof = None;

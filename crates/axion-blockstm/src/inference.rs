@@ -1014,7 +1014,10 @@ impl<const K: usize> Screen<K> {
         // A mixed-selector batch cannot use the address probe. Move
         // the cached check off the serial path for supported partitions,
         // keeping the visit limit. Concentrated partitions retain path 32.
-        if self.mode == 47 && K == N && self.fields.iter().any(|f| f.0[4] != self.fields[0].0[4]) {
+        if (self.mode == 47 || (self.mode == 51 && matches!(block.interpreter, Interpreter::Revm)))
+            && K == N
+            && self.fields.iter().any(|f| f.0[4] != self.fields[0].0[4])
+        {
             if let Some(mask) = prior {
                 let n = block.txs.len();
                 if let Some(plan) = labels(mask, block.txs, true).filter(|p| p.largest < n - n / 8)
@@ -1096,7 +1099,7 @@ impl<const K: usize> Screen<K> {
             // calls with unseen labels. At expiry, require a full observed
             // prefix and exact agreement before trying the old partition
             // on this suffix. Never renew a rule on a constant sample.
-            if self.mode == 47 && K == N && clique {
+            if matches!(self.mode, 47 | 51) && K == N && clique {
                 let expired = lock().expired(self.key);
                 if let Some(mask) = expired.filter(|&m| predict(&self.fields, m) == actual) {
                     split = labels(mask, block.txs, true).map(|p| (mask, p));

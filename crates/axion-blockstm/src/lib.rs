@@ -789,6 +789,12 @@ type WorkerEvm<'a, S = ()> = axion_engine::NativeEvm<'a, MemoryDb<'a, S>>;
 /// The normal worker always uses shared multi-version storage. A private
 /// worker can substitute its own slot view without changing VM semantics.
 trait SlotView {
+    // The usual worker must log every slot. A private implementation
+    // may already have an exact record of a read in its ownership map.
+    fn tracks(&self, _address: Address) -> bool {
+        false
+    }
+
     fn load(
         &mut self,
         memory: &Memory<'_>,
@@ -855,12 +861,14 @@ impl<S: SlotView> Database for MemoryDb<'_, S> {
         index: StorageKey,
     ) -> Result<StorageValue, MemoryError> {
         let (value, from_pre) = self.slots.load(self.memory, self.tx, address, index)?;
-        self.reads.push(Read::Slot {
-            address,
-            slot: index,
-            value,
-            from_pre,
-        });
+        if !self.slots.tracks(address) {
+            self.reads.push(Read::Slot {
+                address,
+                slot: index,
+                value,
+                from_pre,
+            });
+        }
         Ok(value)
     }
 

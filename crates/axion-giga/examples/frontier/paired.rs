@@ -32,9 +32,13 @@ impl Lane {
         let fallback = METRICS.roads[1].load(Relaxed);
         let start = Instant::now();
         let decoded = decode(network, block);
+        let decode_ns = start.elapsed().as_nanos();
         let planned = plan(&self.probe, &self.state, network, &self.tip, decoded).expect("plan");
+        let planned_ns = start.elapsed().as_nanos();
         let out = commit(&mut self.state, network, &self.tip, planned).expect("commit");
         let wall = start.elapsed().as_nanos();
+        let plan_ns = planned_ns - decode_ns;
+        let commit_ns = wall - planned_ns;
         self.tip = out.tip;
         let reruns = METRICS.reruns.load(Relaxed).wrapping_sub(before);
         let falls = METRICS.roads[1].load(Relaxed).wrapping_sub(fallback);
@@ -43,6 +47,9 @@ impl Lane {
             out,
             Sample {
                 wall,
+                decode_ns,
+                plan_ns,
+                commit_ns,
                 engine,
                 reruns,
                 falls,
@@ -54,6 +61,9 @@ impl Lane {
 
 struct Sample {
     wall: u128,
+    decode_ns: u128,
+    plan_ns: u128,
+    commit_ns: u128,
     engine: u64,
     reruns: u64,
     falls: u64,
@@ -67,6 +77,9 @@ impl Sample {
         let gas = out.output.gas_used;
         let Self {
             wall,
+            decode_ns,
+            plan_ns,
+            commit_ns,
             engine,
             reruns,
             falls,
@@ -94,7 +107,7 @@ impl Sample {
             print!(",{v}");
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{decode_ns},{plan_ns},{commit_ns}",
             s.context,
             s.hint,
             s.mbits,

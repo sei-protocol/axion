@@ -1302,6 +1302,20 @@ mod tests {
                 |s: U256| Ok::<_, Infallible>(storage.get(&s).copied().unwrap_or(U256::ZERO));
             let params = axion_pq_auth::state::Params::read(slot).unwrap();
             assert!(params.allowed(expected_alg));
+            let funded: Vec<Address> = parsed
+                .evm_alloc
+                .accounts
+                .iter()
+                .map(|(addr, _)| *addr)
+                .filter(|addr| *addr != axion_pq_auth::REGISTRY)
+                .collect();
+            assert!(!funded.is_empty());
+            for addr in funded {
+                let binding = Binding::read(addr, slot)
+                    .unwrap()
+                    .expect("funded account bound in SIP-5 registry");
+                assert_eq!(binding.alg, expected_alg);
+            }
         }
     }
 }

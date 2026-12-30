@@ -437,6 +437,9 @@ pub struct Rpc<C> {
     /// Bound queued and running bundle checks separately from EVM calls.
     #[cfg(feature = "sedna")]
     sedna_verifiers: Arc<Semaphore>,
+    /// Deposit polls must not compete with bundle admission for permits.
+    #[cfg(feature = "sedna")]
+    sedna_deposit_reads: Arc<Semaphore>,
     filters: Filters,
     /// The batches sent through this node.
     #[cfg(feature = "pq")]
@@ -527,6 +530,8 @@ impl<C: Chain> Rpc<C> {
             bud_proofs: Arc::new(Semaphore::new(max_simulations().clamp(1, 8))),
             #[cfg(feature = "sedna")]
             sedna_verifiers: Arc::new(Semaphore::new(max_simulations().min(4))),
+            #[cfg(feature = "sedna")]
+            sedna_deposit_reads: Arc::new(Semaphore::new(max_simulations().min(4))),
             filters: Filters::default(),
             #[cfg(feature = "pq")]
             batches: Batches::default(),
@@ -886,6 +891,70 @@ mod tests {
             #[cfg(feature = "pq")]
             history_error: None,
         })
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
+    async fn sedna_deposits_read_only_real_balances_and_preserve_order() {
+        let mut state = FlatState::new();
+        state
+            .apply(
+                1,
+                &[axion_state_layout::flat::Write {
+                    key: axion_state_layout::balance_key(&STORED.into_array()).to_vec(),
+                    value: Some(U256::MAX.to_be_bytes::<32>().to_vec()),
+                }],
+            )
+            .unwrap();
+        let rpc = test_rpc(state);
+        let api = module(rpc.clone()).unwrap();
+        let missing = format!("{MISSING:#x}");
+        let stored = format!("{STORED:#x}");
+        let synthetic: Value = api.call("eth_getBalance", [&missing]).await.unwrap();
+        assert_eq!(synthetic, quantity(1));
+        let args = [[&stored, &missing, &stored]];
+        let slots = rpc.sedna_deposit_reads.available_permits();
+        let held = rpc
+            .sedna_deposit_reads
+            .try_acquire_many(slots as u32)
+            .unwrap();
+        let busy: Result<Value, _> = api.call("sedna_getDeposits", args).await;
+        assert!(busy.is_err());
+        drop(held);
+        let answer: Value = api.call("sedna_getDeposits", args).await.unwrap();
+        let funded = json!([stored, quantity(U256::MAX)]);
+        assert_eq!(answer, json!([funded, [missing, "0x0"], funded]));
+        assert_eq!(rpc.sedna_deposit_reads.available_permits(), slots);
+        let full: Vec<Value> = api
+            .call("sedna_getDeposits", [vec![stored; 64]])
+            .await
+            .unwrap();
+        assert_eq!(full, vec![funded; 64]);
+    }
+
+    #[cfg(feature = "sedna")]
+    #[tokio::test]
+    async fn sedna_deposits_reject_invalid_requests_as_a_whole() {
+        use jsonrpsee::core::server::MethodsError;
+        let api = module(test_rpc(FlatState::new())).unwrap();
+        let stored = format!("{STORED:#x}");
+        for args in [
+            vec![],
+            vec![json!([])],
+            vec![json!(stored)],
+            vec![json!([stored]), json!([stored])],
+            vec![json!([stored, null])],
+            vec![json!([stored, "0x01"])],
+            vec![json!([&stored[2..]])],
+            vec![json!([format!("0x{}", "zz".repeat(20))])],
+            vec![json!(vec![stored; 65])],
+        ] {
+            let result: Result<Value, _> = api.call("sedna_getDeposits", args).await;
+            let MethodsError::JsonRpc(error) = result.unwrap_err() else {
+                panic!("expected invalid parameters");
+            };
+            assert_eq!(error.code(), -32602);
+        }
     }
 
     #[cfg(feature = "sedna")]

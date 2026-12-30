@@ -296,6 +296,46 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
     Ok(account(chain, address)?.map_or(U256::ZERO, |info| info.balance))
 }
 
+/// Enforce the batch limit during parsing, before allocating for a large
+/// array or taking the chain lock. A malformed address fails the whole poll.
+#[cfg(feature = "sedna")]
+struct DepositAddresses(Vec<[u8; 20]>);
+
+#[cfg(feature = "sedna")]
+impl<'de> serde::Deserialize<'de> for DepositAddresses {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, SeqAccess, Visitor};
+        struct Addresses;
+        impl<'de> Visitor<'de> for Addresses {
+            type Value = DepositAddresses;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("1 to 64 deposit addresses")
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let mut addresses = Vec::new();
+                while let Some(encoded) = seq.next_element::<&str>()? {
+                    if addresses.len() == 64 {
+                        return Err(S::Error::invalid_length(65, &self));
+                    }
+                    let digits = encoded.strip_prefix("0x").ok_or_else(|| {
+                        S::Error::custom("expected a 0x-prefixed deposit address")
+                    })?;
+                    let mut address = [0; 20];
+                    hex::decode_to_slice(digits, &mut address).map_err(S::Error::custom)?;
+                    addresses.push(address);
+                }
+                if addresses.is_empty() {
+                    return Err(S::Error::invalid_length(0, &self));
+                }
+                Ok(DepositAddresses(addresses))
+            }
+        }
+        deserializer.deserialize_seq(Addresses)
+    }
+}
+
 pub(crate) fn register<C: Chain>(
     module: &mut RpcModule<Rpc<C>>,
 ) -> Result<(), RegisterMethodError> {
@@ -555,6 +595,33 @@ pub(crate) fn register<C: Chain>(
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
         send_transaction(&rpc, &params).await
+    })?;
+    #[cfg(feature = "sedna")]
+    module.register_async_method("sedna_getDeposits", |params, rpc, _| async move {
+        let permit = Arc::clone(&rpc.sedna_deposit_reads)
+            .try_acquire_owned()
+            .map_err(|_| failed("Sedna deposit reads busy"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let DepositAddresses(addresses) = params.one()?;
+            // Read a single applied head. Synthetic balances for absent
+            // accounts cannot cover Sedna fees, even on a funded testnet.
+            let chain = rpc.chain();
+            let balances = addresses
+                .iter()
+                .map(|address| chain.state().balance(address).map_err(state_failed))
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(chain);
+            Ok::<_, ErrorObjectOwned>(
+                addresses
+                    .iter()
+                    .zip(balances)
+                    .map(|(address, amount)| (data(address), quantity(amount)))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))?
     })?;
     #[cfg(feature = "sedna")]
     module.register_async_method("sedna_sendBundle", |params, rpc, _| async move {

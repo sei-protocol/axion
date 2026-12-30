@@ -387,7 +387,7 @@ impl Chain {
     fn held_transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
         if let Some(head) = &self.head {
             if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some((BlockRef::Borrowed(head), index));
+                return Some((BlockRef::Shared(head.clone()), index));
             }
         }
         let (road, index) = self

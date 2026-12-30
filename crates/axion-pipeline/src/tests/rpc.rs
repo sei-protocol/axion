@@ -116,11 +116,11 @@ fn looks_up_transactions_on_the_head_without_history() {
 
     assert!(matches!(
         chain.transaction(&hash).unwrap(),
-        Some((BlockRef::Borrowed(road), 0)) if road.number == 8
+        Some((BlockRef::Shared(road), 0)) if Arc::ptr_eq(&road, chain.head.as_ref().unwrap())
     ));
     assert!(matches!(
         chain.lookup_transaction(&hash),
-        Ok(Some(Lookup::Held(BlockRef::Borrowed(road), 0))) if road.number == 8
+        Ok(Some(Lookup::Held(BlockRef::Shared(road), 0))) if Arc::ptr_eq(&road, chain.head.as_ref().unwrap())
     ));
 }
 

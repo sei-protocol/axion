@@ -1575,6 +1575,24 @@ mod tests {
         assert_eq!(*first, expected);
     }
 
+    #[tokio::test]
+    async fn encoding_shared_receipts_releases_the_chain() {
+        let rpc = test_rpc(FlatState::new());
+        let block = Arc::new(transfer_block());
+        let expected = receipt_json(&block, 0);
+        let result = eth::found(
+            rpc.clone(),
+            move |_| Ok(Some(Lookup::Held(BlockRef::Shared(block), 0))),
+            move |block, index| {
+                assert!(rpc.chain.try_write().is_ok());
+                receipt_json(block, index)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, expected);
+    }
+
     #[test]
     fn serves_the_sender_its_receipt_records() {
         let mut block = transfer_block();

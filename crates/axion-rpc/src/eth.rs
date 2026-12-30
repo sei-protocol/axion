@@ -50,8 +50,8 @@ use crate::encoding::{
 };
 use crate::filters::{held, not_held, numeric_bound};
 use crate::{
-    receipts_body, served, Absent, Block, Chain, Head, Lookup, Method, Owner, Rpc, RpcResult, Slot,
-    GAS_PRICE, MAX_PERCENTILES, MAX_RAW_TX, REDIAL, SNAPSHOT_ROWS, UNLOCKED_RUNS,
+    receipts_body, served, Absent, Block, BlockRef, Chain, Head, Lookup, Method, Owner, Rpc,
+    RpcResult, Slot, GAS_PRICE, MAX_PERCENTILES, MAX_RAW_TX, REDIAL, SNAPSHOT_ROWS, UNLOCKED_RUNS,
 };
 
 /// Sends `raw` on if it decodes, passing back the server's answer and errors.
@@ -987,9 +987,9 @@ fn held_later<'a>(
 }
 
 /// What `lookup` finds on the chain as `answer` puts it, or null, on a
-/// thread that may block. A block held is answered with in place, and a
-/// stored one is read and answered with once the chain is released.
-async fn found<C: Chain, T: Send + 'static>(
+/// thread that may block. Only borrowed blocks need the read guard
+/// during encoding. Shared and stored blocks can be answered off-lock.
+pub(super) async fn found<C: Chain, T: Send + 'static>(
     rpc: Arc<Rpc<C>>,
     lookup: impl for<'a> FnOnce(&'a C) -> Result<Option<Lookup<'a, T>>, ErrorObjectOwned>
         + Send
@@ -998,15 +998,17 @@ async fn found<C: Chain, T: Send + 'static>(
 ) -> RpcResult {
     let found = move || {
         let chain = rpc.chain();
-        let read = match lookup(&chain)? {
+        let block = match lookup(&chain)? {
             None => return Ok(Value::Null),
-            Some(Lookup::Held(block, with)) => return Ok(answer(&block, with)),
-            Some(Lookup::Stored(read)) => read,
+            Some(Lookup::Held(BlockRef::Borrowed(block), with)) => return Ok(answer(block, with)),
+            Some(lookup) => lookup.shared(),
         };
         drop(chain);
-        Ok(read()
-            .map_err(history_failed)?
-            .map_or(Value::Null, |(block, with)| answer(&block, with)))
+        let held = match block {
+            Ok(held) => Some(held),
+            Err(read) => read().map_err(history_failed)?,
+        };
+        Ok(held.map_or(Value::Null, |(block, with)| answer(&block, with)))
     };
     tokio::task::spawn_blocking(found)
         .await

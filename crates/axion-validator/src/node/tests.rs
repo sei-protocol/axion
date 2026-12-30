@@ -1154,6 +1154,42 @@ fn members_wait_for_an_app_qc_past_the_aggregate_lane_buffer() {
     assert!(room(&st, 4));
 }
 
+#[tokio::test]
+async fn view_timer_pauses_while_waiting_for_app_qc_room() {
+    let mut net = Net::new();
+    net.view_timeout = Duration::from_millis(50);
+    let members = net.epochs.1.members()[..1].to_vec();
+    let i = net
+        .seeds
+        .iter()
+        .position(|s| ed25519::public(s) == members[0].key)
+        .unwrap();
+    net.epochs = Arc::new(Every(1_000, Committee::new(713715, members).unwrap()));
+    let n = net.open(i);
+    for _ in 0..MAX_ROAD_BLOCKS {
+        commit_lane_road(&n, false);
+    }
+    {
+        let mut st = n.lock();
+        st.held = None;
+        assert!(!has_room(&st));
+    }
+    let timer = tokio::spawn(n.clone().timer());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(n.stats().views_timed_out.load(Relaxed), 0);
+
+    n.app_vote(0, [5; 32]);
+    assert!(has_room(&n.lock()));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while n.stats().views_timed_out.load(Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timer resumes once AppQC restores room");
+    timer.abort();
+}
+
 /// A reopened member counts the roads without an AppQC from the AppQCs
 /// it served, not from the first road, which no vote would come for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

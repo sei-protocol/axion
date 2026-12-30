@@ -491,23 +491,24 @@ impl Node {
             && reached >= committee.quorum()
     }
 
-    async fn timer(self: Arc<Self>) -> Result<()> {
+    pub(super) async fn timer(self: Arc<Self>) -> Result<()> {
         // Views can time out every few seconds while consensus is stuck, so
         // one line stands for those since the last.
         let mut logged: Option<Instant> = None;
         let mut unlogged = 0u64;
         loop {
             let mut changed = self.changed.subscribe();
-            let (view, held, unreachable) = {
+            let (view, paused, unreachable) = {
                 let st = self.lock();
                 (
                     st.consensus.view(),
-                    st.held.is_some(),
+                    st.held.is_some() || !has_room(&st),
                     self.leader_unreachable(&st),
                 )
             };
-            // A view's timer starts once consensus takes up its road.
-            if held {
+            // A view's timer starts once consensus takes up its road and has room
+            // to propose for it.
+            if paused {
                 changed.changed().await.map_err(other)?;
                 continue;
             }
@@ -521,7 +522,7 @@ impl Node {
                 tokio::select! {
                     _ = &mut deadline => {
                         let mut st = self.lock();
-                        if st.consensus.view() == view {
+                        if st.consensus.view() == view && has_room(&st) {
                             // Taken first: this member's vote may end the view.
                             let v = st.consensus.summary();
                             let step = st.consensus.on_view_timeout(view).map_err(other)?;
@@ -556,7 +557,7 @@ impl Node {
                     r = changed.changed() => {
                         r.map_err(other)?;
                         let st = self.lock();
-                        if st.consensus.view() != view {
+                        if st.consensus.view() != view || !has_room(&st) {
                             break;
                         }
                         if self.leader_unreachable(&st) {

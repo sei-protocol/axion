@@ -1,0 +1,212 @@
+# Exact repair experiments
+
+The entire executor experiment is behind `exact-repair`. The usual Axion
+execution path is unchanged. This is a local replay harness. It does not
+exercise networking, consensus or live historical replay.
+
+## Reproduction
+
+The implementation applies to the tree at sei-protocol/axion commit
+`5f2bddec871c5a090f92ca928a6a5531d602938f`. Run from the repository root.
+Fixture generation uses an authorized checkout of sei-load at
+`d0506ff4477d1f32ac3ad712a10f2eafdb7c75de` with Go 1.27.5. The fixture
+script works in a temporary copy and verifies all eighteen generated files.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+export LOADS="$PWD/target/signed-fixtures"
+python3 "$lab/reproduce.py" /path/to/sei-load "$LOADS"
+cargo test --locked --release -p axion-blockstm -p axion-giga --features pq,exact-repair --lib --test equivalence --test natives --example frontier
+bash "$lab/run.sh" target/frontier-results
+python3 "$lab/report.py" target/frontier-results/{grid,ablate,algebra,learn,official,mixed,transfer,stock,shift}.csv
+```
+
+For a standalone synthetic comparison without sei-load run
+
+```sh
+cargo run --locked --release -p axion-giga --features pq,exact-repair --example frontier -- nonlinear,repeat,quartic 2000 2000 8 5 1,2,8,9,10
+```
+
+The arguments are fixture names or directories, synthetic transaction count,
+road size, Rayon threads, repeats and engine modes. Directory fixtures use
+all the supplied transactions. Each pass starts with fresh state and a fresh
+learner. A serial reference precedes the timed passes. Engine order rotates
+between passes. Run with an otherwise idle machine. A paired speedup is
+the reference time divided by the candidate time after summing all roads
+in a pass. The report shows the median and range of those ratios.
+The stock aggregate sums time for equal transaction counts of transfer,
+erc20-transfer and clob in each pass.
+
+The wall clock covers Giga decode, plan and commit. Engine time includes
+scheduling, validation, repairs and retries. File I/O, fixture creation,
+building genesis and verification after commit are excluded. All runs check
+the complete block output, tip, hashes, app data, base fees, removals and
+epoch flag. Set `CHECK_OUTPUT=1` for additional comparisons of raw outcomes
+including return bytes with serial execution. These extra runs include the
+reference in the wall time and must be excluded from performance results.
+
+## Modes
+
+| ID | Behavior |
+|---|---|
+| 0 | Serial reference |
+| 1 | Unmodified Block-STM |
+| 2 | Force ordered speculative repair subject to small-road thresholds |
+| 3 | Adaptive selection with local learning and related-context priors |
+| 4 | Reconstructed cold-probe control with a fitted half-bit channel |
+| 5 | Disable transfer between contexts |
+| 6 | Hide argument, gas and access-list hints |
+| 7 | Rebuild a trace on every candidate conflict |
+| 8 | Disable folding products of two nonconstant expressions |
+| 9 | Disable algebraic simplification and algebraic correction |
+| 10 | Pin calldata to exact bytes in the trace cache |
+| 11 | Only use the original straight-line counter recognizer in the new window |
+| 12 | Extend mode 3 with pooled first observations from similar programs |
+
+A decision samples up to 32 transactions and uses optional access lists
+when present. It can consult a bounded cache of code signatures based on
+the first 1,024 opcodes, preserving PUSH widths and ignoring their values.
+A family match only affects scheduling. Mode 12 uses the family estimate
+on a first visit, then takes local observations into account. All history
+is local to the engine instance. A clock, noisy conflict counters and
+heuristic costs can change placement. They cannot authorize a repair.
+The information measure in modes 3, 5, 6 and 12 estimates information on
+the winning engine under a discretized predictive distribution. The rate
+reported for mode 4 is a fitted channel rate. These quantities have different
+interpretations. Neither is an empirical information guarantee.
+
+## Scope of repair
+
+Workers speculate from a fixed prefix in windows of at most 2,048
+transactions on large roads. The publisher orders all state effects.
+Supported direct calls yield a path-specific expression graph. It tracks
+the key alias pattern, branch outcomes, memory dependencies, EXP exponent
+byte counts and the zero and equality tests for every storage transition.
+A reused graph binds the actual caller and arguments. Only a speculative
+result on the same path may witness a final stored value. For a polynomial
+root with observed value f(u), evaluate f(u) + [f(w) - f(u)] in the EVM
+word ring. Independent terms cancel exactly. The compiler bounds degree at
+four and terms at twenty, with exact expression evaluation beyond the bound.
+Invariant discovery is limited to identities and cancellation in these
+expressions. Piecewise reuse means checking the predicates of the recorded
+path. It does not synthesize arbitrary control flow across changed branches.
+
+A cache hit is a matching speculative path. Resource or state checks can
+still force a retry. Unsupported effects, uncertain reads, changed branches
+and failed guards take the VM path. Complete trial output is discarded on
+patch failure. Native calls, reverts, authorization and nested calls are
+outside the general repair path. Differential tests provide evidence only
+for the tested cases.
+
+## Workloads
+
+- Grid names use g-N-H-A. N counts EXP instructions, H is the percentage
+  targeting one shared slot and A is the percentage of EXP instructions
+  depending on that slot's value. Every input differs. The return exposes
+  both independent and affected results. H measures input concentration,
+  not the scheduler's realized abort rate. The zero-work and zero-sharing
+  controls use only A = 0. The grid has 89 cases at 128 transactions each.
+- Nonlinear repeats 128 hash operations and updates one slot with a quadratic.
+  Repeat cycles eight argument values. Additive includes an independent
+  expensive term in the stored value. Quartic repeats a fourth-degree term.
+- Branch selects a path through calldata. Cross uses storage and can change
+  path on the corrected prefix. Sparse uses three slots. Pair reads the old
+  coordinates before updating both, emitting every pair in a log.
+- The separate parallel prefix experiment composes the pair recurrence over
+  chunks. The pair fixture checks each output against EVM logs in canonical
+  order. The scan is outside the engine and its timing is kernel-only.
+- Family changes address, selector and an immediate every 500 transactions.
+  Drift changes from shared to private slots on roads 13 through 28 of 40
+  and back again while preserving the opcode signature.
+- The six modified sei-load workloads cover shared or separate nonzero token
+  transfers, one shared order book, two shuffled mixtures and a regime change.
+  The three unmodified generator workloads are reported separately.
+
+## Forecasting and terminal effects
+
+Modes 13 through 16 extend the experiment. Mode 13 predicts the cost of
+repair, mode 14 forces repair with terminal effects split out, and mode 15
+removes the three-transaction diagnostic from mode 13. Mode 12 is the
+previous pooled learner. Mode 16 restricts the diagnostic to a dominant
+argument group. Mode 17 is a second, unmodified instance of
+Block-STM in the interleaved benchmark only.
+
+The distinction that matters for the ordered publisher is whether a
+value can influence a later transaction. Mark every storage key, store,
+intermediate store predicate, control decision, memory layout check
+and variable gas check in the recorded path. Compute their backward
+dependency closure, subject to the same exact algebraic simplifications.
+A costly chain outside this closure can still feed top-level return bytes
+or logs. The caller has already finished and no later transaction can
+consume these bytes inside the EVM. The publisher records the checked
+writes privately while retaining the inputs for each deferred effect.
+Workers use these snapshots to reconstruct outputs before exposing the
+road. A failed late check discards the entire speculative road. This
+optimization does not apply to a nested call whose result feeds its caller.
+
+For scheduling only, a bounded abstract interpreter samples twelve calls
+from different positions. It estimates total work W, work D affected by
+storage, work C reaching ordered decisions, and the concentration h of the
+most frequent first slot. A simplified per-transaction cost estimate is
+
+    W / p + h C + h (D - C) / p + overhead
+
+for p workers. This is a heuristic. The implementation charges overlapping
+work conservatively and accounts for a separate phase for terminal effects.
+The first slot can miss a conflict on another key. Neither gas nor estimated
+CPU cost can certify a dependency.
+
+Where a static estimate is inconclusive, mode 13 can run a short diagnostic
+on a homogeneous prefix. An opening transaction initializes a private view.
+Two distinct senders then execute from that view. Validation after publishing
+one of them into this private view distinguishes independent calls, repairable
+conflicts and failed repairs. The hint expires after eight visits at most.
+Contradictory behavior can invalidate it earlier. Diagnostic work is included
+in the timing. A failed or unsupported diagnostic leaves scheduling to the
+learner. The diagnostic never commits state. In particular three calls can
+be unrepresentative of a heterogeneous road.
+
+The extra CSV columns are the three estimated costs (estimate, dependent,
+critical), the admission rule, the number of deferred transactions, and
+the measured planning time in nanoseconds. Admission 0 uses the policy,
+1 retains STM, 2 uses static cost, 3 uses a fresh diagnostic, 4 uses a
+cached decision, 5 retains STM for diffuse arguments and 6 records a diagnostic that abstained. The policy
+information and regret columns are cleared for overridden decisions.
+
+### Interleaved comparison
+
+Run from the root with LOADS set as above.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+bash "$lab/feedback.sh" target/feedback-results
+python3 -B "$lab/calibrate.py" target/feedback-results
+python3 -B "$lab/report.py" target/feedback-results/{split,hash,cold,family,predict,large}.csv
+```
+
+PAIRED=1 interleaves separate instances on each road and rotates their
+position with a Williams design. Each instance has its own state and its
+own history. The harness drains local Rayon work before each sample.
+Background drops and OS interference can still affect timings. The
+calibration report uses the mean elapsed time of two STM controls per
+pass as the reference. Its A/A column reports the first control divided
+by the second. Compare the observed variation before interpreting small
+gains. The planning fraction includes the diagnostic when one runs.
+
+For a matched cost comparison, g-N-H-A returns the affected result,
+l-N-H-A also logs it and f-N-H-A feeds it into the next state transition.
+The loghash and statehash fixtures make the corresponding distinction
+for a chain of hash operations. In cold runs the learner is empty before
+the only road. The blend fixtures mix different senders' private and
+shared operations within each road. The five loads each occur eight times
+in a deterministic shuffle. The scheduler has no access to the labels.
+
+Mode 16 samples 32 evenly spaced calls. When a diagnostic would be
+requested, it requires two thirds of the sample to share a destination
+and the first 36 calldata bytes (selector and first ABI word for standard
+calls). Otherwise it retains STM. A match is a scheduling hint only.
+It can miss a shared contract with argument-dependent keys or group
+unrelated operations. The holdout changes the random seed and the five
+shares to 5%, 15%, 35%, 60% and 85%. It reuses the same base fixtures.
+In the holdout section of the calibration report the candidate is 16
+and vs-old compares it to 13. Other sections compare 13 to 12.

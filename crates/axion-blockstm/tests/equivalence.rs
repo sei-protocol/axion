@@ -377,12 +377,20 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     let repair = axion_blockstm::ExactRepair::new(block_stm);
     #[cfg(feature = "exact-repair")]
     let evm2_repair = axion_blockstm::ExactRepair::new(evm2_block_stm);
+    #[cfg(feature = "exact-repair")]
+    let predictive = axion_blockstm::ExactRepair::with_mode(block_stm, 13);
+    #[cfg(feature = "exact-repair")]
+    let split = axion_blockstm::ExactRepair::with_mode(evm2_block_stm, 14);
     for (name, other) in [
         ("block-stm", &block_stm as &dyn Engine),
         #[cfg(feature = "exact-repair")]
         ("exact-repair", &repair as &dyn Engine),
         #[cfg(feature = "exact-repair")]
         ("evm2-exact-repair", &evm2_repair as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("predictive", &predictive as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("evm2-split", &split as &dyn Engine),
         ("evm2", &Evm2Sequential as &dyn Engine),
         ("evm2-block-stm", &evm2_block_stm as &dyn Engine),
     ] {

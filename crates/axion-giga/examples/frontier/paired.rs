@@ -1,0 +1,208 @@
+//! Replay each road across all engines before advancing any engine to the
+//! next road. One separate state and model per engine survive the full pass.
+use super::*;
+
+struct Lane {
+    probe: Probe,
+    state: FlatState,
+    tip: Tip,
+}
+
+impl Lane {
+    fn new(f: &Fixture, arm: usize, check: bool) -> Self {
+        // Engine 17 is a second unmodified STM instance. It provides
+        // a negative control for noise and position effects.
+        let arm = if arm == 17 { 1 } else { arm };
+        Self {
+            probe: Probe {
+                stm: BlockStm::default(),
+                arm,
+                repair: (arm > 1).then(|| ExactRepair::with_mode(BlockStm::default(), arm)),
+                check,
+                last: Mutex::default(),
+            },
+            state: genesis(&f.text),
+            tip: Tip::default(),
+        }
+    }
+
+    fn execute(&mut self, network: &Network, block: Block) -> (Executed, Sample) {
+        *self.probe.last.lock().unwrap() = Default::default();
+        let before = METRICS.reruns.load(Relaxed);
+        let fallback = METRICS.roads[1].load(Relaxed);
+        let start = Instant::now();
+        let decoded = decode(network, block);
+        let planned = plan(&self.probe, &self.state, network, &self.tip, decoded).expect("plan");
+        let out = commit(&mut self.state, network, &self.tip, planned).expect("commit");
+        let wall = start.elapsed().as_nanos();
+        self.tip = out.tip;
+        let reruns = METRICS.reruns.load(Relaxed).wrapping_sub(before);
+        let falls = METRICS.roads[1].load(Relaxed).wrapping_sub(fallback);
+        let (engine, stats) = *self.probe.last.lock().unwrap();
+        (
+            out,
+            Sample {
+                wall,
+                engine,
+                reruns,
+                falls,
+                stats,
+            },
+        )
+    }
+}
+
+struct Sample {
+    wall: u128,
+    engine: u64,
+    reruns: u64,
+    falls: u64,
+    stats: RepairStats,
+}
+
+impl Sample {
+    fn emit(&self, name: &str, rep: usize, arm: usize, road: usize, out: &Executed) {
+        let n = out.output.receipts.len();
+        let failed = out.output.receipts.iter().filter(|r| !r.status).count();
+        let gas = out.output.gas_used;
+        let Self {
+            wall,
+            engine,
+            reruns,
+            falls,
+            stats: s,
+        } = self;
+        print!("{name},{rep},{arm},{road},{n},{failed},{gas},{wall},{engine},{reruns},{falls}");
+        for v in [
+            s.action,
+            s.probe as usize,
+            s.accepted,
+            s.repaired,
+            s.retried,
+            s.ordered,
+            s.compiled,
+            s.hits,
+            s.steps,
+            s.nodes,
+            s.rows,
+            s.residual,
+            s.polynomial,
+            s.invariant,
+            s.guards,
+            s.failed,
+        ] {
+            print!(",{v}");
+        }
+        println!(
+            ",{},{},{},{},{},{},{},{},{},{}",
+            s.context,
+            s.hint,
+            s.mbits,
+            s.regret,
+            s.estimate,
+            s.dependent,
+            s.admission,
+            s.critical,
+            s.deferred,
+            s.planning_ns
+        );
+    }
+}
+
+// Williams design. One complete cycle uses K passes for even K and 2K
+// passes for odd K. Each arm gets every position equally often, and each
+// ordered pair of distinct arms occurs equally often as neighbors. Shift
+// the row at every road, including when running fewer passes than a cycle.
+fn position(width: usize, rep: usize, road: usize, j: usize) -> usize {
+    let mirror = width % 2 == 1 && (rep / width) % 2 == 1;
+    let j = if mirror { width - 1 - j } else { j };
+    let offset = if j & 1 == 0 {
+        j / 2
+    } else {
+        width - j.div_ceil(2)
+    };
+    (offset + rep + road) % width
+}
+
+pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
+    assert!(!arms.is_empty() && road > 0 && reps > 0);
+    for (j, arm) in arms.iter().enumerate() {
+        assert!(!arms[..j].contains(arm), "duplicate arm {arm}");
+    }
+    let network = Network::giga_testnet_0(u64::MAX / 4);
+    let check = env::var_os("CHECK_OUTPUT").is_some();
+    // Includes the canonical-order prefix comparison when the fixture has
+    // a scan. Every timed result below must equal that complete reference.
+    let mut expected = Vec::new();
+    super::run(f, road, 0, 0, &mut expected);
+    assert_eq!(expected.len(), f.txs.len().div_ceil(road));
+
+    for rep in 0..reps {
+        let mut lanes: Vec<_> = arms.iter().map(|&arm| Lane::new(f, arm, check)).collect();
+        for (i, chunk) in f.txs.chunks(road).enumerate() {
+            let height = i as u64 + 1;
+            let block = Block {
+                height,
+                timestamp: 1_700_000_000 + height,
+                time_nanos: (1_700_000_000 + height) * 1_000_000_000,
+                prevrandao: [0; 32],
+                hash: keccak256(height.to_be_bytes()).0,
+                txs: chunk.to_vec(),
+            };
+            for j in 0..lanes.len() {
+                let idx = position(lanes.len(), rep, i, j);
+                let arm = arms[idx];
+                // Let each Rayon worker process its local queue first,
+                // including output drops. Block-STM also has a separate
+                // drop thread, so residual carryover may still occur.
+                rayon::broadcast(|_| ());
+                let (out, sample) = lanes[idx].execute(&network, block.clone());
+                assert_eq!(
+                    out.output.receipts.len(),
+                    chunk.len(),
+                    "omitted txs {} road {i} arm {arm}",
+                    f.name
+                );
+                assert!(
+                    equal(&out, &expected[i]),
+                    "mismatch {} rep {rep} arm {arm} road {i}",
+                    f.name
+                );
+                sample.emit(&f.name, rep, arm, i, &out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::position;
+    #[test]
+    fn equal_positions_and_carryover() {
+        for width in 1..=12 {
+            let copies = 1 + width % 2;
+            for road in [0, 1, 23] {
+                let mut slots = vec![vec![0; width]; width];
+                let mut pairs = slots.clone();
+                for rep in 0..width * copies {
+                    let order: Vec<_> = (0..width).map(|j| position(width, rep, road, j)).collect();
+                    let mut sorted = order.clone();
+                    sorted.sort_unstable();
+                    assert!(sorted.into_iter().eq(0..width));
+                    for (j, &idx) in order.iter().enumerate() {
+                        slots[j][idx] += 1;
+                    }
+                    for p in order.windows(2) {
+                        pairs[p[0]][p[1]] += 1;
+                    }
+                }
+                for i in 0..width {
+                    for j in 0..width {
+                        assert_eq!(slots[i][j], copies);
+                        assert_eq!(pairs[i][j], if i == j { 0 } else { copies });
+                    }
+                }
+            }
+        }
+    }
+}

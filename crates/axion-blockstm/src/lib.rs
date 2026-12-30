@@ -8,9 +8,17 @@
 //! [`Sequential`] engine's.
 
 mod codes;
+#[cfg(feature = "exact-repair")]
+mod estimate;
 mod evm2_vm;
 #[cfg(feature = "exact-repair")]
 mod exact_repair;
+#[cfg(feature = "exact-repair")]
+mod graph;
+#[cfg(feature = "exact-repair")]
+mod policy;
+#[cfg(feature = "exact-repair")]
+mod trace;
 #[cfg(feature = "exact-repair")]
 pub use exact_repair::{ExactRepair, RepairStats};
 mod memory;

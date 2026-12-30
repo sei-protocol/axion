@@ -43,3 +43,7 @@ axion-blockstm = { path = "../axion-blockstm" }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "frontier"
+required-features = ["exact-repair"]

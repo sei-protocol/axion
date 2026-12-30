@@ -2,7 +2,7 @@
 //! tentative writes. Only the publisher can validate, repair or replace a run.
 
 use std::collections::HashSet;
-use std::hash::BuildHasher;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -16,51 +16,23 @@ use rayon::prelude::*;
 use crate::memory::{Entry, Fx, Location, Read};
 use crate::{Block, BlockStm, ConflictKind, Interpreter, Run, Stop, Worker};
 
+use crate::metrics::METRICS;
+use crate::policy::Policy;
+
+#[path = "cache.rs"]
+mod cache;
+#[path = "sentinel.rs"]
+mod sentinel;
+
 type Trial = (Run, Vec<(Location, Entry)>);
 
-// Collisions only affect placement. A sample estimates the ordered time saved
-// by reuse, less validation and an equal share of the worker time. This is a
-// scheduling heuristic, not a measurement of end-to-end speedup.
-#[derive(Clone, Copy, Debug, Default)]
-struct Estimate {
-    gain_ns: i64,
-    samples: u8,
-    skipped: u8,
-}
-
-impl Estimate {
-    fn admit(&mut self) -> bool {
-        if self.samples < 8 || self.gain_ns >= 0 {
-            return true;
-        }
-        // Keep probing after a change in traffic.
-        self.skipped = (self.skipped + 1) % 8;
-        self.skipped == 0
-    }
-
-    fn observe(&mut self, work: i64, check: i64, workers: usize, reused: bool) {
-        let saved = if reused { work } else { 0 };
-        let gain = saved - check - work / workers as i64;
-        self.samples = (self.samples + 1).min(8);
-        self.gain_ns += (gain - self.gain_ns) / i64::from(self.samples);
-    }
-}
-
-fn family(tx: &DecodedTx) -> usize {
-    let selector = tx.input().get(..4).unwrap_or_default();
-    Fx::default().hash_one((tx.to(), selector)) as usize % 256
-}
-
-fn elapsed_ns(start: Instant) -> i64 {
-    start.elapsed().as_nanos().min(1_000_000_000) as i64
-}
-
-/// Experimental engine. The configuration supplies the same VM, worker limit
-/// and small-road thresholds as the baseline. Its STM scheduler is not used.
+/// Bounded ordered repair or adaptive dispatch. Timing data only chooses
+/// which engine to try. All modes validate against the canonical prefix.
 #[derive(Debug)]
 pub struct ExactRepair {
     config: BlockStm,
-    history: Mutex<[Estimate; 256]>,
+    mode: usize,
+    policy: Mutex<Policy>,
 }
 
 /// Mutually exclusive publication paths. A sequential restart counts the
@@ -72,6 +44,28 @@ pub struct RepairStats {
     pub retried: usize,
     pub ordered: usize,
     pub sequential: bool,
+    pub compiled: usize,
+    pub hits: usize,
+    pub steps: usize,
+    pub nodes: usize,
+    pub rows: usize,
+    pub residual: usize,
+    pub failed: usize,
+    pub polynomial: usize,
+    pub invariant: usize,
+    pub guards: usize,
+    pub action: usize,
+    pub probe: bool,
+    pub mbits: u64,
+    pub regret: u64,
+    pub hint: u64,
+    pub context: u64,
+    pub estimate: usize,
+    pub dependent: usize,
+    pub critical: usize,
+    pub admission: usize,
+    pub deferred: usize,
+    pub planning_ns: u64,
 }
 
 impl Engine for ExactRepair {
@@ -89,14 +83,127 @@ impl Engine for ExactRepair {
 
 impl ExactRepair {
     pub fn new(config: BlockStm) -> Self {
+        Self::with_mode(config, 2)
+    }
+    /// 2 forced repair, 3 adaptive, 4 cold-probe control, 5 local only,
+    /// 6 no transaction hints, 7 through 11 disable individual optimizations.
+    /// 12 pools cold observations across matching code families.
+    /// 13 predicts cost and samples uncertain calls, 14 forces the
+    /// terminal-effect split, 15 disables the diagnostic in mode 13.
+    /// 16 limits the diagnostic to a dominant argument group.
+    pub fn with_mode(config: BlockStm, mode: usize) -> Self {
+        assert!((2..=16).contains(&mode));
         Self {
             config,
-            history: Mutex::new([Estimate::default(); 256]),
+            mode,
+            policy: Mutex::new(Policy::new(mode)),
         }
     }
-
-    /// The same path as Engine::execute, with per-road diagnostics for replay.
     pub fn execute_with_stats(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+    ) -> Result<(EngineOutput, RepairStats), EngineError> {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16) || !self.config.parallel(txs) {
+            let (out, mut st) = self.sliced(env, txs, state, natives)?;
+            st.action = if st.sequential { 0 } else { 2 };
+            return Ok((out, st));
+        }
+        let start = Instant::now();
+        // Never hold the history lock during VM execution or across a Rayon join.
+        let model = || self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut d, mut forecast) = {
+            let mut learner = model();
+            let d = learner.choose(txs, state);
+            let advice = learner.forecast(d, txs, state, self.config.workers.get());
+            (d, advice)
+        };
+        if forecast.source == 6 {
+            let vm = if axion_engine::needs_wide_engine(env, txs) {
+                Interpreter::Evm2
+            } else {
+                self.config.interpreter
+            };
+            let selected;
+            let sample = if let Some(group) = forecast.focus {
+                let n = txs.len().min(32);
+                selected = (0..n)
+                    .map(|i| &txs[i * txs.len() / n])
+                    .filter(|tx| crate::policy::group(tx) == group && tx.input().len() <= 8192)
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &selected[..]
+            } else {
+                txs
+            };
+            if let Some(action) = sentinel::sample(vm, env, sample, state, natives) {
+                forecast.action = Some(action);
+                forecast.source = 3;
+            }
+        }
+        if let Some(action) = forecast.action {
+            d.action = action;
+            d.probe = forecast.source == 3;
+            d.regret = 0.;
+            d.bits = 0.;
+        }
+        let planning_ns = start.elapsed().as_nanos() as u64;
+        let before = METRICS.reruns.load(Relaxed);
+        let fallback = METRICS.roads[1].load(Relaxed);
+        let (output, mut st) = match d.action {
+            0 => {
+                let vm = if axion_engine::needs_wide_engine(env, txs) {
+                    Interpreter::Evm2
+                } else {
+                    self.config.interpreter
+                };
+                (
+                    vm.sequential().execute(env, txs, state, natives)?,
+                    RepairStats {
+                        ordered: txs.len(),
+                        sequential: true,
+                        ..Default::default()
+                    },
+                )
+            }
+            1 => (
+                self.config.execute(env, txs, state, natives)?,
+                RepairStats::default(),
+            ),
+            _ => self.sliced(env, txs, state, natives)?,
+        };
+        // Process counters can include overlapping roads. Only a performance hint.
+        let conflicts = if d.action == 1 {
+            if METRICS.roads[1].load(Relaxed) != fallback {
+                txs.len()
+            } else {
+                txs.len()
+                    .min(METRICS.reruns.load(Relaxed).wrapping_sub(before) as usize)
+            }
+        } else {
+            st.repaired + st.retried
+        };
+        let mut learner = model();
+        learner.observe(d, start.elapsed().as_nanos() as u64, txs.len(), conflicts);
+        learner.feedback(d, forecast.source, conflicts, st.retried, txs.len());
+        st.estimate = forecast.cost.total as usize;
+        st.dependent = forecast.cost.affected as usize;
+        st.critical = forecast.cost.critical as usize;
+        st.admission = forecast.source;
+        st.planning_ns = planning_ns;
+        st.action = d.action;
+        st.probe = d.probe;
+        st.mbits = (1000. * d.bits).round() as u64;
+        st.hint = d.hint;
+        st.regret = d.regret.round() as u64;
+        st.context = d.context;
+        Ok((output, st))
+    }
+
+    fn sliced(
         &self,
         env: &Env,
         txs: &[DecodedTx],
@@ -135,30 +242,32 @@ impl ExactRepair {
         block: &Block<'_>,
         publisher: &mut dyn Worker,
     ) -> Result<(EngineOutput, RepairStats), Stop> {
-        // Never hold the history lock across a VM call or a Rayon join.
-        // Overlapping roads may overwrite each other's hints, never their state.
-        let mut history = *self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut traces = cache::Traces::default();
         let mut stats = RepairStats::default();
         let mut outcomes = Vec::with_capacity(block.txs.len());
         let mut remaining = block.env.gas_limit;
         let mut interrupted = InterruptedBatches::default();
         let workers = self.config.workers.get().min(64);
-        let width = workers * 4;
+        let peel = usize::from(block.txs.len() >= 64);
+        let width = if peel == 1 { 2048 } else { workers * 4 };
         let mut senders = HashSet::<_, Fx>::with_capacity_and_hasher(width, Fx::default());
 
-        for window in block.txs.chunks(width) {
+        // Publish the opening transaction before sharing a snapshot. This
+        // often stabilizes zero/nonzero SSTORE costs for the remainder.
+        for window in std::iter::once(&block.txs[..peel])
+            .chain(block.txs[peel..].chunks(width))
+            .filter(|w| !w.is_empty())
+        {
             let start = outcomes.len();
             senders.clear();
             // The second nonce of a sender would normally fail on this prefix.
             let eligible: Vec<_> = window
                 .iter()
                 .map(|tx| {
-                    tx.gas_limit() <= remaining
-                        && senders.insert(tx.sender)
-                        && history[family(tx)].admit()
+                    tx.gas_limit() <= remaining && senders.insert(tx.sender) && window.len() > 1
                 })
                 .collect();
-            let mut trials: Vec<Option<(Trial, i64)>> = (0..window.len()).map(|_| None).collect();
+            let mut trials: Vec<Option<Trial>> = (0..window.len()).map(|_| None).collect();
             let chunk = window.len().div_ceil(workers);
             trials
                 .par_chunks_mut(chunk)
@@ -174,12 +283,12 @@ impl ExactRepair {
                             if eligible[j] {
                                 // Even a speculative failure can depend on a stale
                                 // prefix. Let the ordered path determine the error.
-                                let clock = Instant::now();
+
                                 let Ok(result) = worker.execute(block, start + j) else {
                                     // Do not reuse a VM that returned a fatal error.
                                     break;
                                 };
-                                *place = Some((result, elapsed_ns(clock)));
+                                *place = Some(result);
                             }
                         }
                     });
@@ -193,16 +302,20 @@ impl ExactRepair {
                 let (run, writes) = if let Some(reason) = refusal {
                     stats.ordered += 1;
                     (Run::rejected(reason), Vec::new())
-                } else if let Some(((run, mut writes), work)) = trial {
-                    let clock = Instant::now();
+                } else if let Some((mut run, mut writes)) = trial {
                     let conflict = block
                         .memory
                         .validate(index, &run.reads)
                         .map_err(|e| Stop::Fatal(EngineError::State(e)))?;
                     let fixed = conflict == Some(ConflictKind::Slot)
-                        && repair(block, index, &run, &mut writes);
+                        && if self.mode == 11 {
+                            repair(block, index, &run, &mut writes)
+                        } else {
+                            traces
+                                .repair(block, index, &mut run, &mut writes, &mut stats, self.mode)
+                                .is_some()
+                        };
                     let reuse = conflict.is_none() || fixed;
-                    history[family(tx)].observe(work, elapsed_ns(clock), workers, reuse);
                     if reuse {
                         if fixed {
                             stats.repaired += 1;
@@ -230,9 +343,9 @@ impl ExactRepair {
                 block.memory.record(index, writes);
                 outcomes.push(run.outcome);
             }
+            stats.deferred += traces.flush(block, start, &mut outcomes[start..], workers)?;
         }
         let changes = block.memory.changes().map_err(Stop::Fatal)?;
-        *self.history.lock().unwrap_or_else(|e| e.into_inner()) = history;
         Ok((EngineOutput { outcomes, changes }, stats))
     }
 }
@@ -375,23 +488,6 @@ fn candidate(
 mod tests {
     use super::*;
     use alloy_primitives::hex;
-
-    #[test]
-    fn admission_weights_costs_and_probes_for_recovery() {
-        let mut e = Estimate::default();
-        for _ in 0..7 {
-            assert!(e.admit());
-            e.observe(100, 10, 4, true);
-        }
-        // A single costly miss outweighs seven cheap successes.
-        e.observe(4000, 100, 4, false);
-        for _ in 0..7 {
-            assert!(!e.admit());
-        }
-        assert!(e.admit());
-        e.observe(8000, 10, 4, true);
-        assert!(e.admit());
-    }
 
     #[test]
     fn checks_intermediate_zero_even_when_both_final_words_are_nonzero() {

@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axion_sedna::{
-    build_bundles_from, plan_mds_with_gas, plan_rateless_first_round_with_policy,
+    build_bundles_from, plan_mds_with_gas, plan_rateless_first_round_with_wire_budget,
     plan_rateless_with_gas, Bundle, LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
 };
 use ed25519_dalek::SigningKey;
@@ -27,9 +27,9 @@ pub struct LaneEndpoint {
 #[derive(Debug, Clone)]
 pub struct SednaPlanConfig {
     pub variant: Variant,
-    /// Allow a 6% wire premium for a three-of-four plan on five eligible
-    /// lanes with one fault. Only applies to flexible, zero-bounty sends.
-    pub prefer_three_of_four: bool,
+    /// Additional wire bytes allowed for less first-round reconstruction work
+    /// on flexible, zero-bounty rateless sends, as a percentage of the trimmed seed.
+    pub extra_wire_percent: u8,
     pub epsilon: f64,
     pub gas_limit: u64,
     pub bounty: u64,
@@ -48,7 +48,7 @@ impl Default for SednaPlanConfig {
     fn default() -> Self {
         Self {
             variant: Variant::Rateless,
-            prefer_three_of_four: false,
+            extra_wire_percent: axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT,
             epsilon: 1e-4,
             gas_limit: 21_000,
             bounty: 0,
@@ -219,6 +219,12 @@ impl SednaClient {
         seed: [u8; 32],
         config: SednaPlanConfig,
     ) -> Result<Self, String> {
+        if config.extra_wire_percent > axion_sedna::MAX_EXTRA_WIRE_PERCENT {
+            return Err(format!(
+                "extra wire allowance exceeds {}%",
+                axion_sedna::MAX_EXTRA_WIRE_PERCENT
+            ));
+        }
         let mut map = BTreeMap::new();
         for ep in endpoints {
             let client = build_http(&ep.rpc_url, config.rpc_timeout)?;
@@ -297,7 +303,7 @@ impl SednaClient {
                         &[64, 128, 256, 512, 1024],
                     )
                 } else {
-                    plan_rateless_first_round_with_policy(
+                    plan_rateless_first_round_with_wire_budget(
                         n,
                         byzantine,
                         self.config.epsilon,
@@ -308,7 +314,7 @@ impl SednaClient {
                         } else {
                             &[64, 128, 256, 512, 1024]
                         },
-                        self.config.prefer_three_of_four,
+                        self.config.extra_wire_percent,
                     )
                 }?;
                 RoundPlan {
@@ -940,7 +946,7 @@ mod tests {
             })
             .collect();
         let config = SednaPlanConfig {
-            prefer_three_of_four: true,
+            extra_wire_percent: 6,
             gas_limit: 2_000_000,
             ..Default::default()
         };

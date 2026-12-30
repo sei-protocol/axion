@@ -66,6 +66,28 @@ impl Pool {
         Ok(())
     }
 
+    fn dispatch_batch(
+        &mut self,
+        args: &Args,
+        step: Option<RampStep>,
+        senders: &[Sender],
+        target: usize,
+    ) -> Result<(usize, Duration), String> {
+        let adaptive = step.filter(|_| args.mode == Mode::Sedna && args.adaptive_batching);
+        if adaptive.is_some() && self.ready.len() < target {
+            self.collect_signed(senders)?;
+        }
+        let size = target.min(self.ready.len());
+        // A speculative successor cannot be sent until its predecessor's
+        // receipt. Only extend the wait if signing alone can release a key.
+        Ok(match adaptive {
+            Some(rate) if self.ready.len() + self.outstanding < senders.len() => {
+                adaptive_batch(size, target, usize::from(args.microbatch_size), rate)
+            }
+            _ => (size, PARTIAL_WAIT),
+        })
+    }
+
     fn finish_signing(
         &mut self,
         senders: &[Sender],
@@ -469,7 +491,6 @@ impl Benchmark<'_> {
         let mut last_ack = Duration::ZERO;
         let mut nonce_wait = Duration::ZERO;
         let mut ready_since = None;
-        let adaptive = step.filter(|_| args.mode == Mode::Sedna && args.adaptive_batching);
         let submitted = self.summary.txs_submitted;
         let executed = self.summary.txs_executed;
         let reverted = self.summary.txs_reverted;
@@ -482,25 +503,23 @@ impl Benchmark<'_> {
                 break;
             }
             let target = remaining.min(capacity);
-            if feeding {
-                if adaptive.is_some() && driver.pool.ready.len() < target {
-                    if let Err(err) = driver.pool.collect_signed(driver.senders) {
+            let (size, partial_wait) = if feeding {
+                let batch = match driver
+                    .pool
+                    .dispatch_batch(args, step, driver.senders, target)
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
                         problem = Some(err);
                         continue;
                     }
-                }
+                };
                 driver
                     .pool
                     .fill(driver.senders, calldata, gas_limit, driver.price);
-            }
-            let size = target.min(driver.pool.ready.len());
-            // A speculative successor cannot be sent until its predecessor's
-            // receipt. Only extend the wait if signing alone can release a key.
-            let (size, partial_wait) = match adaptive {
-                Some(rate) if driver.pool.ready.len() + driver.pool.outstanding < width => {
-                    adaptive_batch(size, target, usize::from(args.microbatch_size), rate)
-                }
-                _ => (size, PARTIAL_WAIT),
+                batch
+            } else {
+                (0, PARTIAL_WAIT)
             };
             let room = feeding && driver.requests.pending.len() < concurrency;
             let now = start.elapsed();
@@ -631,6 +650,46 @@ mod tests {
         assert!(requests.ordered.is_empty());
         requests.observe(3, vec![vec![(lane, false)]], &mut client, &mut totals);
         assert_eq!(totals.excluded_lanes, 1);
+    }
+
+    #[test]
+    fn adaptive_dispatch_carries_a_fragment_across_requests() {
+        let ordinary = Args::parse_from(["bench"]);
+        let adaptive = Args::parse_from(["bench", "--adaptive-batching"]);
+        let step = Some(RampStep::parse("2000:40ms").unwrap());
+        let account = Arc::new(Account::new(1, 1328, AuthChoice::Mldsa44).unwrap());
+        let senders = vec![(account, EdSigningKey::from_bytes(&[1; 32]), 0); 80];
+        let mut pool = Pool::new(&senders).unwrap();
+        // The first 64 have been sent. Thirteen of the last sixteen
+        // signatures are ready, with three still waiting to sign.
+        pool.outstanding = 64;
+        pool.waiting.drain(..77);
+        let sign = |pool: &mut Pool, id| {
+            let signed = Signed {
+                price: 2,
+                raw: vec![1],
+            };
+            pool.finish_signing(&senders, Ok((id, 0, signed))).unwrap();
+        };
+        for id in 64..77 {
+            sign(&mut pool, id);
+        }
+        assert_eq!(
+            pool.dispatch_batch(&ordinary, step, &senders, 16).unwrap(),
+            (13, PARTIAL_WAIT)
+        );
+        let (size, wait) = pool.dispatch_batch(&adaptive, step, &senders, 16).unwrap();
+        assert_eq!((size, wait), (8, MAX_ADAPTIVE_WAIT));
+        pool.ready.drain(..size);
+        pool.outstanding += size;
+        while let Some((id, _)) = pool.waiting.pop_front() {
+            sign(&mut pool, id);
+        }
+        assert_eq!(
+            pool.dispatch_batch(&adaptive, step, &senders, 8).unwrap(),
+            (8, PARTIAL_WAIT)
+        );
+        assert!(pool.ready.iter().copied().eq(72..80));
     }
 
     #[test]

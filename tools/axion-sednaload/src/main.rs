@@ -146,9 +146,11 @@ struct Args {
     #[arg(long)]
     fixed_symbol_grid: bool,
 
-    /// Allow a three-of-four plan for five eligible lanes and one fault.
-    #[arg(long, conflicts_with = "fixed_symbol_grid")]
-    prefer_three_of_four: bool,
+    /// Extra wire bytes allowed for lower decode work, in percent (flexible rateless only).
+    #[arg(long, default_value_t = axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT,
+        value_parser = clap::value_parser!(u8).range(0..=i64::from(axion_sedna::MAX_EXTRA_WIRE_PERCENT)),
+        conflicts_with = "fixed_symbol_grid")]
+    extra_wire_percent: u8,
 
     /// Coalesce partial groups briefly when more signatures are due.
     #[arg(long)]
@@ -628,7 +630,7 @@ impl Benchmark<'_> {
                 CodecChoice::Mds => Variant::Mds,
             },
             epsilon: args.epsilon,
-            prefer_three_of_four: args.prefer_three_of_four,
+            extra_wire_percent: args.extra_wire_percent,
             gas_limit,
             bounty: args.bounty,
             expiry_window: args.expiry_window,

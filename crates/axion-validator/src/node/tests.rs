@@ -1000,6 +1000,64 @@ async fn sedna_wakeup_drains_multiple_blocks_between_ticks() {
 }
 
 #[cfg(feature = "sedna")]
+fn take_sedna_wakeup(node: &Node) -> bool {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    std::pin::pin!(node.sedna_ready.notified())
+        .poll(&mut cx)
+        .is_ready()
+}
+
+#[cfg(feature = "sedna")]
+#[test]
+fn sedna_replacing_expired_queue_issues_a_fresh_wakeup() {
+    let net = Net::new();
+    let node = net.open(0);
+    let mut lane = node.sedna_lane().unwrap();
+    lane.submit(vec![0x7e, 1].into(), 0, 0, 1).unwrap();
+    assert!(take_sedna_wakeup(&node));
+    // Advance the road during insertion, without a separate preflight.
+    lane.submit(vec![0x7e, 2].into(), 1, 5, 1).unwrap();
+    assert!(take_sedna_wakeup(&node));
+    // A retry or another shard in the same queue needs no extra wakeup.
+    lane.submit(vec![0x7e, 2].into(), 1, 5, 1).unwrap();
+    lane.submit(vec![0x7e, 3].into(), 1, 5, 1).unwrap();
+    assert!(!take_sedna_wakeup(&node));
+}
+
+#[cfg(feature = "sedna")]
+#[tokio::test]
+async fn stale_sedna_wakeup_preserves_pacing_when_the_lane_is_full() {
+    let net = Net::new();
+    let node = net.open(0);
+    node.lock().lanes.set_buffer(1);
+    node.sedna_lane()
+        .unwrap()
+        .submit(vec![0x7e, 1].into(), 0, 5, 1)
+        .unwrap();
+    tick_lane(&node).await.unwrap();
+    assert!(!node.lock().lanes.has_capacity());
+    assert!(take_sedna_wakeup(&node));
+    let start = Instant::now();
+    let mut available = Some(start);
+    let mut blocked = None;
+    assert!(node
+        .produce_lane_block(false, &mut available, &mut blocked)
+        .unwrap()
+        .is_none());
+    assert_eq!(available, Some(start));
+    assert_eq!(blocked, None);
+    assert_eq!(node.stats.lane_capacity_waiting.load(Relaxed), 0);
+    // A regular tick still records the capacity wait.
+    assert!(node
+        .produce_lane_block(true, &mut available, &mut blocked)
+        .unwrap()
+        .is_none());
+    assert_eq!(available, None);
+    assert!(blocked.is_some());
+    assert_eq!(node.stats.lane_capacity_waiting.load(Relaxed), 1);
+}
+
+#[cfg(feature = "sedna")]
 #[tokio::test]
 async fn stale_sedna_wakeup_cannot_seal_ordinary_work() {
     let net = Net::new();
@@ -1010,19 +1068,13 @@ async fn stale_sedna_wakeup_cannot_seal_ordinary_work() {
         .unwrap();
     // A regular tick consumes the only pending shard first.
     tick_lane(&node).await.unwrap();
-    let notified = || {
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        std::pin::pin!(node.sedna_ready.notified())
-            .poll(&mut cx)
-            .is_ready()
-    };
-    assert!(notified());
+    assert!(take_sedna_wakeup(&node));
     // Retrying a sealed bundle must not generate a fresh wakeup.
     node.sedna_lane()
         .unwrap()
         .submit(vec![0x7e, 1].into(), 0, 5, 1)
         .unwrap();
-    assert!(!notified());
+    assert!(!take_sedna_wakeup(&node));
     let tx = Tx {
         raw: vec![7],
         sender: [7; 20],

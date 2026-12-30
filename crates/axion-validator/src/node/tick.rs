@@ -389,6 +389,11 @@ impl Node {
         blocked_since: &mut Option<Instant>,
     ) -> Result<Option<(BlockHeader, Syncer)>> {
         if let Some(rewards) = &self.rewards {
+            // Capture can sign commits and must run outside both locks.
+            #[cfg(feature = "sedna")]
+            if !periodic && !self.lock_mempool().has_sedna() {
+                return Ok(None);
+            }
             rewards.capture_commits(self);
         }
         let mut guard = self.lock();
@@ -397,7 +402,16 @@ impl Node {
             self.send_overdue(st);
         }
         let in_committee = st.epoch.committee.member(&self.key).is_some();
-        if !st.lanes.has_capacity() || !in_committee || !has_room(st) {
+        let available = st.lanes.has_capacity() && in_committee && has_room(st);
+        // A regular tick or expiry can leave a stale permit. Check under
+        // the lock held through sealing, before changing pacing or stats.
+        // Blocked periodic ticks still do not need the mempool lock.
+        let wake_pool = (!periodic).then(|| self.lock_mempool());
+        #[cfg(feature = "sedna")]
+        if wake_pool.as_ref().is_some_and(|pool| !pool.has_sedna()) {
+            return Ok(None);
+        }
+        if !available {
             *available_since = None;
             if in_committee {
                 blocked_since.get_or_insert_with(Instant::now);
@@ -415,13 +429,7 @@ impl Node {
         // Time waiting for lane capacity does not fill a partial block.
         let since = available_since.get_or_insert_with(Instant::now);
         let payload = {
-            let mut pool = self.lock_mempool();
-            // The permit can outlive a shard that expired or was sealed
-            // by a regular tick. Do not seal ordinary or idle work for it.
-            #[cfg(feature = "sedna")]
-            if !periodic && !pool.has_sedna() {
-                return Ok(None);
-            }
+            let mut pool = wake_pool.unwrap_or_else(|| self.lock_mempool());
             let buffer = st.tally.limits.buffer();
             let next = st.consensus.index();
             let mut queue = self.rewards.as_ref().map(|r| {

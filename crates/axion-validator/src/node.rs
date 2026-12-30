@@ -242,9 +242,7 @@ impl SednaLane<'_> {
         expiry: u64,
         gas: u64,
     ) -> std::result::Result<(), Refused> {
-        let waiting = self.pool.has_sedna();
-        self.pool.insert_sedna(wire, next, expiry, gas)?;
-        if !waiting && self.pool.has_sedna() {
+        if self.pool.enqueue_sedna(wire, next, expiry, gas)? {
             self.ready.notify_one();
         }
         Ok(())

@@ -397,22 +397,37 @@ pub fn plan_rateless_first_round(
     gas_limit: u64,
     seed_widths: &[usize],
 ) -> Option<RatelessPlan> {
-    plan_rateless_first_round_with_policy(n, c_e, delta, payload_len, gas_limit, seed_widths, false)
+    plan_rateless_first_round_with_wire_budget(
+        n,
+        c_e,
+        delta,
+        payload_len,
+        gas_limit,
+        seed_widths,
+        DEFAULT_EXTRA_WIRE_PERCENT,
+    )
 }
 
-/// With five eligible lanes and one possible omission, optionally spend
-/// up to 6% more bytes than the trimmed seed to recover from three of four
-/// contacted lanes. All other candidates keep the usual 3% wire budget.
-/// The 11% aggregate reservation and both probability limits are unchanged.
-pub fn plan_rateless_first_round_with_policy(
+/// Default additional first-round wire bytes as a percentage of the trimmed seed.
+pub const DEFAULT_EXTRA_WIRE_PERCENT: u8 = 3;
+/// Maximum sender allowance for reducing reconstruction work.
+pub const MAX_EXTRA_WIRE_PERCENT: u8 = 6;
+
+/// Search eligible one-row plans within a sender's extra wire budget.
+/// The byte and aggregate gas limits both use the same trimmed seed. Raising
+/// the allowance above the default cannot worsen either default probability.
+pub fn plan_rateless_first_round_with_wire_budget(
     n: usize,
     c_e: usize,
     delta: f64,
     payload_len: usize,
     gas_limit: u64,
     seed_widths: &[usize],
-    prefer_three_of_four: bool,
+    extra_wire_percent: u8,
 ) -> Option<RatelessPlan> {
+    if extra_wire_percent > MAX_EXTRA_WIRE_PERCENT {
+        return None;
+    }
     let mut plan = plan_rateless_compact(
         n,
         c_e,
@@ -438,21 +453,23 @@ pub fn plan_rateless_first_round_with_policy(
             plan.total_bytes = plan.lanes * per_lane;
         }
     }
-    Some(prefer_lower_work(
-        plan,
-        n,
-        c_e,
-        SIGMA_LEN + payload_len,
-        gas_limit,
-        prefer_three_of_four && n == 5 && c_e == 1 && plan.failure_prob == 0.0,
-    ))
+    let msg = SIGMA_LEN + payload_len;
+    let seed = first_round_cost(plan, msg, gas_limit);
+    let max_gas = seed.gas * (100 + EXTRA_LANE_GAS_PERCENT) / 100;
+    let search = |start, percent: u8| {
+        let max_bytes = seed.bytes * (100 + usize::from(percent)) / 100;
+        prefer_lower_work(start, n, c_e, msg, gas_limit, max_bytes, max_gas)
+    };
+    // A probabilistic default may already improve on the seed's risks.
+    // Preserve those gains without compounding the wire or gas allowances.
+    if extra_wire_percent > DEFAULT_EXTRA_WIRE_PERCENT
+        && (plan.failure_prob > 0.0 || plan.early_decode_prob > 0.0)
+    {
+        plan = search(plan, DEFAULT_EXTRA_WIRE_PERCENT);
+    }
+    Some(search(plan, extra_wire_percent))
 }
 
-// Sender policy only. The validator still applies the existing per-bundle,
-// per-entry and per-road limits. Compare every candidate with the same seed
-// so successive improvements cannot compound either allowance.
-const EXTRA_WIRE_PERCENT: usize = 3;
-const THREE_OF_FOUR_WIRE_PERCENT: usize = 6;
 const EXTRA_LANE_GAS_PERCENT: u128 = 11;
 
 // Field order is the tie-breaking order for feasible plans.
@@ -490,12 +507,12 @@ fn prefer_lower_work(
     c_e: usize,
     msg: usize,
     gas_limit: u64,
-    prefer_three_of_four: bool,
+    max_bytes: usize,
+    max_gas: u128,
 ) -> RatelessPlan {
     let honest = n - c_e;
     let mut best = seed;
     let mut cost = first_round_cost(seed, msg, gas_limit);
-    let max_gas = cost.gas * (100 + EXTRA_LANE_GAS_PERCENT) / 100;
 
     // One certified row per lane. At most 255 lanes, as for the seed.
     // For fixed k only the smallest feasible fan-out can improve the score.
@@ -510,14 +527,6 @@ fn prefer_lower_work(
         if bytes > MAX_BUNDLE_LEN || check_reservation(gas, bytes).is_err() {
             continue;
         }
-        // With one omission and zero failure probability, k = 3 needs
-        // exactly four contacted lanes. Never relax the budget for k = 2.
-        let allowance = if prefer_three_of_four && k == 3 {
-            THREE_OF_FOUR_WIRE_PERCENT
-        } else {
-            EXTRA_WIRE_PERCENT
-        };
-        let max_bytes = seed.total_bytes * (100 + allowance) / 100;
         let limit = seed.lanes.min(max_bytes / bytes).min(k + c_e);
         // Zero risk requires all k honest lanes even if every withholding
         // lane is sampled. Otherwise the failure tail decreases with m.
@@ -570,13 +579,13 @@ mod tests {
     const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
 
     #[test]
-    fn three_of_four_only_relaxes_the_five_lane_wire_budget() {
+    fn wire_budget_selects_a_threshold_for_the_eligible_committee() {
         let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
         let (len, gas) = (35_374, 2_000_000);
         let standard =
             |n, faults, bytes| plan_rateless_first_round(n, faults, 1e-4, bytes, gas, grid);
         let opt_in = |n, faults, bytes| {
-            plan_rateless_first_round_with_policy(n, faults, 1e-4, bytes, gas, grid, true)
+            plan_rateless_first_round_with_wire_budget(n, faults, 1e-4, bytes, gas, grid, 6)
         };
         let base = standard(5, 1, len).unwrap();
         let plan = opt_in(5, 1, len).unwrap();
@@ -594,8 +603,47 @@ mod tests {
         let max = MAX_PAYLOAD_LEN as usize;
         assert_eq!(standard(5, 1, max).unwrap().lanes, 5);
         assert_eq!(opt_in(5, 1, max), standard(5, 1, max));
-        for (n, faults) in [(4, 1), (5, 0), (5, 2), (40, 13)] {
-            assert_eq!(opt_in(n, faults, len), standard(n, faults, len));
+        for (n, faults, original, expanded) in [
+            (6, 1, (5, 6), (4, 5)),
+            (7, 2, (5, 7), (5, 7)),
+            (8, 2, (6, 8), (5, 7)),
+            (10, 3, (7, 10), (6, 9)),
+            (40, 13, (19, 32), (19, 32)),
+        ] {
+            let a = standard(n, faults, len).unwrap();
+            let b = opt_in(n, faults, len).unwrap();
+            assert_eq!((a.decode_threshold, a.lanes), original);
+            assert_eq!((b.decode_threshold, b.lanes), expanded);
+            assert!(b.failure_prob <= a.failure_prob);
+            assert!(b.early_decode_prob <= a.early_decode_prob);
+        }
+        let budget =
+            |pct| plan_rateless_first_round_with_wire_budget(5, 1, 1e-4, len, gas, grid, pct);
+        assert_eq!(budget(0), Some(base));
+        assert_eq!(budget(5), Some(base));
+        assert!(budget(7).is_none());
+    }
+
+    #[test]
+    fn extra_wire_cannot_spend_probability_gains_or_compound_budgets() {
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        let gas = 250_000;
+        for (n, faults, delta, len) in [
+            (24, 7, 0.1, 51_201),
+            (40, 13, 1e-4, 131_072),
+            (80, 26, 1e-4, 131_072),
+        ] {
+            let default = plan_rateless_first_round(n, faults, delta, len, gas, grid).unwrap();
+            let expanded =
+                plan_rateless_first_round_with_wire_budget(n, faults, delta, len, gas, grid, 6)
+                    .unwrap();
+            let seed = plan_rateless_compact(n, faults, delta, 0.0, 0.05, len, gas, grid).unwrap();
+            assert!(expanded.failure_prob <= default.failure_prob);
+            assert!(expanded.early_decode_prob <= default.early_decode_prob);
+            let cost = |p| first_round_cost(p, SIGMA_LEN + len, gas);
+            assert!(cost(expanded) <= cost(default));
+            assert!(100 * cost(expanded).gas <= 111 * cost(seed).gas);
+            assert!(100 * expanded.total_bytes <= 106 * seed.total_bytes);
         }
     }
 

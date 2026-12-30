@@ -102,6 +102,14 @@ struct Header {
     close: Option<bool>,
 }
 
+impl Header {
+    // Only the final chunk can make a message readable, free a send
+    // slot or finish a close. OPEN and window updates act on receipt.
+    fn completes_message_or_closes(&self) -> bool {
+        self.msg_end == Some(true) || self.close == Some(true)
+    }
+}
+
 #[derive(Default)]
 struct Frame {
     header: Header,
@@ -439,30 +447,33 @@ impl Mux {
         reader: &mut Reader<R>,
         allowed: impl Fn(Kind) -> bool,
     ) -> Result<()> {
+        let mut header = [0; u8::MAX as usize];
         loop {
             let mut size = [0];
             reader.read_exact(&mut size).await?;
-            let mut raw = vec![0; usize::from(size[0])];
-            reader.read_exact(&mut raw).await?;
-            let h = Header::decode(raw.as_slice()).map_err(invalid)?;
+            let raw = &mut header[..usize::from(size[0])];
+            reader.read_exact(raw).await?;
+            let h = Header::decode(&*raw).map_err(invalid)?;
             let id = h.id ^ 1;
             let payload_size = h.payload_size.unwrap_or(0);
             self.recv_header(id, &h, payload_size, &allowed)?;
-            if payload_size > 0 {
-                let mut payload = vec![0; payload_size as usize];
+            let mut payload = vec![0; payload_size as usize];
+            if !payload.is_empty() {
                 reader.read_exact(&mut payload).await?;
-                let mut inner = self.lock();
-                let s = inner
-                    .streams
-                    .get_mut(&id)
-                    .ok_or_else(|| invalid("stream pruned mid-frame"))?;
-                s.receiving()?.extend_from_slice(&payload);
             }
             let mut inner = self.lock();
             let s = inner
                 .streams
                 .get_mut(&id)
                 .ok_or_else(|| invalid("stream pruned mid-frame"))?;
+            if !payload.is_empty() {
+                let buf = s.receiving()?;
+                if buf.is_empty() {
+                    *buf = payload;
+                } else {
+                    buf.extend_from_slice(&payload);
+                }
+            }
             if h.msg_end == Some(true) {
                 if s.recv_used == s.recv_end {
                     return Err(invalid("receive buffer full"));
@@ -474,7 +485,9 @@ impl Mux {
                 inner.try_prune(id);
             }
             drop(inner);
-            self.changed();
+            if h.completes_message_or_closes() {
+                self.changed();
+            }
         }
     }
 
@@ -543,7 +556,9 @@ impl Mux {
             }
         }
         drop(guard);
-        self.changed();
+        if h.kind.is_some() || h.window_end.is_some() {
+            self.changed();
+        }
         Ok(())
     }
 
@@ -577,7 +592,12 @@ impl Mux {
                     Some(Ok((frames, !inner.queue.keys().any(taken))))
                 })
                 .await?;
-            self.changed();
+            if frames
+                .iter()
+                .any(|f| f.header.completes_message_or_closes())
+            {
+                self.changed();
+            }
             for f in frames {
                 let header = f.header.encode_to_vec();
                 let size = u8::try_from(header.len())
@@ -819,6 +839,10 @@ mod tests {
             let last = (end == wire.len()).then_some(true);
             assert_eq!(frame.header.msg_end, last);
             assert_eq!(frame.header.close, last);
+            assert_eq!(
+                frame.header.completes_message_or_closes(),
+                end == wire.len()
+            );
         }
         assert!(inner.queue.is_empty());
     }
@@ -1018,6 +1042,39 @@ mod tests {
         rs.abort();
         assert!(serving.await.unwrap().is_err());
         assert!(running.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn split_messages_and_empty_messages_share_a_single_window_in_both_directions() {
+        let (server, client) = pair().await;
+        let (s, c) = tokio::join!(server.connect(7, 1 << 20, 1), client.accept(7, 1 << 20, 1));
+        let (s, c) = (s.unwrap(), c.unwrap());
+        let msgs = [
+            vec![],
+            vec![1; 32769],
+            vec![2; 1 << 20],
+            vec![],
+            vec![3; 17],
+        ];
+        let send = async |stream: &Stream| {
+            for msg in &msgs {
+                stream.send(msg).await.unwrap();
+            }
+        };
+        let recv = async |stream: &Stream| {
+            for msg in &msgs {
+                assert_eq!(&stream.recv().await.unwrap(), msg);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(send(&s), send(&c), recv(&s), recv(&c));
+            s.close();
+            c.close();
+            assert!(s.recv().await.is_err());
+            assert!(c.recv().await.is_err());
+        })
+        .await
+        .expect("flow control stalled");
     }
 
     #[tokio::test]

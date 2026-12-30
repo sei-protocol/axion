@@ -1191,12 +1191,14 @@ impl Benchmark<'_> {
             return (hashes, attempted, submitted, unsent, failure);
         }
 
-        // A wave has at most one prepared payload per sender. Start their
-        // lane requests concurrently, but observe outcomes in sender order.
-        let mut pending = VecDeque::new();
+        // A wave contains independent senders. Refill a free slot as soon
+        // as any fan-out completes. Only the adaptive ratchet needs reports
+        // in sender order, since it counts consecutive misses per lane.
+        let mut ordered = VecDeque::new();
+        let mut pending = JoinSet::new();
         let mut payloads = batch.into_iter().enumerate();
         loop {
-            while pending.len() < self.args.sedna_in_flight.get() {
+            while pending.len() + ordered.len() < self.args.sedna_in_flight.get() {
                 let Some((
                     idx,
                     Payload {
@@ -1236,12 +1238,26 @@ impl Benchmark<'_> {
                         continue;
                     }
                 };
-                pending.push_back((request, needed, visible, failed_reads));
+                let finish = async move { (request.finish().await, needed, visible, failed_reads) };
+                if self.args.max_misses.is_some() {
+                    ordered.push_back(finish);
+                } else {
+                    pending.spawn(finish);
+                }
             }
-            let Some((request, needed, visible, failed_reads)) = pending.pop_front() else {
-                break;
+            let (result, needed, visible, failed_reads) = if let Some(first) = ordered.pop_front() {
+                first.await
+            } else {
+                match pending.join_next().await {
+                    Some(Ok(done)) => done,
+                    Some(Err(err)) => {
+                        failure.get_or_insert(err.to_string());
+                        continue;
+                    }
+                    None => break,
+                }
             };
-            let mut report = match request.finish().await {
+            let mut report = match result {
                 Ok(report) => report,
                 Err(err) => {
                     failure.get_or_insert(err);

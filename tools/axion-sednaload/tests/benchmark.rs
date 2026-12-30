@@ -382,6 +382,7 @@ mod pq_rpc {
     pub(super) enum Case {
         Normal,
         RequireOverlap,
+        RequireRefill,
         RevertFollower,
         WrongBatchAck,
         RevertPayload,
@@ -608,12 +609,37 @@ mod pq_rpc {
                     // Another lane of the same payload cannot release it.
                     if method == "sedna_sendBundle" {
                         let id = result.as_str().unwrap();
-                        if require_overlap {
+                        // Hold one response for the first sender until a third
+                        // sender starts with only two concurrent payloads.
+                        if case == Case::RequireRefill {
+                            let senders: BTreeSet<_> = bundles
+                                .iter()
+                                .map(|(_, raw)| Bundle::decode(raw).unwrap().header.pre.sender)
+                                .collect();
+                            let first_sender = ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+                                .verifying_key()
+                                .to_bytes();
+                            let current = Bundle::decode(&bundles.last().unwrap().1).unwrap();
+                            if current.header.pre.sender == first_sender
+                                && held.is_none()
+                                && senders.len() < 3
+                            {
+                                held = Some((id.to_owned(), stream, response));
+                                continue;
+                            }
+                            if senders.len() == 3 {
+                                if let Some((_, mut first, reply)) = held.take() {
+                                    first.write_all(reply.as_bytes()).unwrap();
+                                }
+                            }
+                        } else if require_overlap {
                             held = Some((id.to_owned(), stream, response));
                             require_overlap = false;
                             continue;
                         }
-                        if held.as_ref().is_some_and(|(first, _, _)| first != id) {
+                        if case == Case::RequireOverlap
+                            && held.as_ref().is_some_and(|(first, _, _)| first != id)
+                        {
                             let (_, mut first, reply) = held.take().unwrap();
                             first.write_all(reply.as_bytes()).unwrap();
                         }
@@ -685,25 +711,38 @@ fn prepaid_waves_need_matched_deposits_unexpired_ids_and_ordered_nonce_receipts(
         assert_eq!(step["funding_groups"], 1);
         assert_eq!(step["funding_submissions"], 1);
         assert_eq!(run.raw_txs.len(), 5);
-        assert_eq!(run.deposit_reads, 6);
+        // The visibility grace period can expire after four of five
+        // lanes answer. Each contacted lane still needs a single page for
+        // the whole group, plus one preflight read on the observer.
+        let mut lanes = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
         let mut nonces = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
         for (_, raw) in &run.bundles {
             let b = axion_sedna::Bundle::decode(raw).unwrap();
+            assert!(lanes.entry(b.tx_id).or_default().insert(b.lane));
+            assert_eq!(b.symbols.len(), 1);
+            assert_eq!(b.header.pre.decode_threshold, 4);
             nonces
                 .entry(b.header.pre.sender)
                 .or_default()
                 .insert(b.header.pre.nonce);
         }
         assert_eq!(nonces.len(), 2);
+        let sent = if case == Case::Normal { 5 } else { 2 };
+        assert_eq!(lanes.len(), sent);
+        let visible = lanes.values().next().unwrap();
+        assert!((4..=5).contains(&visible.len()));
+        assert!(lanes.values().all(|seen| seen == visible));
+        assert!((1 + visible.len()..=6).contains(&run.deposit_reads));
+        assert_eq!(stats["bundles_skipped"], sent * (5 - visible.len()));
+        assert_eq!(stats["bundles_accepted"], sent * visible.len());
+        assert_eq!(stats["bundles_failed"], 0);
         if case == Case::Normal {
-            assert_eq!(run.bundles.len(), 25);
             assert_eq!(stats["txs_executed"], 5);
             assert_eq!(run.receipts.len(), 10);
             assert!(nonces
                 .values()
                 .all(|n| n.iter().copied().eq(0..n.len() as u64)));
         } else {
-            assert_eq!(run.bundles.len(), 10);
             assert!(nonces.values().all(|n| n.iter().copied().eq([0])));
             assert_eq!(stats["txs_attempted"], 2);
             if case == Case::RevertPayload {
@@ -814,6 +853,33 @@ fn pq_funding_batches_require_the_lead_ack_and_all_member_receipts() {
             assert_eq!(stats["txs_executed"], 4);
         }
     }
+}
+
+#[test]
+fn a_slow_first_fanout_does_not_hold_a_completed_senders_slot() {
+    let run = pq_rpc::run_custom(
+        &[
+            "--auth",
+            "mldsa65",
+            "--payload-bytes",
+            "0",
+            "--seed",
+            "1,3,4",
+            "--funding-seed",
+            "2",
+            "--ramp",
+            "30:100ms",
+            "--sedna-in-flight",
+            "2",
+        ],
+        5,
+        pq_rpc::Case::RequireRefill,
+    );
+    let stats: Value = serde_json::from_slice(&run.output.stdout).unwrap();
+    assert!(run.output.status.success(), "{stats}");
+    assert_eq!(stats["txs_executed"], 3);
+    assert_eq!(stats["bundles_accepted"], 12);
+    assert_eq!(stats["bundles_failed"], 0);
 }
 
 #[test]

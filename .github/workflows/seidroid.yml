@@ -32,7 +32,7 @@ jobs:
       shadow: false
       approve-on-success: true
       re-review-on-push: true
-      allowed-bots: seidroid[bot]
+      allowed-bots: seidroid[bot],devin-ai-integration[bot]
       free-disk-space: true
       # The review's sandbox hides the runner's Rust toolchain, clears env, and
       # has no network, so install a pinned toolchain into the sandbox's home,

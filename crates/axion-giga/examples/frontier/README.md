@@ -591,3 +591,118 @@ These are exploratory subdivisions of the existing samples. Fixture
 profiles, configured key counts and traffic phases are available only to
 the offline analysis. The last two columns count stock re-executions and
 fallbacks over the same batches.
+
+## Routing by projected contention
+
+Modes 36 through 39 add a decision before the first EVM call on a
+screened road. The compiled default and the ordinary Block-STM entry
+point use no predictor. These modes are selectable through the existing
+`exact-repair` experiment.
+
+Let a projected label g occur n_g times in n calls. Compute
+
+```math
+D = \frac{1}{n}\sum_g n_g(n_g-1).
+```
+
+D is the mean number of other calls with the same projected label.
+Each unordered pair has a unique earlier call. Thus D/2 is exactly the
+mean number of earlier calls sharing the label, counting unassigned calls
+as zero. This quantity depends on the entire distribution of multiplicities.
+It estimates the potential for conflict. Real aborts depend on reads,
+writes, worker progress and value changes.
+
+For a short screen with one selector, try a still-valid projection from
+the local model. On a cold visit, consider the unique low-support word
+from the distinguishing-prefix rule. Abstain on ambiguity. For w workers
+clamped to the interval from 1 to 64, test D/2 < w - 1. This crossover
+was chosen heuristically from earlier replays and has no optimality
+guarantee. Cold predictions may be wrong. Multi-selector batches and
+batches above 2,048 calls retain the existing prefix strategy. When the
+prefix screen declines a batch entirely, component scheduling and the
+existing repair policy remain available, including the guarded program
+slices and algebraic kernels.
+
+| Mode | Below the crossover | Other available projections |
+|---|---|---|
+| 36 | Use ordinary STM | Train on a retained prefix and schedule lanes |
+| 37 | Observe the STM attempt for later batches | Same as 36 |
+| 38 | Also prearrange likely dependencies inside STM | Same as 36 |
+| 39 | Same as 38 | Also prearrange dense projections inside STM |
+
+The retained path uses the 20-call cold prefix or the 64-call extended
+screen. The optional early stop from mode 35 is disabled here. If every
+pair in a complete successful training prefix exhibits a write followed
+by a read, continue the suffix in order with the existing gas and batch
+interruption checks. No assumption of future dependence is needed to
+execute that suffix correctly.
+
+### Observing an STM attempt
+
+After the workers join and before STM consumes the runs, inspect at
+most 20 existing read sets and write indices. A missing run, unsuccessful
+call, excessive footprint or reset discards the sample. This adds no VM
+calls. Even a complete sample may describe an attempt later superseded
+by a gas correction or fallback. Only the local scheduling model can use
+it. A different fitted mask can correct the next decision. If the attempt
+fell back or aborts exceeded one eighth of the batch and the model has
+no different explanation, force the next visit to refit on the retained
+prefix. No history lock is held during the VM work.
+
+### Scheduling a predicted dependency
+
+The standard sender chains and memory estimates are built first.
+For consecutive occurrences i < j of a predicted label, offer an
+initial handoff from i to j only when i has no handoff and j is ready.
+Each accepted edge points forward and consumes one free outgoing and
+one free incoming position. The initial directed graph remains a union
+of paths, so every path has a ready head. An intervening real sender
+dependency can cause an offer to be skipped. The predictor never writes
+a location estimate. Execution releases each edge once through the same
+mechanism as an initial sender edge. All reads and every re-execution
+still use Block-STM validation. A false positive delays work and a missed
+edge can cause a retry. Neither one can validate a transaction.
+
+### Running the experiment
+
+With the signed fixtures used by `adaptive.sh`, run
+
+```sh
+bash "$lab/routing.sh" target/routing-results
+```
+
+Depth and Decoy use the same three categories and differ in a fourth
+argument controlling the contract's key expression. Depth changes the
+number of repeated calls and keys every two batches. Its calls per shared
+key follow 0, 8, 32, 32, 64, 8, 32, 0. Decoy uses the first argument
+instead, giving eight persistent groups of 32 calls with fresh labels.
+Single concentrates the actual updates in one key per batch. These
+fixtures test the hypothesis class without giving the scheduler profile
+names or key choices. First comprises 16 independent cold seeds. Retest uses the 16 seeds
+from the earlier Early comparison for a matched check against mode 35.
+Fresh tests entirely private keys, a change of key expression and mixed traffic.
+Repair exercises the automatic slices, algebraic repair and mixed programs.
+Orders reuses the previously held-out signed order schedule.
+
+The script rotates four arms through four passes. Each pass starts
+with fresh models and genesis. Tables sum elapsed time within each pass
+before computing ratios. Where arm 17 is included, each candidate uses
+the mean of the two stock times in that pass. The arm 17 row always uses
+arm 1 as the reference to reveal timing noise. The low and high columns
+give the observed range of wall ratios. Each cold seed win compares the
+sum of all four candidate times with the corresponding stock mean.
+Raw comparisons run separately. Arm 38 is the same preselected hybrid
+in every timed comparison. The pooled comparison sums the wall times
+of arm 38 and the stock reference separately across all six experiments
+within each pass before taking the ratio. This weights the workload mix
+by measured runtime and is specific to this suite.
+
+CSV column `basis` is the input mask, `pairs` the numerator of D and
+`projection` the subsequent fit when available. `joined` counts usable
+STM footprint samples in calls and `parked` counts accepted predicted
+edges. `route` is 1 on the STM bypass, 26 or 32 on the corresponding
+lane path and zero on other paths. A complete-chain continuation has
+admission 9, one chain and all calls ordered. Reruns and fallbacks are
+STM counters. Retries and repairs are reported separately for the ordered
+publisher. Timing includes planning, observation, validation, retries
+and fallback. These are local signed replays with synthetic traffic.

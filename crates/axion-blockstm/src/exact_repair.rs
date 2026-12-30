@@ -92,12 +92,20 @@ pub struct RepairStats {
     pub restores: usize,
     pub certified: usize,
     pub detached: usize,
-    /// Inferred prefix strategy (zero if the prefix path was bypassed).
+    /// 1 for the STM bypass, 26 or 32 for lanes, 0 for other actions.
     pub route: usize,
     /// Largest retained label, measured before scheduling the suffix.
     pub largest: usize,
     /// Fitted a sparse singleton projection by eliminating alternatives.
     pub sparse: usize,
+    /// Projected ABI mask available before any execution in this road.
+    pub basis: usize,
+    /// Ordered call pairs with equal projected keys, excluding self.
+    pub pairs: u64,
+    /// Reused STM footprints sampled after workers joined.
+    pub joined: usize,
+    /// Extra initial handoffs, after preserving the sender chains.
+    pub parked: usize,
 }
 
 // Shared by the selector and the window builder. No execution timers, code
@@ -167,8 +175,12 @@ impl ExactRepair {
     /// 33 dispatches between 26 and 32 after fitting the prefix.
     /// 34 also tries single-field elimination on sparse samples.
     /// 35 also stops cold training at a distinguishing observation.
+    /// 36 estimates projected contention before committing to a prefix.
+    /// 37 also learns from read and write sets of joined STM workers.
+    /// 38 adds predicted handoffs on the low-contention STM path.
+    /// 39 also uses predicted handoffs on dense projected partitions.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=35));
+        assert!(matches!(mode, 2..=16 | 18..=39));
         Self {
             config,
             mode,
@@ -184,7 +196,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=35) || !self.config.parallel(txs) {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=39) || !self.config.parallel(txs) {
             let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
@@ -197,11 +209,56 @@ impl ExactRepair {
             } else {
                 self.config.interpreter
             };
-            if matches!(self.mode, 26 | 29..=35) {
+            if matches!(self.mode, 26 | 29..=39) {
                 if let Some(screen) = inference::Prefix::new(txs, state, natives, self.mode) {
+                    let dispatch =
+                        screen.dispatch(&self.projections, txs, self.config.workers.get());
                     let planned = start.elapsed().as_nanos() as u64;
+                    if dispatch.stm {
+                        let mut st = RepairStats {
+                            action: 1,
+                            route: 1,
+                            admission: 11,
+                            planning_ns: planned,
+                            ..Default::default()
+                        };
+                        dispatch.apply(&mut st);
+                        let stm = BlockStm {
+                            interpreter: vm,
+                            ..self.config
+                        };
+                        let mut mask = None;
+                        let mut hot = false;
+                        let mut parked = 0;
+                        let attempt = stm.speculate_observing(
+                            env,
+                            txs,
+                            state,
+                            natives,
+                            |scheduler| {
+                                parked = dispatch.seed(scheduler);
+                            },
+                            |block| {
+                                hot = block.aborts.load(Relaxed) > txs.len() / 8;
+                                if self.mode >= 37 {
+                                    mask = screen.observe_stm(block, &mut st);
+                                }
+                            },
+                        )?;
+                        st.parked = parked;
+                        let expensive = hot || attempt.is_none();
+                        let output = match attempt {
+                            Some(out) => out,
+                            None => vm.sequential().execute(env, txs, state, natives)?,
+                        };
+                        if self.mode >= 37 {
+                            screen.remember_stm(&self.projections, mask, expensive, dispatch.mask);
+                        }
+                        return Ok((output, st));
+                    }
                     let (out, mut st) =
                         self.sliced(env, txs, state, natives, None, Some(&screen))?;
+                    dispatch.apply(&mut st);
                     st.admission = 9;
                     st.action = if st.sequential { 0 } else { 3 };
                     st.planning_ns = planned;
@@ -462,7 +519,22 @@ impl ExactRepair {
         let mut path = self.mode;
         if let Some(inferred) = &learned {
             stats.largest = inferred.largest;
-            if path >= 33 {
+            if path >= 36 && inferred.serial() {
+                // All pairs in the sample conflicted. Keep the work
+                // already done and publish the tail directly in order.
+                outcomes.resize_with(block.txs.len(), || {
+                    Outcome::Rejected(Refusal::GasLimitReached)
+                });
+                if !block
+                    .rerun(publisher, &mut outcomes, skip, remaining, &mut interrupted)
+                    .map_err(Stop::Fatal)?
+                {
+                    return Err(Stop::Sequential);
+                }
+                stats.ordered = outcomes.len();
+                let changes = block.memory.changes().map_err(Stop::Fatal)?;
+                return Ok((EngineOutput { outcomes, changes }, stats));
+            } else if path >= 33 {
                 path = choose_path(block.txs.len(), skip, stats.largest);
             }
             stats.route = path;

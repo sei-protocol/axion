@@ -51,6 +51,20 @@ fn call(profile: &str, ticket: usize, groups: usize) -> (u8, usize) {
 // expression and word five supplies a distinct update amount per call.
 const ROAD: usize = 256;
 
+// Two roads per phase. (Shared calls, shared keys) gives depths
+// 0, 8, 32, 32, 64, 8, 32, 0. Keep depth fixed across one share
+// change and share fixed across several depth changes.
+const DEPTH_PHASES: [(usize, usize); 8] = [
+    (0, 0),
+    (224, 28),
+    (224, 7),
+    (96, 3),
+    (192, 3),
+    (192, 24),
+    (256, 8),
+    (0, 0),
+];
+
 fn arguments(profile: &str, ticket: usize, k: usize, road: usize, roads: usize) -> [usize; 4] {
     // Disjoint labels on every road. The first category is crossed with
     // every true key exactly ROAD / (k*k) times on second and joint.
@@ -71,6 +85,26 @@ fn arguments(profile: &str, ticket: usize, k: usize, road: usize, roads: usize) 
         "random" => {
             second = base + 257 + ticket;
             3
+        }
+        "depth" | "decoy" | "single" => {
+            // Depth and decoy have identical category values. Only the
+            // actual contract key expression differs. Single makes the
+            // true field constant while the first word still varies.
+            let (shared, groups) = DEPTH_PHASES[(road / 2) % DEPTH_PHASES.len()];
+            second = if profile == "single" {
+                base + 33
+            } else if ticket < shared {
+                // Rotate each complete row of labels, so the first
+                // word alone cannot identify the shared key.
+                base + 33 + (ticket + ticket / groups) % groups
+            } else {
+                base + 257 + ticket
+            };
+            if profile == "decoy" {
+                1
+            } else {
+                3
+            }
         }
         "burst" | "blend" => {
             // Only key multiplicity changes. Keep the selector, bytecode,
@@ -165,7 +199,16 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
     assert!(ops <= 3090 && (1..=n).contains(&groups));
     if matches!(
         profile,
-        "first" | "second" | "switch" | "joint" | "random" | "burst" | "blend"
+        "first"
+            | "second"
+            | "switch"
+            | "joint"
+            | "random"
+            | "burst"
+            | "blend"
+            | "depth"
+            | "decoy"
+            | "single"
     ) {
         return argument_fixture(name, profile, ops, groups, seed, n);
     }
@@ -231,6 +274,44 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn depth_changes_independently_of_the_distractor() {
+        let depths = [0, 8, 32, 32, 64, 8, 32, 0];
+        let shared = [0, 224, 224, 96, 192, 192, 256, 0];
+        for k in [2, 4, 8, 16] {
+            let mut seen = BTreeSet::new();
+            for road in 0..16 {
+                let mut actual = BTreeMap::new();
+                let mut distractor = BTreeMap::new();
+                let mut crossed = BTreeMap::<_, BTreeSet<_>>::new();
+                let mut single = BTreeSet::new();
+                for t in tickets(ROAD, 9137 + road as u64) {
+                    let [a, b, c, mode] = arguments("depth", t, k, road, 16);
+                    assert_eq!(mode, 3);
+                    assert_eq!(arguments("decoy", t, k, road, 16), [a, b, c, 1]);
+                    let [x, y, z, flag] = arguments("single", t, k, road, 16);
+                    assert_eq!([x, z, flag], [a, c, 3]);
+                    single.insert(y);
+                    *actual.entry(b).or_insert(0) += 1;
+                    *distractor.entry(a).or_insert(0) += 1;
+                    if t < shared[road / 2] {
+                        crossed.entry(b).or_default().insert(a);
+                    }
+                }
+                assert_eq!(single.len(), 1);
+                assert_eq!(distractor.len(), k);
+                assert!(distractor.values().all(|&count| count == ROAD / k));
+                assert!(crossed.values().all(|keys| keys.len() > 1));
+                assert_eq!(
+                    actual.values().filter(|&&n| n == 1).count(),
+                    ROAD - shared[road / 2]
+                );
+                assert!(actual.values().all(|&n| n == 1 || n == depths[road / 2]));
+                assert!(actual.into_keys().all(|key| seen.insert(key)));
+            }
+        }
+    }
 
     #[test]
     fn burst_and_blend_change_multiplicity_on_the_same_argument() {

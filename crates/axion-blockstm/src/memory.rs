@@ -458,6 +458,29 @@ impl<'a> Memory<'a> {
         Ok(None)
     }
 
+    /// Sample only after all STM workers have joined. Keep the work
+    /// bounded even if one call produced a very large write set.
+    #[cfg(feature = "exact-repair")]
+    pub(crate) fn sample_slots(&self, tx: usize, limit: usize) -> Option<Vec<Location>> {
+        let written = self
+            .written
+            .get(tx)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if written.len() > limit {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for &key in written.iter() {
+            match key {
+                Location::Reset(_) => return None,
+                Location::Slot(..) => slots.push(key),
+                _ => {}
+            }
+        }
+        Some(slots)
+    }
+
     /// Replaces the writes of `tx`. Returns whether it wrote a location its
     /// previous incarnation did not.
     pub(crate) fn record(&self, tx: usize, mut writes: Vec<(Location, Entry)>) -> bool {

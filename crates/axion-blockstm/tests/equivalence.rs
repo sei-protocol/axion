@@ -653,6 +653,137 @@ fn keyed_calls(
 
 #[cfg(feature = "exact-repair")]
 #[test]
+fn bypass_learns_from_stm_without_running_a_training_prefix() {
+    // All keys are disjoint at first. The same field then determines
+    // four long chains before becoming disjoint again. The contract, ABI
+    // and selector stay fixed. Only the observed field values change.
+    let code = hex!("6004358054600101805f52905560205ff3");
+    let cold = keyed_calls(&code, false, |i| [i, 1 + (i / 4) % 2]);
+    let hot = keyed_calls(&code, false, |i| [1 + i % 4, 1 + (i / 4) % 2]);
+    for vm in INTERPRETERS {
+        for mode in [36, 37] {
+            let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+            for (step, (state, txs, env)) in [&cold, &hot, &cold].into_iter().enumerate() {
+                let mut env = *env;
+                env.gas_limit = 30_000_000;
+                let oracle = Sequential.execute(&env, txs, state, &NoNatives).unwrap();
+                let (out, st) = strategy
+                    .execute_with_stats(&env, txs, state, &NoNatives)
+                    .unwrap();
+                assert_eq!(out.outcomes, oracle.outcomes);
+                assert_eq!(out.changes, oracle.changes);
+                if step == 1 {
+                    assert_eq!((st.admission, st.projection, st.chains), (9, 1, 4));
+                    if mode == 37 {
+                        assert_eq!((st.basis, st.pairs), (1, 128 * 31));
+                        assert!((2..=8).contains(&st.ordered));
+                    } else {
+                        assert_eq!(st.ordered, 20);
+                    }
+                } else {
+                    assert_eq!((st.admission, st.action, st.route), (11, 1, 1));
+                    assert_eq!((st.basis, st.pairs), (1, 0));
+                    assert_eq!((st.ordered, st.samples, st.prefix_ns), (0, 0, 0));
+                    if mode == 37 {
+                        assert_eq!((st.joined, st.projection), (20, 1));
+                    } else {
+                        assert_eq!(st.joined, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn predicted_handoffs_respect_real_sender_chains_and_refusals() {
+    // At first the true label is unique. It repeats after 32 calls.
+    // The first 20 calls are indistinguishable from a private road.
+    // Sender 21's actual nonce successor takes priority over call 53.
+    let code = hex!("6004358054600101805f52905560205ff3");
+    for repeat in [false, true] {
+        let (state, txs, env) = keyed_calls(&code, repeat, |i| [1 + i % 32, 1 + (i / 4) % 2]);
+        for gas_limit in [8_000_000, 30_000_000] {
+            let env = Env { gas_limit, ..env };
+            let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+            assert_eq!(
+                matches!(oracle.outcomes[44], Outcome::Rejected(_)),
+                gas_limit == 8_000_000
+            );
+            for vm in INTERPRETERS {
+                for mode in [38, 39] {
+                    let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+                    let (out, st) = strategy
+                        .execute_with_stats(&env, &txs, &state, &NoNatives)
+                        .unwrap();
+                    assert_eq!((st.admission, st.basis, st.pairs), (11, 1, 128 * 3));
+                    assert_eq!(st.parked, 96 - usize::from(repeat));
+                    assert_eq!(out.outcomes, oracle.outcomes);
+                    assert_eq!(out.changes, oracle.changes);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn a_wrong_handoff_can_never_substitute_for_validation() {
+    // The first 20 calls increment arg0. Later calls share arg1,
+    // undoing the apparent independence of the 32 predicted groups.
+    let code = hex!("601460043511600f576004356013565b6024355b8054600101805f52905560205ff3");
+    let (state, txs, mut env) = keyed_calls(&code, false, |i| {
+        let first = if i <= 20 { i } else { 21 + i % 32 };
+        [first, 60 + (i / 4) % 2]
+    });
+    env.gas_limit = 30_000_000;
+    let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    for vm in INTERPRETERS {
+        for mode in [38, 39] {
+            let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+            for step in 0..3 {
+                let (out, st) = strategy
+                    .execute_with_stats(&env, &txs, &state, &NoNatives)
+                    .unwrap();
+                if step == 0 {
+                    assert_eq!(st.parked, 108 - 32);
+                    assert_eq!(st.admission, 11);
+                }
+                assert_eq!(out.outcomes, oracle.outcomes);
+                assert_eq!(out.changes, oracle.changes);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn complete_sample_keeps_prefix_and_obeys_gas_and_batch_checks() {
+    // The true key is constant even though both input labels vary.
+    let code = hex!("5f8054600101805f52905560205ff3");
+    for repeat in [true, false] {
+        let (state, txs, env) = four_key_calls(&code, repeat);
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        assert!(matches!(oracle.outcomes[44], Outcome::Rejected(_)));
+        for vm in INTERPRETERS {
+            let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), 37);
+            for _ in 0..2 {
+                let (out, st) = strategy
+                    .execute_with_stats(&env, &txs, &state, &NoNatives)
+                    .unwrap();
+                assert_eq!(out.outcomes, oracle.outcomes);
+                assert_eq!(out.changes, oracle.changes);
+                assert_eq!((st.admission, st.route, st.chains), (9, 0, 1));
+                assert_eq!((st.ordered, st.retried, st.detached), (txs.len(), 0, 0));
+                assert!(!st.sequential, "the original prefix should be retained");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
 fn adaptive_projection_is_only_a_queue_hint() {
     // All samples modify slot[arg0]. Vary the multiplicity after the
     // retained prefix. In the last case the suffix actually increments
@@ -720,7 +851,8 @@ fn adaptive_models_survive_switches_and_repeated_senders() {
     let engines = INTERPRETERS
         .into_iter()
         .flat_map(|vm| {
-            [33, 34, 35].map(|mode| axion_blockstm::ExactRepair::with_mode(engine(vm), mode))
+            [33, 34, 35, 36, 37, 38, 39]
+                .map(|mode| axion_blockstm::ExactRepair::with_mode(engine(vm), mode))
         })
         .collect::<Vec<_>>();
     let mut rng = Rng(0x6125);
@@ -745,7 +877,7 @@ fn adaptive_models_survive_switches_and_repeated_senders() {
             let (out, stats) = executor
                 .execute_with_stats(&env, &txs, &state, &NoNatives)
                 .unwrap();
-            assert_eq!(stats.admission, 9);
+            assert!(matches!(stats.admission, 9 | 11));
             assert_eq!(out.outcomes, oracle.outcomes, "seed {seed}");
             assert_eq!(out.changes, oracle.changes, "seed {seed}");
         }

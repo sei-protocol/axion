@@ -117,6 +117,26 @@ impl Scheduler {
         *self.ready_exec[tx / 64].get_mut() &= !(1u64 << (tx % 64));
     }
 
+    /// Optional queue ordering only. An edge always points forward,
+    /// consumes an empty handoff slot and parks a previously ready call.
+    /// No sender edge is overwritten and no memory estimate is created.
+    #[cfg(feature = "exact-repair")]
+    pub(crate) fn try_park_hint(&mut self, previous: usize, tx: usize) -> bool {
+        if previous >= tx
+            || tx >= self.len
+            || self.status[tx].get_mut().unwrap().1 != Status::Ready
+            || self.dependents[previous]
+                .get_mut()
+                .unwrap()
+                .sender_next
+                .is_some()
+        {
+            return false;
+        }
+        self.park_sender(previous, tx);
+        true
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.done.load(SeqCst)
     }
@@ -473,6 +493,32 @@ mod tests {
                     "seed {seed} tx {tx}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "exact-repair")]
+    #[test]
+    fn hints_never_replace_sender_edges_or_park_twice() {
+        let mut scheduler = Scheduler::new(6);
+        scheduler.park_sender(1, 3);
+        assert!(!scheduler.try_park_hint(1, 2));
+        assert!(!scheduler.try_park_hint(0, 3));
+        assert!(!scheduler.try_park_hint(5, 1));
+        assert!(!scheduler.try_park_hint(1, 1));
+        assert!(scheduler.try_park_hint(0, 1));
+        assert!(scheduler.try_park_hint(3, 5));
+        assert!(!scheduler.try_park_hint(2, 5));
+        assert!(scheduler.try_park_hint(2, 4));
+        for (i, j) in [(0, 1), (1, 3), (3, 5), (2, 4)] {
+            assert_eq!(
+                scheduler.dependents[i]
+                    .get_mut()
+                    .unwrap()
+                    .sender_next
+                    .unwrap()
+                    .get(),
+                j
+            );
         }
     }
 

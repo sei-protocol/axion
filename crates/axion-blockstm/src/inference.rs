@@ -56,6 +56,10 @@ impl Book {
         }
     }
 
+    fn peek(&self, key: Context) -> Option<u8> {
+        self.0.get(&key).filter(|(_, ttl)| *ttl > 0).map(|p| p.0)
+    }
+
     fn cached(&mut self, key: Context) -> Option<u8> {
         let v = self.0.get_mut(&key)?;
         if v.1 == 0 {
@@ -554,6 +558,45 @@ pub(super) enum Prefix {
     Extended(Box<Screen<64>>),
 }
 
+/// Ordered pairs sharing a projected key, including every repeated
+/// label. Dividing by n gives the mean number of competitors per call.
+/// Unassigned calls contribute zero. This is a cost estimate only.
+#[derive(Default)]
+pub(super) struct Dispatch {
+    pub mask: u8,
+    pub pairs: u64,
+    pub stm: bool,
+    edges: Vec<(usize, usize)>,
+}
+
+impl Dispatch {
+    pub fn apply(&self, stats: &mut RepairStats) {
+        stats.basis = self.mask as usize;
+        stats.pairs = self.pairs;
+    }
+
+    fn measure(&mut self, keys: impl Iterator<Item = Option<u64>>, link: bool) {
+        let mut groups = HashMap::<u64, (u64, usize), Fx>::default();
+        for (i, key) in keys.enumerate() {
+            let Some(key) = key else { continue };
+            let (seen, last) = groups.entry(key).or_default();
+            if link && *seen != 0 {
+                self.edges.push((*last, i));
+            }
+            self.pairs += 2 * *seen;
+            *seen += 1;
+            *last = i;
+        }
+    }
+
+    pub fn seed(&self, scheduler: &mut crate::scheduler::Scheduler) -> usize {
+        self.edges
+            .iter()
+            .filter(|&&(a, b)| scheduler.try_park_hint(a, b))
+            .count()
+    }
+}
+
 impl Prefix {
     pub fn new(
         txs: &[DecodedTx],
@@ -577,6 +620,90 @@ impl Prefix {
             Self::Extended(s) => s.key,
         }
     }
+    pub fn dispatch(&self, book: &Mutex<Book>, txs: &[DecodedTx], workers: usize) -> Dispatch {
+        // Large windows and multiple selectors keep the normal fit.
+        let Self::Short(s) = self else {
+            return Dispatch::default();
+        };
+        if s.mode < 36 || s.fields.iter().any(|f| f.0[4] != s.fields[0].0[4]) {
+            return Dispatch::default();
+        }
+        let lock = || book.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = lock().peek(s.key);
+        let mask = prior.or_else(|| distinguish(&s.fields).map(|(_, m)| m));
+        let Some(mask) = mask.filter(|&m| m != 0 && m != QUIET) else {
+            return Dispatch::default();
+        };
+        let selector = txs[0].input().get(..4);
+        if txs.iter().any(|t| t.input().get(..4) != selector) {
+            return Dispatch::default();
+        }
+        let mut decision = Dispatch {
+            mask,
+            ..Default::default()
+        };
+        decision.measure(
+            txs.iter().map(|t| Fields::new(t.input()).key(mask)),
+            s.mode >= 38,
+        );
+        // Fewer than one projected predecessor per other worker on
+        // average. Keep the crossover exposed as an experimental rule.
+        decision.stm = s.mode == 39
+            || decision.pairs
+                < 2 * txs.len() as u64 * workers.clamp(1, 64).saturating_sub(1) as u64;
+        if decision.stm && prior.is_some() {
+            // Normal training consumes a visit only on the other path.
+            let mut hints = lock();
+            if hints.peek(s.key) == prior {
+                hints.cached(s.key);
+            }
+        }
+        decision
+    }
+
+    // Training on a bypass is observational. Failed, partial and
+    // subsequently discarded attempts may be misleading. A sample can
+    // change only a future scheduling hint, never a read or a write.
+    pub fn observe_stm(&self, block: &Block<'_>, stats: &mut RepairStats) -> Option<u8> {
+        let Self::Short(s) = self else { return None };
+        let mut rows: [Footprint; N] = std::array::from_fn(|_| Footprint::default());
+        for (i, row) in rows.iter_mut().enumerate() {
+            let guard = block.runs.get(i)?.lock().unwrap_or_else(|e| e.into_inner());
+            let run = guard.as_ref()?;
+            if !matches!(&run.outcome, Outcome::Executed(result) if result.is_success())
+                || !row.capture(run, &[])
+            {
+                return None;
+            }
+            row.written = block.memory.sample_slots(i, LIMIT)?;
+        }
+        let actual = observed(&rows);
+        let (mut mask, info) = fit(&s.choices, &actual);
+        if mask == 0 {
+            if let Some(unique) = by_elimination(&s.fields, &rows, &actual, N) {
+                mask = unique;
+                stats.sparse = 1;
+            }
+        }
+        stats.joined = N;
+        stats.collision_mbits = info;
+        stats.projection = mask as usize;
+        Some(mask)
+    }
+
+    pub fn remember_stm(&self, book: &Mutex<Book>, mask: Option<u8>, expensive: bool, basis: u8) {
+        let mut hints = book.lock().unwrap_or_else(|e| e.into_inner());
+        // An expensive attempt that rediscovers the same misleading
+        // rule should not keep renewing it indefinitely.
+        if let Some(mask) = mask.filter(|&m| m != 0 && (!expensive || m != basis)) {
+            hints.save(self.key(), mask);
+        } else if expensive {
+            // A failed fit after contention makes us pay for a fresh
+            // prefix on the next visit, even with no previous model.
+            hints.save(self.key(), 0);
+        }
+    }
+
     pub fn train(
         &self,
         book: &Mutex<Book>,
@@ -679,7 +806,9 @@ impl<const K: usize> Screen<K> {
     ) -> Result<components::Plan, Stop> {
         let start = Instant::now();
         let lock = || book.lock().unwrap_or_else(|e| e.into_inner());
-        let prior = lock().cached(self.key);
+        let prior = lock()
+            .cached(self.key)
+            .filter(|&m| self.mode < 36 || m != 0);
         let early = if self.mode == 35 && prior.is_none() {
             distinguish(&self.fields)
         } else {
@@ -732,10 +861,12 @@ impl<const K: usize> Screen<K> {
                 signal.changed = true;
             }
         }
+        let mut clique = false;
         if outcomes.len() == K && valid {
             let actual = observed(&footprints);
             signal.refresh = true;
             (signal.mask, signal.info) = fit(&self.choices, &actual);
+            clique = self.mode >= 36 && count(&actual) as usize == K * (K - 1) / 2;
             if self.mode >= 34 && signal.mask == 0 {
                 if let Some(mask) = by_elimination(&self.fields, &footprints, &actual, K) {
                     signal.mask = mask;
@@ -745,8 +876,12 @@ impl<const K: usize> Screen<K> {
             lock().save(self.key, signal.mask);
         }
         signal.apply(stats);
-        let plan = labels(signal.mask, block.txs)
-            .unwrap_or_else(|| components::Plan::free(block.txs.len()));
+        let plan = if clique {
+            components::Plan::one_chain(block.txs.len())
+        } else {
+            labels(signal.mask, block.txs)
+                .unwrap_or_else(|| components::Plan::free(block.txs.len()))
+        };
         stats.chains = plan.chains;
         stats.linked = plan.linked;
         stats.prefix_ns = start.elapsed().as_nanos() as u64;
@@ -763,6 +898,24 @@ mod tests {
             let i = i as u64;
             Fields([1 + i % 4, 1 + i / 4 % 2, 1 + i / 8 % 2, 0, 1])
         })
+    }
+
+    #[test]
+    fn peers_measure_frequency_and_omit_private_keys() {
+        let mut decision = Dispatch::default();
+        decision.measure([None, None, Some(1), Some(2)].into_iter(), true);
+        assert_eq!(decision.pairs, 0);
+        let mut decision = Dispatch::default();
+        decision.measure(
+            [Some(5), None, Some(5), Some(7), Some(7), Some(5)].into_iter(),
+            true,
+        );
+        assert_eq!(decision.pairs, 8);
+        assert_eq!(decision.edges, vec![(0, 2), (3, 4), (2, 5)]);
+        let mut decision = Dispatch::default();
+        decision.measure((0..256).map(|i| Some(i % 8)), false);
+        assert_eq!(decision.pairs, 256 * 31);
+        assert!(decision.edges.is_empty());
     }
 
     #[test]

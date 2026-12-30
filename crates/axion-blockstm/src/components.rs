@@ -255,6 +255,17 @@ impl Plan {
             probes: 0,
         }
     }
+    pub(super) fn one_chain(n: usize) -> Self {
+        Self {
+            roles: vec![Role::Chain(0); n],
+            chains: 1,
+            linked: n,
+            largest: n,
+            staged: 0,
+            probes: 0,
+        }
+    }
+
     pub(super) fn from_labels(labels: Vec<Option<u64>>) -> Option<Self> {
         let n = labels.len();
         let mut counts = HashMap::<u64, usize, Fx>::default();

@@ -152,6 +152,21 @@ impl BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<Option<EngineOutput>, EngineError> {
+        self.speculate_observing(env, txs, state, natives, |_| {}, |_| {})
+    }
+
+    // The ordinary engine supplies a no-op, monomorphized away. A research
+    // observer sees one joined attempt with its own local counters. It runs
+    // before finish can consume the read sets or repair a gas-limited suffix.
+    fn speculate_observing(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        prepare: impl FnOnce(&mut Scheduler),
+        observe: impl FnOnce(&Block<'_>),
+    ) -> Result<Option<EngineOutput>, EngineError> {
         if !self.parallel(txs) {
             METRICS.record_sequential();
             return Ok(None);
@@ -170,6 +185,8 @@ impl BlockStm {
                 scheduler.park_sender(previous, index);
                 Some((previous, Location::Account(Address::from(tx.sender))))
             }));
+        // Optional hints have lower priority than all real sender edges.
+        prepare(scheduler);
         rayon::scope(|scope| {
             for _ in 1..self.workers.get() {
                 scope.spawn(|_| block.work());
@@ -181,6 +198,7 @@ impl BlockStm {
             block.defer_drop();
             return Err(error);
         }
+        observe(&block);
         let aborts = block.aborts.load(Relaxed);
         let conflicts = block.conflicts.each_ref().map(|c| c.load(Relaxed));
         if block.contended.load(SeqCst) {

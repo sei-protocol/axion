@@ -22,6 +22,10 @@ One microbatch has one Sedna ID, one commitment and one set of PIVOT-K shares. M
 
 The loader uses `plan_rateless_first_round` for flexible widths without a bounty. It trims padding on a single row per lane while keeping the source count and inclusion threshold unchanged. If a smaller wire cannot carry the gas reservation or fails the decode bound, the original width stays in place. Fixed-grid, explicit-overhead and MDS plans keep their own rules.
 
+The sender then compares one-row plans within the certified first round. It ranks them by reconstruction work with all contacted lanes present, then by lane count, wire bytes and summed lane reservation. It charges at most `K + 16` rows just as the accumulator does. A candidate may use at most 3% more raw bytes and 11% more aggregate proposal gas than the trimmed plan. Neither fan-out, inclusion failure probability nor early reconstruction probability may increase. These are sender defaults. They leave the execution charge, consensus limits and codec unchanged.
+
+For example, with 40 eligible lanes, 13 withholding lanes, a 35,374-byte payload and 2,000,000 gas, the sender selects 19 of 32 instead of 25 of 38. The new plan fits 128 such solves within the road work budget. This estimate assumes enough remaining gas and timely lane publication.
+
 The client prepares the pages for all lanes before dispatch. Compare the increase in `axion_sedna_incomplete_first_road_total` with that in `axion_sedna_new_payloads_total` to see how often new groups survive their first road below threshold. An ID expiring on its first road cannot carry over. `axion_sedna_deferred_payload_roads_total` counts ready groups left waiting for gas or decode work at each road end. `axion_sedna_checkpoint_symbol_bytes_total` counts newly emitted symbol values including indices and lane keys. It excludes other checkpoint records and storage overhead.
 
 ## Validator admission

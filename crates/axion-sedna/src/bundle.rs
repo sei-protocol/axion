@@ -62,7 +62,7 @@ pub const MAX_OPS_PER_SYMBOL_BYTE: u64 = 256;
 /// Cap each lane reservation in proportion to the signed bundle's wire size.
 pub const MAX_GAS_PER_BYTE: u64 = 128;
 
-fn row_ops(k: u64, width: u64) -> u64 {
+pub(crate) fn row_ops(k: u64, width: u64) -> u64 {
     k.saturating_mul(k + width)
 }
 

@@ -941,7 +941,10 @@ mod tests {
         assert_eq!(client.plan_for_payload(3382, 4).unwrap().lanes, 5);
         assert_eq!(client.plan_for_payload(3382, 1), Some(short));
 
-        let payload = vec![0x42; 4408];
+        // The small payload can save one lane within the wire budget.
+        // An eight-member group still needs all five to stay within it.
+        assert_eq!(client.plan_for_payload(4408, 1).unwrap().lanes, 4);
+        let payload = vec![0x42; 35_374];
         let plan = client.plan_for_payload(payload.len(), 1).unwrap();
         assert_eq!(plan.lanes, 5);
         assert_eq!(client.ratchet().round(), 0);

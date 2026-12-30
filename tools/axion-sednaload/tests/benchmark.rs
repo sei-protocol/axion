@@ -174,6 +174,14 @@ impl Mock {
             }
             "eth_getTransactionReceipt" => {
                 let hash = first().parse().unwrap();
+                // Plain submissions use separate RPCs. Let both members of
+                // the step arrive before making the mixed receipts visible.
+                if case == Case::RevertFirst
+                    && !self.plain.is_empty()
+                    && self.plain.len() < self.senders.len()
+                {
+                    return Value::Null;
+                }
                 // One hash cannot complete until the other sender has reused
                 // its nonce stream. A wave-wide barrier would time out.
                 if case == Case::LaggingHash
@@ -612,16 +620,51 @@ fn plain_pq_ramp_uses_individual_transaction_hashes() {
 }
 
 #[test]
-fn receipt_failure_stops_the_next_wave_without_losing_successful_members() {
+fn receipt_failure_stops_the_next_step_without_losing_successful_members() {
+    // Independent hash polls can finish in either order. A successful sender
+    // may advance within a step before the other sender's revert is observed.
+    // The next step, however, must wait for all receipts and never start.
     for mode in ["plain", "sedna"] {
         let (mock, stats) = run(
-            &["--mode", mode, "--seed", "1,2", "--count", "4"],
+            &[
+                "--mode",
+                mode,
+                "--seed",
+                "1,2",
+                "--ramp",
+                "2000:1ms,2000:1ms",
+            ],
             Case::RevertFirst,
+        );
+        assert_eq!(stats["txs_requested"], 4);
+        assert_eq!(stats["ramp_steps"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            stats["stop_reason"],
+            format!("{:#x} reverted", mock.receipts[0])
         );
         assert_eq!(stats["txs_attempted"], 2);
         assert_eq!(stats["txs_submitted"], 2);
         assert_eq!(stats["txs_reverted"], 1);
         assert_eq!(stats["txs_executed"], 1);
+        mock.assert_receipts(&mock.transactions());
+    }
+}
+
+#[test]
+fn receipt_failure_stops_an_unpaced_sender_before_its_next_nonce() {
+    for mode in ["plain", "sedna"] {
+        let (mock, stats) = run(
+            &["--mode", mode, "--seed", "1", "--count", "2"],
+            Case::RevertFirst,
+        );
+        assert_eq!(stats["txs_attempted"], 1);
+        assert_eq!(stats["txs_submitted"], 1);
+        assert_eq!(stats["txs_reverted"], 1);
+        assert_eq!(stats["txs_executed"], 0);
+        assert_eq!(
+            stats["stop_reason"],
+            format!("{:#x} reverted", mock.receipts[0])
+        );
         mock.assert_receipts(&mock.transactions());
     }
 }

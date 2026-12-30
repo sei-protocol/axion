@@ -24,7 +24,7 @@ pub use bundle::{
 pub use codec::{CodecError, Variant};
 pub use planner::{
     early_decode_prob, hypergeom_lt, plan_mds, plan_mds_with_gas, plan_naive, plan_rateless,
-    plan_rateless_compact, plan_rateless_first_round, plan_rateless_with_gas, MdsPlan, NaivePlan,
-    RatelessPlan,
+    plan_rateless_compact, plan_rateless_first_round, plan_rateless_first_round_with_policy,
+    plan_rateless_with_gas, MdsPlan, NaivePlan, RatelessPlan,
 };
 pub use ratchet::{effective_cartel_fraction, ratchet_delay_prob, SenderRatchet};

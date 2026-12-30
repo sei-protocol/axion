@@ -397,6 +397,22 @@ pub fn plan_rateless_first_round(
     gas_limit: u64,
     seed_widths: &[usize],
 ) -> Option<RatelessPlan> {
+    plan_rateless_first_round_with_policy(n, c_e, delta, payload_len, gas_limit, seed_widths, false)
+}
+
+/// With five eligible lanes and one possible omission, optionally spend
+/// up to 6% more bytes than the trimmed seed to recover from three of four
+/// contacted lanes. All other candidates keep the usual 3% wire budget.
+/// The 11% aggregate reservation and both probability limits are unchanged.
+pub fn plan_rateless_first_round_with_policy(
+    n: usize,
+    c_e: usize,
+    delta: f64,
+    payload_len: usize,
+    gas_limit: u64,
+    seed_widths: &[usize],
+    prefer_three_of_four: bool,
+) -> Option<RatelessPlan> {
     let mut plan = plan_rateless_compact(
         n,
         c_e,
@@ -428,6 +444,7 @@ pub fn plan_rateless_first_round(
         c_e,
         SIGMA_LEN + payload_len,
         gas_limit,
+        prefer_three_of_four && n == 5 && c_e == 1 && plan.failure_prob == 0.0,
     ))
 }
 
@@ -435,6 +452,7 @@ pub fn plan_rateless_first_round(
 // per-entry and per-road limits. Compare every candidate with the same seed
 // so successive improvements cannot compound either allowance.
 const EXTRA_WIRE_PERCENT: usize = 3;
+const THREE_OF_FOUR_WIRE_PERCENT: usize = 6;
 const EXTRA_LANE_GAS_PERCENT: u128 = 11;
 
 // Field order is the tie-breaking order for feasible plans.
@@ -472,12 +490,12 @@ fn prefer_lower_work(
     c_e: usize,
     msg: usize,
     gas_limit: u64,
+    prefer_three_of_four: bool,
 ) -> RatelessPlan {
     let honest = n - c_e;
     let mut best = seed;
     let mut cost = first_round_cost(seed, msg, gas_limit);
     let max_gas = cost.gas * (100 + EXTRA_LANE_GAS_PERCENT) / 100;
-    let max_bytes = seed.total_bytes * (100 + EXTRA_WIRE_PERCENT) / 100;
 
     // One certified row per lane. At most 255 lanes, as for the seed.
     // For fixed k only the smallest feasible fan-out can improve the score.
@@ -492,6 +510,14 @@ fn prefer_lower_work(
         if bytes > MAX_BUNDLE_LEN || check_reservation(gas, bytes).is_err() {
             continue;
         }
+        // With one omission and zero failure probability, k = 3 needs
+        // exactly four contacted lanes. Never relax the budget for k = 2.
+        let allowance = if prefer_three_of_four && k == 3 {
+            THREE_OF_FOUR_WIRE_PERCENT
+        } else {
+            EXTRA_WIRE_PERCENT
+        };
+        let max_bytes = seed.total_bytes * (100 + allowance) / 100;
         let limit = seed.lanes.min(max_bytes / bytes).min(k + c_e);
         // Zero risk requires all k honest lanes even if every withholding
         // lane is sampled. Otherwise the failure tail decreases with m.
@@ -542,6 +568,36 @@ mod tests {
     use super::*;
 
     const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
+
+    #[test]
+    fn three_of_four_only_relaxes_the_five_lane_wire_budget() {
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        let (len, gas) = (35_374, 2_000_000);
+        let standard =
+            |n, faults, bytes| plan_rateless_first_round(n, faults, 1e-4, bytes, gas, grid);
+        let opt_in = |n, faults, bytes| {
+            plan_rateless_first_round_with_policy(n, faults, 1e-4, bytes, gas, grid, true)
+        };
+        let base = standard(5, 1, len).unwrap();
+        let plan = opt_in(5, 1, len).unwrap();
+        let before = first_round_cost(base, SIGMA_LEN + len, gas);
+        let after = first_round_cost(plan, SIGMA_LEN + len, gas);
+        assert_eq!((base.decode_threshold, base.lanes), (4, 5));
+        assert_eq!((plan.decode_threshold, plan.lanes), (3, 4));
+        assert_eq!((plan.failure_prob, plan.early_decode_prob), (0.0, 0.0));
+        assert_eq!((before.bytes, after.bytes), (45_820, 48_456));
+        assert!(100 * after.bytes <= 106 * before.bytes);
+        assert!(100 * after.gas <= 111 * before.gas);
+        assert!(after.ops < before.ops);
+
+        // The extra share bytes exceed the 6% cap for a 128 KiB payload.
+        let max = MAX_PAYLOAD_LEN as usize;
+        assert_eq!(standard(5, 1, max).unwrap().lanes, 5);
+        assert_eq!(opt_in(5, 1, max), standard(5, 1, max));
+        for (n, faults) in [(4, 1), (5, 0), (5, 2), (40, 13)] {
+            assert_eq!(opt_in(n, faults, len), standard(n, faults, len));
+        }
+    }
 
     #[test]
     fn first_round_avoids_the_forty_lane_road_budget_cliff() {

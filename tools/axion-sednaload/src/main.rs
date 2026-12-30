@@ -146,6 +146,14 @@ struct Args {
     #[arg(long)]
     fixed_symbol_grid: bool,
 
+    /// Allow a three-of-four plan for five eligible lanes and one fault.
+    #[arg(long, conflicts_with = "fixed_symbol_grid")]
+    prefer_three_of_four: bool,
+
+    /// Coalesce partial groups briefly when more signatures are due.
+    #[arg(long)]
+    adaptive_batching: bool,
+
     /// Maximum concurrent groups of per-lane requests.
     #[arg(long, default_value = "4")]
     sedna_in_flight: std::num::NonZeroUsize,
@@ -532,6 +540,41 @@ struct Benchmark<'a> {
     summary: Summary,
 }
 
+// Query independent accounts concurrently before the first timed step. Keep
+// the seed order stable even if the RPC replies arrive in a different order.
+async fn prepare_senders(args: &Args, observer: &HttpClient) -> Result<Vec<Sender>, String> {
+    const NONCE_WINDOW: usize = 16;
+    let mut senders = Vec::with_capacity(args.seeds.len());
+    let mut addresses = BTreeSet::new();
+    let mut queries = JoinSet::new();
+    for seeds in args.seeds.chunks(NONCE_WINDOW) {
+        for &seed in seeds {
+            let sender = Account::new(seed, args.chain_id, args.auth)?;
+            let address = sender.address;
+            if !addresses.insert(address) {
+                return Err("duplicate payload sender".into());
+            }
+            let slot = senders.len();
+            let rpc = observer.clone();
+            queries.spawn(async move { (slot, rpc::nonce(&rpc, address, "pending").await) });
+            let sk = EdSigningKey::from_bytes(&seed_bytes(seed, args.auth));
+            senders.push((Arc::new(sender), sk, 0));
+        }
+        while let Some(joined) = queries.join_next().await {
+            let (slot, result) = joined.map_err(|e| format!("nonce query failed ({e})"))?;
+            let start = result?;
+            if args.start_nonce.is_some_and(|requested| requested != start) {
+                return Err(format!(
+                    "expected pending nonce {start} for {:#x}",
+                    senders[slot].0.address
+                ));
+            }
+            senders[slot].2 = start;
+        }
+    }
+    Ok(senders)
+}
+
 impl Benchmark<'_> {
     async fn run(
         &mut self,
@@ -578,29 +621,14 @@ impl Benchmark<'_> {
         self.observer = self.lanes[&first.lane].clone();
         // Independent Sedna IDs can complete out of order. Keep at most one
         // outstanding nonce per sender, including in the plain control.
-        let mut senders = Vec::new();
-        let mut addresses = BTreeSet::new();
-        for &seed in &args.seeds {
-            let sender = Account::new(seed, args.chain_id, args.auth)?;
-            if !addresses.insert(sender.address) {
-                return Err("duplicate payload sender".into());
-            }
-            let start = rpc::nonce(&self.observer, sender.address, "pending").await?;
-            if args.start_nonce.is_some_and(|requested| requested != start) {
-                return Err(format!(
-                    "expected pending nonce {start} for {:#x}",
-                    sender.address
-                ));
-            }
-            let sk = EdSigningKey::from_bytes(&seed_bytes(seed, args.auth));
-            senders.push((Arc::new(sender), sk, start));
-        }
+        let mut senders = prepare_senders(args, &self.observer).await?;
         let cfg = SednaPlanConfig {
             variant: match args.variant {
                 CodecChoice::Rateless => Variant::Rateless,
                 CodecChoice::Mds => Variant::Mds,
             },
             epsilon: args.epsilon,
+            prefer_three_of_four: args.prefer_three_of_four,
             gas_limit,
             bounty: args.bounty,
             expiry_window: args.expiry_window,

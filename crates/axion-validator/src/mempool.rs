@@ -465,6 +465,11 @@ impl Mempool {
         }
     }
 
+    #[cfg(feature = "sedna")]
+    pub(crate) fn has_sedna(&self) -> bool {
+        !self.sedna_queue.is_empty()
+    }
+
     /// Preflight never reserves space. Only an exact pending retry can
     /// skip verification, even when the queue is full.
     #[cfg(feature = "sedna")]

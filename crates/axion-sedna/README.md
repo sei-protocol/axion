@@ -28,9 +28,13 @@ The sender then compares one-row plans within the certified first round. It rank
 
 For example, with 40 eligible lanes, 13 withholding lanes, a 35,374-byte payload and 2,000,000 gas, the sender selects 19 of 32 instead of 25 of 38. The new plan fits 128 such solves within the road work budget. This estimate assumes enough remaining gas and timely lane publication.
 
+The optional `prefer_three_of_four` sender policy raises the wire allowance to 6% only for a zero-failure three-of-four candidate with five eligible lanes and one possible omission. With a 35,374-byte payload and 2,000,000 gas, this changes four-of-five recovery to three-of-four. The total bundle size rises from 45,820 to 48,456 bytes and aggregate lane reservations rise from 2,500,000 to 2,666,668 gas. The sender still pays ordinary execution fees. The candidate must satisfy the existing probability, work and reservation limits. Different groups can sample different lanes, so a batched request can still contact all five validators.
+
 The client prepares the pages for all lanes before dispatch. Compare the increase in `axion_sedna_incomplete_first_road_total` with that in `axion_sedna_new_payloads_total` to see how often new groups survive their first road below threshold. An ID expiring on its first road cannot carry over. `axion_sedna_deferred_payload_roads_total` counts ready groups left waiting for gas or decode work at each road end. `axion_sedna_checkpoint_symbol_bytes_total` counts newly emitted symbol values including indices and lane keys. It excludes other checkpoint records and storage overhead.
 
 ## Validator admission
+
+When an empty Sedna queue receives its first shard, the validator can seal a partial lane block as soon as the existing road interval permits. It rechecks the queue and capacity before sealing. Further arrivals while the queue is nonempty share that wakeup. Periodic ticks still handle full blocks, retry blocked lanes and drive normal consensus work. The wakeup does not change the road interval or release a held view.
 
 Send each bundle to its addressed validator with `sedna_sendBundle` or group several for the same validator with `sedna_sendBundles`. The latter takes one positional array of 1 to 64 hex wires, at most 1 MiB in aggregate after hex decoding. Each wire may contain up to 128 KiB. Bad request shape, count or aggregate size fails the whole request before submission. Otherwise the response contains one pair per input in order, either `[id, null]` or `[null, error]`. A malformed wire or a refused bundle does not prevent admission of the others. The ID is the coded payload ID. Admission does not guarantee inclusion or execution.
 

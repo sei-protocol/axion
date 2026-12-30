@@ -5,8 +5,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axion_sedna::{
-    build_bundles_from, plan_mds_with_gas, plan_rateless_first_round, plan_rateless_with_gas,
-    Bundle, LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
+    build_bundles_from, plan_mds_with_gas, plan_rateless_first_round_with_policy,
+    plan_rateless_with_gas, Bundle, LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
 };
 use ed25519_dalek::SigningKey;
 use jsonrpsee::core::client::ClientT;
@@ -27,6 +27,9 @@ pub struct LaneEndpoint {
 #[derive(Debug, Clone)]
 pub struct SednaPlanConfig {
     pub variant: Variant,
+    /// Allow a 6% wire premium for a three-of-four plan on five eligible
+    /// lanes with one fault. Only applies to flexible, zero-bounty sends.
+    pub prefer_three_of_four: bool,
     pub epsilon: f64,
     pub gas_limit: u64,
     pub bounty: u64,
@@ -45,6 +48,7 @@ impl Default for SednaPlanConfig {
     fn default() -> Self {
         Self {
             variant: Variant::Rateless,
+            prefer_three_of_four: false,
             epsilon: 1e-4,
             gas_limit: 21_000,
             bounty: 0,
@@ -293,7 +297,7 @@ impl SednaClient {
                         &[64, 128, 256, 512, 1024],
                     )
                 } else {
-                    plan_rateless_first_round(
+                    plan_rateless_first_round_with_policy(
                         n,
                         byzantine,
                         self.config.epsilon,
@@ -304,6 +308,7 @@ impl SednaClient {
                         } else {
                             &[64, 128, 256, 512, 1024]
                         },
+                        self.config.prefer_three_of_four,
                     )
                 }?;
                 RoundPlan {
@@ -924,6 +929,67 @@ mod tests {
         let fixed = auto.with_fixed_symbol_grid().plan_for_payload(3382, 1);
         assert_eq!(fixed, client(1000).plan_for_payload(3382, 1));
         assert_eq!(fixed.unwrap().symbols_per_lane, 19);
+    }
+
+    #[test]
+    fn three_of_four_recovers_without_any_one_of_the_sampled_lanes() {
+        let endpoints: Vec<_> = (0..5)
+            .map(|i| LaneEndpoint {
+                lane: [i; 32],
+                rpc_url: "http://127.0.0.1:9000".into(),
+            })
+            .collect();
+        let config = SednaPlanConfig {
+            prefer_three_of_four: true,
+            gas_limit: 2_000_000,
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(endpoints.clone(), [1; 32], config.clone()).unwrap();
+        let payload = vec![0x42; 35_374];
+        let plan = client.plan_for_payload(payload.len(), 1).unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let round = client
+            .prepare_round(
+                &key,
+                &payload,
+                0,
+                32,
+                [0; SIGMA_LEN],
+                &plan,
+                1,
+                config.gas_limit,
+            )
+            .unwrap();
+        assert_eq!((round.required_lanes(), round.bundles.len()), (3, 4));
+        let wires: Vec<_> = round.bundles.iter().map(Bundle::encode).collect();
+        assert_eq!(wires.iter().map(Vec::len).sum::<usize>(), plan.total_bytes);
+        for missing in 0..4 {
+            let input: Vec<_> = round
+                .lanes()
+                .zip(&wires)
+                .enumerate()
+                .filter(|(index, _)| *index != missing)
+                .map(|(_, (lane, wire))| (lane, wire.as_slice()))
+                .collect();
+            let out = axion_sedna::Accumulator::new().ingest_road(1, &input);
+            assert_eq!(out.decoded.len(), 1);
+            assert_eq!(out.decoded[0].payload, payload);
+        }
+
+        let fixed = client
+            .with_fixed_symbol_grid()
+            .plan_for_payload(payload.len(), 1);
+        let bounty = SednaClient::new(
+            endpoints,
+            [1; 32],
+            SednaPlanConfig {
+                bounty: 1,
+                ..config
+            },
+        )
+        .unwrap();
+        assert_ne!(fixed, Some(plan));
+        assert_eq!(fixed, bounty.plan_for_payload(payload.len(), 1));
     }
 
     #[test]

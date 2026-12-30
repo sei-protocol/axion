@@ -131,6 +131,9 @@ pub struct Node {
     /// Apart from `state`, so admission does not wait for consensus. Taken
     /// after `state` when both are held.
     mempool: Mutex<Mempool>,
+    /// A single permit covers every shard waiting for this lane.
+    #[cfg(feature = "sedna")]
+    sedna_ready: tokio::sync::Notify,
     /// Each lane's blocks on disk. Taken only under the state lock, and kept
     /// past it to append, so blocks are appended in the order the state took
     /// them. Lock order: the state lock, then this one. Nothing takes the
@@ -215,6 +218,7 @@ pub(crate) fn kind(m: &ConsensusMsg) -> usize {
 pub struct SednaLane<'a> {
     pub key: [u8; 32],
     pool: std::sync::MutexGuard<'a, Mempool>,
+    ready: &'a tokio::sync::Notify,
 }
 
 #[cfg(feature = "sedna")]
@@ -238,7 +242,12 @@ impl SednaLane<'_> {
         expiry: u64,
         gas: u64,
     ) -> std::result::Result<(), Refused> {
-        self.pool.insert_sedna(wire, next, expiry, gas)
+        let waiting = self.pool.has_sedna();
+        self.pool.insert_sedna(wire, next, expiry, gas)?;
+        if !waiting && self.pool.has_sedna() {
+            self.ready.notify_one();
+        }
+        Ok(())
     }
 }
 
@@ -389,6 +398,8 @@ impl Node {
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
+            #[cfg(feature = "sedna")]
+            sedna_ready: tokio::sync::Notify::new(),
             blocks: Mutex::new(blocks),
             stats: Stats::default(),
             changed: watch::channel(0).0,
@@ -583,6 +594,7 @@ impl Node {
         Ok(SednaLane {
             key: self.key,
             pool: self.lock_mempool(),
+            ready: &self.sedna_ready,
         })
     }
 

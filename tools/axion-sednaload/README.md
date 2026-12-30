@@ -21,6 +21,8 @@ args=(--lanes-file lanes.json --auth mldsa65 --seed 1,2,3,4,5,6,7,8,9,10,11,12,1
 | Option | Default | Effect |
 | --- | --- | --- |
 | `--microbatch-size` | 8 | Group 1 to 32 independently signed transactions under one coded commitment. A singleton uses the original raw payload. |
+| `--adaptive-batching` | disabled | In paced Sedna runs, collect ready signatures and prefer complete groups when more signed transactions can become ready. |
+| `--prefer-three-of-four` | disabled | For five eligible lanes and one possible omission, allow three-of-four recovery within a 6% wire allowance. Applies to flexible rateless plans with zero bounty. |
 | `--shard-batch-size` | 32 | Send up to 64 coded payloads to each validator per call. A value of 1 selects `sedna_sendBundle`. Larger values use `sedna_sendBundles` with 1 MiB maximum decoded bytes per request. |
 | `--sedna-in-flight` | 4 | Maximum concurrent sets of per-validator requests. |
 | `--max-misses` | disabled | Track lane failures in submission order and exclude repeatedly failing lanes from subsequent plans. |
@@ -31,6 +33,8 @@ Each transaction keeps its own signature, nonce, gas limit and hash. The first s
 
 ## Sender pool and pacing
 
+Before timing the first step, the loader reads pending nonces in windows of 16 accounts. Each reply is applied to its original sender. Both modes use this setup and include its cost in whole-run elapsed time.
+
 Both modes allow one outstanding transaction per account. The loader primes a bounded set of signatures before starting the step clock. Up to four signing jobs run concurrently. While a transfer is in flight, the loader can sign its successor, but it dispatches that successor only after a successful receipt for the previous hash. A slow receipt stalls only its own sender. With `--max-misses`, the loader applies lane observations in issue order and processes receipts as replies arrive. At dispatch, a quote older than one second is refreshed. Ready transactions priced below the refreshed quote are signed again at the same nonce. Coding happens near dispatch so a long queue of signed transactions does not use up the shard expiry window.
 
 The default seed gives one sender. Supply enough funded accounts to cover the target rate times the measured time to a receipt, with headroom. For example, 2,000 tx/s at 200 ms requires at least 400 accounts. Pass a comma-separated list such as `--seed "$(seq -s, 1 512)"` with the corresponding genesis accounts. IDs 1 through 255 retain their repeated-byte ML-DSA keys. ID 0 remains an alias of 1. IDs above 255 use the same derivation as `axion-pqload`, taking Keccak-256 of the ASCII bytes `axion-pqload` followed by the unsigned 64-bit big-endian index. Classical mode also uses that derivation for ID 255 because the all-ones key is invalid. An explicit `--start-nonce` must match each sender's pending nonce.
@@ -38,6 +42,24 @@ The default seed gives one sender. Supply enough funded accounts to cover the ta
 For ML-DSA, fund the address returned by `axion_pq_auth::pq_address(alg, public_key)` and bind the same algorithm and public key at that address in the SIP-5 registry. The selected algorithm affects the address. Even when the seed bytes match, `axion-pqload net` funds a secp256k1-derived address with a PQ binding. That account does not fund this loader's ML-DSA sender.
 
 Use `--ramp 100:2s,500:2s` in place of `--count` for paced tests. Each step schedules the rounded product of target rate and hold time across all senders. A coded send contains at most roughly 32 ms of offered traffic, with a minimum of one transaction. Its last scheduled slot determines the send deadline. When only some senders are ready, the loader allows a 1 ms coalescing interval and dispatches a partial batch. Signing, RPC latency and a small sender pool can still limit the achieved rate. Each step drains before the next step begins.
+
+With `--adaptive-batching`, the loader collects up to four finished signing jobs before deciding what to send. When one group's scheduled slots span at most 8 ms, it gives an incomplete request up to two groups' worth of time to fill, capped at 8 ms. A partial request can send complete groups and leave the remaining signed members for the next request. Full requests and ready final groups still use their own last scheduled slot. Waiting for receipts alone does not extend the usual 1 ms coalescing interval.
+
+## Five-validator comparison
+
+Use the same validator build, tick interval, accounts, transaction size and offered rate in each arm. Start a fresh chain per arm and omit `sedna_height` for the plain control. For example, with 1,024 funded ML-DSA-65 senders and five entries in `lanes.json`, run the following commands separately.
+
+```sh
+bench=target/release/axion-sednaload
+args=(--lanes-file lanes.json --auth mldsa65 --seed "$(seq -s, 1 1024)" --ramp 2000:2s --block-receipts --json)
+"$bench" "${args[@]}" --mode plain
+"$bench" "${args[@]}" --mode sedna
+"$bench" "${args[@]}" --mode sedna --prefer-three-of-four
+"$bench" "${args[@]}" --mode sedna --adaptive-batching
+"$bench" "${args[@]}" --mode sedna --prefer-three-of-four --adaptive-batching
+```
+
+Alternate the order on repeated runs. For each configuration, divide the total executed transaction count by total step time including the receipt drain. Divide that rate by the matching plain rate to measure throughput retention. Check the attempted and submitted rates too. A generator that falls behind the target can hide spare validator capacity.
 
 ## Measurements
 

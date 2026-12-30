@@ -7,7 +7,7 @@ use alloy_primitives::{hex, keccak256, Address, Signature, TxKind, U256};
 use axion_blockstm::{metrics::METRICS, BlockStm, ExactRepair, RepairStats};
 use axion_engine::{Engine, EngineError, EngineOutput, Env, Natives, PreState, Sequential};
 use axion_executor::{DecodedTx, FlatState};
-use axion_giga::block::{commit, decode, plan, Block, Executed, Network, Tip};
+use axion_giga::block::{apply, decode, plan, seal, Block, Executed, Network, Tip};
 use axion_state_layout::flat::Write;
 use axion_state_layout::{balance_key, code_hash_key, code_key, storage_key};
 use k256::ecdsa::SigningKey;
@@ -75,7 +75,7 @@ struct Probe {
     repair: Option<ExactRepair>,
     arm: usize,
     check: bool,
-    last: Mutex<(u64, RepairStats)>,
+    last: Mutex<(u64, RepairStats, Option<Instant>)>,
 }
 impl Engine for Probe {
     fn execute(
@@ -104,7 +104,7 @@ impl Engine for Probe {
                 .unwrap()
                 .execute_with_stats(env, txs, state, natives)?,
         };
-        *self.last.lock().unwrap() = (t.elapsed().as_nanos() as u64, stats);
+        *self.last.lock().unwrap() = (t.elapsed().as_nanos() as u64, stats, Some(t));
         if self.check && self.arm != 0 {
             let oracle = Sequential.execute(env, txs, state, natives)?;
             if out.outcomes != oracle.outcomes {
@@ -359,6 +359,7 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
             hash: keccak256(height.to_be_bytes()).0,
             txs: chunk.to_vec(),
         };
+        *probe.last.lock().unwrap() = Default::default();
         let before = METRICS.reruns.load(Relaxed);
         let fallback = METRICS.roads[1].load(Relaxed);
         let start = Instant::now();
@@ -366,14 +367,21 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
         let decode_ns = start.elapsed().as_nanos();
         let planned = plan(&probe, &state, &network, &tip, decoded).expect("plan");
         let planned_ns = start.elapsed().as_nanos();
-        let out = commit(&mut state, &network, &tip, planned).expect("commit");
+        let sealed = seal(&state, &network, &tip, &planned).expect("seal");
+        let sealed_ns = start.elapsed().as_nanos();
+        let out = apply(&mut state, planned, sealed).expect("apply");
         let wall = start.elapsed().as_nanos();
         let plan_ns = planned_ns - decode_ns;
         let commit_ns = wall - planned_ns;
+        let seal_ns = sealed_ns - planned_ns;
+        let apply_ns = wall - sealed_ns;
         tip = out.tip;
         let reruns = METRICS.reruns.load(Relaxed) - before;
         let falls = METRICS.roads[1].load(Relaxed) - fallback;
-        let (engine, st) = *probe.last.lock().unwrap();
+        let (engine, st, engine_start) = *probe.last.lock().unwrap();
+        let post_engine_ns = engine_start.map_or(0, |t| {
+            planned_ns.saturating_sub(t.duration_since(start).as_nanos() + u128::from(engine))
+        });
         let n = out.output.receipts.len();
         let failed = out.output.receipts.iter().filter(|r| !r.status).count();
         let gas = out.output.gas_used;
@@ -438,7 +446,7 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
             print!(",{v}")
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{decode_ns},{plan_ns},{commit_ns}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{decode_ns},{plan_ns},{commit_ns},{seal_ns},{apply_ns},{post_engine_ns}",
             st.context,
             st.hint,
             st.mbits,
@@ -479,6 +487,38 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
     }
 }
 
+// Recovery metrics sum elapsed time across workers. Only on a single
+// worker are those intervals disjoint and comparable to decode wall time.
+fn recovery_only(paths: &str, road: usize, reps: usize) {
+    use axion_executor::{decode_block, Path, RECOVERED};
+    assert_eq!(rayon::current_num_threads(), 1, "use one thread");
+    let meter = &RECOVERED[Path::Block as usize];
+    let network = Network::giga_testnet_0(u64::MAX / 4);
+    println!("name,rep,n,decode_ns,recovery_ns");
+    for path in paths.split(',') {
+        let f = file(path);
+        for rep in 0..reps {
+            let count = meter.count.load(Relaxed);
+            let before = meter.nanos.load(Relaxed);
+            let mut decode_ns = 0;
+            for chunk in f.txs.chunks(road) {
+                let start = Instant::now();
+                let decoded = decode_block(chunk, &network.evm);
+                decode_ns += start.elapsed().as_nanos();
+                assert_eq!(
+                    decoded.txs.len(),
+                    chunk.len(),
+                    "expected valid transactions"
+                );
+            }
+            let n = meter.count.load(Relaxed) - count;
+            let recovery_ns = meter.nanos.load(Relaxed) - before;
+            assert_eq!(n as usize, f.txs.len(), "expected classical signatures");
+            println!("{},{rep},{n},{decode_ns},{recovery_ns}", f.name);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
     let get = |i: usize, d: usize| args.get(i).map_or(d, |x| x.parse().unwrap());
@@ -493,11 +533,15 @@ fn main() {
         .num_threads(threads)
         .build()
         .unwrap();
+    if env::var_os("RECOVERY_ONLY").is_some() {
+        pool.install(|| recovery_only(&args[1], road, reps));
+        return;
+    }
     if args[1] == "scan" {
         pool.install(scan::bench);
         return;
     }
-    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns,chains,linked,staged,diagnostics,verified,projection,samples,refit,disagreement,collision_mbits,prefix_ns,restores,certified,detached,route,largest,sparse,basis,pairs,joined,parked,peak,priority,address_fit,veto,discarded,decode_ns,plan_ns,commit_ns");
+    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns,chains,linked,staged,diagnostics,verified,projection,samples,refit,disagreement,collision_mbits,prefix_ns,restores,certified,detached,route,largest,sparse,basis,pairs,joined,parked,peak,priority,address_fit,veto,discarded,decode_ns,plan_ns,commit_ns,seal_ns,apply_ns,post_engine_ns");
     for name in args[1].split(',') {
         pool.install(|| {
             let f = if std::path::Path::new(name).is_dir() {

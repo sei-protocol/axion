@@ -35,14 +35,21 @@ impl Lane {
         let decode_ns = start.elapsed().as_nanos();
         let planned = plan(&self.probe, &self.state, network, &self.tip, decoded).expect("plan");
         let planned_ns = start.elapsed().as_nanos();
-        let out = commit(&mut self.state, network, &self.tip, planned).expect("commit");
+        let sealed = seal(&self.state, network, &self.tip, &planned).expect("seal");
+        let sealed_ns = start.elapsed().as_nanos();
+        let out = apply(&mut self.state, planned, sealed).expect("apply");
         let wall = start.elapsed().as_nanos();
         let plan_ns = planned_ns - decode_ns;
         let commit_ns = wall - planned_ns;
+        let seal_ns = sealed_ns - planned_ns;
+        let apply_ns = wall - sealed_ns;
         self.tip = out.tip;
         let reruns = METRICS.reruns.load(Relaxed).wrapping_sub(before);
         let falls = METRICS.roads[1].load(Relaxed).wrapping_sub(fallback);
-        let (engine, stats) = *self.probe.last.lock().unwrap();
+        let (engine, stats, engine_start) = *self.probe.last.lock().unwrap();
+        let post_engine_ns = engine_start.map_or(0, |t| {
+            planned_ns.saturating_sub(t.duration_since(start).as_nanos() + u128::from(engine))
+        });
         (
             out,
             Sample {
@@ -50,6 +57,9 @@ impl Lane {
                 decode_ns,
                 plan_ns,
                 commit_ns,
+                seal_ns,
+                apply_ns,
+                post_engine_ns,
                 engine,
                 reruns,
                 falls,
@@ -64,6 +74,9 @@ struct Sample {
     decode_ns: u128,
     plan_ns: u128,
     commit_ns: u128,
+    seal_ns: u128,
+    apply_ns: u128,
+    post_engine_ns: u128,
     engine: u64,
     reruns: u64,
     falls: u64,
@@ -80,6 +93,9 @@ impl Sample {
             decode_ns,
             plan_ns,
             commit_ns,
+            seal_ns,
+            apply_ns,
+            post_engine_ns,
             engine,
             reruns,
             falls,
@@ -107,7 +123,7 @@ impl Sample {
             print!(",{v}");
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{decode_ns},{plan_ns},{commit_ns}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{decode_ns},{plan_ns},{commit_ns},{seal_ns},{apply_ns},{post_engine_ns}",
             s.context,
             s.hint,
             s.mbits,
@@ -170,6 +186,7 @@ pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
     }
     let network = Network::giga_testnet_0(u64::MAX / 4);
     let check = env::var_os("CHECK_OUTPUT").is_some();
+    let step = env::var_os("FRONTIER_STEP").is_some();
     // Includes the canonical-order prefix comparison when the fixture has
     // a scan. Every timed result below must equal that complete reference.
     let mut expected = Vec::new();
@@ -195,6 +212,14 @@ pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
                 // including output drops. Block-STM also has a separate
                 // drop thread, so residual carryover may still occur.
                 rayon::broadcast(|_| ());
+                // Let an external driver alternate builds on the same road. Keep
+                // all I/O and agreement checks outside the measured interval.
+                if step {
+                    println!("ready,{rep},{i}");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "go");
+                }
                 let (out, sample) = lanes[idx].execute(&network, block.clone());
                 assert_eq!(
                     out.output.receipts.len(),
@@ -208,6 +233,16 @@ pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
                     f.name
                 );
                 sample.emit(&f.name, rep, arm, i, &out);
+                if step {
+                    println!(
+                        "check,{},{},{},{},{}",
+                        hex::encode(out.tip.app_hash),
+                        hex::encode(out.tip.legacy_hash),
+                        hex::encode(out.state_hash),
+                        hex::encode(out.receipt_hash),
+                        hex::encode(out.bud_hash)
+                    );
+                }
             }
         }
     }

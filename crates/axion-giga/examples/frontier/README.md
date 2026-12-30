@@ -1,8 +1,9 @@
 # Exact repair experiments
 
-The entire executor experiment is behind `exact-repair`. The usual Axion
-execution path is unchanged. This is a local replay harness. It does not
-exercise networking, consensus or live historical replay.
+The experimental engines and this replay harness require `exact-repair`.
+Block-STM remains the default. The shared decoder, FlatKV and commit
+optimisations at the end of this file apply to both engines on this branch.
+These local replays exclude networking, consensus and historical chain data.
 
 ## Reproduction
 
@@ -1098,3 +1099,128 @@ out=target/private-results
 "$bin" "$LOADS/erc20-disjoint,$LOADS/erc20-shared,$LOADS/erc20-transfer,$LOADS/transfer" 20000 500 8 1 52 > "$out/controls-raw.csv"
 unset CHECK_OUTPUT
 ```
+
+## Shared execution costs after private execution
+
+The reference is `ffda0dd6b77e1b8562559b6fd2aac9b97f79fc71`. The engine
+is held fixed within each comparison. Both builds recover senders from
+the signed bytes on every pass. Neither uses the admission cache.
+
+* Decoding uses Alloy's checked recovery with a per-thread buffer capped
+  at 4 KiB. Large envelopes use the original path. Consuming the ordered
+  decode results lets Rust reuse their allocation when layouts allow.
+* The state diff traverses addresses and slots in order and emits logical
+  prefixes in order. Only storage resets need to include old slots that
+  were not explicitly written. Physical staging can process a strictly
+  increasing storage prefix independently when every remaining prefix
+  sorts after storage. Duplicate or disordered slots use stable grouping.
+  The common disjoint metadata extension appends to the staged rows.
+* Sealing computes the legacy digest, receipts and pending lattice delta
+  concurrently. Once the legacy digest is known, the cursor and BUD can
+  finish independently of the other two. Non-retained BUD payloads share
+  a single byte buffer. Proof retention still builds owned budlets.
+
+Two release binaries alternate on each road, reversing order on each
+pass. Each process owns its state and checks the full committed output
+against its own sequential replay. The driver checks counts, gas and the
+app, legacy, state, receipt and BUD hashes between builds. Readiness,
+synchronisation, block construction and comparisons are outside the
+timed interval. The next worker starts only when its peer is idle.
+
+### Signed replays with eight workers and 500 transactions per road
+
+The mixed order-book run uses mode 51 over holdout, Zipf and tail, four
+passes of 56,000 transactions. The control uses stock Block-STM over
+native transfers and three ERC-20 schedules, two passes of 80,000.
+Ratios divide reference elapsed time by candidate elapsed time. The
+paired median uses individual roads. The total includes all samples.
+The range uses the ratios of whole passes.
+
+| Workload | Phase | Median pair | Total | Pass range |
+| --- | --- | ---: | ---: | ---: |
+| Mixed | Decode | 1.019 | 1.020 | 0.955–1.101 |
+| Mixed | Engine | 1.010 | 1.037 | 0.931–1.133 |
+| Mixed | After engine until plan returns | 1.288 | 1.390 | 1.134–1.631 |
+| Mixed | Seal | 1.698 | 1.675 | 1.133–2.038 |
+| Mixed | Apply | 1.046 | 1.275 | 0.839–2.073 |
+| Mixed | Commit | 1.389 | 1.510 | 1.034–1.974 |
+| Mixed | End to end | 1.109 | 1.176 | 1.052–1.363 |
+| Transfers | Decode | 1.029 | 1.008 | 0.952–1.065 |
+| Transfers | After engine until plan returns | 1.177 | 1.219 | 1.048–1.470 |
+| Transfers | Seal | 1.822 | 1.655 | 1.620–1.681 |
+| Transfers | Commit | 1.400 | 1.394 | 1.375–1.406 |
+| Transfers | End to end | 1.066 | 1.086 | 1.060–1.118 |
+
+Mixed wall time fell from 39.862 to 33.891 seconds, winning 275 of 448
+pairs. Transfer wall time fell from 15.524 to 14.300 seconds, winning
+183 of 320. All 768 pairs agreed. Commit includes seal and apply.
+The post-engine interval includes receipt construction, fees and other
+planning alongside materialising and staging writes. These runs cannot
+isolate the cost of state materialisation alone. The shared host had
+large timing swings even for the unchanged engine. Sealing improved in
+each complete pass. Fresh decoding and apply are inconclusive. The
+node already overlaps stages and can reuse locally admitted senders, so
+these wall times cannot predict a live throughput change.
+
+### Reproduce the comparison
+
+Use the signed fixture directory from the previous sections. Build the
+reference with the same timing and synchronisation code in a separate
+target directory. Use one engine per invocation.
+
+```sh
+set -eu
+lab=crates/axion-giga/examples/frontier
+ref=$(mktemp -d)
+git archive ffda0dd6b77e1b8562559b6fd2aac9b97f79fc71 | tar -x -C "$ref"
+cp "$lab.rs" "$ref/$lab.rs"
+cp "$lab/paired.rs" "$ref/$lab/paired.rs"
+(cd "$ref" && cargo build --locked --release --target-dir target -p axion-giga --features pq,exact-repair --example frontier)
+cargo build --locked --release --target-dir target -p axion-giga --features pq,exact-repair --example frontier
+bin=target/release/examples/frontier
+mixed="$LOADS/flow-holdout,$LOADS/flow-zipf,$LOADS/flow-tail"
+controls="$LOADS/transfer,$LOADS/erc20-disjoint,$LOADS/erc20-shared,$LOADS/erc20-transfer"
+unset CHECK_OUTPUT RECOVERY_ONLY
+python3 "$lab/stages.py" "$ref/$bin" "$bin" "$mixed" 20000 500 8 4 51 > target/mixed-stages.csv
+python3 "$lab/stages.py" "$ref/$bin" "$bin" "$controls" 20000 500 8 2 1 > target/stock-stages.csv
+python3 "$lab/stages_report.py" target/mixed-stages.csv
+python3 "$lab/stages_report.py" target/stock-stages.csv
+```
+
+### Diagnostics and validation
+
+In a separate single-worker run, checked recovery consumed 95.14% of
+decode time across 168,000 classical transactions (three passes). This
+includes encoding the signing input. The existing recovery meter sums
+elapsed intervals, which overlap across threads. The diagnostic therefore
+requires one worker and checks the number of recoveries. It says nothing
+about the fraction of senders already known to a live node.
+
+The untimed raw checks below matched the sequential outcomes for 56,000
+mixed transactions plus 24,576 synthetic calls in each build. Mode 51
+also made the same route, repair and retry decisions across the timed
+mixed pairs. The timings above exclude the extra raw oracle.
+
+```sh
+RECOVERY_ONLY=1 "$bin" "$mixed" 20000 500 1 3 > target/recovery.csv
+CHECK_OUTPUT=1 python3 "$lab/stages.py" "$ref/$bin" "$bin" "$mixed" 20000 500 8 1 51 > target/mixed-check.csv
+other=nonlinear,quartic,pair,c-tail-32-8-1234,c-switch-64-8-5491,c-blend-64-8-5491,c-depth-64-8-5491,c-decoy-64-8-5491
+CHECK_OUTPUT=1 python3 "$lab/stages.py" "$ref/$bin" "$bin" "$other" 3072 256 8 1 51 > target/other-check.csv
+python3 "$lab/stages.py" "$bin" "$bin" "$mixed" 20000 500 8 2 51 > target/same-stages.csv
+python3 "$lab/stages_report.py" target/same-stages.csv
+```
+
+The BUD parity test passed with and without Rayon using the Go
+`budparity` generator (seed 1, count 500) and the reference apphash
+packages at `sei-chain@b14f92339f2087203b23d7cb8dfbfdf21ed1d7c8`.
+The fixture contained 500 blocks, 1,839 proof cases and 18 invalid
+encodings. This checks BUD byte compatibility only. The block replays
+above compare two Axion builds.
+
+Two copies of the final binary on the mixed workloads yielded an A/A
+wall ratio of 1.015 at the paired median and 0.964 in total (0.939
+and 0.990 by pass). The aggregate A/A ratios for post-engine work,
+seal and commit were 1.100, 1.002 and 1.022 respectively. Treat this as a
+noise check. The most consistent change is
+the reduction in seal time. A live evaluation should record the actual
+admission-cache hit rate and time spent waiting for decoded roads.

@@ -26,6 +26,7 @@ enum Case {
     SlowLane,
     FirstRoundFails,
     RevertedDeposit,
+    DepositReadFailed,
     PendingSponsor,
     NearExpiry,
     PlainRevert,
@@ -42,6 +43,7 @@ impl Case {
                 | Self::SlowLane
                 | Self::FirstRoundFails
                 | Self::RevertedDeposit
+                | Self::DepositReadFailed
                 | Self::PendingSponsor
                 | Self::NearExpiry
         )
@@ -97,6 +99,9 @@ impl Mock {
                     Case::PendingSponsor,
                     "read deposit with a pending sponsor"
                 );
+                if case == Case::DepositReadFailed {
+                    return Value::Null;
+                }
                 if matches!(
                     case,
                     Case::Sedna | Case::UnavailableLane | Case::SlowLane | Case::FirstRoundFails
@@ -142,7 +147,9 @@ impl Mock {
                     | Case::FirstRoundFails => {
                         json!({"transactionHash": first(), "status": "0x1"})
                     }
-                    Case::PendingSponsor | Case::NearExpiry => panic!("unexpected deposit"),
+                    Case::PendingSponsor | Case::NearExpiry | Case::DepositReadFailed => {
+                        panic!("unexpected deposit")
+                    }
                 }
             }
             "sedna_sendBundle" => {
@@ -278,16 +285,26 @@ fn pays_for_all_lanes_and_observes_the_reconstructed_transaction() {
 }
 
 #[test]
-fn pending_sponsor_or_insufficient_time_stops_before_deposit() {
-    for case in [Case::PendingSponsor, Case::NearExpiry] {
+fn failed_preflight_stops_before_deposit() {
+    for case in [
+        Case::PendingSponsor,
+        Case::NearExpiry,
+        Case::DepositReadFailed,
+    ] {
         let (mock, output) = run(case);
         assert!(!output.status.success(), "{case:?}: {output:?}");
         assert!(mock.sent.is_none());
         assert!(mock.bundles.is_empty());
         if case == Case::PendingSponsor {
             assert_eq!(mock.sponsor_tags, ["latest", "pending"]);
-        } else {
+        } else if case == Case::NearExpiry {
             assert!(mock.head_reads >= 2);
+        } else {
+            let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(summary["stop_reason"]
+                .as_str()
+                .unwrap()
+                .contains("eth_getBalance"));
         }
     }
 }
@@ -365,6 +382,7 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
     struct RunOut {
         raw_txs: Vec<Vec<u8>>,
         bundles: Vec<(LaneKey, Vec<u8>)>,
+        initial: BTreeMap<Address, u128>,
         output: Output,
     }
 
@@ -386,7 +404,10 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
             .unwrap();
         let mut raw_txs: Vec<Vec<u8>> = Vec::new();
         let mut bundles: Vec<(LaneKey, Vec<u8>)> = Vec::new();
-        let mut deposits: BTreeMap<String, String> = BTreeMap::new();
+        let mut sponsor = None;
+        let mut initial = BTreeMap::new();
+        let mut deposits = BTreeMap::new();
+        let mut held_balance: Option<(TcpStream, String)> = None;
         let deadline = Instant::now() + Duration::from_secs(15);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() >= deadline {
@@ -413,29 +434,60 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                     reader.read_exact(&mut bytes).unwrap();
                     let req: Value = serde_json::from_slice(&bytes).unwrap();
                     let method = req["method"].as_str().unwrap();
+                    let mut defer_balance = false;
                     let result = match method {
                         "eth_chainId" => json!(format!("{CHAIN:#x}")),
                         "eth_gasPrice" => json!(format!("{QUOTE:#x}")),
                         "eth_blockNumber" => json!("0x10"),
-                        "eth_getTransactionCount" => json!("0x0"),
+                        "eth_getTransactionCount" => {
+                            let who = req["params"][0]
+                                .as_str()
+                                .unwrap()
+                                .parse::<Address>()
+                                .unwrap();
+                            if req["params"][1] == "latest" {
+                                sponsor = Some(who);
+                            }
+                            json!(if sponsor == Some(who) { "0x7" } else { "0x0" })
+                        }
                         "eth_getBalance" => {
-                            let who = req["params"][0].as_str().unwrap().to_ascii_lowercase();
-                            if let Some(bal) = deposits.get(&who) {
-                                json!(bal)
-                            } else {
+                            let who = req["params"][0]
+                                .as_str()
+                                .unwrap()
+                                .parse::<Address>()
+                                .unwrap();
+                            if sponsor.is_none() || sponsor == Some(who) {
                                 json!("0xffffffffffffffffffff")
+                            } else {
+                                let balance = deposits.entry(who).or_insert_with(|| {
+                                    // The first payer is fully funded. The others have
+                                    // different shortfalls. Reply to the first read last.
+                                    defer_balance = initial.is_empty();
+                                    let existing = if defer_balance {
+                                        u128::MAX
+                                    } else {
+                                        initial.len() as u128
+                                    };
+                                    initial.insert(who, existing);
+                                    existing
+                                });
+                                json!(format!("{balance:#x}"))
                             }
                         }
                         "eth_sendRawTransaction" => {
                             let hex_tx = req["params"][0].as_str().unwrap();
                             let raw = hex::decode(hex_tx.trim_start_matches("0x")).unwrap();
                             let hash = keccak256(&raw);
-                            if let Ok(axion_pq_auth::tx::Tx::Auth(pq)) =
-                                axion_pq_auth::tx::Tx::decode(&raw)
-                            {
-                                if let Some(to) = pq.to.to() {
-                                    deposits.insert(format!("{to:#x}"), format!("{:#x}", pq.value));
-                                }
+                            if let Some(sponsor) = sponsor {
+                                let axion_pq_auth::tx::Tx::Auth(pq) =
+                                    axion_pq_auth::tx::Tx::decode(&raw).unwrap()
+                                else {
+                                    panic!("expected PQ sponsor")
+                                };
+                                assert_eq!(pq.sender, sponsor);
+                                assert_eq!(pq.fees.nonce, 7 + raw_txs.len() as u64);
+                                let to = pq.to.to().unwrap();
+                                *deposits.get_mut(to).unwrap() += pq.value.to::<u128>();
                             }
                             raw_txs.push(raw);
                             json!(format!("{hash:#x}"))
@@ -460,6 +512,10 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
+                    if defer_balance {
+                        held_balance = Some((stream, response));
+                        continue;
+                    }
                     // A serial sender will time out waiting for this acknowledgement.
                     // Another lane of the same payload cannot release it.
                     if method == "sedna_sendBundle" {
@@ -475,6 +531,11 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                         }
                     }
                     let _ = stream.write_all(response.as_bytes());
+                    if method == "eth_getBalance" {
+                        if let Some((mut first, reply)) = held_balance.take() {
+                            first.write_all(reply.as_bytes()).unwrap();
+                        }
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(2));
@@ -485,6 +546,7 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
         RunOut {
             raw_txs,
             bundles,
+            initial,
             output: child.wait_with_output().unwrap(),
         }
     }
@@ -497,6 +559,8 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
             "0",
             "--seed",
             "1,3,4",
+            "--funding-seed",
+            "2",
             "--ramp",
             "30:100ms",
             "--sedna-in-flight",
@@ -514,13 +578,50 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
     assert_eq!(stats["txs_submitted"], 3);
     assert_eq!(stats["bundles_accepted"], 12);
     assert_eq!(stats["excluded_lanes"], 0);
+    assert_eq!(stats["funding_txs"], 2);
+    let step = &stats["ramp_steps"][0];
+    assert_eq!(step["funding_txs"], 2);
+    for name in [
+        "preparation_ms",
+        "funding_ms",
+        "submission_ms",
+        "receipt_drain_ms",
+    ] {
+        assert!(step[name].as_u64().unwrap() <= step["elapsed_ms"].as_u64().unwrap());
+    }
+    assert_eq!(overlapped.raw_txs.len(), 2);
     assert_eq!(overlapped.bundles.len(), 12);
+    let mut due = BTreeMap::new();
     for (_, raw) in overlapped.bundles {
         let bundle = Bundle::decode(&raw).unwrap();
         bundle.verify_crypto().unwrap();
         assert_eq!(bundle.symbols.len(), 1);
         assert_eq!(bundle.header.pre.decode_threshold, 3);
+        let payer = Address::from(fee_address(CHAIN, &bundle.tx_id));
+        due.entry(bundle.header.pre.sender)
+            .or_insert((payer, 0u128))
+            .1 += bundle.fee(QUOTE).unwrap();
     }
+    // Sponsor nonces follow sender order even if balance replies and
+    // signatures complete out of order. Already funded IDs consume no nonce.
+    let mut transfers = overlapped.raw_txs.iter();
+    for seed in [1, 3, 4] {
+        let sender = ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes();
+        let (payer, amount) = due[&sender];
+        let balance = overlapped.initial[&payer];
+        if amount > balance {
+            let axion_pq_auth::tx::Tx::Auth(pq) =
+                axion_pq_auth::tx::Tx::decode(transfers.next().unwrap()).unwrap()
+            else {
+                panic!("expected PQ sponsor")
+            };
+            assert_eq!(pq.to.to(), Some(&payer));
+            assert_eq!(pq.value.to::<u128>(), amount - balance);
+        }
+    }
+    assert!(transfers.next().is_none());
 
     for (auth, expected_alg) in [
         ("mldsa65", axion_pq_auth::ML_DSA_65),

@@ -53,6 +53,30 @@ pub async fn balance(rpc: &HttpClient, account: Address) -> Result<U256, String>
     .await
 }
 
+/// Query independent balances concurrently, returning them in request order.
+/// A failed read must never become a zero balance and trigger a top-up.
+pub async fn balances(
+    rpc: &HttpClient,
+    accounts: impl Iterator<Item = Address>,
+) -> Result<Vec<U256>, String> {
+    const MAX_READS: usize = 16;
+    let mut accounts = accounts.enumerate();
+    let mut pending = JoinSet::new();
+    let mut replies = Vec::new();
+    loop {
+        for (index, account) in accounts.by_ref().take(MAX_READS - pending.len()) {
+            let rpc = rpc.clone();
+            pending.spawn(async move { (index, balance(&rpc, account).await) });
+        }
+        let Some(reply) = pending.join_next().await else {
+            break;
+        };
+        replies.push(reply.map_err(|e| e.to_string())?);
+    }
+    replies.sort_unstable_by_key(|(index, _)| *index);
+    replies.into_iter().map(|(_, balance)| balance).collect()
+}
+
 pub async fn send(rpc: &HttpClient, raw: &[u8]) -> Result<B256, String> {
     let hash = keccak256(raw);
     let ack = send_plain_tx_pooled(rpc, raw).await?;

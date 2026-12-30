@@ -218,6 +218,58 @@ mod tests {
     }
 
     #[test]
+    fn sealing_excludes_only_this_roads_sedna_changes_from_the_evm_lattice() {
+        let mut network = Network::giga_testnet_0(30_000_000);
+        network.sedna_height = Some(1);
+        let mut state = FlatState::new();
+        state
+            .apply(
+                0,
+                &[Write {
+                    key: balance_key(&A).to_vec(),
+                    value: Some(U256::from(100).to_be_bytes::<32>().to_vec()),
+                }],
+            )
+            .unwrap();
+        let row = |index: u8, value: Option<u8>| Write {
+            key: [b"tx/".as_slice(), &[index; 32]].concat(),
+            value: value.map(|byte| vec![byte]),
+        };
+        let mut first = charge(&network, 1, BTreeMap::new());
+        first.sedna.as_mut().unwrap().changes = vec![row(0, Some(1)), row(1, Some(2))];
+        let tip = Tip::default();
+        let initial = plan(&Sequential, &state, &network, &tip, first).unwrap();
+        let tip = commit(&mut state, &network, &tip, initial).unwrap().tip;
+
+        // Seal the same fee debit without new Sedna rows, then apply those
+        // rows independently to obtain the reference full-state checksum.
+        let second = || charge(&network, 2, BTreeMap::from([(A, 25)]));
+        let mut reference = state.clone();
+        let plain = plan(&Sequential, &reference, &network, &tip, second()).unwrap();
+        let expected = commit(&mut reference, &network, &tip, plain).unwrap();
+        let changes = || vec![row(0, None), row(1, Some(3)), row(2, Some(4))];
+        reference
+            .apply_store(crate::block::SEDNA_STORE, 2, &changes())
+            .unwrap();
+        assert_ne!(reference.checksum(), expected.state_hash);
+
+        for warm in [false, true] {
+            let mut road = second();
+            road.sedna.as_mut().unwrap().changes = changes();
+            let mut current = state.clone();
+            let planned = plan(&Sequential, &current, &network, &tip, road).unwrap();
+            if warm {
+                let _ = planned.pending().delta();
+            }
+            let result = commit(&mut current, &network, &tip, planned).unwrap();
+            assert_eq!(result.output.evm_lattice, expected.output.evm_lattice);
+            assert_eq!(result.state_hash, reference.checksum());
+            assert_eq!(current.checksum(), result.state_hash);
+            assert_eq!(current.entries(), reference.entries());
+        }
+    }
+
+    #[test]
     fn absent_row_deletions_commit_to_the_bud_even_when_the_lattice_is_unchanged() {
         let mut network = Network::giga_testnet_0(30_000_000);
         network.sedna_height = Some(1);

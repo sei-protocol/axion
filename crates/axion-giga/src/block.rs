@@ -1329,6 +1329,14 @@ fn seal_inner(
             &[(CURSOR_STORE, std::slice::from_ref(&cursor))],
         )
         .map_err(|error| ExecuteError::Apply(error.into()))?;
+    // Split the current road's Sedna rows before filling the full delta
+    // cache. The parent lattice is the starting point for both hashes.
+    #[cfg(feature = "sedna")]
+    let without_sedna = if network.sedna_active(plan.height) {
+        plan.pending.delta_without_prefix(b"sedna/")
+    } else {
+        None
+    };
     let mut lattice = state.lattice().clone();
     lattice.merge(plan.pending.delta());
     let mut state_lattice = lattice.clone();
@@ -1336,6 +1344,11 @@ fn seal_inner(
     let state_hash = state_lattice.checksum();
     // The EVM lattice is the state's without the misc rows (cursor is not in
     // `plan.pending`).
+    #[cfg(feature = "sedna")]
+    if let Some(delta) = without_sedna {
+        lattice.clone_from(state.lattice());
+        lattice.merge(&delta);
+    }
     let changes = plan.pending.changes();
     let misc = [CHAIN_ID_KEY, GENESIS_ALLOC_KEY]
         .map(|key| (CURSOR_STORE, key))
@@ -1348,19 +1361,6 @@ fn seal_inner(
             let new = new.as_ref().map(|(_, value)| value.as_slice());
             let old = old.as_ref().map(|(_, value)| value.as_slice());
             lattice.update(&key, new, old);
-        }
-    }
-    #[cfg(feature = "sedna")]
-    if network.sedna_active(plan.height) {
-        let prefix = b"sedna/".as_slice();
-        let start = changes.partition_point(|(key, _, _)| key.as_slice() < prefix);
-        for (key, old, new) in changes[start..]
-            .iter()
-            .take_while(|(key, _, _)| key.starts_with(prefix))
-        {
-            let new = new.as_ref().map(|(_, value)| value.as_slice());
-            let old = old.as_ref().map(|(_, value)| value.as_slice());
-            lattice.update(key, new, old);
         }
     }
     let evm_lattice = lattice.checksum();

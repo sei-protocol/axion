@@ -301,6 +301,50 @@ fn stages_onto_as_in_one_go() {
 }
 
 #[test]
+fn excluding_a_prefix_preserves_the_full_delta_cold_and_warm() {
+    let write = |i: usize, byte: Option<u8>| flat::Write {
+        key: i.to_be_bytes().to_vec(),
+        value: byte.map(|v| vec![v; 64]),
+    };
+    let mut state = FlatState::new();
+    state
+        .apply_store("sedna", 1, &[write(0, Some(1)), write(1, Some(2))])
+        .unwrap();
+    let before = [write(0, Some(3))];
+    let after = [write(0, Some(4)), write(1, Some(5))];
+    let view = state.view();
+    let outside = view
+        .stage(2, &[("misc", &before), ("sedna2", &after)])
+        .unwrap();
+    assert!(outside.delta_without_prefix(b"sedna/").is_none());
+    for count in [2, PARALLEL_WRITES * 2] {
+        let rows: Vec<_> = (0..count)
+            .map(|i| write(i, (i != 0).then_some(6)))
+            .collect();
+        let stage = || {
+            view.stage(
+                2,
+                &[("misc", &before), ("sedna", &rows), ("sedna2", &after)],
+            )
+            .unwrap()
+        };
+        let reference = stage();
+        for warm in [false, true] {
+            let pending = stage();
+            if warm {
+                assert_eq!(pending.delta(), reference.delta());
+            }
+            assert_eq!(
+                pending.delta_without_prefix(b"sedna/").as_ref(),
+                Some(outside.delta())
+            );
+            assert_eq!(pending.delta(), reference.delta());
+            assert!(pending.delta_without_prefix(b"").unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn apply_pending_with_rejects_overlap_and_hands_off_revision() {
     let addr = [9; 20];
     let mut state =

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use alloy_primitives::{keccak256, Address, U256};
-use axion_engine::PreState;
-use axion_state_layout::{balance_key, code_hash_key, code_key, flat, storage_key};
+use axion_engine::{AccountChange, PreState};
+use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use revm::state::AccountInfo;
 
-use crate::{FlatState, Layer, MissingCode, Rows, Shards, PARALLEL_WRITES};
+use crate::{diff_writes, FlatState, Layer, MissingCode, Rows, Shards, PARALLEL_WRITES};
 
 #[test]
 fn applying_rows_one_at_a_time_matches_a_batch() {
@@ -182,6 +182,104 @@ fn an_account_read_without_code_points_at_its_code() {
 }
 
 #[test]
+fn diff_emits_exact_logical_key_order_across_parallel_thresholds() {
+    let code = vec![0x60, 0x00, 0x00];
+    let source = Address::from([0xff; 20]);
+    let state = FlatState::with_account(1, source.into_array(), U256::from(5), 7, code.clone(), [])
+        .unwrap();
+    let info = PreState::account(&state, source).unwrap().unwrap();
+    for count in [2, PARALLEL_WRITES + 1] {
+        let mut expected = Vec::new();
+        let mut changes = std::collections::BTreeMap::new();
+        for seed in (1..=count as u8).rev() {
+            let addr = [seed; 20];
+            let mut change = AccountChange {
+                info: Some(info.clone()),
+                ..Default::default()
+            };
+            for (key, value) in [
+                (
+                    balance_key(&addr),
+                    info.balance.to_be_bytes::<32>().to_vec(),
+                ),
+                (nonce_key(&addr), info.nonce.to_be_bytes().to_vec()),
+                (code_hash_key(&addr), keccak256(&code).to_vec()),
+                (code_key(&addr), code.clone()),
+            ] {
+                expected.push(flat::Write {
+                    key: key.to_vec(),
+                    value: Some(value),
+                });
+            }
+            // Cross a byte boundary in slot ordering and include a no-op.
+            for i in 0..=count {
+                let slot = U256::from(254 + i);
+                let value = U256::from(i);
+                change.storage.insert(slot, value);
+                if i != 0 {
+                    expected.push(flat::Write {
+                        key: storage_key(&addr, &slot.to_be_bytes()).to_vec(),
+                        value: Some(value.to_be_bytes::<32>().to_vec()),
+                    });
+                }
+            }
+            changes.insert(Address::from(addr), change);
+        }
+        expected.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(
+            diff_writes(state.view(), &|_| None, &changes).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn diff_reset_only_deletes_unrestored_slots_and_checks_hash_only_code() {
+    let addr = [7; 20];
+    let state = FlatState::with_account(
+        1,
+        addr,
+        U256::ZERO,
+        1,
+        vec![0x60, 0x00],
+        [([1; 32], [2; 32]), ([3; 32], [4; 32]), ([5; 32], [6; 32])],
+    )
+    .unwrap();
+    let address = Address::from(addr);
+    let mut info = state.account_without_code(address).unwrap().unwrap();
+    info.code = None;
+    let mut change = AccountChange {
+        info: Some(info),
+        storage_reset: true,
+        storage: [
+            (U256::from_be_bytes([1; 32]), U256::from_be_bytes([2; 32])),
+            (U256::from_be_bytes([5; 32]), U256::ZERO),
+            (U256::from_be_bytes([7; 32]), U256::from_be_bytes([8; 32])),
+        ]
+        .into(),
+    };
+    let diff = |change| diff_writes(state.view(), &|_| None, &[(address, change)].into());
+    let write = |slot, value| flat::Write {
+        key: storage_key(&addr, &[slot; 32]).to_vec(),
+        value,
+    };
+    assert_eq!(
+        diff(change.clone()).unwrap(),
+        [write(3, None), write(5, None), write(7, Some(vec![8; 32]))]
+    );
+    change.storage_reset = false;
+    assert_eq!(
+        diff(change.clone()).unwrap(),
+        [write(5, None), write(7, Some(vec![8; 32]))]
+    );
+    change.info.as_mut().unwrap().code_hash = keccak256([0xfe]);
+    assert!(matches!(
+        diff(change),
+        Err(crate::FlatStateError::Internal(_))
+    ));
+}
+
+#[test]
 fn parallel_lattice_update_matches_recomputed_checksum() {
     let mut state = FlatState::new();
     let balance = |seed: u8| flat::Write {
@@ -294,10 +392,46 @@ fn stages_onto_as_in_one_go() {
     assert_eq!(onto.changes(), whole.changes());
     assert_eq!(onto.delta(), whole.delta());
     let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
-    assert!(view.stage_onto(staged, 2, &[("evm", &evm[..1])]).is_err());
+    assert!(view
+        .stage_onto(staged, 2, &[("evm", &evm[evm.len() - 1..])])
+        .is_err());
+    let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
+    let both = view
+        .stage_onto(staged, 2, &[("misc", &misc), ("autobahn", &misc)])
+        .unwrap();
+    let whole = view
+        .stage(2, &[("misc", &misc), ("evm", &evm), ("autobahn", &misc)])
+        .unwrap();
+    assert_eq!(both.changes(), whole.changes());
+    assert_eq!(both.delta(), whole.delta());
     let other = FlatState::default();
     let staged = other.view().stage(2, &[("evm", &evm)]).expect("other");
     assert!(view.stage_onto(staged, 2, &[("misc", &misc)]).is_err());
+}
+
+#[test]
+fn empty_stage_onto_keeps_rows_but_refreshes_revision() {
+    let mut state = FlatState::new();
+    let writes = [flat::Write {
+        key: balance_key(&[1; 20]).to_vec(),
+        value: Some(vec![7; 32]),
+    }];
+    let view = state.view();
+    let staged = view.stage(2, &[("evm", &writes)]).unwrap();
+    let rows = staged.changes().as_ptr();
+    let delta = staged.delta().clone();
+    let child = state.after(&staged).unwrap().stage(3, &[]).unwrap();
+    let extended = view.stage_onto(staged, 2, &[("misc", &[])]).unwrap();
+    assert_eq!(extended.changes().as_ptr(), rows);
+    assert_eq!(extended.delta(), &delta);
+    let other = FlatState::new().view().stage(2, &[]).unwrap();
+    assert!(view.stage_onto(other, 2, &[]).is_err());
+    state.apply_pending(extended).unwrap();
+    assert_eq!(
+        state.balance(&[1; 20]).unwrap(),
+        U256::from_be_bytes([7; 32])
+    );
+    assert!(state.apply_pending(child).is_err());
 }
 
 #[test]
@@ -362,4 +496,57 @@ fn apply_pending_with_rejects_overlap_and_hands_off_revision() {
     sequential.apply(3, &follow_up).expect("seq follow_up");
     assert_eq!(state.checksum(), sequential.checksum());
     assert_eq!(state.entries(), sequential.entries());
+}
+
+#[test]
+fn unique_slot_prefix_and_fallback_match_grouped_staging() {
+    let addr = [0x22; 20];
+    let state =
+        FlatState::with_account(1, addr, U256::from(3), 9, vec![], [([1; 32], [19; 32])]).unwrap();
+    let mut writes: Vec<_> = (1..=PARALLEL_WRITES as u8 * 2)
+        .map(|n| flat::Write {
+            key: storage_key(&addr, &[n; 32]).to_vec(),
+            value: (n % 3 != 1).then(|| vec![n; 32]),
+        })
+        .collect();
+    let check = |writes: &[flat::Write]| {
+        let view = state.view();
+        let staged = view.stage(2, &[("evm", writes)]).unwrap();
+        // Two stores force the stable, fully grouped path on identical data.
+        let ref_staged = view.stage(2, &[("evm", writes), ("misc", &[])]).unwrap();
+        assert_eq!(staged.changes(), ref_staged.changes());
+        assert_eq!(staged.delta(), ref_staged.delta());
+    };
+    check(&writes);
+    writes.extend([
+        flat::Write {
+            key: nonce_key(&addr).to_vec(),
+            value: Some(12u64.to_be_bytes().to_vec()),
+        },
+        flat::Write {
+            key: balance_key(&addr).to_vec(),
+            value: None,
+        },
+        flat::Write {
+            key: nonce_key(&addr).to_vec(),
+            value: None,
+        },
+    ]);
+    check(&writes);
+    let mut malformed = writes.clone();
+    malformed[0].value = Some(vec![1; 31]);
+    assert!(state.view().stage(2, &[("evm", &malformed)]).is_err());
+    let mut duplicate = writes[0].clone();
+    duplicate.value = Some(vec![17; 32]);
+    writes.insert(1, duplicate);
+    check(&writes);
+    writes.remove(1);
+    writes.swap(0, 1);
+    check(&writes);
+    writes.swap(0, 1);
+    writes.push(flat::Write {
+        key: vec![1],
+        value: Some(vec![42]),
+    });
+    check(&writes);
 }

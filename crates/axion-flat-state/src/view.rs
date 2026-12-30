@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use alloy_primitives::{map, Address, Bytes, B256, U256};
 use axion_engine::{PreState, StateReadError};
 use axion_lthash::LtHash;
-use axion_state_layout::flat;
+use axion_state_layout::{flat, STORAGE_PREFIX};
 use rayon::prelude::*;
 use revm::state::{AccountInfo, Bytecode};
 
@@ -169,9 +169,30 @@ impl<'a> View<'a> {
                 "rows staged on another state".into(),
             ));
         }
+        if stores.iter().all(|(_, writes)| writes.is_empty()) {
+            // Keep the rows and any cached delta/index, but plans staged
+            // against the pre-extension revision must still be rejected.
+            return Ok(Pending {
+                revision: Revision::default(),
+                ..staged
+            });
+        }
         let more = self.changes(height, stores)?;
         let mut code = staged.code;
         code.extend(code_of(&more));
+        // The usual evmonly/ metadata sorts strictly after all evm/ rows.
+        // Equal boundary keys must still go through duplicate detection.
+        if staged
+            .changes
+            .last()
+            .zip(more.first())
+            .is_none_or(|(last, first)| last.0 < first.0)
+        {
+            let mut changes = staged.changes;
+            changes.reserve_exact(more.len());
+            changes.extend(more);
+            return Ok(self.pending(changes, code));
+        }
         let mut more = more.into_iter().peekable();
         let mut changes = Vec::with_capacity(staged.changes.len() + more.len());
         for change in staged.changes {
@@ -192,34 +213,87 @@ impl<'a> View<'a> {
         height: u64,
         stores: &[(&str, &[flat::Write])],
     ) -> Result<Vec<RowChange>, FlatStateError> {
-        let writes = stores
-            .iter()
-            .flat_map(|(store, writes)| writes.iter().map(move |write| (*store, write)))
-            .collect::<Vec<_>>();
-        let parallel = writes.len() >= PARALLEL_WRITES;
-        fn part<'w>(&(store, write): &(&str, &'w flat::Write)) -> Result<flat::Part<'w>, String> {
-            flat::part(store, write)
+        // A sorted EVM diff starts with unique storage keys. No account
+        // field can map into this prefix. Fuse placement and row creation
+        // for it and keep the general stable grouping for everything else.
+        if let [("evm", writes)] = stores {
+            let count = writes
+                .iter()
+                .take_while(|w| flat::kind(&w.key) == flat::Kind::Storage)
+                .count();
+            let (slots, tail) = writes.split_at(count);
+            if count >= PARALLEL_WRITES
+                && slots.is_sorted_by(|a, b| a.key < b.key)
+                && tail
+                    .iter()
+                    .all(|w| w.key.first().is_some_and(|&p| p > STORAGE_PREFIX))
+            {
+                let (slots, tail) = rayon::join(
+                    || {
+                        slots
+                            .par_iter()
+                            .map(|w| {
+                                let part =
+                                    flat::part("evm", w).map_err(FlatStateError::Internal)?;
+                                self.change(height, part.into_update())
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    },
+                    || self.grouped_changes(height, &[("evm", tail)]),
+                );
+                let mut rows = slots?;
+                let tail = tail?;
+                rows.reserve_exact(tail.len());
+                rows.extend(tail);
+                return Ok(rows);
+            }
         }
+        self.grouped_changes(height, stores)
+    }
+
+    fn grouped_changes(
+        &self,
+        height: u64,
+        stores: &[(&str, &[flat::Write])],
+    ) -> Result<Vec<RowChange>, FlatStateError> {
+        let parallel =
+            stores.iter().map(|(_, writes)| writes.len()).sum::<usize>() >= PARALLEL_WRITES;
         let mut parts = if parallel {
-            writes.par_iter().map(part).collect::<Result<Vec<_>, _>>()
+            stores
+                .par_iter()
+                .flat_map(|(store, writes)| {
+                    writes.par_iter().map(move |write| flat::part(store, write))
+                })
+                .collect::<Result<Vec<_>, _>>()
         } else {
-            writes.iter().map(part).collect::<Result<Vec<_>, _>>()
+            stores
+                .iter()
+                .flat_map(|(store, writes)| {
+                    writes.iter().map(move |write| flat::part(store, write))
+                })
+                .collect::<Result<Vec<_>, _>>()
         }
         .map_err(FlatStateError::Internal)?;
-        parts.par_sort_by(|left, right| left.key().cmp(right.key()));
+        // A storage-only diff is already ordered. A stable sort is still
+        // needed when multiple fields map to the same physical account row.
+        if !parts.is_sorted_by(|left, right| left.key() <= right.key()) {
+            parts.par_sort_by(|left, right| left.key().cmp(right.key()));
+        }
         let updates = flat::group(parts);
-        let change = |update: flat::Update| -> Result<RowChange, FlatStateError> {
-            let old = self.row(update.key())?.map(Cow::into_owned);
-            let (key, new) = update
-                .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
-                .map_err(FlatStateError::Internal)?;
-            Ok((key, old, new))
-        };
+        let change = |update| self.change(height, update);
         if parallel {
             updates.into_par_iter().map(change).collect()
         } else {
             updates.into_iter().map(change).collect()
         }
+    }
+
+    fn change(&self, height: u64, update: flat::Update<'_>) -> Result<RowChange, FlatStateError> {
+        let old = self.row(update.key())?.map(Cow::into_owned);
+        let (key, new) = update
+            .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
+            .map_err(FlatStateError::Internal)?;
+        Ok((key, old, new))
     }
 
     fn pending(&self, changes: Vec<RowChange>, code: BTreeMap<[u8; 32], Bytecode>) -> Pending {

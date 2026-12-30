@@ -327,7 +327,16 @@ pub mod flat {
         },
     }
 
-    impl Part<'_> {
+    impl<'a> Part<'a> {
+        /// Places a single write into its own update. The caller must ensure
+        /// that no other write in the block maps to this physical key.
+        pub fn into_update(self) -> Update<'a> {
+            Update {
+                key: self.key,
+                target: self.piece.into_target(),
+            }
+        }
+
         /// The physical key the write lands on.
         pub fn key(&self) -> &[u8] {
             &self.key

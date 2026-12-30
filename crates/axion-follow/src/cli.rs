@@ -665,7 +665,7 @@ pub enum KeyCmd {
         /// Path to validator Ed25519 PKCS#8 PEM key file.
         path: PathBuf,
         /// Target PQ hot-key scheme: mldsa44, mldsa65, mldsa87, or shake192f.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, default_value_t = PqScheme::Mldsa65)]
         scheme: PqScheme,
     },
     /// Convert a legacy seid Ed25519 JSON key to PKCS#8 PEM.

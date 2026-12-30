@@ -12,7 +12,7 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use axion_pq::account::Key as PqKey;
 use axion_pq_auth::tx::{Fees as PqFees, PqAuthTx, KECCAK_256};
-use axion_pq_auth::{pq_address, ML_DSA_44};
+use axion_pq_auth::{pq_address, ML_DSA_44, ML_DSA_65};
 use axion_sedna::{LaneKey, Variant, MAX_EXPIRY_WINDOW};
 use axion_sednaload::client::{
     build_rpc_client, derive_sigma, gas_price_rpc, LaneEndpoint, PreparedRound, SednaClient,
@@ -27,6 +27,8 @@ use tokio::task::JoinSet;
 
 /// SIP-5 gas surcharge for an unbatched ML-DSA-44 (`0x70`) transaction.
 const ML_DSA_44_SURCHARGE: u64 = 91_236;
+/// SIP-5 gas surcharge for an unbatched ML-DSA-65 (`0x70`) transaction.
+const ML_DSA_65_SURCHARGE: u64 = 135_460;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Mode {
@@ -38,13 +40,23 @@ enum Mode {
 enum AuthChoice {
     Classical,
     Mldsa44,
+    Mldsa65,
 }
 
 impl AuthChoice {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Classical => "classical",
+            Self::Mldsa44 => "mldsa44",
+            Self::Mldsa65 => "mldsa65",
+        }
+    }
+
     fn base_gas(self) -> u64 {
         match self {
             Self::Classical => 21_000,
             Self::Mldsa44 => 21_000 + ML_DSA_44_SURCHARGE,
+            Self::Mldsa65 => 21_000 + ML_DSA_65_SURCHARGE,
         }
     }
 
@@ -52,6 +64,7 @@ impl AuthChoice {
         match self {
             Self::Classical => 100_000,
             Self::Mldsa44 => 200_000,
+            Self::Mldsa65 => 250_000,
         }
     }
 }
@@ -133,7 +146,7 @@ struct Args {
     #[arg(long)]
     lanes_file: Option<PathBuf>,
 
-    /// Inner transaction signature scheme (`classical` EIP-1559 or unbatched `mldsa44` SIP-5 `0x70`).
+    /// Inner transaction signature scheme (`classical` EIP-1559 or unbatched `mldsa65`/`mldsa44` SIP-5 `0x70`).
     #[arg(long, value_enum, default_value_t = AuthChoice::Classical)]
     auth: AuthChoice,
 
@@ -178,7 +191,7 @@ struct Args {
     #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..))]
     receipt_timeout_ms: u64,
 
-    /// Gas limit per EVM transaction (and Sedna reservation). Defaults to 100000 (classical) or 200000 (mldsa44).
+    /// Gas limit per EVM transaction (and Sedna reservation). Defaults to 100000 (classical), 200000 (mldsa44), or 250000 (mldsa65).
     #[arg(long)]
     gas_limit: Option<u64>,
 
@@ -274,7 +287,7 @@ fn load_endpoints(args: &Args) -> Result<Vec<LaneEndpoint>, String> {
 
 enum Signer {
     Classical(SecpSigningKey),
-    Mldsa44(PqKey),
+    Pq(AuthChoice, PqKey),
 }
 
 struct Account {
@@ -295,14 +308,19 @@ impl Account {
                     signer: Signer::Classical(key),
                 })
             }
-            AuthChoice::Mldsa44 => {
-                let key =
-                    PqKey::from_seed(ML_DSA_44, &bytes).ok_or("failed to derive ML-DSA-44 key")?;
-                let address = pq_address(ML_DSA_44, &key.public());
+            AuthChoice::Mldsa44 | AuthChoice::Mldsa65 => {
+                let alg = match auth {
+                    AuthChoice::Mldsa44 => ML_DSA_44,
+                    AuthChoice::Mldsa65 => ML_DSA_65,
+                    AuthChoice::Classical => unreachable!(),
+                };
+                let key = PqKey::from_seed(alg, &bytes)
+                    .ok_or_else(|| format!("failed to derive {} key", auth.as_str()))?;
+                let address = pq_address(alg, &key.public());
                 Ok(Self {
                     chain_id,
                     address,
-                    signer: Signer::Mldsa44(key),
+                    signer: Signer::Pq(auth, key),
                 })
             }
         }
@@ -311,7 +329,7 @@ impl Account {
     fn transfer_gas(&self) -> u64 {
         match &self.signer {
             Signer::Classical(_) => AuthChoice::Classical.base_gas(),
-            Signer::Mldsa44(_) => AuthChoice::Mldsa44.base_gas(),
+            Signer::Pq(auth, _) => auth.base_gas(),
         }
     }
 
@@ -343,7 +361,7 @@ impl Account {
                 tx.into_signed(Signature::from_signature_and_parity(sig, rec.is_y_odd()))
                     .encoded_2718()
             }
-            Signer::Mldsa44(key) => {
+            Signer::Pq(_, key) => {
                 let mut tx = PqAuthTx {
                     fees: PqFees {
                         chain_id: self.chain_id,
@@ -358,7 +376,7 @@ impl Account {
                     access_list: Default::default(),
                     authorization_list: Vec::new(),
                     sender: self.address,
-                    alg_id: ML_DSA_44,
+                    alg_id: key.alg(),
                     classical_signature: Bytes::new(),
                     pq_signature: Bytes::new(),
                     batch: None,
@@ -1118,10 +1136,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Mode::Sedna => "sedna",
                 Mode::Plain => "plain",
             },
-            auth: match args.auth {
-                AuthChoice::Classical => "classical",
-                AuthChoice::Mldsa44 => "mldsa44",
-            },
+            auth: args.auth.as_str(),
             txs_requested,
             ..Default::default()
         },
@@ -1177,40 +1192,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mldsa44_signing_produces_valid_unbatched_sip5_tx() {
-        let acct = Account::new(7, 1328, AuthChoice::Mldsa44).unwrap();
-        let calldata = Bytes::from(vec![0x42; 64]);
-        let gas = acct.transfer_gas() + 40 * calldata.len() as u64;
-        let raw = acct.sign(
-            3,
-            2_000_000_000,
-            gas,
-            Address::repeat_byte(0xab),
-            1,
-            calldata.clone(),
-        );
-        let decoded = axion_evm_tx::decode(&raw).expect("decodes as SIP-5 PQ tx");
-        assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
-        assert_eq!(decoded.sender, acct.address.0 .0);
-        assert_eq!(decoded.nonce(), 3);
-        assert_eq!(decoded.surcharge(), ML_DSA_44_SURCHARGE);
+    fn pq_signing_produces_valid_unbatched_sip5_txs() {
+        for (choice, alg_id, expected_surcharge) in [
+            (AuthChoice::Mldsa65, ML_DSA_65, ML_DSA_65_SURCHARGE),
+            (AuthChoice::Mldsa44, ML_DSA_44, ML_DSA_44_SURCHARGE),
+        ] {
+            let acct = Account::new(7, 1328, choice).unwrap();
+            let calldata = Bytes::from(vec![0x42; 64]);
+            let gas = acct.transfer_gas() + 40 * calldata.len() as u64;
+            let raw = acct.sign(
+                3,
+                2_000_000_000,
+                gas,
+                Address::repeat_byte(0xab),
+                1,
+                calldata.clone(),
+            );
+            let decoded = axion_evm_tx::decode(&raw).expect("decodes as SIP-5 PQ tx");
+            assert_eq!(decoded.tx_type(), axion_pq_auth::PQ_AUTH_TX_TYPE);
+            assert_eq!(decoded.sender, acct.address.0 .0);
+            assert_eq!(decoded.nonce(), 3);
+            assert_eq!(decoded.surcharge(), expected_surcharge);
 
-        let parsed = axion_pq_auth::tx::Tx::decode(&raw).expect("decodes PqAuthTx");
-        let axion_pq_auth::tx::Tx::Auth(pq_tx) = parsed else {
-            panic!("expected PqAuthTx");
-        };
-        assert!(pq_tx.batch.is_none());
-        assert_eq!(pq_tx.alg_id, ML_DSA_44);
-        assert_eq!(pq_tx.data, calldata);
-        let Signer::Mldsa44(key) = &acct.signer else {
-            unreachable!();
-        };
-        assert!(axion_pq_auth::auth::verify(
-            ML_DSA_44,
-            &key.public(),
-            &pq_tx.message(),
-            &pq_tx.pq_signature,
-        ));
+            let parsed = axion_pq_auth::tx::Tx::decode(&raw).expect("decodes PqAuthTx");
+            let axion_pq_auth::tx::Tx::Auth(pq_tx) = parsed else {
+                panic!("expected PqAuthTx");
+            };
+            assert!(pq_tx.batch.is_none());
+            assert_eq!(pq_tx.alg_id, alg_id);
+            assert_eq!(pq_tx.data, calldata);
+            let Signer::Pq(_, key) = &acct.signer else {
+                unreachable!();
+            };
+            assert!(axion_pq_auth::auth::verify(
+                alg_id,
+                &key.public(),
+                &pq_tx.message(),
+                &pq_tx.pq_signature,
+            ));
+        }
     }
 
     #[test]

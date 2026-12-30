@@ -203,7 +203,7 @@ struct Args {
     #[arg(long)]
     block_receipts: bool,
 
-    /// Maximum receipt wait per acknowledged transaction.
+    /// Maximum receipt wait per dispatched transaction after the RPC completes.
     #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..))]
     receipt_timeout_ms: u64,
 

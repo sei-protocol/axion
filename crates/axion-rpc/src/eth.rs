@@ -305,6 +305,11 @@ struct SednaWires(Vec<Result<Vec<u8>, String>>);
 impl<'de> serde::Deserialize<'de> for SednaWires {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::{Error, SeqAccess, Visitor};
+        // Borrow ordinary hex directly. JSON escapes require owned, unescaped
+        // text so the same byte limits and per-item errors apply to both.
+        #[derive(serde::Deserialize)]
+        #[serde(transparent)]
+        struct Wire<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
         struct Wires;
         impl<'de> Visitor<'de> for Wires {
             type Value = SednaWires;
@@ -316,11 +321,11 @@ impl<'de> serde::Deserialize<'de> for SednaWires {
             fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
                 let mut wires = Vec::new();
                 let mut remaining = 1 << 20;
-                while let Some(encoded) = seq.next_element::<&str>()? {
+                while let Some(Wire(encoded)) = seq.next_element::<Wire<'_>>()? {
                     if wires.len() == 64 {
                         return Err(S::Error::invalid_length(65, &self));
                     }
-                    let digits = encoded.strip_prefix("0x").unwrap_or(encoded);
+                    let digits = encoded.strip_prefix("0x").unwrap_or(&encoded);
                     let size = digits.len().div_ceil(2);
                     if size > remaining {
                         return Err(S::Error::custom("Sedna batch exceeds 1 MiB"));

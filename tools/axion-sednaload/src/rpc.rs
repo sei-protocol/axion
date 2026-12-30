@@ -94,7 +94,7 @@ fn statuses(height: &str, rows: Vec<BlockReceipt>) -> Result<HashMap<B256, bool>
 }
 
 /// A subscription starts before dispatch, so a fast block cannot outrun a
-/// slower lane's response. Only an acknowledged transaction can earn credit.
+/// slower lane's response. Only the original transaction hash can earn credit.
 struct Watch {
     sender: usize,
     deadline: Option<Instant>,
@@ -167,11 +167,9 @@ impl Receipts {
         assert!(old.is_none(), "duplicate transaction under observation");
     }
 
-    pub fn acknowledge(&mut self, hash: B256, accepted: bool) {
-        if !accepted {
-            self.watches.remove(&hash);
-            return;
-        }
+    /// An RPC error can hide a successful enqueue. Wait for a receipt even
+    /// when the reply is missing or the shard threshold was not acknowledged.
+    pub fn submission_finished(&mut self, hash: B256) {
         let watch = self.watches.get_mut(&hash).unwrap();
         if let Some(success) = watch.early {
             self.complete(hash, success.into());
@@ -229,7 +227,7 @@ impl Receipts {
                 return item;
             }
             let joined = if self.deadlines.is_empty() {
-                // All remaining watches are waiting for acknowledgement.
+                // All remaining watches are waiting for RPC completion.
                 std::future::pending().await
             } else if self.head.is_none() {
                 self.tasks.join_next().await
@@ -272,7 +270,7 @@ impl Receipts {
     fn fail(&mut self, err: String) {
         self.tasks = JoinSet::new();
         self.failure = Some(err.clone());
-        // Preserve in-flight requests until their acknowledgements
+        // Preserve in-flight requests until their RPC outcomes
         // arrive. A failed scanner cannot vouch for later blocks.
         while let Some(&(_, hash)) = self.deadlines.first() {
             self.complete(hash, Status::Error(err.clone()));

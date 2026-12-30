@@ -92,7 +92,7 @@ enum Reply {
 }
 
 impl Reply {
-    /// An RPC failure stops new work. Still drain every accepted peer.
+    /// An RPC failure stops new work. Still drain every attempted hash.
     fn apply(
         self,
         benchmark: &mut Benchmark<'_>,
@@ -102,7 +102,7 @@ impl Reply {
         let totals = &mut benchmark.summary;
         match self {
             Self::Plain(hash, result) => {
-                receipts.acknowledge(hash, result.is_ok());
+                receipts.submission_finished(hash);
                 if result.is_ok() {
                     totals.txs_submitted += 1;
                     totals.bundles_accepted += 1;
@@ -116,7 +116,7 @@ impl Reply {
                     Ok(response) => response,
                     Err(err) => {
                         for hash in groups.into_iter().flat_map(|(_, hashes)| hashes) {
-                            receipts.acknowledge(hash, false);
+                            receipts.submission_finished(hash);
                         }
                         return Err(err);
                     }
@@ -141,7 +141,7 @@ impl Reply {
                         });
                     }
                     for hash in hashes {
-                        receipts.acknowledge(hash, accepted);
+                        receipts.submission_finished(hash);
                     }
                 }
                 problem.map_or(Ok(()), Err)

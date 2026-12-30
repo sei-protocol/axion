@@ -177,6 +177,17 @@ impl Mock {
                 {
                     return Value::Null;
                 }
+                // Explicit refusals have no receipt. A truncated reply can
+                // follow successful admission of every shard.
+                if case == Case::WrongId
+                    || (case == Case::RejectOnePayload
+                        && !self
+                            .transactions()
+                            .iter()
+                            .any(|tx| B256::from(tx.hash) == hash))
+                {
+                    return Value::Null;
+                }
                 self.receipts.push(hash);
                 match case {
                     Case::Pending => Value::Null,
@@ -399,6 +410,8 @@ fn one_refused_payload_does_not_discard_its_batch_peers() {
             "8",
             "--microbatch-size",
             "2",
+            "--receipt-timeout-ms",
+            "500",
         ],
         Case::RejectOnePayload,
     );
@@ -406,6 +419,7 @@ fn one_refused_payload_does_not_discard_its_batch_peers() {
     assert_eq!(stats["txs_attempted"], 4);
     assert_eq!(stats["txs_submitted"], 2);
     assert_eq!(stats["txs_executed"], 2);
+    assert_eq!(stats["txs_timed_out"], 2);
     assert_eq!(stats["bundles_accepted"], mock.bundles.len());
     assert!(stats["bundles_failed"].as_u64().unwrap() > 0);
     assert_eq!(stats["mempool_full"], stats["bundles_failed"]);
@@ -416,17 +430,39 @@ fn one_refused_payload_does_not_discard_its_batch_peers() {
 }
 
 #[test]
-fn malformed_batch_reply_cannot_credit_any_payload() {
-    for case in [Case::ShortReply, Case::WrongId] {
-        let (mock, stats) = run(
-            &["--seed", "1,2", "--count", "2", "--microbatch-size", "1"],
-            case,
-        );
+fn receipt_outcomes_are_independent_of_missing_or_invalid_shard_replies() {
+    for (case, blocks) in [
+        (Case::ShortReply, false),
+        (Case::ShortReply, true),
+        (Case::WrongId, false),
+    ] {
+        let mut args = vec![
+            "--seed",
+            "1,2",
+            "--count",
+            "4",
+            "--microbatch-size",
+            "1",
+            "--receipt-timeout-ms",
+            "500",
+        ];
+        if blocks {
+            args.push("--block-receipts");
+        }
+        let (mock, stats) = run(&args, case);
         assert!(mock.batch_sizes.contains(&2));
+        // No retries or sender reuse after the submission failure.
+        assert_eq!(stats["txs_attempted"], 2);
         assert_eq!(stats["txs_submitted"], 0);
-        assert_eq!(stats["txs_executed"], 0);
+        let executed = if case == Case::ShortReply { 2 } else { 0 };
+        assert_eq!(stats["txs_executed"], executed);
+        assert_eq!(stats["txs_timed_out"], 2 - executed);
         assert_eq!(stats["bundles_failed"], stats["bundles_sent"]);
-        assert!(mock.receipts.is_empty());
+        assert!(stats["stop_reason"]
+            .as_str()
+            .unwrap()
+            .contains("below Sedna submission threshold"));
+        mock.assert_receipts(&mock.transactions());
     }
 }
 

@@ -781,7 +781,11 @@ fn split_sedna_block(
         .iter()
         .map(|(lane, raw)| (*lane, raw.as_slice()))
         .collect();
-    let prepared = axion_sedna::PreparedRoad::new(block.height, &refs);
+    let mut prepared = axion_sedna::PreparedRoad::new(block.height, &refs);
+    // Both the applied-parent wait and the later gas calculation use
+    // is_empty(). A road of structural rejects needs neither unless an
+    // earlier payload is already waiting to be decoded.
+    invalid += prepared.discard_if_all_rejected();
     (block, prepared, invalid)
 }
 

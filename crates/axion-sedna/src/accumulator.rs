@@ -237,6 +237,19 @@ impl PreparedRoad {
         }
     }
 
+    /// Drop an entirely rejected shard list before the pipeline's parent
+    /// wait. Count positions, including repeated wires. If any candidate
+    /// survived, retain every position for deterministic scheduling.
+    pub fn discard_if_all_rejected(&mut self) -> usize {
+        if self.candidates.iter().any(Option::is_some) {
+            return 0;
+        }
+        let rejected = self.order.len();
+        self.order.clear();
+        self.candidates.clear();
+        rejected
+    }
+
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }

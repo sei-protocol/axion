@@ -77,7 +77,7 @@ interpretations. Neither is an empirical information guarantee.
 
 ## Scope of repair
 
-Workers speculate from a fixed prefix in windows of at most 2,048
+In the original repair modes, workers use a fixed prefix for up to 2,048
 transactions on large roads. The publisher orders all state effects.
 Supported direct calls yield a path-specific expression graph. It tracks
 the key alias pattern, branch outcomes, memory dependencies, EXP exponent
@@ -210,3 +210,104 @@ unrelated operations. The holdout changes the random seed and the five
 shares to 5%, 15%, 35%, 60% and 85%. It reuses the same base fixtures.
 In the holdout section of the calibration report the candidate is 16
 and vs-old compares it to 13. Other sections compare 13 to 12.
+
+## Components within a road
+
+Run the following from the Axion root. Set LOADS and generate the original
+fixtures as above. Use the same pinned sei-load checkout for the three new
+multiple-market datasets. The script runs both the timing and output checks.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+python3 -B "$lab/markets.py" /path/to/sei-load "$LOADS"
+bash "$lab/components.sh" target/component-results
+```
+
+| Mode | Dispatch |
+|---|---|
+| 18 | Classify hot groups separately and check all reads in order |
+| 19 | Use argument groups directly as chains, ignoring bytecode and diagnostics |
+| 20 | Reuse the diagnostic for up to seven further visits and validate eligible windows in parallel |
+| 21 | Reuse the same diagnostic with ordered validation |
+
+All four modes retain mode 13 when the component planner abstains. The
+information-directed learner receives only those fallback observations.
+The component planner is a separate heuristic. The optional access list
+remains available to the fallback learner.
+
+A 48-call sample screens for repeated and distinct call groups on roads
+of 96 to 65,536 transactions. The planner groups by destination and up
+to 36 bytes of calldata and keeps at most 16 sufficiently frequent groups.
+Registry and authorization-list transactions send the road back to mode 13.
+For a representative call in each group, the cost model estimates the work
+feeding back into state. Expensive feedback is a candidate for a serial
+chain. Two candidate chains merge when the analysis resolves a common
+slot at the same address, tracking up to two distinct keys per group.
+Unresolved programs can use the three-call diagnostic, with at most eight
+new probes in a road. A failed probe leaves its group unassigned.
+The cache key includes the code hash, group fingerprint, calldata length
+and gas bucket. The cache holds at most 256 placement decisions. A high
+retry fraction or a sequential restart clears it.
+
+Long chains get worker capacity first. Individual speculative calls fill
+the other queues. An ordered queue can see its own prior tentative versions
+as well as lower-index versions from other queues. The slots of trials
+marked for repair stay private to each trial until ordered publication.
+A road of one merged serial chain takes the sequential engine.
+
+### Publication invariant
+
+After the publisher handles position i, all versions up to i match the
+canonical prefix. When it checks position i+1, lookups only see lower
+indices. Each accepted installed trial has a matching read set, each
+staged trial must pass the existing validation or exact repair checks,
+and a miss executes on the current prefix. Rejected trials withdraw their
+tentative storage, account and fee effects. Every position still checks
+the remaining block gas and interrupted batches.
+
+Mode 20 can check all read sets in parallel after every worker joins, on
+a window of installed versions with no pending repairs. The publisher
+uses this result only for the unchanged prefix. A new refusal or any
+replacement cancels the shortcut for the entire suffix. A missing trial,
+a failed check or a read error reverts to ordered validation. The tests
+include a large gas request that passes at the initial snapshot and fails
+in the middle, followed by smaller calls that depend on the missing write.
+
+### Measurements
+
+The added columns count predicted serial components (chains), transactions
+assigned to them (linked), calls selected for staged repair (staged), new
+component diagnostics on admitted plans (diagnostics), and reads accepted through the
+parallel check, counted per transaction (verified). Action 3 means the
+component executor ran. Admission 7 selects the component plan, including
+a dispatch to serial after merging.
+
+The signed CLOB fixtures use the same contract, genesis, sender sequence
+and gas as the reference fixture. Market numbers are shuffled across two,
+four or eight shared books. Each dataset contains 20,000 distinct senders.
+These are constructed loads. No measurements use historical network traffic.
+
+Synthetic names follow `c-profile-ops-groups-seed`. The seed permutes the
+assignments. The hot profile puts the expensive result back into the next
+state. Skew assigns 75% of calls to one chain. Cold uses private slots and
+out returns the expensive result without feeding it back into storage.
+Mix uses equal counts of shared feedback, private feedback, expensive
+terminal work and cheap additive calls. Bridge reuses the hot profile's
+signed inputs with code that also changes a hidden common slot.
+
+The report shows the median and range of paired speedups. It selects mode
+20 when present and otherwise mode 18. When mode 17 is present the reference
+is the mean of the two independent STM timings in each repetition. Otherwise
+it uses mode 1 alone. The vs columns compare the named engine's elapsed
+time to the candidate's time. A missing comparator prints nan. The pooled
+row sums elapsed times within each pass before division. Interleaving
+limits position bias but cannot eliminate host load or timing noise.
+
+The report separates publisher retries (pub_retry) from the rerun counter of
+Block-STM (stm_redo). Both are divided by the transaction count. The latter
+can exceed 100% and excludes the cost of a complete serial restart, which
+is included in elapsed time. The diagnostics field covers accepted plans.
+Planning time includes diagnostics that did not lead to a plan. The
+isolate run compares modes 18, 21 and 20 on the same eight-market roads
+to separate reuse from parallel checking. For the incremental effect of
+reuse, compare elapsed time of mode 18 directly with mode 21 in that CSV.

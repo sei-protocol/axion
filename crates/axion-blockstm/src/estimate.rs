@@ -11,6 +11,8 @@ pub(crate) struct Estimate {
     pub critical: u64,
     /// First storage key, when that access can be resolved.
     pub key: Option<U256>,
+    /// Second distinct resolved key for detecting shared state across groups.
+    pub other: Option<U256>,
     pub uncertain: bool,
 }
 impl Estimate {
@@ -326,6 +328,9 @@ pub(crate) fn analyze(code: &[u8], input: &[u8]) -> Option<Estimate> {
                     return Some(e.unknown());
                 };
                 e.key.get_or_insert(key);
+                if e.key != Some(key) {
+                    e.other.get_or_insert(key);
+                }
                 if op == 0x54 {
                     cost = 100;
                     stack.push(Storage(cost));

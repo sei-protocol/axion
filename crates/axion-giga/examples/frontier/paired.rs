@@ -94,7 +94,7 @@ impl Sample {
             print!(",{v}");
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.context,
             s.hint,
             s.mbits,
@@ -104,7 +104,12 @@ impl Sample {
             s.admission,
             s.critical,
             s.deferred,
-            s.planning_ns
+            s.planning_ns,
+            s.chains,
+            s.linked,
+            s.staged,
+            s.diagnostics,
+            s.verified
         );
     }
 }

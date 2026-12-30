@@ -16,6 +16,8 @@ use std::{
     sync::{atomic::Ordering::Relaxed, Mutex},
     time::Instant,
 };
+#[path = "frontier/components.rs"]
+mod components;
 #[path = "frontier/paired.rs"]
 mod paired;
 #[path = "frontier/scan.rs"]
@@ -181,7 +183,18 @@ fn grid(ops: usize, affected: usize) -> String {
         chain("60043554", k, 32)
     )
 }
+// Identical EXP workload. Only the data dependency of SSTORE differs.
+// Read the result at memory offset 32.
+fn feedback(common: &str) -> String {
+    common.replace(
+        "60043554602435600202016004355560406000f3",
+        "602051602435600202016004355560406000f3",
+    )
+}
 fn generated(name: &str, n: usize) -> Fixture {
+    if name.starts_with("c-") {
+        return components::generated(name, n);
+    }
     let target = Address::repeat_byte(0xcc);
     let work = "60043560005260805b6020600020600052600190038060085750";
     let square = "6000548080026002020160043560020201";
@@ -252,12 +265,7 @@ fn generated(name: &str, n: usize) -> Fixture {
             let common = grid(v[0], v[2]);
             match &name[..2] {
                 "g-" => common,
-                // Identical EXP workload. Only the data dependency of
-                // SSTORE differs. Read the result at memory offset 32.
-                "f-" => common.replace(
-                    "60043554602435600202016004355560406000f3",
-                    "602051602435600202016004355560406000f3",
-                ),
+                "f-" => feedback(&common),
                 "l-" => common.replace("60406000f3", "60406000a060406000f3"),
                 _ => panic!("unknown fixture {name}"),
             }
@@ -426,7 +434,7 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
             print!(",{v}")
         }
         println!(
-            ",{},{},{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             st.context,
             st.hint,
             st.mbits,
@@ -436,7 +444,12 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
             st.admission,
             st.critical,
             st.deferred,
-            st.planning_ns
+            st.planning_ns,
+            st.chains,
+            st.linked,
+            st.staged,
+            st.diagnostics,
+            st.verified
         );
     }
 }
@@ -459,7 +472,7 @@ fn main() {
         pool.install(scan::bench);
         return;
     }
-    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns");
+    println!("name,rep,arm,road,n,failed,gas,wall,engine,reruns,fallback,action,probe,accepted,repaired,retried,ordered,compiled,hits,steps,nodes,rows,residual,poly,inv,guards,miss,context,hint,mbits,regret,estimate,dependent,admission,critical,deferred,planning_ns,chains,linked,staged,diagnostics,verified");
     for name in args[1].split(',') {
         pool.install(|| {
             let f = if std::path::Path::new(name).is_dir() {

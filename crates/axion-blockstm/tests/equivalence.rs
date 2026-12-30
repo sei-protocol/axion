@@ -381,6 +381,12 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     let predictive = axion_blockstm::ExactRepair::with_mode(block_stm, 13);
     #[cfg(feature = "exact-repair")]
     let split = axion_blockstm::ExactRepair::with_mode(evm2_block_stm, 14);
+    #[cfg(feature = "exact-repair")]
+    let cached = axion_blockstm::ExactRepair::with_mode(block_stm, 20);
+    #[cfg(feature = "exact-repair")]
+    let components = axion_blockstm::ExactRepair::with_mode(block_stm, 18);
+    #[cfg(feature = "exact-repair")]
+    let evm2_components = axion_blockstm::ExactRepair::with_mode(evm2_block_stm, 18);
     for (name, other) in [
         ("block-stm", &block_stm as &dyn Engine),
         #[cfg(feature = "exact-repair")]
@@ -391,6 +397,12 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         ("predictive", &predictive as &dyn Engine),
         #[cfg(feature = "exact-repair")]
         ("evm2-split", &split as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("cached", &cached as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("components", &components as &dyn Engine),
+        #[cfg(feature = "exact-repair")]
+        ("evm2-components", &evm2_components as &dyn Engine),
         ("evm2", &Evm2Sequential as &dyn Engine),
         ("evm2-block-stm", &evm2_block_stm as &dyn Engine),
     ] {
@@ -543,6 +555,198 @@ fn exact_repair_distinguishes_shifts_zero_transitions_and_reverts() {
             }
         }
     }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn gas_refusal_invalidates_a_prevalidated_suffix() {
+    // All four paths are independent except for their own previous writes.
+    // The oversized order fits at the snapshot but fails at its actual
+    // position. Later small orders still fit and need the corrected prefix.
+    let code = [
+        &[0x7f][..],
+        &[0xef; 32],
+        &hex!("60043554600117"),
+        &hex!("81900a").repeat(4),
+        &hex!("905060020180600435555f5260205ff3"),
+    ]
+    .concat();
+    let target = [0xc0; 20];
+    let mut writes = account_writes(target, U256::ZERO, &code);
+    let mut raw = Vec::new();
+    for i in 1..=128u8 {
+        let key = SigningKey::from_slice(&[i; 32]).unwrap();
+        writes.extend(account_writes(
+            address(&key),
+            U256::from(10u64.pow(18)),
+            &[],
+        ));
+        let mut input = vec![0; 36];
+        input[35] = 1 + i % 4;
+        raw.push(sign(
+            &key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit: if i == 45 { 7_500_000 } else { 110_000 },
+                to: TxKind::Call(target.into()),
+                input: input.into(),
+                ..Default::default()
+            },
+        ));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).unwrap();
+    let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
+    let txs = decode_block(&raw, &chain()).txs;
+    let env = execution_env(&BlockContext {
+        number: 5,
+        timestamp: 1_700_000_000,
+        time_nanos: 1_700_000_000_000_000_000,
+        gas_limit: 8_000_000,
+        chain_id: CHAIN_ID,
+        coinbase: [0xd2; 20],
+        base_fee: U256::from(7).to_be_bytes::<32>(),
+        prevrandao: [1; 32],
+        parent_hash: [2; 32],
+        epoch: None,
+        closing_epoch: None,
+    });
+    let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    assert!(matches!(
+        expected.outcomes[44],
+        Outcome::Rejected(Refusal::GasLimitReached)
+    ));
+    assert!(expected.outcomes[45..]
+        .iter()
+        .all(|o| matches!(o,Outcome::Executed(r) if r.is_success())));
+    for vm in [Interpreter::Revm, Interpreter::Evm2] {
+        let engine = axion_blockstm::ExactRepair::with_mode(engine(vm), 20);
+        let (actual, stats) = engine
+            .execute_with_stats(&env, &txs, &state, &NoNatives)
+            .unwrap();
+        assert_eq!(stats.chains, 4);
+        assert_eq!(stats.verified, 43);
+        assert!(stats.retried > 0);
+        assert_eq!(actual.outcomes, expected.outcomes);
+        assert_eq!(actual.changes, expected.changes);
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn component_hints_cannot_hide_a_shared_slot_or_override_global_gas() {
+    // Five interleaved first arguments really do identify five distinct
+    // counters. Every call also reads and writes a *second*, shared slot.
+    // A stale read can change a success (with a log) into a revert, which
+    // must discard both writes and the log but retain the revert bytes.
+    let code = [
+        &hex!("6004355460010160043555")[..], // ++slot[arg0]
+        &hex!("5f54600101805f55"),           // next = ++slot[0]
+        &hex!("805f5260205fa0"),             // mstore(0, next), LOG0
+        &hex!("60243514602557"),             // if next == arg1, jump to 0x25
+        &hex!("60205ff3"),                   // return next
+        &hex!("5b60205ffd"),                 // revert with next
+    ]
+    .concat();
+    let target = [0xc0; 20];
+    let mut writes = account_writes(target, U256::ZERO, &code);
+    let mut txs = Vec::new();
+    for i in 1..=160u8 {
+        let key = SigningKey::from_slice(&[i; 32]).expect("key");
+        writes.extend(account_writes(
+            address(&key),
+            U256::from(10u64.pow(18)),
+            &[],
+        ));
+        let mut input = vec![0; 68];
+        input[..4].copy_from_slice(&[1, 2, 3, 4]);
+        input[35] = 1 + i % 5;
+        if i % 4 == 0 {
+            // Only the canonical prefix has exactly i/4 - 1 earlier reverts.
+            input[67] = i - i / 4 + 1;
+        }
+        txs.push(sign(
+            &key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit: 250_000, // Opening two storage slots costs 144,000 gas alone.
+                to: TxKind::Call(target.into()),
+                input: input.into(),
+                ..Default::default()
+            },
+        ));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+    let mut block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xd2; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs,
+    };
+    // Force the naive grouping too, to exercise withdrawal of tentative
+    // versions even when the adaptive policy discovers the hidden edge.
+    let check_naive = |block: &OrderedBlock, expected: &EngineOutput| {
+        let txs = decode_block(&block.txs, &chain()).txs;
+        let env = execution_env(&block.context);
+        let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
+        for vm in [Interpreter::Revm, Interpreter::Evm2] {
+            let engine = axion_blockstm::ExactRepair::with_mode(engine(vm), 19);
+            let (out, stats) = engine
+                .execute_with_stats(&env, &txs, &state, &NoNatives)
+                .unwrap();
+            assert_eq!(stats.chains, 5);
+            assert_eq!(stats.action, 3);
+            assert_eq!(out.outcomes, expected.outcomes);
+            assert_eq!(out.changes, expected.changes);
+        }
+    };
+    let full = engines_agree(&state, &block, "hidden shared slot").expect("full road");
+    check_naive(&block, &full);
+    assert_eq!(full.outcomes.len(), 160);
+    for (j, out) in full.outcomes.iter().enumerate() {
+        let Outcome::Executed(result) = out else {
+            panic!("unexpected refusal at {j}: {out:?}");
+        };
+        assert_eq!(result.is_success(), j % 4 != 3);
+        assert_eq!(
+            U256::from_be_slice(result.output().expect("return or revert bytes")),
+            U256::from(j + 1 - j / 4)
+        );
+    }
+    let storage = &full.changes[&Address::from(target)].storage;
+    assert_eq!(storage[&U256::ZERO], U256::from(120));
+    for slot in 1..=5 {
+        assert_eq!(storage[&U256::from(slot)], U256::from(24));
+    }
+
+    block.context.gas_limit = 3_000_000;
+    let cut = engines_agree(&state, &block, "gas exhausted mid-component").expect("partial road");
+    check_naive(&block, &cut);
+    let boundary = cut
+        .outcomes
+        .iter()
+        .position(|o| matches!(o, Outcome::Rejected(_)))
+        .expect("gas exhaustion");
+    assert!(boundary > 0);
+    assert_eq!(&cut.outcomes[..boundary], &full.outcomes[..boundary]);
+    assert!(cut.outcomes[boundary..]
+        .iter()
+        .all(|o| matches!(o, Outcome::Rejected(Refusal::GasLimitReached))));
 }
 
 #[test]

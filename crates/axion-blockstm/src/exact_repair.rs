@@ -1,5 +1,6 @@
-//! A bounded speculative window with one ordered publisher. No worker publishes
-//! tentative writes. Only the publisher can validate, repair or replace a run.
+//! Bounded speculative execution with one ordered publisher. Component workers
+//! may install tentative versions in private block memory. Only the publisher
+//! validates, repairs, accepts or replaces a run.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
@@ -24,7 +25,12 @@ mod cache;
 #[path = "sentinel.rs"]
 mod sentinel;
 
-type Trial = (Run, Vec<(Location, Entry)>);
+#[path = "components.rs"]
+mod components;
+enum Trial {
+    Staged(Run, Vec<(Location, Entry)>),
+    Installed(Run),
+}
 
 /// Bounded ordered repair or adaptive dispatch. Timing data only chooses
 /// which engine to try. All modes validate against the canonical prefix.
@@ -33,6 +39,7 @@ pub struct ExactRepair {
     config: BlockStm,
     mode: usize,
     policy: Mutex<Policy>,
+    history: Mutex<components::History>,
 }
 
 /// Mutually exclusive publication paths. A sequential restart counts the
@@ -66,6 +73,11 @@ pub struct RepairStats {
     pub admission: usize,
     pub deferred: usize,
     pub planning_ns: u64,
+    pub chains: usize,
+    pub linked: usize,
+    pub staged: usize,
+    pub diagnostics: usize,
+    pub verified: usize,
 }
 
 impl Engine for ExactRepair {
@@ -91,12 +103,16 @@ impl ExactRepair {
     /// 13 predicts cost and samples uncertain calls, 14 forces the
     /// terminal-effect split, 15 disables the diagnostic in mode 13.
     /// 16 limits the diagnostic to a dominant argument group.
+    /// 18 schedules per component. 19 is the argument-only ablation.
+    /// 20 reuses diagnostics and checks completed versions in parallel.
+    /// 21 reuses diagnostics with ordered validation.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!((2..=16).contains(&mode));
+        assert!(matches!(mode, 2..=16 | 18..=21));
         Self {
             config,
             mode,
-            policy: Mutex::new(Policy::new(mode)),
+            history: Mutex::default(),
+            policy: Mutex::new(Policy::new(if mode >= 18 { 13 } else { mode })),
         }
     }
     pub fn execute_with_stats(
@@ -106,12 +122,59 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16) || !self.config.parallel(txs) {
-            let (out, mut st) = self.sliced(env, txs, state, natives)?;
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=21) || !self.config.parallel(txs) {
+            let (out, mut st) = self.sliced(env, txs, state, natives, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
         }
         let start = Instant::now();
+        if self.mode >= 18 {
+            let vm = if axion_engine::needs_wide_engine(env, txs) {
+                Interpreter::Evm2
+            } else {
+                self.config.interpreter
+            };
+            if let Some(plan) = components::plan(
+                vm,
+                env,
+                txs,
+                state,
+                natives,
+                self.mode == 19,
+                (self.mode >= 20).then_some(&self.history),
+            ) {
+                let planning = start.elapsed().as_nanos() as u64;
+                let (out, mut st) = if plan.serial() {
+                    let out = vm.sequential().execute(env, txs, state, natives)?;
+                    (
+                        out,
+                        RepairStats {
+                            ordered: txs.len(),
+                            sequential: true,
+                            ..Default::default()
+                        },
+                    )
+                } else {
+                    self.sliced(env, txs, state, natives, Some(&plan))?
+                };
+                st.action = if st.sequential { 0 } else { 3 };
+                st.admission = 7;
+                st.planning_ns = planning;
+                st.chains = plan.chains;
+                st.linked = plan.linked;
+                st.staged = plan.staged;
+                st.diagnostics = plan.probes;
+                if self.mode >= 20
+                    && (st.retried > txs.len() / 8 || (st.sequential && !plan.serial()))
+                {
+                    self.history
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset();
+                }
+                return Ok((out, st));
+            }
+        }
         // Never hold the history lock during VM execution or across a Rayon join.
         let model = || self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let (mut d, mut forecast) = {
@@ -173,7 +236,7 @@ impl ExactRepair {
                 self.config.execute(env, txs, state, natives)?,
                 RepairStats::default(),
             ),
-            _ => self.sliced(env, txs, state, natives)?,
+            _ => self.sliced(env, txs, state, natives, None)?,
         };
         // Process counters can include overlapping roads. Only a performance hint.
         let conflicts = if d.action == 1 {
@@ -209,6 +272,7 @@ impl ExactRepair {
         txs: &[DecodedTx],
         state: &dyn PreState,
         natives: &dyn Natives,
+        plan: Option<&components::Plan>,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
         let vm = if axion_engine::needs_wide_engine(env, txs) {
             Interpreter::Evm2
@@ -217,7 +281,7 @@ impl ExactRepair {
         };
         if self.config.parallel(txs) {
             let block = Block::new(vm, env, txs, state, natives, 0)?;
-            let result = block.with_worker(|publisher| self.publish(&block, publisher));
+            let result = block.with_worker(|publisher| self.publish(&block, publisher, plan));
             block.defer_drop();
             match result {
                 Ok(result) => return Ok(result),
@@ -241,6 +305,7 @@ impl ExactRepair {
         &self,
         block: &Block<'_>,
         publisher: &mut dyn Worker,
+        plan: Option<&components::Plan>,
     ) -> Result<(EngineOutput, RepairStats), Stop> {
         let mut traces = cache::Traces::default();
         let mut stats = RepairStats::default();
@@ -268,32 +333,45 @@ impl ExactRepair {
                 })
                 .collect();
             let mut trials: Vec<Option<Trial>> = (0..window.len()).map(|_| None).collect();
-            let chunk = window.len().div_ceil(workers);
-            trials
-                .par_chunks_mut(chunk)
-                .enumerate()
-                .for_each(|(part, batch)| {
-                    let base = part * chunk;
-                    if !eligible[base..base + batch.len()].contains(&true) {
-                        return;
-                    }
-                    block.with_worker(|worker| {
-                        for (offset, place) in batch.iter_mut().enumerate() {
-                            let j = base + offset;
-                            if eligible[j] {
-                                // Even a speculative failure can depend on a stale
-                                // prefix. Let the ordered path determine the error.
-
-                                let Ok(result) = worker.execute(block, start + j) else {
-                                    // Do not reuse a VM that returned a fatal error.
-                                    break;
-                                };
-                                *place = Some(result);
-                            }
+            if let Some(plan) = plan {
+                plan.execute(block, start, &eligible, workers, &mut trials);
+            } else {
+                let chunk = window.len().div_ceil(workers);
+                trials
+                    .par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(part, batch)| {
+                        let base = part * chunk;
+                        if !eligible[base..base + batch.len()].contains(&true) {
+                            return;
                         }
+                        block.with_worker(|worker| {
+                            for (offset, place) in batch.iter_mut().enumerate() {
+                                let j = base + offset;
+                                if eligible[j] {
+                                    // Even a speculative failure can depend on a stale
+                                    // prefix. Let the ordered path determine the error.
+
+                                    let Ok(result) = worker.execute(block, start + j) else {
+                                        // Do not reuse a VM that returned a fatal error.
+                                        break;
+                                    };
+                                    *place = Some(Trial::Staged(result.0, result.1));
+                                }
+                            }
+                        });
                     });
-                });
+            }
+            // A successful check across one immutable version map remains
+            // valid only while its entire prefix is unchanged. Every filled
+            // trial must be installed. Any rejection or replacement invalidates
+            // this shortcut for the suffix. Fall back on any read error.
+            let mut verified = self.mode == 20
+                && plan.is_some_and(|p| p.staged == 0)
+                && window.len() >= 64
+                && components::validate_window(block, start, workers, &trials);
             for (j, trial) in trials.into_iter().enumerate() {
+                let mut installed = false;
                 let index = start + j;
                 let tx = &window[j];
                 let refusal = interrupted
@@ -302,7 +380,25 @@ impl ExactRepair {
                 let (run, writes) = if let Some(reason) = refusal {
                     stats.ordered += 1;
                     (Run::rejected(reason), Vec::new())
-                } else if let Some((mut run, mut writes)) = trial {
+                } else if let Some(Trial::Installed(run)) = trial {
+                    // Records below index have already been finalized. A
+                    // later speculative version cannot affect this read.
+                    if verified
+                        || block
+                            .memory
+                            .validate(index, &run.reads)
+                            .map_err(|e| Stop::Fatal(EngineError::State(e)))?
+                            .is_none()
+                    {
+                        stats.accepted += 1;
+                        stats.verified += usize::from(verified);
+                        installed = true;
+                        (run, Vec::new())
+                    } else {
+                        stats.retried += 1;
+                        publisher.execute(block, index)?
+                    }
+                } else if let Some(Trial::Staged(mut run, mut writes)) = trial {
                     let conflict = block
                         .memory
                         .validate(index, &run.reads)
@@ -340,7 +436,12 @@ impl ExactRepair {
                 } else {
                     interrupted.reject(tx);
                 }
-                block.memory.record(index, writes);
+                // Also replace rejected speculative versions with empty
+                // writes to withdraw any account, storage and fee effects.
+                if !installed {
+                    verified = false;
+                    block.memory.record(index, writes);
+                }
                 outcomes.push(run.outcome);
             }
             stats.deferred += traces.flush(block, start, &mut outcomes[start..], workers)?;

@@ -491,24 +491,24 @@ impl Node {
             && reached >= committee.quorum()
     }
 
-    pub(super) async fn timer(self: Arc<Self>) -> Result<()> {
+    async fn timer(self: Arc<Self>) -> Result<()> {
         // Views can time out every few seconds while consensus is stuck, so
         // one line stands for those since the last.
         let mut logged: Option<Instant> = None;
         let mut unlogged = 0u64;
+        let mut without_room = 0u64;
         loop {
             let mut changed = self.changed.subscribe();
-            let (view, paused, unreachable) = {
+            let (view, held, unreachable) = {
                 let st = self.lock();
                 (
                     st.consensus.view(),
-                    st.held.is_some() || !has_room(&st),
+                    st.held.is_some(),
                     self.leader_unreachable(&st),
                 )
             };
-            // A view's timer starts once consensus takes up its road and has room
-            // to propose for it.
-            if paused {
+            // A view's timer starts once consensus takes up its road.
+            if held {
                 changed.changed().await.map_err(other)?;
                 continue;
             }
@@ -522,7 +522,7 @@ impl Node {
                 tokio::select! {
                     _ = &mut deadline => {
                         let mut st = self.lock();
-                        if st.consensus.view() == view && has_room(&st) {
+                        if st.consensus.view() == view {
                             // Taken first: this member's vote may end the view.
                             let v = st.consensus.summary();
                             let step = st.consensus.on_view_timeout(view).map_err(other)?;
@@ -532,6 +532,11 @@ impl Node {
                                 Stats::bump(&self.stats.views_timed_out);
                                 *st.leader_timeouts.entry(v.leader).or_default() += 1;
                                 unlogged += 1;
+                                // Room is local. A peer with room may need our timeout vote to lead.
+                                if !room(&st, view.index) {
+                                    Stats::bump(&self.stats.views_timed_out_without_room);
+                                    without_room += 1;
+                                }
                             }
                             if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
                                 tracing::warn!(
@@ -545,10 +550,12 @@ impl Node {
                                     timeouts = v.timeouts,
                                     quorum = v.quorum,
                                     timed_out = unlogged,
+                                    without_room,
                                     "view timed out"
                                 );
                                 logged = Some(Instant::now());
                                 unlogged = 0;
+                                without_room = 0;
                             }
                             self.apply_consensus_step(&mut st, step)?;
                         }
@@ -557,7 +564,7 @@ impl Node {
                     r = changed.changed() => {
                         r.map_err(other)?;
                         let st = self.lock();
-                        if st.consensus.view() != view || !has_room(&st) {
+                        if st.consensus.view() != view {
                             break;
                         }
                         if self.leader_unreachable(&st) {

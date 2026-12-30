@@ -1154,40 +1154,37 @@ fn members_wait_for_an_app_qc_past_the_aggregate_lane_buffer() {
     assert!(room(&st, 4));
 }
 
-#[tokio::test]
-async fn view_timer_pauses_while_waiting_for_app_qc_room() {
+/// Only the restarted member has room to propose. It still needs the
+/// other members' timeout votes to reach a view it leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_member_can_lead_while_others_wait_for_app_qcs() {
+    let _one = COMMITTEE.lock().await;
     let mut net = Net::new();
-    net.view_timeout = Duration::from_millis(50);
-    let members = net.epochs.1.members()[..1].to_vec();
-    let i = net
-        .seeds
+    net.view_timeout = Duration::from_millis(200);
+    let road = MAX_ROAD_BLOCKS;
+    let leader = net.epochs.1.leader(road, 0);
+    net.seeds.sort_by_key(|s| ed25519::public(s) != leader);
+    let mut up = start(&net, 0..4).await;
+    for (n, _) in &up {
+        reach(n, road - 1).await;
+        assert!(!has_room(&n.lock()));
+    }
+    stop_last(&mut up).await;
+    let back = net.open(3);
+    assert!(has_room(&back.lock()));
+    let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
+    let tasks = join(&back, &others).await;
+    let qc = reach(&others[0], road).await;
+    assert!(qc.vote.unwrap().view_number.unwrap() > 0);
+    assert_eq!(back.stats().views_timed_out_without_room.load(Relaxed), 0);
+    assert!(others
         .iter()
-        .position(|s| ed25519::public(s) == members[0].key)
-        .unwrap();
-    net.epochs = Arc::new(Every(1_000, Committee::new(713715, members).unwrap()));
-    let n = net.open(i);
-    for _ in 0..MAX_ROAD_BLOCKS {
-        commit_lane_road(&n, false);
+        .any(|n| n.stats().views_timed_out_without_room.load(Relaxed) > 0));
+    drop(others);
+    up.push((back, tasks));
+    while !up.is_empty() {
+        stop_last(&mut up).await;
     }
-    {
-        let mut st = n.lock();
-        st.held = None;
-        assert!(!has_room(&st));
-    }
-    let timer = tokio::spawn(n.clone().timer());
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(n.stats().views_timed_out.load(Relaxed), 0);
-
-    n.app_vote(0, [5; 32]);
-    assert!(has_room(&n.lock()));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while n.stats().views_timed_out.load(Relaxed) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timer resumes once AppQC restores room");
-    timer.abort();
 }
 
 /// A reopened member counts the roads without an AppQC from the AppQCs

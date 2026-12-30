@@ -119,7 +119,6 @@ impl Node {
         drop(served);
         if changed {
             self.served_changed.send_modify(|n| *n += 1);
-            self.changed.send_modify(|n| *n += 1);
         }
     }
 

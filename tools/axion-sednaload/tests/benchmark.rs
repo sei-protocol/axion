@@ -374,19 +374,31 @@ fn plain_acknowledgement_does_not_count_as_execution() {
     }
 }
 
-#[test]
-fn pq_sedna_and_plain_ramp_end_to_end() {
-    use alloy_primitives::keccak256;
-    use std::collections::BTreeMap;
+mod pq_rpc {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    struct RunOut {
-        raw_txs: Vec<Vec<u8>>,
-        bundles: Vec<(LaneKey, Vec<u8>)>,
-        initial: BTreeMap<Address, u128>,
-        output: Output,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Case {
+        Normal,
+        RequireOverlap,
+        RevertFollower,
+        WrongBatchAck,
     }
 
-    fn run_custom(extra_args: &[&str], lanes: usize, mut require_overlap: bool) -> RunOut {
+    pub(super) struct RunOut {
+        pub(super) funding_bytes: usize,
+        pub(super) receipts: BTreeSet<B256>,
+        pub(super) raw_txs: Vec<Vec<u8>>,
+        pub(super) bundles: Vec<(LaneKey, Vec<u8>)>,
+        pub(super) initial: BTreeMap<Address, u128>,
+        pub(super) output: Output,
+    }
+
+    pub(super) fn run_custom(extra_args: &[&str], lanes: usize, case: Case) -> RunOut {
+        let mut require_overlap = case == Case::RequireOverlap;
+        let mut funding_bytes = 0;
+        let mut receipts = BTreeSet::new();
         let mut held: Option<(String, TcpStream, String)> = None;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -477,26 +489,43 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                         "eth_sendRawTransaction" => {
                             let hex_tx = req["params"][0].as_str().unwrap();
                             let raw = hex::decode(hex_tx.trim_start_matches("0x")).unwrap();
-                            let hash = keccak256(&raw);
+                            let members = axion_pq_auth::tx::decode_batch(&raw);
+                            let mut hash = keccak256(&raw);
                             if let Some(sponsor) = sponsor {
-                                let axion_pq_auth::tx::Tx::Auth(pq) =
-                                    axion_pq_auth::tx::Tx::decode(&raw).unwrap()
-                                else {
-                                    panic!("expected PQ sponsor")
-                                };
-                                assert_eq!(pq.sender, sponsor);
-                                assert_eq!(pq.fees.nonce, 7 + raw_txs.len() as u64);
-                                let to = pq.to.to().unwrap();
-                                *deposits.get_mut(to).unwrap() += pq.value.to::<u128>();
+                                funding_bytes += raw.len();
+                                // The RPC acknowledges the first member, never the envelope.
+                                let members = members.unwrap_or_else(|| vec![raw]);
+                                if case != Case::WrongBatchAck {
+                                    hash = keccak256(&members[0]);
+                                }
+                                for member in members {
+                                    let axion_pq_auth::tx::Tx::Auth(pq) =
+                                        axion_pq_auth::tx::Tx::decode(&member).unwrap()
+                                    else {
+                                        panic!("expected PQ sponsor")
+                                    };
+                                    assert_eq!(pq.sender, sponsor);
+                                    assert_eq!(pq.fees.nonce, 7 + raw_txs.len() as u64);
+                                    let to = pq.to.to().unwrap();
+                                    *deposits.get_mut(to).unwrap() += pq.value.to::<u128>();
+                                    raw_txs.push(member);
+                                }
+                            } else {
+                                raw_txs.push(raw);
                             }
-                            raw_txs.push(raw);
                             json!(format!("{hash:#x}"))
                         }
                         "eth_getTransactionReceipt" => {
                             let h = req["params"][0].as_str().unwrap();
-                            json!({"transactionHash": h, "status": "0x1"})
+                            let hash = h.parse::<B256>().unwrap();
+                            receipts.insert(hash);
+                            let failed =
+                                case == Case::RevertFollower && hash == keccak256(&raw_txs[1]);
+                            let status = if failed { "0x0" } else { "0x1" };
+                            json!({"transactionHash": h, "status": status})
                         }
                         "sedna_sendBundle" => {
+                            assert!(raw_txs.iter().all(|raw| receipts.contains(&keccak256(raw))));
                             let hex_b = req["params"][0].as_str().unwrap();
                             let raw = hex::decode(hex_b.trim_start_matches("0x")).unwrap();
                             let bundle = axion_sedna::Bundle::decode(&raw).unwrap();
@@ -544,13 +573,76 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
             }
         }
         RunOut {
+            funding_bytes,
+            receipts,
             raw_txs,
             bundles,
             initial,
             output: child.wait_with_output().unwrap(),
         }
     }
+}
 
+#[test]
+fn pq_funding_batches_require_the_lead_ack_and_all_member_receipts() {
+    use pq_rpc::{run_custom, Case};
+    // One of four payers is already funded. A two-member batch and one
+    // unbatched transfer must pay the remaining three shortfalls.
+    let args = [
+        "--auth",
+        "mldsa65",
+        "--payload-bytes",
+        "0",
+        "--seed",
+        "1,3,4,5",
+        "--funding-seed",
+        "2",
+        "--funding-batch-size",
+        "2",
+        "--ramp",
+        "40:100ms",
+    ];
+    for case in [Case::Normal, Case::RevertFollower, Case::WrongBatchAck] {
+        let run = run_custom(&args, 5, case);
+        let stats: Value = serde_json::from_slice(&run.output.stdout).unwrap();
+        assert_eq!(run.output.status.success(), case == Case::Normal, "{stats}");
+        if case == Case::WrongBatchAck {
+            assert!(run.receipts.is_empty());
+            assert!(run.bundles.is_empty());
+            continue;
+        }
+        assert_eq!(run.raw_txs.len(), 3);
+        assert_eq!(stats["funding_txs"], 3);
+        assert_eq!(stats["funding_submissions"], 2);
+        let expected =
+            axion_pq_auth::tx::encode_batch(&run.raw_txs[..2]).len() + run.raw_txs[2].len();
+        assert_eq!(run.funding_bytes, expected);
+        assert_eq!(stats["funding_wire_bytes"], expected);
+        for (i, raw) in run.raw_txs.iter().enumerate() {
+            assert!(run.receipts.contains(&keccak256(raw)));
+            let decoded = axion_evm_tx::decode(raw).unwrap();
+            assert!(decoded.gas_limit() >= 21_000 + decoded.surcharge());
+            let expected = if i < 2 {
+                axion_pq_auth::PQ_BATCH_TX_TYPE
+            } else {
+                axion_pq_auth::PQ_AUTH_TX_TYPE
+            };
+            assert_eq!(decoded.tx_type(), expected);
+        }
+        if case == Case::RevertFollower {
+            assert!(run.bundles.is_empty());
+            assert!(stats["stop_reason"].as_str().unwrap().contains("reverted"));
+        } else {
+            assert!(!run.bundles.is_empty());
+            assert_eq!(stats["txs_executed"], 4);
+        }
+    }
+}
+
+#[test]
+fn pq_sedna_and_plain_ramp_end_to_end() {
+    use pq_rpc::{run_custom, Case, RunOut};
+    use std::collections::BTreeMap;
     let overlapped = run_custom(
         &[
             "--auth",
@@ -569,7 +661,7 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
             "1",
         ],
         5,
-        true,
+        Case::RequireOverlap,
     );
     let output = overlapped.output;
     assert!(output.status.success(), "{output:?}");
@@ -644,7 +736,7 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                 "64",
             ],
             4,
-            false,
+            Case::Normal,
         );
         assert!(output.status.success(), "{output:?}");
         let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -692,7 +784,7 @@ fn pq_sedna_and_plain_ramp_end_to_end() {
                 "20:100ms,40:100ms",
             ],
             1,
-            false,
+            Case::Normal,
         );
         assert!(output.status.success(), "{output:?}");
         let summary: Value = serde_json::from_slice(&output.stdout).unwrap();

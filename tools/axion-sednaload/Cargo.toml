@@ -9,7 +9,7 @@ alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 axion-pq = { path = "../../crates/axion-pq", features = ["pq"] }
-axion-pq-auth = { path = "../../crates/axion-pq-auth" }
+axion-pq-auth = { path = "../../crates/axion-pq-auth", features = ["pq"] }
 axion-sedna = { path = "../../crates/axion-sedna" }
 clap.workspace = true
 ed25519-dalek.workspace = true

@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod costs;
+mod funding;
 mod rpc;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -194,6 +195,10 @@ struct Args {
     #[arg(long)]
     funding_seed: Option<u8>,
 
+    /// Group up to this many consecutive ML-DSA deposits per SIP-8 signature (1 disables batching).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=axion_pq_auth::MAX_BATCH as i64))]
+    funding_batch_size: u16,
+
     /// Fixed Sedna bid (wei per wire byte). Zero quotes from eth_gasPrice.
     #[arg(long, default_value_t = 0)]
     fee_per_byte: u64,
@@ -240,6 +245,7 @@ struct StepSummary {
     preparation_ms: u128,
     funding_ms: u128,
     funding_txs: usize,
+    funding_submissions: usize,
     submission_ms: u128,
     receipt_drain_ms: u128,
     achieved_submission_tps: f64,
@@ -258,6 +264,7 @@ struct Summary {
     txs_timed_out: usize,
     receipt_errors: usize,
     funding_txs: usize,
+    funding_submissions: usize,
     funding_wei: u128,
     funding_wire_bytes: usize,
     bundles_sent: usize,
@@ -369,6 +376,25 @@ impl Account {
         }
     }
 
+    fn pq_tx(&self, key: &PqKey, fees: PqFees, to: Address, value: u128, data: Bytes) -> PqAuthTx {
+        PqAuthTx {
+            fees,
+            to: TxKind::Call(to),
+            value: U256::from(value),
+            data,
+            access_list: Default::default(),
+            authorization_list: Vec::new(),
+            sender: self.address,
+            alg_id: key.alg(),
+            classical_signature: Bytes::new(),
+            pq_signature: Bytes::new(),
+            batch: None,
+            hash_id: KECCAK_256,
+            leaves: Bytes::new(),
+            relay: None,
+        }
+    }
+
     fn sign(
         &self,
         nonce: u64,
@@ -398,28 +424,19 @@ impl Account {
                     .encoded_2718()
             }
             Signer::Pq(_, key) => {
-                let mut tx = PqAuthTx {
-                    fees: PqFees {
+                let mut tx = self.pq_tx(
+                    key,
+                    PqFees {
                         chain_id: self.chain_id,
                         nonce,
                         max_priority_fee_per_gas: priority,
                         max_fee_per_gas: price,
                         gas_limit,
                     },
-                    to: TxKind::Call(to),
-                    value: U256::from(value),
-                    data: input,
-                    access_list: Default::default(),
-                    authorization_list: Vec::new(),
-                    sender: self.address,
-                    alg_id: key.alg(),
-                    classical_signature: Bytes::new(),
-                    pq_signature: Bytes::new(),
-                    batch: None,
-                    hash_id: KECCAK_256,
-                    leaves: Bytes::new(),
-                    relay: None,
-                };
+                    to,
+                    value,
+                    input,
+                );
                 tx.pq_signature = key.sign(tx.message().as_slice()).into();
                 tx.encode()
             }
@@ -566,7 +583,6 @@ impl Benchmark<'_> {
             .collect();
         let balances = rpc::balances(&self.observer, deposits.iter().map(|d| d.0)).await?;
         let mut transfers = Vec::new();
-        let mut total = U256::ZERO;
         for ((payer, amount), balance) in deposits.into_iter().zip(balances) {
             let balance = balance.saturating_to::<u128>();
             if balance < amount {
@@ -574,57 +590,48 @@ impl Benchmark<'_> {
                 if self.args.expiry_window < 2 {
                     return Err("funding and inclusion need at least two roads".into());
                 }
-                let Some((sponsor, start)) = funding else {
+                let Some((_, start)) = funding else {
                     return Err(format!("Sedna deposit {payer:#x} needs {shortfall} more wei. Supply --funding-seed for a separate funded devnet account"));
                 };
                 let nonce = start
                     .checked_add(transfers.len() as u64)
                     .ok_or("funding nonce overflow")?;
-                transfers.push((nonce, payer, shortfall));
-                total +=
-                    U256::from(shortfall) + U256::from(price) * U256::from(sponsor.transfer_gas());
+                transfers.push(funding::Deposit {
+                    nonce,
+                    payer,
+                    amount: shortfall,
+                });
             }
         }
         if let Some((sponsor, _)) = funding.filter(|_| !transfers.is_empty()) {
+            let signed =
+                funding::prepare(sponsor, &transfers, price, self.args.funding_batch_size).await?;
+            let total = signed.iter().fold(U256::ZERO, |sum, tx| {
+                sum + U256::from(tx.amount) + U256::from(price) * U256::from(tx.gas)
+            });
             if rpc::balance(&self.observer, sponsor.address).await? < total {
                 return Err(format!(
                     "funding account {:#x} needs {total} wei for this batch",
                     sponsor.address
                 ));
             }
-            let transfer_gas = sponsor.transfer_gas();
-            // Only signatures may run ahead. Check expiry and acknowledge the
-            // preceding nonce before submitting each transfer to the observer.
+            // Only signatures may run ahead. Preserve the sponsor's nonce
+            // order and wait for every member's own execution receipt.
             let mut hashes = Vec::with_capacity(transfers.len());
-            let mut transfers = transfers.into_iter();
-            let mut pending = VecDeque::new();
-            loop {
-                for (nonce, payer, amount) in transfers.by_ref().take(SIGN_WINDOW - pending.len()) {
-                    let signer = Arc::clone(sponsor);
-                    let job = tokio::task::spawn_blocking(move || {
-                        signer.sign(nonce, price, transfer_gas, payer, amount, Bytes::new())
-                    });
-                    pending.push_back((amount, job));
-                }
-                let Some((amount, job)) = pending.pop_front() else {
-                    break;
-                };
-                let raw = job
-                    .await
-                    .map_err(|e| format!("deposit signing failed ({e})"))?;
+            for tx in signed {
                 // Funding must apply at least one road before inclusion.
                 let head = rpc::number(&self.observer, "eth_blockNumber").await?;
                 if expiry.saturating_sub(head) < 2 {
                     return Err("not enough roads left to fund and include the bundle".into());
                 }
-                hashes.push(
-                    rpc::send(&self.observer, &raw)
-                        .await
-                        .map_err(|e| format!("deposit rejected ({e})"))?,
-                );
-                self.summary.funding_txs += 1;
-                self.summary.funding_wei += amount;
-                self.summary.funding_wire_bytes += raw.len();
+                rpc::send_checked(&self.observer, &tx.wire, tx.hashes[0])
+                    .await
+                    .map_err(|e| format!("deposit rejected ({e})"))?;
+                self.summary.funding_submissions += 1;
+                self.summary.funding_txs += tx.hashes.len();
+                self.summary.funding_wei += tx.amount;
+                self.summary.funding_wire_bytes += tx.wire.len();
+                hashes.extend(tx.hashes);
             }
             if let Some(err) = rpc::receipts(&self.observer, hashes, self.receipt_timeout)
                 .await
@@ -694,6 +701,14 @@ impl Benchmark<'_> {
         let args = self.args;
         if matches!(args.mode, Mode::Plain) && self.sponsor.is_some() {
             return Err("--funding-seed only applies to Sedna".into());
+        }
+        if args.funding_batch_size > 1
+            && (self.sponsor.is_none() || args.auth == AuthChoice::Classical)
+        {
+            return Err(
+                "--funding-batch-size above one needs --funding-seed and ML-DSA authentication"
+                    .into(),
+            );
         }
         if (ramp.is_empty() && args.count == 0)
             || args.payload_bytes > axion_sedna::MAX_PAYLOAD_LEN as usize
@@ -836,6 +851,7 @@ impl Benchmark<'_> {
             let mut preparation = Duration::ZERO;
             let mut funding = Duration::ZERO;
             let deposits_before = self.summary.funding_txs;
+            let submissions_before = self.summary.funding_submissions;
             let submission_before = self.submission_time;
             let wave_size = if matches!(args.mode, Mode::Sedna) {
                 // Keep each wave's pacing span well inside expiry_window so bundles
@@ -965,6 +981,7 @@ impl Benchmark<'_> {
                 preparation_ms: preparation.as_millis(),
                 funding_ms: funding.as_millis(),
                 funding_txs: self.summary.funding_txs - deposits_before,
+                funding_submissions: self.summary.funding_submissions - submissions_before,
                 submission_ms: (self.submission_time - submission_before).as_millis(),
                 receipt_drain_ms: drain.elapsed().as_millis(),
                 achieved_submission_tps: step_submitted as f64

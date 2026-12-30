@@ -46,14 +46,25 @@ Before signing, the client uses `eth_gasPrice` and the same wire, gas reservatio
 
 The bid, expiry and signed payload determine the deposit address. Without `--funding-seed`, the tool checks the existing balance and stops on a shortfall. With a sponsor it first checks for outstanding transfers. It reads up to 16 deposit balances concurrently and stops before sending any funds if a read fails. Only shortfalls for one copy of every planned bundle consume sponsor nonces.
 
-The client prepares up to four sponsor signatures concurrently. It checks expiry immediately before each transfer and waits for its acknowledgement before sending the next nonce. This is separate from `--sedna-in-flight`, which controls payload fan-out. The client waits for successful funding receipts before checking deposit visibility across the selected lanes in parallel. Each payload needs enough visible rows to decode. The tool reports skipped lanes in `bundles_skipped` and excludes their bytes from wire totals. A failed run can leave funds at those addresses. The separate EVM gas charges and any declared bounty are outside the deposit.
+The client prepares up to four sponsor signatures concurrently. It checks expiry immediately before each submission and waits for its acknowledgement before sending the next group of nonces. This is separate from `--sedna-in-flight`, which controls payload fan-out. The client waits for successful funding receipts before checking deposit visibility across the selected lanes in parallel. Each payload needs enough visible rows to decode. The tool reports skipped lanes in `bundles_skipped` and excludes their bytes from wire totals. A failed run can leave funds at those addresses. The separate EVM gas charges and any declared bounty are outside the deposit.
+
+### Comparing sponsor batches
+
+On a devnet with SIP-8 active, use `--funding-batch-size 16` to share one ML-DSA signature and one submission across up to 16 deposit transfers. The default is one. Each wave needs multiple distinct senders for batching to help. Keep the payload count, keys, payload bytes and ramp fixed and repeat on fresh chains with sizes 1 and 16. For example, with the appropriate chain ID, funded accounts and validator endpoints, run
+
+```sh
+target/release/axion-sednaload --lanes-file lanes.json --auth mldsa65 \
+  --seed 1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17 --funding-seed 2 \
+  --funding-batch-size 16 --payload-bytes 1024 --ramp 16:1s --json
+```
+
+Only sponsor transfers are grouped. A single remaining transfer uses the ordinary SIP-5 encoding. Each transfer keeps its own destination, amount, gas limit, nonce and receipt. The RPC must acknowledge the first member's hash and every receipt must succeed before payload submission. A rejected batch ends the run without an automatic retry. Each payload remains independently signed and coded.
 
 ## Reading the result
 
 - In JSON output with `--ramp`, each step records `preparation_ms` for payload signing and coding, `funding_ms` for deposit checks, transfers, funding receipts and visibility, `submission_ms` for paced payload submissions and `receipt_drain_ms` for remaining receipts at the end of the step. The times omit wave scheduling waits and price and height queries outside those phases. The receipt drain overlaps no earlier work. It excludes time already spent waiting in the background.
-- Check `funding_txs` against payload count. A fresh deposit per payload adds one signed EVM transfer and requires an applied funding road before submission. With a single sponsor, even parallel signing leaves an ordered head read and transfer acknowledgement per top-up. A single client with a mean response time of 1 ms for each of these calls can fund at most 500 fresh payloads per second, before the other stages.
-- `verification_busy` and `mempool_full` count explicit RPC refusals with those Axion messages, including failures on surplus lanes. Transport failures remain unclassified. Compare them with the validator's separate post-finality capacity counter.
-
+- Compare `funding_txs` (individual deposit transfers) and `funding_submissions` (acknowledged envelopes) with the payload count. Fresh deposits require an applied funding road before submission. A single sponsor still needs an ordered head read and acknowledgement per envelope. At 1 ms per call that limits one client to 500 envelopes per second before the other stages.
+- `verification_busy` and `mempool_full` count explicit RPC refusals with those Axion messages, including failures on surplus lanes. Transport failures remain unclassified. Compare the refusal counts with the validator's separate post-finality capacity counter.
 - `txs_submitted` counts matching raw transaction acknowledgements or enough acknowledged symbols to meet the coding threshold. `submission_tps` uses only the submission intervals.
 - `txs_executed` counts successful receipts matching the hash of the signed EVM payload. `execution_tps` divides this count by wall time including preparation, any funding, submission and receipt polling. This measures the full client workflow.
 - `funding_txs`, `funding_wei` and `funding_wire_bytes` describe acknowledged deposit transfers. They are separate from payload counts and `total_wire_bytes`, which measures encoded transactions or bundles without JSON-RPC overhead.

@@ -78,7 +78,11 @@ pub async fn balances(
 }
 
 pub async fn send(rpc: &HttpClient, raw: &[u8]) -> Result<B256, String> {
-    let hash = keccak256(raw);
+    send_checked(rpc, raw, keccak256(raw)).await
+}
+
+/// A SIP-8 envelope is acknowledged by the first member's hash.
+pub async fn send_checked(rpc: &HttpClient, raw: &[u8], hash: B256) -> Result<B256, String> {
     let ack = send_plain_tx_pooled(rpc, raw).await?;
     if ack.parse::<B256>() != Ok(hash) {
         return Err("eth_sendRawTransaction returned a different hash".into());

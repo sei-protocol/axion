@@ -352,7 +352,7 @@ For `axion node`, pass `--cpu-affinity 2,4-6` or set `AXION_CPU_AFFINITY=2,4-6`.
 
 The main thread applies the mask before starting workers. All workers inherit the same set and the scheduler can move them within it. This does not reserve CPUs. Automatic pool sizing observes the new mask. Explicit thread counts such as `AXION_CPUS` and `TOKIO_WORKER_THREADS` still apply.
 
-Check `Cpus_allowed_list` in `/proc/self/status` inside the container or launcher. Every requested CPU must be in the inherited set. Startup fails on an invalid mask, a partial kernel result, a platform other than Linux or a build without the feature when affinity is requested.
+Check `Cpus_allowed_list` in `/proc/self/status` inside the container or launcher. Every requested CPU must be in the inherited set. The current Linux implementation uses a fixed mask of 1,024 CPU IDs (0 to 1,023). If the kernel requires a wider mask, even a request for a low CPU ID fails. Leave the option unset and use an external launcher on those hosts. An explicit request also fails on an invalid mask, a partial kernel result, a platform other than Linux or a build without the feature.
 
 ## Docker
 

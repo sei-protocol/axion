@@ -1,13 +1,24 @@
 //! CPU placement for Axion binaries, before they start their worker pools.
 
 #[cfg(target_os = "linux")]
-use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
+use rustix::{
+    io::Errno,
+    thread::{sched_getaffinity, sched_setaffinity, CpuSet},
+};
 
 /// Restrict this thread and the workers it subsequently creates to a list of
 /// logical CPUs. Never widen a mask inherited from a launcher or container.
 #[cfg(target_os = "linux")]
 pub fn apply(list: &str) -> Result<(), String> {
-    let get = || sched_getaffinity(None).map_err(|e| format!("cannot read CPU affinity: {e}"));
+    let get = || {
+        sched_getaffinity(None).map_err(|e| match e {
+            Errno::INVAL => format!(
+                "cannot read CPU affinity: the kernel may require a mask wider than {} CPUs",
+                CpuSet::MAX_CPU
+            ),
+            _ => format!("cannot read CPU affinity: {e}"),
+        })
+    };
     let requested = parse(list, &get()?)?;
     sched_setaffinity(None, &requested).map_err(|e| format!("cannot set CPU affinity: {e}"))?;
     // Linux may silently intersect the requested set with cpuset restrictions.
@@ -78,7 +89,13 @@ mod tests {
 
     #[test]
     fn new_workers_inherit_the_restriction() {
-        let original = sched_getaffinity(None).unwrap();
+        let original = match sched_getaffinity(None) {
+            Err(Errno::INVAL) => {
+                assert!(apply("0").unwrap_err().contains("wider"));
+                return;
+            }
+            result => result.unwrap(),
+        };
         let cpu = (0..CpuSet::MAX_CPU).find(|&n| original.is_set(n)).unwrap();
         // Keep the test runner's affinity intact, even on assertion failure.
         std::thread::spawn(move || {

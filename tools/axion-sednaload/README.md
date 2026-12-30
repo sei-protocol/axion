@@ -41,7 +41,7 @@ The default polls each transaction hash. On isolated devnets, add `--block-recei
 
 Compare validator counter deltas for `axion_sedna_verified_bundles_total`, `axion_sedna_reused_checks_total`, `axion_sedna_dropped_capacity_total`, `axion_sedna_dropped_invalid_total` and `axion_sedna_decoded_payloads_total`. A decoded payload can include many transactions. A capacity drop can be a surplus bundle. Parent-state wait time is recorded separately in `axion_stage_wait_seconds_total{stage="decode",on="sedna_parent"}`.
 
-The following local CPU comparisons exclude RPC, ordering, execution and sealing. The first exercises 300 synthetic payloads with shared and distinct expiries. The second uses signed transfers and compares cold and warm signature checks.
+The following local CPU comparisons exclude RPC, ordering, execution and sealing. The first exercises 300 synthetic payloads with shared and distinct expiries. The second uses 96 signed transfers, with 1, 4, 8 or 16 transactions per coded payload. It reports the median of seven runs per original transaction. Cold roads verify all bundles and warm roads reuse successful checks for one validator’s own lane. The road measurement ends after reconstruction, frame validation and checkpoint generation. ML-DSA verification is timed separately.
 
 ```sh
 RAYON_NUM_THREADS=4 cargo test --release --locked -p axion-sedna --test bench_compare compare_five_lane_plans -- --ignored --nocapture

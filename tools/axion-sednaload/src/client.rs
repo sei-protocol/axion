@@ -76,6 +76,11 @@ pub struct PreparedRound {
 }
 
 impl PreparedRound {
+    /// Consume the signed round for a custom transport or local benchmark.
+    pub fn into_bundles(self) -> Vec<Bundle> {
+        self.bundles
+    }
+
     /// Bundles in one round have the same number of disjoint rows.
     pub fn required_lanes(&self) -> usize {
         let bundle = &self.bundles[0];

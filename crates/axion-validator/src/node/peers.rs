@@ -2,7 +2,7 @@
 //! Screens signatures before taking the state lock and syncs lane blocks in append order before voting.
 use super::commits::road_of;
 use super::state::State;
-use super::{lane_id, lane_of, other, Node};
+use super::{kind, lane_id, lane_of, other, Node};
 use crate::lanes::{Lanes, Pushed};
 use crate::stats::{Signed, Stats};
 use axion_p2p::autobahn::{
@@ -766,16 +766,30 @@ impl Node {
         Ok(())
     }
 
+    /// Sends each kind of consensus message on its own stream. A stream holds
+    /// one unread message, so sharing one costs a round trip per message.
     async fn send_to(&self, mux: &Mux) -> Result<()> {
+        tokio::try_join!(
+            self.send_kind(mux, 0),
+            self.send_kind(mux, 1),
+            self.send_kind(mux, 2),
+            self.send_kind(mux, 3),
+            self.send_kind(mux, 4),
+        )
+        .map(drop)
+    }
+
+    async fn send_kind(&self, mux: &Mux, k: usize) -> Result<()> {
         let mut out = self.out.subscribe();
         let s = giga::consensus(mux).await?;
         loop {
-            for m in self.persister.last() {
-                s.send_msg(&m).await?;
+            for m in self.persister.last().iter().filter(|m| kind(m) == k) {
+                s.send_msg(m).await?;
             }
             loop {
                 match out.recv().await {
-                    Ok(m) => s.send_msg(&m).await?,
+                    Ok(m) if kind(&m) == k => s.send_msg(&m).await?,
+                    Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }

@@ -6,6 +6,48 @@ use axion_blockstm::{BlockStm, Interpreter};
 use axion_engine::{Engine, Sequential};
 use k256::ecdsa::SigningKey;
 
+#[test]
+fn shared_payload_buffer_keeps_current_previous_and_extra_rows_distinct() {
+    use axion_state_layout::flat::Database;
+    let row = |height, byte| {
+        let mut stored = value_header(height).to_vec();
+        stored.push(byte);
+        Some((Database::Misc, stored))
+    };
+    let mut changes = [(vec![1], row(3, 10), None), (vec![3], None, row(5, 30))];
+    let extra = [(vec![2], row(4, 20), row(5, 21))];
+    let expected = [
+        Budlet {
+            key: &[1],
+            value: &[],
+            previous: &[0, 10],
+            not_modified_since: 3,
+        },
+        Budlet {
+            key: &[2],
+            value: &[0, 21],
+            previous: &[0, 20],
+            not_modified_since: 4,
+        },
+        Budlet {
+            key: &[3],
+            value: &[0, 30],
+            previous: &[],
+            not_modified_since: 0,
+        },
+    ];
+    assert_eq!(
+        budlets_hash(&changes, &extra).unwrap(),
+        bud_hash(&expected).unwrap()
+    );
+    assert!(budlets_hash(&changes, &changes).is_err());
+    changes[1].2.as_mut().unwrap().1.truncate(8);
+    assert!(budlets_hash(&changes, &extra).is_err());
+    changes[0].1.as_mut().unwrap().1.clear();
+    let err = budlets_hash(&changes, &extra).unwrap_err();
+    assert!(matches!(err, BlockError::Internal(s) if s == "malformed stored value at 01"));
+}
+
 const GAS_LIMIT: u64 = 30_000_000;
 
 fn sign<T: SignableTransaction<Signature>>(tx: &T, key: u8) -> Signature {

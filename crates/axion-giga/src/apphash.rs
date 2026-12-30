@@ -37,17 +37,23 @@ fn root_of(mut level: Vec<Hash>) -> Hash {
         return Sha256::digest([]).into();
     }
     while level.len() > 1 {
-        let pairs: Vec<&[Hash]> = level.chunks(2).collect();
-        level = map(&pairs, |pair| match pair {
-            [l, r] => Sha256::new()
+        let (pairs, odd) = level.as_chunks::<2>();
+        let hash_pair = |[left, right]: &[Hash; 2]| -> Hash {
+            Sha256::new()
                 .chain_update([1])
-                .chain_update(l)
-                .chain_update(r)
+                .chain_update(left)
+                .chain_update(right)
                 .finalize()
-                .into(),
-            [one] => *one,
-            _ => unreachable!(),
-        });
+                .into()
+        };
+        let mut next = Vec::with_capacity(pairs.len() + odd.len());
+        if pairs.len() < PARALLEL_LEAVES {
+            next.extend(pairs.iter().map(hash_pair));
+        } else {
+            pairs.par_iter().map(hash_pair).collect_into_vec(&mut next);
+        }
+        next.extend_from_slice(odd);
+        level = next;
     }
     level[0]
 }
@@ -140,7 +146,8 @@ fn log_leaf(log: &Log) -> Vec<u8> {
 
 /// The receipt hash of a block's receipts, in block order (chapter 02 §2.6.2).
 pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
-    let root = merkle_root(&map(receipts, Receipt::preimage));
+    // Consume each preimage on the same worker that encoded it.
+    let root = root_of(map(receipts, |r| leaf_hash(&r.preimage())));
     Sha256::new()
         .chain_update(b"sei-receipts")
         .chain_update([RECEIPT_VERSION])

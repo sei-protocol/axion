@@ -19,11 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::apphash::{
-    bud_hash, bud_payload, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash,
-    Receipt,
+    bud_hash, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash, Receipt,
 };
 #[cfg(feature = "bud-proofs")]
-use crate::apphash::{BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
+use crate::apphash::{bud_payload, BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
@@ -1277,66 +1276,95 @@ fn seal_inner(
     state
         .check_staged(&plan.pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-    let (legacy, receipt_hash) = rayon::join(
-        || {
-            legacy_hash(
-                &tip.legacy_hash,
-                plan.height,
-                &plan.hash,
-                &plan.base_fee,
-                plan.planned.gas_used,
-                &plan.planned.writes,
-            )
-        },
-        || {
-            let receipts: Vec<Receipt> = plan
-                .planned
-                .receipts
-                .iter()
-                .map(|r| {
-                    Ok(Receipt {
-                        success: r.status,
-                        tx_hash: r.tx_hash,
-                        gas_used: r.gas_used,
-                        tx_type: r.tx_type,
-                        from: r.sender,
-                        to: r.to,
-                        contract_address: r.contract_address,
-                        effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
-                            .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))?,
-                        logs: &r.logs,
-                    })
-                })
-                .collect::<Result<_, ExecuteError>>()?;
-            Ok::<_, ExecuteError>(receipt_hash(&receipts))
-        },
-    );
-    let receipt_hash = receipt_hash?;
-    let cursor = Write {
-        key: CURSOR_KEY.to_vec(),
-        value: Some(cursor_value(
+    let changes = plan.pending.changes();
+    // The cursor needs the legacy digest. The BUD can start immediately
+    // afterwards without waiting for either receipts or the lattice.
+    let cursor_and_bud = || {
+        let legacy = legacy_hash(
+            &tip.legacy_hash,
             plan.height,
-            &legacy,
             &plan.hash,
-            network.gas_limit,
-            &plan.base_fees,
-        )),
+            &plan.base_fee,
+            plan.planned.gas_used,
+            &plan.planned.writes,
+        );
+        let cursor = Write {
+            key: CURSOR_KEY.to_vec(),
+            value: Some(cursor_value(
+                plan.height,
+                &legacy,
+                &plan.hash,
+                network.gas_limit,
+                &plan.base_fees,
+            )),
+        };
+        let cursor_pending = state
+            .view()
+            .stage(
+                plan.height,
+                &[(CURSOR_STORE, std::slice::from_ref(&cursor))],
+            )
+            .map_err(|error| ExecuteError::Apply(error.into()))?;
+        #[cfg(feature = "bud-proofs")]
+        let (bud_hash, bud_tree) = if retain_bud {
+            let (budlets, tree) =
+                budlets_tree(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
+            (tree.bud_hash(), Some((budlets, tree)))
+        } else {
+            (
+                budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?,
+                None,
+            )
+        };
+        #[cfg(not(feature = "bud-proofs"))]
+        let bud_hash =
+            budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
+
+        Ok::<_, ExecuteError>((
+            legacy,
+            cursor_pending,
+            bud_hash,
+            #[cfg(feature = "bud-proofs")]
+            bud_tree,
+        ))
     };
-    let cursor_pending = state
-        .view()
-        .stage(
-            plan.height,
-            &[(CURSOR_STORE, std::slice::from_ref(&cursor))],
-        )
-        .map_err(|error| ExecuteError::Apply(error.into()))?;
+    let receipts = || {
+        let receipts: Vec<Receipt> = plan
+            .planned
+            .receipts
+            .iter()
+            .map(|r| {
+                Ok(Receipt {
+                    success: r.status,
+                    tx_hash: r.tx_hash,
+                    gas_used: r.gas_used,
+                    tx_type: r.tx_type,
+                    from: r.sender,
+                    to: r.to,
+                    contract_address: r.contract_address,
+                    effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
+                        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))?,
+                    logs: &r.logs,
+                })
+            })
+            .collect::<Result<_, ExecuteError>>()?;
+        Ok::<_, ExecuteError>(receipt_hash(&receipts))
+    };
+    let (cursor, (receipts, delta)) = rayon::join(cursor_and_bud, || {
+        rayon::join(receipts, || plan.pending.delta())
+    });
+    let receipt_hash = receipts?;
+    #[cfg(feature = "bud-proofs")]
+    let (legacy, cursor_pending, bud_hash, bud_tree) = cursor?;
+    #[cfg(not(feature = "bud-proofs"))]
+    let (legacy, cursor_pending, bud_hash) = cursor?;
     let mut lattice = state.lattice().clone();
-    lattice.merge(plan.pending.delta());
+    lattice.merge(delta);
     let mut state_lattice = lattice.clone();
     state_lattice.merge(cursor_pending.delta());
     let state_hash = state_lattice.checksum();
     // The EVM lattice is the state's without the misc rows (cursor is not in
     // `plan.pending`).
-    let changes = plan.pending.changes();
     let misc = [CHAIN_ID_KEY, GENESIS_ALLOC_KEY]
         .map(|key| (CURSOR_STORE, key))
         .into_iter()
@@ -1364,19 +1392,6 @@ fn seal_inner(
         }
     }
     let evm_lattice = lattice.checksum();
-    #[cfg(feature = "bud-proofs")]
-    let (bud_hash, bud_tree) = if retain_bud {
-        let (budlets, tree) =
-            budlets_tree(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
-        (tree.bud_hash(), Some((budlets, tree)))
-    } else {
-        (
-            budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?,
-            None,
-        )
-    };
-    #[cfg(not(feature = "bud-proofs"))]
-    let bud_hash = budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
     let app_data = AppHashData {
         chain_id: network.evm.chain_id,
         height: plan.height,
@@ -1587,6 +1602,15 @@ fn budlets_hash(changes: &[RowChange], extra: &[RowChange]) -> Result<Hash, Bloc
     let malformed = |key: &[u8]| {
         BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
     };
+    // Keep the payloads in one allocation. A value contributes all its
+    // stored bytes except the 8-byte height. Validate headers as we append.
+    let bytes = changes
+        .iter()
+        .chain(extra)
+        .flat_map(|(_, old, new)| old.iter().chain(new))
+        .map(|(_, stored)| stored.len().saturating_sub(8))
+        .sum();
+    let mut data = Vec::with_capacity(bytes);
     let mut payloads = Vec::with_capacity(changes.len() + extra.len());
     let (mut i, mut j) = (0, 0);
     while i < changes.len() || j < extra.len() {
@@ -1600,23 +1624,26 @@ fn budlets_hash(changes: &[RowChange], extra: &[RowChange]) -> Result<Hash, Bloc
             r
         };
         let (key, old, new) = row;
-        let value = match new {
-            Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
-            None => Vec::new(),
+        let start = data.len();
+        if let Some((_, stored)) = new {
+            axion_bud::append_bud_payload(stored, &mut data).ok_or_else(|| malformed(key))?;
+        }
+        let split = data.len();
+        let since = match old {
+            Some((_, stored)) => {
+                axion_bud::append_bud_payload(stored, &mut data).ok_or_else(|| malformed(key))?
+            }
+            None => 0,
         };
-        let (previous, since) = match old {
-            Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
-            None => (Vec::new(), 0),
-        };
-        payloads.push((key, value, previous, since));
+        payloads.push((key, start..split, split..data.len(), since));
     }
     let budlets: Vec<Budlet> = payloads
-        .iter()
+        .into_iter()
         .map(|(key, value, previous, since)| Budlet {
             key,
-            value,
-            previous,
-            not_modified_since: *since,
+            value: &data[value],
+            previous: &data[previous],
+            not_modified_since: since,
         })
         .collect();
     bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))

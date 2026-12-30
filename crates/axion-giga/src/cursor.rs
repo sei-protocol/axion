@@ -71,20 +71,34 @@ pub fn legacy_hash(
     h.update(base_fee.to_be_bytes::<32>());
     h.update(gas_used.to_be_bytes());
     sized(&mut h, CHANGESET_NAME);
-    for (logical, memory) in [
-        (Kind::Balance, 1u8),
-        (Kind::Nonce, 2),
-        (Kind::Code, 3),
-        (Kind::Storage, 4),
+    // The logical prefix order differs from the in-memory store order.
+    // Bucket once, preserving the input order within each store.
+    let mut balances = Vec::new();
+    let mut nonces = Vec::new();
+    let mut codes = Vec::new();
+    let mut storage = Vec::new();
+    for write in writes {
+        match kind(&write.key) {
+            Kind::Balance => balances.push(write),
+            Kind::Nonce => nonces.push(write),
+            Kind::Code => codes.push(write),
+            Kind::Storage => storage.push(write),
+            Kind::CodeHash | Kind::Misc => {}
+        }
+    }
+    for (logical, memory, of_kind, value_len) in [
+        (Kind::Balance, 1u8, balances, 32),
+        (Kind::Nonce, 2, nonces, 8),
+        (Kind::Code, 3, codes, 0),
+        (Kind::Storage, 4, storage, 32),
     ] {
-        let of_kind = writes
-            .iter()
-            .filter(|w| kind(&w.key) == logical)
-            .collect::<Vec<_>>();
         let encoded = of_kind
             .par_chunks(ENCODE_CHUNK)
             .map(|chunk| {
-                let mut out = Vec::new();
+                // Two lengths and a deletion flag, plus the key and usual
+                // value. Code is variable length and may grow the buffer.
+                let bytes = 17 + chunk[0].key.len() + value_len;
+                let mut out = Vec::with_capacity(chunk.len() * bytes);
                 for write in chunk {
                     encode(&mut out, logical, memory, write);
                 }
@@ -121,7 +135,7 @@ fn sized(h: &mut Sha256, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axion_state_layout::{balance_key, storage_key};
+    use axion_state_layout::{balance_key, code_hash_key, code_key, nonce_key, storage_key};
 
     fn write(key: &[u8], value: Option<&[u8]>) -> Write {
         Write {
@@ -149,7 +163,7 @@ mod tests {
 
     #[test]
     fn legacy_hash_of_many_writes_hashes_them_in_order() {
-        let writes = (0..2 * ENCODE_CHUNK as u32 + 1)
+        let mut writes = (0..2 * ENCODE_CHUNK as u32 + 1)
             .flat_map(|i| {
                 let mut addr = [0; 20];
                 addr[..4].copy_from_slice(&i.to_be_bytes());
@@ -157,6 +171,10 @@ mod tests {
                     write(&storage_key(&addr, &word(1)), Some(&word(i as u8))),
                     write(&storage_key(&addr, &word(2)), None),
                     write(&balance_key(&addr), (i % 2 == 0).then_some(&word(3)[..])),
+                    write(&nonce_key(&addr), (i % 3 == 0).then_some(&[1; 8])),
+                    write(&code_key(&addr), (i % 2 == 0).then_some(&[1, 2, 3])),
+                    write(&code_hash_key(&addr), Some(&word(4))),
+                    write(&balance_key(&addr)[..20], None),
                 ]
             })
             .collect::<Vec<_>>();
@@ -167,7 +185,12 @@ mod tests {
         h.update([0xcc; 32]);
         h.update(0u64.to_be_bytes());
         sized(&mut h, CHANGESET_NAME);
-        for (logical, memory) in [(Kind::Balance, 1), (Kind::Storage, 4)] {
+        for (logical, memory) in [
+            (Kind::Balance, 1),
+            (Kind::Nonce, 2),
+            (Kind::Code, 3),
+            (Kind::Storage, 4),
+        ] {
             for write in writes.iter().filter(|w| kind(&w.key) == logical) {
                 let mut one = Vec::new();
                 encode(&mut one, logical, memory, write);
@@ -175,17 +198,27 @@ mod tests {
             }
         }
         let expected: Hash = h.finalize().into();
-        assert_eq!(
+        let digest = |writes: &[Write]| {
             legacy_hash(
                 &[0xaa; 32],
                 7,
                 &[0xbb; 32],
                 &U256::from_be_bytes([0xcc; 32]),
                 0,
-                &writes
-            ),
-            expected
-        );
+                writes,
+            )
+        };
+        // The interleaved fixture already has increasing keys within each kind.
+        // Sorting moves the kinds around without changing the expected digest.
+        assert_eq!(digest(&writes), expected);
+        writes.sort_by(|a, b| a.key.cmp(&b.key));
+        for workers in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            assert_eq!(pool.install(|| digest(&writes)), expected);
+        }
     }
 
     #[test]

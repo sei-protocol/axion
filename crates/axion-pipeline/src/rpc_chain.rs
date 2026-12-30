@@ -16,6 +16,8 @@ use tracing::error;
 use axion_admission::absent;
 use axion_storage::history::Road;
 use axion_storage::{self as storage, Store};
+#[cfg(feature = "sedna")]
+use axion_validator::mempool::SednaWire;
 
 use crate::app_hash::KEEP;
 use crate::chain::Chain;
@@ -239,15 +241,15 @@ impl axion_rpc::Chain for Chain {
         rpc: &axion_rpc::Rpc<Self>,
         wires: Vec<Result<Vec<u8>, String>>,
     ) -> Vec<Result<[u8; 32], String>> {
-        // Decode without a chain or lane guard. A bad item never changes the
-        // correspondence between replies and the caller's transaction IDs.
+        // Decode and fingerprint before taking the chain and lane guards.
+        // A bad item never changes the correspondence between replies and IDs.
         let decoded: Vec<_> = wires
             .into_iter()
             .map(|wire| {
                 let raw = wire?;
                 let bundle = axion_sedna::Bundle::decode(&raw)
                     .map_err(|e| format!("invalid bundle: {e}"))?;
-                Ok((raw, bundle))
+                Ok((SednaWire::from(raw), bundle))
             })
             .collect();
 
@@ -390,7 +392,7 @@ fn sedna_refusal(e: axion_validator::mempool::Refused) -> String {
 /// runs inline on its existing blocking RPC worker.
 #[cfg(feature = "sedna")]
 fn verify_sedna(
-    pending: &[(usize, Vec<u8>, axion_sedna::Bundle)],
+    pending: &[(usize, SednaWire, axion_sedna::Bundle)],
 ) -> Vec<Result<axion_sedna::VerifiedBundle, axion_sedna::BundleError>> {
     use rayon::prelude::*;
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();

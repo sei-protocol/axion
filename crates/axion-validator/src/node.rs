@@ -7,6 +7,8 @@
 use crate::app::{self, AppVotes};
 use crate::blocks::Blocks;
 use crate::consensus::Consensus;
+#[cfg(feature = "sedna")]
+use crate::mempool::SednaWire;
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::Persisted;
 use crate::persister::Persister;
@@ -220,23 +222,23 @@ impl SednaLane<'_> {
     /// Only pending byte-for-byte retries can skip verification.
     pub fn check(
         &mut self,
-        raw: &Vec<u8>,
+        wire: &SednaWire,
         next: u64,
         expiry: u64,
         gas: u64,
     ) -> std::result::Result<bool, Refused> {
-        self.pool.check_sedna(raw, next, expiry, gas)
+        self.pool.check_sedna(wire, next, expiry, gas)
     }
 
     /// Submit a verified bundle, rechecking exact retries and available space.
     pub fn submit(
         &mut self,
-        raw: Vec<u8>,
+        wire: SednaWire,
         next: u64,
         expiry: u64,
         gas: u64,
     ) -> std::result::Result<(), Refused> {
-        self.pool.insert_sedna(raw, next, expiry, gas)
+        self.pool.insert_sedna(wire, next, expiry, gas)
     }
 }
 

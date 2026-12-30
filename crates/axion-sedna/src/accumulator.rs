@@ -63,6 +63,14 @@ pub struct RoadOutcome {
     pub reused_checks: usize,
     /// Total serialized bytes of verified finalized bundles.
     pub verified_bytes: usize,
+    /// Distinct payload IDs admitted to the accumulator for the first time.
+    pub new_payloads: usize,
+    /// New payloads retained below the symbol threshold after their first road.
+    pub incomplete_first_road: usize,
+    /// Ready payloads still queued at road end, counted once per road waited.
+    pub deferred_payload_roads: usize,
+    /// New symbol value bytes emitted for checkpoints, including indices and lane keys.
+    pub checkpoint_symbol_bytes: usize,
     /// Pending and closed IDs pruned at the end of their expiry road.
     pub expired: usize,
 }
@@ -435,6 +443,7 @@ impl Accumulator {
             }
             bucket.symbols += incoming.len();
             let entry = slot.or_insert_with(|| {
+                outcome.new_payloads += 1;
                 let ids = &mut bucket.ids;
                 self.pages
                     .insert((pre.expiry, ids.len() / checkpoint::PAGE));
@@ -610,12 +619,14 @@ impl Accumulator {
         outcome.dropped_capacity += finishing.len();
         // Prune expired entries at the end of `height`.
         outcome.expired = self.prune_expired(height);
+        outcome.deferred_payload_roads = self.deferred.len();
 
         // Emit only newly appended symbol rows for entries that remain pending.
         for &id in &self.dirty {
             if let Some(Entry {
                 state:
                     EntryState::Pending {
+                        pre,
                         symbol_order,
                         persisted_slots,
                         ..
@@ -625,6 +636,13 @@ impl Accumulator {
             {
                 let total = symbol_order.len() as u16;
                 if *persisted_slots < total {
+                    // Distinguish waiting for more rows from waiting for a solve.
+                    // Use the existing checkpoint cursor, also valid after restore.
+                    if *persisted_slots == 0 && total < pre.decode_threshold {
+                        outcome.incomplete_first_road += 1;
+                    }
+                    outcome.checkpoint_symbol_bytes +=
+                        usize::from(total - *persisted_slots) * row_bytes(pre);
                     self.dirty_symbols.push((id, *persisted_slots..total));
                     *persisted_slots = total;
                 }
@@ -709,6 +727,9 @@ mod tests {
         );
         assert!(r1.decoded.is_empty());
         assert_eq!(r1.verified_bundles, 2);
+        assert_eq!((r1.new_payloads, r1.incomplete_first_road), (1, 1));
+        assert_eq!(r1.deferred_payload_roads, 0);
+        assert_eq!(r1.checkpoint_symbol_bytes, 4 * (128 + 36));
         assert_eq!(r1.dropped_invalid, 1);
         assert_eq!(acc.pending_count(), 1);
 
@@ -722,6 +743,8 @@ mod tests {
         );
         assert_eq!(r2.decoded.len(), 1);
         assert_eq!(r2.decoded[0].tx_id, tx_id);
+        assert_eq!((r2.new_payloads, r2.incomplete_first_road), (0, 0));
+        assert_eq!(r2.checkpoint_symbol_bytes, 0);
         assert_eq!(r2.decoded[0].height, 2);
         assert_eq!(r2.decoded[0].payload, payload);
         assert_eq!(acc.pending_count(), 0);
@@ -766,6 +789,9 @@ mod tests {
         let r1 = acc.ingest_road(1, &refs);
         assert_eq!(r1.decoded.len(), 1);
         assert_eq!(r1.decoded[0].tx_id, id_a);
+        assert_eq!((r1.new_payloads, r1.incomplete_first_road), (2, 0));
+        assert_eq!(r1.deferred_payload_roads, 1);
+        assert_eq!(r1.checkpoint_symbol_bytes, 6 * (128 + 36));
         assert!(acc.has_deferred());
 
         let rows: BTreeMap<_, _> = acc
@@ -780,6 +806,8 @@ mod tests {
         let r2 = acc.ingest_road(2, &[]);
         assert_eq!(r2.decoded.len(), 1);
         assert_eq!(r2.decoded[0].tx_id, id_b);
+        assert_eq!(r2.deferred_payload_roads, 0);
+        assert_eq!(r2.checkpoint_symbol_bytes, 0);
         assert!(!acc.has_deferred());
         let updates = acc.take_changes();
         assert_eq!(updates.len(), 7); // 1 closed metadata row + 6 deleted symbol rows.

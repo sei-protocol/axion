@@ -382,6 +382,47 @@ pub fn plan_rateless_compact(
     })
 }
 
+/// Default first-round plan for a sender with flexible symbol widths and
+/// no bounty. Seed the search with the historical 5% overhead. Once the
+/// source and inclusion thresholds are known, certified rows need no
+/// trailing padding beyond what preserves those counts and the gas bound.
+/// Use [`plan_rateless_compact`] for an explicit coding overhead.
+pub fn plan_rateless_first_round(
+    n: usize,
+    c_e: usize,
+    delta: f64,
+    payload_len: usize,
+    gas_limit: u64,
+    seed_widths: &[usize],
+) -> Option<RatelessPlan> {
+    let mut plan = plan_rateless_compact(
+        n,
+        c_e,
+        delta,
+        0.0,
+        0.05,
+        payload_len,
+        gas_limit,
+        seed_widths,
+    )?;
+    if plan.symbols_per_lane == 1 {
+        let msg = SIGMA_LEN + payload_len;
+        let sources = msg.div_ceil(plan.symbol_len);
+        let width = msg.div_ceil(sources).max(usize::from(MIN_SYMBOL_LEN));
+        let per_lane = BUNDLE_HEADER_OVERHEAD + SYMBOL_META_OVERHEAD + width;
+        let gas = proportional_gas(gas_limit, 1, plan.decode_threshold as u16);
+        // Narrowing may violate the proportional gas cap or the per-byte
+        // decode bound. Keep the known-good plan in that case.
+        if fits_decode_budget(sources, width, plan.decode_threshold)
+            && check_reservation(gas, per_lane).is_ok()
+        {
+            plan.symbol_len = width;
+            plan.total_bytes = plan.lanes * per_lane;
+        }
+    }
+    Some(plan)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::bundle::{build_bundles, Bundle, LaneKey, SendParams};
@@ -390,6 +431,64 @@ mod tests {
     use super::*;
 
     const SYMBOL_LENS: &[usize] = &[64, 128, 256, 512, 1024, 2048];
+
+    #[test]
+    fn exact_first_round_widths_recover_with_any_one_lane_missing() {
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        let sk = SigningKey::from_bytes(&[17; 32]);
+        let lanes = [[0; 32], [1; 32], [2; 32], [3; 32], [4; 32]];
+        for (len, gas, width) in [(28_262, 1_600_000, 7074), (35_374, 2_000_000, 8852)] {
+            let plan = plan_rateless_first_round(5, 1, 1e-4, len, gas, grid).unwrap();
+            let padded = plan_rateless_compact(5, 1, 1e-4, 0.0, 0.05, len, gas, grid).unwrap();
+            assert_eq!(
+                (plan.lanes, plan.decode_threshold, plan.symbols_per_lane),
+                (5, 4, 1)
+            );
+            assert_eq!(plan.symbol_len, width);
+            assert!(plan.total_bytes < padded.total_bytes);
+            assert_eq!(
+                (plan.failure_prob, plan.early_decode_prob),
+                (padded.failure_prob, padded.early_decode_prob)
+            );
+            let payload: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce: 0,
+                expiry: 10,
+                fee_per_byte: 0,
+                gas_limit: gas,
+                bounty: 0,
+                symbol_len: width as u16,
+                decode_threshold: plan.decode_threshold as u16,
+                symbols_per_lane: 1,
+                lanes: &lanes,
+                sigma: [3; SIGMA_LEN],
+            };
+            let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
+            let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
+            assert_eq!(raw.iter().map(Vec::len).sum::<usize>(), plan.total_bytes);
+            for missing in 0..lanes.len() {
+                let input: Vec<_> = (0..lanes.len())
+                    .filter(|&i| i != missing)
+                    .map(|i| (lanes[i], raw[i].as_slice()))
+                    .collect();
+                let out = crate::Accumulator::new().ingest_road(1, &input);
+                assert_eq!(out.decoded.len(), 1);
+                assert_eq!(out.decoded[0].payload, payload);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_width_keeps_padding_when_needed_for_lane_gas() {
+        // At three lanes needed, 565k gas needs at least 1472 bytes per lane.
+        let gas = 565_000;
+        let grid = &[64, 128, 256, 512, 1024];
+        let padded = plan_rateless_compact(5, 1, 1e-4, 0.0, 0.05, 3382, gas, grid).unwrap();
+        let plan = plan_rateless_first_round(5, 1, 1e-4, 3382, gas, grid).unwrap();
+        assert_eq!(plan, padded);
+        assert_eq!(plan.symbol_len, 1195);
+    }
 
     #[test]
     fn compact_pq_plans_preserve_three_of_four_and_fit_one_expiry() {

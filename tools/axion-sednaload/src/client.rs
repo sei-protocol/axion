@@ -5,8 +5,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axion_sedna::{
-    build_bundles_from, plan_mds_with_gas, plan_rateless_compact, plan_rateless_with_gas, Bundle,
-    LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
+    build_bundles_from, plan_mds_with_gas, plan_rateless_first_round, plan_rateless_with_gas,
+    Bundle, LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
 };
 use ed25519_dalek::SigningKey;
 use jsonrpsee::core::client::ClientT;
@@ -106,6 +106,16 @@ pub struct RoundReport {
 const PAGE_BYTES: usize = 1 << 20;
 type Reply = (Option<String>, Option<String>);
 type PageResult = (LaneKey, Vec<usize>, Result<Vec<Reply>, String>);
+
+/// One ready-to-dispatch request. Keep the report index alongside each wire
+/// because two payloads can sample different sets of validators.
+struct ShardPage {
+    lane: LaneKey,
+    rpc: HttpClient,
+    indices: Vec<usize>,
+    params: Vec<String>,
+    bytes: usize,
+}
 
 /// Per-validator requests indexed by payload, even when rounds sample different lanes.
 #[must_use]
@@ -261,25 +271,31 @@ impl SednaClient {
         }
         let plan = match self.config.variant {
             Variant::Rateless => {
-                let planner = if self.fixed_symbol_grid {
-                    plan_rateless_with_gas
+                let p = if self.fixed_symbol_grid {
+                    plan_rateless_with_gas(
+                        n,
+                        byzantine,
+                        self.config.epsilon,
+                        0.0,
+                        0.05,
+                        payload_len,
+                        gas_limit,
+                        &[64, 128, 256, 512, 1024],
+                    )
                 } else {
-                    plan_rateless_compact
-                };
-                let p = planner(
-                    n,
-                    byzantine,
-                    self.config.epsilon,
-                    0.0,
-                    0.05,
-                    payload_len,
-                    gas_limit,
-                    if payload_len > 8192 && !self.fixed_symbol_grid {
-                        &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
-                    } else {
-                        &[64, 128, 256, 512, 1024]
-                    },
-                )?;
+                    plan_rateless_first_round(
+                        n,
+                        byzantine,
+                        self.config.epsilon,
+                        payload_len,
+                        gas_limit,
+                        if payload_len > 8192 {
+                            &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
+                        } else {
+                            &[64, 128, 256, 512, 1024]
+                        },
+                    )
+                }?;
                 RoundPlan {
                     variant: Variant::Rateless,
                     lanes: p.lanes,
@@ -387,17 +403,73 @@ impl SednaClient {
         if !(1..=64).contains(&rounds.len()) || (!batch_rpc && rounds.len() != 1) {
             return Err("invalid Sedna shard batch size".into());
         }
+        // A lane must not get a head start while the sender is still encoding
+        // other lanes' pages. Validate and hex-encode everything before the
+        // first spawn, then let all requests proceed without waiting on replies.
+        let (reports, pages) = self.stage_pages(rounds)?;
         let mut tasks = JoinSet::new();
+        for page in pages {
+            tasks.spawn(async move {
+                let result = if batch_rpc {
+                    page.rpc
+                        .request::<Vec<Reply>, _>("sedna_sendBundles", [page.params])
+                        .await
+                } else {
+                    page.rpc
+                        .request::<String, _>("sedna_sendBundle", page.params)
+                        .await
+                        .map(|id| vec![(Some(id), None)])
+                };
+                (page.lane, page.indices, result.map_err(|e| e.to_string()))
+            });
+        }
+        Ok(PendingBatch { tasks, reports })
+    }
+
+    fn stage_pages(
+        &self,
+        rounds: Vec<PreparedRound>,
+    ) -> Result<(Vec<RoundReport>, Vec<ShardPage>), String> {
         let mut reports = Vec::with_capacity(rounds.len());
-        let mut lanes = BTreeMap::<LaneKey, Vec<(usize, Vec<u8>)>>::new();
+        let mut pages = Vec::<ShardPage>::new();
+        // Allocate pages in sampled order. Fill each lane's current page in
+        // place without retaining a second wire copy.
+        let mut current = BTreeMap::<LaneKey, usize>::new();
         for (index, PreparedRound { tx_id, bundles }) in rounds.into_iter().enumerate() {
             let mut contacted = Vec::with_capacity(bundles.len());
             let mut total_wire_bytes = 0;
             for bundle in &bundles {
                 let wire = bundle.encode();
+                if wire.len() > PAGE_BYTES {
+                    return Err("Sedna wire exceeds RPC size limit".into());
+                }
+                let lane = bundle.lane;
+                let slot = match current.get(&lane) {
+                    Some(&slot) if pages[slot].bytes + wire.len() <= PAGE_BYTES => slot,
+                    _ => {
+                        let rpc = self
+                            .endpoints
+                            .get(&lane)
+                            .ok_or("missing Sedna lane endpoint")?;
+                        let slot = pages.len();
+                        pages.push(ShardPage {
+                            lane,
+                            rpc: rpc.clone(),
+                            indices: Vec::new(),
+                            params: Vec::new(),
+                            bytes: 0,
+                        });
+                        current.insert(lane, slot);
+                        slot
+                    }
+                };
+                let page = &mut pages[slot];
+                page.bytes += wire.len();
+                page.indices.push(index);
+                page.params
+                    .push(alloy_primitives::hex::encode_prefixed(&wire));
                 total_wire_bytes += wire.len();
-                contacted.push(bundle.lane);
-                lanes.entry(bundle.lane).or_default().push((index, wire));
+                contacted.push(lane);
             }
             reports.push(RoundReport {
                 tx_id,
@@ -408,41 +480,7 @@ impl SednaClient {
                 total_wire_bytes,
             });
         }
-        for (lane, entries) in lanes {
-            let client = self
-                .endpoints
-                .get(&lane)
-                .ok_or("missing Sedna lane endpoint")?;
-            let mut entries = entries.into_iter().peekable();
-            while entries.peek().is_some() {
-                let mut indices = Vec::new();
-                let mut params = Vec::new();
-                let mut bytes = 0;
-                while let Some((index, wire)) =
-                    entries.next_if(|(_, w)| bytes + w.len() <= PAGE_BYTES)
-                {
-                    bytes += wire.len();
-                    indices.push(index);
-                    params.push(format!("0x{}", hex::encode(wire)));
-                }
-                if indices.is_empty() {
-                    return Err("Sedna wire exceeds RPC size limit".into());
-                }
-                let rpc = client.clone();
-                tasks.spawn(async move {
-                    let result = if batch_rpc {
-                        rpc.request::<Vec<Reply>, _>("sedna_sendBundles", [params])
-                            .await
-                    } else {
-                        rpc.request::<String, _>("sedna_sendBundle", params)
-                            .await
-                            .map(|id| vec![(Some(id), None)])
-                    };
-                    (lane, indices, result.map_err(|e| e.to_string()))
-                });
-            }
-        }
-        Ok(PendingBatch { tasks, reports })
+        Ok((reports, pages))
     }
 
     /// Feeds observed redemptions into the Section 7 adaptive sender ratchet
@@ -788,6 +826,78 @@ mod tests {
     }
 
     #[test]
+    fn stage_disjoint_lane_pages_before_dispatch() {
+        let lanes = [[2; 32], [1; 32]];
+        let endpoints = lanes
+            .map(|lane| LaneEndpoint {
+                lane,
+                rpc_url: "http://127.0.0.1:9000".into(),
+            })
+            .into();
+        let client = SednaClient::new(endpoints, [1; 32], Default::default()).unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let prepare = |nonce, lanes: &[LaneKey]| {
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce,
+                expiry: 32,
+                fee_per_byte: 0,
+                gas_limit: 250_000,
+                bounty: 0,
+                symbol_len: u16::MAX,
+                decode_threshold: 1,
+                symbols_per_lane: 1,
+                lanes,
+                sigma: [0; SIGMA_LEN],
+            };
+            let (tx_id, bundles) = build_bundles_from(&key, &params, &[1; 64], 1).unwrap();
+            PreparedRound { tx_id, bundles }
+        };
+        // One lane overflows on the 16th wire. The sparse lane still fits in
+        // its original page, with replies corresponding to payloads 0 and 15.
+        let rounds = (0..16)
+            .map(|i| {
+                prepare(
+                    i,
+                    if i == 0 || i == 15 {
+                        &lanes
+                    } else {
+                        &lanes[..1]
+                    },
+                )
+            })
+            .collect();
+        let (reports, pages) = client.stage_pages(rounds).unwrap();
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].lane, lanes[0]);
+        assert_eq!(pages[0].indices, (0..15).collect::<Vec<_>>());
+        assert_eq!(pages[1].lane, lanes[1]);
+        assert_eq!(pages[1].indices, [0, 15]);
+        assert_eq!(pages[2].lane, lanes[0]);
+        assert_eq!(pages[2].indices, [15]);
+        for page in pages {
+            assert!(page.bytes <= PAGE_BYTES);
+            assert_eq!(page.params.len(), page.indices.len());
+            for (wire, i) in page.params.iter().zip(page.indices) {
+                let b = reports[i]
+                    .issued
+                    .iter()
+                    .find(|b| b.lane == page.lane)
+                    .unwrap();
+                assert_eq!(*wire, encode_bundle_hex(b));
+            }
+        }
+
+        // Intentionally no Tokio runtime. A bad final endpoint must fail
+        // before any earlier page can spawn an RPC.
+        let invalid = prepare(16, &[[1; 32], [3; 32]]);
+        assert_eq!(
+            client.start_batch(vec![invalid], true).err().as_deref(),
+            Some("missing Sedna lane endpoint")
+        );
+    }
+
+    #[test]
     fn compact_default_respects_bounties_and_comparisons() {
         let client = |bounty| {
             let endpoints = (0..5)
@@ -805,7 +915,7 @@ mod tests {
         };
         let auto = client(0);
         let plan = auto.plan_for_payload(3382, 1).unwrap();
-        assert_eq!((plan.symbols_per_lane, plan.total_bytes), (1, 6028));
+        assert_eq!((plan.symbols_per_lane, plan.total_bytes), (1, 5800));
         let fixed = auto.with_fixed_symbol_grid().plan_for_payload(3382, 1);
         assert_eq!(fixed, client(1000).plan_for_payload(3382, 1));
         assert_eq!(fixed.unwrap().symbols_per_lane, 19);

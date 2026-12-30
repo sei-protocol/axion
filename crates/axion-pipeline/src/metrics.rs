@@ -98,6 +98,14 @@ pub struct Metrics {
     pub sedna_dropped_capacity: AtomicU64,
     #[cfg(feature = "sedna")]
     pub sedna_decoded_payloads: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_new_payloads: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_incomplete_first_road: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_deferred_payload_roads: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_checkpoint_symbol_bytes: AtomicU64,
     /// Time the next road's plan waited for the seal beside it, and the
     /// seal for that plan.
     pub plan_seal_wait_nanos: AtomicU64,
@@ -340,6 +348,14 @@ impl Metrics {
             sedna_dropped_capacity: AtomicU64::new(0),
             #[cfg(feature = "sedna")]
             sedna_decoded_payloads: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_new_payloads: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_incomplete_first_road: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_deferred_payload_roads: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_checkpoint_symbol_bytes: AtomicU64::new(0),
             plan_seal_wait_nanos: AtomicU64::new(0),
             seal_plan_wait_nanos: AtomicU64::new(0),
             record_input_wait_nanos: AtomicU64::new(0),
@@ -389,6 +405,19 @@ impl Metrics {
             (&self.sedna_dropped_invalid, outcome.dropped_invalid),
             (&self.sedna_dropped_capacity, outcome.dropped_capacity),
             (&self.sedna_decoded_payloads, outcome.decoded.len()),
+            (&self.sedna_new_payloads, outcome.new_payloads),
+            (
+                &self.sedna_incomplete_first_road,
+                outcome.incomplete_first_road,
+            ),
+            (
+                &self.sedna_deferred_payload_roads,
+                outcome.deferred_payload_roads,
+            ),
+            (
+                &self.sedna_checkpoint_symbol_bytes,
+                outcome.checkpoint_symbol_bytes,
+            ),
         ] {
             if count != 0 {
                 counter.fetch_add(count as u64, Relaxed);
@@ -675,6 +704,34 @@ impl Metrics {
                 "counter",
                 "Reconstructed Sedna payloads before EVM authorization, one per coded group.",
                 self.sedna_decoded_payloads.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_new_payloads_total",
+                "counter",
+                "Distinct payload IDs admitted to the accumulator for the first time.",
+                self.sedna_new_payloads.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_incomplete_first_road_total",
+                "counter",
+                "New payloads retained below the symbol threshold after their first road.",
+                self.sedna_incomplete_first_road.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_deferred_payload_roads_total",
+                "counter",
+                "Ready payloads still queued at road end, counted once per road waited.",
+                self.sedna_deferred_payload_roads.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_checkpoint_symbol_bytes_total",
+                "counter",
+                "New symbol value bytes emitted for checkpoints, including indices and lane keys.",
+                self.sedna_checkpoint_symbol_bytes.load(Relaxed) as f64,
             ),
             (
                 "app_qc_wait_seconds_total",
@@ -2151,6 +2208,10 @@ mod tests {
         let outcome = axion_sedna::RoadOutcome {
             verified_bundles: 7,
             reused_checks: 2,
+            new_payloads: 8,
+            incomplete_first_road: 3,
+            deferred_payload_roads: 2,
+            checkpoint_symbol_bytes: 512,
             dropped_capacity: 2,
             dropped_invalid: 3,
             decoded: vec![axion_sedna::DecodedPayload {
@@ -2173,6 +2234,10 @@ mod tests {
             "axion_sedna_dropped_capacity_total 4\n",
             "axion_sedna_dropped_invalid_total 6\n",
             "axion_sedna_decoded_payloads_total 2\n",
+            "axion_sedna_new_payloads_total 16\n",
+            "axion_sedna_incomplete_first_road_total 6\n",
+            "axion_sedna_deferred_payload_roads_total 4\n",
+            "axion_sedna_checkpoint_symbol_bytes_total 1024\n",
             "axion_stage_wait_seconds_total{stage=\"decode\",on=\"sedna_parent\"} 0.125\n",
             "axion_decode_seconds_total 0\n",
         ] {

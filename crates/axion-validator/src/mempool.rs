@@ -6,10 +6,12 @@ use std::collections::hash_map::Entry;
 #[cfg(feature = "sedna")]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-#[cfg(feature = "pq")]
+#[cfg(any(feature = "pq", feature = "sedna"))]
 use std::hash::{BuildHasher, RandomState};
 #[cfg(feature = "sedna")]
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+#[cfg(feature = "sedna")]
+use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
 use alloy_primitives::U256;
@@ -289,9 +291,38 @@ struct Finalised {
     after: u64,
 }
 
+/// Immutable wire shared by the queue and the retry index. Compute the
+/// fingerprint once before locking the lane. Equality still compares the
+/// bytes, since different repairs can have the same transaction ID and
+/// a fingerprint collision must never let a wire skip verification.
+#[cfg(feature = "sedna")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct SednaWire {
+    print: u64,
+    bytes: Arc<Vec<u8>>,
+}
+
+#[cfg(feature = "sedna")]
+impl From<Vec<u8>> for SednaWire {
+    fn from(bytes: Vec<u8>) -> Self {
+        static PRINTS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        Self {
+            print: PRINTS.hash_one(&bytes),
+            bytes: Arc::new(bytes),
+        }
+    }
+}
+
+#[cfg(feature = "sedna")]
+impl Hash for SednaWire {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.print.hash(state);
+    }
+}
+
 #[cfg(feature = "sedna")]
 struct Bundle {
-    raw: Arc<Vec<u8>>,
+    wire: SednaWire,
     expiry: u64,
     gas: u64,
 }
@@ -302,9 +333,7 @@ struct Bundle {
 struct SednaPending {
     capacity: usize,
     bytes: usize,
-    // Share each allocation with its queue entry. Different repairs may
-    // carry the same transaction ID, so compare the full bytes.
-    raws: HashSet<Arc<Vec<u8>>>,
+    raws: HashSet<SednaWire>,
     finalised: VecDeque<(u64, Bundle)>,
 }
 
@@ -313,16 +342,14 @@ impl SednaPending {
     const MAX_BUNDLES: usize = 1_024;
     const MAX_BYTES: usize = 8 << 20;
 
-    fn reserve(&mut self, raw: Vec<u8>) -> Arc<Vec<u8>> {
-        let raw = Arc::new(raw);
-        self.raws.insert(Arc::clone(&raw));
-        self.bytes += raw.capacity();
-        raw
+    fn reserve(&mut self, wire: &SednaWire) {
+        self.raws.insert(wire.clone());
+        self.bytes += wire.bytes.capacity();
     }
 
     fn remove(&mut self, bundle: &Bundle) {
-        self.raws.remove(&bundle.raw);
-        self.bytes -= bundle.raw.capacity();
+        self.raws.remove(&bundle.wire);
+        self.bytes -= bundle.wire.bytes.capacity();
     }
 
     fn live(&mut self, bundle: &Bundle, next: u64) -> bool {
@@ -443,7 +470,7 @@ impl Mempool {
     #[cfg(feature = "sedna")]
     pub(crate) fn check_sedna(
         &mut self,
-        raw: &Vec<u8>,
+        wire: &SednaWire,
         next: u64,
         expiry: u64,
         gas: u64,
@@ -457,18 +484,18 @@ impl Mempool {
         }
         if gas == 0
             || gas > self.limits.sedna_gas()
-            || raw.len() > MAX_TXS_BYTES / 4
+            || wire.bytes.len() > MAX_TXS_BYTES / 4
             || self.limits.txs == 0
         {
             return Err(Refused::TooLarge);
         }
         let pending = &self.sedna_pending;
-        if pending.raws.contains(raw) {
+        if pending.raws.contains(wire) {
             return Ok(true);
         }
         // Charge the retained buffer, including any spare allocation.
         if pending.raws.len() >= pending.capacity
-            || raw.capacity() > SednaPending::MAX_BYTES - pending.bytes
+            || wire.bytes.capacity() > SednaPending::MAX_BYTES - pending.bytes
         {
             return Err(Refused::Full);
         }
@@ -479,16 +506,17 @@ impl Mempool {
     #[cfg(feature = "sedna")]
     pub fn insert_sedna(
         &mut self,
-        raw: Vec<u8>,
+        wire: impl Into<SednaWire>,
         next: u64,
         expiry: u64,
         gas: u64,
     ) -> Result<(), Refused> {
-        if self.check_sedna(&raw, next, expiry, gas)? {
+        let wire = wire.into();
+        if self.check_sedna(&wire, next, expiry, gas)? {
             return Ok(());
         }
-        let raw = self.sedna_pending.reserve(raw);
-        self.sedna_queue.push_back(Bundle { raw, expiry, gas });
+        self.sedna_pending.reserve(&wire);
+        self.sedna_queue.push_back(Bundle { wire, expiry, gas });
         self.ids += 1;
         Ok(())
     }
@@ -1218,16 +1246,16 @@ impl Mempool {
         for bundle in self.sedna_queue.iter().skip(plan.bundles) {
             if contested {
                 if quota.txs == slots
-                    || bundle.raw.len() > MAX_TXS_BYTES / 4 - quota.bytes
+                    || bundle.wire.bytes.len() > MAX_TXS_BYTES / 4 - quota.bytes
                     || bundle.gas > gas - quota.wanted
                 {
                     break;
                 }
                 quota.txs += 1;
-                quota.bytes += bundle.raw.len();
+                quota.bytes += bundle.wire.bytes.len();
                 quota.wanted += bundle.gas;
             }
-            if !plan.add(self.limits, bundle.raw.len(), bundle.gas, bundle.gas) {
+            if !plan.add(self.limits, bundle.wire.bytes.len(), bundle.gas, bundle.gas) {
                 break;
             }
             plan.bundles += 1;
@@ -1317,7 +1345,7 @@ impl Mempool {
             .sedna_queue
             .drain(..plan.bundles)
             .inspect(|bundle| {
-                raw_txs.push(bundle.raw.as_ref().clone());
+                raw_txs.push(bundle.wire.bytes.as_ref().clone());
             })
             .collect();
         self.sealed.push_back(Sealed {
@@ -1414,13 +1442,38 @@ mod tests {
         #[test]
         fn preflight_never_reserves_and_insertion_rechecks_capacity() {
             let mut pool = Mempool::new(limits(1), 1);
-            let first = vec![1];
-            let second = vec![2];
+            let first = SednaWire::from(vec![1]);
+            let second = SednaWire::from(vec![2]);
             assert_eq!(pool.check_sedna(&first, 1, 5, 1), Ok(false));
             pool.insert_sedna(second.clone(), 1, 5, 1).unwrap();
             assert_eq!(pool.check_sedna(&second, 1, 5, 1), Ok(true));
             assert_eq!(pool.check_sedna(&first, 1, 5, 1), Err(Refused::Full));
             assert_eq!(pool.insert_sedna(first, 1, 5, 1), Err(Refused::Full));
+        }
+
+        #[test]
+        fn colliding_fingerprints_do_not_alias_retries_or_retire_other_wires() {
+            let mut pool = Mempool::new(limits(1), 2);
+            let first = SednaWire::from(vec![1]);
+            let mut second = SednaWire::from(vec![2]);
+            second.print = first.print;
+            let index = pool.sedna_pending.raws.hasher();
+            assert_eq!(index.hash_one(&first), index.hash_one(&second));
+
+            pool.insert_sedna(first.clone(), 1, 5, 1).unwrap();
+            assert_eq!(pool.check_sedna(&second, 1, 5, 1), Ok(false));
+            pool.insert_sedna(second.clone(), 1, 5, 1).unwrap();
+            assert_eq!(
+                pool.check_sedna(&SednaWire::from(vec![1]), 1, 5, 1),
+                Ok(true)
+            );
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1]]);
+            pool.finalise(1);
+            pool.executed(1, |_| unreachable!());
+            assert_eq!(pool.check_sedna(&first, 2, 5, 1), Ok(false));
+            assert_eq!(pool.check_sedna(&second, 2, 5, 1), Ok(true));
+            assert_eq!(pool.sedna_pending.bytes, 1);
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![2]]);
         }
 
         #[test]
@@ -1531,7 +1584,7 @@ mod tests {
                 block.txs.iter().map(|t| t[0]).collect::<Vec<_>>(),
                 (0u8..16).collect::<Vec<_>>()
             );
-            assert_eq!(pool.sedna_queue.front().unwrap().raw[0], 16);
+            assert_eq!(pool.sedna_queue.front().unwrap().wire.bytes[0], 16);
         }
 
         #[test]

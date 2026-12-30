@@ -18,6 +18,12 @@ The microbatch starts with `0x7d53444e01`, then a one-byte count. Each member ha
 
 One microbatch has one Sedna ID, one commitment and one set of PIVOT-K shares. Members retain their own transaction hashes, signatures and nonces. They enter ordinary processing individually, so a failed member does not roll back its neighbors. This framing is independent of SIP-5 signature batching.
 
+### First-round planning and measurement
+
+The loader uses `plan_rateless_first_round` for flexible widths without a bounty. It trims padding on a single row per lane while keeping the source count and inclusion threshold unchanged. If a smaller wire cannot carry the gas reservation or fails the decode bound, the original width stays in place. Fixed-grid, explicit-overhead and MDS plans keep their own rules.
+
+The client prepares the pages for all lanes before dispatch. Compare the increase in `axion_sedna_incomplete_first_road_total` with that in `axion_sedna_new_payloads_total` to see how often new groups survive their first road below threshold. An ID expiring on its first road cannot carry over. `axion_sedna_deferred_payload_roads_total` counts ready groups left waiting for gas or decode work at each road end. `axion_sedna_checkpoint_symbol_bytes_total` counts newly emitted symbol values including indices and lane keys. It excludes other checkpoint records and storage overhead.
+
 ## Validator admission
 
 Send each bundle to its addressed validator with `sedna_sendBundle` or group several for the same validator with `sedna_sendBundles`. The latter takes one positional array of 1 to 64 hex wires, at most 1 MiB in aggregate after hex decoding. Each wire may contain up to 128 KiB. Bad request shape, count or aggregate size fails the whole request before submission. Otherwise the response contains one pair per input in order, either `[id, null]` or `[null, error]`. A malformed wire or a refused bundle does not prevent admission of the others. The ID is the coded payload ID. Admission does not guarantee inclusion or execution.

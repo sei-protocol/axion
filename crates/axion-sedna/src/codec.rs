@@ -151,22 +151,9 @@ pub fn encode_symbol(
     let k_src = source_blocks(variant, msg.len(), symbol_len)?;
     let coeffs = coeff_row(variant, k_src, index)?;
     let mut out = vec![0u8; symbol_len];
-    let mut padded_tail = Vec::new();
-    for (block_idx, &c) in coeffs.iter().enumerate() {
-        if c == 0 {
-            continue;
-        }
-        let start = block_idx * symbol_len;
-        let end = (start + symbol_len).min(msg.len());
-        let slice = if end - start == symbol_len {
-            &msg[start..end]
-        } else {
-            padded_tail.clear();
-            padded_tail.extend_from_slice(&msg[start..end]);
-            padded_tail.resize(symbol_len, 0);
-            &padded_tail
-        };
-        gf256::add_scaled_row(&mut out, slice, c);
+    for (block, factor) in msg.chunks(symbol_len).zip(coeffs) {
+        // The omitted padding is zero and contributes nothing to the sum.
+        gf256::add_scaled_row(&mut out[..block.len()], block, factor);
     }
     Ok(out)
 }
@@ -182,6 +169,40 @@ pub fn decode(
     if symbols.len() < k_src {
         return Err(CodecError::Underdetermined);
     }
+    if k_src <= MDS_SYMBOLS
+        && symbols
+            .iter()
+            .all(|&(j, _)| (1..=MDS_SYMBOLS as u32).contains(&j))
+    {
+        // Distinct prefix rows are Vandermonde evaluations for both variants.
+        // The generic solver always obtains its pivots from the first k here,
+        // even with inconsistent surplus values. Still validate every row.
+        let mut seen = [false; MDS_SYMBOLS + 1];
+        for &(idx, sym) in symbols {
+            if std::mem::replace(&mut seen[idx as usize], true) {
+                return Err(CodecError::DuplicateSymbolIndex(idx));
+            }
+            if sym.len() != symbol_len {
+                return Err(CodecError::SymbolLenMismatch {
+                    expected: symbol_len,
+                    actual: sym.len(),
+                });
+            }
+        }
+        let mut out = gf256::interpolate(&symbols[..k_src], symbol_len);
+        out.truncate(msg_len);
+        return Ok(out);
+    }
+    decode_linear(variant, msg_len, symbol_len, symbols, k_src)
+}
+
+fn decode_linear(
+    variant: Variant,
+    msg_len: usize,
+    symbol_len: usize,
+    symbols: &[(u32, &[u8])],
+    k_src: usize,
+) -> Result<Vec<u8>, CodecError> {
     let mut seen = HashSet::with_capacity(symbols.len());
     let mut a = Vec::with_capacity(symbols.len());
     let mut b = Vec::with_capacity(symbols.len());
@@ -211,6 +232,100 @@ pub fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_interpolation_matches_elimination_in_input_order() {
+        // An arbitrary permutation of 1..=255, with deliberately inconsistent
+        // surplus values. Include the compact and original PQ transfer sizes.
+        for (k, width) in [
+            (1, 8),
+            (2, 1),
+            (3, 1195),
+            (4, 1166),
+            (20, 128),
+            (54, 64),
+            (70, 64),
+            (255, 2),
+        ] {
+            let len = k * width - width / 2;
+            let rows: Vec<_> = (0..(k + 5).min(MDS_SYMBOLS))
+                .map(|i| {
+                    let index = 1 + (149 * i + 97) % MDS_SYMBOLS;
+                    let bytes: Vec<_> =
+                        (0..width).map(|j| (i * i + 31 * j + i * j) as u8).collect();
+                    (index as u32, bytes)
+                })
+                .collect();
+            let mut symbols: Vec<_> = rows.iter().map(|(i, v)| (*i, v.as_slice())).collect();
+            for variant in [Variant::Mds, Variant::Rateless] {
+                assert_eq!(
+                    decode(variant, len, width, &symbols),
+                    decode_linear(variant, len, width, &symbols, k)
+                );
+                symbols.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn surplus_validation_matches_elimination() {
+        let good = &[1, 2][..];
+        let short = &[3][..];
+        for tail in [
+            (2, good),
+            (2, short),
+            (3, short),
+            (0, good),
+            (256, good),
+            (256, short),
+        ] {
+            let symbols = [(2, good), (1, good), tail];
+            for variant in [Variant::Mds, Variant::Rateless] {
+                assert_eq!(
+                    decode(variant, 4, 2, &symbols),
+                    decode_linear(variant, 4, 2, &symbols, 2)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated solver comparison, run in release mode"]
+    fn compare_prefix_solvers() {
+        use std::{hint::black_box, time::Instant};
+
+        for (len, width, count) in [
+            (2525, 884, 4),
+            (3414, 1195, 4),
+            (4440, 1166, 5),
+            (3414, 64, 73),
+            (4440, 64, 89),
+        ] {
+            let variant = Variant::Rateless;
+            let k = source_blocks(variant, len, width).unwrap();
+            let msg: Vec<_> = (0..len).map(|i| (31 * i + 7) as u8).collect();
+            let rows: Vec<_> = (1..=count)
+                .map(|idx| (idx, encode_symbol(variant, &msg, width, idx).unwrap()))
+                .collect();
+            let symbols: Vec<_> = rows.iter().map(|(i, v)| (*i, v.as_slice())).collect();
+            let repeats = if k > 4 { 100 } else { 5_000 };
+            for name in ["elimination", "interpolation"] {
+                let run = || {
+                    if name == "elimination" {
+                        decode_linear(variant, len, width, &symbols, k).unwrap()
+                    } else {
+                        decode(variant, len, width, &symbols).unwrap()
+                    }
+                };
+                assert_eq!(run(), msg);
+                let start = Instant::now();
+                for _ in 0..repeats {
+                    black_box(run());
+                }
+                println!("{name} k={k} width={width} {:?}", start.elapsed() / repeats);
+            }
+        }
+    }
 
     #[test]
     fn rateless_round_trip_with_extra_symbols() {

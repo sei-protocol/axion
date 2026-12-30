@@ -22,6 +22,10 @@ enum Case {
     WrongId,
     RevertFirst,
     Pending,
+    LaggingHash,
+    LaggingBlock,
+    QuietGap,
+    LaggingAck,
     WrongReceipt,
 }
 
@@ -33,9 +37,11 @@ struct Mock {
     single_requests: usize,
     batch_sizes: Vec<usize>,
     rejected: Option<[u8; 32]>,
+    delayed: Option<B256>,
     receipts_before_send: BTreeMap<[u8; 32], usize>,
     receipts: Vec<B256>,
     block_reads: usize,
+    held_reply: Option<(TcpStream, String)>,
 }
 
 fn raw(value: &Value) -> Vec<u8> {
@@ -124,6 +130,9 @@ impl Mock {
         match req["method"].as_str().unwrap() {
             "eth_chainId" => json!(format!("{CHAIN:#x}")),
             "eth_gasPrice" => json!("0x4190ab00"),
+            "eth_blockNumber" if case == Case::QuietGap && !self.receipts.is_empty() => {
+                json!("0x80")
+            }
             "eth_blockNumber" => json!("0x10"),
             "eth_getTransactionCount" => {
                 assert_eq!(req["params"][1], "pending");
@@ -165,6 +174,15 @@ impl Mock {
             }
             "eth_getTransactionReceipt" => {
                 let hash = first().parse().unwrap();
+                // One hash cannot complete until the other sender has reused
+                // its nonce stream. A wave-wide barrier would time out.
+                if case == Case::LaggingHash
+                    && *self.delayed.get_or_insert(hash) == hash
+                    && self.plain.len() < 3
+                    && self.receipts_before_send.len() < 2
+                {
+                    return Value::Null;
+                }
                 // Explicit refusals have no receipt. A truncated reply can
                 // follow successful admission of every shard.
                 if case == Case::WrongId
@@ -191,6 +209,36 @@ impl Mock {
             "eth_getBlockReceipts" => {
                 self.block_reads += 1;
                 let row = |hash: B256, status: &str| json!({"blockNumber":first(), "transactionHash":format!("{hash:#x}"), "status":status});
+                if case == Case::QuietGap {
+                    let i = self.receipts.len();
+                    assert_eq!(first(), ["0x11", "0x81"][i]);
+                    let tx = self
+                        .transactions()
+                        .into_iter()
+                        .find(|tx| tx.nonce() == START_NONCE + i as u64)
+                        .unwrap();
+                    let hash = B256::from(tx.hash);
+                    self.receipts.push(hash);
+                    return json!([row(hash, "0x1")]);
+                }
+                if case == Case::LaggingBlock {
+                    match first() {
+                        "0x11" if self.plain.len() < 2 => return Value::Null,
+                        "0x11" => {
+                            let hash = keccak256(&self.plain[0]);
+                            self.delayed = Some(keccak256(&self.plain[1]));
+                            self.receipts.push(hash);
+                            return json!([row(hash, "0x1")]);
+                        }
+                        "0x12" if self.plain.len() < 3 => return Value::Null,
+                        "0x12" => {
+                            let hashes = [keccak256(&self.plain[1]), keccak256(&self.plain[2])];
+                            self.receipts.extend(hashes);
+                            return json!([row(hashes[0], "0x1"), row(hashes[1], "0x1")]);
+                        }
+                        _ => panic!("read past receipt block"),
+                    }
+                }
                 match first() {
                     // A missing block must be retried. Empty and unrelated
                     // blocks must not credit any requested transactions.
@@ -241,7 +289,26 @@ impl Mock {
         let req: Value = serde_json::from_slice(&bytes).unwrap();
         let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": self.reply(&req, case)})
             .to_string();
-        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        if case == Case::LaggingAck && req["method"] == "sedna_sendBundle" {
+            let b = Bundle::decode(&raw(&req["params"][0])).unwrap();
+            let first = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+            if b.header.pre.sender == first.to_bytes()
+                && self.held_reply.is_none()
+                && self.receipts_before_send.len() < 3
+            {
+                // Withhold one response to the first sender until the second
+                // sender has used its first receipt to dispatch a successor.
+                self.held_reply = Some((stream, response));
+                return;
+            }
+            if self.receipts_before_send.len() == 3 {
+                if let Some((mut held, bytes)) = self.held_reply.take() {
+                    held.write_all(bytes.as_bytes()).unwrap();
+                }
+            }
+        }
+        let _ = stream.write_all(response.as_bytes());
     }
 }
 
@@ -282,7 +349,14 @@ fn run(args: &[&str], case: Case) -> (Mock, Value) {
         .unwrap_or_else(|_| panic!("missing summary: {output:?}"));
     assert_eq!(
         output.status.success(),
-        case == Case::Normal,
+        matches!(
+            case,
+            Case::Normal
+                | Case::LaggingHash
+                | Case::LaggingBlock
+                | Case::QuietGap
+                | Case::LaggingAck
+        ),
         "{case:?}: {summary}"
     );
     if !args.contains(&"plain") {
@@ -440,15 +514,21 @@ fn receipt_outcomes_are_independent_of_missing_or_invalid_shard_replies() {
 fn sedna_ramp_waits_for_receipts_before_reusing_a_sender() {
     let (mock, stats) = run(&["--seed", "1,2", "--ramp", "50:100ms"], Case::Normal);
     assert_eq!(stats["txs_executed"], 5);
-    assert_eq!(stats["coded_payloads"], 3);
     assert_eq!(mock.single_requests, 0);
     let payloads = mock.reconstruct();
-    assert_eq!(payloads.len(), 3);
+    assert_eq!(stats["coded_payloads"], payloads.len());
     let mut nonces = BTreeMap::<_, BTreeSet<_>>::new();
     for (id, members) in &payloads {
         for tx in members {
-            let previous = (tx.nonce() - START_NONCE) as usize;
-            assert_eq!(mock.receipts_before_send[id], 2 * previous);
+            if tx.nonce() > START_NONCE {
+                let previous = payloads
+                    .values()
+                    .flatten()
+                    .find(|prev| prev.sender == tx.sender && prev.nonce() + 1 == tx.nonce())
+                    .unwrap();
+                assert!(mock.receipts[..mock.receipts_before_send[id]]
+                    .contains(&B256::from(previous.hash)));
+            }
             assert!(nonces.entry(tx.sender).or_default().insert(tx.nonce()));
         }
     }
@@ -460,6 +540,52 @@ fn sedna_ramp_waits_for_receipts_before_reusing_a_sender() {
             .eq(START_NONCE..START_NONCE + values.len() as u64));
     }
     mock.assert_receipts(&payloads.into_values().flatten().collect::<Vec<_>>());
+}
+
+#[test]
+fn slow_receipt_cannot_hold_an_independent_sender() {
+    for (mode, case) in [
+        ("plain", Case::LaggingHash),
+        ("sedna", Case::LaggingHash),
+        ("plain", Case::LaggingBlock),
+    ] {
+        let mut args = vec![
+            "--mode",
+            mode,
+            "--seed",
+            "1,256",
+            "--ramp",
+            "40:75ms",
+            "--receipt-timeout-ms",
+            "2000",
+        ];
+        if case == Case::LaggingBlock {
+            args.push("--block-receipts");
+        }
+        let (mock, stats) = run(&args, case);
+        let step = &stats["ramp_steps"][0];
+        for counter in [
+            "txs_scheduled",
+            "txs_attempted",
+            "txs_submitted",
+            "txs_executed",
+        ] {
+            assert_eq!(step[counter], 3);
+        }
+        assert!(step["dispatch_ms"].as_u64().unwrap() >= 75);
+        assert!(step["submission_ms"].as_u64() >= step["dispatch_ms"].as_u64());
+        assert!(step["elapsed_ms"].as_u64() >= step["submission_ms"].as_u64());
+        let txs = mock.transactions();
+        mock.assert_receipts(&txs);
+        let delayed = txs
+            .iter()
+            .find(|tx| B256::from(tx.hash) == mock.delayed.unwrap())
+            .unwrap();
+        assert_eq!(delayed.nonce(), START_NONCE);
+        let successor = txs.iter().find(|tx| tx.nonce() == START_NONCE + 1).unwrap();
+        assert_ne!(delayed.sender, successor.sender);
+        assert_eq!(mock.senders.len(), 2);
+    }
 }
 
 #[test]
@@ -549,4 +675,51 @@ fn block_receipts_match_member_hashes_across_missing_and_unrelated_blocks() {
         assert_eq!(stats["txs_executed"], 2 - reverted);
         mock.assert_receipts(&mock.transactions());
     }
+}
+
+#[test]
+fn idle_block_cursor_restarts_before_the_next_dispatch() {
+    for mode in ["plain", "sedna"] {
+        let (mock, stats) = run(
+            &[
+                "--mode",
+                mode,
+                "--seed",
+                "1",
+                "--count",
+                "2",
+                "--block-receipts",
+            ],
+            Case::QuietGap,
+        );
+        assert_eq!(mock.block_reads, 2);
+        assert_eq!(stats["txs_executed"], 2);
+        mock.assert_receipts(&mock.transactions());
+    }
+}
+
+#[test]
+fn a_slow_lane_reply_does_not_hold_other_senders_or_request_slots() {
+    let (mock, stats) = run(
+        &[
+            "--seed",
+            "1,2",
+            "--count",
+            "3",
+            "--microbatch-size",
+            "1",
+            "--shard-batch-size",
+            "1",
+            "--max-misses",
+            "2",
+            "--sedna-in-flight",
+            "2",
+        ],
+        Case::LaggingAck,
+    );
+    assert_eq!(stats["txs_submitted"], 3);
+    assert_eq!(stats["txs_executed"], 3);
+    assert_eq!(stats["bundles_failed"], 0);
+    assert!(mock.held_reply.is_none());
+    mock.assert_receipts(&mock.transactions());
 }

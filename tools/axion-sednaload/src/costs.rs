@@ -33,7 +33,7 @@ fn five_lane_costs() {
         let senders: Vec<Sender> = (1..=COUNT as u8)
             .map(|seed| {
                 (
-                    Arc::new(Account::new(seed, 1328, auth).unwrap()),
+                    Arc::new(Account::new(u64::from(seed), 1328, auth).unwrap()),
                     EdSigningKey::from_bytes(&[seed; 32]),
                     0,
                 )
@@ -82,13 +82,13 @@ fn five_lane_costs() {
                     ));
                 }
             });
-            let wave = Wave {
-                calldata: &input,
+            let coding = Coding {
                 gas_limit: gas,
                 byz: 1,
                 expiry: 32,
-                quote: PRICE,
             };
+            let sources: Vec<_> = senders.iter().collect();
+            let raws: Vec<_> = payloads.iter().map(Vec::as_slice).collect();
             for width in [1, 4, 8, 16] {
                 let mut wire = Vec::new();
                 // Each sample uses the same keys, payloads, and lane sampling seed.
@@ -108,8 +108,8 @@ fn five_lane_costs() {
                 let mut samples = clients.iter_mut();
                 let build = time(|| {
                     wire.clear();
-                    let groups = wave
-                        .code(samples.next().unwrap(), &senders, &payloads, width)
+                    let groups = coding
+                        .code(samples.next().unwrap(), &sources, &raws, width, COUNT)
                         .unwrap();
                     assert_eq!(groups.len(), COUNT / width);
                     for group in groups {

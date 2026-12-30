@@ -100,8 +100,9 @@ pub struct PreHeader {
     pub sender: [u8; 32],
     pub nonce: u64,
     pub expiry: u64,
+    /// Legacy signed field. V5 sends zero and never debits it.
     pub fee_per_byte: u64,
-    /// Full EVM transaction gas limit. Each lane reserves only its
+    /// Full gas limit (sum of member reservations for a microbatch). Each lane reserves its
     /// proportional share via [`PreHeader::bundle_gas_reservation`].
     pub gas_limit: u64,
     /// Declared PIVOT-K bounty budget `B` (arXiv:2603.17614v1 §5).
@@ -251,7 +252,6 @@ pub enum BundleError {
     TxIdMismatch,
     HeaderSignatureInvalid,
     BundleSignatureInvalid,
-    FeeBelowFloor { got: u64, min: u64 },
     Expired { expiry: u64, height: u64 },
     WrongLane { expected: LaneKey, actual: LaneKey },
     Codec(CodecError),
@@ -290,9 +290,6 @@ impl fmt::Display for BundleError {
             Self::TxIdMismatch => write!(f, "txID does not match H(H_pre || C)"),
             Self::HeaderSignatureInvalid => write!(f, "header signature failed verification"),
             Self::BundleSignatureInvalid => write!(f, "bundle signature failed verification"),
-            Self::FeeBelowFloor { got, min } => {
-                write!(f, "bundle fee_per_byte {got} below floor {min}")
-            }
             Self::Expired { expiry, height } => {
                 write!(f, "bundle expired at height {expiry} (current {height})")
             }
@@ -356,7 +353,7 @@ pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
 
 /// The exact inputs of two successful strict Ed25519 checks. Only
 /// Bundle::verify_for_admission can issue a receipt. It grants no credit
-/// towards expiry, lane assignment, fee checks or spending authorization.
+/// towards expiry, lane assignment or spending authorization.
 #[derive(Clone, Copy)]
 pub struct VerifiedBundle {
     key: VerifyingKey,
@@ -416,7 +413,7 @@ impl IngressCache {
 type HeaderInputs<'a> = (&'a [u8; 32], &'a [u8; 32], &'a [u8; 64]);
 
 /// Share header verification across lanes for one road. Each bundle must
-/// already have passed check_id. Only funded positions initialise a check.
+/// already have passed check_id.
 pub(crate) struct RoadSignatures<'a> {
     headers: HashMap<HeaderInputs<'a>, OnceLock<Option<VerifyingKey>>>,
 }
@@ -430,8 +427,7 @@ impl<'a> RoadSignatures<'a> {
         Self { headers }
     }
 
-    /// Prime a shared header before scheduling any payer. Never mark
-    /// the position as paid here, even if its lane check also matched.
+    /// Prime an exact header match before scheduling lane verification.
     pub(crate) fn seed(&self, bundle: &Bundle, cache: &IngressCache) -> bool {
         let Some(key) = cache.lookup(bundle) else {
             return false;
@@ -613,13 +609,11 @@ impl Bundle {
         self.header.pre.bundle_gas_reservation(self.symbols.len())
     }
 
-    /// Stateless accounting checks. The caller enforces payer solvency
-    /// separately against the applicable state.
+    /// Stateless lane and expiry checks.
     pub fn check_accounting(
         &self,
         expected_lane: Option<LaneKey>,
         current_height: u64,
-        min_fee_per_byte: u64,
     ) -> Result<(), BundleError> {
         if let Some(lane) = expected_lane {
             if self.lane != lane {
@@ -637,12 +631,6 @@ impl Bundle {
                 height: current_height,
             });
         }
-        if self.header.pre.fee_per_byte < min_fee_per_byte {
-            return Err(BundleError::FeeBelowFloor {
-                got: self.header.pre.fee_per_byte,
-                min: min_fee_per_byte,
-            });
-        }
         check_reservation(self.gas_reservation(), self.encoded_len())
     }
 }
@@ -652,12 +640,13 @@ pub struct SendParams<'a> {
     pub variant: Variant,
     pub nonce: u64,
     pub expiry: u64,
+    /// Legacy signed field. V5 sends zero and never debits it.
     pub fee_per_byte: u64,
-    /// Full EVM transaction gas limit. Each lane reserves only its
+    /// Full gas limit (sum of member reservations for a microbatch). Each lane reserves its
     /// proportional share via [`PreHeader::bundle_gas_reservation`].
     pub gas_limit: u64,
     /// Declared PIVOT-K budget. Use zero to disable provisional payouts.
-    /// Funding and settlement are separate from bandwidth fees.
+    /// No settlement is performed by Sedna.
     pub bounty: u64,
     pub symbol_len: u16,
     pub decode_threshold: u16,
@@ -839,14 +828,14 @@ mod tests {
         let b = &mut bundles[0];
         assert_eq!(b.encode().len(), 376);
         assert_eq!(b.gas_reservation(), max);
-        b.check_accounting(Some(b.lane), 1, 1).unwrap();
+        b.check_accounting(Some(b.lane), 1).unwrap();
         for gas in [max + 1, 50_000_000] {
             let error = BundleError::ExcessiveGasReservation { gas, max };
             params.gas_limit = gas;
             assert_eq!(build_bundles(&sk, &params, &[1]).unwrap_err(), error);
             b.header.pre.gas_limit = gas;
             assert_eq!(Bundle::decode(&b.encode()).unwrap_err(), error);
-            assert_eq!(b.check_accounting(Some(b.lane), 1, 1).unwrap_err(), error);
+            assert_eq!(b.check_accounting(Some(b.lane), 1).unwrap_err(), error);
         }
     }
 
@@ -875,7 +864,7 @@ mod tests {
         for b in &bundles {
             let decoded = Bundle::decode(&b.encode()).unwrap();
             assert_eq!(decoded.gas_reservation(), 40_001);
-            b.check_accounting(Some(b.lane), 1, 1).unwrap();
+            b.check_accounting(Some(b.lane), 1).unwrap();
         }
         // Overshooting the proportional cap is still rejected.
         let max = bundles[0].encoded_len() as u64 * MAX_GAS_PER_BYTE;
@@ -963,7 +952,7 @@ mod tests {
         b.header.pre.sender = identity;
         b.tx_id = compute_tx_id(&b.header.pre, &b.header.commitment);
         assert_eq!(b.verify_crypto(), Err(BundleError::InvalidSenderKey));
-        let mut acc = crate::Accumulator::new(0);
+        let mut acc = crate::Accumulator::new();
         let outcome = acc.ingest_road(1, &[(b.lane, &b.encode())]);
         assert_eq!(outcome.dropped_invalid, 1);
         assert!(outcome.decoded.is_empty());
@@ -1001,7 +990,7 @@ mod tests {
             let parsed = Bundle::decode(&raw).unwrap();
             assert_eq!(parsed.tx_id, tx_id);
             parsed.verify_crypto().unwrap();
-            parsed.check_accounting(Some(b.lane), 50, 1).unwrap();
+            parsed.check_accounting(Some(b.lane), 50).unwrap();
         }
     }
 
@@ -1029,9 +1018,9 @@ mod tests {
         let bundle = Bundle::decode(&raw).unwrap();
         assert_eq!(bundle.lane, recipient);
         bundle.verify_crypto().unwrap();
-        bundle.check_accounting(Some(recipient), 1, 1).unwrap();
+        bundle.check_accounting(Some(recipient), 1).unwrap();
         assert_eq!(
-            bundle.check_accounting(Some(other), 1, 1),
+            bundle.check_accounting(Some(other), 1),
             Err(BundleError::WrongLane {
                 expected: other,
                 actual: recipient

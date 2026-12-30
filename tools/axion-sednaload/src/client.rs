@@ -28,8 +28,6 @@ pub struct LaneEndpoint {
 pub struct SednaPlanConfig {
     pub variant: Variant,
     pub epsilon: f64,
-    /// Fixed bid in wei per wire byte, or zero to quote at the observer gas price.
-    pub fee_per_byte: u64,
     pub gas_limit: u64,
     pub bounty: u64,
     pub expiry_window: u64,
@@ -48,7 +46,6 @@ impl Default for SednaPlanConfig {
         Self {
             variant: Variant::Rateless,
             epsilon: 1e-4,
-            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             expiry_window: 32,
@@ -72,22 +69,13 @@ pub struct RoundPlan {
     pub total_bytes: usize,
 }
 
-/// The bid, expiry and signed payload fix the deposit address. Keep these
-/// exact bundles intact while the funding transaction executes.
+/// Signed shards for one coded payload, ready for submission.
 pub struct PreparedRound {
     tx_id: [u8; 32],
     bundles: Vec<Bundle>,
-    deposit: u128,
 }
 
 impl PreparedRound {
-    pub fn deposit(&self, chain_id: u64) -> ([u8; 20], u128) {
-        (
-            axion_sedna::fee_address(chain_id, &self.tx_id),
-            self.deposit,
-        )
-    }
-
     /// Bundles in one round have the same number of disjoint rows.
     pub fn required_lanes(&self) -> usize {
         let bundle = &self.bundles[0];
@@ -110,29 +98,57 @@ pub struct RoundReport {
     pub total_wire_bytes: usize,
 }
 
-/// An in-flight fan-out. Dropping it cancels any outstanding RPC tasks.
+const PAGE_BYTES: usize = 1 << 20;
+type Reply = (Option<String>, Option<String>);
+type PageResult = (LaneKey, Vec<usize>, Result<Vec<Reply>, String>);
+
+/// Per-validator requests indexed by payload, even when rounds sample different lanes.
 #[must_use]
-pub struct PendingRound {
-    tasks: JoinSet<(LaneKey, Result<String, String>)>,
-    report: RoundReport,
+pub struct PendingBatch {
+    tasks: JoinSet<PageResult>,
+    reports: Vec<RoundReport>,
 }
 
-impl PendingRound {
-    pub async fn finish(mut self) -> Result<RoundReport, String> {
-        let report = &mut self.report;
+impl PendingBatch {
+    pub async fn finish(mut self) -> Result<(Vec<RoundReport>, usize), String> {
+        let calls = self.tasks.len();
         while let Some(joined) = self.tasks.join_next().await {
-            match joined {
-                Ok((lane, Ok(id))) if matches_hash(&id, &report.tx_id) => {
-                    report.accepted.push(lane)
+            let (lane, indices, result) =
+                joined.map_err(|e| format!("fanout task panicked: {e}"))?;
+            let result = result.and_then(|rows| {
+                if rows.len() == indices.len() {
+                    Ok(rows)
+                } else {
+                    Err("unexpected Sedna batch response length".to_string())
                 }
-                Ok((lane, Ok(_))) => report.failed.push((lane, "unexpected Sedna tx_id".into())),
-                Ok((lane, Err(err))) => report.failed.push((lane, err)),
-                Err(join_err) => return Err(format!("fanout task panicked: {join_err}")),
+            });
+            match result {
+                Err(err) => {
+                    for index in indices {
+                        self.reports[index].failed.push((lane, err.clone()));
+                    }
+                }
+                Ok(rows) => {
+                    for (index, row) in indices.into_iter().zip(rows) {
+                        let report = &mut self.reports[index];
+                        match row {
+                            (Some(id), None) if matches_hash(&id, &report.tx_id) => {
+                                report.accepted.push(lane)
+                            }
+                            (None, Some(err)) => report.failed.push((lane, err)),
+                            _ => report
+                                .failed
+                                .push((lane, "unexpected Sedna tx_id or status".into())),
+                        }
+                    }
+                }
             }
         }
-        report.accepted.sort_unstable();
-        report.failed.sort_by_key(|(lane, _)| *lane);
-        Ok(self.report)
+        for report in &mut self.reports {
+            report.accepted.sort_unstable();
+            report.failed.sort_by_key(|(lane, _)| *lane);
+        }
+        Ok((self.reports, calls))
     }
 }
 
@@ -153,6 +169,7 @@ pub struct SendOutcome {
 struct PlanKey {
     eligible: usize,
     payload_len: usize,
+    gas_limit: u64,
     byzantine: usize,
     fixed_symbol_grid: bool,
 }
@@ -184,8 +201,7 @@ impl SednaClient {
             endpoints: map,
             ratchet,
             // Changing K can change the granularity of PIVOT-K payouts.
-            // Fewer wire bytes can also raise the minimum bid per byte.
-            fixed_symbol_grid: config.bounty != 0 || config.fee_per_byte != 0,
+            fixed_symbol_grid: config.bounty != 0,
             last_plan: Mutex::new(None),
             config,
         })
@@ -208,14 +224,25 @@ impl SednaClient {
     /// Computes a certified coding plan for `payload_len` over the current
     /// eligible committee size with at most `byzantine` withholding lanes.
     pub fn plan_for_payload(&self, payload_len: usize, byzantine: usize) -> Option<RoundPlan> {
+        self.plan_for_reservation(payload_len, byzantine, self.config.gas_limit)
+    }
+
+    /// The preheader reserves the sum of all member gas limits.
+    pub fn plan_for_reservation(
+        &self,
+        payload_len: usize,
+        byzantine: usize,
+        gas_limit: u64,
+    ) -> Option<RoundPlan> {
         let n = self.ratchet.eligible().len();
         if n == 0 || byzantine >= n {
             return None;
         }
-        // Reuse only the coding dimensions. Lane sampling, quoting and
+        // Reuse only the coding dimensions. Lane sampling and
         // signing still happen separately for every prepared payload.
         let key = PlanKey {
             eligible: n,
+            gas_limit,
             payload_len,
             byzantine,
             fixed_symbol_grid: self.fixed_symbol_grid,
@@ -241,8 +268,12 @@ impl SednaClient {
                     0.0,
                     0.05,
                     payload_len,
-                    self.config.gas_limit,
-                    &[64, 128, 256, 512, 1024],
+                    gas_limit,
+                    if payload_len > 8192 && !self.fixed_symbol_grid {
+                        &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
+                    } else {
+                        &[64, 128, 256, 512, 1024]
+                    },
                 )?;
                 RoundPlan {
                     variant: Variant::Rateless,
@@ -254,13 +285,8 @@ impl SednaClient {
                 }
             }
             Variant::Mds => {
-                let p = plan_mds_with_gas(
-                    n,
-                    byzantine,
-                    self.config.epsilon,
-                    payload_len,
-                    self.config.gas_limit,
-                )?;
+                let p =
+                    plan_mds_with_gas(n, byzantine, self.config.epsilon, payload_len, gas_limit)?;
                 RoundPlan {
                     variant: Variant::Mds,
                     lanes: p.lanes,
@@ -282,10 +308,6 @@ impl SednaClient {
     /// `first_symbol_index` (1 for initial round; incremented by symbols sent
     /// on repair rounds for the same `tx_id`), and submits each bundle
     /// concurrently via its pooled `HttpClient`.
-    ///
-    /// A new quote can change the signed bid and deposit address. For manual
-    /// repairs, use a fixed bid or pass the original gas price to
-    /// [`Self::prepare_round`] and then call [`Self::submit_round`].
     #[allow(clippy::too_many_arguments)]
     pub async fn disseminate_round(
         &mut self,
@@ -297,13 +319,6 @@ impl SednaClient {
         plan: &RoundPlan,
         first_symbol_index: u32,
     ) -> Result<RoundReport, String> {
-        if first_symbol_index > 1 && self.config.fee_per_byte == 0 {
-            return Err(
-                "for repairs use prepare_round with the original gas price, then submit_round"
-                    .into(),
-            );
-        }
-        let gas_price = self.gas_price().await?;
         let prepared = self.prepare_round(
             sk,
             payload,
@@ -312,23 +327,12 @@ impl SednaClient {
             sigma,
             plan,
             first_symbol_index,
-            gas_price,
+            self.config.gas_limit,
         )?;
         self.submit_round(prepared).await
     }
 
-    async fn gas_price(&self) -> Result<u128, String> {
-        let mut last_error = "no eligible lanes".to_string();
-        for lane in self.ratchet.eligible() {
-            match gas_price_rpc(&self.endpoints[lane]).await {
-                Ok(price) => return Ok(price),
-                Err(err) => last_error = err,
-            }
-        }
-        Err(format!("eth_gasPrice failed ({last_error})"))
-    }
-
-    /// Sample, quote and sign exactly once, before transferring any funds.
+    /// Encode and sign an ordinary payload or a bounded microbatch.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_round(
         &mut self,
@@ -339,18 +343,18 @@ impl SednaClient {
         sigma: [u8; SIGMA_LEN],
         plan: &RoundPlan,
         first_symbol_index: u32,
-        gas_price: u128,
+        gas_limit: u64,
     ) -> Result<PreparedRound, String> {
         let lanes = self.ratchet.sample_lanes(plan.lanes);
         if lanes.is_empty() {
             return Err("no eligible lanes".into());
         }
-        let mut params = SendParams {
+        let params = SendParams {
             variant: plan.variant,
             nonce,
             expiry,
-            fee_per_byte: self.config.fee_per_byte,
-            gas_limit: self.config.gas_limit,
+            fee_per_byte: 0,
+            gas_limit,
             bounty: self.config.bounty,
             symbol_len: plan.symbol_len,
             decode_threshold: plan.decode_threshold,
@@ -358,92 +362,82 @@ impl SednaClient {
             lanes: &lanes,
             sigma,
         };
-        let minimum = params
-            .minimum_fee_per_byte(payload.len(), gas_price)
-            .ok_or("Sedna bid does not fit in u64")?;
-        if params.fee_per_byte == 0 {
-            params.fee_per_byte = minimum;
-        } else if params.fee_per_byte < minimum {
-            return Err(format!(
-                "Sedna bid below quoted minimum of {minimum} wei per byte"
-            ));
-        }
         let (tx_id, bundles) = build_bundles_from(sk, &params, payload, first_symbol_index)
             .map_err(|e| format!("build_bundles_from failed: {e}"))?;
 
-        let deposit = bundles
-            .iter()
-            .try_fold(0u128, |sum, b| sum.checked_add(b.fee(gas_price)?))
-            .ok_or("invalid or overflowing Sedna deposit")?;
-        Ok(PreparedRound {
-            tx_id,
-            bundles,
-            deposit,
-        })
+        Ok(PreparedRound { tx_id, bundles })
     }
 
-    /// Submit a previously funded round without sampling or signing again.
     pub async fn submit_round(&self, prepared: PreparedRound) -> Result<RoundReport, String> {
-        self.submit_where(prepared, |_| true).await
+        let (mut reports, _) = self.start_batch(vec![prepared], false)?.finish().await?;
+        Ok(reports.remove(0))
     }
 
-    /// Include skipped lanes in the failure report for the optional RPC ratchet,
-    /// but count only transmitted bundles in contacted lanes and wire bytes.
-    pub async fn submit_where(
+    /// Each request holds at most 64 wires and 1 MiB of decoded shard data.
+    pub fn start_batch(
         &self,
-        prepared: PreparedRound,
-        ready: impl Fn(&LaneKey) -> bool,
-    ) -> Result<RoundReport, String> {
-        self.start_submission(prepared, ready)?.finish().await
-    }
-
-    /// Start the lane RPCs immediately. The caller can overlap independent
-    /// funded payloads and still apply ratchet reports in submission order.
-    pub fn start_submission(
-        &self,
-        prepared: PreparedRound,
-        ready: impl Fn(&LaneKey) -> bool,
-    ) -> Result<PendingRound, String> {
-        let PreparedRound { tx_id, bundles, .. } = prepared;
-        let mut contacted = Vec::new();
-        let mut failed = Vec::new();
-        let mut total_wire_bytes = 0usize;
-        let mut tasks = JoinSet::new();
-
-        for bundle in &bundles {
-            let lane = bundle.lane;
-            if !ready(&lane) {
-                failed.push((lane, "deposit not observed on lane".into()));
-                continue;
-            }
-            contacted.push(lane);
-            let raw = bundle.encode();
-            total_wire_bytes = total_wire_bytes.saturating_add(raw.len());
-            let rpc =
-                self.endpoints.get(&lane).cloned().ok_or_else(|| {
-                    format!("missing RPC endpoint for lane {}", hex::encode(lane))
-                })?;
-            tasks.spawn(async move {
-                let hex_bundle = format!("0x{}", hex::encode(&raw));
-                let res = rpc
-                    .request::<String, _>("sedna_sendBundle", [hex_bundle])
-                    .await
-                    .map_err(|e| e.to_string());
-                (lane, res)
-            });
+        rounds: Vec<PreparedRound>,
+        batch_rpc: bool,
+    ) -> Result<PendingBatch, String> {
+        if !(1..=64).contains(&rounds.len()) || (!batch_rpc && rounds.len() != 1) {
+            return Err("invalid Sedna shard batch size".into());
         }
-
-        Ok(PendingRound {
-            tasks,
-            report: RoundReport {
+        let mut tasks = JoinSet::new();
+        let mut reports = Vec::with_capacity(rounds.len());
+        let mut lanes = BTreeMap::<LaneKey, Vec<(usize, Vec<u8>)>>::new();
+        for (index, PreparedRound { tx_id, bundles }) in rounds.into_iter().enumerate() {
+            let mut contacted = Vec::with_capacity(bundles.len());
+            let mut total_wire_bytes = 0;
+            for bundle in &bundles {
+                let wire = bundle.encode();
+                total_wire_bytes += wire.len();
+                contacted.push(bundle.lane);
+                lanes.entry(bundle.lane).or_default().push((index, wire));
+            }
+            reports.push(RoundReport {
                 tx_id,
                 issued: bundles,
                 contacted,
                 accepted: Vec::new(),
-                failed,
+                failed: Vec::new(),
                 total_wire_bytes,
-            },
-        })
+            });
+        }
+        for (lane, entries) in lanes {
+            let client = self
+                .endpoints
+                .get(&lane)
+                .ok_or("missing Sedna lane endpoint")?;
+            let mut entries = entries.into_iter().peekable();
+            while entries.peek().is_some() {
+                let mut indices = Vec::new();
+                let mut params = Vec::new();
+                let mut bytes = 0;
+                while let Some((index, wire)) =
+                    entries.next_if(|(_, w)| bytes + w.len() <= PAGE_BYTES)
+                {
+                    bytes += wire.len();
+                    indices.push(index);
+                    params.push(format!("0x{}", hex::encode(wire)));
+                }
+                if indices.is_empty() {
+                    return Err("Sedna wire exceeds RPC size limit".into());
+                }
+                let rpc = client.clone();
+                tasks.spawn(async move {
+                    let result = if batch_rpc {
+                        rpc.request::<Vec<Reply>, _>("sedna_sendBundles", [params])
+                            .await
+                    } else {
+                        rpc.request::<String, _>("sedna_sendBundle", params)
+                            .await
+                            .map(|id| vec![(Some(id), None)])
+                    };
+                    (lane, indices, result.map_err(|e| e.to_string()))
+                });
+            }
+        }
+        Ok(PendingBatch { tasks, reports })
     }
 
     /// Feeds observed redemptions into the Section 7 adaptive sender ratchet
@@ -492,8 +486,6 @@ impl SednaClient {
         let mut finalized = false;
         let mut stop_reason = None;
 
-        // A new bid would change the tx_id and strand the first deposit.
-        let gas_price = self.gas_price().await?;
         let total_attempts = 1 + self.config.max_repair_rounds;
         let mut next_j = 1u32;
         for attempt in 0..total_attempts {
@@ -518,8 +510,16 @@ impl SednaClient {
                 ));
                 break;
             }
-            let round =
-                self.prepare_round(sk, payload, nonce, expiry, sigma, plan, next_j, gas_price);
+            let round = self.prepare_round(
+                sk,
+                payload,
+                nonce,
+                expiry,
+                sigma,
+                plan,
+                next_j,
+                self.config.gas_limit,
+            );
             let result = match round {
                 Ok(prepared) => self.submit_round(prepared).await,
                 Err(err) => Err(err),
@@ -739,10 +739,6 @@ mod tests {
                 let id = req.get("id").cloned().unwrap_or(Value::from(1));
                 let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                 let reply = match method {
-                    "eth_gasPrice" if !accept => serde_json::json!({
-                        "jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "no quote"}
-                    }),
-                    "eth_gasPrice" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}),
                     "eth_getTransactionReceipt" => {
                         if hits_bg.load(Ordering::SeqCst) >= receipt_after_hits {
                             serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"transactionHash": req["params"][0], "status": "0x1"}})
@@ -786,29 +782,9 @@ mod tests {
         (format!("http://{addr}"), hits, seen_indices)
     }
 
-    #[tokio::test]
-    async fn gas_quote_falls_back_only_to_eligible_lanes() {
-        let endpoints = [false, true]
-            .into_iter()
-            .enumerate()
-            .map(|(i, accept)| LaneEndpoint {
-                lane: [i as u8; 32],
-                rpc_url: spawn_mock_rpc(accept, 0, 2).0,
-            })
-            .collect();
-        let mut client = SednaClient::new(endpoints, [1; 32], Default::default()).unwrap();
-        assert_eq!(client.gas_price().await.unwrap(), 1);
-        // Once the second lane is ineligible its quote cannot rescue the first.
-        client.ratchet = SenderRatchet::new(&[[0; 32]], [1; 32]);
-        let err = client.gas_price().await.unwrap_err();
-        assert!(err.contains("no quote"), "{err}");
-        client.ratchet = SenderRatchet::new(&[[1; 32]], [1; 32]);
-        assert_eq!(client.gas_price().await.unwrap(), 1);
-    }
-
     #[test]
-    fn compact_default_respects_fixed_bids_bounties_and_comparisons() {
-        let client = |bounty, fee_per_byte| {
+    fn compact_default_respects_bounties_and_comparisons() {
+        let client = |bounty| {
             let endpoints = (0..5)
                 .map(|i| LaneEndpoint {
                     lane: [i; 32],
@@ -818,17 +794,15 @@ mod tests {
             let config = SednaPlanConfig {
                 gas_limit: 250_000,
                 bounty,
-                fee_per_byte,
                 ..Default::default()
             };
             SednaClient::new(endpoints, [1; 32], config).unwrap()
         };
-        let auto = client(0, 0);
+        let auto = client(0);
         let plan = auto.plan_for_payload(3382, 1).unwrap();
         assert_eq!((plan.symbols_per_lane, plan.total_bytes), (1, 6028));
         let fixed = auto.with_fixed_symbol_grid().plan_for_payload(3382, 1);
-        assert_eq!(fixed, client(1000, 0).plan_for_payload(3382, 1));
-        assert_eq!(fixed, client(0, 70).plan_for_payload(3382, 1));
+        assert_eq!(fixed, client(1000).plan_for_payload(3382, 1));
         assert_eq!(fixed.unwrap().symbols_per_lane, 19);
     }
 
@@ -954,13 +928,21 @@ mod tests {
         assert_eq!(out.rounds[1].contacted.len(), 3);
         assert!(out.rounds[1].failed.is_empty());
 
-        // A manual continuation must not obtain a fresh bid for this ID.
+        // A manually prepared repair keeps the same commitment without a fee quote.
         let sigma = derive_sigma(&sk, 1, &payload);
-        let err = client
-            .disseminate_round(&sk, &payload, 1, 50, sigma, &plan, 15)
-            .await
-            .unwrap_err();
-        assert!(err.contains("original gas price"));
+        let repair = client
+            .prepare_round(
+                &sk,
+                &payload,
+                1,
+                50,
+                sigma,
+                &plan,
+                15,
+                client.config.gas_limit,
+            )
+            .unwrap();
+        assert_eq!(repair.tx_id, out.tx_id);
 
         // Every honest lane received 2 bundles with strictly disjoint symbol indices.
         for seen in [&idx0, &idx1, &idx2] {

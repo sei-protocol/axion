@@ -1,7 +1,7 @@
 //! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
 
 use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub(crate) const MAX_REPAIR_ROWS: usize = 16;
 
@@ -22,13 +22,12 @@ use rayon::prelude::*;
 
 use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
-use crate::FeeQuote;
 
 /// Per-road elimination budget in GF(256) elements, including both the
 /// coefficient matrix and symbol bytes. Each admitted solve fits in 1/8.
 pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
 
-/// One transaction payload reconstructed and commitment-verified at `height`.
+/// One signed transaction or microbatch reconstructed and commitment-verified at `height`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedPayload {
     pub tx_id: [u8; 32],
@@ -42,9 +41,8 @@ pub struct DecodedPayload {
     pub pivotal_shares: Vec<(LaneKey, u16)>,
     /// Provisional PIVOT-K allocations (`shares * (bounty / K)`) sorted by lane
     /// (arXiv:2603.17614v1 §5). The remainder `bounty % K` stays unallocated.
-    /// Empty when `bounty < K`. The sender declares the bounty and the accumulator
-    /// reserves no funds. Settlement must verify funding before crediting lanes
-    /// (`TODO(sedna-fees)`).
+    /// Empty when `bounty < K`. These are informational only. The accumulator
+    /// never reserves funds or transfers balances.
     pub pivotal_payouts: Vec<(LaneKey, u64)>,
 }
 
@@ -52,18 +50,16 @@ pub struct DecodedPayload {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoadOutcome {
     /// Payloads decoded at this height, ordered deterministically by `tx_id`.
-    /// Callers may feed these straight into SIP-6 canonical ordering (`Cut::order`).
+    /// The caller expands microbatches before normal transaction processing.
     pub decoded: Vec<DecodedPayload>,
     /// Finalized bundles that failed decoding or `Ver = 1` and were dropped.
     pub dropped_invalid: usize,
-    /// Per-deposit charges issued by the stateful pipeline in finalized order.
-    pub fees: BTreeMap<[u8; 20], u128>,
     /// Verified bundles whose new rows did not fit. No partial entry is saved.
     pub dropped_capacity: usize,
-    /// Verified finalized bundles processed (charged bandwidth fees in full spec).
+    /// Verified finalized bundle positions, including repeated copies.
     pub verified_bundles: usize,
-    /// Distinct funded bundles reusing a complete local signature check.
-    /// Telemetry only. Never persisted or included in fee decisions.
+    /// Distinct bundles reusing a complete local signature check.
+    /// Telemetry only. Never part of consensus or checkpoints.
     pub reused_checks: usize,
     /// Total serialized bytes of verified finalized bundles.
     pub verified_bytes: usize,
@@ -190,50 +186,18 @@ impl ExpiryBucket {
     }
 }
 
-// Bound parallel work for a single deposit independently of the road size.
-const VERIFY_WINDOW: usize = 16;
-
-/// Check a contiguous window only when the payer can afford every position
-/// in it, including repeats. Settle the window before deciding whether the
-/// next position fits. Failed checks release their reservation. A position
-/// that still cannot fit is skipped, since a cheaper one may follow it.
-fn verify_payer(
-    mut positions: &[(usize, &FeeQuote)],
-    mut verify_window: impl FnMut(&[(usize, &FeeQuote)]) -> u128,
-) {
-    let mut spent = 0u128;
-    while !positions.is_empty() {
-        let mut reserved = spent;
-        let mut len = 0;
-        for (_, payment) in positions.iter().take(VERIFY_WINDOW) {
-            if payment.amount > payment.balance.saturating_sub(reserved) {
-                break;
-            }
-            reserved += payment.amount;
-            len += 1;
-        }
-        if len == 0 {
-            positions = &positions[1..];
-            continue;
-        }
-        let (window, rest) = positions.split_at(len);
-        spent += verify_window(window);
-        positions = rest;
-    }
-}
-
 /// Stateless, owned inputs for one finalized road, safe to prepare while
 /// its parent is executing. Raw wire buffers can be dropped before the wait.
-/// No signature is checked and no ledger balance is read at this stage.
+/// Signature checks run once for each distinct candidate during ingestion.
 pub struct PreparedRoad {
     height: u64,
     order: Vec<(usize, usize)>,
-    candidates: Vec<Option<(Bundle, FeeQuote)>>,
+    candidates: Vec<Option<Bundle>>,
 }
 
 impl PreparedRoad {
     pub fn new(height: u64, bundles: &[(LaneKey, &[u8])]) -> Self {
-        // Preserve every finalized position for payment and scheduling, but
+        // Preserve every finalized position for metrics and scheduling, but
         // parse and verify an exact repeat only once. Include the actual lane
         // so a misplaced copy cannot borrow another lane's successful check.
         let mut distinct = Vec::new();
@@ -247,15 +211,14 @@ impl PreparedRoad {
             order.push((*index, input.1.len()));
         }
         drop(seen);
-        // Bind the ID to its header before looking up any deposit. Reject
-        // cheap failures before either Ed25519 check. No funds are reserved yet.
+        // Reject malformed IDs and lane metadata before either signature check.
         let candidates: Vec<_> = distinct
             .par_iter()
             .map(|&(lane, raw)| {
                 let b = Bundle::decode(raw).ok()?;
-                b.check_accounting(Some(lane), height, 0).ok()?;
+                b.check_accounting(Some(lane), height).ok()?;
                 b.check_id().ok()?;
-                Some((b, FeeQuote::default()))
+                Some(b)
             })
             .collect();
 
@@ -269,14 +232,6 @@ impl PreparedRoad {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
-
-    /// At the absolute price floor, could any candidate need a balance?
-    pub fn needs_ledger(&self) -> bool {
-        self.candidates
-            .iter()
-            .flatten()
-            .any(|(b, _)| b.fee(1).is_some())
-    }
 }
 
 /// Deterministic Sedna state machine held alongside chain execution state.
@@ -285,7 +240,6 @@ pub struct Accumulator {
     capacity: Capacity,
     /// Oldest road first, then round-robin by completing lane.
     deferred: BTreeSet<(Ready, [u8; 32])>,
-    min_fee_per_byte: u64,
     decode_ops_budget: u64,
     ingress: Option<Arc<bundle::IngressCache>>,
     // Append in consensus order, rewriting only new and expired pages.
@@ -300,16 +254,16 @@ pub struct Accumulator {
 
 impl Default for Accumulator {
     fn default() -> Self {
-        Self::new(0)
+        Self::new()
     }
 }
 
 impl Accumulator {
-    pub fn new(min_fee_per_byte: u64) -> Self {
-        Self::with_decode_budget(min_fee_per_byte, MAX_ROAD_DECODE_OPS)
+    pub fn new() -> Self {
+        Self::with_decode_budget(MAX_ROAD_DECODE_OPS)
     }
 
-    pub fn with_decode_budget(min_fee_per_byte: u64, decode_ops_budget: u64) -> Self {
+    pub fn with_decode_budget(decode_ops_budget: u64) -> Self {
         Self {
             entries: HashMap::new(),
             capacity: Capacity::INITIAL,
@@ -319,7 +273,6 @@ impl Accumulator {
             dirty_symbols: Vec::new(),
             deleted_slots: BTreeMap::new(),
             pages: BTreeSet::new(),
-            min_fee_per_byte,
             decode_ops_budget,
             ingress: None,
         }
@@ -357,123 +310,44 @@ impl Accumulator {
         self.ingest_road_with_gas(height, bundles, u64::MAX)
     }
 
-    // The codec and replay harnesses have no ledger.
-    fn ingest_road_with_gas(
+    /// Reserve reconstruction gas against the budget left by the ordinary cut.
+    pub fn ingest_road_with_gas(
         &mut self,
         height: u64,
         bundles: &[(LaneKey, &[u8])],
         after_plain: u64,
     ) -> RoadOutcome {
-        self.ingest_paid_road(height, bundles, after_plain, |_| {
-            Ok(Some(FeeQuote::default()))
-        })
-        .expect("infallible local fee check")
+        self.ingest_prepared_road(PreparedRoad::new(height, bundles), after_plain)
     }
 
-    /// Authorize in finalized order before touching the accumulator. A read
-    /// failure aborts the whole transition. Invalid or unpaid bundles have
-    /// no effect on gas, priority, or retained state.
-    pub fn ingest_paid_road(
-        &mut self,
-        height: u64,
-        bundles: &[(LaneKey, &[u8])],
-        gas: u64,
-        quote: impl FnMut(&Bundle) -> Result<Option<FeeQuote>, String>,
-    ) -> Result<RoadOutcome, String> {
-        self.ingest_prepared_road(PreparedRoad::new(height, bundles), gas, quote)
-    }
-
-    /// Finish a prepared road after the applied parent's balances are available.
-    pub fn ingest_prepared_road(
-        &mut self,
-        prepared: PreparedRoad,
-        mut gas: u64,
-        mut quote: impl FnMut(&Bundle) -> Result<Option<FeeQuote>, String>,
-    ) -> Result<RoadOutcome, String> {
+    /// Check each distinct lane bundle once in parallel. State changes and
+    /// reconstruction priority still follow the full finalized order.
+    pub fn ingest_prepared_road(&mut self, prepared: PreparedRoad, mut gas: u64) -> RoadOutcome {
         let PreparedRoad {
             height,
             order,
             mut candidates,
         } = prepared;
-        for item in &mut candidates {
-            let Some((bundle, payment)) = item else {
-                continue;
-            };
-            if bundle.header.pre.fee_per_byte < self.min_fee_per_byte {
-                *item = None;
-                continue;
-            }
-            match quote(bundle)? {
-                Some(q) if q.amount <= q.balance => *payment = q,
-                _ => *item = None,
+        let signatures = bundle::RoadSignatures::new(candidates.iter().flatten());
+        // Seed all shared headers before checking the other lanes. Only an
+        // exact local hit can skip both the header and lane checks.
+        let mut verified = vec![false; candidates.len()];
+        let mut outcome = RoadOutcome::default();
+        if let Some(cache) = &self.ingress {
+            for (hit, item) in verified.iter_mut().zip(&candidates) {
+                *hit = item.as_ref().is_some_and(|b| signatures.seed(b, cache));
+                outcome.reused_checks += usize::from(*hit);
             }
         }
-        // A payer's positions must stay in finalized order, including repeats.
-        // Different payers are independent. Free codec/replay inputs can also
-        // run in parallel without serializing on the default payer.
-        let mut by_payer = HashMap::<_, Vec<_>>::new();
-        for &(index, _) in &order {
-            if let Some((_, payment)) = &candidates[index] {
-                if payment.amount > 0 {
-                    by_payer
-                        .entry(payment.payer)
-                        .or_default()
-                        .push((index, payment));
-                }
-            }
-        }
-        let to_verify = candidates.iter().flatten().map(|(b, _)| b);
-        let signatures = bundle::RoadSignatures::new(to_verify);
-        // Seed all matching headers before other lanes start. A cache hit
-        // can only substitute for signature work inside the funded window.
-        let cached = self.ingress.as_ref().map(|cache| {
-            candidates
-                .iter()
-                .map(|item| {
-                    item.as_ref()
-                        .is_some_and(|(b, _)| signatures.seed(b, cache))
-                })
-                .collect::<Vec<_>>()
-        });
-        let hit = |index: usize| cached.as_ref().is_some_and(|v| v[index]);
-        let verified: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
-        let verify = |index: usize| {
-            *verified[index].get_or_init(|| {
-                candidates[index]
-                    .as_ref()
-                    .is_some_and(|(b, _)| hit(index) || signatures.verify(b))
-            })
-        };
-        candidates.par_iter().enumerate().for_each(|(index, item)| {
-            if item.as_ref().is_some_and(|(_, p)| p.amount == 0) {
-                verify(index);
-            }
-        });
-        by_payer.into_par_iter().for_each(|(_, positions)| {
-            verify_payer(&positions, |window| {
-                let charge = |&(index, payment): &(usize, &FeeQuote)| {
-                    if verify(index) {
-                        payment.amount
-                    } else {
-                        0
-                    }
-                };
-                if let [one] = window {
-                    charge(one)
-                } else {
-                    window.par_iter().map(charge).sum()
+        verified
+            .par_iter_mut()
+            .zip(&candidates)
+            .for_each(|(ok, item)| {
+                if !*ok {
+                    *ok = item.as_ref().is_some_and(|b| signatures.verify(b));
                 }
             });
-        });
         drop(signatures);
-        let mut outcome = RoadOutcome::default();
-        for (index, (item, result)) in candidates.iter_mut().zip(verified).enumerate() {
-            if result.into_inner() != Some(true) {
-                *item = None;
-            } else if hit(index) {
-                outcome.reused_checks += 1;
-            }
-        }
         self.dirty.clear();
         self.dirty_symbols.clear();
         self.deleted_slots.clear();
@@ -485,24 +359,14 @@ impl Accumulator {
         let mut finishing = BTreeMap::new();
         let mut scratch_left = bundle::MAX_BUNDLE_LEN;
         for (position, (index, raw_len)) in order.into_iter().enumerate() {
-            let Some((b, payment)) = &mut candidates[index] else {
+            if !verified[index] {
                 outcome.dropped_invalid += 1;
                 continue;
-            };
-
-            // Debit in finalized order, before deduplication or capacity
-            // checks. Invalid signatures never displace a funded inclusion.
-            if payment.amount > 0 {
-                let spent = outcome.fees.entry(payment.payer).or_default();
-                if payment.amount > payment.balance.saturating_sub(*spent) {
-                    outcome.dropped_invalid += 1;
-                    continue;
-                }
-                *spent += payment.amount;
             }
+            let b = candidates[index].as_mut().expect("verified candidate");
             outcome.verified_bundles += 1;
             outcome.verified_bytes += raw_len;
-            // Only the first paid copy contributes rows. Capacity cannot
+            // Only the first verified copy contributes rows. Capacity cannot
             // increase during ingestion, so a later copy cannot fit either.
             if b.symbols.is_empty() {
                 continue;
@@ -767,7 +631,7 @@ impl Accumulator {
             }
         }
 
-        Ok(outcome)
+        outcome
     }
 
     /// Prune even on roads without bundles, recording deletions for the next save.
@@ -832,7 +696,7 @@ mod tests {
         let (tx_id, bundles) = build_bundles(&sk, &params, &payload).unwrap();
         let raw: Vec<(LaneKey, Vec<u8>)> = bundles.iter().map(|b| (b.lane, b.encode())).collect();
 
-        let mut acc = Accumulator::new(1);
+        let mut acc = Accumulator::default();
 
         // Height 1: only 2 lanes (4 symbols < 6) + a garbage bundle.
         let r1 = acc.ingest_road(
@@ -877,7 +741,7 @@ mod tests {
                 variant: Variant::Rateless,
                 nonce,
                 expiry: 10,
-                fee_per_byte: 1,
+                fee_per_byte: 0,
                 gas_limit: 21_000,
                 bounty: 0,
                 symbol_len: 128,
@@ -898,7 +762,7 @@ mod tests {
         let refs: Vec<(LaneKey, &[u8])> = raw.iter().map(|(l, r)| (*l, r.as_slice())).collect();
 
         // Budget of 1 op allows exactly one candidate per road (always makes progress).
-        let mut acc = Accumulator::with_decode_budget(0, 1);
+        let mut acc = Accumulator::with_decode_budget(1);
         let r1 = acc.ingest_road(1, &refs);
         assert_eq!(r1.decoded.len(), 1);
         assert_eq!(r1.decoded[0].tx_id, id_a);
@@ -909,7 +773,7 @@ mod tests {
             .into_iter()
             .map(|c| (c.key, c.value.unwrap()))
             .collect();
-        let mut acc = Accumulator::restore(0, 2, |k| Ok(rows.get(k).cloned())).unwrap();
+        let mut acc = Accumulator::restore(2, |k| Ok(rows.get(k).cloned())).unwrap();
         assert!(acc.has_deferred());
 
         // Next road with zero new bundles decodes the deferred transaction.
@@ -932,7 +796,7 @@ mod tests {
             variant: Variant::Rateless,
             nonce: 7,
             expiry: 20,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 600,
             symbol_len: 64,
@@ -945,14 +809,14 @@ mod tests {
         let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
 
         // Road 1: lanes[0] (2 syms) and lanes[1] (2 syms) arrive -> 4 < K=6.
-        let mut acc = Accumulator::new(0);
+        let mut acc = Accumulator::new();
         acc.ingest_road(1, &[(lanes[0], &raw[0]), (lanes[1], &raw[1])]);
         let stored: BTreeMap<_, _> = acc
             .take_changes()
             .into_iter()
             .map(|c| (c.key, c.value.unwrap()))
             .collect();
-        let mut restored = Accumulator::restore(0, 2, |k| Ok(stored.get(k).cloned())).unwrap();
+        let mut restored = Accumulator::restore(2, |k| Ok(stored.get(k).cloned())).unwrap();
 
         // Road 2: lanes[2] (2 syms, completes K=6) and lanes[3] (2 redundant tail syms).
         let out = restored.ingest_road(2, &[(lanes[2], &raw[2]), (lanes[3], &raw[3])]);
@@ -979,7 +843,7 @@ mod tests {
             variant: Variant::Rateless,
             nonce: 9,
             expiry: 20,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 53,
             symbol_len: 64,
@@ -991,7 +855,7 @@ mod tests {
         let (_, bundles) = build_bundles(&sk, &params, &payload).unwrap();
         let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
 
-        let mut acc = Accumulator::new(0);
+        let mut acc = Accumulator::new();
         // 3 bundles x 2 symbols = 6 symbols; K=5 cuts through lane 2's bundle (2, 2, 1).
         let input = [
             (lanes[0], raw[0].as_slice()),
@@ -1012,90 +876,21 @@ mod tests {
         );
 
         // Only the first of the two scratch rows belongs to the pivotal prefix.
-        let mut capped = Accumulator::new(0);
+        let mut capped = Accumulator::new();
         capped.capacity.free_symbol_bytes = 4 * row_bytes(&bundles[0].header.pre);
         assert_eq!(capped.ingest_road(1, &input), out);
         assert_eq!(capped.take_changes(), acc.take_changes());
     }
 
     #[test]
-    fn payer_verification_scans_once_across_failures_and_skips_unfunded_work() {
-        let quote = FeeQuote {
-            payer: [1; 20],
-            amount: 10,
-            balance: 10,
-        };
-        let positions: Vec<_> = (0..2048).map(|index| (index, &quote)).collect();
-        let mut checks = 0;
-        verify_payer(&positions, |window| {
-            assert_eq!(window.len(), 1);
-            assert_eq!(window[0].0, checks);
-            checks += 1;
-            if checks == 1024 {
-                quote.amount
-            } else {
-                0
-            }
-        });
-        assert_eq!(checks, 1024);
-    }
-
-    #[test]
-    fn failed_windows_preserve_the_first_funded_position() {
-        let quote = FeeQuote {
-            payer: [1; 20],
-            amount: 1,
-            balance: VERIFY_WINDOW as u128 + 2,
-        };
-        let positions: Vec<_> = (0..4 * VERIFY_WINDOW).map(|i| (i, &quote)).collect();
-        let mut windows = Vec::new();
-        verify_payer(&positions, |window| {
-            windows.push((window[0].0, window.len()));
-            // The first window fails. Every later position is valid.
-            if window[0].0 == 0 {
-                0
-            } else {
-                window.len() as u128
-            }
-        });
-        assert_eq!(
-            windows,
-            [
-                (0, VERIFY_WINDOW),
-                (VERIFY_WINDOW, VERIFY_WINDOW),
-                (2 * VERIFY_WINDOW, 2)
-            ]
-        );
-    }
-
-    #[test]
-    fn payer_verification_counts_repeats_and_keeps_affordable_suffix() {
-        let small = FeeQuote {
-            payer: [1; 20],
-            amount: 3,
-            balance: 9,
-        };
-        let large = FeeQuote { amount: 5, ..small };
-        let mut funded = Vec::new();
-        verify_payer(
-            &[(0, &small), (0, &small), (1, &large), (2, &small)],
-            |window| {
-                funded.extend(window.iter().map(|&(index, _)| index));
-                window.iter().map(|(_, p)| p.amount).sum()
-            },
-        );
-        assert_eq!(funded, [0, 0, 2]);
-    }
-
-    #[test]
-    fn cached_checks_preserve_payment_replay_and_checkpoint() {
+    fn cached_checks_preserve_replay_and_checkpoint_without_a_deposit() {
         let sk = SigningKey::from_bytes(&[7; 32]);
         let lanes = [[1; 32], [2; 32], [3; 32]];
         let params = SendParams {
             variant: Variant::Rateless,
             nonce: 1,
             expiry: 10,
-            fee_per_byte: 500,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 10,
             symbol_len: 64,
@@ -1122,49 +917,31 @@ mod tests {
             .iter()
             .map(|&(lane, i)| (lanes[lane], wire[i].as_slice()))
             .collect();
-        for (height, balance, expected) in
-            [(1, 9, 0), (1, 10, 0), (1, 20, 1), (1, 40, 1), (11, 40, 0)]
-        {
-            let quote = |_: &Bundle| {
-                Ok(Some(FeeQuote {
-                    payer: [8; 20],
-                    amount: 10,
-                    balance,
-                }))
-            };
-            let mut cold = Accumulator::new(1);
-            let mut warm = Accumulator::new(1).with_ingress_cache(cache.clone());
-            let reference = cold
-                .ingest_paid_road(height, &input, u64::MAX, quote)
-                .unwrap();
+        for height in [1, 10, 11] {
+            let mut cold = Accumulator::default();
+            let mut warm = Accumulator::default().with_ingress_cache(cache.clone());
+            let reference = cold.ingest_road(height, &input);
             let prepared = PreparedRoad::new(height, &input);
-            assert_eq!(prepared.needs_ledger(), height <= 10);
-            let mut actual = warm
-                .ingest_prepared_road(prepared, u64::MAX, quote)
-                .unwrap();
-            assert_eq!(std::mem::take(&mut actual.reused_checks), expected);
+            let mut actual = warm.ingest_prepared_road(prepared, u64::MAX);
+            let live = usize::from(height <= params.expiry);
+            assert_eq!(std::mem::take(&mut actual.reused_checks), live);
             assert_eq!(actual, reference);
-            assert_eq!(
-                actual.verified_bundles,
-                if height > 10 {
-                    0
-                } else {
-                    (balance / 10) as usize
-                }
-            );
+            assert_eq!(actual.verified_bundles, 4 * live);
+            assert_eq!(actual.dropped_invalid, input.len() - 4 * live);
+            assert_eq!(actual.decoded.len(), live);
             assert_eq!(cold.take_changes(), warm.take_changes());
         }
     }
 
     #[test]
-    fn shared_header_keeps_lane_payment_and_reconstruction_independent() {
+    fn shared_header_keeps_lane_validation_and_reconstruction_independent() {
         let sk = SigningKey::from_bytes(&[17; 32]);
         let lanes = [[1; 32], [2; 32], [3; 32], [4; 32]];
         let params = SendParams {
             variant: Variant::Mds,
             nonce: 1,
             expiry: 20,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             symbol_len: 64,
@@ -1175,8 +952,8 @@ mod tests {
         };
         let payload = [0x11; 64];
         let (_, mut bundles) = build_bundles(&sk, &params, &payload).unwrap();
-        // The first window has one valid lane and one forged header. A bad
-        // symbol in the next window must leave the last lane able to pay.
+        // A forged header and a mutated symbol must neither borrow a valid
+        // signature check nor prevent reconstruction from the other lanes.
         bundles[1].header.header_sig[0] ^= 1;
         bundles[2].symbols[0].1[0] ^= 1;
         let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
@@ -1185,18 +962,9 @@ mod tests {
             .copied()
             .zip(raw.iter().map(Vec::as_slice))
             .collect();
-        let out = Accumulator::new(1)
-            .ingest_paid_road(1, &input, u64::MAX, |_| {
-                Ok(Some(FeeQuote {
-                    payer: [1; 20],
-                    amount: 10,
-                    balance: 20,
-                }))
-            })
-            .unwrap();
+        let out = Accumulator::default().ingest_road(1, &input);
         assert_eq!(out.verified_bundles, 2);
         assert_eq!(out.dropped_invalid, 2);
-        assert_eq!(out.fees, BTreeMap::from([([1; 20], 20)]));
         assert_eq!(out.decoded.len(), 1);
         let tx = &out.decoded[0];
         assert_eq!(tx.payload, payload);
@@ -1204,14 +972,14 @@ mod tests {
     }
 
     #[test]
-    fn deposit_verification_bounds_valid_flood_without_displacing_after_invalid_sig() {
+    fn repeated_zero_bid_bundles_cannot_multiply_gas_reservations_or_executions() {
         let sk = SigningKey::from_bytes(&[29u8; 32]);
         let lanes: [LaneKey; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
         let params = SendParams {
             variant: Variant::Mds,
             nonce: 1,
             expiry: 20,
-            fee_per_byte: 1,
+            fee_per_byte: 0,
             gas_limit: 21_000,
             bounty: 0,
             symbol_len: 64,
@@ -1223,59 +991,30 @@ mod tests {
         let (_, bundles) = build_bundles(&sk, &params, &[0x11; 64]).unwrap();
         let raw: Vec<Vec<u8>> = bundles.iter().map(|b| b.encode()).collect();
 
-        // Balance covers only 1 inclusion: later distinct bundles sharing the
-        // deposit are not included (and skipped after wave 1 exhausts balance).
-        let mut acc = Accumulator::new(1);
-        let out = acc
-            .ingest_paid_road(
-                1,
-                &[
-                    (lanes[0], &raw[0]),
-                    (lanes[1], &raw[1]),
-                    (lanes[2], &raw[2]),
-                    (lanes[3], &raw[3]),
-                ],
-                u64::MAX,
-                |_| {
-                    Ok(Some(FeeQuote {
-                        payer: [0xaa; 20],
-                        amount: 10,
-                        balance: 10,
-                    }))
-                },
-            )
-            .unwrap();
-        assert_eq!(out.verified_bundles, 1);
-        assert_eq!(out.dropped_invalid, 3);
-        assert_eq!(out.fees, BTreeMap::from([([0xaa; 20], 10)]));
-
-        // An invalid-signature bundle before a valid bundle must not displace
-        // the funded valid bundle in wave 2.
-        let mut forged = bundles[0].clone();
-        forged.bundle_sig[0] ^= 1;
-        let forged_raw = forged.encode();
-        let mut acc = Accumulator::new(1);
-        let out = acc
-            .ingest_paid_road(
-                1,
-                &[
-                    (lanes[0], &forged_raw),
-                    (lanes[1], &raw[1]),
-                    (lanes[2], &raw[2]),
-                ],
-                u64::MAX,
-                |_| {
-                    Ok(Some(FeeQuote {
-                        payer: [0xbb; 20],
-                        amount: 10,
-                        balance: 10,
-                    }))
-                },
-            )
-            .unwrap();
-        assert_eq!(out.verified_bundles, 1);
-        assert_eq!(out.dropped_invalid, 2);
-        assert_eq!(out.fees, BTreeMap::from([([0xbb; 20], 10)]));
-        assert_eq!(acc.pending_count(), 1);
+        // Verify two distinct lane bundles among many repeats, but charge
+        // only one reconstruction to this road's gas budget.
+        let cache = Arc::new(bundle::IngressCache::default());
+        cache.remember(bundles[0].verify_for_admission().unwrap());
+        cache.remember(bundles[1].verify_for_admission().unwrap());
+        let mut input = vec![(lanes[0], raw[0].as_slice()); 2048];
+        input.push((lanes[1], &raw[1]));
+        let mut acc = Accumulator::default().with_ingress_cache(cache);
+        let out = acc.ingest_road_with_gas(1, &input, params.gas_limit);
+        assert_eq!(out.verified_bundles, input.len());
+        assert_eq!(out.verified_bytes, raw[0].len() * 2048 + raw[1].len());
+        assert_eq!(out.reused_checks, 2);
+        assert_eq!(out.dropped_invalid, 0);
+        assert_eq!(out.dropped_capacity, 0);
+        assert_eq!(out.decoded.len(), 1);
+        assert_eq!(
+            out.decoded[0].pivotal_shares,
+            [(lanes[0], 1), (lanes[1], 1)]
+        );
+        assert!(!acc.has_deferred());
+        acc.take_changes();
+        let replay = acc.ingest_road(2, &input);
+        assert_eq!(replay.verified_bundles, input.len());
+        assert!(replay.decoded.is_empty());
+        assert!(acc.take_changes().is_empty());
     }
 }

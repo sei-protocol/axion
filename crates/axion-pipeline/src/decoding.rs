@@ -508,11 +508,9 @@ pub fn restore_sedna(
 ) -> std::result::Result<axion_sedna::Accumulator, String> {
     network.check_sedna_state(state, next)?;
     if !network.sedna_active(next.saturating_sub(1)) {
-        return Ok(axion_sedna::Accumulator::new(axion_sedna::MIN_FEE_PER_BYTE));
+        return Ok(axion_sedna::Accumulator::new());
     }
-    axion_sedna::Accumulator::restore(axion_sedna::MIN_FEE_PER_BYTE, next, |key| {
-        read_sedna_row(state, key)
-    })
+    axion_sedna::Accumulator::restore(next, |key| read_sedna_row(state, key))
 }
 
 #[cfg(feature = "sedna")]
@@ -533,7 +531,7 @@ pub(super) fn read_sedna_row(
     .transpose()
 }
 
-/// Read fees from an applied parent without holding a chain lock over
+/// Read ordinary gas scheduling inputs from an applied parent without holding a chain lock over
 /// signature verification, EVM decoding or elimination.
 #[cfg(feature = "sedna")]
 pub trait SednaLedger {
@@ -564,7 +562,7 @@ impl SednaLedger for Rpc<Chain> {
     ) -> std::result::Result<T, String> {
         let chain = self.chain();
         if chain.next != height {
-            return Err("Sedna fee ledger is not the applied parent".into());
+            return Err("Sedna gas ledger is not the applied parent".into());
         }
         read(&chain.state)
     }
@@ -581,11 +579,28 @@ pub fn decode_sedna(
     ledger: &impl SednaLedger,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> std::result::Result<Decoded, String> {
-    use axion_state_layout::flat::Write;
     if !network.sedna_active(block.height) {
         return Ok(axion_giga::block::decode_with(network, block, known));
     }
     let (plain, outcome) = resolve_sedna_road(network, block, lanes, acc, ledger, known)?;
+    Ok(attach_sedna(
+        network, plain, lanes, acc, outcome, known, false,
+    ))
+}
+
+/// Keep one ID, commitment and set of pivotal shares per coded payload.
+/// Only the EVM suffix expands, in payload ID order then member wire order.
+#[cfg(feature = "sedna")]
+fn attach_sedna(
+    network: &Network,
+    plain: Decoded,
+    lanes: &mut Vec<(LaneId, usize)>,
+    acc: &mut axion_sedna::Accumulator,
+    mut outcome: axion_sedna::RoadOutcome,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+    live: bool,
+) -> Decoded {
+    use axion_state_layout::flat::Write;
     let changes = acc
         .take_changes()
         .into_iter()
@@ -594,16 +609,38 @@ pub fn decode_sedna(
             value: row.value,
         })
         .collect();
-    Ok(plain.with_sedna(
-        network,
-        known,
-        changes,
-        outcome
-            .decoded
-            .into_iter()
-            .map(|tx| (tx.payload, tx.gas_limit)),
-        outcome.fees,
-    ))
+    let mut members = Vec::with_capacity(outcome.decoded.len());
+    let limit = network.epochs.as_ref().map_or(network.gas_limit, |e| {
+        network
+            .gas_limit
+            .min(e.params.max_gas_wanted)
+            .min(e.params.max_gas)
+    });
+    if !outcome.decoded.is_empty() {
+        // resolve_sedna_road records the number of reconstructed envelopes.
+        // Replace that count with the exact number of raw EVM positions.
+        lanes.pop();
+        for tx in &mut outcome.decoded {
+            match axion_sedna::decode_microbatch(&tx.payload, tx.gas_limit) {
+                Ok(None) if tx.gas_limit <= limit => {
+                    members.push((std::mem::take(&mut tx.payload), tx.gas_limit));
+                }
+                Ok(Some(items)) if items.iter().all(|(_, gas)| *gas <= limit) => {
+                    members.extend(items.into_iter().map(|(raw, gas)| (raw.to_vec(), gas)));
+                }
+                // A failed frame is already closed and cannot be reinterpreted
+                // as one transaction, or release a valid prefix.
+                _ => outcome.dropped_invalid += 1,
+            }
+        }
+        if !members.is_empty() {
+            lanes.push((LaneId::default(), members.len()));
+        }
+    }
+    if live {
+        METRICS.record_sedna(&outcome);
+    }
+    plain.with_sedna(network, known, changes, members.into_iter())
 }
 
 /// Chapter 07 section 7.9.1 budgets the ordinary cut before SIP-5 authorization.
@@ -739,21 +776,17 @@ fn split_sedna_block(
         }
     }
     // Parse, deduplicate and bind IDs on the recovery pool while the
-    // previous road is applying. Keep every position when any can pay.
+    // previous road is applying. Preserve the finalized lane order.
     let refs: Vec<_> = bundles
         .iter()
         .map(|(lane, raw)| (*lane, raw.as_slice()))
         .collect();
-    let mut prepared = axion_sedna::PreparedRoad::new(block.height, &refs);
-    if !prepared.is_empty() && !prepared.needs_ledger() {
-        invalid += bundles.len();
-        prepared = axion_sedna::PreparedRoad::new(block.height, &[]);
-    }
+    let prepared = axion_sedna::PreparedRoad::new(block.height, &refs);
     (block, prepared, invalid)
 }
 
-/// New bundles need balances. Deferred work needs the parent's fee and
-/// nonces only when plain transactions compete for gas.
+/// Only the ordinary prefix needs parent nonces and the scheduled gas price.
+/// A pure shard road can reconstruct while its predecessor is applying.
 #[cfg(feature = "sedna")]
 async fn sedna_parent_ready(
     applied: &mut tokio::sync::watch::Receiver<u64>,
@@ -762,7 +795,7 @@ async fn sedna_parent_ready(
     plain: usize,
     deferred: bool,
 ) -> bool {
-    if !has_bundles && (plain == 0 || !deferred) {
+    if plain == 0 || (!has_bundles && !deferred) {
         return true;
     }
     let started = Instant::now();
@@ -790,8 +823,7 @@ fn finish_sedna_road(
         };
         return Ok((plain, outcome));
     }
-    let mut balances = std::collections::HashMap::new();
-    let (base_fee, pq_active) = if bundles.is_empty() && plain.txs().is_empty() {
+    let (base_fee, pq_active) = if plain.txs().is_empty() {
         (U256::ZERO, false)
     } else {
         ledger.read_parent(height, |state| {
@@ -804,30 +836,7 @@ fn finish_sedna_road(
         })?
     };
     let after_plain = remaining_gas(&plain, network.gas_limit, base_fee, ledger, pq_active)?;
-    let base_fee = base_fee.saturating_to::<u128>();
-    // Quote each candidate against the same starting balance. The accumulator
-    // charges only after signature verification, in finalized lane order.
-    let mut outcome = acc.ingest_prepared_road(bundles, after_plain, |bundle| {
-        use std::collections::hash_map::Entry;
-        let Some(fee) = bundle.fee(base_fee) else {
-            return Ok(None);
-        };
-        let payer = axion_sedna::fee_address(network.evm.chain_id, &bundle.tx_id);
-        let balance = match balances.entry(payer) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(ledger.read_parent(height, |state| {
-                state
-                    .balance(&payer)
-                    .map(|b| b.saturating_to::<u128>())
-                    .map_err(|e| e.to_string())
-            })?),
-        };
-        Ok(Some(axion_sedna::FeeQuote {
-            payer,
-            amount: fee,
-            balance: *balance,
-        }))
-    })?;
+    let mut outcome = acc.ingest_prepared_road(bundles, after_plain);
     outcome.dropped_invalid += invalid;
     if !outcome.decoded.is_empty() {
         lanes.push((LaneId::default(), outcome.decoded.len()));
@@ -847,26 +856,9 @@ fn finish_sedna_decode(
     ledger: &impl SednaLedger,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> std::result::Result<Decoded, String> {
-    use axion_state_layout::flat::Write;
     let (plain, outcome) = finish_sedna_road(network, plain, lanes, bundles, invalid, acc, ledger)?;
-    METRICS.record_sedna(&outcome);
-    let changes = acc
-        .take_changes()
-        .into_iter()
-        .map(|row| Write {
-            key: row.key,
-            value: row.value,
-        })
-        .collect();
-    Ok(plain.with_sedna(
-        network,
-        known,
-        changes,
-        outcome
-            .decoded
-            .into_iter()
-            .map(|tx| (tx.payload, tx.gas_limit)),
-        outcome.fees,
+    Ok(attach_sedna(
+        network, plain, lanes, acc, outcome, known, true,
     ))
 }
 
@@ -932,5 +924,6 @@ async fn empty_deferred_road_can_run_ahead_of_the_applied_parent() {
     assert!(sedna_parent_ready(&mut applied, 2, false, 0, true).await);
     assert!(sedna_parent_ready(&mut applied, 2, false, 1, false).await);
     assert!(!sedna_parent_ready(&mut applied, 2, false, 1, true).await);
-    assert!(!sedna_parent_ready(&mut applied, 2, true, 0, false).await);
+    assert!(sedna_parent_ready(&mut applied, 2, true, 0, false).await);
+    assert!(!sedna_parent_ready(&mut applied, 2, true, 1, false).await);
 }

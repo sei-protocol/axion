@@ -1,0 +1,71 @@
+{
+  "description": "Sedna V5 execution-only charging and microbatch framing.",
+  "source": "Axion vectors derived from chapters 03 and 07 at sei-protocol/specs@5e4ccab. Framing uses opaque member bytes, with big-endian u64 gas and u32 lengths. The signed MDS bundle uses a test seed of 32 bytes of 0x11 and sigma of 32 bytes of 0x22.",
+  "sip": "Giga",
+  "genesis": {
+    "name": "genesis-hash-sedna",
+    "source": "Chapter 03 genesis-hash-sedna input with only the activation prefix changed to sedna-height-v5.",
+    "v3": {
+      "genesis_hash": "78bee92fc3969ae15981924dbcfa943fb9ddc6fb55ed7fc92dc2902aa6301cde"
+    },
+    "v4": {
+      "genesis_hash": "bb1c55407d130071baa5a47ebb0b1cdab587ce337650b60b7846a2125ff1d153"
+    },
+    "v5": {
+      "genesis_hash": "96d6a5c9e7837337b6c917ae74199bf12698a4b608a91ee10b99a2037abcf37f"
+    }
+  },
+  "cases": [
+    {
+      "computes": "activation_marker",
+      "input": {
+        "sedna_height": 1
+      },
+      "name": "activation marker at road 1",
+      "output": "7365646e612d6865696768742d76350000000000000001"
+    },
+    {
+      "computes": "sedna_lattice",
+      "input": {
+        "height": 1,
+        "writes": [
+          {
+            "logical_key": "61637469766174696f6e",
+            "value": "7365646e612d6865696768742d76350000000000000001"
+          }
+        ]
+      },
+      "name": "sedna activation row lattice checksum with versioned value header",
+      "output": "6f963604d339b3007c054bc1d6b40d5dd1b99650897529a61aaf7d2951e1ec4f"
+    },
+    {
+      "computes": "microbatch",
+      "input": {
+        "members": [
+          {
+            "raw": "02c180",
+            "gas": 21000
+          },
+          {
+            "raw": "f8028080",
+            "gas": 22000
+          }
+        ],
+        "reservation": 43000,
+        "lane": "0101010101010101010101010101010101010101010101010101010101010101",
+        "bundle": "7ef150ced706e79013db9b327693ab0220e69c2f13bf64e24f331b9a41d3327049010101010101010101010101010101010101010101010101010101010101010101d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370000000000000001000000000000000a00000000000000000000002500800001000000000000a7f80000000000000000e9669627d735abf70efddbaddb7a71459d766cab834958810daa5dd17b6170ebe16b9888f676ea4ec172a224873598f0eb976cbed81d198b5658ce79e7ee0e051e1037579f6ec4222050667376cd6bbd16315cd37777f00a2511472a754c3001997d095e3bf87856fb96a290902bc1d88bd2eadb1811455b70c781d4a5ed84d4ff9fdd8fcc72a8ee2f40a72b86af0a40973192dbaa914d6eb64a8e6a89dd400b00010000000122222222222222222222222222222222222222222222222222222222222222227d53444e010200000000000052080000000302c18000000000000055f000000004f80280800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "a zero-bid signed bundle reconstructs both members in order",
+      "output": "7d53444e010200000000000052080000000302c18000000000000055f000000004f8028080"
+    },
+    {
+      "computes": "microbatch_valid",
+      "input": {
+        "raw": "7d53444e010200000000000052080000000302c18000000000000055f000000004f8028080",
+        "reservation": 42999
+      },
+      "name": "an insufficient reservation rejects the entire frame",
+      "output": false
+    }
+  ]
+}

@@ -229,49 +229,86 @@ impl axion_rpc::Chain for Chain {
 
     #[cfg(feature = "sedna")]
     fn submit_sedna(rpc: &axion_rpc::Rpc<Self>, raw: Vec<u8>) -> Result<[u8; 32], String> {
-        let bundle =
-            axion_sedna::Bundle::decode(&raw).map_err(|e| format!("invalid bundle: {e}"))?;
-        let pre = bundle.header.pre;
-        let bundle_gas = bundle.gas_reservation();
+        Self::submit_sedna_batch(rpc, vec![Ok(raw)])
+            .pop()
+            .expect("one bundle")
+    }
+
+    #[cfg(feature = "sedna")]
+    fn submit_sedna_batch(
+        rpc: &axion_rpc::Rpc<Self>,
+        wires: Vec<Result<Vec<u8>, String>>,
+    ) -> Vec<Result<[u8; 32], String>> {
+        // Decode without a chain or lane guard. A bad item never changes the
+        // correspondence between replies and the caller's transaction IDs.
+        let decoded: Vec<_> = wires
+            .into_iter()
+            .map(|wire| {
+                let raw = wire?;
+                let bundle = axion_sedna::Bundle::decode(&raw)
+                    .map_err(|e| format!("invalid bundle: {e}"))?;
+                Ok((raw, bundle))
+            })
+            .collect();
+
+        let mut replies = Vec::with_capacity(decoded.len());
+        let mut pending = Vec::new();
         {
             let chain = rpc.chain();
-            let validator = chain.sedna_candidate(&bundle)?;
-            if validator
-                .check_sedna(&raw, chain.next, pre.expiry, bundle_gas)
-                .map_err(|e| format!("mempool refused bundle: {e:?}"))?
-            {
-                return Ok(bundle.tx_id);
+            let mut lane = chain.sedna_lane();
+            for (index, item) in decoded.into_iter().enumerate() {
+                let result = item.and_then(|(raw, bundle)| {
+                    let lane = lane.as_mut().map_err(|e| e.clone())?;
+                    chain.sedna_candidate(&bundle, lane.key)?;
+                    let pre = bundle.header.pre;
+                    let known = lane
+                        .check(&raw, chain.next, pre.expiry, bundle.gas_reservation())
+                        .map_err(sedna_refusal)?;
+                    let id = bundle.tx_id;
+                    if !known {
+                        pending.push((index, raw, bundle));
+                    }
+                    Ok(id)
+                });
+                replies.push(result);
             }
-            chain.sedna_fee(&bundle)?;
         }
-        let verified = bundle
-            .verify_for_admission()
-            .map_err(|e| format!("invalid bundle signature: {e}"))?;
+        if pending.is_empty() {
+            return replies;
+        }
 
-        // A road may have executed while checking the signature. Recheck
-        // lane, expiry and price under the guard held through insertion.
-        let chain = rpc.chain();
-        let validator = chain.sedna_candidate(&bundle)?;
-        let fee = chain.sedna_fee(&bundle)?;
-        let payer = axion_sedna::fee_address(chain.network.evm.chain_id, &bundle.tx_id);
-        let balance = chain
-            .state
-            .balance(&payer)
-            .map_err(|e| e.to_string())?
-            .saturating_to::<u128>();
-        if balance < fee {
-            return Err("insufficient Sedna deposit".into());
-        }
-        let payment = axion_validator::mempool::SednaPayment {
-            payer,
-            fee,
-            balance,
+        // Signature work can finish out of order. Queue mutations cannot:
+        // the first verified wires in request order take the free slots.
+        let checks = verify_sedna(&pending);
+        let mut accepted = Vec::with_capacity(pending.len());
+        let cache = {
+            let chain = rpc.chain();
+            let mut lane = chain.sedna_lane();
+            for ((index, raw, bundle), check) in pending.into_iter().zip(checks) {
+                replies[index] = check
+                    .map_err(|e| format!("invalid bundle signature: {e}"))
+                    .and_then(|verified| {
+                        // Membership, expiry, lane limits and capacity may
+                        // have changed while verification ran.
+                        let lane = lane.as_mut().map_err(|e| e.clone())?;
+                        chain.sedna_candidate(&bundle, lane.key)?;
+                        lane.submit(
+                            raw,
+                            chain.next,
+                            bundle.header.pre.expiry,
+                            bundle.gas_reservation(),
+                        )
+                        .map_err(sedna_refusal)?;
+                        accepted.push(verified);
+                        Ok(bundle.tx_id)
+                    });
+            }
+            Arc::clone(&chain.sedna_ingress)
         };
-        validator
-            .submit_sedna(raw, chain.next, pre.expiry, bundle_gas, payment)
-            .map_err(|e| format!("mempool refused bundle: {e:?}"))?;
-        chain.sedna_ingress.remember(verified);
-        Ok(bundle.tx_id)
+        for verified in accepted {
+            cache.remember(verified);
+        }
+        replies
     }
 
     #[cfg(feature = "bud-proofs")]
@@ -343,38 +380,68 @@ fn load_bud_block(
     })
 }
 
+#[cfg(feature = "sedna")]
+fn sedna_refusal(e: axion_validator::mempool::Refused) -> String {
+    format!("mempool refused bundle: {e:?}")
+}
+
+/// One bounded verifier pool across all RPC requests. Keep admission work
+/// off the pools that recover and execute finalised roads. A single wire
+/// runs inline on its existing blocking RPC worker.
+#[cfg(feature = "sedna")]
+fn verify_sedna(
+    pending: &[(usize, Vec<u8>, axion_sedna::Bundle)],
+) -> Vec<Result<axion_sedna::VerifiedBundle, axion_sedna::BundleError>> {
+    use rayon::prelude::*;
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    if pending.len() > 1 {
+        let pool = POOL.get_or_init(|| {
+            let threads = axion_rpc::max_simulations().min(4);
+            if threads <= 1 {
+                return None;
+            }
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("sedna-verify-{i}"))
+                .start_handler(|_| crate::priority::bulk())
+                .build()
+                .ok()
+        });
+        if let Some(pool) = pool {
+            return pool.install(|| {
+                pending
+                    .par_iter()
+                    .map(|(_, _, b)| b.verify_for_admission())
+                    .collect()
+            });
+        }
+    }
+    pending
+        .iter()
+        .map(|(_, _, b)| b.verify_for_admission())
+        .collect()
+}
+
 impl Chain {
     #[cfg(feature = "sedna")]
-    fn sedna_candidate(
-        &self,
-        bundle: &axion_sedna::Bundle,
-    ) -> Result<&axion_validator::node::Node, String> {
+    fn sedna_lane(&self) -> Result<axion_validator::node::SednaLane<'_>, String> {
         if !self.network.sedna_active(self.next) {
             return Err("Sedna is inactive on this road".into());
         }
-        let Some(validator) = &self.validator else {
-            return Err("not a committee member".into());
-        };
-        let pre = bundle.header.pre;
-        if pre.gas_limit > axion_rpc::Chain::max_tx_gas(self) {
-            return Err("Sedna gas reservation exceeds transaction limit".into());
-        }
-        let lane = validator.sedna_lane_id();
-        bundle
-            .check_accounting(Some(lane), self.next, axion_sedna::MIN_FEE_PER_BYTE)
-            .map_err(|e| format!("bundle rejected: {e}"))?;
-        Ok(validator)
+        let validator = self.validator.as_ref().ok_or("not a committee member")?;
+        validator.sedna_lane().map_err(sedna_refusal)
     }
 
     #[cfg(feature = "sedna")]
-    fn sedna_fee(&self, bundle: &axion_sedna::Bundle) -> Result<u128, String> {
-        // Published during RPC setup, state replacement and each applied
-        // road under the chain write lock. Read again after verification.
-        // On a failed cursor read the maximum fee refuses every wire bid.
-        let base_fee = self.published.base_fee().saturating_to::<u128>();
+    fn sedna_candidate(&self, bundle: &axion_sedna::Bundle, lane: [u8; 32]) -> Result<(), String> {
+        // The signed envelope reserves the total gas of its members. Each
+        // lane still enforces the proportional share in both mempool passes.
+        if bundle.header.pre.gas_limit > self.network.gas_limit {
+            return Err("Sedna gas reservation exceeds road limit".into());
+        }
         bundle
-            .fee(base_fee)
-            .ok_or_else(|| "Sedna bid is below the resource fee floor".into())
+            .check_accounting(Some(lane), self.next)
+            .map_err(|e| format!("bundle rejected: {e}"))
     }
 
     /// A road up to the head still waiting to be recorded.

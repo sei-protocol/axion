@@ -652,14 +652,14 @@ impl Metrics {
             (
                 "sedna_reused_checks_total",
                 "counter",
-                "Distinct funded bundles reusing both checks from local RPC admission.",
+                "Distinct bundles reusing both checks from local RPC admission.",
                 self.sedna_reused_checks.load(Relaxed) as f64,
             ),
             #[cfg(feature = "sedna")]
             (
                 "sedna_dropped_invalid_total",
                 "counter",
-                "Invalid or unfunded Sedna bundles dropped during road decoding.",
+                "Invalid Sedna bundles or microbatch frames dropped during road decoding.",
                 self.sedna_dropped_invalid.load(Relaxed) as f64,
             ),
             #[cfg(feature = "sedna")]
@@ -673,7 +673,7 @@ impl Metrics {
             (
                 "sedna_decoded_payloads_total",
                 "counter",
-                "Sedna payloads reconstructed and commitment-checked before EVM authorization.",
+                "Reconstructed Sedna payloads before EVM authorization, one per coded group.",
                 self.sedna_decoded_payloads.load(Relaxed) as f64,
             ),
             (

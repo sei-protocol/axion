@@ -83,7 +83,7 @@ fn compare_naive_mds_rateless() {
                         variant: Variant::Mds,
                         nonce,
                         expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
-                        fee_per_byte: 1,
+                        fee_per_byte: 0,
                         gas_limit: 21_000,
                         bounty: 0,
                         symbol_len: mds.share_bytes as u16,
@@ -104,7 +104,7 @@ fn compare_naive_mds_rateless() {
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
                 // Measure the full batch independent of per-road scheduling.
-                let mut acc = Accumulator::with_decode_budget(0, u64::MAX);
+                let mut acc = Accumulator::with_decode_budget(u64::MAX);
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();
@@ -140,7 +140,7 @@ fn compare_naive_mds_rateless() {
                         variant: Variant::Rateless,
                         nonce,
                         expiry: 100 + nonce, // Keep the codec benchmark below each expiry quota.
-                        fee_per_byte: 1,
+                        fee_per_byte: 0,
                         gas_limit: 21_000,
                         bounty: 0,
                         symbol_len: rtl.symbol_len as u16,
@@ -161,7 +161,7 @@ fn compare_naive_mds_rateless() {
                     .map(|(l, r)| (*l, r.as_slice()))
                     .collect();
                 // Measure the full batch independent of per-road scheduling.
-                let mut acc = Accumulator::with_decode_budget(0, u64::MAX);
+                let mut acc = Accumulator::with_decode_budget(u64::MAX);
                 let t_dec = Instant::now();
                 let out = acc.ingest_road(1, &refs);
                 let dec_tps = out.decoded.len() as f64 / t_dec.elapsed().as_secs_f64();
@@ -202,7 +202,7 @@ fn bench_poa_verify_cost() {
         variant: Variant::Rateless,
         nonce: 1,
         expiry: 100,
-        fee_per_byte: 1,
+        fee_per_byte: 0,
         gas_limit: 21_000,
         bounty: 0,
         symbol_len: 128,
@@ -245,13 +245,11 @@ fn bench_poa_verify_cost() {
 }
 
 /// Isolate accumulator work on one road. The payloads have the sizes of
-/// unbatched PQ transfers. No RPC, funding transactions or EVM execution.
+/// unbatched PQ transfers. No RPC or EVM execution.
 #[test]
 #[ignore = "five-lane rateless A/B; run in release mode"]
 fn compare_five_lane_plans() {
-    use axion_sedna::{
-        fee_address, plan_rateless_compact, plan_rateless_with_gas, FeeQuote, SenderRatchet,
-    };
+    use axion_sedna::{plan_rateless_compact, plan_rateless_with_gas, SenderRatchet};
 
     const COUNT: usize = 300;
     let sk = SigningKey::from_bytes(&[7; 32]);
@@ -280,7 +278,7 @@ fn compare_five_lane_plans() {
                         variant: Variant::Rateless,
                         nonce,
                         expiry: if shared { 100 } else { 100 + nonce },
-                        fee_per_byte: 1_000,
+                        fee_per_byte: 0,
                         gas_limit: gas,
                         bounty: 0,
                         symbol_len: plan.symbol_len as u16,
@@ -300,17 +298,9 @@ fn compare_five_lane_plans() {
                 let mut samples = Vec::new();
                 let mut counts = None;
                 for _ in 0..7 {
-                    let mut acc = Accumulator::new(1);
+                    let mut acc = Accumulator::default();
                     let start = Instant::now();
-                    let mut out = acc
-                        .ingest_paid_road(1, &refs, u64::MAX, |b| {
-                            Ok(Some(FeeQuote {
-                                payer: fee_address(1328, &b.tx_id),
-                                amount: b.fee(1).unwrap(),
-                                balance: u128::MAX,
-                            }))
-                        })
-                        .unwrap();
+                    let mut out = acc.ingest_road(1, &refs);
                     // The largest grid plan can exhaust the per-road work
                     // budget even without capacity drops. Time the deferred
                     // solves too, and report how many finished on road one.

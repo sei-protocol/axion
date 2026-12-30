@@ -325,7 +325,7 @@ pub fn plan_rateless_with_gas(
 /// inclusion. This preserves both probabilities and reduces the number of
 /// rows competing for space at the same expiry.
 ///
-/// Choose the plan before quoting fees or signing. For a fixed set of allowed
+/// Choose the plan before signing. For a fixed set of allowed
 /// widths or a particular PIVOT-K payout granularity use [`plan_rateless_with_gas`].
 #[allow(clippy::too_many_arguments)]
 pub fn plan_rateless_compact(
@@ -426,7 +426,7 @@ mod tests {
                     .filter(|&i| i != missing)
                     .map(|i| (params.lanes[i], raw[i].as_slice()))
                     .collect();
-                let mut acc = crate::Accumulator::new(1);
+                let mut acc = crate::Accumulator::new();
                 assert!(acc.ingest_road(1, &input[..2]).decoded.is_empty());
                 let out = acc.ingest_road(2, &input[2..]);
                 assert_eq!(out.decoded.len(), 1);
@@ -502,7 +502,7 @@ mod tests {
             assert_eq!(bundles.len(), count);
             for b in bundles {
                 assert_eq!(b.encode().len() * count, bytes);
-                b.check_accounting(Some(b.lane), 1, 1).unwrap();
+                b.check_accounting(Some(b.lane), 1).unwrap();
             }
         }
     }
@@ -530,7 +530,7 @@ mod tests {
             build_bundles(&SigningKey::from_bytes(&[4; 32]), &params, &payload).unwrap();
         let raw = bundles[1].encode();
         assert_eq!(plan.total_bytes, raw.len() * plan.lanes);
-        let outcome = crate::Accumulator::new(0).ingest_road(1, &[(bundles[1].lane, &raw)]);
+        let outcome = crate::Accumulator::new().ingest_road(1, &[(bundles[1].lane, &raw)]);
         assert_eq!(outcome.decoded.len(), 1);
         assert_eq!(outcome.decoded[0].payload, payload);
     }
@@ -694,7 +694,7 @@ mod tests {
             build_bundles(&SigningKey::from_bytes(&[3; 32]), &params, &[0xaa; 64]).unwrap();
         assert_eq!(bundles.len(), plan.lanes);
         for b in bundles {
-            b.check_accounting(Some(b.lane), 1, 1).unwrap();
+            b.check_accounting(Some(b.lane), 1).unwrap();
         }
     }
 }

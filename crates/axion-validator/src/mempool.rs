@@ -289,25 +289,15 @@ struct Finalised {
     after: u64,
 }
 
-/// The verified payer and maximum debit, with the applied balance at admission.
-#[cfg(feature = "sedna")]
-pub struct SednaPayment {
-    pub payer: [u8; 20],
-    pub fee: u128,
-    pub balance: u128,
-}
-
 #[cfg(feature = "sedna")]
 struct Bundle {
     raw: Arc<Vec<u8>>,
     expiry: u64,
     gas: u64,
-    payer: [u8; 20],
-    fee: u128,
 }
 
-/// Hold the same fee reservation and queue quota from admission through
-/// execution. Finality alone does not make the updated balance visible.
+/// Count exact retries only once, including while a finalised bundle
+/// waits for execution. The ordinary transaction pays gas after decoding.
 #[cfg(feature = "sedna")]
 struct SednaPending {
     capacity: usize,
@@ -315,7 +305,6 @@ struct SednaPending {
     // Share each allocation with its queue entry. Different repairs may
     // carry the same transaction ID, so compare the full bytes.
     raws: HashSet<Arc<Vec<u8>>>,
-    owed: HashMap<[u8; 20], u128>,
     finalised: VecDeque<(u64, Bundle)>,
 }
 
@@ -324,39 +313,16 @@ impl SednaPending {
     const MAX_BUNDLES: usize = 1_024;
     const MAX_BYTES: usize = 8 << 20;
 
-    fn reserve(&mut self, raw: Vec<u8>, payment: &SednaPayment) -> Result<Arc<Vec<u8>>, Refused> {
-        if payment.fee == 0 {
-            return Err(Refused::Funds { want: U256::ONE });
-        }
-        let owed = self.owed.get(&payment.payer).copied().unwrap_or(0);
-        let want = owed
-            .checked_add(payment.fee)
-            .ok_or_else(|| Refused::Funds {
-                want: U256::from(owed) + U256::from(payment.fee),
-            })?;
-        if want > payment.balance {
-            return Err(Refused::Funds {
-                want: U256::from(want),
-            });
-        }
-        self.owed.insert(payment.payer, want);
+    fn reserve(&mut self, raw: Vec<u8>) -> Arc<Vec<u8>> {
         let raw = Arc::new(raw);
         self.raws.insert(Arc::clone(&raw));
         self.bytes += raw.capacity();
-        Ok(raw)
+        raw
     }
 
     fn remove(&mut self, bundle: &Bundle) {
         self.raws.remove(&bundle.raw);
         self.bytes -= bundle.raw.capacity();
-        let owed = self
-            .owed
-            .get_mut(&bundle.payer)
-            .expect("pending bundle payer");
-        *owed -= bundle.fee;
-        if *owed == 0 {
-            self.owed.remove(&bundle.payer);
-        }
     }
 
     fn live(&mut self, bundle: &Bundle, next: u64) -> bool {
@@ -463,7 +429,6 @@ impl Mempool {
                 capacity: capacity.min(SednaPending::MAX_BUNDLES),
                 bytes: 0,
                 raws: HashSet::new(),
-                owed: HashMap::new(),
                 finalised: VecDeque::new(),
             },
             #[cfg(feature = "sedna")]
@@ -518,19 +483,12 @@ impl Mempool {
         next: u64,
         expiry: u64,
         gas: u64,
-        payment: SednaPayment,
     ) -> Result<(), Refused> {
         if self.check_sedna(&raw, next, expiry, gas)? {
             return Ok(());
         }
-        let raw = self.sedna_pending.reserve(raw, &payment)?;
-        self.sedna_queue.push_back(Bundle {
-            raw,
-            expiry,
-            gas,
-            payer: payment.payer,
-            fee: payment.fee,
-        });
+        let raw = self.sedna_pending.reserve(raw);
+        self.sedna_queue.push_back(Bundle { raw, expiry, gas });
         self.ids += 1;
         Ok(())
     }
@@ -1442,29 +1400,6 @@ mod tests {
     }
 
     #[cfg(feature = "sedna")]
-    impl Mempool {
-        fn insert_test_bundle(
-            &mut self,
-            raw: Vec<u8>,
-            next: u64,
-            expiry: u64,
-            gas: u64,
-        ) -> Result<(), Refused> {
-            self.insert_sedna(
-                raw,
-                next,
-                expiry,
-                gas,
-                SednaPayment {
-                    payer: [0; 20],
-                    fee: 1,
-                    balance: u128::MAX,
-                },
-            )
-        }
-    }
-
-    #[cfg(feature = "sedna")]
     mod sedna {
         use super::*;
 
@@ -1482,90 +1417,42 @@ mod tests {
             let first = vec![1];
             let second = vec![2];
             assert_eq!(pool.check_sedna(&first, 1, 5, 1), Ok(false));
-            pool.insert_test_bundle(second.clone(), 1, 5, 1).unwrap();
+            pool.insert_sedna(second.clone(), 1, 5, 1).unwrap();
             assert_eq!(pool.check_sedna(&second, 1, 5, 1), Ok(true));
             assert_eq!(pool.check_sedna(&first, 1, 5, 1), Err(Refused::Full));
-            assert_eq!(pool.insert_test_bundle(first, 1, 5, 1), Err(Refused::Full));
+            assert_eq!(pool.insert_sedna(first, 1, 5, 1), Err(Refused::Full));
         }
 
         #[test]
-        fn fees_remain_reserved_until_the_applied_balance_is_visible() {
-            let mut pool = Mempool::new(limits(1), 8);
-            let submit = |pool: &mut Mempool, id, next, fee| {
-                pool.insert_sedna(
-                    vec![id],
-                    next,
-                    9,
-                    1,
-                    SednaPayment {
-                        payer: [1; 20],
-                        fee,
-                        balance: 10,
-                    },
-                )
-            };
-            submit(&mut pool, 1, 1, 6).unwrap();
-            submit(&mut pool, 2, 1, 4).unwrap();
-            let check = |pool: &mut Mempool| {
-                submit(pool, 1, 1, 6).unwrap();
-                assert_eq!(pool.sedna_pending.owed[&[1; 20]], 10);
-                assert_eq!(
-                    submit(pool, 3, 1, 1),
-                    Err(Refused::Funds {
-                        want: U256::from(11)
-                    })
-                );
-            };
-            check(&mut pool);
-            pool.seal(SystemTime::UNIX_EPOCH);
-            check(&mut pool);
-            pool.unseal();
-            check(&mut pool);
+        fn finalised_bundles_release_quota_once_after_skipped_heights() {
+            let mut pool = Mempool::new(limits(1), 2);
+            pool.insert_sedna(vec![1], 1, 9, 1).unwrap();
+            pool.insert_sedna(vec![2], 1, 9, 1).unwrap();
             pool.seal(SystemTime::UNIX_EPOCH);
             pool.finalise(2);
-            check(&mut pool);
             pool.executed(1, |_| unreachable!());
-            assert_eq!(
-                submit(&mut pool, 3, 2, 1),
-                Err(Refused::Funds {
-                    want: U256::from(11)
-                })
-            );
-            // Execution may skip heights. Release the finalised reservation
-            // exactly once, keeping the bundle still in the queue charged.
+            assert_eq!(pool.insert_sedna(vec![3], 2, 9, 1), Err(Refused::Full));
             pool.executed(3, |_| unreachable!());
             pool.executed(3, |_| unreachable!());
-            assert_eq!(pool.sedna_pending.owed[&[1; 20]], 4);
-            submit(&mut pool, 3, 4, 6).unwrap();
+            assert_eq!(pool.sedna_pending.bytes, 1);
+            pool.insert_sedna(vec![3], 4, 9, 1).unwrap();
             pool.executed(9, |_| unreachable!());
-            assert!(pool.sedna_pending.owed.is_empty());
+            assert!(pool.sedna_pending.raws.is_empty());
+            assert_eq!(pool.sedna_pending.bytes, 0);
         }
 
         #[test]
-        fn fee_overflow_and_expired_sealed_entries_leave_no_reservations() {
+        fn expired_sealed_entries_release_quota() {
             let mut pool = Mempool::new(limits(1), 4);
-            let payment = |payer, fee| SednaPayment {
-                payer: [payer; 20],
-                fee,
-                balance: u128::MAX,
-            };
-            pool.insert_sedna(vec![1], 1, 2, 1, payment(1, u128::MAX))
-                .unwrap();
-            assert_eq!(
-                pool.insert_sedna(vec![2], 1, 2, 1, payment(1, 1)),
-                Err(Refused::Funds {
-                    want: U256::from(u128::MAX) + U256::ONE
-                })
-            );
-            pool.insert_sedna(vec![2], 1, 5, 1, payment(2, 1)).unwrap();
+            pool.insert_sedna(vec![1], 1, 2, 1).unwrap();
+            pool.insert_sedna(vec![2], 1, 5, 1).unwrap();
             pool.seal(SystemTime::UNIX_EPOCH);
             pool.executed(2, |_| unreachable!());
-            assert!(!pool.sedna_pending.owed.contains_key(&[1; 20]));
+            assert_eq!(pool.sedna_pending.bytes, 1);
             pool.unseal();
             assert_eq!(pool.len(), 1);
             pool.seal(SystemTime::UNIX_EPOCH);
-            pool.finalise(6); // Too late to charge.
-            assert!(pool.sedna_pending.owed.is_empty());
+            pool.finalise(6);
             assert!(pool.sedna_pending.raws.is_empty());
             assert_eq!(pool.sedna_pending.bytes, 0);
         }
@@ -1586,7 +1473,7 @@ mod tests {
                 for id in 0..800u16 {
                     let mut raw = vec![0; 1_478];
                     raw[..2].copy_from_slice(&id.to_be_bytes());
-                    pool.insert_test_bundle(raw, 1, 5, 62_500).unwrap();
+                    pool.insert_sedna(raw, 1, 5, 62_500).unwrap();
                 }
                 assert_eq!(pool.plan().bundles, 200);
                 let block = pool.seal_ready(false, 1).unwrap();
@@ -1606,7 +1493,7 @@ mod tests {
             let mut pool = Mempool::new(limits(8), 8);
             pool.insert(from(1, 0), 0, U256::ZERO).unwrap();
             for id in 1..=3 {
-                pool.insert_test_bundle(vec![id], 1, 5, 1).unwrap();
+                pool.insert_sedna(vec![id], 1, 5, 1).unwrap();
             }
             assert!(pool.is_full());
             let block = pool.seal_ready(false, 1).unwrap();
@@ -1622,7 +1509,7 @@ mod tests {
                 pool.insert(from(1, 0), 0, U256::ZERO).unwrap();
                 pool.insert_batch(batch(2, 0, 8), 0, U256::ZERO).unwrap();
                 for id in 1..=8 {
-                    pool.insert_test_bundle(vec![id], 1, 5, 1).unwrap();
+                    pool.insert_sedna(vec![id], 1, 5, 1).unwrap();
                 }
                 let block = pool.seal_ready(false, 1).unwrap();
                 assert_eq!(block.txs, [vec![0], vec![1], vec![2]]);
@@ -1636,7 +1523,7 @@ mod tests {
             let mut pool = Mempool::new(limits(32), 32);
             pool.insert(tx(1, 1), 0, U256::ZERO).unwrap();
             for id in 1..=16 {
-                pool.insert_test_bundle(vec![id; MAX_TXS_BYTES / 16], 1, 5, 1)
+                pool.insert_sedna(vec![id; MAX_TXS_BYTES / 16], 1, 5, 1)
                     .unwrap();
             }
             let block = pool.seal_ready(false, 1).unwrap();
@@ -1660,11 +1547,11 @@ mod tests {
                     32,
                 );
                 assert_eq!(
-                    pool.insert_test_bundle(vec![255], 1, 2, 12_500_001),
+                    pool.insert_sedna(vec![255], 1, 2, 12_500_001),
                     Err(Refused::TooLarge)
                 );
                 for id in 1..=8 {
-                    pool.insert_test_bundle(vec![id], 1, 2, 6_250_000).unwrap();
+                    pool.insert_sedna(vec![id], 1, 2, 6_250_000).unwrap();
                 }
                 for _ in 0..4 {
                     pool.insert(tx(1, 37_500_000), 0, U256::ZERO).unwrap();
@@ -1681,16 +1568,13 @@ mod tests {
         #[test]
         fn exact_retries_take_one_slot_until_execution() {
             let mut pool = Mempool::new(limits(1), 1);
-            let submit = |pool: &mut Mempool| pool.insert_test_bundle(vec![1], 1, 5, 10).unwrap();
+            let submit = |pool: &mut Mempool| pool.insert_sedna(vec![1], 1, 5, 10).unwrap();
             submit(&mut pool);
             submit(&mut pool); // Already full.
             assert_eq!((pool.len(), pool.admitted()), (1, 1));
             assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1]]);
             submit(&mut pool);
-            assert_eq!(
-                pool.insert_test_bundle(vec![2], 1, 5, 10),
-                Err(Refused::Full)
-            );
+            assert_eq!(pool.insert_sedna(vec![2], 1, 5, 10), Err(Refused::Full));
             assert!(pool.is_empty());
             pool.unseal();
             submit(&mut pool);
@@ -1700,7 +1584,7 @@ mod tests {
             submit(&mut pool);
             assert_eq!((pool.len(), pool.admitted()), (0, 1));
             pool.executed(1, |_| unreachable!());
-            pool.insert_test_bundle(vec![1], 2, 5, 10).unwrap();
+            pool.insert_sedna(vec![1], 2, 5, 10).unwrap();
             assert_eq!((pool.len(), pool.admitted()), (1, 2));
         }
 
@@ -1710,10 +1594,10 @@ mod tests {
             let mut other = Mempool::new(limits(2), 2);
             let mut repair = vec![7; 32];
             repair.push(1);
-            pool.insert_test_bundle(repair.clone(), 1, 5, 10).unwrap();
-            other.insert_test_bundle(repair.clone(), 1, 5, 10).unwrap();
+            pool.insert_sedna(repair.clone(), 1, 5, 10).unwrap();
+            other.insert_sedna(repair.clone(), 1, 5, 10).unwrap();
             repair[32] = 2;
-            pool.insert_test_bundle(repair, 1, 5, 10).unwrap();
+            pool.insert_sedna(repair, 1, 5, 10).unwrap();
             assert_eq!((pool.len(), other.len()), (2, 1));
         }
 
@@ -1721,12 +1605,9 @@ mod tests {
         fn a_full_bundle_queue_leaves_every_ordinary_slot_available() {
             let mut pool = Mempool::new(limits(3), 3);
             for id in 1..=3 {
-                pool.insert_test_bundle(vec![id], 0, 5, 1).unwrap();
+                pool.insert_sedna(vec![id], 0, 5, 1).unwrap();
             }
-            assert_eq!(
-                pool.insert_test_bundle(vec![4], 0, 5, 1),
-                Err(Refused::Full)
-            );
+            assert_eq!(pool.insert_sedna(vec![4], 0, 5, 1), Err(Refused::Full));
             pool.insert(from(1, 0), 0, U256::ZERO).unwrap();
             pool.insert_batch(batch(1, 1, 2), 0, U256::ZERO).unwrap();
             assert_eq!(pool.insert(from(1, 3), 0, U256::ZERO), Err(Refused::Full));
@@ -1749,11 +1630,11 @@ mod tests {
             pool.insert(from(1, 0), 0, U256::ZERO).unwrap();
             pool.seal(SystemTime::UNIX_EPOCH);
             pool.insert(from(1, 1), 0, U256::ZERO).unwrap();
-            pool.insert_test_bundle(vec![1], 0, 5, 1).unwrap();
+            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
             pool.finalise(1);
             pool.executed(1, |_| 0);
             assert_eq!(pool.queue.len(), 2);
-            pool.insert_test_bundle(vec![2], 2, 5, 1).unwrap();
+            pool.insert_sedna(vec![2], 2, 5, 1).unwrap();
             assert_eq!(pool.len(), 4);
             assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![0], vec![0]]);
         }
@@ -1762,32 +1643,26 @@ mod tests {
         fn bundle_count_and_buffer_limits_cover_sealed_entries() {
             let mut pool = Mempool::new(limits(1), SednaPending::MAX_BUNDLES + 1);
             for id in 0..SednaPending::MAX_BUNDLES {
-                pool.insert_test_bundle(id.to_be_bytes().to_vec(), 0, 5, 1)
+                pool.insert_sedna(id.to_be_bytes().to_vec(), 0, 5, 1)
                     .unwrap();
             }
             pool.seal(SystemTime::UNIX_EPOCH);
-            assert_eq!(
-                pool.insert_test_bundle(vec![1], 0, 5, 1),
-                Err(Refused::Full)
-            );
+            assert_eq!(pool.insert_sedna(vec![1], 0, 5, 1), Err(Refused::Full));
             pool.unseal();
             assert_eq!(pool.len(), SednaPending::MAX_BUNDLES);
 
             let mut pool = Mempool::new(limits(1), 2);
             let mut raw = Vec::with_capacity(SednaPending::MAX_BYTES);
             raw.push(1);
-            pool.insert_test_bundle(raw, 0, 5, 1).unwrap();
+            pool.insert_sedna(raw, 0, 5, 1).unwrap();
             pool.seal(SystemTime::UNIX_EPOCH);
-            pool.insert_test_bundle(vec![1], 0, 5, 1).unwrap();
-            assert_eq!(
-                pool.insert_test_bundle(vec![2], 0, 5, 1),
-                Err(Refused::Full)
-            );
+            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
+            assert_eq!(pool.insert_sedna(vec![2], 0, 5, 1), Err(Refused::Full));
             pool.finalise(1);
             assert_eq!(pool.sedna_pending.bytes, SednaPending::MAX_BYTES);
             pool.executed(1, |_| unreachable!());
             assert_eq!(pool.sedna_pending.bytes, 0);
-            pool.insert_test_bundle(vec![2], 2, 5, 1).unwrap();
+            pool.insert_sedna(vec![2], 2, 5, 1).unwrap();
         }
 
         #[test]
@@ -1800,7 +1675,7 @@ mod tests {
                 }
                 pool.insert_batch(txs, 0, U256::ZERO).unwrap();
                 for id in [10 + 2 * i, 11 + 2 * i] {
-                    pool.insert_test_bundle(vec![id as u8], 0, 5, 1).unwrap();
+                    pool.insert_sedna(vec![id as u8], 0, 5, 1).unwrap();
                 }
             }
             for ids in [
@@ -1824,12 +1699,9 @@ mod tests {
         #[test]
         fn expiry_is_inclusive_and_unseal_restores_only_live_unfinalised_bundles() {
             let mut pool = Mempool::new(limits(1), 4);
-            assert_eq!(
-                pool.insert_test_bundle(vec![0], 5, 4, 1),
-                Err(Refused::Expired)
-            );
+            assert_eq!(pool.insert_sedna(vec![0], 5, 4, 1), Err(Refused::Expired));
             for (id, expiry) in [(1, 5), (2, 7), (3, 5), (4, 5)] {
-                pool.insert_test_bundle(vec![id], 5, expiry, 1).unwrap();
+                pool.insert_sedna(vec![id], 5, expiry, 1).unwrap();
             }
             for id in 1..=3 {
                 assert_eq!(pool.seal_ready(false, 3).unwrap().txs, [vec![id]]);
@@ -1837,11 +1709,8 @@ mod tests {
             pool.finalise(5);
             pool.executed(5, |_| unreachable!());
             assert!(pool.is_empty());
-            assert_eq!(
-                pool.insert_test_bundle(vec![5], 5, 8, 1),
-                Err(Refused::Stale)
-            );
-            pool.insert_test_bundle(vec![5], 6, 6, 1).unwrap();
+            assert_eq!(pool.insert_sedna(vec![5], 5, 8, 1), Err(Refused::Stale));
+            pool.insert_sedna(vec![5], 6, 6, 1).unwrap();
             pool.unseal();
             assert_eq!((pool.len(), pool.admitted()), (2, 5));
             assert_eq!(pool.sedna_pending.raws.len(), 2);
@@ -1853,9 +1722,9 @@ mod tests {
         #[test]
         fn admission_prunes_expired_bundles_behind_a_live_head() {
             let mut pool = Mempool::new(limits(2), 2);
-            pool.insert_test_bundle(vec![1], 1, 4, 1).unwrap();
-            pool.insert_test_bundle(vec![2], 1, 1, 1).unwrap();
-            pool.insert_test_bundle(vec![3], 2, 2, 1).unwrap();
+            pool.insert_sedna(vec![1], 1, 4, 1).unwrap();
+            pool.insert_sedna(vec![2], 1, 1, 1).unwrap();
+            pool.insert_sedna(vec![3], 2, 2, 1).unwrap();
             assert_eq!(pool.sedna_pending.raws.len(), 2);
             assert_eq!(pool.sedna_pending.bytes, 2);
             assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![1], vec![3]]);
@@ -1873,7 +1742,7 @@ mod tests {
                     5,
                 );
                 assert_eq!(
-                    pool.insert_test_bundle(vec![1], 0, 9, 60_001),
+                    pool.insert_sedna(vec![1], 0, 9, 60_001),
                     Err(Refused::TooLarge)
                 );
                 let ordinary = Tx {
@@ -1882,8 +1751,8 @@ mod tests {
                 };
                 pool.insert(ordinary, 0, U256::ZERO).unwrap();
                 pool.insert_batch(batch(1, 0, 2), 0, U256::ZERO).unwrap();
-                pool.insert_test_bundle(vec![1], 0, 9, 15_000).unwrap();
-                pool.insert_test_bundle(vec![2], 0, 9, 2_000).unwrap();
+                pool.insert_sedna(vec![1], 0, 9, 15_000).unwrap();
+                pool.insert_sedna(vec![2], 0, 9, 2_000).unwrap();
                 let first = pool.seal_ready(false, 2).unwrap();
                 assert_eq!(first.txs, [vec![0], vec![1]]);
                 assert_eq!(first.total_gas_wanted, Some(36_000));
@@ -1898,29 +1767,25 @@ mod tests {
         #[test]
         fn bundles_obey_byte_count_and_overflow_limits() {
             let mut pool = Mempool::new(limits(0), 2);
-            assert_eq!(
-                pool.insert_test_bundle(vec![1], 0, 1, 1),
-                Err(Refused::TooLarge)
-            );
+            assert_eq!(pool.insert_sedna(vec![1], 0, 1, 1), Err(Refused::TooLarge));
             let mut pool = Mempool::new(limits(3), 3);
             assert_eq!(
-                pool.insert_test_bundle(vec![0; MAX_TXS_BYTES + 1], 0, 1, 1),
+                pool.insert_sedna(vec![0; MAX_TXS_BYTES + 1], 0, 1, 1),
                 Err(Refused::TooLarge)
             );
             pool.insert(tx(MAX_TXS_BYTES, 1), 0, U256::ZERO).unwrap();
-            pool.insert_test_bundle(vec![1], 0, 1, 1).unwrap();
+            pool.insert_sedna(vec![1], 0, 1, 1).unwrap();
             assert_eq!(pool.plan().txs, 1);
             assert_eq!(pool.plan().bundles, 0);
 
             let mut pool = Mempool::new(limits(3), 5);
             pool.insert(tx(1, 1), 0, U256::ZERO).unwrap();
             assert_eq!(
-                pool.insert_test_bundle(vec![1], 0, 1, u64::MAX),
+                pool.insert_sedna(vec![1], 0, 1, u64::MAX),
                 Err(Refused::TooLarge)
             );
             for i in 0..5 {
-                pool.insert_test_bundle(vec![i], 0, 1, u64::MAX / 4)
-                    .unwrap();
+                pool.insert_sedna(vec![i], 0, 1, u64::MAX / 4).unwrap();
             }
             for (elapsed, gas) in [(false, 1 + 2 * (u64::MAX / 4)), (true, 3 * (u64::MAX / 4))] {
                 let block = pool.seal_ready(elapsed, 2).unwrap();
@@ -1989,7 +1854,7 @@ mod tests {
             let mut pool = roomy();
             pool.capacity = 2;
             pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
-            pool.insert_test_bundle(vec![1], 0, 5, 1).unwrap();
+            pool.insert_sedna(vec![1], 0, 5, 1).unwrap();
             assert_eq!(
                 pool.insert_batch(priced(1, 0, 3, 11), 0, U256::MAX),
                 Err(Refused::Full)
@@ -2921,8 +2786,8 @@ mod tests {
         let mut pool = Mempool::new(limits, 8);
         let b1 = vec![0x7e, 1, 2, 3];
         let b2 = vec![0x7e, 4, 5, 6];
-        pool.insert_test_bundle(b1.clone(), 1, 10, 21_000).unwrap();
-        pool.insert_test_bundle(b2.clone(), 1, 10, 21_000).unwrap();
+        pool.insert_sedna(b1.clone(), 1, 10, 21_000).unwrap();
+        pool.insert_sedna(b2.clone(), 1, 10, 21_000).unwrap();
         let sealed = pool.seal(SystemTime::UNIX_EPOCH);
         assert_eq!(sealed.txs, vec![b1.clone(), b2.clone()]);
 

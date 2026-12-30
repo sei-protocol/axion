@@ -1,6 +1,5 @@
 //! End-to-end integration test for Sedna road decoding + SIP-6 ordering.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use alloy_consensus::{SignableTransaction, TxEip1559};
@@ -13,12 +12,11 @@ use axion_giga::block::{commit, plan, Block, Network, Tip};
 use axion_p2p::autobahn::{LaneId, PublicKey};
 use axion_pipeline::decoding::{decode_sedna, resolve_sedna_road, restore_sedna};
 use axion_sedna::bundle::{build_bundles, SendParams, BUNDLE_TYPE_BYTE, MAX_GAS_PER_BYTE};
-use axion_sedna::{fee_address, Accumulator, Bundle, LaneKey, Variant, MIN_FEE_PER_BYTE};
+use axion_sedna::{encode_microbatch, Accumulator, Bundle, LaneKey, Variant};
 use axion_state_layout::{balance_key, flat::Write};
 use ed25519_dalek::SigningKey;
 use k256::ecdsa::SigningKey as SecpSigningKey;
 
-const FEE_PER_BYTE: u64 = 1_000_000_000_000_000;
 const FUNDING: u128 = 100_000_000_000_000_000_000;
 
 fn active_network(gas_limit: u64) -> Network {
@@ -74,17 +72,8 @@ fn lane_id_for(key: LaneKey) -> LaneId {
     }
 }
 
-fn payer(network: &Network, raw: &[u8]) -> [u8; 20] {
-    fee_address(network.evm.chain_id, &Bundle::decode(raw).unwrap().tx_id)
-}
-
-// Fund the bundle escrow and the actual senders used by these fixtures.
-fn funded<'a>(network: &Network, raw: impl IntoIterator<Item = &'a Vec<u8>>) -> FlatState {
-    let mut accounts: BTreeSet<_> = raw
-        .into_iter()
-        .filter_map(|bytes| Bundle::decode(bytes).ok())
-        .map(|b| fee_address(network.evm.chain_id, &b.tx_id))
-        .collect();
+// The only balances are those of the four ordinary EVM senders.
+fn funded_senders(network: &Network) -> FlatState {
     let samples: Vec<_> = (1..=4)
         .map(|key| {
             let signer = SecpSigningKey::from_slice(&[key; 32]).unwrap();
@@ -93,11 +82,11 @@ fn funded<'a>(network: &Network, raw: impl IntoIterator<Item = &'a Vec<u8>>) -> 
         .collect();
     let senders = decode_block(&samples, &network.evm);
     assert!(senders.dropped.is_empty());
-    accounts.extend(senders.txs.iter().map(|tx| tx.sender));
-    let writes: Vec<_> = accounts
+    let writes: Vec<_> = senders
+        .txs
         .into_iter()
-        .map(|account| Write {
-            key: balance_key(&account).to_vec(),
+        .map(|tx| Write {
+            key: balance_key(&tx.sender).to_vec(),
             value: Some(U256::from(FUNDING).to_be_bytes::<32>().to_vec()),
         })
         .collect();
@@ -113,7 +102,7 @@ fn resolve_fixture(
     lanes: &mut Vec<(LaneId, usize)>,
 ) -> axion_sedna::RoadOutcome {
     let network = active_network(30_000_000);
-    let state = funded(&network, &block.txs);
+    let state = funded_senders(&network);
     let (mut plain, outcome) =
         resolve_sedna_road(&network, block.clone(), lanes, acc, &state, &|_| None).unwrap();
     block.txs = plain.take_txs();
@@ -142,7 +131,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
         variant: Variant::Rateless,
         nonce: 1,
         expiry: 50,
-        fee_per_byte: FEE_PER_BYTE,
+        fee_per_byte: 0,
         gas_limit: 21_000,
         bounty: 0,
         symbol_len: 64,
@@ -160,7 +149,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
     };
     let (_, bundles_high) = build_bundles(&sedna_sk, &params_high, &raw_high).unwrap();
 
-    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut acc = Accumulator::new();
 
     // Road 10: 1 bundle of each Sedna tx (below K) + 1 plain EVM tx + 1 corrupt Sedna bundle.
     let corrupt = vec![BUNDLE_TYPE_BYTE, 0xff, 0x00, 0x01];
@@ -212,7 +201,7 @@ fn sedna_bundles_decode_across_roads_and_enter_sip6_order() {
 
     // Simulating a restart/reconnect between Road 10 and Road 11: a fresh
     // accumulator that replays Road 10 before Road 11 produces identical txs.
-    let mut resumed = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut resumed = Accumulator::new();
     resolve_fixture(&mut resumed, &mut road1_clone, &mut lane_map1_clone);
     let resumed_out2 = resolve_fixture(&mut resumed, &mut road2_clone, &mut lane_map2_clone);
     assert_eq!(resumed_out2.decoded.len(), 2);
@@ -274,21 +263,17 @@ fn fixture(network: &Network, gas_limit: u64) -> Vec<Vec<u8>> {
 }
 
 fn fixture_for(network: &Network, gas_limit: u64, key: u8) -> Vec<Vec<u8>> {
-    priced_fixture(network, gas_limit, key, FEE_PER_BYTE)
-}
-
-fn priced_fixture(network: &Network, gas_limit: u64, key: u8, fee_per_byte: u64) -> Vec<Vec<u8>> {
     let signer = SecpSigningKey::from_slice(&[key; 32]).unwrap();
     let tx = sign_eip1559(&signer, network.evm.chain_id, 0, 10_000_000_000);
-    sharded_fixture(&tx, gas_limit, fee_per_byte)
+    sharded_fixture(&tx, gas_limit)
 }
 
-fn sharded_fixture(tx: &[u8], gas_limit: u64, fee_per_byte: u64) -> Vec<Vec<u8>> {
+fn sharded_fixture(tx: &[u8], gas_limit: u64) -> Vec<Vec<u8>> {
     let params = SendParams {
         variant: Variant::Rateless,
         nonce: 1,
         expiry: 4,
-        fee_per_byte,
+        fee_per_byte: 0,
         gas_limit,
         bounty: 0,
         symbol_len: 64,
@@ -308,7 +293,7 @@ fn sharded_fixture(tx: &[u8], gas_limit: u64, fee_per_byte: u64) -> Vec<Vec<u8>>
 #[test]
 fn only_accepted_plain_transactions_reduce_deferred_headroom() {
     let network = active_network(6 * 21_000);
-    let mut acc = Accumulator::with_decode_budget(MIN_FEE_PER_BYTE, 1);
+    let mut acc = Accumulator::with_decode_budget(1);
     let mut bundles = fixture_for(&network, 21_000, 1);
     bundles.extend(fixture_for(&network, 21_000, 2));
     let mut lanes = (1..=3)
@@ -318,7 +303,7 @@ fn only_accepted_plain_transactions_reduce_deferred_headroom() {
         .collect();
     let duplicate = bundles[0].clone();
     let repairs = fixture_for(&network, 50_000, 4);
-    let mut state = funded(&network, bundles.iter().chain(&repairs));
+    let mut state = funded_senders(&network);
     let first = decode_sedna(
         &network,
         road(1, bundles),
@@ -337,7 +322,7 @@ fn only_accepted_plain_transactions_reduce_deferred_headroom() {
     let signer = SecpSigningKey::from_slice(&[3; 32]).unwrap();
     let transfer = |nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 1_000_000_000);
     // Only an accepted ordinary transaction can consume the final 21k.
-    // The partial bundle advertises 50k and is fully funded.
+    // The partial bundle advertises 50k but has no completed payload.
     for (last, deferred) in [
         (transfer(5), true),
         (repairs[0].clone(), false),
@@ -438,10 +423,10 @@ fn fresh_completion_waits_when_plain_transactions_fill_the_road() {
     let network = active_network(21_000);
     let signer = SecpSigningKey::from_slice(&[3; 32]).unwrap();
     let plain = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
-    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut acc = Accumulator::new();
     let mut raw = vec![plain.clone()];
     raw.extend(fixture(&network, 21_000));
-    let state = funded(&network, &raw);
+    let state = funded_senders(&network);
     let mut lanes = vec![
         (lane_id_for(lane_key(1)), 2),
         (lane_id_for(lane_key(2)), 1),
@@ -472,17 +457,16 @@ fn fresh_completion_waits_when_plain_transactions_fill_the_road() {
 }
 
 #[test]
-fn sharded_completion_waits_for_full_gas_and_charges_each_bundle_once() {
+fn sharded_completion_waits_for_full_gas_and_charges_only_on_execution() {
     let network = active_network(84_000);
     let cid = network.evm.chain_id;
     let sender = SecpSigningKey::from_slice(&[1; 32]).unwrap();
     let gas = 63_000;
     let tx = sign_eip1559_with_gas(&sender, cid, 0, 10_000_000_000, gas);
-    let mut bundles = sharded_fixture(&tx, gas, FEE_PER_BYTE);
-    let mut state = funded(&network, &bundles);
+    let mut bundles = sharded_fixture(&tx, gas);
+    let mut state = funded_senders(&network);
     let last = bundles.pop().unwrap();
-    let payer = payer(&network, &last);
-    let charge = u128::from(FEE_PER_BYTE) * last.len() as u128;
+    let account = decode_block(std::slice::from_ref(&tx), &network.evm).txs[0].sender;
     assert!(gas > MAX_GAS_PER_BYTE * last.len() as u64);
     assert_eq!(Bundle::decode(&last).unwrap().gas_reservation(), 21_000);
 
@@ -492,13 +476,14 @@ fn sharded_completion_waits_for_full_gas_and_charges_each_bundle_once() {
     // Road 2 has 21,000 gas left for the final share. After a restart,
     // road 3 has exactly 63,000 left for the reconstructed transaction.
     let finish = vec![plain(0), plain(1), plain(2), last];
-    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut acc = Accumulator::new();
     let mut tip = Tip::default();
-    for (height, raw, mut lanes, receipts, paid) in [
-        (1, bundles, vec![(lane(1), 1), (lane(2), 1)], 0, 2u128),
-        (2, finish, vec![(lane(3), 4)], 3, 3),
-        (3, vec![plain(3)], vec![(lane(3), 1)], 2, 3),
-        (4, vec![], vec![], 0, 3),
+    let mut balance = U256::from(FUNDING);
+    for (height, raw, mut lanes, receipts) in [
+        (1, bundles, vec![(lane(1), 1), (lane(2), 1)], 0),
+        (2, finish, vec![(lane(3), 4)], 3),
+        (3, vec![plain(3)], vec![(lane(3), 1)], 2),
+        (4, vec![], vec![], 0),
     ] {
         let decoded = decode_sedna(
             &network,
@@ -516,11 +501,121 @@ fn sharded_completion_waits_for_full_gas_and_charges_each_bundle_once() {
         let next = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
         let executed = commit(&mut state, &network, &tip, next).unwrap();
         assert_eq!(executed.output.receipts.len(), receipts);
-        let balance = U256::from(FUNDING - paid * charge);
-        assert_eq!(state.balance(&payer).unwrap(), balance);
+        if height == 3 {
+            let receipt = executed
+                .output
+                .receipts
+                .iter()
+                .find(|r| r.sender == account)
+                .unwrap();
+            assert!(receipt.status);
+            balance -= U256::ONE + U256::from(receipt.gas_used) * receipt.effective_gas_price;
+        }
+        assert_eq!(state.balance(&account).unwrap(), balance);
         tip = executed.tip;
         acc = restore_sedna(&network, &state, height + 1).unwrap();
         assert_eq!(acc.has_deferred(), height == 2);
+    }
+}
+
+#[test]
+fn microbatch_reserves_full_gas_then_orders_each_member_after_restart() {
+    let network = active_network(42_000);
+    let transfer = |key, tip| {
+        let sk = SecpSigningKey::from_slice(&[key; 32]).unwrap();
+        sign_eip1559(&sk, network.evm.chain_id, 0, tip)
+    };
+    let low = transfer(1, 1_000_000_000);
+    let high = transfer(2, 10_000_000_000);
+    let plain = transfer(3, 5_000_000_000);
+    let payload = encode_microbatch(&[(&low, 21_000), (&high, 21_000)]).unwrap();
+    let mut txs = vec![plain.clone()];
+    txs.extend(sharded_fixture(&payload, 42_000));
+
+    let mut state = funded_senders(&network);
+    let mut acc = Accumulator::new();
+    let mut lanes = vec![
+        (lane_id_for(lane_key(1)), 2),
+        (lane_id_for(lane_key(2)), 1),
+        (lane_id_for(lane_key(3)), 1),
+    ];
+    let first = decode_sedna(
+        &network,
+        road(1, txs),
+        &mut lanes,
+        &mut acc,
+        &state,
+        &|_| None,
+    )
+    .unwrap();
+    // One member could fit, but the committed reservation covers both.
+    assert_eq!(first.block().txs, [plain]);
+    assert!(acc.has_deferred());
+    let tip = Tip::default();
+    let first = plan(&Sequential, &state, &network, &tip, first).unwrap();
+    let tip = commit(&mut state, &network, &tip, first).unwrap().tip;
+
+    let mut acc = restore_sedna(&network, &state, 2).unwrap();
+    let mut lanes = Vec::new();
+    let second = decode_sedna(
+        &network,
+        road(2, vec![]),
+        &mut lanes,
+        &mut acc,
+        &state,
+        &|_| None,
+    )
+    .unwrap();
+    assert_eq!(lanes, [(LaneId::default(), 2)]);
+    assert_eq!(second.block().txs, [low, high]);
+    assert!(!acc.has_deferred());
+    let next = plan(&Sequential, &state, &network, &tip, second).unwrap();
+    let executed = commit(&mut state, &network, &tip, next).unwrap();
+    assert_eq!(executed.output.txs, [1, 0]);
+    assert_eq!(executed.output.receipts.len(), 2);
+    assert_eq!(executed.output.gas_used, 42_000);
+    assert_eq!(state.balance(&[0xab; 20]).unwrap(), U256::from(3));
+}
+
+#[test]
+fn malformed_microbatches_do_not_leak_a_prefix_or_shift_an_ordinary_transaction() {
+    let network = active_network(30_000_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let transfer = |nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 1_000_000_000);
+    let payload = encode_microbatch(&[(&transfer(1), 21_000), (&transfer(2), 21_000)]).unwrap();
+    let truncated = &payload[..payload.len() - 1];
+    for (bytes, gas) in [
+        (truncated, 42_000),
+        (&payload[..], 41_999),
+        (&payload[..], 42_001),
+    ] {
+        let mut txs = sharded_fixture(bytes, gas);
+        txs.insert(1, transfer(0));
+        let mut lanes = vec![
+            (lane_id_for(lane_key(1)), 2),
+            (lane_id_for(lane_key(2)), 1),
+            (lane_id_for(lane_key(3)), 1),
+        ];
+        let mut state = funded_senders(&network);
+        let mut acc = Accumulator::new();
+        let decoded = decode_sedna(
+            &network,
+            road(1, txs),
+            &mut lanes,
+            &mut acc,
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(decoded.block().txs, [transfer(0)]);
+        assert_eq!(lanes.iter().map(|(_, n)| *n).sum::<usize>(), 1);
+        assert_eq!(acc.pending_count(), 0);
+        let tip = Tip::default();
+        let prepared = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, prepared).unwrap();
+        assert_eq!(executed.output.txs, [0]);
+        assert_eq!(executed.output.gas_used, 21_000);
+        assert_eq!(state.balance(&[0xab; 20]).unwrap(), U256::ONE);
     }
 }
 
@@ -540,7 +635,6 @@ fn dropped_positions_include_invalid_plain_and_reconstructed_transactions() {
             (transfer(2), 21_000),
         ]
         .into_iter(),
-        BTreeMap::new(),
     );
     assert_eq!(decoded.block().txs.len(), 5);
     assert_eq!(
@@ -584,7 +678,7 @@ fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
         vec![(addressed.clone(), 0)],
         vec![],
     ] {
-        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut acc = Accumulator::new();
         let mut block = road(1, vec![bundles[0].clone()]);
         let out = resolve_fixture(&mut acc, &mut block, &mut lanes);
         assert_eq!(out.dropped_invalid, 1);
@@ -594,7 +688,7 @@ fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
     }
 
     // The last bundle is outside the lane's count, despite addressing it.
-    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut acc = Accumulator::new();
     let mut block = road(
         1,
         vec![
@@ -625,10 +719,8 @@ fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
 fn sedna_recovery_uses_only_applied_rows_and_preserves_app_hash() {
     let network = active_network(30_000_000);
     let bundles = fixture(&network, 21_000);
-    let payer = payer(&network, &bundles[0]);
-    let charge = u128::from(FEE_PER_BYTE) * bundles[0].len() as u128;
-    let mut live = Accumulator::new(MIN_FEE_PER_BYTE);
-    let mut state = funded(&network, &bundles);
+    let mut live = Accumulator::new();
+    let mut state = funded_senders(&network);
     let tip = Tip::default();
     let first = decode_sedna(
         &network,
@@ -642,16 +734,11 @@ fn sedna_recovery_uses_only_applied_rows_and_preserves_app_hash() {
     assert_eq!(live.pending_count(), 1);
     assert!(first.txs().is_empty());
     let one = plan(&Sequential, &state, &network, &tip, first).unwrap();
-    assert_eq!(state.balance(&payer).unwrap(), U256::from(FUNDING));
-    let head = commit(&mut state, &network, &tip, one).unwrap().tip;
-    assert_eq!(
-        state.balance(&payer).unwrap(),
-        U256::from(FUNDING - 2 * charge)
-    );
-    assert_eq!(
-        state.balance(&FEE_COLLECTOR).unwrap(),
-        U256::from(2 * charge)
-    );
+    let partial = commit(&mut state, &network, &tip, one).unwrap();
+    assert!(partial.output.receipts.is_empty());
+    assert_eq!(partial.output.gas_used, 0);
+    assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::ZERO);
+    let head = partial.tip;
 
     let finish = |acc: &mut Accumulator, parent: &FlatState| {
         decode_sedna(
@@ -665,7 +752,7 @@ fn sedna_recovery_uses_only_applied_rows_and_preserves_app_hash() {
         .unwrap()
     };
     // Road 2 has been decoded but has not been committed. Reconnecting
-    // must start from the two paid bundles at the end of road 1.
+    // must start from the two verified bundles at the end of road 1.
     let two = plan(
         &Sequential,
         &state,
@@ -693,13 +780,13 @@ fn sedna_recovery_uses_only_applied_rows_and_preserves_app_hash() {
     assert_eq!(continuous.tip.app_hash, restarted.tip.app_hash);
     assert_eq!(continuous.tip, restarted.tip);
     assert_eq!(state.entries(), restored.entries());
-    assert_eq!(
-        state.balance(&payer).unwrap(),
-        U256::from(FUNDING - 3 * charge)
-    );
+    let sender = continuous.output.receipts[0].sender;
+    let balance = state.balance(&sender).unwrap();
+    let fees = state.balance(&FEE_COLLECTOR).unwrap();
+    assert!(balance < U256::from(FUNDING));
+    assert!(fees > U256::ZERO);
 
-    // A second reconnect must remember completed identifiers even though
-    // submitting their bundles again still consumes bandwidth.
+    // Replaying the same bundles after reconnect cannot cause another debit.
     let mut closed = restore_sedna(&network, &restored, 3).unwrap();
     let late = decode_sedna(
         &network,
@@ -716,11 +803,10 @@ fn sedna_recovery_uses_only_applied_rows_and_preserves_app_hash() {
     .unwrap();
     assert!(late.txs().is_empty());
     let three = plan(&Sequential, &restored, &network, &restarted.tip, late).unwrap();
-    commit(&mut restored, &network, &restarted.tip, three).unwrap();
-    assert_eq!(
-        restored.balance(&payer).unwrap(),
-        U256::from(FUNDING - 6 * charge)
-    );
+    let replay = commit(&mut restored, &network, &restarted.tip, three).unwrap();
+    assert!(replay.output.receipts.is_empty());
+    assert_eq!(restored.balance(&sender).unwrap(), balance);
+    assert_eq!(restored.balance(&FEE_COLLECTOR).unwrap(), fees);
     let end = resolve_fixture(&mut closed, &mut road(4, vec![]), &mut vec![]);
     assert_eq!(end.expired, 1);
     assert!(closed.take_changes().iter().all(|row| row.value.is_none()));
@@ -730,7 +816,7 @@ fn sedna_recovery_uses_only_applied_rows_and_preserves_app_hash() {
 fn sedna_requires_activation_and_a_sufficient_gas_reservation() {
     let mut network = active_network(30_000_000);
     network.sedna_height = Some(2);
-    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut acc = Accumulator::new();
     let mut lanes = vec![
         (lane_id_for(lane_key(1)), 1),
         (lane_id_for(lane_key(2)), 1),
@@ -738,7 +824,7 @@ fn sedna_requires_activation_and_a_sufficient_gas_reservation() {
     ];
     let valid = fixture(&network, 21_000);
     let too_low = fixture(&network, 20_999);
-    let state = funded(&network, valid.iter().chain(&too_low));
+    let state = funded_senders(&network);
     let early = decode_sedna(
         &network,
         road(1, valid),
@@ -765,14 +851,11 @@ fn sedna_requires_activation_and_a_sufficient_gas_reservation() {
 }
 
 #[test]
-fn duplicate_fees_are_charged_only_while_funded_and_unexpired() {
+fn duplicate_and_expired_shards_cannot_cause_a_charge() {
     let network = active_network(30_000_000);
     let raw = fixture(&network, 21_000).remove(0);
-    let payer = payer(&network, &raw);
-    let charge = U256::from(u128::from(FEE_PER_BYTE) * raw.len() as u128);
-    // This balance covers exactly two of the three identical submissions.
-    let mut state = FlatState::with_account(0, payer, charge + charge, 0, vec![], []).unwrap();
-    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut state = FlatState::new();
+    let mut acc = Accumulator::new();
     let decoded = decode_sedna(
         &network,
         road(1, vec![raw.clone(); 3]),
@@ -786,13 +869,13 @@ fn duplicate_fees_are_charged_only_while_funded_and_unexpired() {
     assert_eq!(acc.pending_count(), 1);
     let tip = Tip::default();
     let first = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
-    commit(&mut state, &network, &tip, first).unwrap();
-    assert_eq!(state.balance(&payer).unwrap(), U256::ZERO);
-    assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), charge + charge);
+    let applied = commit(&mut state, &network, &tip, first).unwrap();
+    assert!(applied.output.receipts.is_empty());
+    assert_eq!(applied.output.gas_used, 0);
+    assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::ZERO);
 
-    // An expired bundle with fresh funding cannot start a new entry.
-    let mut expired = Accumulator::new(MIN_FEE_PER_BYTE);
-    let state = funded(&network, std::slice::from_ref(&raw));
+    // An expired bundle cannot start a new entry.
+    let mut expired = Accumulator::new();
     let (_, outcome) = resolve_sedna_road(
         &network,
         road(5, vec![raw]),
@@ -808,47 +891,32 @@ fn duplicate_fees_are_charged_only_while_funded_and_unexpired() {
 }
 
 #[test]
-fn underpriced_and_unfunded_bundles_are_dropped_even_on_testnet() {
-    let mut network = Network::giga_testnet_0(30_000_000);
-    network.sedna_height = Some(1);
-    assert!(network.missing_account_balance.is_some());
-    let valid = fixture(&network, 21_000).remove(0);
-    let underpriced = priced_fixture(&network, 21_000, 1, 1).remove(0);
-    let charge = u128::from(FEE_PER_BYTE) * valid.len() as u128;
-    let short = FlatState::with_account(
-        0,
-        payer(&network, &valid),
-        U256::from(charge - 1),
-        0,
-        vec![],
-        [],
+fn unfunded_evm_sender_cannot_spend_through_sedna() {
+    let network = active_network(30_000_000);
+    let mut state = FlatState::new();
+    let mut lanes = (1..=3).map(|i| (lane_id_for(lane_key(i)), 1)).collect();
+    let decoded = decode_sedna(
+        &network,
+        road(1, fixture(&network, 21_000)),
+        &mut lanes,
+        &mut Accumulator::new(),
+        &state,
+        &|_| None,
     )
     .unwrap();
-    let paid = funded(&network, std::slice::from_ref(&underpriced));
-    for (raw, state) in [
-        (valid.clone(), FlatState::new()),
-        (valid, short),
-        (underpriced, paid),
-    ] {
-        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
-        let (_, result) = resolve_sedna_road(
-            &network,
-            road(1, vec![raw]),
-            &mut vec![(lane_id_for(lane_key(1)), 1)],
-            &mut acc,
-            &state,
-            &|_| None,
-        )
-        .unwrap();
-        assert_eq!(result.dropped_invalid, 1);
-        assert_eq!(result.verified_bundles, 0);
-        assert_eq!(acc.pending_count(), 0);
-        assert!(acc.take_changes().is_empty());
-    }
+    assert_eq!(decoded.txs().len(), 1);
+    let sender = decoded.txs()[0].sender;
+    let tip = Tip::default();
+    let planned = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+    let executed = commit(&mut state, &network, &tip, planned).unwrap();
+    assert!(executed.output.receipts.is_empty());
+    assert_eq!(state.balance(&[0xab; 20]).unwrap(), U256::ZERO);
+    assert_eq!(state.nonce(&sender).unwrap(), 0);
+    assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::ZERO);
 }
 
 #[test]
-fn junk_0x7e_envelope_does_not_read_parent_state() {
+fn shard_only_roads_need_no_parent_reads() {
     struct NoParentRead;
     impl axion_pipeline::decoding::SednaLedger for NoParentRead {
         fn read_parent<T>(
@@ -856,12 +924,12 @@ fn junk_0x7e_envelope_does_not_read_parent_state() {
             _: u64,
             _: impl FnOnce(&FlatState) -> Result<T, String>,
         ) -> Result<T, String> {
-            Err("unexpected parent state read for junk 0x7e road".into())
+            Err("unexpected parent read for a shard-only road".into())
         }
     }
 
     let network = active_network(30_000_000);
-    let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut acc = Accumulator::new();
     let junk = vec![0x7e, 0xff, 0x00];
     let mut lanes = vec![(lane_id_for(lane_key(1)), 1)];
     let (_, result) = resolve_sedna_road(
@@ -883,21 +951,20 @@ fn junk_0x7e_envelope_does_not_read_parent_state() {
         .zip(&raw)
         .map(|(i, bytes)| (lane_key(i), bytes.as_slice()))
         .collect();
-    acc.ingest_paid_road(1, &refs, 0, |_| Ok(Some(Default::default())))
-        .unwrap();
+    acc.ingest_road_with_gas(1, &refs, 0);
     assert!(acc.has_deferred());
-    let underpriced = priced_fixture(&network, 21_000, 2, 1).remove(0);
+    let partial = fixture_for(&network, 21_000, 2).remove(0);
     let (_, outcome) = resolve_sedna_road(
         &network,
-        road(2, vec![vec![BUNDLE_TYPE_BYTE], underpriced]),
+        road(2, vec![vec![BUNDLE_TYPE_BYTE], partial]),
         &mut vec![(lane_id_for(lane_key(1)), 2)],
         &mut acc,
         &NoParentRead,
         &|_| None,
     )
     .unwrap();
-    assert_eq!(outcome.dropped_invalid, 2);
-    assert_eq!(outcome.verified_bundles, 0);
+    assert_eq!(outcome.dropped_invalid, 1);
+    assert_eq!(outcome.verified_bundles, 1);
     assert_eq!(outcome.decoded.len(), 1);
     assert!(!acc.has_deferred());
 }
@@ -951,11 +1018,9 @@ mod pq_sedna {
     }
 
     fn pq_state(
-        network: &Network,
         alg_id: u8,
         bindings: &[(Address, &Key)],
         funded_accounts: &[Address],
-        bundles: &[&Vec<u8>],
     ) -> FlatState {
         let mut state = FlatState::new();
         let params = if alg_id == ML_DSA_65 {
@@ -986,15 +1051,9 @@ mod pq_sedna {
                 });
             }
         }
-        let mut accounts: BTreeSet<[u8; 20]> = funded_accounts.iter().map(|a| a.0 .0).collect();
-        for raw in bundles {
-            if let Ok(b) = Bundle::decode(raw) {
-                accounts.insert(fee_address(network.evm.chain_id, &b.tx_id));
-            }
-        }
-        for account in accounts {
+        for account in funded_accounts {
             writes.push(Write {
-                key: balance_key(&account).to_vec(),
+                key: balance_key(&account.into_array()).to_vec(),
                 value: Some(U256::from(FUNDING).to_be_bytes::<32>().to_vec()),
             });
         }
@@ -1009,8 +1068,10 @@ mod pq_sedna {
             variant: Variant::Mds,
             nonce,
             expiry,
-            fee_per_byte: FEE_PER_BYTE,
-            symbol_len: 1024,
+            fee_per_byte: 0,
+            symbol_len: (payload.len() + axion_sedna::SIGMA_LEN)
+                .div_ceil(4)
+                .max(1024) as u16,
             decode_threshold: 4,
             gas_limit,
             bounty: 0,
@@ -1030,15 +1091,22 @@ mod pq_sedna {
             let sender = pq_address(alg_id, &key.public());
             let raw_tx = sign_pq(alg_id, &key, sender, network.evm.chain_id, 0, 10, PQ_GAS);
             let bundles = make_bundles(&raw_tx, 1, PQ_GAS, 10);
-            let mut state = pq_state(
-                &network,
-                alg_id,
-                &[(sender, &key)],
-                &[sender],
-                &bundles.iter().collect::<Vec<_>>(),
-            );
+            let mut state = pq_state(alg_id, &[(sender, &key)], &[sender]);
 
-            let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+            // Run exactly the same signed transfer outside Sedna as the fee oracle.
+            let mut plain_network = network.clone();
+            plain_network.sedna_height = None;
+            let mut plain_state = state.clone();
+            let plain = axion_giga::block::execute(
+                &Sequential,
+                &mut plain_state,
+                &plain_network,
+                &Tip::default(),
+                road(1, vec![raw_tx]),
+            )
+            .unwrap();
+
+            let mut acc = Accumulator::new();
             let mut lanes = vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 1)];
             let decoded = decode_sedna(
                 &network,
@@ -1061,6 +1129,18 @@ mod pq_sedna {
             assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::from(7));
             assert_eq!(state.nonce(&sender.0 .0).unwrap(), 1);
             assert!(state.balance(&FEE_COLLECTOR).unwrap() > U256::ZERO);
+            assert_eq!(executed.output.receipts, plain.output.receipts);
+            assert_eq!(executed.output.gas_used, plain.output.gas_used);
+            assert_eq!(executed.output.writes, plain.output.writes);
+            assert_eq!(executed.output.evm_lattice, plain.output.evm_lattice);
+            assert_eq!(
+                state.balance(&sender.into_array()).unwrap(),
+                plain_state.balance(&sender.into_array()).unwrap()
+            );
+            assert_eq!(
+                state.balance(&FEE_COLLECTOR).unwrap(),
+                plain_state.balance(&FEE_COLLECTOR).unwrap()
+            );
             network.check_sedna_state(&state, 2).unwrap();
         }
     }
@@ -1081,15 +1161,9 @@ mod pq_sedna {
             PQ_GAS,
         );
         let bundles = make_bundles(&raw_tx, 1, PQ_GAS, 10);
-        let mut state = pq_state(
-            &network,
-            ML_DSA_65,
-            &[(sender, &bound_key)],
-            &[sender],
-            &bundles.iter().collect::<Vec<_>>(),
-        );
+        let mut state = pq_state(ML_DSA_65, &[(sender, &bound_key)], &[sender]);
 
-        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut acc = Accumulator::new();
         let mut lanes = vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 1)];
         let decoded = decode_sedna(
             &network,
@@ -1106,6 +1180,75 @@ mod pq_sedna {
         assert!(executed.output.receipts.is_empty());
         assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::ZERO);
         assert_eq!(state.nonce(&sender.0 .0).unwrap(), 0);
+        assert_eq!(
+            state.balance(&sender.into_array()).unwrap(),
+            U256::from(FUNDING)
+        );
+        assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::ZERO);
+    }
+
+    #[test]
+    fn mixed_microbatch_checks_each_signature_and_reservation_before_ordering() {
+        let network = active_network(30_000_000);
+        let key_a = Key::from_seed(ML_DSA_65, &[0x21; 32]).unwrap();
+        let key_b = Key::from_seed(ML_DSA_65, &[0x22; 32]).unwrap();
+        let a = pq_address(ML_DSA_65, &key_a.public());
+        let b = pq_address(ML_DSA_65, &key_b.public());
+        let sign = |key: &Key, sender, tip| {
+            sign_pq(ML_DSA_65, key, sender, network.evm.chain_id, 0, tip, PQ_GAS)
+        };
+        let low = sign(&key_a, a, 10);
+        let high = sign(&key_b, b, 20);
+        let bad_key = sign(&key_a, b, 40);
+        let over = sign(&key_b, b, 30);
+        let secp = SecpSigningKey::from_slice(&[0x42; 32]).unwrap();
+        let classical = sign_eip1559(&secp, network.evm.chain_id, 0, 100);
+        let members: &[(&[u8], u64)] = &[
+            (&low, PQ_GAS),
+            (&[0x02], 21_000),
+            (&over, PQ_GAS - 1),
+            (&classical, 21_000),
+            (&bad_key, PQ_GAS),
+            (&high, PQ_GAS),
+        ];
+        let payload = encode_microbatch(members).unwrap();
+        let bundles = make_bundles(&payload, 1, members.iter().map(|(_, gas)| gas).sum(), 10);
+        let mut state = pq_state(ML_DSA_65, &[(a, &key_a), (b, &key_b)], &[a, b]);
+        let mut lanes = vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 1)];
+        let decoded = decode_sedna(
+            &network,
+            road(1, bundles),
+            &mut lanes,
+            &mut Accumulator::new(),
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(lanes.last(), Some(&(LaneId::default(), members.len())));
+        assert_eq!(decoded.block().txs.len(), members.len());
+        assert_eq!(
+            decoded
+                .dropped()
+                .iter()
+                .map(|d| d.index)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let tip = Tip::default();
+        let prepared = plan(&Sequential, &state, &network, &tip, decoded).unwrap();
+        let executed = commit(&mut state, &network, &tip, prepared).unwrap();
+        assert_eq!(executed.output.txs, [5, 0]);
+        assert_eq!(executed.output.rejected.len(), 1);
+        assert_eq!(executed.output.rejected[0].hash, keccak256(&bad_key).0);
+        assert_eq!(executed.output.receipts.len(), 2);
+        assert_eq!(executed.output.receipts[0].tx_hash, keccak256(&high).0);
+        assert_eq!(executed.output.receipts[1].tx_hash, keccak256(&low).0);
+        assert_eq!(
+            state.balance(&RECIPIENT.into_array()).unwrap(),
+            U256::from(14)
+        );
+        assert_eq!(state.nonce(&a.into_array()).unwrap(), 1);
+        assert_eq!(state.nonce(&b.into_array()).unwrap(), 1);
     }
 
     #[test]
@@ -1148,14 +1291,12 @@ mod pq_sedna {
         let bundles = make_bundles(&sedna_pq, 1, PQ_GAS, 10);
 
         let mut state = pq_state(
-            &network,
             ML_DSA_65,
             &[(sender_a, &key_a), (sender_b, &key_b)],
             &[sender_a, sender_b],
-            &bundles.iter().collect::<Vec<_>>(),
         );
 
-        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut acc = Accumulator::new();
         let mut r1_txs = vec![ordinary_pq];
         r1_txs.extend(bundles);
         let mut lanes1 = vec![(lane_id_for(lane_key(1)), 2), (lane_id_for(lane_key(2)), 1)];
@@ -1239,14 +1380,8 @@ mod pq_sedna {
             lanes.push((lane_id_for(lane_key(2)), 1));
         }
 
-        let mut state = pq_state(
-            &network,
-            ML_DSA_65,
-            &[(sender, &key)],
-            &[sender],
-            &all_txs.iter().collect::<Vec<_>>(),
-        );
-        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut state = pq_state(ML_DSA_65, &[(sender, &key)], &[sender]);
+        let mut acc = Accumulator::new();
         let decoded = decode_sedna(
             &network,
             road(1, all_txs),
@@ -1342,23 +1477,9 @@ mod pq_sedna {
             accounts,
         }));
 
-        // Parent state has no SIP-5 registry yet; only bundle fee escrows are funded.
+        // Genesis alloc supplies the first registry and sender balance.
         let mut state = FlatState::new();
-        let escrow_writes: Vec<_> = b_deferred
-            .iter()
-            .chain(&b_classical)
-            .map(|raw| Bundle::decode(raw).unwrap())
-            .map(|b| fee_address(network.evm.chain_id, &b.tx_id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|account| Write {
-                key: balance_key(&account).to_vec(),
-                value: Some(U256::from(FUNDING).to_be_bytes::<32>().to_vec()),
-            })
-            .collect();
-        state.apply(0, &escrow_writes).unwrap();
-
-        let mut acc = Accumulator::new(MIN_FEE_PER_BYTE);
+        let mut acc = Accumulator::new();
         let txs = vec![
             ordinary_pq,
             b_classical[0].clone(),

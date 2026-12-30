@@ -6,22 +6,25 @@ use axion_giga::apphash::AppHashData;
 use axion_giga::block::{sedna_activation_marker, SEDNA_STORE};
 use axion_sedna::bundle::bundle_signing_digest;
 use axion_sedna::{
-    codec, commit, compute_tx_id, fee_address, Accumulator, Bundle, BundleError, FeeQuote, LaneKey,
-    PreHeader, PubHeader, Variant, MIN_FEE_PER_BYTE,
+    codec, commit, compute_tx_id, decode_microbatch, encode_microbatch, Accumulator, Bundle,
+    BundleError, LaneKey, PreHeader, PubHeader, Variant,
 };
 use serde_json::{json, Value};
 
 use crate::{decimals, json_u64, u64_of};
 
 pub fn check(case: &Value) -> Result<(), String> {
-    // The current specs pin predates v4. Exercise its exact v3 activation
-    // bytes as a rejected checkpoint. All v4 cases use the normal comparison.
+    // Chapter 07 at the CI pin uses V3. Its exact activation bytes must
+    // fail restoration under execution-only charging, just like V4.
+    check_legacy(case, b"sedna-height-v3")
+}
+
+fn check_legacy(case: &Value, prefix: &[u8]) -> Result<(), String> {
     if case["computes"] == "activation_marker" && case["name"] == "activation marker at road 1" {
         let height = u64_of(&case["input"]["sedna_height"])?;
         let marker = hex_value(&case["output"])?;
-        let legacy = [b"sedna-height-v3".as_slice(), &height.to_be_bytes()].concat();
-        if height == 1 && marker == legacy {
-            return reject_v3_checkpoint(height, marker);
+        if height == 1 && marker == [prefix, &height.to_be_bytes()].concat() {
+            return reject_legacy_checkpoint(height, marker);
         }
     }
     check_current(case)
@@ -66,11 +69,15 @@ fn check_current(case: &Value) -> Result<(), String> {
         }
         Some("fee_address") => {
             let id = fixed_hex(&i["tx_id"], "tx_id")?;
-            json!(hex::encode(fee_address(json_u64(&i["evm_chain_id"])?, &id)))
+            json!(hex::encode(legacy_address(
+                json_u64(&i["evm_chain_id"])?,
+                &id
+            )))
         }
         Some("bundle_fee") => {
-            let bundle = Bundle::decode(&bytes("raw")?).map_err(|e| e.to_string())?;
-            let fee = bundle.fee(u64_of(&i["base_fee"])?.into());
+            let raw = bytes("raw")?;
+            let bundle = Bundle::decode(&raw).map_err(|e| e.to_string())?;
+            let fee = legacy_fee(&bundle, raw.len(), u64_of(&i["base_fee"])?.into());
             json!(fee.map(|f| f.to_string()))
         }
         Some("sig_valid") => json!(header_signature(i)?),
@@ -129,7 +136,36 @@ fn check_current(case: &Value) -> Result<(), String> {
             .hash()
         )),
         Some("road_gas_reservation") => json!(road_gas_reservation(i)?),
-        Some("accumulator_trace") => trace(i)?,
+        Some("accumulator_trace") => legacy_trace(i)?,
+        Some("microbatch") => {
+            let txs = list(&i["members"])?
+                .iter()
+                .map(|m| Ok((hex_value(&m["raw"])?, u64_of(&m["gas"])?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            let members = txs
+                .iter()
+                .map(|(raw, gas)| (raw.as_slice(), *gas))
+                .collect::<Vec<_>>();
+            let gas = u64_of(&i["reservation"])?;
+            let raw = bytes("bundle")?;
+            let bundle = (fixed_hex(&i["lane"], "lane")?, raw.as_slice());
+            let out = Accumulator::default().ingest_road_with_gas(1, &[bundle, bundle], gas);
+            let [payload] = &out.decoded[..] else {
+                return Err("expected exactly one reconstructed microbatch".into());
+            };
+            if out.verified_bundles != 2
+                || payload.gas_limit != gas
+                || decode_microbatch(&payload.payload, gas)?.as_ref() != Some(&members)
+            {
+                return Err("microbatch members or reservations changed".into());
+            }
+            json!(hex::encode(encode_microbatch(&members)?))
+        }
+        Some("microbatch_valid") => {
+            let raw = bytes("raw")?;
+            let decoded = decode_microbatch(&raw, u64_of(&i["reservation"])?);
+            json!(matches!(decoded, Ok(Some(_))))
+        }
         other => return Err(format!("unknown Sedna computes {other:?}")),
     };
     if decimals(&got) != decimals(&case["output"]) {
@@ -183,7 +219,7 @@ fn road_gas_reservation(input: &Value) -> Result<u64, String> {
     )
 }
 
-fn reject_v3_checkpoint(height: u64, marker: Vec<u8>) -> Result<(), String> {
+fn reject_legacy_checkpoint(height: u64, marker: Vec<u8>) -> Result<(), String> {
     use axion_executor::FlatState;
     use axion_giga::block::{Network, SEDNA_ACTIVATION};
     use axion_state_layout::flat::Write;
@@ -202,13 +238,21 @@ fn reject_v3_checkpoint(height: u64, marker: Vec<u8>) -> Result<(), String> {
     match network.check_sedna_state(&state, next) {
         Err(e) if e == "Sedna activation mismatch in restored state" => Ok(()),
         Err(e) => Err(e),
-        Ok(()) => Err("restored a v3 checkpoint under proportional gas rules".into()),
+        Ok(()) => Err("restored a legacy checkpoint under execution-only charging".into()),
     }
 }
 
 #[test]
 fn sedna_v4_vectors() {
     let doc: Value = serde_json::from_str(include_str!("v4.json")).unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        check_legacy(case, b"sedna-height-v4").unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+    }
+}
+
+#[test]
+fn sedna_v5_vectors() {
+    let doc: Value = serde_json::from_str(include_str!("v5.json")).unwrap();
     for case in doc["cases"].as_array().unwrap() {
         check_current(case).unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
     }
@@ -283,7 +327,30 @@ fn header_signature(i: &Value) -> Result<bool, String> {
     ))
 }
 
-fn trace(i: &Value) -> Result<Value, String> {
+// V3/V4 fixtures include per-bundle deposits. Keep that historical rule
+// confined to these tests so the pinned traces still cover the exact rows,
+// priorities, deferrals and payloads produced by the live accumulator.
+fn legacy_address(chain_id: u64, tx_id: &[u8; 32]) -> [u8; 20] {
+    let bytes = [
+        b"axion/sedna/fees/v1".as_slice(),
+        &chain_id.to_be_bytes(),
+        tx_id,
+    ]
+    .concat();
+    axion_crypto::sha256(&bytes)[12..].try_into().unwrap()
+}
+
+fn legacy_fee(bundle: &Bundle, bytes: usize, base_fee: u128) -> Option<u128> {
+    let pre = &bundle.header.pre;
+    let rows = bundle.symbols.len();
+    let units = 16 * bytes as u128
+        + u128::from(pre.decode_ops(rows)).div_ceil(256)
+        + u128::from(pre.bundle_gas_reservation(rows));
+    let bid = u128::from(pre.fee_per_byte) * bytes as u128;
+    (bid >= base_fee.max(1).checked_mul(units)?).then_some(bid)
+}
+
+fn legacy_trace(i: &Value) -> Result<Value, String> {
     let chain_id = json_u64(&i["evm_chain_id"])?;
     let base_fee = u128::from(u64_of(&i["base_fee"])?);
     let mut balances = HashMap::new();
@@ -291,30 +358,42 @@ fn trace(i: &Value) -> Result<Value, String> {
         let address: [u8; 20] = fixed_hex(&json!(address), "address")?;
         balances.insert(address, u128::from(u64_of(balance)?));
     }
-    let mut accumulator = Accumulator::new(MIN_FEE_PER_BYTE);
+    let mut accumulator = Accumulator::new();
     let mut roads = Vec::new();
     for road in list(&i["roads"])? {
         let raw = list(&road["bundles"])?
             .iter()
             .map(|b| Ok((fixed_hex(&b["lane"], "lane")?, hex_value(&b["raw"])?)))
             .collect::<Result<Vec<(LaneKey, Vec<u8>)>, String>>()?;
-        let bundles: Vec<_> = raw.iter().map(|(lane, raw)| (*lane, &raw[..])).collect();
-        let out = accumulator.ingest_paid_road(
-            json_u64(&road["height"])?,
-            &bundles,
-            json_u64(&road["gas_budget"])?,
-            |bundle| {
-                let payer = fee_address(chain_id, &bundle.tx_id);
-                Ok(bundle.fee(base_fee).map(|amount| FeeQuote {
-                    payer,
-                    amount,
-                    balance: balances.get(&payer).copied().unwrap_or_default(),
-                }))
-            },
-        )?;
+        let height = json_u64(&road["height"])?;
+        let mut bundles: Vec<_> = raw.iter().map(|(lane, raw)| (*lane, &raw[..])).collect();
+        let mut charged = HashMap::<[u8; 20], u128>::new();
+        for (lane, wire) in &mut bundles {
+            // Let the accumulator itself reject malformed or unsigned entries.
+            let Ok(bundle) = Bundle::decode(wire) else {
+                continue;
+            };
+            if bundle.check_accounting(Some(*lane), height).is_err()
+                || bundle.verify_crypto().is_err()
+            {
+                continue;
+            }
+            let payer = legacy_address(chain_id, &bundle.tx_id);
+            let balance = balances.entry(payer).or_default();
+            if let Some(fee) =
+                legacy_fee(&bundle, wire.len(), base_fee).filter(|fee| fee <= balance)
+            {
+                *balance -= fee;
+                *charged.entry(payer).or_default() += fee;
+            } else {
+                // Preserve the finalized position of a legacy funding rejection.
+                *wire = &[];
+            }
+        }
+        let out =
+            accumulator.ingest_road_with_gas(height, &bundles, json_u64(&road["gas_budget"])?);
         let mut debits = json!({});
-        for (payer, fee) in &out.fees {
-            *balances.get_mut(payer).ok_or("payer without balance")? -= fee;
+        for (payer, fee) in charged {
             debits[hex::encode(payer)] = json!(fee.to_string());
         }
         let lanes = |rows: Vec<(LaneKey, u64)>, name: &str| -> Vec<Value> {

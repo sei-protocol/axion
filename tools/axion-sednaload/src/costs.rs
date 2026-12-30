@@ -2,8 +2,8 @@
 //! RPC, state reads, ordering, EVM execution, sealing and storage are excluded.
 use super::*;
 use axion_sedna::{
-    build_bundles, fee_address, plan_rateless_compact, Accumulator, Bundle, FeeQuote, IngressCache,
-    SendParams, SenderRatchet,
+    build_bundles, plan_rateless_compact, Accumulator, Bundle, IngressCache, SendParams,
+    SenderRatchet,
 };
 
 const COUNT: usize = 96;
@@ -27,11 +27,10 @@ fn five_lane_costs() {
     let signer = EdSigningKey::from_bytes(&[7; 32]);
     for auth in [AuthChoice::Mldsa44, AuthChoice::Mldsa65] {
         let account = Account::new(7, 1328, auth).unwrap();
-        let Signer::Pq(_, key) = &account.signer else {
+        let Signer::Pq(key) = &account.signer else {
             unreachable!()
         };
         let public = key.public();
-        let sponsor = Account::new(8, 1328, auth).unwrap();
         let gas = auth.default_gas_limit();
         for bytes in [0, 1024] {
             let input = Bytes::from(vec![0x42; bytes]);
@@ -59,10 +58,8 @@ fn five_lane_costs() {
                 }
             });
             let mut wire = Vec::new();
-            let mut transfers = Vec::new();
             let build = time(|| {
                 wire.clear();
-                transfers.clear();
                 let mut sender = SenderRatchet::new(&committee, [7; 32]);
                 for (i, raw) in payloads.iter().enumerate() {
                     let plan = plan_rateless_compact(
@@ -77,7 +74,7 @@ fn five_lane_costs() {
                     )
                     .unwrap();
                     let nonce = i as u64;
-                    let mut params = SendParams {
+                    let params = SendParams {
                         variant: Variant::Rateless,
                         nonce,
                         expiry: 32,
@@ -90,23 +87,8 @@ fn five_lane_costs() {
                         lanes: &sender.sample_lanes(plan.lanes),
                         sigma: derive_sigma(&signer, nonce, raw),
                     };
-                    params.fee_per_byte = params.minimum_fee_per_byte(raw.len(), PRICE).unwrap();
-                    let (id, bundles) = build_bundles(&signer, &params, raw).unwrap();
-                    let amount = bundles.iter().map(|b| b.fee(PRICE).unwrap()).sum::<u128>();
-                    transfers.push((Address::from(fee_address(1328, &id)), amount));
+                    let (_, bundles) = build_bundles(&signer, &params, raw).unwrap();
                     wire.extend(bundles.into_iter().map(|b| (b.lane, b.encode())));
-                }
-            });
-            let fund = time(|| {
-                for (i, &(payer, amount)) in transfers.iter().enumerate() {
-                    std::hint::black_box(sponsor.sign(
-                        i as u64,
-                        PRICE,
-                        sponsor.transfer_gas(),
-                        payer,
-                        amount,
-                        Bytes::new(),
-                    ));
                 }
             });
             wire.sort_by_key(|(lane, _)| *lane);
@@ -127,26 +109,21 @@ fn five_lane_costs() {
             });
             let road = |warm: bool| {
                 time(|| {
-                    let mut acc = Accumulator::new(1);
+                    let mut acc = Accumulator::new();
                     if warm {
                         acc = acc.with_ingress_cache(cache.clone());
                     }
-                    let outcome = acc
-                        .ingest_paid_road(1, &refs, u64::MAX, |b| {
-                            Ok(Some(FeeQuote {
-                                payer: fee_address(1328, &b.tx_id),
-                                amount: b.fee(PRICE).unwrap(),
-                                balance: u128::MAX,
-                            }))
-                        })
-                        .unwrap();
+                    let outcome = acc.ingest_road_with_gas(1, &refs, u64::MAX);
                     assert_eq!(outcome.decoded.len(), COUNT);
                     assert_eq!(outcome.reused_checks, if warm { local.len() } else { 0 });
                     std::hint::black_box(acc.take_changes());
                 })
             };
             let (cold, warm) = (road(false), road(true));
-            println!("{auth:?} data={bytes} raw={} lanes={} local={}/{} sign={sign:?} build={build:?} sponsor={fund:?} pq_verify={verify:?} ingress={ingress:?} road_cold={cold:?} road_warm={warm:?}",payloads[0].len(),refs.len()/COUNT,local.len(),COUNT);
+            println!(
+                "{auth:?} data={bytes} raw={} lanes={} local={}/{} sign={sign:?} build={build:?} pq_verify={verify:?} ingress={ingress:?} road_cold={cold:?} road_warm={warm:?}",
+                payloads[0].len(), refs.len() / COUNT, local.len(), COUNT,
+            );
         }
     }
 }

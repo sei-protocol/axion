@@ -188,7 +188,7 @@ async fn restore_applied_sedna(
     rpc: &Arc<Rpc<Chain>>,
     next: u64,
 ) -> std::result::Result<axion_sedna::Accumulator, Halt> {
-    use axion_sedna::{Accumulator, MIN_FEE_PER_BYTE};
+    use axion_sedna::Accumulator;
 
     let tip = rpc.chain().tip;
     let reader = Arc::clone(rpc);
@@ -202,11 +202,11 @@ async fn restore_applied_sedna(
             let chain = head.lock()?;
             chain.network.check_sedna_state(&chain.state, next)?;
             if !chain.network.sedna_active(next.saturating_sub(1)) {
-                return Ok(Accumulator::new(MIN_FEE_PER_BYTE));
+                return Ok(Accumulator::new());
             }
         }
         let rows = head.rows();
-        Accumulator::restore(MIN_FEE_PER_BYTE, next, rows)
+        Accumulator::restore(next, rows)
     })
     .await
     .map_err(|e| Halt::Fatal(format!("Sedna recovery worker failed: {e}")))?

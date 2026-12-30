@@ -83,8 +83,7 @@ impl SenderRatchet {
 
     /// Samples `lane_count` eligible lanes and encodes fresh repair/initial
     /// bundles for `payload` starting at `next_symbol_index`.
-    /// If the row count varies, quote [`SendParams::minimum_fee_per_byte_with_repairs`]
-    /// before the first round and keep the same bid throughout.
+    /// Preserve the original signed header across all repair rounds.
     pub fn build_round(
         &mut self,
         sk: &SigningKey,
@@ -316,7 +315,7 @@ mod tests {
         let cartel: BTreeSet<LaneKey> = lanes[..13].iter().copied().collect();
 
         let mut ratchet = SenderRatchet::new(&lanes, [0xaa; 32]);
-        let mut acc = Accumulator::new(0);
+        let mut acc = Accumulator::new();
         let mut decoded = None;
 
         for slot in 1u64..=4 {

@@ -1,4 +1,4 @@
-//! RPC observations shared by plain payloads, coded payloads and funding transfers.
+//! RPC observations shared by plain and coded payloads.
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -54,36 +54,8 @@ pub async fn balance(rpc: &HttpClient, account: Address) -> Result<U256, String>
     .await
 }
 
-/// Query independent balances concurrently, returning them in request order.
-/// A failed read must never become a zero balance and trigger a top-up.
-pub async fn balances(
-    rpc: &HttpClient,
-    accounts: impl Iterator<Item = Address>,
-) -> Result<Vec<U256>, String> {
-    const MAX_READS: usize = 16;
-    let mut accounts = accounts.enumerate();
-    let mut pending = JoinSet::new();
-    let mut replies = Vec::new();
-    loop {
-        for (index, account) in accounts.by_ref().take(MAX_READS - pending.len()) {
-            let rpc = rpc.clone();
-            pending.spawn(async move { (index, balance(&rpc, account).await) });
-        }
-        let Some(reply) = pending.join_next().await else {
-            break;
-        };
-        replies.push(reply.map_err(|e| e.to_string())?);
-    }
-    replies.sort_unstable_by_key(|(index, _)| *index);
-    replies.into_iter().map(|(_, balance)| balance).collect()
-}
-
 pub async fn send(rpc: &HttpClient, raw: &[u8]) -> Result<B256, String> {
-    send_checked(rpc, raw, keccak256(raw)).await
-}
-
-/// A SIP-8 envelope is acknowledged by the first member's hash.
-pub async fn send_checked(rpc: &HttpClient, raw: &[u8], hash: B256) -> Result<B256, String> {
+    let hash = keccak256(raw);
     let ack = send_plain_tx_pooled(rpc, raw).await?;
     if ack.parse::<B256>() != Ok(hash) {
         return Err("eth_sendRawTransaction returned a different hash".into());
@@ -109,7 +81,7 @@ struct BlockReceipt {
     status: String,
 }
 
-/// Validate the complete block before crediting any member of a funding batch.
+/// Validate the complete block before crediting any requested transaction.
 fn statuses(height: &str, rows: Vec<BlockReceipt>) -> Result<HashMap<B256, bool>, String> {
     let mut results = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -244,41 +216,6 @@ pub async fn receipts(
     out
 }
 
-pub const DEPOSIT_PAGE: usize = 64;
-
-/// Bind each reported amount to the queried deposit. Never turn a missing
-/// or reordered response into a shortfall that would trigger a transfer.
-pub async fn deposits(rpc: &HttpClient, accounts: &[Address]) -> Result<Vec<U256>, String> {
-    let addresses: Vec<_> = accounts.iter().map(|a| format!("{a:#x}")).collect();
-    let rows: Vec<(String, String)> = rpc
-        .request("sedna_getDeposits", rpc_params![addresses])
-        .await
-        .map_err(|e| format!("sedna_getDeposits failed ({e})"))?;
-    parse_deposits(accounts, rows)
-}
-
-fn parse_deposits(accounts: &[Address], rows: Vec<(String, String)>) -> Result<Vec<U256>, String> {
-    if rows.len() != accounts.len() {
-        return Err("wrong number of Sedna deposit balances".into());
-    }
-    accounts
-        .iter()
-        .zip(rows)
-        .map(|(expected, (address, value))| {
-            if address.parse::<Address>() != Ok(*expected) {
-                return Err("unexpected Sedna deposit address".into());
-            }
-            let hex = value
-                .strip_prefix("0x")
-                .ok_or("invalid Sedna deposit balance")?;
-            if hex.is_empty() || hex.len() > 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("invalid Sedna deposit balance".into());
-            }
-            U256::from_str_radix(hex, 16).map_err(|_| "invalid Sedna deposit balance".into())
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,26 +232,5 @@ mod tests {
         let mut bad = row("0x1");
         bad.transaction_hash = "0x00".into();
         assert!(statuses("0xc", vec![bad]).is_err());
-    }
-
-    #[test]
-    fn deposit_answers_must_match_each_requested_address() {
-        let accounts = [Address::repeat_byte(1), Address::repeat_byte(2)];
-        let rows: Vec<_> = accounts
-            .iter()
-            .map(|a| (format!("{a:#x}"), "0x2a".to_owned()))
-            .collect();
-        assert_eq!(
-            parse_deposits(&accounts, rows.clone()).unwrap(),
-            [U256::from(42); 2]
-        );
-        assert!(parse_deposits(&accounts, rows[..1].to_vec()).is_err());
-        assert!(parse_deposits(&accounts[..1], rows.clone()).is_err());
-        assert!(parse_deposits(&accounts, rows.iter().rev().cloned().collect()).is_err());
-        for value in ["0x", "0xgg", "", "42"] {
-            let mut bad = rows.clone();
-            bad[0].1 = value.to_owned();
-            assert!(parse_deposits(&accounts, bad).is_err());
-        }
     }
 }

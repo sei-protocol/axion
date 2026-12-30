@@ -1,96 +1,13 @@
-//! Settle funded bundle fees once, before executing the road. The native
-//! journal combines the transfers with any later writes to the same accounts.
+//! Changes to the coded payload accumulator and their position in the cut.
+//! Reconstructed transactions pay through ordinary execution only.
 
-use std::collections::BTreeMap;
-
-use alloy_primitives::{Address, U256};
-use axion_engine::{BlockFees, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
-use axion_executor::View;
 use axion_state_layout::flat::Write;
-
-use super::{internal, ExecuteError};
 
 #[derive(Default)]
 pub(super) struct Road {
     pub changes: Vec<Write>,
-    pub fees: BTreeMap<[u8; 20], u128>,
     #[cfg(feature = "pq")]
     pub first_tx: usize,
-}
-
-pub(super) struct Charge<'a> {
-    inner: &'a dyn Natives,
-    fees: &'a BTreeMap<[u8; 20], u128>,
-}
-
-impl<'a> Charge<'a> {
-    pub(super) fn new(
-        inner: &'a dyn Natives,
-        state: View<'_>,
-        fees: &'a BTreeMap<[u8; 20], u128>,
-    ) -> Result<Self, ExecuteError> {
-        // Check the exact parent view, including a pipelined predecessor.
-        // In particular, a testnet's synthetic balance for absent accounts
-        // cannot fund a bundle. The decoder already excluded unpaid bundles.
-        for (payer, &amount) in fees {
-            let balance = state.balance(payer).map_err(|e| internal(e.to_string()))?;
-            if balance < U256::from(amount) {
-                return Err(internal("Sedna fees exceed the funded balance".into()));
-            }
-        }
-        Ok(Self { inner, fees })
-    }
-}
-
-impl Natives for Charge<'_> {
-    fn addresses(&self) -> &[Address] {
-        self.inner.addresses()
-    }
-
-    fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
-        self.inner.required_gas(address, input)
-    }
-
-    fn max_input(&self, address: Address) -> usize {
-        self.inner.max_input(address)
-    }
-
-    fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-        self.inner.run(call, state)
-    }
-
-    fn set_up(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.inner.set_up(env, state)?;
-        let mut total = U256::ZERO;
-        for (&payer, &amount) in self.fees {
-            let amount = U256::from(amount);
-            if !state.sub_balance(Address::from(payer), amount) {
-                return Err("Sedna fee debit failed".into());
-            }
-            total = total
-                .checked_add(amount)
-                .ok_or("Sedna fee total overflow")?;
-        }
-        state.add_balance(env.coinbase, total);
-        Ok(())
-    }
-
-    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        self.inner.begin_block(env, state)
-    }
-
-    fn needs_tip_total(&self) -> bool {
-        self.inner.needs_tip_total()
-    }
-
-    fn end_block(
-        &self,
-        env: &Env,
-        state: &mut dyn NativeState,
-        fees: BlockFees,
-    ) -> Result<(), HookError> {
-        self.inner.end_block(env, state, fees)
-    }
 }
 
 #[cfg(test)]
@@ -99,13 +16,13 @@ mod tests {
     use crate::block::{
         commit, decode, plan, plan_next, Block, Decoded, FlatState, Network, Tip, FEE_COLLECTOR,
     };
+    use alloy_primitives::U256;
     use axion_engine::Sequential;
     use axion_state_layout::balance_key;
 
     const A: [u8; 20] = [11; 20];
-    const B: [u8; 20] = [22; 20];
 
-    fn charge(network: &Network, height: u64, fees: BTreeMap<[u8; 20], u128>) -> Decoded {
+    fn empty_road(network: &Network, height: u64) -> Decoded {
         let block = Block {
             height,
             timestamp: height,
@@ -114,7 +31,7 @@ mod tests {
             hash: [height as u8; 32],
             txs: vec![],
         };
-        decode(network, block).with_sedna(network, &|_| None, vec![], std::iter::empty(), fees)
+        decode(network, block).with_sedna(network, &|_| None, vec![], std::iter::empty())
     }
 
     #[cfg(feature = "pq")]
@@ -135,7 +52,7 @@ mod tests {
         network.check_sedna_state(&state, 1).unwrap();
 
         let tip = Tip::default();
-        let road = charge(&network, 1, BTreeMap::new());
+        let road = empty_road(&network, 1);
         let planned = plan(&Sequential, &state, &network, &tip, road).unwrap();
         commit(&mut state, &network, &tip, planned).unwrap();
         network.check_sedna_state(&state, 2).unwrap();
@@ -151,7 +68,8 @@ mod tests {
             (b"".as_slice(), false),
             (b"sedna-height-v2".as_slice(), false),
             (b"sedna-height-v3".as_slice(), false),
-            (b"sedna-height-v4".as_slice(), true),
+            (b"sedna-height-v4".as_slice(), false),
+            (b"sedna-height-v5".as_slice(), true),
         ] {
             let mut state = FlatState::new();
             state
@@ -169,52 +87,38 @@ mod tests {
     }
 
     #[test]
-    fn bundle_only_roads_settle_once_on_the_correct_parent() {
+    fn checkpoint_only_roads_leave_balances_alone_even_when_pipelined() {
         let mut network = Network::giga_testnet_0(30_000_000);
         network.sedna_height = Some(1);
         network.missing_account_balance = None;
-        let mut state = FlatState::new();
-        let genesis = [(A, 40), (B, 30), (FEE_COLLECTOR, 10)].map(|(payer, balance)| Write {
-            key: balance_key(&payer).to_vec(),
-            value: Some(U256::from(balance).to_be_bytes::<32>().to_vec()),
-        });
-        state.apply(0, &genesis).unwrap();
+        let mut state = FlatState::with_account(0, A, U256::from(40), 0, vec![], []).unwrap();
+        let checkpoint = |height, value| {
+            let mut road = empty_road(&network, height);
+            road.sedna.as_mut().unwrap().changes.push(Write {
+                key: [b"tx/".as_slice(), &[9; 32]].concat(),
+                value,
+            });
+            road
+        };
         let tip = Tip::default();
         let first = plan(
             &Sequential,
             &state,
             &network,
             &tip,
-            charge(&network, 1, BTreeMap::from([(A, 15), (B, 30)])),
+            checkpoint(1, Some(vec![0])),
         )
         .unwrap();
-        // A stale balance would authorize spending 26 of A's remaining 25.
-        assert!(plan_next(
-            &Sequential,
-            &state,
-            &network,
-            &first,
-            charge(&network, 2, BTreeMap::from([(A, 26)]))
-        )
-        .is_err());
-        let second = plan_next(
-            &Sequential,
-            &state,
-            &network,
-            &first,
-            charge(&network, 2, BTreeMap::from([(A, 25)])),
-        )
-        .unwrap();
-        assert_eq!(state.balance(&A).unwrap(), U256::from(40));
-        let applied = commit(&mut state, &network, &tip, first).unwrap();
-        assert!(applied.output.receipts.is_empty());
-        assert_eq!(applied.output.gas_used, 0);
-        assert_eq!(state.balance(&A).unwrap(), U256::from(25));
-        assert_eq!(state.balance(&B).unwrap(), U256::ZERO);
-        assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::from(55));
-        commit(&mut state, &network, &applied.tip, second).unwrap();
-        assert_eq!(state.balance(&A).unwrap(), U256::ZERO);
-        assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::from(80));
+        let second = plan_next(&Sequential, &state, &network, &first, checkpoint(2, None)).unwrap();
+        let mut head = tip;
+        for planned in [first, second] {
+            let applied = commit(&mut state, &network, &head, planned).unwrap();
+            assert!(applied.output.receipts.is_empty());
+            assert_eq!(applied.output.gas_used, 0);
+            assert_eq!(state.balance(&A).unwrap(), U256::from(40));
+            assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::ZERO);
+            head = applied.tip;
+        }
     }
 
     #[test]
@@ -235,15 +139,15 @@ mod tests {
             key: [b"tx/".as_slice(), &[index; 32]].concat(),
             value: value.map(|byte| vec![byte]),
         };
-        let mut first = charge(&network, 1, BTreeMap::new());
+        let mut first = empty_road(&network, 1);
         first.sedna.as_mut().unwrap().changes = vec![row(0, Some(1)), row(1, Some(2))];
         let tip = Tip::default();
         let initial = plan(&Sequential, &state, &network, &tip, first).unwrap();
         let tip = commit(&mut state, &network, &tip, initial).unwrap().tip;
 
-        // Seal the same fee debit without new Sedna rows, then apply those
+        // Seal the same road without new Sedna rows, then apply those
         // rows independently to obtain the reference full-state checksum.
-        let second = || charge(&network, 2, BTreeMap::from([(A, 25)]));
+        let second = || empty_road(&network, 2);
         let mut reference = state.clone();
         let plain = plan(&Sequential, &reference, &network, &tip, second()).unwrap();
         let expected = commit(&mut reference, &network, &tip, plain).unwrap();
@@ -276,7 +180,7 @@ mod tests {
         let run = |deletions: bool| {
             let mut state = FlatState::new();
             let tip = Tip::default();
-            let mut road = charge(&network, 1, BTreeMap::new());
+            let mut road = empty_road(&network, 1);
             if deletions {
                 let delta = road.sedna.as_mut().unwrap();
                 // An ID first seen on its expiry road leaves only deletions.
@@ -295,16 +199,5 @@ mod tests {
         assert_eq!(empty.receipt_hash, deleted.receipt_hash);
         assert_ne!(empty.bud_hash, deleted.bud_hash);
         assert_ne!(empty.tip.app_hash, deleted.tip.app_hash);
-    }
-
-    #[test]
-    fn absent_testnet_account_cannot_pay_bundle_fees() {
-        let mut network = Network::giga_testnet_0(30_000_000);
-        network.sedna_height = Some(1);
-        let state = FlatState::new();
-        let decoded = charge(&network, 1, BTreeMap::from([(A, 1)]));
-        let result = plan(&Sequential, &state, &network, &Tip::default(), decoded);
-        assert!(matches!(result, Err(ExecuteError::Apply(_))));
-        assert!(state.is_empty());
     }
 }

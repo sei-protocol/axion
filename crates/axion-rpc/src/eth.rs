@@ -296,43 +296,51 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
     Ok(account(chain, address)?.map_or(U256::ZERO, |info| info.balance))
 }
 
-/// Enforce the batch limit during parsing, before allocating for a large
-/// array or taking the chain lock. A malformed address fails the whole poll.
+/// Bound both count and decoded bytes before submitting any bundle.
+/// Malformed hex and oversized individual wires are positional refusals.
 #[cfg(feature = "sedna")]
-struct DepositAddresses(Vec<[u8; 20]>);
+struct SednaWires(Vec<Result<Vec<u8>, String>>);
 
 #[cfg(feature = "sedna")]
-impl<'de> serde::Deserialize<'de> for DepositAddresses {
+impl<'de> serde::Deserialize<'de> for SednaWires {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::{Error, SeqAccess, Visitor};
-        struct Addresses;
-        impl<'de> Visitor<'de> for Addresses {
-            type Value = DepositAddresses;
+        struct Wires;
+        impl<'de> Visitor<'de> for Wires {
+            type Value = SednaWires;
 
             fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                out.write_str("1 to 64 deposit addresses")
+                out.write_str("1 to 64 Sedna bundles with at most 1 MiB of wire data")
             }
 
             fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-                let mut addresses = Vec::new();
+                let mut wires = Vec::new();
+                let mut remaining = 1 << 20;
                 while let Some(encoded) = seq.next_element::<&str>()? {
-                    if addresses.len() == 64 {
+                    if wires.len() == 64 {
                         return Err(S::Error::invalid_length(65, &self));
                     }
-                    let digits = encoded.strip_prefix("0x").ok_or_else(|| {
-                        S::Error::custom("expected a 0x-prefixed deposit address")
-                    })?;
-                    let mut address = [0; 20];
-                    hex::decode_to_slice(digits, &mut address).map_err(S::Error::custom)?;
-                    addresses.push(address);
+                    let digits = encoded.strip_prefix("0x").unwrap_or(encoded);
+                    let size = digits.len().div_ceil(2);
+                    if size > remaining {
+                        return Err(S::Error::custom("Sedna batch exceeds 1 MiB"));
+                    }
+                    remaining -= size;
+                    wires.push(if size > MAX_RAW_TX {
+                        Err(format!(
+                            "oversized data: bundle size {size}, limit {MAX_RAW_TX}"
+                        ))
+                    } else {
+                        hex::decode(digits).map_err(|e| format!("invalid bundle hex: {e}"))
+                    });
                 }
-                if addresses.is_empty() {
+                if wires.is_empty() {
                     return Err(S::Error::invalid_length(0, &self));
                 }
-                Ok(DepositAddresses(addresses))
+                Ok(SednaWires(wires))
             }
         }
-        deserializer.deserialize_seq(Addresses)
+        deserializer.deserialize_seq(Wires)
     }
 }
 
@@ -597,26 +605,23 @@ pub(crate) fn register<C: Chain>(
         send_transaction(&rpc, &params).await
     })?;
     #[cfg(feature = "sedna")]
-    module.register_async_method("sedna_getDeposits", |params, rpc, _| async move {
-        let permit = Arc::clone(&rpc.sedna_deposit_reads)
+    module.register_async_method("sedna_sendBundles", |params, rpc, _| async move {
+        // Share the single-wire concurrency limit. Hold the permit on the
+        // blocking worker even if the caller disconnects during verification.
+        let permit = Arc::clone(&rpc.sedna_verifiers)
             .try_acquire_owned()
-            .map_err(|_| failed("Sedna deposit reads busy"))?;
+            .map_err(|_| failed("Sedna verification busy"))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let DepositAddresses(addresses) = params.one()?;
-            // Read a single applied head. Synthetic balances for absent
-            // accounts cannot cover Sedna fees, even on a funded testnet.
-            let chain = rpc.chain();
-            let balances = addresses
-                .iter()
-                .map(|address| chain.state().balance(address).map_err(state_failed))
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(chain);
+            let SednaWires(wires) = params.one()?;
+            let replies = C::submit_sedna_batch(&rpc, wires);
             Ok::<_, ErrorObjectOwned>(
-                addresses
-                    .iter()
-                    .zip(balances)
-                    .map(|(address, amount)| (data(address), quantity(amount)))
+                replies
+                    .into_iter()
+                    .map(|reply| match reply {
+                        Ok(id) => (Some(data(&id)), None),
+                        Err(message) => (None, Some(message)),
+                    })
                     .collect::<Vec<_>>(),
             )
         })

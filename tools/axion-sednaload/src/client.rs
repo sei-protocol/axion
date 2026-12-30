@@ -1,6 +1,7 @@
 //! Multi-lane Sedna RPC dissemination client with planner and adaptive ratchet.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axion_sedna::{
@@ -147,6 +148,15 @@ pub struct SendOutcome {
     pub stop_reason: Option<String>,
 }
 
+// The remaining planner inputs are immutable for the life of the client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlanKey {
+    eligible: usize,
+    payload_len: usize,
+    byzantine: usize,
+    fixed_symbol_grid: bool,
+}
+
 /// Client that plans coded symbols, fans bundles to validator lanes via
 /// `sedna_sendBundle`, and ratchets non-responsive lanes across repair rounds.
 pub struct SednaClient {
@@ -154,6 +164,7 @@ pub struct SednaClient {
     ratchet: SenderRatchet,
     config: SednaPlanConfig,
     fixed_symbol_grid: bool,
+    last_plan: Mutex<Option<(PlanKey, RoundPlan)>>,
 }
 
 impl SednaClient {
@@ -175,6 +186,7 @@ impl SednaClient {
             // Changing K can change the granularity of PIVOT-K payouts.
             // Fewer wire bytes can also raise the minimum bid per byte.
             fixed_symbol_grid: config.bounty != 0 || config.fee_per_byte != 0,
+            last_plan: Mutex::new(None),
             config,
         })
     }
@@ -200,7 +212,22 @@ impl SednaClient {
         if n == 0 || byzantine >= n {
             return None;
         }
-        match self.config.variant {
+        // Reuse only the coding dimensions. Lane sampling, quoting and
+        // signing still happen separately for every prepared payload.
+        let key = PlanKey {
+            eligible: n,
+            payload_len,
+            byzantine,
+            fixed_symbol_grid: self.fixed_symbol_grid,
+        };
+        let cached = *self
+            .last_plan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, plan)) = cached.filter(|(k, _)| *k == key) {
+            return Some(plan);
+        }
+        let plan = match self.config.variant {
             Variant::Rateless => {
                 let planner = if self.fixed_symbol_grid {
                     plan_rateless_with_gas
@@ -217,14 +244,14 @@ impl SednaClient {
                     self.config.gas_limit,
                     &[64, 128, 256, 512, 1024],
                 )?;
-                Some(RoundPlan {
+                RoundPlan {
                     variant: Variant::Rateless,
                     lanes: p.lanes,
                     symbols_per_lane: p.symbols_per_lane,
                     symbol_len: u16::try_from(p.symbol_len).ok()?,
                     decode_threshold: u16::try_from(p.decode_threshold).ok()?,
                     total_bytes: p.total_bytes,
-                })
+                }
             }
             Variant::Mds => {
                 let p = plan_mds_with_gas(
@@ -234,16 +261,21 @@ impl SednaClient {
                     payload_len,
                     self.config.gas_limit,
                 )?;
-                Some(RoundPlan {
+                RoundPlan {
                     variant: Variant::Mds,
                     lanes: p.lanes,
                     symbols_per_lane: 1,
                     symbol_len: u16::try_from(p.share_bytes).ok()?,
                     decode_threshold: u16::try_from(p.threshold).ok()?,
                     total_bytes: p.total_bytes,
-                })
+                }
             }
-        }
+        };
+        *self
+            .last_plan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((key, plan));
+        Some(plan)
     }
 
     /// Samples `plan.lanes` eligible lanes, encodes fresh bundles starting at
@@ -668,7 +700,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use axion_sedna::Bundle;
 
@@ -791,14 +823,47 @@ mod tests {
             };
             SednaClient::new(endpoints, [1; 32], config).unwrap()
         };
-        let plan = client(0, 0).plan_for_payload(3382, 1).unwrap();
+        let auto = client(0, 0);
+        let plan = auto.plan_for_payload(3382, 1).unwrap();
         assert_eq!((plan.symbols_per_lane, plan.total_bytes), (1, 6028));
-        let fixed = client(0, 0)
-            .with_fixed_symbol_grid()
-            .plan_for_payload(3382, 1);
+        let fixed = auto.with_fixed_symbol_grid().plan_for_payload(3382, 1);
         assert_eq!(fixed, client(1000, 0).plan_for_payload(3382, 1));
         assert_eq!(fixed, client(0, 70).plan_for_payload(3382, 1));
         assert_eq!(fixed.unwrap().symbols_per_lane, 19);
+    }
+
+    #[test]
+    fn repeated_plans_track_payload_length_fault_bound_and_exclusions() {
+        let endpoints = (0..5)
+            .map(|i| LaneEndpoint {
+                lane: [i; 32],
+                rpc_url: "http://127.0.0.1:9000".into(),
+            })
+            .collect();
+        let config = SednaPlanConfig {
+            gas_limit: 250_000,
+            max_misses: 1,
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(endpoints, [1; 32], config).unwrap();
+        let short = client.plan_for_payload(3382, 1).unwrap();
+        assert_eq!(client.plan_for_payload(3382, 1), Some(short));
+        assert_eq!(short.lanes, 4);
+        assert_eq!(client.plan_for_payload(3382, 4).unwrap().lanes, 5);
+        assert_eq!(client.plan_for_payload(3382, 1), Some(short));
+
+        let payload = vec![0x42; 4408];
+        let plan = client.plan_for_payload(payload.len(), 1).unwrap();
+        assert_eq!(plan.lanes, 5);
+        assert_eq!(client.ratchet().round(), 0);
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let round = client
+            .prepare_round(&key, &payload, 0, 32, [0; SIGMA_LEN], &plan, 1, 1)
+            .unwrap();
+        client.observe_and_ratchet(&round.bundles[..1], &[]);
+        assert_eq!(client.eligible_count(), 4);
+        assert_eq!(client.plan_for_payload(payload.len(), 1).unwrap().lanes, 4);
+        assert_eq!(client.ratchet().round(), 1);
     }
 
     #[test]

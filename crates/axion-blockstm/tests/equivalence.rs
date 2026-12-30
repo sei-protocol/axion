@@ -438,49 +438,61 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
                 continue;
             }
         };
-        assert_eq!(actual.outcomes, sequential.outcomes, "{case} ({name})");
-        let code = |info: &Option<AccountInfo>| {
-            info.as_ref()
-                .map(|info| info.code.clone().filter(|code| !code.is_empty()))
-        };
-        for address in actual.changes.keys().chain(sequential.changes.keys()) {
-            let changes = [&actual, sequential].map(|output| output.changes.get(address));
-            let [info, expected] = changes.map(|change| {
-                change.map_or_else(
-                    || state.account(*address).unwrap(),
-                    |change| change.info.clone(),
-                )
-            });
-            assert_eq!(info, expected, "{case} ({name}): {address}");
-            assert_eq!(code(&info), code(&expected), "{case} ({name}): {address}");
-            let reset =
-                |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
-            assert_eq!(
-                reset(changes[0]),
-                reset(changes[1]),
-                "{case} ({name}): {address}"
-            );
-            let slot = |change: Option<&AccountChange>, slot: U256| match change
-                .and_then(|change| change.storage.get(&slot))
-            {
-                Some(value) => *value,
-                None if reset(change) => U256::ZERO,
-                None => PreState::storage(&state, *address, slot).unwrap(),
-            };
-            for key in changes
-                .iter()
-                .flatten()
-                .flat_map(|change| change.storage.keys())
-            {
-                let values = changes.map(|change| slot(change, *key));
-                assert_eq!(
-                    values[0], values[1],
-                    "{case} ({name}): {address} slot {key}"
-                );
-            }
-        }
+        assert_same_effects(&state, &actual, sequential, case, name);
     }
     sequential.ok()
+}
+
+// A read of an unchanged slot may appear in the sequential journal.
+// Compare the resolved values of the union of keys, including resets.
+fn assert_same_effects(
+    state: &FlatState,
+    actual: &EngineOutput,
+    sequential: &EngineOutput,
+    case: &str,
+    name: &str,
+) {
+    assert_eq!(actual.outcomes, sequential.outcomes, "{case} ({name})");
+    let code = |info: &Option<AccountInfo>| {
+        info.as_ref()
+            .map(|info| info.code.clone().filter(|code| !code.is_empty()))
+    };
+    for address in actual.changes.keys().chain(sequential.changes.keys()) {
+        let changes = [actual, sequential].map(|output| output.changes.get(address));
+        let [info, expected] = changes.map(|change| {
+            change.map_or_else(
+                || state.account(*address).unwrap(),
+                |change| change.info.clone(),
+            )
+        });
+        assert_eq!(info, expected, "{case} ({name}): {address}");
+        assert_eq!(code(&info), code(&expected), "{case} ({name}): {address}");
+        let reset =
+            |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
+        assert_eq!(
+            reset(changes[0]),
+            reset(changes[1]),
+            "{case} ({name}): {address}"
+        );
+        let slot = |change: Option<&AccountChange>, slot: U256| match change
+            .and_then(|change| change.storage.get(&slot))
+        {
+            Some(value) => *value,
+            None if reset(change) => U256::ZERO,
+            None => PreState::storage(state, *address, slot).unwrap(),
+        };
+        for key in changes
+            .iter()
+            .flatten()
+            .flat_map(|change| change.storage.keys())
+        {
+            let values = changes.map(|change| slot(change, *key));
+            assert_eq!(
+                values[0], values[1],
+                "{case} ({name}): {address} slot {key}"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "exact-repair")]
@@ -593,6 +605,16 @@ fn keyed_calls(
     repeat_sender: bool,
     arguments: impl Fn(u8) -> [u8; 2],
 ) -> (FlatState, Vec<axion_evm_tx::DecodedTx>, Env) {
+    keyed_selectors(code, repeat_sender, false, arguments)
+}
+
+#[cfg(feature = "exact-repair")]
+fn keyed_selectors(
+    code: &[u8],
+    repeat_sender: bool,
+    mixed: bool,
+    arguments: impl Fn(u8) -> [u8; 2],
+) -> (FlatState, Vec<axion_evm_tx::DecodedTx>, Env) {
     let target = [0xc0; 20];
     let mut writes = account_writes(target, U256::ZERO, code);
     let mut raw = Vec::new();
@@ -608,6 +630,9 @@ fn keyed_calls(
             ));
         }
         let mut input = vec![0; 68];
+        if mixed {
+            input[3] = i % 3;
+        }
         let [first, second] = arguments(i);
         input[35] = first;
         input[67] = second;
@@ -712,7 +737,7 @@ fn predicted_handoffs_respect_real_sender_chains_and_refusals() {
                 gas_limit == 8_000_000
             );
             for vm in INTERPRETERS {
-                for mode in [38, 39] {
+                for mode in [38, 39, 40, 41, 42, 43, 44, 45, 46, 47] {
                     let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
                     let (out, st) = strategy
                         .execute_with_stats(&env, &txs, &state, &NoNatives)
@@ -740,7 +765,7 @@ fn a_wrong_handoff_can_never_substitute_for_validation() {
     env.gas_limit = 30_000_000;
     let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
     for vm in INTERPRETERS {
-        for mode in [38, 39] {
+        for mode in [38, 39, 40, 41, 42, 43, 44, 45, 46, 47] {
             let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
             for step in 0..3 {
                 let (out, st) = strategy
@@ -843,6 +868,261 @@ fn adaptive_projection_is_only_a_queue_hint() {
 
 #[cfg(feature = "exact-repair")]
 #[test]
+fn a_cold_sparse_guess_can_be_challenged_before_stm() {
+    // The second word is unique. The first determines four hot keys.
+    // The third case includes a discarded read and private writes.
+    for (code, veto, miss) in [
+        (&hex!("6004358054600101805f52905560205ff3")[..], 1, 0),
+        (&hex!("6024358054600101805f52905560205ff3")[..], 0, 0),
+        (
+            &hex!("60043554506024358054600101805f52905560205ff3")[..],
+            1,
+            1,
+        ),
+    ] {
+        let (state, txs, mut env) = keyed_calls(code, false, |i| [1 + i % 4, 64 + i]);
+        env.gas_limit = 30_000_000;
+        let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        for vm in INTERPRETERS {
+            for mode in [43, 44, 45, 46, 47] {
+                let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+                let (out, st) = strategy
+                    .execute_with_stats(&env, &txs, &state, &NoNatives)
+                    .unwrap();
+                assert_same_effects(&state, &out, &oracle, "cold address veto", "first visit");
+                assert_eq!((st.basis, st.veto, st.miss), (2, veto, miss));
+                if veto == 1 {
+                    assert_eq!((st.address_fit, st.projection, st.ordered), (20, 1, 0));
+                } else {
+                    assert_eq!(st.route, 1);
+                }
+                if miss == 1 {
+                    // No retries reveal the false sharing. The next
+                    // visit must learn from actual storage effects.
+                    assert_eq!(st.retried, 0);
+                    for visit in 1..=3 {
+                        let (out, st) = strategy
+                            .execute_with_stats(&env, &txs, &state, &NoNatives)
+                            .unwrap();
+                        assert_same_effects(&state, &out, &oracle, "false sharing", "later visit");
+                        assert_eq!((st.address_fit, st.veto), (0, 0));
+                        if visit == 1 {
+                            assert_eq!(st.ordered, 20);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn a_cached_sparse_rule_is_checked_on_the_first_hot_batch() {
+    // When word one is below 21, the contract uses that word. Otherwise
+    // it uses word two. Keep the same selector, code and target throughout.
+    let code = hex!("601460043511600f576004356013565b6024355b8054600101805f52905560205ff3");
+    let cold = keyed_calls(&code, false, |i| [32 + i % 4, 64 + i]);
+    let hot = keyed_calls(&code, false, |i| [1 + i % 4, 64 + i]);
+    for vm in INTERPRETERS {
+        let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), 44);
+        for ((state, txs, env), stage) in [(&cold, 0), (&hot, 1), (&hot, 2)] {
+            let mut env = *env;
+            env.gas_limit = 30_000_000;
+            let oracle = Sequential.execute(&env, txs, state, &NoNatives).unwrap();
+            let (out, st) = strategy
+                .execute_with_stats(&env, txs, state, &NoNatives)
+                .unwrap();
+            assert_same_effects(state, &out, &oracle, "cached address veto", "mode 44");
+            match stage {
+                0 => assert_eq!((st.route, st.projection, st.veto), (1, 2, 0)),
+                1 => assert_eq!(
+                    (st.basis, st.veto, st.address_fit, st.projection),
+                    (2, 1, 20, 1)
+                ),
+                _ => assert_eq!(
+                    (st.basis, st.veto, st.address_fit, st.projection),
+                    (1, 0, 0, 1)
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn opening_key_projection_validates_hidden_dependencies_and_recovers() {
+    // Contrast a useful first read with a discarded load followed by
+    // updates to a hidden slot. Repeat senders and gas refusals must
+    // leave both outcomes and writes identical to the serial VM.
+    for (code, hidden) in [
+        (&hex!("6004358054600101805f52905560205ff3")[..], false),
+        (&hex!("60043554505f8054600101805f52905560205ff3")[..], true),
+        (
+            &hex!("60043554506024358054600101805f52905560205ff3")[..],
+            true,
+        ),
+    ] {
+        for repeat in [true, false] {
+            let (state, txs, mut env) = keyed_calls(code, repeat, |i| [1 + i % 4, 9 + i % 3]);
+            if !repeat {
+                env.gas_limit = 30_000_000;
+            }
+            let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+            for vm in INTERPRETERS {
+                let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), 42);
+                let mut expensive = false;
+                for visit in 0..3 {
+                    let (out, st) = strategy
+                        .execute_with_stats(&env, &txs, &state, &NoNatives)
+                        .unwrap();
+                    assert_same_effects(&state, &out, &oracle, "opening key", "mode 42");
+                    if visit == 0 {
+                        assert_eq!(st.address_fit, 20);
+                        assert_eq!(st.projection, 1);
+                        if !hidden && !repeat {
+                            assert_eq!((st.retried, st.ordered), (0, 0));
+                        }
+                        expensive = st.retried > txs.len() / 8;
+                    } else if expensive {
+                        assert_eq!(st.address_fit, 0);
+                        if visit == 1 {
+                            assert!(st.ordered >= 20);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn short_chains_survive_publication_and_refusals() {
+    // The first 80 calls update four hot keys. Each of the remaining
+    // 24 keys occurs twice, 24 indices apart, outside the training set.
+    let code = hex!("6004358054600101805f52905560205ff3");
+    for repeat in [false, true] {
+        let (state, txs, env) = keyed_selectors(&code, repeat, true, |i| {
+            [
+                if i <= 80 { 1 + i % 4 } else { 5 + i % 24 },
+                60 + (i / 4) % 2,
+            ]
+        });
+        for vm in INTERPRETERS {
+            for mode in [44, 45, 46, 47] {
+                let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), mode);
+                for gas_limit in [30_000_000, 8_000_000, 30_000_000] {
+                    let env = Env { gas_limit, ..env };
+                    let oracle = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+                    let (out, st) = strategy
+                        .execute_with_stats(&env, &txs, &state, &NoNatives)
+                        .unwrap();
+                    assert_same_effects(&state, &out, &oracle, "short chains", "replay");
+                    if mode == 44 {
+                        assert_eq!((st.chains, st.linked), (4, 80));
+                    } else {
+                        assert_eq!((st.chains, st.linked), (28, 128));
+                        if !repeat && gas_limit == 30_000_000 {
+                            assert_eq!((st.retried, st.ordered + st.verified), (0, 128));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn cached_mixed_plan_expires_and_a_wrong_plan_is_evicted_after_publication() {
+    // All batches have identical code, destination and selector mix.
+    // The branch switches key fields when the first argument exceeds 20.
+    let code = hex!("601460043511600f576004356013565b6024355b8054600101805f52905560205ff3");
+    let first = keyed_selectors(&code, false, true, |i| [1 + i % 4, 9 + i % 3]);
+    let second = keyed_selectors(&code, false, true, |i| [32 + i % 4, 9 + i % 3]);
+    for vm in INTERPRETERS {
+        let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), 47);
+        for step in 0..=11 {
+            let (state, txs, env) = if step < 9 { &first } else { &second };
+            let env = Env {
+                gas_limit: 30_000_000,
+                ..*env
+            };
+            let oracle = Sequential.execute(&env, txs, state, &NoNatives).unwrap();
+            let (out, st) = strategy
+                .execute_with_stats(&env, txs, state, &NoNatives)
+                .unwrap();
+            assert_same_effects(state, &out, &oracle, "mixed selectors", "cached plan");
+            assert_eq!(st.projection, if step < 10 { 1 } else { 2 });
+            match step {
+                0 | 8 | 10 => assert_eq!((st.ordered, st.refit), (20, 1)),
+                9 => assert_eq!((st.ordered, st.miss), (0, 1)),
+                _ => assert_eq!(
+                    (st.ordered, st.joined, st.verified, st.miss),
+                    (0, 20, 128, 0)
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn an_expired_projection_needs_a_full_check_and_a_constant_sample_does_not_renew_it() {
+    let code = hex!("6004358054600101805f52905560205ff3");
+    let training = keyed_selectors(&code, false, true, |i| [1 + i % 4, 9 + i % 3]);
+    let concentrated = keyed_selectors(&code, false, true, |i| {
+        [if i <= 20 { 1 } else { 1 + i % 4 }, 9 + i % 3]
+    });
+    for vm in INTERPRETERS {
+        let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), 47);
+        for step in 0..=9 {
+            let (state, txs, env) = if step == 8 { &concentrated } else { &training };
+            let env = Env {
+                gas_limit: 30_000_000,
+                ..*env
+            };
+            let oracle = Sequential.execute(&env, txs, state, &NoNatives).unwrap();
+            let (out, st) = strategy
+                .execute_with_stats(&env, txs, state, &NoNatives)
+                .unwrap();
+            assert_same_effects(state, &out, &oracle, "expiry", "clique");
+            assert_eq!((st.projection, st.chains), (1, 4));
+            assert_eq!(st.ordered, if (1..=7).contains(&step) { 0 } else { 20 });
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
+fn a_successful_prefix_refit_replaces_the_old_rule() {
+    let code = hex!("601460043511600f576004356013565b6024355b8054600101805f52905560205ff3");
+    let first = keyed_calls(&code, false, |i| [1 + i % 4, 9 + i % 3]);
+    let second = keyed_calls(&code, false, |i| [32 + i % 4, 9 + i % 3]);
+    for vm in INTERPRETERS {
+        let strategy = axion_blockstm::ExactRepair::with_mode(engine(vm), 47);
+        for (step, (state, txs, env)) in [&first, &second, &second].into_iter().enumerate() {
+            let env = Env {
+                gas_limit: 30_000_000,
+                ..*env
+            };
+            let oracle = Sequential.execute(&env, txs, state, &NoNatives).unwrap();
+            let (out, st) = strategy
+                .execute_with_stats(&env, txs, state, &NoNatives)
+                .unwrap();
+            assert_same_effects(state, &out, &oracle, "prefix refit", "switch");
+            assert_eq!(st.projection, if step == 0 { 1 } else { 2 });
+            assert_eq!(st.refit, usize::from(step < 2));
+            if step == 1 {
+                assert_eq!(st.miss, 1);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact-repair")]
+#[test]
 fn adaptive_models_survive_switches_and_repeated_senders() {
     // Reuse each model across shuffled, separately initialized batches.
     // The target and code hash remain the same. A call uses its first
@@ -851,7 +1131,7 @@ fn adaptive_models_survive_switches_and_repeated_senders() {
     let engines = INTERPRETERS
         .into_iter()
         .flat_map(|vm| {
-            [33, 34, 35, 36, 37, 38, 39]
+            [33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]
                 .map(|mode| axion_blockstm::ExactRepair::with_mode(engine(vm), mode))
         })
         .collect::<Vec<_>>();

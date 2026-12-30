@@ -1,6 +1,7 @@
 //! Abstract interpretation for scheduling sampled direct calls. This only
-//! estimates work, never approves an effect. It does not read state, compute
-//! a digest or exponentiate. Numbers are rough compute costs in nanoseconds.
+//! estimates work, never approves an effect. Neither pass reads storage.
+//! Only the bounded address pass evaluates concrete hash inputs. Numbers
+//! in the cost pass are rough compute costs in nanoseconds.
 use alloy_primitives::U256;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -196,11 +197,22 @@ impl Memory {
 /// Follow a concrete control path until completion or the first unresolved
 /// condition. A budget violation or an unsupported operation declines.
 pub(crate) fn analyze(code: &[u8], input: &[u8]) -> Option<Estimate> {
+    interpret::<false>(code, input)
+}
+
+/// Stop at the first storage load. Its key is evidence about a possible
+/// partition only. A matching read need not imply a subsequent write.
+pub(crate) fn opening_key(code: &[u8], input: &[u8]) -> Option<U256> {
+    interpret::<true>(code, input)?.key
+}
+
+fn interpret<const ADDRESS: bool>(code: &[u8], input: &[u8]) -> Option<Estimate> {
     let mut e = Estimate::default();
+    let mut hashes = 0;
     let mut pc = 0;
     let mut stack = Vec::<Word>::with_capacity(16);
     let mut mem = Memory::default();
-    for _ in 0..16384 {
+    for _ in 0..if ADDRESS { 96 } else { 16384 } {
         if stack.len() > 128 {
             return None;
         }
@@ -253,7 +265,19 @@ pub(crate) fn analyze(code: &[u8], input: &[u8]) -> Option<Estimate> {
                 match op {
                     0x20 => {
                         cost = 350 * ((bytes.len() / 136 + 1) as u64);
-                        stack.push(if affected {
+                        stack.push(if ADDRESS {
+                            hashes += 1;
+                            if hashes > 2 || bytes.len() > 128 {
+                                return None;
+                            }
+                            let mut data = [0u8; 128];
+                            for (v, &b) in data.iter_mut().zip(bytes.iter()) {
+                                *v = u8::try_from(b).ok()?;
+                            }
+                            Known(U256::from_be_bytes(
+                                alloy_primitives::keccak256(&data[..bytes.len()]).0,
+                            ))
+                        } else if affected {
                             Storage(work.saturating_add(cost))
                         } else {
                             Opaque
@@ -327,6 +351,13 @@ pub(crate) fn analyze(code: &[u8], input: &[u8]) -> Option<Estimate> {
                     e.critical = e.critical.saturating_add(slot.weight());
                     return Some(e.unknown());
                 };
+                if ADDRESS {
+                    if op == 0x55 {
+                        return None;
+                    }
+                    e.key = Some(key);
+                    return Some(e);
+                }
                 e.key.get_or_insert(key);
                 if e.key != Some(key) {
                     e.other.get_or_insert(key);
@@ -464,6 +495,25 @@ mod tests {
         let dynamic_exponent = estimate("5f5460070a00", &[]);
         assert!(dynamic_exponent.critical >= 100);
     }
+    #[test]
+    fn opening_storage_address_is_bounded_and_abstains_on_unknown_inputs() {
+        let mut d = [0u8; 68];
+        d[35] = 1;
+        d[67] = 7;
+        let key = |prog: &str| opening_key(&hex::decode(prog).unwrap(), &d);
+        assert_eq!(key("60243554fe"), Some(U256::from(7)));
+        let hash = alloy_primitives::keccak256(&d[4..]);
+        assert_eq!(
+            key("60406004600037604060002054"),
+            Some(U256::from_be_bytes(hash.0))
+        );
+        assert_eq!(key("33600052602060002054"), None);
+        assert_eq!(key("608160002054"), None);
+        assert_eq!(key("5b600056"), None);
+        assert_eq!(key("6000600055600054"), None);
+        assert_eq!(key("5f5f20505f5f20505f5f2054"), None);
+    }
+
     #[test]
     fn bounded_on_invalid_and_unsupported_paths() {
         for code in ["ff", "90", "7f010203", "5b5f56", "61ffff5100", "f1"] {

@@ -266,14 +266,26 @@ impl Plan {
         }
     }
 
-    pub(super) fn from_labels(labels: Vec<Option<u64>>) -> Option<Self> {
+    pub(super) fn from_labels(labels: Vec<Option<u64>>, include_small: bool) -> Option<Self> {
         let n = labels.len();
         let mut counts = HashMap::<u64, usize, Fx>::default();
         for key in labels.iter().flatten() {
             *counts.entry(*key).or_default() += 1;
         }
         let floor = n.div_ceil(MAX_LABELS).max(4);
-        counts.retain(|_, v| *v >= floor);
+        // The support floor decides whether to trust the projection.
+        // Once it passes, splitting even a pair across workers can lose
+        // prevalidation for a whole window. Fit the smaller groups if
+        // they all fit within the existing label cap.
+        let cutoff = if include_small
+            && counts.values().filter(|&&n| n >= 2).count() <= MAX_LABELS
+            && counts.values().filter(|&&n| n >= floor).sum::<usize>() * 8 >= n
+        {
+            2
+        } else {
+            floor
+        };
+        counts.retain(|_, v| *v >= cutoff);
         if counts.is_empty() || counts.len() > MAX_LABELS {
             return None;
         }
@@ -445,10 +457,29 @@ mod tests {
     }
 
     #[test]
+    fn small_groups_cannot_create_support_or_evict_established_queues() {
+        let pairs = |n| (1..=n).flat_map(|i| [Some(i), Some(i)]);
+        assert!(Plan::from_labels(pairs(64).collect(), true).is_none());
+        let masks = |n| {
+            std::iter::repeat_n(Some(0), 128)
+                .chain(pairs(n))
+                .chain([None, Some(n + 1)])
+                .collect::<Vec<_>>()
+        };
+        let full = Plan::from_labels(masks(255), true).unwrap();
+        assert_eq!((full.chains, full.linked, full.largest), (256, 638, 128));
+        let base = Plan::from_labels(masks(255), false).unwrap();
+        let capped = Plan::from_labels(masks(256), true).unwrap();
+        for plan in [base, capped] {
+            assert_eq!((plan.chains, plan.linked, plan.largest), (1, 128, 128));
+        }
+    }
+
+    #[test]
     fn inferred_chains_can_outnumber_diagnostic_groups() {
         for k in [17, 36, 68, 256] {
             let labels = (0..k * 64).map(|i| Some((i % k) as u64)).collect();
-            let plan = Plan::from_labels(labels).unwrap();
+            let plan = Plan::from_labels(labels, false).unwrap();
             assert_eq!(plan.chains, k);
             assert_eq!(plan.largest, 64);
             for start in [20, 2068] {

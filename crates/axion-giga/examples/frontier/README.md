@@ -6,8 +6,8 @@ exercise networking, consensus or live historical replay.
 
 ## Reproduction
 
-The implementation applies to the tree at sei-protocol/axion commit
-`5f2bddec871c5a090f92ca928a6a5531d602938f`. Run from the repository root.
+The cumulative patch applies to sei-protocol/axion at
+`da6d12d19edc616cfb642d20c261c35c81f990b1`. Run from the repository root.
 Fixture generation uses an authorized checkout of sei-load at
 `d0506ff4477d1f32ac3ad712a10f2eafdb7c75de` with Go 1.27.5. The fixture
 script works in a temporary copy and verifies all eighteen generated files.
@@ -706,3 +706,235 @@ admission 9, one chain and all calls ordered. Reruns and fallbacks are
 STM counters. Retries and repairs are reported separately for the ordered
 publisher. Timing includes planning, observation, validation, retries
 and fallback. These are local signed replays with synthetic traffic.
+
+## Testing a prediction before dispatch
+
+A call may contain a private identifier and a shared market. Observing
+that the identifier is unique tells us little about which argument the
+contract will use. A wrong prediction in mode 38 can cost a whole batch of
+STM retries before the online learner receives any evidence.
+
+Mode 44 challenges the proposed STM route on both new and cached rules.
+For a sample of 20 calls, let each candidate rule induce a partition of
+the calls. Select a pair that the incumbent separates and that the largest
+number of distinct competing partitions join. Assuming agreement, remove
+the contradicted alternatives and repeat once. Under the existing
+half-mass prior on the incumbent, each such disagreement has probability
+at most one half, so maximising this probability maximises the binary
+entropy of the predicted answer. This is a query heuristic. Real storage
+dependencies need not follow any of those partitions.
+
+Interpret at most four calls to their first SLOAD without reading storage.
+The address interpreter stops after 96 instructions and permits at most
+two concrete hashes of at most 128 bytes each. A missing input, unknown
+key, unsupported path or preceding store can prevent an answer.
+If two sampled calls predicted apart open the same slot, cancel the STM
+bypass. Only then try to place calls by a matching address partition.
+The fit requires equality on all 190 pairs of the first 20 calls and the
+usual projection and group support filters. Failure leaves the existing
+empirical prefix available. An unchallenged dense batch in mode 44 keeps
+its empirical prefix.
+
+All later reads, gas accounting and publication checks still apply.
+A common first read might never be written. After static placement, inspect
+the sampled trials for a storage read supplied by this batch. If none
+exists, force empirical training next time and suppress address guesses
+for eight eligible visits. Expensive retries and fallback can also trigger
+this cooldown. A read of some other updated slot or a reset can keep a poor
+guess alive. The observation can only affect scheduling.
+
+| Mode | Experiment |
+| --- | --- |
+| 38 | Reference hybrid with projected contention and STM handoffs |
+| 40 | Compare longest projected chain to one worker's share |
+| 41 | Give long accepted paths priority in mode 39 |
+| 42 | Try the opening address fit on eligible prefix routes |
+| 43 | Add a challenge before cold STM dispatch to mode 42 |
+| 44 | Challenge both cold and cached STM dispatch, and restrict static fits to challenged batches |
+
+Modes 43 and 44 also admit a competing first field when it is the only
+repeated varying field. Static fits and challenges require one selector
+and a short screen. The default engine is unchanged.
+
+### Replays
+
+From the repository root, the first command works without external files.
+Setting LOADS as above adds the signed CLOB control and enables the second
+experiment. Use separate output directories.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+bash "$lab/challenge.sh" target/challenge-results
+bash "$lab/span.sh" target/span-results
+```
+
+Challenge and Repeat each use 16 fresh sample permutations with both a
+misleading private field (Decoy) and an accurate private field (the first
+batch of Depth). They use eight and four shared keys respectively.
+Guard uses another 16 permutations and eight keys. Flip changes from
+two private batches to two shared batches twice per replay. Its argument
+distributions stay fixed while a flag changes the key expression. The
+order control reuses the 16,000 signed calls of flow-holdout. Broad
+repeats the older Switch, Blend, Decoy and Depth schedule with two
+stock controls. Transition tests another twelve permutations, four each
+with four, eight and sixteen shared keys. Each permutation starts with
+two private batches followed by two shared batches. Onset denotes the
+first batch after a switch to shared keys, regardless of the chosen route.
+
+Span tests equal projected collision counts at different peak depths.
+Level and Peak both have 15.5 earlier peers per call and longest chains
+of 32 and 80. Shallow and Spike each have 28 groups and six earlier
+peers per call, with longest chains of 16 and 40. Cold starts use one
+profile per seed in rotating order. Warm starts keep the model for
+eight successive batches of each profile.
+
+Both reports sum elapsed times within each pass, divide reference time
+by candidate time and report the median across four passes. A value
+above one favours the candidate. A fixture win compares total time over
+all four passes. The range is descriptive. All timed committed results
+are compared to the sequential replay. Separate CHECK_OUTPUT runs also
+compare the per-transaction engine outcomes. CSV fields `veto`,
+`address_fit`, `peak` and `priority` count cancelled bypasses, calls in a
+successful static fit, the largest projected group and prioritised
+edges. On a static fit `disagreement` also flags absent read support.
+
+### Local observations
+
+These are eight-thread Rust Giga replays of constructed signed calls.
+The absolute times depend on the host. A pass starts each fixture with
+a fresh model. The same calls are repeated across arms and passes.
+The baseline is mode 38 unless indicated. The early timing runs were
+made during development. The mode 44 rows use the final implementation
+with the read-support check and the two-field screen correction.
+
+| Trial | Mode | Wall ratio | Range over passes | Engine ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Matched collision counts | 40 | 0.992 | 0.891 to 1.071 | 0.932 |
+| Matched collision counts | 41 | 0.923 | 0.832 to 0.978 | 0.869 |
+| Cold | 42 | 1.084 | 1.009 to 1.156 | 1.074 |
+| Fresh cold | 42 | 0.948 | 0.918 to 0.995 | 0.998 |
+| Warm | 42 | 1.078 | 1.012 to 1.314 | 1.127 |
+| Fresh warm | 42 | 1.086 | 0.797 to 1.155 | 1.065 |
+| Challenge, shared | 43 | 1.746 | 1.602 to 2.124 | 2.062 |
+| Challenge, private | 43 | 0.814 | 0.795 to 1.113 | 0.855 |
+| Repeat, shared | 43 | 1.301 | 0.884 to 1.691 | 1.575 |
+| Repeat, private | 43 | 0.930 | 0.851 to 1.326 | 1.063 |
+| Guard, shared | 44 | 1.406 | 1.253 to 1.655 | 1.640 |
+| Guard, private | 44 | 1.060 | 0.989 to 1.186 | 0.958 |
+| Flip, first shared batches | 44 | 1.660 | 1.464 to 2.082 | 2.185 |
+| Flip, all batches | 44 | 1.098 | 0.943 to 1.398 | 1.260 |
+| Signed order control | 44 | 0.985 | 0.818 to 1.111 | 0.950 |
+| Broad, four arms | 44 | 0.962 | 0.935 to 0.979 | 0.942 |
+| Transition, first shared batches | 44 | 1.728 | 1.518 to 1.892 | 2.284 |
+| Transition, four keys | 44 | 1.129 | 1.017 to 1.391 | 1.247 |
+| Transition, eight keys | 44 | 1.174 | 1.031 to 1.435 | 1.267 |
+| Transition, sixteen keys | 44 | 1.637 | 1.569 to 2.094 | 2.161 |
+| Transition, all batches | 44 | 1.368 | 1.233 to 1.476 | 1.622 |
+| Broad, two arms | 44 | 1.084 | 1.003 to 1.215 | 1.137 |
+
+Mode 44 won 15 of 16 shared Guard seeds, with 8,249 STM reruns and 47
+fallbacks falling to zero. It won only seven of 16 private seeds. In
+Transition it won all twelve schedules by total time, cancelling the
+sparse dispatch on all 48 first shared batches including repetitions.
+STM reruns fell from 3,573 to zero and lane retries from 3,555 to zero.
+The sixteen-key cases also benefit from the screen change. Their third
+field is constant, and the previous screen missed the first field.
+The improvement there cannot be attributed solely to the disputed pair.
+
+Broad changed routes on four of 192 batches. The mean of the two stock
+times divided by the time for mode 44 gave median ratios of 1.414 for
+wall time and 1.711 for engine time. The direction relative to mode 38
+reversed in a separate two-arm replay with reversed initial order.
+The signed order run did not activate the challenge. These results
+support a gain on contention changes. They leave the overall gain
+across a representative traffic distribution open.
+
+## Short queues and checks after parallel execution
+
+An accurate placement rule can still cause retries. The older scheduler
+uses the same frequency cutoff to decide whether there is enough evidence
+to use a rule and which calls to place together. It splits pairs and triples
+even when the rest of the batch strongly supports the rule. A single stale
+read can then cost the whole window its parallel validation result.
+
+Mode 45 separates those decisions. As before, groups of at least
+`max(4, ceil(n/256))` calls must cover at least one eighth of the batch.
+If all repeated groups fit in 256 labels, keep every group of size two or
+more together. Otherwise keep the original cutoff. Private calls remain
+free. The lane packer still assigns the longest groups first. Mode 46
+uses the same rule and also tries path 32 for short batches with several
+sampled selectors and at least one inferred chain.
+
+Mode 47 starts from mode 45. On a cached rule for a short batch with
+several sampled selectors, it can start all lanes together. This requires
+a supported partition, at most 2,048 calls and a largest group smaller
+than seven eighths of the batch rounded up. On path 26 the executor
+already has a full write index. After workers join, it checks the first
+20 calls against all 190 predicted pair relations. Missing evidence,
+a failed window check or a mismatch evicts that hint. The observation
+only affects future scheduling. The publisher independently checks
+read validity, remaining gas, rejections and batch interruptions.
+
+After seven uses the rule expires and the scheduler takes a full
+empirical sample. If every pair in that sample conflicts, the rest of
+the batch might still contain other groups. An expired mask can place
+that suffix once when it explains every observed edge and yields a
+supported partition. A constant sample cannot renew its lifetime.
+The next visit requires fresh evidence. A successful ordinary refit
+after a mismatch keeps the newly learned rule.
+
+### Reproduce
+
+This cumulative patch includes the opening-key experiments and applies
+to `sei-protocol/axion` at `da6d12d19edc616cfb642d20c261c35c81f990b1`.
+Use the pinned sei-load revision and Go version from the reproduction
+section. Go generates signed fixtures. The measured executor is Rust.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+export LOADS="$PWD/target/signed-fixtures"
+python3 -B "$lab/flow.py" /path/to/sei-load "$LOADS"
+python3 -B "$lab/holdout.py" "$LOADS"
+python3 -B "$lab/tail_flow.py" /path/to/sei-load "$LOADS"
+bash "$lab/tail.sh" target/tail-results
+```
+
+The two new schedules use unmodified CLOBv1 bytecode and 20,000
+nonce-zero senders each. Tail places 300 orders across eight markets
+and the other 200 in 40 pairs and 40 triples every 500 calls. Zipf draws
+each market independently with weight 1/rank across 100 markets.
+The control reuses the 16,000 signed holdout calls. The synthetic tail
+case uses 192 calls on four or eight hot keys and 32 more pairs per
+256 calls. Only the signed inputs and initial state reach the executor.
+
+The final comparison rotates modes 44, 45 and 47 through all six orders.
+For each pass, sum the times of the same batches for each mode, then
+divide the baseline total by the candidate total. The report gives the
+median and range of those six ratios, including a direct 45 to 47
+comparison. Wall time includes decode, plan and commit. Engine time
+includes scheduling and validation. A ratio above one favors the
+candidate. Separate CHECK_OUTPUT replays check transaction outcomes.
+All timed runs check committed outputs against sequential execution.
+The CSV column `joined` includes the number of footprints examined
+after lane execution. The `disagreement` column records a failed check.
+
+### Local results
+
+On eight threads, each signed pass replayed the same 56,000 generated
+CLOBv1 orders per mode. Four passes included stock Block-STM during
+development. Six more included mode 47. The first four combine the
+holdout and orders runs by pass number. These are paired speedups,
+with values above one favoring the candidate.
+
+| Baseline | Candidate | Passes | Median engine | Median wall | Wall range | Wall wins |
+|---|---|---:|---:|---:|---:|---:|
+| Stock Block-STM | 45 | 4 | 1.640 | 1.152 | 0.975 to 1.257 | 3 |
+| 44 | 45 | 10 | 1.184 | 1.040 | 0.855 to 1.272 | 6 |
+| 45 | 47 | 6 | 0.947 | 0.958 | 0.904 to 1.029 | 1 |
+
+Across the ten passes, mode 45 eliminated all 19,742 retries seen in
+mode 44. Both ran 9,950 calls in order. Wall time varied considerably.
+On the holdout alone, the median wall ratio was 0.903 in the first
+four passes and 1.153 in the last six. Mode 47 reduced ordered calls
+from 5,970 to 2,070 in those last six passes but usually took longer
+than mode 45. These timings apply only to the local replay.

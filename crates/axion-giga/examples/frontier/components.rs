@@ -51,6 +51,29 @@ fn call(profile: &str, ticket: usize, groups: usize) -> (u8, usize) {
 // expression and word five supplies a distinct update amount per call.
 const ROAD: usize = 256;
 
+// Matched collision counts with different longest chains. All four use
+// the second word and the same bytecode. The fixture parameter k controls
+// the distractors only. Multiplication by an odd number permutes the
+// tickets so contiguous key ranges cross the other argument categories.
+fn matched_key(profile: &str, ticket: usize) -> usize {
+    let t = (29 * ticket) % ROAD;
+    match profile {
+        // Sum of squares 8192. Mean earlier peers 15.5.
+        "level" => t / 32,
+        "peak" => match t {
+            0..80 => 0,
+            80..128 => 1 + (t - 80) / 16,
+            _ => 4 + (t - 128) / 8,
+        },
+        // Sum of squares 3328. Mean earlier peers 6. Both have 28 keys.
+        "shallow" if t < 192 => t / 16,
+        "shallow" => 12 + (t - 192) / 4,
+        "spike" if t < 40 => 0,
+        "spike" => 1 + (t - 40) / 8,
+        _ => unreachable!(),
+    }
+}
+
 // Two roads per phase. (Shared calls, shared keys) gives depths
 // 0, 8, 32, 32, 64, 8, 32, 0. Keep depth fixed across one share
 // change and share fixed across several depth changes.
@@ -82,8 +105,30 @@ fn arguments(profile: &str, ticket: usize, k: usize, road: usize, roads: usize) 
             third = base + 65 + (ticket / (2 * k)) % (k / 2);
             2
         }
-        "random" => {
+        "random" | "flip" => {
+            // Alternate two private batches with two hot batches. The
+            // candidate fields are distributed identically in both phases.
             second = base + 257 + ticket;
+            if profile == "flip" && road % 4 >= 2 {
+                1
+            } else {
+                3
+            }
+        }
+        "tail" => {
+            // Three quarters of calls use the k hot labels. The rest
+            // form 32 small pairs with the same per-call work.
+            second = base
+                + 257
+                + if ticket < 192 {
+                    (ticket + ticket / k) % k
+                } else {
+                    k + (ticket - 192) / 2
+                };
+            3
+        }
+        "level" | "peak" | "shallow" | "spike" => {
+            second = base + 33 + matched_key(profile, ticket);
             3
         }
         "depth" | "decoy" | "single" => {
@@ -204,11 +249,17 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
             | "switch"
             | "joint"
             | "random"
+            | "flip"
             | "burst"
             | "blend"
             | "depth"
             | "decoy"
             | "single"
+            | "level"
+            | "peak"
+            | "shallow"
+            | "spike"
+            | "tail"
     ) {
         return argument_fixture(name, profile, ops, groups, seed, n);
     }
@@ -274,6 +325,34 @@ pub(super) fn generated(name: &str, n: usize) -> Fixture {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn matched_collisions_leave_different_longest_chains() {
+        for (profile, keys, longest, pairs) in [
+            ("level", 8, 32, 7936),
+            ("peak", 20, 80, 7936),
+            ("shallow", 28, 16, 3072),
+            ("spike", 28, 40, 3072),
+        ] {
+            let mut seen = BTreeSet::new();
+            for road in 0..4 {
+                let mut actual = BTreeMap::new();
+                let mut crossed = BTreeMap::<_, BTreeSet<_>>::new();
+                for t in tickets(ROAD, 9137 + road as u64) {
+                    let [a, b, _, flag] = arguments(profile, t, 8, road, 4);
+                    assert_eq!(flag, 3);
+                    *actual.entry(b).or_insert(0usize) += 1;
+                    crossed.entry(b).or_default().insert(a);
+                }
+                assert_eq!(actual.len(), keys);
+                assert_eq!(actual.values().max(), Some(&longest));
+                assert_eq!(actual.values().map(|n| n * (n - 1)).sum::<usize>(), pairs);
+                assert!(actual.values().all(|&n| n >= 4));
+                assert!(crossed.values().all(|v| v.len() > 1));
+                assert!(actual.into_keys().all(|key| seen.insert(key)));
+            }
+        }
+    }
 
     #[test]
     fn depth_changes_independently_of_the_distractor() {

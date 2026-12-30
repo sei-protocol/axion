@@ -102,10 +102,18 @@ pub struct RepairStats {
     pub basis: usize,
     /// Ordered call pairs with equal projected keys, excluding self.
     pub pairs: u64,
-    /// Reused STM footprints sampled after workers joined.
+    /// Footprints sampled after STM or lane workers joined.
     pub joined: usize,
     /// Extra initial handoffs, after preserving the sender chains.
     pub parked: usize,
+    /// Maximum group size in the pre-execution projection.
+    pub peak: usize,
+    /// Initial edges on accepted paths longer than a worker's share.
+    pub priority: usize,
+    /// Number of calls whose opening keys supplied a placement rule.
+    pub address_fit: usize,
+    /// An opening-key witness contradicted a sparse prediction.
+    pub veto: usize,
 }
 
 // Shared by the selector and the window builder. No execution timers, code
@@ -179,8 +187,18 @@ impl ExactRepair {
     /// 37 also learns from read and write sets of joined STM workers.
     /// 38 adds predicted handoffs on the low-contention STM path.
     /// 39 also uses predicted handoffs on dense projected partitions.
+    /// 40 routes on longest projected chain instead of average contention.
+    /// 41 adds direct handoffs on overfull paths to mode 39.
+    /// 42 replaces eligible training prefixes in 38 with a bounded
+    /// interpretation of the opening storage address.
+    /// 43 checks discriminating pairs before trusting a cold STM bypass.
+    /// 44 checks cold and cached STM bypasses. Only a contradiction
+    /// makes a static address fit eligible to replace prefix execution.
+    /// 45 keeps small repeated labels together on supported projections.
+    /// 46 also tries direct publication on short mixed-selector roads.
+    /// 47 checks a cached mixed-selector plan after execution on path 26.
     pub fn with_mode(config: BlockStm, mode: usize) -> Self {
-        assert!(matches!(mode, 2..=16 | 18..=39));
+        assert!(matches!(mode, 2..=16 | 18..=47));
         Self {
             config,
             mode,
@@ -196,7 +214,7 @@ impl ExactRepair {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<(EngineOutput, RepairStats), EngineError> {
-        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=39) || !self.config.parallel(txs) {
+        if !matches!(self.mode, 3..=6 | 12 | 13 | 15 | 16 | 18..=47) || !self.config.parallel(txs) {
             let (out, mut st) = self.sliced(env, txs, state, natives, None, None)?;
             st.action = if st.sequential { 0 } else { 2 };
             return Ok((out, st));
@@ -209,10 +227,10 @@ impl ExactRepair {
             } else {
                 self.config.interpreter
             };
-            if matches!(self.mode, 26 | 29..=39) {
-                if let Some(screen) = inference::Prefix::new(txs, state, natives, self.mode) {
+            if matches!(self.mode, 26 | 29..=47) {
+                if let Some(mut screen) = inference::Prefix::new(txs, state, natives, self.mode) {
                     let dispatch =
-                        screen.dispatch(&self.projections, txs, self.config.workers.get());
+                        screen.dispatch(&self.projections, txs, self.config.workers.get(), state);
                     let planned = start.elapsed().as_nanos() as u64;
                     if dispatch.stm {
                         let mut st = RepairStats {
@@ -230,6 +248,7 @@ impl ExactRepair {
                         let mut mask = None;
                         let mut hot = false;
                         let mut parked = 0;
+                        let mut priority = 0;
                         let attempt = stm.speculate_observing(
                             env,
                             txs,
@@ -237,6 +256,9 @@ impl ExactRepair {
                             natives,
                             |scheduler| {
                                 parked = dispatch.seed(scheduler);
+                                if self.mode == 41 && parked > 0 {
+                                    priority = scheduler.prioritize_paths(stm.workers.get());
+                                }
                             },
                             |block| {
                                 hot = block.aborts.load(Relaxed) > txs.len() / 8;
@@ -246,6 +268,7 @@ impl ExactRepair {
                             },
                         )?;
                         st.parked = parked;
+                        st.priority = priority;
                         let expensive = hot || attempt.is_none();
                         let output = match attempt {
                             Some(out) => out,
@@ -262,12 +285,23 @@ impl ExactRepair {
                     st.admission = 9;
                     st.action = if st.sequential { 0 } else { 3 };
                     st.planning_ns = planned;
-                    if st.sequential {
+                    if (matches!(self.mode, 42 | 43) || (self.mode >= 44 && st.veto != 0))
+                        && (st.sequential
+                            || st.retried > txs.len() / 8
+                            || (st.address_fit != 0 && st.miss != 0))
+                    {
+                        self.projections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .require_prefix(screen.key());
+                    } else if st.sequential {
                         self.projections
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .forget(screen.key());
-                    } else if st.retried > txs.len() / 8 {
+                    } else if st.retried > txs.len() / 8
+                        || (self.mode == 47 && st.miss != 0 && st.address_fit == 0 && st.refit == 0)
+                    {
                         self.projections
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -515,7 +549,7 @@ impl ExactRepair {
             .transpose()?;
         let plan = learned.as_ref().or(plan);
         let skip = outcomes.len();
-        let peel = skip + usize::from(skip == 0 && block.txs.len() >= 64);
+        let peel = skip + usize::from(skip == 0 && prefix.is_none() && block.txs.len() >= 64);
         let mut path = self.mode;
         if let Some(inferred) = &learned {
             stats.largest = inferred.largest;
@@ -535,7 +569,14 @@ impl ExactRepair {
                 let changes = block.memory.changes().map_err(Stop::Fatal)?;
                 return Ok((EngineOutput { outcomes, changes }, stats));
             } else if path >= 33 {
-                path = choose_path(block.txs.len(), skip, stats.largest);
+                path = if path == 46
+                    && inferred.chains > 0
+                    && prefix.is_some_and(inference::Prefix::mixed)
+                {
+                    32
+                } else {
+                    choose_path(block.txs.len(), skip, stats.largest)
+                };
             }
             stats.route = path;
         }
@@ -614,6 +655,19 @@ impl ExactRepair {
                         });
                     });
             }
+            // A shared read can make unrelated updates look dependent
+            // without ever producing retries. If no sampled trial read a
+            // slot supplied by this batch, retire the address guess. The
+            // evidence concerns scheduling only. A hit can also come from
+            // another slot or a reset, and is never a validation proof.
+            if start == 0 && stats.address_fit != 0 {
+                let supported = trials.iter().take(stats.address_fit).any(|trial| {
+                    matches!(trial, Some(Trial::Installed(run)) if run.reads.iter().any(|r| {
+                        matches!(r, Read::Slot { from_pre: false, .. })
+                    }))
+                });
+                stats.miss = usize::from(!supported);
+            }
             // A successful check across one immutable version map remains
             // valid only while its entire prefix is unchanged. Every filled
             // trial must be installed. Any rejection or replacement invalidates
@@ -627,6 +681,14 @@ impl ExactRepair {
                     && window.len() >= 64
                     && components::validate_window(block, start, workers, &trials)
             };
+            if self.mode == 47 && start == 0 && stats.address_fit == 0 {
+                if let Some(screen) = prefix {
+                    debug_assert_eq!(path, 26);
+                    stats.miss = usize::from(
+                        !verified || screen.check_reuse(block, &trials, &mut stats) != Some(true),
+                    );
+                }
+            }
             for (j, trial) in trials.into_iter().enumerate() {
                 let tentative = matches!(trial, Some(Trial::Installed(_)));
                 let mut installed = false;

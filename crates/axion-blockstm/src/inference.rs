@@ -16,7 +16,10 @@ const MAX_CONTEXTS: usize = 128;
 type Context = ([u8; 20], B256);
 
 #[derive(Default, Debug)]
-pub(super) struct Book(HashMap<Context, (u8, u8), Fx>);
+pub(super) struct Book {
+    rules: HashMap<Context, (u8, u8), Fx>,
+    cooldown: HashMap<Context, u8, Fx>,
+}
 
 #[derive(Default)]
 pub(super) struct Signal {
@@ -41,38 +44,71 @@ impl Signal {
 
 impl Book {
     pub fn forget(&mut self, key: Context) {
-        self.0.remove(&key);
+        self.rules.remove(&key);
+    }
+
+    // A plausible first read can be unrelated to the actual conflict.
+    // Preserve feedback across refits instead of trusting it again on
+    // every other visit. Only eligible address probes consume this budget.
+    pub fn require_prefix(&mut self, key: Context) {
+        self.save(key, 0);
+        if self.cooldown.len() >= MAX_CONTEXTS && !self.cooldown.contains_key(&key) {
+            self.cooldown.clear();
+        }
+        self.cooldown.insert(key, 8);
+    }
+
+    fn allow_addresses(&mut self, key: Context) -> bool {
+        let Some(left) = self.cooldown.get_mut(&key) else {
+            return true;
+        };
+        *left -= 1;
+        if *left == 0 {
+            self.cooldown.remove(&key);
+        }
+        false
     }
 
     pub fn invalidate(&mut self, signal: &Signal) {
         if let Some(key) = signal.context {
             if self
-                .0
+                .rules
                 .get(&key)
                 .is_some_and(|(mask, _)| *mask == if signal.quiet { QUIET } else { signal.mask })
             {
-                self.0.remove(&key);
+                self.rules.remove(&key);
             }
         }
     }
 
     fn peek(&self, key: Context) -> Option<u8> {
-        self.0.get(&key).filter(|(_, ttl)| *ttl > 0).map(|p| p.0)
+        self.rules
+            .get(&key)
+            .filter(|(_, ttl)| *ttl > 0)
+            .map(|p| p.0)
     }
 
     fn cached(&mut self, key: Context) -> Option<u8> {
-        let v = self.0.get_mut(&key)?;
+        let v = self.rules.get_mut(&key)?;
         if v.1 == 0 {
             return None;
         }
         v.1 -= 1;
         Some(v.0)
     }
-    fn save(&mut self, key: Context, mask: u8) {
-        if self.0.len() >= MAX_CONTEXTS && !self.0.contains_key(&key) {
-            self.0.clear();
+    fn expired(&self, key: Context) -> Option<u8> {
+        match self.rules.get(&key).copied() {
+            Some((0 | QUIET, _)) => None,
+            Some((mask, 0)) => Some(mask),
+            _ => None,
         }
-        self.0.insert(key, (mask, 7));
+    }
+
+    fn save(&mut self, key: Context, mask: u8) {
+        if self.rules.len() >= MAX_CONTEXTS && !self.rules.contains_key(&key) {
+            self.rules.clear();
+        }
+        self.rules.insert(key, (mask, 7));
     }
 }
 
@@ -138,18 +174,25 @@ fn predict<const K: usize>(fields: &[Fields; K], mask: u8) -> Edges<K> {
 }
 
 fn rules<const K: usize>(fields: &[Fields; K]) -> Vec<Rule<K>> {
+    candidate_rules(fields, false)
+}
+
+fn candidate_rules<const K: usize>(fields: &[Fields; K], allow_first: bool) -> Vec<Rule<K>> {
     let mut choices = Vec::<Rule<K>>::new();
     let mixed = fields.iter().any(|f| f.0[4] != fields[0].0[4]);
-    let mut varying = 0;
+    let mut varying = 0u8;
     for i in 0..4 {
         if fields.iter().any(|f| f.0[i] != fields[0].0[i]) {
             varying |= 1 << i;
         }
     }
-    // Avoid reprobing the common homogeneous and private call families.
+    // The historical filter ignores a repeated first word when all
+    // other words are private or constant. Keep that case eligible for
+    // a challenge only if there are competing varying fields.
+    let start = usize::from(!allow_first || varying.count_ones() < 2);
     if varying == 0
         || (!mixed
-            && (1..4).all(|i| {
+            && (start..4).all(|i| {
                 let mut w = fields.map(|f| f.0[i]);
                 w.sort_unstable();
                 w[0] == w[K - 1] || !w.windows(2).any(|p| p[0] == p[1])
@@ -226,6 +269,10 @@ fn fit<const K: usize>(h: &[Rule<K>], truth: &Edges<K>) -> (u8, u64) {
 // on agreement so far, maximum disagreement maximizes binary entropy.
 // Prefer a positive edge to an uninformative negative on ties.
 fn witnesses(h: &[Rule], old: &Edges) -> u32 {
+    questions(h, old, false)
+}
+
+fn questions(h: &[Rule], old: &Edges, apart_only: bool) -> u32 {
     let mut live: Vec<_> = h.iter().filter(|r| &r.edges != old).collect();
     let mut chosen = 0;
     for _ in 0..2 {
@@ -237,6 +284,10 @@ fn witnesses(h: &[Rule], old: &Edges) -> u32 {
                     continue;
                 }
                 let positive = old[j] & (1 << i) != 0;
+                // An address challenge can only refute separation.
+                if positive && apart_only {
+                    continue;
+                }
                 let diff = live
                     .iter()
                     .filter(|r| (r.edges[j] ^ old[j]) & (1 << i) != 0)
@@ -409,7 +460,7 @@ impl ExactRepair {
             mut choices,
             key,
             ..
-        } = Screen::<N>::new(txs, state, natives, false)?;
+        } = Screen::<N>::new(txs, state, natives, None)?;
         signal.context = Some(key);
         let book = || self.projections.lock().unwrap_or_else(|e| e.into_inner());
         let prior = if self.mode == 23 {
@@ -417,7 +468,7 @@ impl ExactRepair {
         } else {
             book().cached(key)
         };
-        let build = |mask| labels(mask, txs);
+        let build = |mask| labels(mask, txs, false);
         if let Some(mask) = prior {
             if mask == QUIET {
                 signal.quiet = true;
@@ -548,6 +599,7 @@ pub(super) struct Screen<const K: usize> {
     choices: Vec<Rule<K>>,
     pub key: Context,
     mode: usize,
+    challenged: bool,
 }
 
 // At low collision rates a short sample can carry too few edges even
@@ -565,7 +617,9 @@ pub(super) enum Prefix {
 pub(super) struct Dispatch {
     pub mask: u8,
     pub pairs: u64,
+    pub peak: usize,
     pub stm: bool,
+    veto: bool,
     edges: Vec<(usize, usize)>,
 }
 
@@ -573,6 +627,8 @@ impl Dispatch {
     pub fn apply(&self, stats: &mut RepairStats) {
         stats.basis = self.mask as usize;
         stats.pairs = self.pairs;
+        stats.peak = self.peak;
+        stats.veto = usize::from(self.veto);
     }
 
     fn measure(&mut self, keys: impl Iterator<Item = Option<u64>>, link: bool) {
@@ -585,6 +641,7 @@ impl Dispatch {
             }
             self.pairs += 2 * *seen;
             *seen += 1;
+            self.peak = self.peak.max(*seen as usize);
             *last = i;
         }
     }
@@ -605,22 +662,30 @@ impl Prefix {
         mode: usize,
     ) -> Option<Self> {
         if txs.len() > 2048 {
-            let mut s = Screen::<64>::new(txs, state, natives, true)?;
-            s.mode = mode;
+            let s = Screen::<64>::new(txs, state, natives, Some(mode))?;
             Some(Self::Extended(Box::new(s)))
         } else {
-            let mut s = Screen::<N>::new(txs, state, natives, true)?;
-            s.mode = mode;
+            let s = Screen::<N>::new(txs, state, natives, Some(mode))?;
             Some(Self::Short(Box::new(s)))
         }
     }
+    pub fn mixed(&self) -> bool {
+        matches!(self, Self::Short(s) if s.fields.iter().any(|f| f.0[4] != s.fields[0].0[4]))
+    }
+
     pub fn key(&self) -> Context {
         match self {
             Self::Short(s) => s.key,
             Self::Extended(s) => s.key,
         }
     }
-    pub fn dispatch(&self, book: &Mutex<Book>, txs: &[DecodedTx], workers: usize) -> Dispatch {
+    pub fn dispatch(
+        &mut self,
+        book: &Mutex<Book>,
+        txs: &[DecodedTx],
+        workers: usize,
+        state: &dyn PreState,
+    ) -> Dispatch {
         // Large windows and multiple selectors keep the normal fit.
         let Self::Short(s) = self else {
             return Dispatch::default();
@@ -648,9 +713,29 @@ impl Prefix {
         );
         // Fewer than one projected predecessor per other worker on
         // average. Keep the crossover exposed as an experimental rule.
-        decision.stm = s.mode == 39
-            || decision.pairs
-                < 2 * txs.len() as u64 * workers.clamp(1, 64).saturating_sub(1) as u64;
+        let workers = workers.clamp(1, 64);
+        decision.stm = match s.mode {
+            39 | 41 => true,
+            // A group of this size can occupy a whole worker under
+            // the equal-cost model, even if the remaining keys are private.
+            40 => decision.peak < txs.len().div_ceil(workers),
+            _ => decision.pairs < 2 * txs.len() as u64 * (workers - 1) as u64,
+        };
+        // A sparse prediction can hide a hot key. Mode 43 challenges
+        // cold guesses. Mode 44 also checks cached guesses after a
+        // phase change, but uses the ordinary prefix on dense batches.
+        // Consume a cooldown visit once, before interpreting any keys.
+        let challenge = decision.stm
+            && match s.mode {
+                43 => prior.is_none(),
+                44.. => lock().allow_addresses(s.key),
+                _ => false,
+            };
+        if challenge && s.contradiction(txs, state, mask) {
+            decision.stm = false;
+            decision.veto = true;
+            s.challenged = true;
+        }
         if decision.stm && prior.is_some() {
             // Normal training consumes a visit only on the other path.
             let mut hints = lock();
@@ -691,6 +776,32 @@ impl Prefix {
         Some(mask)
     }
 
+    // A cached projection can be checked after the workers join. This is
+    // feedback only, never permission to publish. Path 26 records the full
+    // write index. Any incomplete observation forces an ordinary refit.
+    pub fn check_reuse(
+        &self,
+        block: &Block<'_>,
+        trials: &[Option<Trial>],
+        stats: &mut RepairStats,
+    ) -> Option<bool> {
+        let Self::Short(s) = self else { return None };
+        let mut rows: [Footprint; N] = std::array::from_fn(|_| Footprint::default());
+        for (i, row) in rows.iter_mut().enumerate() {
+            let Trial::Installed(run) = trials.get(i)?.as_ref()? else {
+                return None;
+            };
+            if !matches!(&run.outcome, Outcome::Executed(result) if result.is_success())
+                || !row.capture(run, &[])
+            {
+                return None;
+            }
+            row.written = block.memory.sample_slots(i, LIMIT)?;
+        }
+        stats.joined = N;
+        Some(observed(&rows) == predict(&s.fields, stats.projection as u8))
+    }
+
     pub fn remember_stm(&self, book: &Mutex<Book>, mask: Option<u8>, expensive: bool, basis: u8) {
         let mut hints = book.lock().unwrap_or_else(|e| e.into_inner());
         // An expensive attempt that rediscovers the same misleading
@@ -720,7 +831,7 @@ impl Prefix {
     }
 }
 
-fn labels(mask: u8, txs: &[DecodedTx]) -> Option<components::Plan> {
+fn labels(mask: u8, txs: &[DecodedTx], include_small: bool) -> Option<components::Plan> {
     if mask == 0 {
         return None;
     }
@@ -728,6 +839,7 @@ fn labels(mask: u8, txs: &[DecodedTx]) -> Option<components::Plan> {
         txs.iter()
             .map(|t| Fields::new(t.input()).key(mask))
             .collect(),
+        include_small,
     )
 }
 
@@ -743,12 +855,48 @@ fn boundary<const K: usize>(h: &[Rule<K>], old: &Edges<K>) -> usize {
     end.clamp(2, 8)
 }
 
+impl Screen<N> {
+    /// Ask about the two most discriminating pairs. If calls predicted
+    /// apart open the same slot, the premise of sparse scheduling may
+    /// have failed. A shared read alone cannot establish a conflict.
+    fn contradiction(&self, txs: &[DecodedTx], state: &dyn PreState, mask: u8) -> bool {
+        let expected = predict(&self.fields, mask);
+        let sample = questions(&self.choices, &expected, true);
+        if sample == 0 {
+            return false;
+        }
+        let Ok(code) = state.code_by_hash(self.key.1) else {
+            return false;
+        };
+        let mut keys = [None; N];
+        for j in 0..N {
+            if sample & (1 << j) == 0 {
+                continue;
+            }
+            let Some(key) =
+                crate::estimate::opening_key(code.original_byte_slice(), txs[j].input())
+            else {
+                continue;
+            };
+            if keys[..j]
+                .iter()
+                .enumerate()
+                .any(|(i, other)| expected[j] & (1 << i) == 0 && *other == Some(key))
+            {
+                return true;
+            }
+            keys[j] = Some(key);
+        }
+        false
+    }
+}
+
 impl<const K: usize> Screen<K> {
     pub fn new(
         txs: &[DecodedTx],
         state: &dyn PreState,
         natives: &dyn Natives,
-        prefix: bool,
+        prefix_mode: Option<usize>,
     ) -> Option<Self> {
         if !(96..=65536).contains(&txs.len()) {
             return None;
@@ -759,7 +907,7 @@ impl<const K: usize> Screen<K> {
         }
         // One observation per stratum, chosen without workload labels.
         let indices: [usize; K] = std::array::from_fn(|i| {
-            if prefix {
+            if prefix_mode.is_some() {
                 return i;
             }
             let start = i * txs.len() / K;
@@ -767,7 +915,8 @@ impl<const K: usize> Screen<K> {
             start + usize::from(txs[start].hash[0]) % size
         });
         let fields = indices.map(|i| Fields::new(txs[i].input()));
-        let choices = rules(&fields);
+        let mode = prefix_mode.unwrap_or_default();
+        let choices = candidate_rules(&fields, mode >= 43 && K == N);
         if choices.is_empty()
             || txs.iter().any(|t| {
                 t.to() != Some(target)
@@ -789,8 +938,36 @@ impl<const K: usize> Screen<K> {
             fields,
             choices,
             key,
-            mode: 0,
+            mode,
+            challenged: false,
         })
+    }
+
+    // Match the equality relation of the opening storage keys to a
+    // calldata projection. Equal reads by themselves are NOT dependency
+    // edges. Never enter this sample in the observed edge statistics.
+    // Accept only an exact, nonconstant match with repeat support.
+    fn address_mask(&self, block: &Block<'_>) -> Option<u8> {
+        let selector = block.txs[0].input().get(..4);
+        if K != N || block.txs.iter().any(|t| t.input().get(..4) != selector) {
+            return None;
+        }
+        let code = block.memory.code_by_hash(self.key.1).ok()?;
+        let mut keys = [U256::ZERO; K];
+        let mut pairs = [0; K];
+        for i in 0..K {
+            keys[i] =
+                crate::estimate::opening_key(code.original_byte_slice(), block.txs[i].input())?;
+            for j in 0..i {
+                if keys[i] == keys[j] {
+                    pairs[i] |= 1 << j;
+                }
+            }
+        }
+        self.choices
+            .iter()
+            .find(|r| r.edges == pairs)
+            .map(|r| r.mask)
     }
 
     // Consume an ordinary canonical prefix. Its outcomes and writes stay
@@ -806,9 +983,50 @@ impl<const K: usize> Screen<K> {
     ) -> Result<components::Plan, Stop> {
         let start = Instant::now();
         let lock = || book.lock().unwrap_or_else(|e| e.into_inner());
-        let prior = lock()
-            .cached(self.key)
-            .filter(|&m| self.mode < 36 || m != 0);
+        let (cached, address) = {
+            let mut hints = lock();
+            (
+                hints.cached(self.key),
+                match self.mode {
+                    42 | 43 => hints.allow_addresses(self.key),
+                    44.. => self.challenged,
+                    _ => false,
+                },
+            )
+        };
+        // A zero entry forces one ordinary training prefix after a
+        // costly guess. A successful fit can skip serial VM training.
+        if address && cached != Some(0) {
+            if let Some((mask, plan)) = self
+                .address_mask(block)
+                .and_then(|mask| labels(mask, block.txs, self.mode >= 45).map(|p| (mask, p)))
+            {
+                lock().save(self.key, mask);
+                stats.address_fit = K;
+                stats.projection = mask as usize;
+                stats.chains = plan.chains;
+                stats.linked = plan.linked;
+                stats.prefix_ns = start.elapsed().as_nanos() as u64;
+                return Ok(plan);
+            }
+        }
+        let prior = cached.filter(|&m| self.mode < 36 || m != 0);
+        // A mixed-selector batch cannot use the address probe. Move
+        // the cached check off the serial path for supported partitions,
+        // keeping the visit limit. Concentrated partitions retain path 32.
+        if self.mode == 47 && K == N && self.fields.iter().any(|f| f.0[4] != self.fields[0].0[4]) {
+            if let Some(mask) = prior {
+                let n = block.txs.len();
+                if let Some(plan) = labels(mask, block.txs, true).filter(|p| p.largest < n - n / 8)
+                {
+                    stats.projection = mask as usize;
+                    stats.chains = plan.chains;
+                    stats.linked = plan.linked;
+                    stats.prefix_ns = start.elapsed().as_nanos() as u64;
+                    return Ok(plan);
+                }
+            }
+        }
         let early = if self.mode == 35 && prior.is_none() {
             distinguish(&self.fields)
         } else {
@@ -862,6 +1080,7 @@ impl<const K: usize> Screen<K> {
             }
         }
         let mut clique = false;
+        let mut split = None;
         if outcomes.len() == K && valid {
             let actual = observed(&footprints);
             signal.refresh = true;
@@ -873,13 +1092,26 @@ impl<const K: usize> Screen<K> {
                     stats.sparse = 1;
                 }
             }
+            // A prefix in which every pair conflicts says nothing about
+            // calls with unseen labels. At expiry, require a full observed
+            // prefix and exact agreement before trying the old partition
+            // on this suffix. Never renew a rule on a constant sample.
+            if self.mode == 47 && K == N && clique {
+                let expired = lock().expired(self.key);
+                if let Some(mask) = expired.filter(|&m| predict(&self.fields, m) == actual) {
+                    split = labels(mask, block.txs, true).map(|p| (mask, p));
+                }
+            }
             lock().save(self.key, signal.mask);
         }
         signal.apply(stats);
-        let plan = if clique {
+        let plan = if let Some((mask, plan)) = split {
+            stats.projection = mask as usize;
+            plan
+        } else if clique {
             components::Plan::one_chain(block.txs.len())
         } else {
-            labels(signal.mask, block.txs)
+            labels(signal.mask, block.txs, self.mode >= 45)
                 .unwrap_or_else(|| components::Plan::free(block.txs.len()))
         };
         stats.chains = plan.chains;
@@ -901,6 +1133,21 @@ mod tests {
     }
 
     #[test]
+    fn expensive_address_guess_yields_to_observed_keys() {
+        let mut book = Book::default();
+        let k = ([0; 20], B256::ZERO);
+        book.require_prefix(k);
+        assert_eq!(book.peek(k), Some(0));
+        for _ in 0..8 {
+            assert!(!book.allow_addresses(k));
+            book.save(k, 2);
+            assert!(book.allow_addresses(([1; 20], B256::ZERO)));
+        }
+        assert!(book.allow_addresses(k));
+        assert_eq!(book.peek(k), Some(2));
+    }
+
+    #[test]
     fn peers_measure_frequency_and_omit_private_keys() {
         let mut decision = Dispatch::default();
         decision.measure([None, None, Some(1), Some(2)].into_iter(), true);
@@ -911,6 +1158,7 @@ mod tests {
             true,
         );
         assert_eq!(decision.pairs, 8);
+        assert_eq!(decision.peak, 3);
         assert_eq!(decision.edges, vec![(0, 2), (3, 4), (2, 5)]);
         let mut decision = Dispatch::default();
         decision.measure((0..256).map(|i| Some(i % 8)), false);

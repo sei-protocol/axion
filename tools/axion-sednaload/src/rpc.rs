@@ -154,6 +154,16 @@ impl Receipts {
         }
     }
 
+    /// Advance only across an idle gap. Even unacknowledged watches can
+    /// already have receipts in earlier blocks.
+    pub fn advance_idle_head(&mut self, head: u64) {
+        if self.is_empty() {
+            if let Some(cursor) = &mut self.head {
+                *cursor = (*cursor).max(head);
+            }
+        }
+    }
+
     pub fn watch(&mut self, hash: B256, sender: usize) {
         let old = self.watches.insert(
             hash,
@@ -297,6 +307,20 @@ async fn next_block(rpc: &HttpClient, head: u64) -> Result<(u64, HashMap<B256, b
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_refresh_never_skips_an_unanswered_submission_or_rewinds() {
+        let timeout = Duration::from_secs(1);
+        let rpc =
+            axion_sednaload::client::build_rpc_client("http://127.0.0.1:9000", timeout).unwrap();
+        let mut receipts = Receipts::new(rpc, timeout, Some(10));
+        receipts.advance_idle_head(90);
+        receipts.advance_idle_head(80);
+        assert_eq!(receipts.head, Some(90));
+        receipts.watch(B256::ZERO, 0);
+        receipts.advance_idle_head(100);
+        assert_eq!(receipts.head, Some(90));
+    }
+
     #[test]
     fn block_receipts_reject_conflicts_and_malformed_rows() {
         let row = |status: &str| BlockReceipt {

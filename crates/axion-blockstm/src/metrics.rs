@@ -53,6 +53,10 @@ pub struct Metrics {
     pub verified_private: AtomicU64,
     /// Private suffix attempts discarded before ordinary STM.
     pub discarded_private: AtomicU64,
+    /// Completed speculative STM runs, including later invalidations.
+    pub stm_executions: AtomicU64,
+    /// STM attempts interrupted while waiting for an earlier write.
+    pub stm_blocked: AtomicU64,
     /// Total validation aborts (speculative transaction reruns).
     pub reruns: AtomicU64,
     /// Validation conflicts, indexed by [`ConflictKind`].
@@ -70,6 +74,8 @@ impl Metrics {
             discarded_prefix: AtomicU64::new(0),
             verified_private: AtomicU64::new(0),
             discarded_private: AtomicU64::new(0),
+            stm_executions: AtomicU64::new(0),
+            stm_blocked: AtomicU64::new(0),
             reruns: AtomicU64::new(0),
             conflicts: [const { AtomicU64::new(0) }; ConflictKind::ALL.len()],
             rerun_depth_buckets: [const { AtomicU64::new(0) }; RERUN_DEPTH_BOUNDS.len() + 1],

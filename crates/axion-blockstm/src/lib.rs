@@ -268,6 +268,13 @@ impl BlockStm {
             block.defer_drop();
             return Err(error);
         }
+        // Count locally in the hot loop and report once after all workers join.
+        METRICS
+            .stm_executions
+            .fetch_add(block.executions.load(Relaxed) as u64, Relaxed);
+        METRICS
+            .stm_blocked
+            .fetch_add(block.blocked.load(Relaxed) as u64, Relaxed);
         observe(&block);
         let aborts = block.aborts.load(Relaxed);
         let conflicts = block.conflicts.each_ref().map(|c| c.load(Relaxed));

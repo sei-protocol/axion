@@ -95,6 +95,8 @@ impl Engine for Probe {
                 // The harness runs one engine at a time. Distinguish a direct
                 // sequential choice from both clean STM and a late fallback.
                 let serial = METRICS.roads[2].load(Relaxed);
+                let completed = METRICS.stm_executions.load(Relaxed);
+                let blocked = METRICS.stm_blocked.load(Relaxed);
                 let discarded = METRICS.discarded_prefix.load(Relaxed);
                 let private = METRICS.discarded_private.load(Relaxed);
                 let verified = METRICS.verified_private.load(Relaxed);
@@ -103,6 +105,9 @@ impl Engine for Probe {
                 let stats = RepairStats {
                     sequential,
                     action: usize::from(!sequential),
+                    // On arm 1 expose the two disjoint STM attempt counts.
+                    staged: METRICS.stm_executions.load(Relaxed).wrapping_sub(completed) as usize,
+                    retried: METRICS.stm_blocked.load(Relaxed).wrapping_sub(blocked) as usize,
                     verified: METRICS
                         .verified_private
                         .load(Relaxed)

@@ -116,24 +116,37 @@ impl Pending {
 }
 
 fn row_delta(changes: &[RowChange]) -> LtHash {
-    let add = |mut delta: LtHash, (key, old, new): &RowChange| {
+    let apply = |delta: &mut LtHash, (key, old, new): &RowChange| {
         let old = old.as_ref().map(|(_, value)| value.as_slice());
         let new = new.as_ref().map(|(_, value)| value.as_slice());
         if old != new {
             delta.update(key, old, new);
         }
-        delta
     };
     if changes.len() < PARALLEL_WRITES {
-        changes.iter().fold(LtHash::new(), add)
+        let mut delta = LtHash::new();
+        for change in changes {
+            apply(&mut delta, change);
+        }
+        delta
     } else {
+        // Box the 2 KiB LtHash accumulator so rayon's recursive join frames
+        // do not overflow the 2 MiB worker stack in unoptimized builds.
         changes
             .par_iter()
-            .fold(LtHash::new, add)
-            .reduce(LtHash::new, |mut left, right| {
+            .fold(
+                || Box::new(LtHash::new()),
+                |mut delta, change| {
+                    apply(&mut delta, change);
+                    delta
+                },
+            )
+            .reduce_with(|mut left, right| {
                 left.merge(&right);
                 left
             })
+            .map(|delta| *delta)
+            .unwrap_or_else(LtHash::new)
     }
 }
 
@@ -585,5 +598,43 @@ impl FlatState {
         }
         self.revision = revision;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_row_delta_matches_serial_on_2mib_stack() {
+        let changes: Vec<RowChange> = (0..(PARALLEL_WRITES * 64) as u32)
+            .map(|i| {
+                let key = i.to_be_bytes().to_vec();
+                let old = (i % 3 != 0).then(|| (flat::Database::Storage, vec![i as u8; 16]));
+                let new = match i % 4 {
+                    0 => old.clone(),
+                    1 => None,
+                    _ => Some((flat::Database::Storage, vec![i.wrapping_add(1) as u8; 16])),
+                };
+                (key, old, new)
+            })
+            .collect();
+
+        let mut serial = LtHash::new();
+        for (key, old, new) in &changes {
+            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            let new = new.as_ref().map(|(_, value)| value.as_slice());
+            if old != new {
+                serial.update(key, old, new);
+            }
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(2 * 1024 * 1024)
+            .build()
+            .unwrap();
+        let parallel = pool.install(|| row_delta(&changes));
+        assert_eq!(parallel, serial);
     }
 }

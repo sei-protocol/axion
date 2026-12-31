@@ -428,6 +428,33 @@ pub fn plan_rateless_first_round_with_wire_budget(
     if extra_wire_percent > MAX_EXTRA_WIRE_PERCENT {
         return None;
     }
+    let mut plan = first_round_seed(n, c_e, delta, payload_len, gas_limit, seed_widths)?;
+    let msg = SIGMA_LEN + payload_len;
+    let seed = first_round_cost(plan, msg, gas_limit);
+    let max_gas = seed.gas * (100 + EXTRA_LANE_GAS_PERCENT) / 100;
+    let search = |start, percent: u8| {
+        let max_bytes = seed.bytes * (100 + usize::from(percent)) / 100;
+        prefer_lower_work(start, n, c_e, msg, gas_limit, max_bytes, max_gas)
+    };
+    // A probabilistic default may already improve on the seed's risks.
+    // Preserve those gains without compounding the wire or gas allowances.
+    if extra_wire_percent > DEFAULT_EXTRA_WIRE_PERCENT
+        && (plan.failure_prob > 0.0 || plan.early_decode_prob > 0.0)
+    {
+        plan = search(plan, DEFAULT_EXTRA_WIRE_PERCENT);
+    }
+    Some(search(plan, extra_wire_percent))
+}
+
+// Wire and gas allowances start here, after removing any redundant padding.
+fn first_round_seed(
+    n: usize,
+    c_e: usize,
+    delta: f64,
+    payload_len: usize,
+    gas_limit: u64,
+    seed_widths: &[usize],
+) -> Option<RatelessPlan> {
     let mut plan = plan_rateless_compact(
         n,
         c_e,
@@ -453,21 +480,7 @@ pub fn plan_rateless_first_round_with_wire_budget(
             plan.total_bytes = plan.lanes * per_lane;
         }
     }
-    let msg = SIGMA_LEN + payload_len;
-    let seed = first_round_cost(plan, msg, gas_limit);
-    let max_gas = seed.gas * (100 + EXTRA_LANE_GAS_PERCENT) / 100;
-    let search = |start, percent: u8| {
-        let max_bytes = seed.bytes * (100 + usize::from(percent)) / 100;
-        prefer_lower_work(start, n, c_e, msg, gas_limit, max_bytes, max_gas)
-    };
-    // A probabilistic default may already improve on the seed's risks.
-    // Preserve those gains without compounding the wire or gas allowances.
-    if extra_wire_percent > DEFAULT_EXTRA_WIRE_PERCENT
-        && (plan.failure_prob > 0.0 || plan.early_decode_prob > 0.0)
-    {
-        plan = search(plan, DEFAULT_EXTRA_WIRE_PERCENT);
-    }
-    Some(search(plan, extra_wire_percent))
+    Some(plan)
 }
 
 const EXTRA_LANE_GAS_PERCENT: u128 = 11;
@@ -589,6 +602,13 @@ mod tests {
         };
         let base = standard(5, 1, len).unwrap();
         let plan = opt_in(5, 1, len).unwrap();
+        let padded = plan_rateless_compact(5, 1, 1e-4, 0.0, 0.05, len, gas, grid).unwrap();
+        let seed = first_round_seed(5, 1, 1e-4, len, gas, grid).unwrap();
+        assert_eq!(seed.total_bytes, 45_820);
+        assert!(seed.total_bytes < padded.total_bytes);
+        // The cheaper solve fits a 5% allowance only if padding is counted.
+        assert!(100 * plan.total_bytes <= 105 * padded.total_bytes);
+        assert!(100 * plan.total_bytes > 105 * seed.total_bytes);
         let before = first_round_cost(base, SIGMA_LEN + len, gas);
         let after = first_round_cost(plan, SIGMA_LEN + len, gas);
         assert_eq!((base.decode_threshold, base.lanes), (4, 5));
@@ -637,7 +657,7 @@ mod tests {
             let expanded =
                 plan_rateless_first_round_with_wire_budget(n, faults, delta, len, gas, grid, 6)
                     .unwrap();
-            let seed = plan_rateless_compact(n, faults, delta, 0.0, 0.05, len, gas, grid).unwrap();
+            let seed = first_round_seed(n, faults, delta, len, gas, grid).unwrap();
             assert!(expanded.failure_prob <= default.failure_prob);
             assert!(expanded.early_decode_prob <= default.early_decode_prob);
             let cost = |p| first_round_cost(p, SIGMA_LEN + len, gas);
@@ -700,8 +720,7 @@ mod tests {
         for (n, faults, delta) in [(5, 1, 0.0), (16, 5, 0.1), (40, 13, 1e-4), (100, 33, 1e-4)] {
             for len in [4408, 8192, 35_374, 65_536, MAX_PAYLOAD_LEN as usize] {
                 let plan = plan_rateless_first_round(n, faults, delta, len, gas, grid).unwrap();
-                let seed =
-                    plan_rateless_compact(n, faults, delta, 0.0, 0.05, len, gas, grid).unwrap();
+                let seed = first_round_seed(n, faults, delta, len, gas, grid).unwrap();
                 let before = first_round_cost(seed, SIGMA_LEN + len, gas);
                 let after = first_round_cost(plan, SIGMA_LEN + len, gas);
                 assert!(after.ops <= before.ops && after.lanes <= before.lanes);

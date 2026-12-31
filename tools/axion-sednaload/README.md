@@ -22,7 +22,7 @@ args=(--lanes-file lanes.json --auth mldsa65 --seed 1,2,3,4,5,6,7,8,9,10,11,12,1
 | --- | --- | --- |
 | `--microbatch-size` | 8 | Group 1 to 32 independently signed transactions under one coded commitment. A singleton uses the original raw payload. |
 | `--adaptive-batching` | disabled | In paced Sedna runs, collect ready signatures and prefer complete groups when more signed transactions can become ready. |
-| `--extra-wire-percent` | 3 | Allow 0 to 6% more bytes than the trimmed seed to reduce reconstruction work. The planner selects the threshold and number of contacted lanes for the eligible committee. Applies to flexible rateless plans with zero bounty. |
+| `--extra-wire-percent` | 3 | Allow 0 to 6% more bytes than the trimmed seed to reduce reconstruction work. The planner selects the threshold and number of contacted lanes for the eligible committee. Applies to flexible rateless plans. A nonzero `--bounty` selects fixed widths, so the loader rejects an explicit wire allowance in that mode. |
 | `--shard-batch-size` | 32 | Send up to 64 coded payloads to each validator per call. A value of 1 selects `sedna_sendBundle`. Larger values use `sedna_sendBundles` with 1 MiB maximum decoded bytes per request. |
 | `--sedna-in-flight` | 4 | Maximum concurrent sets of per-validator requests. |
 | `--max-misses` | disabled | Track lane failures in submission order and exclude repeatedly failing lanes from subsequent plans. |

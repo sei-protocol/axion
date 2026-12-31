@@ -146,11 +146,12 @@ struct Args {
     #[arg(long)]
     fixed_symbol_grid: bool,
 
-    /// Extra wire bytes allowed for lower decode work, in percent (flexible rateless only).
-    #[arg(long, default_value_t = axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT,
+    /// Extra wire bytes allowed for lower decode work (default 3%, flexible rateless only).
+    /// An explicit allowance requires a zero bounty.
+    #[arg(long,
         value_parser = clap::value_parser!(u8).range(0..=i64::from(axion_sedna::MAX_EXTRA_WIRE_PERCENT)),
         conflicts_with = "fixed_symbol_grid")]
-    extra_wire_percent: u8,
+    extra_wire_percent: Option<u8>,
 
     /// Coalesce partial groups briefly when more signatures are due.
     #[arg(long)]
@@ -240,6 +241,17 @@ struct Args {
     /// Emit JSON summary instead of human-readable text.
     #[arg(long)]
     json: bool,
+}
+
+impl Args {
+    fn wire_budget(&self) -> Result<u8, String> {
+        if self.bounty != 0 && self.extra_wire_percent.is_some() {
+            return Err("--extra-wire-percent requires --bounty 0 (flexible symbol grid)".into());
+        }
+        Ok(self
+            .extra_wire_percent
+            .unwrap_or(axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT))
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -584,6 +596,7 @@ impl Benchmark<'_> {
         ramp: &[RampStep],
     ) -> Result<(), String> {
         let args = self.args;
+        let extra_wire_percent = args.wire_budget()?;
         if (ramp.is_empty() && args.count == 0)
             || args.payload_bytes > axion_sedna::MAX_PAYLOAD_LEN as usize
         {
@@ -630,7 +643,7 @@ impl Benchmark<'_> {
                 CodecChoice::Mds => Variant::Mds,
             },
             epsilon: args.epsilon,
-            extra_wire_percent: args.extra_wire_percent,
+            extra_wire_percent,
             gas_limit,
             bounty: args.bounty,
             expiry_window: args.expiry_window,
@@ -758,6 +771,21 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_budget_distinguishes_an_explicit_default_from_an_omitted_flag() {
+        let bounty = Args::parse_from(["bench", "--bounty", "1"]);
+        assert!(bounty.wire_budget().is_ok());
+        let budget = |bounty: &str, percent: &str| {
+            let argv = ["bench", "--bounty", bounty, "--extra-wire-percent", percent];
+            Args::parse_from(argv).wire_budget()
+        };
+        assert_eq!(budget("0", "6").unwrap(), 6);
+        for percent in ["0", "3", "6"] {
+            let err = budget("1", percent).unwrap_err();
+            assert!(err.contains("--extra-wire-percent") && err.contains("--bounty"));
+        }
+    }
 
     #[test]
     fn extended_sender_ids_are_distinct_and_keep_existing_fixtures() {

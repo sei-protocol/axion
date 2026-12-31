@@ -110,44 +110,61 @@ pub struct Receipt<'a> {
 }
 
 impl Receipt<'_> {
-    fn preimage(&self) -> Vec<u8> {
-        let logs = root_of(
-            self.logs
-                .iter()
-                .map(|log| leaf_hash(&log_leaf(log)))
-                .collect(),
-        );
-        let mut out = Vec::with_capacity(145);
+    fn leaf_hash(&self, out: &mut Vec<u8>) -> Hash {
+        // A single log is already the root of its tree.
+        let logs = match self.logs {
+            [log] => log_hash(log, out),
+            logs => root_of(logs.iter().map(|log| log_hash(log, out)).collect()),
+        };
+        out.clear();
         out.push(self.success as u8);
         out.extend_from_slice(&self.tx_hash);
-        varint(&mut out, self.gas_used);
-        varint(&mut out, self.logs.len() as u64);
+        varint(out, self.gas_used);
+        varint(out, self.logs.len() as u64);
         out.push(self.tx_type);
         out.extend_from_slice(&self.from);
-        opt_address(&mut out, self.to);
-        opt_address(&mut out, self.contract_address);
+        opt_address(out, self.to);
+        opt_address(out, self.contract_address);
         out.extend_from_slice(&self.effective_gas_price);
         out.extend_from_slice(&logs);
-        out
+        leaf_hash(out)
     }
 }
 
-/// EVM logs carry at most four topics, so the padding below is exact.
-fn log_leaf(log: &Log) -> Vec<u8> {
-    let mut out = Vec::with_capacity(149 + log.data.len());
+/// Encode the 149-byte header in scratch and hash the variable payload
+/// directly from the log, so even a large event cannot grow the buffer.
+fn log_hash(log: &Log, out: &mut Vec<u8>) -> Hash {
+    out.clear();
+    out.push(0); // RFC 6962 leaf prefix
     out.extend_from_slice(&log.address);
     out.push(log.topics.len() as u8);
     for i in 0..4 {
         out.extend_from_slice(log.topics.get(i).unwrap_or(&[0; 32]));
     }
-    out.extend_from_slice(&log.data);
-    out
+    Sha256::new()
+        .chain_update(out)
+        .chain_update(&log.data)
+        .finalize()
+        .into()
 }
 
 /// The receipt hash of a block's receipts, in block order (chapter 02 §2.6.2).
 pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
-    // Consume each preimage on the same worker that encoded it.
-    let root = root_of(map(receipts, |r| leaf_hash(&r.preimage())));
+    // Both varints can occupy ten bytes and both addresses can be present.
+    // One buffer holds a complete receipt or a prefixed log header.
+    let scratch = || Vec::with_capacity(160);
+    let leaves = if receipts.is_empty() {
+        Vec::new()
+    } else if receipts.len() < PARALLEL_LEAVES {
+        let mut out = scratch();
+        receipts.iter().map(|r| r.leaf_hash(&mut out)).collect()
+    } else {
+        receipts
+            .par_iter()
+            .map_init(scratch, |out, r| r.leaf_hash(out))
+            .collect()
+    };
+    let root = root_of(leaves);
     Sha256::new()
         .chain_update(b"sei-receipts")
         .chain_update([RECEIPT_VERSION])
@@ -257,6 +274,80 @@ mod tests {
         let stored = [[0].as_slice(), &9u64.to_be_bytes(), &[0xaa, 0xbb]].concat();
         assert_eq!(bud_payload(&stored), Some((vec![0, 0xaa, 0xbb], 9)));
         assert_eq!(bud_payload(&stored[..8]), None);
+    }
+
+    // Keep an owned encoding as a reference for the scratch path.
+    fn log_leaf(log: &Log) -> Vec<u8> {
+        let mut out = log.address.to_vec();
+        out.push(log.topics.len() as u8);
+        for topic in &log.topics {
+            out.extend_from_slice(topic);
+        }
+        out.resize(149, 0);
+        out.extend_from_slice(&log.data);
+        out
+    }
+
+    fn receipt_leaf(r: &Receipt<'_>) -> Vec<u8> {
+        let logs = merkle_root(&r.logs.iter().map(log_leaf).collect::<Vec<_>>());
+        let mut out = vec![r.success as u8];
+        out.extend_from_slice(&r.tx_hash);
+        varint(&mut out, r.gas_used);
+        varint(&mut out, r.logs.len() as u64);
+        out.push(r.tx_type);
+        out.extend_from_slice(&r.from);
+        opt_address(&mut out, r.to);
+        opt_address(&mut out, r.contract_address);
+        out.extend_from_slice(&r.effective_gas_price);
+        out.extend_from_slice(&logs);
+        out
+    }
+
+    #[test]
+    fn receipt_hash_matches_owned_preimages_across_parallel_threshold() {
+        let logs: Vec<_> = (0..128u8)
+            .map(|i| Log {
+                address: [i; 20],
+                topics: (0..(i + 3) % 5).map(|t| [t; 32]).collect(),
+                data: vec![i; [32, 0, 4097, 1, 64][usize::from(i) % 5]],
+            })
+            .collect();
+        let receipts: Vec<_> = (0..=PARALLEL_LEAVES)
+            .map(|i| Receipt {
+                success: i.is_multiple_of(2),
+                tx_hash: Sha256::digest((i as u64).to_be_bytes()).into(),
+                gas_used: [0, 127, 128, u64::MAX][i % 4],
+                tx_type: 2,
+                from: [1; 20],
+                to: (!i.is_multiple_of(3)).then_some([2; 20]),
+                contract_address: (i % 3 != 1).then_some([3; 20]),
+                effective_gas_price: [0xff; 12],
+                logs: if i == 5 {
+                    &logs
+                } else {
+                    &logs[..[1, 0, 3, 5][i % 4]]
+                },
+            })
+            .collect();
+        let leaves: Vec<_> = receipts.iter().map(receipt_leaf).collect();
+        for n in [
+            0,
+            1,
+            3,
+            500,
+            PARALLEL_LEAVES - 1,
+            PARALLEL_LEAVES,
+            PARALLEL_LEAVES + 1,
+        ] {
+            let expected: Hash = Sha256::new()
+                .chain_update(b"sei-receipts")
+                .chain_update([RECEIPT_VERSION])
+                .chain_update((n as u64).to_be_bytes())
+                .chain_update(merkle_root(&leaves[..n]))
+                .finalize()
+                .into();
+            assert_eq!(receipt_hash(&receipts[..n]), expected, "{n} receipts");
+        }
     }
 
     #[test]

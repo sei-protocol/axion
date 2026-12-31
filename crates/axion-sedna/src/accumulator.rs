@@ -1,7 +1,6 @@
 //! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
 
 use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
-use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::Arc;
 
 pub(crate) const MAX_REPAIR_ROWS: usize = 16;
@@ -201,25 +200,12 @@ impl ExpiryBucket {
 
 /// Stateless, owned inputs for one finalized road, safe to prepare while
 /// its parent is executing. Raw wire buffers can be dropped before the wait.
-/// Signature checks run once for each distinct candidate during ingestion.
+/// Authentication can also run before the parent wait. Only ingestion changes state.
 pub struct PreparedRoad {
     height: u64,
     order: Vec<(usize, usize)>,
     candidates: Vec<Option<bundle::Candidate>>,
-}
-
-// Compute the expensive part of deduplication in parallel. Equality still
-// compares the full lane and wire. Hash collisions cannot suppress a bundle.
-#[derive(PartialEq, Eq)]
-struct RoadInput<'a> {
-    digest: u64,
-    wire: &'a (LaneKey, &'a [u8]),
-}
-
-impl Hash for RoadInput<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.digest.hash(state);
-    }
+    checks: Option<bundle::RoadChecks>,
 }
 
 impl PreparedRoad {
@@ -227,32 +213,43 @@ impl PreparedRoad {
         // Preserve every finalized position for metrics and scheduling, but
         // parse and verify an exact repeat only once. Include the actual lane
         // so a misplaced copy cannot borrow another lane's successful check.
-        let hasher = RandomState::new();
-        let mut distinct = Vec::new();
-        let mut seen = HashMap::new();
+        // Almost every lane has just one wire per ID. Index a short prefix
+        // (type and ID) first, then compare the entire wire on a hit. For
+        // repairs or conflicting copies with the same prefix use full-wire
+        // hashing instead of scanning a growing list of variants.
+        let capacity = bundles.len().min(65_536);
+        let mut distinct: Vec<&(LaneKey, &[u8])> = Vec::with_capacity(capacity);
+        let mut first = HashMap::with_capacity(capacity);
+        let mut variants = HashMap::new();
         let mut order = Vec::with_capacity(bundles.len());
-        for chunk in bundles.chunks(8192) {
-            let inputs: Vec<_> = chunk
-                .par_iter()
-                .map(|wire| RoadInput {
-                    wire,
-                    digest: hasher.hash_one(wire),
-                })
-                .collect();
-            for input in inputs {
-                let wire = input.wire;
-                let index = seen.entry(input).or_insert_with(|| {
-                    distinct.push(*wire);
-                    distinct.len() - 1
-                });
-                order.push((*index, wire.1.len()));
-            }
+        for wire @ (lane, raw) in bundles {
+            let prefix = &raw[..raw.len().min(1 + 32)];
+            let index = match first.entry((lane, prefix)) {
+                hash_map::Entry::Vacant(slot) => {
+                    let index = distinct.len();
+                    slot.insert(index);
+                    distinct.push(wire);
+                    index
+                }
+                hash_map::Entry::Occupied(slot) => {
+                    let index = *slot.get();
+                    if distinct[index].1 == *raw {
+                        index
+                    } else {
+                        *variants.entry(wire).or_insert_with(|| {
+                            distinct.push(wire);
+                            distinct.len() - 1
+                        })
+                    }
+                }
+            };
+            order.push((index, raw.len()));
         }
-        drop(seen);
+        drop((first, variants));
         // Reject malformed IDs and lane metadata before either signature check.
         let candidates: Vec<_> = distinct
             .par_iter()
-            .map(|&(lane, raw)| {
+            .map(|&&(lane, raw)| {
                 let b = Bundle::decode(raw).ok()?;
                 b.check_accounting(Some(lane), height).ok()?;
                 b.check_id().ok()?;
@@ -264,7 +261,17 @@ impl PreparedRoad {
             height,
             order,
             candidates,
+            checks: None,
         }
+    }
+
+    /// Check the immutable candidates before waiting for the applied parent.
+    /// The cache only reuses exact admission receipts. No gas, priority or
+    /// checkpoint decisions are made until the accumulator consumes this road.
+    pub fn authenticate(&mut self, cache: &bundle::IngressCache) {
+        self.checks.get_or_insert_with(|| {
+            bundle::RoadSignatures::new(&self.candidates).verify(Some(cache))
+        });
     }
 
     /// Drop an entirely rejected shard list before the pipeline's parent
@@ -378,27 +385,18 @@ impl Accumulator {
             height,
             order,
             mut candidates,
+            checks,
         } = prepared;
-        let signatures = bundle::RoadSignatures::new(candidates.iter().flatten());
-        // Seed all shared headers before checking the other lanes. Only an
-        // exact local hit can skip both the header and lane checks.
-        let mut verified = vec![false; candidates.len()];
-        let mut outcome = RoadOutcome::default();
-        if let Some(cache) = &self.ingress {
-            for (hit, item) in verified.iter_mut().zip(&candidates) {
-                *hit = item.as_ref().is_some_and(|b| signatures.seed(b, cache));
-                outcome.reused_checks += usize::from(*hit);
-            }
-        }
-        verified
-            .par_iter_mut()
-            .zip(&candidates)
-            .for_each(|(ok, item)| {
-                if !*ok {
-                    *ok = item.as_ref().is_some_and(|b| signatures.verify(b));
-                }
-            });
-        drop(signatures);
+        let bundle::RoadChecks {
+            verified,
+            reused_checks,
+        } = checks.unwrap_or_else(|| {
+            bundle::RoadSignatures::new(&candidates).verify(self.ingress.as_deref())
+        });
+        let mut outcome = RoadOutcome {
+            reused_checks,
+            ..Default::default()
+        };
         self.dirty.clear();
         self.dirty_symbols.clear();
         self.deleted_slots.clear();
@@ -508,16 +506,20 @@ impl Accumulator {
             let EntryState::Pending {
                 symbols,
                 symbol_order,
+                persisted_slots,
                 ..
             } = &mut entry.state
             else {
                 unreachable!("closed entries skipped above");
             };
+            // The first append after a checkpoint marks the entire ID dirty.
+            if existing == usize::from(*persisted_slots) {
+                self.dirty.insert(b.tx_id);
+            }
             for (j, y) in incoming {
                 symbol_order.push((j, b.lane));
                 symbols.insert(j, y);
             }
-            self.dirty.insert(b.tx_id);
             if entry.ready_since.is_none() && symbols.len() >= usize::from(pre.decode_threshold) {
                 let ready = priority();
                 entry.ready_since = Some(ready);

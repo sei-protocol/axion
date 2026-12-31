@@ -335,6 +335,7 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                 #[cfg(feature = "sedna")]
                 let decoded = if network.sedna_active(block.height) {
                     let sedna_acc = Arc::clone(&sedna);
+                    let ingress = Arc::clone(&ledger.chain().sedna_ingress);
                     let height = block.height;
                     let (network1, senders1, recoverer1, span1) = (
                         network.clone(),
@@ -351,8 +352,11 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                         let mut lanes = lanes;
                         let take = |hash: &[u8; 32]| senders1.take(hash);
                         let (plain, bundles, invalid_bundles) = recoverer1.install(|| {
-                            let (plain_block, bundles, invalid) =
+                            let (plain_block, mut bundles, invalid) =
                                 split_sedna_block(block, &mut lanes);
+                            // A retry or mixed cut may have to wait for the applied
+                            // parent. Finish stateless authentication before that wait.
+                            bundles.authenticate(&ingress);
                             let plain =
                                 axion_giga::block::decode_with(&network1, plain_block, &take);
                             (plain, bundles, invalid)

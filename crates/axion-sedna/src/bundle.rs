@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -467,40 +467,78 @@ impl Candidate {
     }
 }
 
-/// Share header verification across lanes for one road. Each bundle must
-/// already have passed check_id.
+pub(crate) struct RoadChecks {
+    pub(crate) verified: Vec<bool>,
+    pub(crate) reused_checks: usize,
+}
+
+/// Assign each distinct strict check a slot once. A candidate already
+/// binds its ID and, for round proofs, folds its own leaf and path.
 pub(crate) struct RoadSignatures<'a> {
-    headers: HashMap<HeaderInputs<'a>, OnceLock<Option<VerifyingKey>>>,
+    headers: Vec<(&'a Candidate, Option<VerifyingKey>)>,
+    lanes: Vec<Option<(&'a Candidate, usize)>>,
 }
 
 impl<'a> RoadSignatures<'a> {
-    pub(crate) fn new(bundles: impl Iterator<Item = &'a Candidate>) -> Self {
-        let mut headers = HashMap::new();
-        for bundle in bundles {
-            headers.entry(bundle.header_inputs()).or_default();
+    pub(crate) fn new(candidates: &'a [Option<Candidate>]) -> Self {
+        let mut index = HashMap::new();
+        let mut headers = Vec::new();
+        let lanes = candidates
+            .iter()
+            .map(|item| {
+                let candidate = item.as_ref()?;
+                let slot = *index.entry(candidate.header_inputs()).or_insert_with(|| {
+                    headers.push((candidate, None));
+                    headers.len() - 1
+                });
+                Some((candidate, slot))
+            })
+            .collect();
+        Self { headers, lanes }
+    }
+
+    pub(crate) fn verify(mut self, cache: Option<&IngressCache>) -> RoadChecks {
+        use rayon::prelude::*;
+
+        let mut verified = vec![false; self.lanes.len()];
+        let mut reused_checks = 0;
+        if let Some(cache) = cache {
+            for (ok, lane) in verified.iter_mut().zip(&self.lanes) {
+                let Some((candidate, slot)) = lane else {
+                    continue;
+                };
+                if let Some(key) = cache.lookup(candidate) {
+                    self.headers[*slot].1 = Some(key);
+                    *ok = true;
+                    reused_checks += 1;
+                }
+            }
         }
-        Self { headers }
-    }
-
-    /// Prime an exact header match before scheduling lane verification.
-    pub(crate) fn seed(&self, bundle: &Candidate, cache: &IngressCache) -> bool {
-        let Some(key) = cache.lookup(bundle) else {
-            return false;
-        };
-        let Some(check) = self.headers.get(&bundle.header_inputs()) else {
-            return false;
-        };
-        check.get_or_init(|| Some(key)).is_some()
-    }
-
-    pub(crate) fn verify(&self, bundle: &Candidate) -> bool {
-        let Some(check) = self.headers.get(&bundle.header_inputs()) else {
-            return false;
-        };
-        check
-            .get_or_init(|| bundle.bundle.verify_header_signature(&bundle.message).ok())
-            .as_ref()
-            .is_some_and(|key| bundle.bundle.verify_lane(key).is_ok())
+        // Parallelize over independent signatures, so lanes of the same
+        // round never block worker threads on a shared verification.
+        self.headers.par_iter_mut().for_each(|(first, key)| {
+            if key.is_none() {
+                *key = first.bundle.verify_header_signature(&first.message).ok();
+            }
+        });
+        verified
+            .par_iter_mut()
+            .zip(&self.lanes)
+            .for_each(|(ok, lane)| {
+                if let Some((candidate, slot)) = lane {
+                    // A shared header alone cannot authenticate a direct lane.
+                    if !*ok {
+                        *ok = self.headers[*slot]
+                            .1
+                            .as_ref()
+                            .is_some_and(|key| candidate.bundle.verify_lane(key).is_ok());
+                    }
+                }
+            });
+        RoadChecks {
+            verified,
+            reused_checks,
+        }
     }
 }
 
@@ -984,12 +1022,12 @@ mod tests {
                     let wire = b.encode();
                     assert_eq!(wire.len(), 376 + round_proof_overhead(n).unwrap());
                     assert_eq!(Bundle::decode(&wire).unwrap(), b);
-                    Candidate::new(b)
+                    Some(Candidate::new(b))
                 })
                 .collect();
-            let checks = RoadSignatures::new(candidates.iter());
+            let checks = RoadSignatures::new(&candidates);
             assert_eq!(checks.headers.len(), 1);
-            assert!(candidates.iter().all(|c| checks.verify(c)));
+            assert_eq!(checks.verify(None).verified, vec![true; n]);
         }
         assert_eq!(round_proof_overhead(2), None);
         assert_eq!(round_proof_overhead(65535), Some(452));
@@ -1166,15 +1204,13 @@ mod tests {
         let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
         bundles[0].header.header_sig[0] ^= 1;
         bundles[2].symbols[0].1[0] ^= 1;
-        let bundles: Vec<_> = bundles.into_iter().map(Candidate::new).collect();
-        let checks = RoadSignatures::new(bundles.iter());
+        let bundles: Vec<_> = bundles
+            .into_iter()
+            .map(|b| Some(Candidate::new(b)))
+            .collect();
+        let checks = RoadSignatures::new(&bundles);
         assert_eq!(checks.headers.len(), 2);
-        assert!(checks.headers.values().all(|cell| cell.get().is_none()));
-        assert!(!checks.verify(&bundles[0]));
-        assert!(checks.verify(&bundles[1]));
-        assert!(!checks.verify(&bundles[2]));
-        assert!(checks.verify(&bundles[3]));
-        assert!(checks.headers.values().all(|cell| cell.get().is_some()));
+        assert_eq!(checks.verify(None).verified, [false, true, false, true]);
     }
 
     #[test]

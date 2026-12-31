@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axion_sedna::{
     build_bundles_from, build_round_bundles_from, Accumulator, Bundle, IngressCache, LaneKey,
-    RoadOutcome, SendParams, Variant, BUNDLE_HEADER_OVERHEAD, SIGMA_LEN,
+    PreparedRoad, RoadOutcome, SendParams, Variant, BUNDLE_HEADER_OVERHEAD, SIGMA_LEN,
 };
 use ed25519_dalek::SigningKey;
 
@@ -33,16 +33,50 @@ fn wire(bundle: &Bundle) -> (LaneKey, Vec<u8>) {
 fn replay(seed: &Bundle, mut road: Vec<(LaneKey, Vec<u8>)>, hits: usize) -> RoadOutcome {
     let cache = Arc::new(IngressCache::default());
     cache.remember(seed.verify_for_admission().unwrap());
-    let mut warm = Accumulator::new().with_ingress_cache(cache);
+    let mut warm = Accumulator::new().with_ingress_cache(cache.clone());
     let mut cold = Accumulator::new();
     road.sort_by_key(|(lane, _)| *lane);
     let refs: Vec<_> = road.iter().map(|(lane, b)| (*lane, b.as_slice())).collect();
     let mut out = warm.ingest_road(1, &refs);
+    let mut prepared = PreparedRoad::new(1, &refs);
+    prepared.authenticate(&cache);
+    // A prepared road keeps its own checks across the parent wait. A
+    // replacement cache cannot change which admission receipts it reused.
+    prepared.authenticate(&IngressCache::default());
+    let mut early = Accumulator::new();
+    assert_eq!(out, early.ingest_prepared_road(prepared, u64::MAX));
     assert_eq!(out.reused_checks, hits);
     out.reused_checks = 0;
     assert_eq!(out, cold.ingest_road(1, &refs));
-    assert_eq!(warm.take_changes(), cold.take_changes());
+    let expected = cold.take_changes();
+    assert_eq!(warm.take_changes(), expected);
+    assert_eq!(early.take_changes(), expected);
     out
+}
+
+#[test]
+fn repeated_variants_on_one_lane_keep_distinct_rows_and_finalized_positions() {
+    let lanes = [[1; 32], [2; 32], [3; 32]];
+    let payload = vec![19; 3 * 64 - SIGMA_LEN];
+    let key = SigningKey::from_bytes(&[8; 32]);
+    let params = params(&lanes, 3);
+    let (_, first) = build_round_bundles_from(&key, &params, &payload, 1).unwrap();
+    let (_, second) = build_round_bundles_from(&key, &params, &payload, 4).unwrap();
+    let (_, third) = build_bundles_from(&key, &params, &payload, 7).unwrap();
+    let mut broken = second[0].clone();
+    broken.symbols[0].1[0] ^= 1;
+    let mut road = vec![(lanes[0], vec![]), (lanes[0], vec![0x7e])];
+    for b in [
+        &first[0], &broken, &second[0], &first[0], &second[0], &third[0], &broken,
+    ] {
+        road.push(wire(b));
+    }
+    let out = replay(&first[0], road, 1);
+    assert_eq!(out.dropped_invalid, 4);
+    assert_eq!(out.verified_bundles, 5);
+    assert_eq!(out.decoded.len(), 1);
+    assert_eq!(out.decoded[0].payload, payload);
+    assert_eq!(out.decoded[0].pivotal_shares, [(lanes[0], 3)]);
 }
 
 #[test]

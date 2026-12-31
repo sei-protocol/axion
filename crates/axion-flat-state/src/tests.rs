@@ -5,21 +5,26 @@ use axion_engine::{AccountChange, PreState};
 use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use revm::state::AccountInfo;
 
-use crate::{diff_writes, FlatState, Layer, MissingCode, Rows, Shards, PARALLEL_WRITES};
+use crate::{
+    diff_writes, FlatState, Layer, MissingCode, Rows, Shards, SharedKey, SharedRow, PARALLEL_WRITES,
+};
 
 #[test]
 fn applying_rows_one_at_a_time_matches_a_batch() {
-    let row = || Some(Arc::new((flat::Database::Misc, vec![1])));
+    let row = || Some(SharedRow::new((flat::Database::Misc, vec![1])));
     for based in [false, true] {
         let mut single = Shards::default();
         let mut batch = Shards::default();
         let base_row = if based { row() } else { None };
         for changes in [
             vec![
-                (Arc::from([1]), None, row()),
-                (Arc::from([2]), base_row, None),
+                (SharedKey::from([1].as_slice()), None, row()),
+                (SharedKey::from([2].as_slice()), base_row, None),
             ],
-            vec![(Arc::from([1]), row(), None), (Arc::from([2]), None, row())],
+            vec![
+                (SharedKey::from([1].as_slice()), row(), None),
+                (SharedKey::from([2].as_slice()), None, row()),
+            ],
         ] {
             batch.apply(changes.clone(), based);
             for change in changes {
@@ -116,10 +121,10 @@ fn a_successor_shares_prior_rows_without_pinning_the_saved_layer() {
         .unwrap()
         .into_pending();
     let rows = child.shared_changes();
-    assert!(Arc::ptr_eq(&rows[0].0, &parent.shared_changes()[0].0));
-    assert!(Arc::ptr_eq(&rows[1].0, &parent.shared_changes()[1].0));
+    assert_eq!(rows[0].0.as_ptr(), parent.shared_changes()[0].0.as_ptr());
+    assert_eq!(rows[1].0.as_ptr(), parent.shared_changes()[1].0.as_ptr());
     let overwritten = rows[0].1.as_ref().unwrap();
-    assert!(Arc::ptr_eq(
+    assert!(SharedRow::ptr_eq(
         overwritten,
         parent.shared_changes()[0].2.as_ref().unwrap()
     ));
@@ -139,10 +144,15 @@ fn a_successor_shares_prior_rows_without_pinning_the_saved_layer() {
     let weak = Arc::downgrade(&layer);
     let second = [write(1, 0), write(2, 5), write(3, 6)];
     let frozen = state.view().stage(3, &[("evm", &second)]).unwrap();
-    assert!(Arc::ptr_eq(
+    assert!(SharedRow::ptr_eq(
         overwritten,
         frozen.shared_changes()[0].1.as_ref().unwrap()
     ));
+    // The frozen overwrite and tombstone both lend their original keys.
+    // The third row is backed by the rebased entries, which own no handles.
+    for i in [0, 1] {
+        assert_eq!(rows[i].0.as_ptr(), frozen.shared_changes()[i].0.as_ptr());
+    }
     assert_eq!(rows, frozen.shared_changes());
 
     state.unfreeze(&layer, Arc::new(reference.entries()));
@@ -815,4 +825,39 @@ fn unique_slot_prefix_and_fallback_match_grouped_staging() {
         value: Some(vec![42]),
     });
     check(&writes);
+}
+
+#[test]
+fn shared_keys_follow_byte_order_for_borrowed_lookups_and_ranges() {
+    use std::collections::BTreeMap;
+    use std::ops::Bound::{Excluded, Included};
+
+    // The longer storage key precedes the account key by its prefix.
+    let keys: &[&[u8]] = &[
+        b"",
+        b"\0\xff",
+        b"evm/",
+        &flat::storage_row_key(&[7; 20], &[0xff; 32]),
+        &flat::account_row_key(&[7; 20]),
+        b"misc",
+        b"misc/",
+        b"misc/\0",
+        b"misc/\0\xff",
+        b"misc/\xff",
+        b"misc0",
+        b"\xff",
+    ];
+    let rows: BTreeMap<_, _> = keys
+        .iter()
+        .rev()
+        .map(|&key| (SharedKey::from(key), key))
+        .collect();
+    assert_eq!(rows.keys().map(|k| k.as_ref()).collect::<Vec<_>>(), keys);
+    for &key in keys {
+        assert_eq!(rows.get(key), Some(&key));
+    }
+    assert_eq!(rows.get(b"misc/\x01".as_slice()), None);
+    let bounds = (Included(b"misc/".as_slice()), Excluded(b"misc0".as_slice()));
+    let matching = rows.range::<[u8], _>(bounds).map(|(_, &key)| key);
+    assert!(matching.eq(keys.iter().copied().filter(|key| key.starts_with(b"misc/"))));
 }

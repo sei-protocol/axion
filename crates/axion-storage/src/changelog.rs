@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 
 use axion_engine::StateReadError;
-use axion_flat_state::{FlatState, Row, Rows};
+use axion_flat_state::{FlatState, Row, Rows, SharedRow};
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
 use axion_lthash::LtHash;
@@ -98,7 +98,7 @@ pub struct ChangelogState {
 
 // Saves replace whole values under the shard lock. A reader retaining the
 // old row for sealing can release the lock before the next save.
-type Map = BTreeMap<Box<[u8]>, Arc<Row>>;
+type Map = BTreeMap<Box<[u8]>, SharedRow>;
 
 /// Every row, by shard.
 struct Shards(Vec<RwLock<Map>>);
@@ -161,7 +161,7 @@ impl ChangelogState {
                 let mut rows = rows.write().unwrap_or_else(PoisonError::into_inner);
                 for (key, row) in part {
                     match row {
-                        Some(row) => rows.insert((*key).into(), Arc::new((*row).clone())),
+                        Some(row) => rows.insert((*key).into(), SharedRow::new((*row).clone())),
                         None => rows.remove(*key),
                     };
                 }
@@ -301,10 +301,10 @@ impl State for ChangelogState {
 
 impl Rows for Shards {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
-        Ok(self.get_shared(key)?.map(Arc::unwrap_or_clone))
+        Ok(self.get_shared(key)?.map(SharedRow::unwrap_or_clone))
     }
 
-    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<Arc<Row>>, StateReadError> {
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<SharedRow>, StateReadError> {
         let rows = self.0[shard(key)]
             .read()
             .unwrap_or_else(PoisonError::into_inner);
@@ -590,7 +590,7 @@ fn apply(rows: &mut Map, mut payload: &[u8]) -> Result<()> {
         }
         let len = u32::from_le_bytes(array(take(&mut payload, 4)?)?);
         let value = take(&mut payload, usize::try_from(len)?)?.to_vec();
-        rows.insert(key.into(), Arc::new((database_of(tag)?, value)));
+        rows.insert(key.into(), SharedRow::new((database_of(tag)?, value)));
     }
     Ok(())
 }
@@ -780,7 +780,7 @@ mod tests {
             );
             let removed = state.rows.get_shared(&keys[0]).unwrap().unwrap();
             let replaced = state.rows.get_shared(&keys[20]).unwrap().unwrap();
-            assert!(Arc::ptr_eq(
+            assert!(SharedRow::ptr_eq(
                 &replaced,
                 &state.rows.get_shared(&keys[20]).unwrap().unwrap()
             ));

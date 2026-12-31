@@ -4,6 +4,7 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{address, hex, Address, Signature, TxKind};
 use axion_blockstm::{BlockStm, Interpreter};
 use axion_engine::{Engine, Sequential};
+use axion_executor::{SharedKey, SharedRow};
 use k256::ecdsa::SigningKey;
 
 #[test]
@@ -16,13 +17,13 @@ fn pending_leaves_keep_current_previous_and_cursor_rows_distinct() {
     let row = |height, byte| {
         let mut stored = value_header(height).to_vec();
         stored.push(byte);
-        Some(Arc::new((Database::Misc, stored)))
+        Some(SharedRow::new((Database::Misc, stored)))
     };
     let mut changes = [
-        (Arc::from([1]), row(3, 10), None),
-        (Arc::from([3]), None, row(5, 30)),
+        (SharedKey::from([1].as_slice()), row(3, 10), None),
+        (SharedKey::from([3].as_slice()), None, row(5, 30)),
     ];
-    let extra = [(Arc::from([2]), row(4, 20), row(5, 21))];
+    let extra = [(SharedKey::from([2].as_slice()), row(4, 20), row(5, 21))];
     let expected = [
         Budlet {
             key: &[1],
@@ -49,15 +50,19 @@ fn pending_leaves_keep_current_previous_and_cursor_rows_distinct() {
     );
     assert!(budlets_hash(&changes, &changes).is_err());
     let bad_cursor = [(
-        Arc::from([2]),
+        SharedKey::from([2].as_slice()),
         None,
-        Some(Arc::new((Database::Misc, vec![0; 8]))),
+        Some(SharedRow::new((Database::Misc, vec![0; 8]))),
     )];
     assert!(matches!(budlets_hash(&changes, &bad_cursor),
         Err(BlockError::Internal(s)) if s == "malformed stored value at 02"));
-    Arc::make_mut(changes[1].2.as_mut().unwrap()).1.truncate(8);
+    SharedRow::make_mut(changes[1].2.as_mut().unwrap())
+        .1
+        .truncate(8);
     assert!(budlets_hash(&changes, &extra).is_err());
-    Arc::make_mut(changes[0].1.as_mut().unwrap()).1.clear();
+    SharedRow::make_mut(changes[0].1.as_mut().unwrap())
+        .1
+        .clear();
     let err = budlets_hash(&changes, &extra).unwrap_err();
     assert!(matches!(err, BlockError::Internal(s) if s == "malformed stored value at 01"));
 }
@@ -72,11 +77,11 @@ fn pending_leaves_match_the_retained_tree_at_cursor_boundaries_and_midpoint() {
             let mut stored = value_header(height).to_vec();
             stored[0] = 3;
             stored.resize(if index.is_multiple_of(97) { 4099 } else { 41 }, byte);
-            Arc::new((Database::Misc, stored))
+            SharedRow::new((Database::Misc, stored))
         };
         let old = (!index.is_multiple_of(3)).then(|| make(8, 1));
         let new = (!index.is_multiple_of(5)).then(|| make(9, 2));
-        (Arc::<[u8]>::from(index.to_be_bytes()), old, new)
+        (SharedKey::from(index.to_be_bytes().as_slice()), old, new)
     };
     for count in [1, 2, 3, 64, 255, 256, 257, 258, 1024, 1025, 2049] {
         let mut rows: Vec<_> = (0..count).map(row).collect();
@@ -119,7 +124,9 @@ fn pending_leaves_match_the_retained_tree_at_cursor_boundaries_and_midpoint() {
         .is_err());
     let mut broken: Vec<_> = (0..512).map(row).collect();
     for at in [1, 401] {
-        Arc::make_mut(broken[at].2.as_mut().unwrap()).1.clear();
+        SharedRow::make_mut(broken[at].2.as_mut().unwrap())
+            .1
+            .clear();
     }
     assert!(matches!(PendingLeaves::hash(&broken),
         Err(BlockError::Internal(s)) if s == "malformed stored value at 00000001"));

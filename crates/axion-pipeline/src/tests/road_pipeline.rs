@@ -2,7 +2,7 @@
 //! They cover row prefetch and verify that bulk pools can work apart from execution.
 
 use super::*;
-use axion_executor::Row;
+use axion_executor::{Row, SharedRow};
 use axion_giga::block::decode;
 
 #[test]
@@ -257,7 +257,7 @@ impl Rows for ReadKeys {
         panic!("prefetch requested an owned copy");
     }
 
-    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<Arc<Row>>, StateReadError> {
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<SharedRow>, StateReadError> {
         self.0.lock().unwrap().push(key.to_vec());
         Ok(None)
     }

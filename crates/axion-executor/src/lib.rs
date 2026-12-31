@@ -30,8 +30,8 @@ pub use axion_engine::{
 };
 pub use axion_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 pub use axion_flat_state::{
-    Absent, EvmWrites, FlatState, Layer, Pending, Row, RowChange, Rows, SharedChange, StagedEvm,
-    View, Visit, VisitError,
+    Absent, EvmWrites, FlatState, Layer, Pending, Prior, Row, RowChange, Rows, SharedChange,
+    SharedKey, SharedRow, StagedEvm, View, Visit, VisitError,
 };
 pub use revm::state::AccountInfo;
 

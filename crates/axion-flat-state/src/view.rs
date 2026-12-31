@@ -15,7 +15,10 @@ use axion_state_layout::{flat, STORAGE_PREFIX};
 use rayon::prelude::*;
 use revm::state::{AccountInfo, Bytecode};
 
-use crate::{analyzed, code_entry, FlatState, FlatStateError, Revision, Row, PARALLEL_WRITES};
+use crate::{
+    analyzed, code_entry, FlatState, FlatStateError, Revision, Row, SharedKey, SharedRow,
+    PARALLEL_WRITES,
+};
 
 /// A row change one block makes: the physical key, and its row before and
 /// after.
@@ -23,7 +26,7 @@ pub type RowChange = (Vec<u8>, Option<Row>, Option<Row>);
 
 /// A physical change retaining only the affected rows, independently of
 /// the parent plan or frozen layer that supplied them.
-pub type SharedChange = (Arc<[u8]>, Option<Arc<Row>>, Option<Arc<Row>>);
+pub type SharedChange = (SharedKey, Option<SharedRow>, Option<SharedRow>);
 
 /// One block's row changes, read through a [`View`] but not yet applied, so
 /// the next block can execute on them while their lattice delta and the
@@ -70,7 +73,7 @@ impl Pending {
     /// the caller must read the pre-state.
     pub fn storage_change(&self, address: &[u8; 20], slot: &[u8; 32]) -> Option<[u8; 32]> {
         self.get(&flat::storage_row_key(address, slot))
-            .map(|(_, row)| slot_value(row.map(Arc::as_ref)))
+            .map(|(_, row)| slot_value(row.map(SharedRow::as_ref)))
     }
 
     /// The row at `key` once these changes apply, if they change it.
@@ -152,15 +155,17 @@ pub(super) fn slot_value(row: Option<&Row>) -> [u8; 32] {
 
 /// Borrow resident keys and rows until the diff actually emits a change.
 /// Rows returned by a backing can be moved straight into the plan.
-pub(super) enum Prior<'a> {
-    Held(crate::Resident<'a>),
-    Base(Option<Arc<Row>>),
+pub enum Prior<'a> {
+    /// The key must match the requested bytes. A missing value masks older rows.
+    Held((&'a SharedKey, Option<&'a SharedRow>)),
+    /// Snapshot of the value, or absence, from an external backing.
+    Base(Option<SharedRow>),
 }
 
 impl Prior<'_> {
     pub(super) fn row(&self) -> Option<&Row> {
         match self {
-            Self::Held((_, row)) => row.map(Arc::as_ref),
+            Self::Held((_, row)) => row.map(SharedRow::as_ref),
             Self::Base(row) => row.as_deref(),
         }
     }
@@ -171,9 +176,9 @@ impl Prior<'_> {
                 debug_assert_eq!(stored.as_ref(), key);
                 (stored.clone(), row.cloned())
             }
-            Self::Base(row) => (Arc::from(key), row),
+            Self::Base(row) => (SharedKey::from(key), row),
         };
-        (key, old, new.map(Arc::new))
+        (key, old, new.map(SharedRow::new))
     }
 }
 
@@ -198,8 +203,7 @@ impl<'a> View<'a> {
                 .state
                 .base
                 .as_ref()
-                .map_or(Ok(None), |base| base.get_shared(key))
-                .map(Prior::Base),
+                .map_or(Ok(Prior::Base(None)), |base| base.prior(key)),
         }
     }
 
@@ -742,8 +746,8 @@ mod tests {
                     _ => (Some(old.clone()), Some(old)),
                 };
                 expected.update(&key, before.as_deref(), after.as_deref());
-                let row = |bytes| Arc::new((flat::Database::Misc, bytes));
-                changes.push((key.into(), before.map(row), after.map(row)));
+                let row = |bytes| SharedRow::new((flat::Database::Misc, bytes));
+                changes.push((key.as_slice().into(), before.map(row), after.map(row)));
             }
             let pending = state.view().pending(changes, BTreeMap::new());
             assert_eq!(pending.delta(), &expected, "{count} rows");
@@ -753,11 +757,11 @@ mod tests {
     #[test]
     fn pending_index_checks_full_keys_even_on_collisions() {
         let state = FlatState::new();
-        let row = Arc::new((flat::Database::Misc, vec![7]));
+        let row = SharedRow::new((flat::Database::Misc, vec![7]));
         let mut pending = state.view().pending(
             vec![
-                (Arc::from([1]), None, Some(row.clone())),
-                (Arc::from([2]), Some(row.clone()), None),
+                (SharedKey::from([1].as_slice()), None, Some(row.clone())),
+                (SharedKey::from([2].as_slice()), Some(row.clone()), None),
             ],
             BTreeMap::new(),
         );

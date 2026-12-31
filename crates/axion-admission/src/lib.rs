@@ -24,8 +24,8 @@ use std::time::Instant;
 use alloy_primitives::{Address, B256, U256};
 use axion_engine::{Cfg, Env, InvalidTransaction};
 use axion_executor::{
-    unsupported_type, AccountInfo, ChainSpec, DecodedTx, FlatState, Layer, Pending, Row, Rows,
-    Signed, StateReadError,
+    unsupported_type, AccountInfo, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows,
+    SharedRow, Signed, StateReadError,
 };
 use axion_giga::autobahn::Alloc;
 use axion_giga::block::{admission_base_fee, scheduled_base_fees};
@@ -371,7 +371,7 @@ impl View {
         Ok(U256::from_be_bytes(word))
     }
 
-    fn base_row(&self, key: &[u8]) -> Result<Option<Arc<Row>>, StateReadError> {
+    fn base_row(&self, key: &[u8]) -> Result<Option<SharedRow>, StateReadError> {
         let Some(base) = &self.base else {
             return Ok(None);
         };

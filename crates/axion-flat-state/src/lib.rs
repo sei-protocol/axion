@@ -24,13 +24,15 @@ use revm::state::Bytecode;
 mod compact;
 #[cfg(test)]
 mod materialise;
+mod shared;
 #[cfg(test)]
 mod tests;
 mod view;
 mod writes;
 
 pub use compact::{EvmWrites, StagedEvm};
-pub use view::{Absent, Pending, RowChange, SharedChange, View, WithAbsent};
+pub use shared::{SharedKey, SharedRow};
+pub use view::{Absent, Pending, Prior, RowChange, SharedChange, View, WithAbsent};
 pub use writes::{diff_compact, diff_staged, diff_writes};
 
 #[cfg(test)]
@@ -114,8 +116,15 @@ pub trait Rows: Send + Sync {
 
     /// The same result as [`Rows::get`], held independently of any snapshot
     /// or lock. A later save must not change the returned bytes.
-    fn get_shared(&self, key: &[u8]) -> Result<Option<Arc<Row>>, StateReadError> {
-        Ok(self.get(key)?.map(Arc::new))
+    fn get_shared(&self, key: &[u8]) -> Result<Option<SharedRow>, StateReadError> {
+        Ok(self.get(key)?.map(SharedRow::new))
+    }
+
+    /// Look up the prior image for a staged change. Immutable backings can
+    /// lend both handles. A lock-backed store must release the lock and
+    /// return an independently owned value instead.
+    fn prior(&self, key: &[u8]) -> Result<Prior<'_>, StateReadError> {
+        self.get_shared(key).map(Prior::Base)
     }
 
     /// Every row whose key starts with `prefix`, in key order.
@@ -166,13 +175,23 @@ impl Rows for Layer {
         }
     }
 
-    fn get_shared(&self, key: &[u8]) -> Result<Option<Arc<Row>>, StateReadError> {
+    fn get_shared(&self, key: &[u8]) -> Result<Option<SharedRow>, StateReadError> {
         match self.rows.lookup(key) {
             Some((_, row)) => Ok(row.cloned()),
             None => self
                 .base
                 .as_ref()
                 .map_or(Ok(None), |base| base.get_shared(key)),
+        }
+    }
+
+    fn prior(&self, key: &[u8]) -> Result<Prior<'_>, StateReadError> {
+        match self.rows.lookup(key) {
+            Some(row) => Ok(Prior::Held(row)),
+            None => self
+                .base
+                .as_ref()
+                .map_or(Ok(Prior::Base(None)), |base| base.prior(key)),
         }
     }
 
@@ -201,12 +220,12 @@ pub(crate) struct Shards(Vec<Shard>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Shard {
-    entries: BTreeMap<Arc<[u8]>, Arc<Row>>,
+    entries: BTreeMap<SharedKey, SharedRow>,
     /// Rows of the base deleted since.
-    deleted: BTreeSet<Arc<[u8]>>,
+    deleted: BTreeSet<SharedKey>,
     /// Rows written since that the base does not hold, so deleting one
     /// leaves nothing to delete from the base.
-    fresh: BTreeSet<Arc<[u8]>>,
+    fresh: BTreeSet<SharedKey>,
 }
 
 impl Default for Shards {
@@ -221,13 +240,13 @@ impl From<flat::Entries> for Shards {
         for (key, row) in entries {
             shards.0[shard(&key)]
                 .entries
-                .insert(key.into(), Arc::new(row));
+                .insert(key.as_slice().into(), SharedRow::new(row));
         }
         shards
     }
 }
 
-type Resident<'a> = (&'a Arc<[u8]>, Option<&'a Arc<Row>>);
+type Resident<'a> = (&'a SharedKey, Option<&'a SharedRow>);
 
 impl Shards {
     fn shard(&self, key: &[u8]) -> &Shard {

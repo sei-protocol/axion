@@ -8,6 +8,7 @@ license.workspace = true
 alloy-primitives.workspace = true
 rayon.workspace = true
 revm.workspace = true
+triomphe.workspace = true
 axion-engine = { path = "../axion-engine" }
 axion-lthash = { path = "../axion-lthash" }
 axion-state-layout = { path = "../axion-state-layout" }

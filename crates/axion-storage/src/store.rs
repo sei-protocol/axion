@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use axion_engine::StateReadError;
-use axion_flat_state::{FlatState, Row, Rows, Visit, VisitError};
+use axion_flat_state::{FlatState, Row, Rows, SharedRow, Visit, VisitError};
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
 use axion_lthash::LtHash;
@@ -1392,14 +1392,14 @@ struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 /// shards.
 const CACHED_BYTES: usize = 256 << 20;
 const CACHE_SHARDS: usize = 256;
-/// Bytes a kept row costs beyond its key and value, including the Arc
-/// pointer and its strong and weak counts.
-const KEPT_ROW_OVERHEAD: usize = 64 + 3 * size_of::<usize>();
+/// Bytes a kept row costs beyond its key and value, including the shared
+/// pointer and its strong count.
+const KEPT_ROW_OVERHEAD: usize = 64 + 2 * size_of::<usize>();
 
 /// Rows of a snapshot, or their absence, by key.
 #[derive(Default)]
 struct Shard {
-    rows: HashMap<Box<[u8]>, Option<Arc<Row>>>,
+    rows: HashMap<Box<[u8]>, Option<SharedRow>>,
     bytes: usize,
 }
 
@@ -1440,10 +1440,10 @@ impl Cached {
 
 impl Rows for Cached {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
-        Ok(self.get_shared(key)?.map(Arc::unwrap_or_clone))
+        Ok(self.get_shared(key)?.map(SharedRow::unwrap_or_clone))
     }
 
-    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<Arc<Row>>, StateReadError> {
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<SharedRow>, StateReadError> {
         if self.superseded.load(Relaxed) {
             return self.rows.get_shared(key);
         }
@@ -1627,7 +1627,7 @@ mod tests {
         let before = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
         let saved = before.get_shared(&keys[0]).unwrap().unwrap();
         reads(&before);
-        assert!(Arc::ptr_eq(
+        assert!(SharedRow::ptr_eq(
             &saved,
             &before.get_shared(&keys[0]).unwrap().unwrap()
         ));

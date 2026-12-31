@@ -1,6 +1,7 @@
 //! A Block-STM engine (Gelashvili et al., 2022) for Axion.
 //!
-//! Independent native payments can run directly against the parent state.
+//! Native payments from independent senders can run against the parent
+//! state, including repeated credits to a recipient that never spends.
 //! For other parallel work, each transaction runs against multi-version
 //! memory and records its reads. Workers validate those reads in block
 //! order and rerun transactions whose inputs changed. Fee credits
@@ -906,7 +907,7 @@ mod tests {
     use alloy_primitives::{keccak256, Bytes, Signature, TxKind, B256};
     use axion_engine::NoNatives;
     use axion_executor::{decode_block, ChainSpec, FlatState, ForkSchedule};
-    use axion_state_layout::{balance_key, code_hash_key, code_key, flat};
+    use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
     use k256::ecdsa::SigningKey;
 
     #[test]
@@ -1025,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_payments_count_intrinsic_gas_only_for_disjoint_endpoints() {
+    fn independent_payments_count_intrinsic_gas_only_for_independent_senders() {
         let (env, txs, state) = transfer_fixture(191, &[0], |i, tx| {
             tx.to = TxKind::Call(Address::repeat_byte(1 + i as u8));
         });
@@ -1243,6 +1244,96 @@ mod tests {
     }
 
     #[test]
+    fn independent_payments_combine_shared_recipients_across_chunks() {
+        let fresh = Address::repeat_byte(0x90);
+        let funded = Address::repeat_byte(0x91);
+        // Both recipients appear in all three chunks. The first call to
+        // the new account sends nothing and the last call credits it.
+        let (env, txs, mut state) = transfer_fixture(66, &[0], |i, tx| {
+            let (to, amount) = match i % 3 {
+                0 => (fresh, 0u64),
+                1 => (fresh, 1),
+                _ => (funded, 7),
+            };
+            tx.to = TxKind::Call(to);
+            tx.value = U256::from(amount);
+        });
+        state
+            .apply(
+                1,
+                &[
+                    flat::Write {
+                        key: balance_key(&funded.into_array()).to_vec(),
+                        value: Some(U256::from(41).to_be_bytes::<32>().to_vec()),
+                    },
+                    flat::Write {
+                        key: nonce_key(&funded.into_array()).to_vec(),
+                        value: Some(5u64.to_be_bytes().to_vec()),
+                    },
+                ],
+            )
+            .expect("fund recipient");
+        let engine = BlockStm {
+            workers: NonZeroUsize::new(4).unwrap(),
+            ..BlockStm::default()
+        };
+        let paid = engine
+            .independent_transfers(&env, &txs, &state, &NoNatives)
+            .expect("execute")
+            .expect("shared recipients");
+        let expected = Sequential
+            .execute(&env, &txs, &state, &NoNatives)
+            .expect("sequential");
+        assert_eq!(paid, expected);
+        let new_account = paid.changes[&fresh].info.as_ref().unwrap();
+        assert_eq!(new_account.balance, U256::from(22));
+        assert_eq!(new_account.nonce, 0);
+        let existing = paid.changes[&funded].info.as_ref().unwrap();
+        assert_eq!(existing.balance, U256::from(41 + 22 * 7));
+        assert_eq!(existing.nonce, 5);
+    }
+
+    #[test]
+    fn independent_payments_defer_shared_recipient_overflow() {
+        let to = Address::repeat_byte(0x90);
+        let (env, txs, mut state) = transfer_fixture(33, &[0], |_, tx| {
+            tx.to = TxKind::Call(to);
+        });
+        // Each payment fits against the parent. Only the combined credit
+        // from the second chunk crosses the limit.
+        let balance = U256::MAX - U256::from(32);
+        state
+            .apply(
+                1,
+                &[flat::Write {
+                    key: balance_key(&to.into_array()).to_vec(),
+                    value: Some(balance.to_be_bytes::<32>().to_vec()),
+                }],
+            )
+            .expect("fund recipient");
+        let engine = BlockStm {
+            workers: NonZeroUsize::new(4).unwrap(),
+            min_txs: 2,
+            min_gas: 0,
+            ..BlockStm::default()
+        };
+        let run = |txs: &[DecodedTx]| {
+            engine
+                .independent_transfers(&env, txs, &state, &NoNatives)
+                .expect("execute")
+        };
+        let exact = run(&txs[..32]).expect("exact fit");
+        assert_eq!(exact.changes[&to].info.as_ref().unwrap().balance, U256::MAX);
+        assert!(run(&txs).is_none());
+        for result in [
+            engine.execute(&env, &txs, &state, &NoNatives),
+            Sequential.execute(&env, &txs, &state, &NoNatives),
+        ] {
+            assert!(matches!(result, Err(EngineError::BalanceOverflow)));
+        }
+    }
+
+    #[test]
     fn independent_payments_decline_ambiguous_endpoints_and_rejections() {
         let engine = BlockStm::default();
         let decline = |env: &Env, txs: &[DecodedTx], state: &FlatState| {
@@ -1251,10 +1342,6 @@ mod tests {
                 .expect("execute")
                 .is_none());
         };
-        let (env, txs, state) = transfer_fixture(2, &[0], |_, tx| {
-            tx.to = TxKind::Call(Address::repeat_byte(0x90));
-        });
-        decline(&env, &txs, &state);
         let (env, txs, state) = transfer_fixture(2, &[1], |_, _| {});
         decline(&env, &txs, &state);
         // A payee who also spends in this road invalidates independence,
@@ -1284,7 +1371,20 @@ mod tests {
                 &state,
             );
         }
-        // Even a contract whose only instruction is STOP is not an EOA.
+        // The shared address is eligible until it has code, even STOP.
+        let (_, shared, _) = transfer_fixture(2, &[0], |_, tx| {
+            tx.to = TxKind::Call(Address::from(to));
+        });
+        let paid = engine
+            .independent_transfers(&env, &shared, &state, &NoNatives)
+            .expect("execute")
+            .expect("shared recipient");
+        assert_eq!(
+            paid,
+            Sequential
+                .execute(&env, &shared, &state, &NoNatives)
+                .unwrap()
+        );
         let code = [0x00];
         state
             .apply(
@@ -1296,6 +1396,7 @@ mod tests {
             )
             .expect("code without an account hash");
         decline(&env, &txs, &state);
+        decline(&env, &shared, &state);
         state
             .apply(
                 2,
@@ -1306,6 +1407,7 @@ mod tests {
             )
             .expect("callee code");
         decline(&env, &txs, &state);
+        decline(&env, &shared, &state);
     }
 
     #[test]

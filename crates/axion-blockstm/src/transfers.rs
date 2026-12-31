@@ -1,18 +1,27 @@
-//! A transfer can run against the immutable parent if it owns both endpoints.
+//! Each sender spends once. A recipient may receive many credits but never spend.
 //! Use the normal VM and verify every observed access before combining results.
 //! Until the entire road qualifies nothing is published to shared memory.
 use super::*;
 use axion_engine::AccountChange;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{btree_map, BTreeMap, HashSet};
 
-struct Payments {
-    accounts: Vec<(Address, AccountInfo)>,
-    fees: U256,
-    outcomes: Vec<Outcome>,
+struct Payment {
+    sender: AccountInfo,
+    recipient: Option<AccountInfo>,
+    outcome: Outcome,
 }
 
-fn disjoint(txs: &[DecodedTx], coinbase: Address, natives: &dyn Natives) -> bool {
-    let mut endpoints = HashSet::with_capacity(txs.len() * 2);
+struct Payments {
+    payments: Vec<Payment>,
+    fees: U256,
+}
+
+fn independent_senders(txs: &[DecodedTx], coinbase: Address, natives: &dyn Natives) -> bool {
+    let mut senders = HashSet::with_capacity(txs.len());
+    // Collect all senders first so a later spend also disqualifies a payee.
+    if !txs.iter().all(|tx| senders.insert(tx.sender)) {
+        return false;
+    }
     txs.iter().all(|tx| {
         let Some(to) = tx.to().map(Address::from) else {
             return false;
@@ -28,8 +37,7 @@ fn disjoint(txs: &[DecodedTx], coinbase: Address, natives: &dyn Natives) -> bool
             // Exclude the reserved precompile range and network natives.
             && to.as_slice()[..18] != [0; 18]
             && !natives.addresses().contains(&to)
-            && endpoints.insert(from)
-            && endpoints.insert(to)
+            && !senders.contains(&to.into_array())
     })
 }
 
@@ -41,21 +49,23 @@ impl Block<'_> {
         state: &dyn PreState,
     ) -> Result<Option<Payments>, EngineError> {
         let mut evm = self.evm();
-        let mut accounts = Vec::with_capacity(2 * part.len());
-        let mut outcomes = Vec::with_capacity(part.len());
+        let mut payments = Vec::with_capacity(part.len());
         let mut fees = U256::ZERO;
         for (offset, tx) in part.iter().enumerate() {
             let from = Address::from(tx.sender);
             let to = Address::from(tx.to().expect("checked payment"));
             // Empty calldata can invoke code. This speculative probe may
             // precede nonce validation, so defer an unavailable target to STM.
-            match state.account_without_code(to) {
-                Ok(None) => {}
+            let (balance, nonce) = match state.account_without_code(to) {
+                Ok(None) => (U256::ZERO, 0),
                 Ok(Some(i))
                     if i.code_hash == KECCAK_EMPTY
-                        && i.code.as_ref().is_none_or(Bytecode::is_empty) => {}
+                        && i.code.as_ref().is_none_or(Bytecode::is_empty) =>
+                {
+                    (i.balance, i.nonce)
+                }
                 _ => return Ok(None),
-            }
+            };
             let (run, writes) = match self.execute(&mut evm, start + offset) {
                 Ok(result) => result,
                 Err(Stop::Fatal(e)) => return Err(e),
@@ -75,12 +85,23 @@ impl Block<'_> {
                 return Ok(None);
             }
             evm.ctx.journaled_state.db_mut().reads = run.reads;
+            let mut sender = None;
+            let mut recipient = None;
             for (location, entry) in writes {
                 match (location, entry) {
                     (Location::Account(a), Entry::Account(Some(info)))
-                        if (a == from || a == to) && info.code_hash == KECCAK_EMPTY =>
+                        if a == from && info.code_hash == KECCAK_EMPTY =>
                     {
-                        accounts.push((a, info));
+                        sender = Some(info);
+                    }
+                    (Location::Account(a), Entry::Account(Some(info)))
+                        if a == to
+                            && info.code_hash == KECCAK_EMPTY
+                            && info.nonce == nonce
+                            && !tx.value().is_zero()
+                            && balance.checked_add(tx.value()) == Some(info.balance) =>
+                    {
+                        recipient = Some(info);
                     }
                     (Location::Account(a), Entry::Credit(amount)) if a == self.env.coinbase => {
                         let Some(sum) = fees.checked_add(amount) else {
@@ -91,13 +112,19 @@ impl Block<'_> {
                     _ => return Ok(None),
                 }
             }
-            outcomes.push(run.outcome);
+            let Some(sender) = sender else {
+                return Ok(None);
+            };
+            if recipient.is_none() && !tx.value().is_zero() {
+                return Ok(None);
+            }
+            payments.push(Payment {
+                sender,
+                recipient,
+                outcome: run.outcome,
+            });
         }
-        Ok(Some(Payments {
-            accounts,
-            fees,
-            outcomes,
-        }))
+        Ok(Some(Payments { payments, fees }))
     }
 }
 
@@ -109,7 +136,7 @@ impl BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<Option<EngineOutput>, EngineError> {
-        if !disjoint(txs, env.coinbase, natives) {
+        if !independent_senders(txs, env.coinbase, natives) {
             return Ok(None);
         }
         let block = Block::new(Interpreter::Revm, env, txs, state, natives, 0)?;
@@ -127,30 +154,46 @@ impl BlockStm {
         let mut changes = BTreeMap::<Address, AccountChange>::new();
         for chunk in chunks {
             let Some(chunk) = chunk else { return Ok(None) };
-            for outcome in chunk.outcomes {
+            for Payment {
+                sender,
+                recipient,
+                outcome,
+            } in chunk.payments
+            {
                 let Outcome::Executed(ref result) = outcome else {
                     return Ok(None);
                 };
-                if txs[outcomes.len()].gas_limit() > remaining {
+                let tx = &txs[outcomes.len()];
+                if tx.gas_limit() > remaining {
                     return Ok(None);
                 }
                 remaining = remaining.saturating_sub(result.tx_gas_used());
                 outcomes.push(outcome);
+                changes.entry(Address::from(tx.sender)).or_default().info = Some(sender);
+                if let Some(info) = recipient {
+                    // A plain call has no code to observe the running balance.
+                    // Sei's intrinsic gas and transfer log are independent of
+                    // it. Keep the first absolute write, then add only deltas.
+                    let to = Address::from(tx.to().expect("checked payment"));
+                    match changes.entry(to) {
+                        btree_map::Entry::Vacant(slot) => {
+                            slot.insert(AccountChange::default()).info = Some(info)
+                        }
+                        btree_map::Entry::Occupied(mut slot) => {
+                            let payee = slot.get_mut().info.as_mut().expect("previous credit");
+                            let Some(sum) = payee.balance.checked_add(tx.value()) else {
+                                // The original VM must decide which payment fails.
+                                return Ok(None);
+                            };
+                            payee.balance = sum;
+                        }
+                    }
+                }
             }
             let Some(sum) = fees.checked_add(chunk.fees) else {
                 return Ok(None);
             };
             fees = sum;
-            // Every account has a single final writer and no storage.
-            for (address, info) in chunk.accounts {
-                changes.insert(
-                    address,
-                    AccountChange {
-                        info: Some(info),
-                        ..Default::default()
-                    },
-                );
-            }
         }
         // The coinbase cannot be read. All its credits are nonnegative
         // and can be added once with the ordinary overflow checks.

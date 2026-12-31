@@ -5,7 +5,6 @@
 use super::{Accumulator, Capacity, Entry, EntryState};
 use crate::bundle::{compute_tx_id, PreHeader, MAX_EXPIRY_WINDOW, PRE_HEADER_LEN};
 use crate::codec::{Variant, MDS_SYMBOLS};
-use std::collections::BTreeMap;
 
 // Bound a one-ID append to a 512-byte expiry-index rewrite.
 pub(super) const PAGE: usize = 16;
@@ -123,8 +122,10 @@ impl Entry {
             return Err("malformed Sedna entry".into());
         }
         let width = 4 + 32 + usize::from(pre.symbol_len);
-        let mut symbols = BTreeMap::new();
-        let mut symbol_order = Vec::with_capacity(usize::from(count));
+        let mut symbols = super::Symbols {
+            rows: Vec::with_capacity(usize::from(count)),
+            ..Default::default()
+        };
         for slot in 0..count {
             let row = read(&symbol_key(id, slot))?.ok_or("missing Sedna symbol")?;
             if row.len() != width {
@@ -134,12 +135,11 @@ impl Entry {
             let lane: crate::bundle::LaneKey = row[4..36].try_into().unwrap();
             if index == 0
                 || (pre.variant == Variant::Mds && index > MDS_SYMBOLS as u32)
-                || symbols.contains_key(&index)
+                || symbols.contains(index)
             {
                 return Err("malformed Sedna symbol".into());
             }
-            symbol_order.push((index, lane));
-            symbols.insert(index, row[36..].to_vec());
+            symbols.push(index, lane, row[36..].to_vec());
         }
         Ok(Self {
             ready_since,
@@ -147,7 +147,6 @@ impl Entry {
                 pre,
                 commitment,
                 symbols,
-                symbol_order,
                 persisted_slots: count,
             },
         })
@@ -183,22 +182,17 @@ impl Accumulator {
         }
         for (id, slots) in std::mem::take(&mut self.dirty_symbols) {
             let Some(Entry {
-                state:
-                    EntryState::Pending {
-                        symbols,
-                        symbol_order,
-                        ..
-                    },
+                state: EntryState::Pending { symbols, .. },
                 ..
             }) = self.entries.get(&id)
             else {
                 continue;
             };
             for slot in slots {
-                let (index, lane) = symbol_order[usize::from(slot)];
+                let row = &symbols.rows[usize::from(slot)];
                 changes.push(Change {
                     key: symbol_key(&id, slot),
-                    value: Some(encode_symbol(index, lane, &symbols[&index])),
+                    value: Some(encode_symbol(row.index, row.lane, &row.bytes)),
                 });
             }
         }
@@ -282,6 +276,7 @@ mod tests {
     use super::*;
     use crate::{build_bundles, LaneKey, SendParams, Variant};
     use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
 
     fn pair(nonce: u64, expiry: u64) -> ([u8; 32], [Vec<u8>; 2]) {
         pair_with_bounty(nonce, expiry, 0)
@@ -307,6 +302,70 @@ mod tests {
     }
 
     const ROW_BYTES: usize = 128 + 4 + 32;
+
+    #[test]
+    fn restored_rows_decode_by_index_but_reward_by_arrival() {
+        let key = SigningKey::from_bytes(&[29; 32]);
+        let payload = [12; 128];
+        for high in [65, 256] {
+            let mut bundles = Vec::new();
+            for (lane, index) in [(0, high), (1, 64), (2, 1), (3, high), (4, 64)] {
+                let params = SendParams {
+                    variant: Variant::Rateless,
+                    nonce: 0,
+                    expiry: 10,
+                    fee_per_byte: 0,
+                    gas_limit: 21_000,
+                    bounty: 101,
+                    symbol_len: 128,
+                    decode_threshold: 2,
+                    symbols_per_lane: 1,
+                    lanes: &[[lane; 32]],
+                    sigma: [4; 32],
+                };
+                let (_, rows) = crate::build_bundles_from(&key, &params, &payload, index).unwrap();
+                bundles.extend(rows);
+            }
+            let id = bundles[0].tx_id;
+            let raw: Vec<_> = bundles.iter().map(|b| b.encode()).collect();
+            let refs: Vec<_> = bundles
+                .iter()
+                .zip(&raw)
+                .map(|(b, wire)| (b.lane, wire.as_slice()))
+                .collect();
+            let mut live = Accumulator::new();
+            let deferred = live.ingest_road_with_gas(1, &refs[..3], 0);
+            assert_eq!(deferred.deferred_payload_roads, 1);
+            let mut saved: BTreeMap<_, _> = live
+                .take_changes()
+                .into_iter()
+                .map(|c| (c.key, c.value.unwrap()))
+                .collect();
+            for (slot, b) in bundles[..3].iter().enumerate() {
+                let (index, bytes) = &b.symbols[0];
+                assert_eq!(
+                    saved[&symbol_key(&id, slot as u16)],
+                    encode_symbol(*index, b.lane, bytes)
+                );
+            }
+            // Make the first arrival inconsistent. It is surplus in the
+            // sorted solve but still pivotal in the original sequence.
+            saved.get_mut(&symbol_key(&id, 0)).unwrap()[36] ^= 1;
+            let mut restored = Accumulator::restore(2, |k| Ok(saved.get(k).cloned())).unwrap();
+            let result = restored.ingest_road(2, &refs[3..]);
+            assert_eq!(result, live.ingest_road(2, &refs[3..]));
+            assert_eq!(result.decoded[0].payload, payload);
+            assert_eq!(
+                result.decoded[0].pivotal_payouts,
+                [([0; 32], 50), ([1; 32], 50)]
+            );
+            assert_eq!(restored.take_changes(), live.take_changes());
+            assert_eq!(
+                restored.capacity.free_symbol_bytes,
+                Capacity::INITIAL.free_symbol_bytes
+            );
+        }
+    }
 
     #[test]
     fn preflight_binds_the_id_and_only_verified_rows_reach_the_checkpoint() {

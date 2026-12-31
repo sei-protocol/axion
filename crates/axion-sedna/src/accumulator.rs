@@ -79,15 +79,60 @@ pub struct RoadOutcome {
     pub expired: usize,
 }
 
+struct Symbol {
+    index: u32,
+    lane: LaneKey,
+    bytes: Vec<u8>,
+}
+
+/// Rows stay in first-arrival order for checkpoint slots and PIVOT-K.
+/// Only the worker's borrowed view is sorted for reconstruction.
+#[derive(Default)]
+struct Symbols {
+    rows: Vec<Symbol>,
+    // Most rounds fit in one word. Arbitrary rateless repair indices
+    // must not require allocation proportional to the largest index.
+    prefix: u64,
+    extra: BTreeSet<u32>,
+}
+
+impl Symbols {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        if (1..=u64::BITS).contains(&index) {
+            self.prefix & (1 << (index - 1)) != 0
+        } else {
+            self.extra.contains(&index)
+        }
+    }
+
+    // Both the wire and checkpoint decoders require nonzero, distinct indices.
+    fn push(&mut self, index: u32, lane: LaneKey, bytes: Vec<u8>) {
+        debug_assert!(index > 0 && !self.contains(index));
+        if index <= u64::BITS {
+            self.prefix |= 1 << (index - 1);
+        } else {
+            self.extra.insert(index);
+        }
+        self.rows.push(Symbol { index, lane, bytes });
+    }
+
+    fn last_index(&self) -> u32 {
+        self.extra
+            .last()
+            .copied()
+            .unwrap_or_else(|| u64::BITS - self.prefix.leading_zeros())
+    }
+}
+
 enum EntryState {
     Pending {
         pre: PreHeader,
         commitment: [u8; 32],
-        /// First verified symbol per index `j` in `(height, lane, position)` order.
-        symbols: BTreeMap<u32, Vec<u8>>,
-        /// Insertion order of retained `(index, first_lane)` pairs, addressing
-        /// `sym/<tx_id>/<slot>` and identifying the PIVOT-K decoding prefix `I*`.
-        symbol_order: Vec<(u32, LaneKey)>,
+        symbols: Symbols,
         /// Number of `sym/<tx_id>/<slot>` rows already committed in checkpoint state.
         persisted_slots: u16,
     },
@@ -127,15 +172,11 @@ struct PivotK {
 /// Computes the deterministic PIVOT-K pivotal prefix `I*` (first `K` distinct
 /// symbols in resolution order) and uniform `B / K` per-symbol bounty split
 /// across the lanes that first contributed them (arXiv:2603.17614v1 §5).
-fn compute_pivot_k(
-    pre: &PreHeader,
-    symbol_order: &[(u32, LaneKey)],
-    finishing: Option<&Finishing>,
-) -> PivotK {
+fn compute_pivot_k(pre: &PreHeader, rows: &[Symbol], finishing: Option<&Finishing>) -> PivotK {
     let k = usize::from(pre.decode_threshold);
     let mut counts: BTreeMap<LaneKey, u16> = BTreeMap::new();
     // Scratch rows were deduplicated against retained rows at admission.
-    let retained = symbol_order.iter().map(|&(_, lane)| lane);
+    let retained = rows.iter().map(|row| row.lane);
     let scratch = finishing
         .into_iter()
         .flat_map(|b| std::iter::repeat_n(b.lane, b.rows.len()));
@@ -494,7 +535,7 @@ impl Accumulator {
                     let EntryState::Pending { symbols, .. } = &slot.get().state else {
                         continue;
                     };
-                    incoming.retain(|(j, _)| !symbols.contains_key(j));
+                    incoming.retain(|(j, _)| !symbols.contains(*j));
                     symbols.len()
                 }
                 hash_map::Entry::Vacant(_) if full => {
@@ -549,15 +590,13 @@ impl Accumulator {
                     state: EntryState::Pending {
                         pre,
                         commitment: b.header.commitment,
-                        symbols: BTreeMap::new(),
-                        symbol_order: Vec::new(),
+                        symbols: Symbols::default(),
                         persisted_slots: 0,
                     },
                 }
             });
             let EntryState::Pending {
                 symbols,
-                symbol_order,
                 persisted_slots,
                 ..
             } = &mut entry.state
@@ -569,8 +608,7 @@ impl Accumulator {
                 self.dirty.insert(b.tx_id);
             }
             for (j, y) in incoming {
-                symbol_order.push((j, b.lane));
-                symbols.insert(j, y);
+                symbols.push(j, b.lane, y);
             }
             if entry.ready_since.is_none() && symbols.len() >= usize::from(pre.decode_threshold) {
                 let ready = priority();
@@ -595,9 +633,9 @@ impl Accumulator {
                 continue;
             };
             let extra = finishing.get(&tx_id).map_or(&[][..], |b| b.rows.as_slice());
-            // Both inputs are strictly increasing and nonzero. Even one
-            // surplus repair beyond the prefix forces the generic solver.
-            let last = *symbols.last_key_value().expect("ready rows").0;
+            // Only the temporary bundle is sorted. A surplus repair anywhere
+            // among the retained rows also forces the generic solver.
+            let last = symbols.last_index();
             let last = last.max(extra.last().map_or(0, |&(j, _)| j));
             let width = u64::from(pre.symbol_len);
             let k = (SIGMA_LEN as u64 + u64::from(pre.payload_len)).div_ceil(width);
@@ -627,7 +665,7 @@ impl Accumulator {
         budgeted.sort_unstable();
 
         enum DecodeOutcome {
-            Verified(Vec<u8>),
+            Verified(Vec<u8>, PivotK),
             BadCommitment,
             Underdetermined,
             Fatal,
@@ -646,12 +684,16 @@ impl Accumulator {
                     return None;
                 };
                 let msg_len = SIGMA_LEN + pre.payload_len as usize;
-                let mut pairs: Vec<(u32, &[u8])> =
-                    symbols.iter().map(|(&j, y)| (j, y.as_slice())).collect();
-                if let Some(extra) = finishing.get(&tx_id) {
+                let extra = finishing.get(&tx_id);
+                let mut pairs: Vec<(u32, &[u8])> = symbols
+                    .rows
+                    .iter()
+                    .map(|row| (row.index, row.bytes.as_slice()))
+                    .collect();
+                if let Some(extra) = extra {
                     pairs.extend(extra.rows.iter().map(|(j, y)| (*j, y.as_slice())));
-                    pairs.sort_unstable_by_key(|&(j, _)| j);
                 }
+                pairs.sort_unstable_by_key(|&(j, _)| j);
                 let res = match codec::decode(
                     pre.variant,
                     msg_len,
@@ -662,7 +704,10 @@ impl Accumulator {
                         let sigma: [u8; SIGMA_LEN] = msg[..SIGMA_LEN].try_into().unwrap();
                         let payload = msg[SIGMA_LEN..].to_vec();
                         if bundle::commit(&sigma, &payload) == *commitment {
-                            DecodeOutcome::Verified(payload)
+                            DecodeOutcome::Verified(
+                                payload,
+                                compute_pivot_k(pre, &symbols.rows, extra),
+                            )
                         } else {
                             DecodeOutcome::BadCommitment
                         }
@@ -674,19 +719,17 @@ impl Accumulator {
             })
             .collect();
 
+        // Release row buffers on the pool after the serial accounting pass.
+        let mut retired = Vec::with_capacity(decoded_results.len());
         for (tx_id, res) in decoded_results {
             let Some(entry) = self.entries.get_mut(&tx_id) else {
                 continue;
             };
             match res {
-                DecodeOutcome::Verified(payload) => {
-                    let EntryState::Pending {
-                        pre, symbol_order, ..
-                    } = &entry.state
-                    else {
+                DecodeOutcome::Verified(payload, pivot) => {
+                    let EntryState::Pending { pre, .. } = &entry.state else {
                         unreachable!("only pending entries are decoded");
                     };
-                    let pivot = compute_pivot_k(pre, symbol_order, finishing.get(&tx_id));
                     outcome.decoded.push(DecodedPayload {
                         gas_limit: pre.gas_limit,
                         tx_id,
@@ -710,18 +753,19 @@ impl Accumulator {
                 symbols,
                 persisted_slots,
                 ..
-            } = &entry.state
+            } = std::mem::replace(&mut entry.state, EntryState::Closed)
             {
                 self.expiry
                     .get_mut(&pre.expiry)
                     .expect("indexed entry")
                     .symbols -= symbols.len();
-                if *persisted_slots > 0 {
-                    self.deleted_slots.insert(tx_id, *persisted_slots);
+                if persisted_slots > 0 {
+                    self.deleted_slots.insert(tx_id, persisted_slots);
                 }
+                retired.push(symbols);
             }
-            entry.state = EntryState::Closed;
         }
+        retired.into_par_iter().with_min_len(32).for_each(drop);
 
         // Unscheduled or rank-deficient attempts leave the original rows intact.
         outcome.dropped_capacity += finishing.len();
@@ -735,14 +779,14 @@ impl Accumulator {
                 state:
                     EntryState::Pending {
                         pre,
-                        symbol_order,
+                        symbols,
                         persisted_slots,
                         ..
                     },
                 ..
             }) = self.entries.get_mut(&id)
             {
-                let total = symbol_order.len() as u16;
+                let total = symbols.len() as u16;
                 if *persisted_slots < total {
                     // Distinguish waiting for more rows from waiting for a solve.
                     // Use the existing checkpoint cursor, also valid after restore.
@@ -801,6 +845,20 @@ mod tests {
     use super::*;
     use crate::bundle::{build_bundles, SendParams};
     use crate::codec::Variant;
+
+    #[test]
+    fn row_membership_and_maximum_match_sorted_indices() {
+        let mut symbols = Symbols::default();
+        let mut seen = BTreeSet::new();
+        for index in [1, 64, 63, 1, 65, 64, 255, 65, 256, 2, u32::MAX, 127] {
+            assert_eq!(symbols.contains(index), seen.contains(&index));
+            if seen.insert(index) {
+                symbols.push(index, [0; 32], Vec::new());
+            }
+            assert_eq!(symbols.len(), seen.len());
+            assert_eq!(symbols.last_index(), *seen.last().unwrap());
+        }
+    }
 
     #[test]
     fn lane_dedup_preserves_distinct_wires_and_every_finalized_position() {

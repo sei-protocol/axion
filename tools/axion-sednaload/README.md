@@ -35,6 +35,7 @@ args=(--lanes-file lanes.json --auth mldsa65 --seed 1,2,3,4,5,6,7,8,9,10,11,12,1
 | `--extra-wire-percent` | 3 | Allow 0 to 6% more bytes than the trimmed seed to reduce reconstruction work. The planner selects the threshold and number of contacted lanes for the eligible committee. Only flexible rateless Sedna plans use this allowance. The loader rejects an explicit value with plain mode, MDS, a fixed symbol grid or a nonzero `--bounty`. |
 | `--shard-batch-size` | 32 | Send up to 64 coded payloads to each validator per call. A value of 1 selects `sedna_sendBundle`. Larger values use `sedna_sendBundles` with 1 MiB maximum decoded bytes per request. |
 | `--sedna-in-flight` | 4 | Maximum concurrent sets of per-validator requests. |
+| `--expiry-spread` | 1 | Rotate successive Sedna payloads across this many expiry heights, starting at `--expiry-window` (default 32) roads after the observed head. The last offset must be at most 1,000. |
 | `--max-misses` | disabled | Track lane failures in submission order and exclude repeatedly failing lanes from subsequent plans. |
 | `--variant` | rateless | Use `mds` for a fixed-threshold comparison. |
 | `--fixed-symbol-grid` | disabled | Compare against the original fixed widths. A nonzero informational bounty also selects this grid. |
@@ -71,7 +72,16 @@ done
 
 Set `SEDNA_GROUP=1 SEDNA_TXS=1200 SEDNA_EXPIRIES=4` to check single transfers at 8,000 TPS. The replay can spread groups over several adjacent expiries to isolate CPU costs. The default uses one expiry per cut. Each expiry can contain 8,192 IDs and rows combined, so many singletons sharing an expiry can hit that limit first. Memory usage grows with the number and size of prepared cuts.
 
-For an actual network run use `--mode sedna --round-proofs --auth mldsa65 --value 0 --payload-bytes 0 --gas-limit 160000 --microbatch-size 32 --adaptive-batching --block-receipts`. Use the same transaction flags and accounts for the plain control. At 4,512 transfers per cut, 141 complete 19-of-32 groups send about 27.7 MB of bundle data before transport overhead. Their total lane reservations need about 1.22 billion gas and their full execution reservations need 722 million. Allow enough proposal and execution capacity. At 30,000 TPS and 500 ms receipt latency the loaders collectively need at least 15,000 funded senders. Use disjoint accounts across loaders and compare the combined attempted, submitted and executed rates. A client must have the signed members available together before coding. Validators do not combine independent wallet submissions.
+For a network run use `--mode sedna --round-proofs --auth mldsa65 --value 0 --payload-bytes 0 --gas-limit 160000 --microbatch-size 32 --adaptive-batching --block-receipts`. Use the same transaction flags and accounts for the plain control. At 30,000 TPS and 500 ms receipt latency the loaders collectively need at least 15,000 funded senders. Use disjoint accounts across loaders and compare the combined attempted, submitted and executed rates. A client must have the signed members available together before coding. Validators do not combine independent wallet submissions.
+
+For a 40-lane committee with 13 possible omissions, 4,512 transfers form 141 complete groups. For 3,383-byte signed inputs with round proofs and all selected lanes delivering in one cut, the planner gives the following costs. Wire sizes exclude transport framing.
+
+| `--extra-wire-percent` | Lanes required / contacted | Bundle bytes per cut | Proposal gas per cut | Groups fitting the reconstruction budget |
+| --- | --- | ---: | ---: | ---: |
+| 3 (default) | 19 / 32 | 27,667,584 | 1,215,866,688 | 143 |
+| 6 | 18 / 31 | 28,192,950 | 1,243,309,095 | 151 |
+
+Allow room above the proposal gas in `epoch.max_gas` and above 721,920,000 in `block_gas_limit` for full execution reservations. Both examples assume only this workload. Extra groups, repairs and other traffic consume capacity too. The reconstruction budget limits admission to a solve and does not guarantee execution within 150 ms. In either replay use `SEDNA_EXTRA_WIRE_PERCENT=6` to test the second row.
 
 ### Matched execution replay
 
@@ -87,7 +97,7 @@ done
 
 In this example each group supplies 32 independently signed, zero-value transfers without calldata. The plain arm submits them individually. The Sedna arm codes them together and uses round proofs. Use 112, 128 or 141 groups for 3,584, 4,096 or 4,512 transfers per cut respectively. Raising `SEDNA_EXEC_CUTS` from its default of 8 to 40 includes expiry pruning. All input cuts are held in memory before timing. Keep the group size, group count, cut count and thread count identical across arms.
 
-To disable coding groups, replace those settings with `SEDNA_GROUP=1 SEDNA_GROUPS=1800 SEDNA_EXPIRIES=8 SEDNA_EXEC_CUTS=16` for 12,000 TPS offered. These are individual signed transfers with a separate Sedna ID for each one. The benchmark distributes them evenly across eight adjacent expiry heights to stay within the per-expiry row cap. A client using one common expiry may hit that cap well before reaching this load.
+To disable coding groups, replace those settings with `SEDNA_GROUP=1 SEDNA_GROUPS=1800 SEDNA_EXPIRIES=8 SEDNA_EXEC_CUTS=16` for 12,000 TPS offered. These are individual signed transfers with a separate Sedna ID for each one. The benchmark distributes them evenly across eight adjacent expiry heights to stay within the per-expiry row cap. For the same expiry distribution in a network test use `--microbatch-size 1 --expiry-window 32 --expiry-spread 8`. A common expiry may hit the row cap well before reaching this load. The live validator also retains at most 1,024 pending bundles and 8 MiB until execution or expiry. At 21 bundles per transfer and 12,000 transfers per second, each of 40 uniformly sampled lanes receives 6,300 bundles per second on average. The count cap alone allows only about 163 ms of average residence at that rate. Monitor `mempool_full` alongside the expiry and capacity counters.
 
 ## Five-validator comparison
 

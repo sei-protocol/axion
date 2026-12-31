@@ -440,6 +440,36 @@ fn single_shard_rpc_preserves_unframed_transactions() {
 }
 
 #[test]
+fn expiry_spread_rotates_across_requests_and_keeps_each_payload_together() {
+    let (mock, stats) = run(
+        &[
+            "--seed",
+            "1,2,3,4,5,6,7,8",
+            "--count",
+            "8",
+            "--microbatch-size",
+            "1",
+            "--shard-batch-size",
+            "2",
+            "--expiry-spread",
+            "3",
+            "--round-proofs",
+        ],
+        Case::Normal,
+    );
+    assert_eq!(stats["txs_executed"], 8);
+    let mut ids = BTreeMap::<u64, BTreeSet<_>>::new();
+    for (_, raw) in &mock.bundles {
+        let b = Bundle::decode(raw).unwrap();
+        ids.entry(b.header.pre.expiry).or_default().insert(b.tx_id);
+    }
+    let counts: Vec<_> = ids.iter().map(|(h, group)| (*h, group.len())).collect();
+    assert_eq!(counts, [(48, 3), (49, 3), (50, 2)]);
+    assert_eq!(mock.reconstruct().len(), 8);
+    mock.assert_receipts(&mock.transactions());
+}
+
+#[test]
 fn zero_value_transfers_only_need_gas_in_both_modes() {
     for mode in ["plain", "sedna"] {
         let (mock, stats) = run(

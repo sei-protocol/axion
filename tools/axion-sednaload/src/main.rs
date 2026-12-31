@@ -244,6 +244,10 @@ struct Args {
     #[arg(long, default_value_t = 32)]
     expiry_window: u64,
 
+    /// Cycle payloads across adjacent expiry heights starting at --expiry-window.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=MAX_EXPIRY_WINDOW))]
+    expiry_spread: u64,
+
     /// Optionally exclude lanes after this many consecutive RPC failures.
     #[arg(long)]
     max_misses: Option<u32>,
@@ -258,6 +262,25 @@ struct Args {
 }
 
 impl Args {
+    fn check_expiry(&self) -> Result<(), String> {
+        if self.mode == Mode::Plain {
+            return if self.expiry_spread == 1 {
+                Ok(())
+            } else {
+                Err("--expiry-spread requires --mode sedna".into())
+            };
+        }
+        if !(1..=MAX_EXPIRY_WINDOW).contains(&self.expiry_window) {
+            return Err(format!(
+                "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}"
+            ));
+        }
+        if self.expiry_spread > MAX_EXPIRY_WINDOW - self.expiry_window + 1 {
+            return Err(format!("--expiry-window plus --expiry-spread minus one must be at most {MAX_EXPIRY_WINDOW}"));
+        }
+        Ok(())
+    }
+
     fn wire_budget(&self) -> Result<u8, String> {
         let Some(percent) = self.extra_wire_percent else {
             return Ok(axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT);
@@ -494,13 +517,14 @@ struct Coding {
     gas_limit: u64,
     byz: usize,
     expiry: u64,
+    offsets: std::iter::Cycle<std::ops::Range<u64>>,
 }
 
 impl Coding {
     /// Keep a member's exact signed bytes and transaction hash. The first
     /// sender supplies the outer dissemination key for the group.
     fn code(
-        &self,
+        &mut self,
         client: &mut SednaClient,
         senders: &[&Sender],
         raws: &[&[u8]],
@@ -542,8 +566,15 @@ impl Coding {
                 };
                 let (_, sk, nonce) = senders[i];
                 let sigma = derive_sigma(sk, *nonce, bytes);
+                // Advance once per payload, across request boundaries and
+                // head refreshes. All lanes receive the same signed expiry.
+                let offset = self.offsets.next().expect("nonempty expiry spread");
+                let expiry = self
+                    .expiry
+                    .checked_add(offset)
+                    .ok_or("expiry height overflow")?;
                 let round =
-                    client.prepare_round(sk, bytes, *nonce, self.expiry, sigma, &plan, 1, gas)?;
+                    client.prepare_round(sk, bytes, *nonce, expiry, sigma, &plan, 1, gas)?;
                 break Coded {
                     round,
                     hashes: items.iter().map(keccak256).collect(),
@@ -629,13 +660,7 @@ impl Benchmark<'_> {
                 "--gas-limit must be at least {floor} for this auth and calldata"
             ));
         }
-        if matches!(args.mode, Mode::Sedna)
-            && !(1..=MAX_EXPIRY_WINDOW).contains(&args.expiry_window)
-        {
-            return Err(format!(
-                "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}"
-            ));
-        }
+        args.check_expiry()?;
         let byz = args.byzantine.unwrap_or((endpoints.len() - 1) / 3);
         for ep in &endpoints {
             match rpc::number(&self.lanes[&ep.lane], "eth_chainId").await {
@@ -802,6 +827,21 @@ async fn run(args: Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spread_stays_within_the_expiry_horizon() {
+        let args = |spread| {
+            Args::parse_from(["bench", "--expiry-window", "993", "--expiry-spread", spread])
+        };
+        assert!(args("8").check_expiry().is_ok());
+        assert!(args("9").check_expiry().is_err());
+        assert!(Args::try_parse_from(["bench", "--expiry-spread", "0"]).is_err());
+        assert!(
+            Args::parse_from(["bench", "--mode", "plain", "--expiry-spread", "2"])
+                .check_expiry()
+                .is_err()
+        );
+    }
 
     #[test]
     fn wire_budget_distinguishes_an_explicit_default_from_an_omitted_flag() {

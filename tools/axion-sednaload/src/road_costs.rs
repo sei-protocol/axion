@@ -37,12 +37,13 @@ fn prepare(
         })
         .collect();
     let mut wire = Vec::new();
+    let mut coding = Coding {
+        gas_limit: GAS,
+        byz: 13,
+        expiry: height + 32,
+        offsets: (0..expiries as u64).cycle(),
+    };
     for (i, chunk) in txs.chunks_exact(width).enumerate() {
-        let coding = Coding {
-            gas_limit: GAS,
-            byz: 13,
-            expiry: height + 32 + (i % expiries) as u64,
-        };
         let sources: Vec<_> = senders[i * width..][..width].iter().collect();
         let raws: Vec<_> = chunk.iter().map(Vec::as_slice).collect();
         let mut groups = coding.code(client, &sources, &raws, width, width).unwrap();
@@ -74,6 +75,12 @@ fn forty_lane_costs() {
     let round_proofs = setting("SEDNA_ROUND_PROOFS", 1) != 0;
     let config = SednaPlanConfig {
         round_proofs,
+        extra_wire_percent: setting(
+            "SEDNA_EXTRA_WIRE_PERCENT",
+            axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT.into(),
+        )
+        .try_into()
+        .unwrap(),
         ..Default::default()
     };
     let mut client = SednaClient::new(lanes, [7; 32], config).unwrap();

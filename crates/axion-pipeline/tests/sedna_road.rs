@@ -1420,7 +1420,10 @@ mod pq_sedna {
     #[test]
     #[ignore = "release benchmark, set RAYON_NUM_THREADS explicitly"]
     fn forty_lane_execution() {
-        use axion_sedna::{build_round_bundles_from, plan_rateless_first_round};
+        use axion_sedna::{
+            build_round_bundles_from, plan_rateless_first_round_with_wire_budget,
+            DEFAULT_EXTRA_WIRE_PERCENT,
+        };
         use rayon::prelude::*;
         use std::time::Instant;
 
@@ -1431,12 +1434,17 @@ mod pq_sedna {
         let groups = setting("SEDNA_GROUPS", 141);
         let expiries = setting("SEDNA_EXPIRIES", 1);
         let n = setting("SEDNA_EXEC_CUTS", 8);
+        let wire_budget = u8::try_from(setting(
+            "SEDNA_EXTRA_WIRE_PERCENT",
+            DEFAULT_EXTRA_WIRE_PERCENT.into(),
+        ))
+        .unwrap();
         assert!((1..=axion_sedna::MAX_MICROBATCH).contains(&width));
         assert!((1..=axion_sedna::MAX_EXPIRY_WINDOW as usize - 31).contains(&expiries));
         assert!(groups > 0 && n > 0);
         let count = groups * width;
         println!(
-            "group={width} groups={groups} expiries={expiries} workers={}",
+            "group={width} groups={groups} expiries={expiries} extra_wire={wire_budget} workers={}",
             rayon::current_num_threads()
         );
         let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
@@ -1493,8 +1501,16 @@ mod pq_sedna {
                         let inputs: Vec<_> = txs.iter().map(|tx| (tx.as_slice(), GAS)).collect();
                         encode_microbatch(&inputs).unwrap()
                     };
-                    let p = plan_rateless_first_round(40, 13, 1e-4, payload.len(), gas_limit, grid)
-                        .unwrap();
+                    let p = plan_rateless_first_round_with_wire_budget(
+                        40,
+                        13,
+                        1e-4,
+                        payload.len(),
+                        gas_limit,
+                        grid,
+                        wire_budget,
+                    )
+                    .unwrap();
                     let lanes: Vec<_> = (0..p.lanes)
                         .map(|j| lane_key(((i + j) % 40) as u8))
                         .collect();

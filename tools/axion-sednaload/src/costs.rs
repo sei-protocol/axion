@@ -82,10 +82,11 @@ fn five_lane_costs() {
                     ));
                 }
             });
-            let coding = Coding {
+            let mut coding = Coding {
                 gas_limit: gas,
                 byz: 1,
                 expiry: 32,
+                offsets: (0..1).cycle(),
             };
             let sources: Vec<_> = senders.iter().collect();
             let raws: Vec<_> = payloads.iter().map(Vec::as_slice).collect();

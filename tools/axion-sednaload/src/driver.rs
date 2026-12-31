@@ -513,6 +513,7 @@ impl Benchmark<'_> {
                 gas_limit,
                 byz,
                 expiry: head.saturating_add(args.expiry_window),
+                offsets: (0..args.expiry_spread).cycle(),
             },
             receipts: rpc::Receipts::new(
                 self.observer.clone(),

@@ -19,7 +19,7 @@ pub fn apply(list: &str) -> Result<(), String> {
             _ => format!("cannot read CPU affinity: {e}"),
         })
     };
-    let requested = parse(list, &get()?)?;
+    let requested = requested_mask(list, get)?;
     sched_setaffinity(None, &requested).map_err(|e| format!("cannot set CPU affinity: {e}"))?;
     // Linux may silently intersect the requested set with cpuset restrictions.
     if get()? != requested {
@@ -34,7 +34,10 @@ pub fn apply(_: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse(list: &str, allowed: &CpuSet) -> Result<CpuSet, String> {
+fn requested_mask(
+    list: &str,
+    inherited: impl FnOnce() -> Result<CpuSet, String>,
+) -> Result<CpuSet, String> {
     let id = |s: &str| {
         s.parse::<usize>()
             .ok()
@@ -49,10 +52,14 @@ fn parse(list: &str, allowed: &CpuSet) -> Result<CpuSet, String> {
             return Err(format!("reversed CPU range {part:?} in --cpu-affinity"));
         }
         for cpu in first..=last {
-            if !allowed.is_set(cpu) {
-                return Err(format!("CPU {cpu} is outside the inherited CPU affinity"));
-            }
             mask.set(cpu);
+        }
+    }
+    // Report syntax errors even on hosts where the kernel needs a wider mask.
+    let allowed = inherited()?;
+    for cpu in 0..CpuSet::MAX_CPU {
+        if mask.is_set(cpu) && !allowed.is_set(cpu) {
+            return Err(format!("CPU {cpu} is outside the inherited CPU affinity"));
         }
     }
     Ok(mask)
@@ -62,29 +69,37 @@ fn parse(list: &str, allowed: &CpuSet) -> Result<CpuSet, String> {
 mod tests {
     use super::*;
 
+    fn unexpected_read() -> Result<CpuSet, String> {
+        panic!("unexpected affinity read")
+    }
+
     #[test]
     fn lists_and_ranges_use_logical_ids() {
         let mut allowed = CpuSet::new();
         for cpu in [1, 4, 5, 6] {
             allowed.set(cpu);
         }
-        assert_eq!(parse("1,4-6", &allowed).unwrap(), allowed);
-        assert!(parse("1-6", &allowed).is_err());
-        assert!(parse("0", &allowed).is_err());
+        let inherited = || Ok(allowed);
+        assert_eq!(requested_mask("1,4-6", inherited).unwrap(), allowed);
+        assert!(requested_mask("1-6", inherited).is_err());
+        assert!(requested_mask("0", inherited).is_err());
+    }
+
+    #[test]
+    fn validate_the_whole_list_before_reading_affinity() {
+        let err = requested_mask("0,3-1", unexpected_read).unwrap_err();
+        assert!(err.contains("reversed CPU range"));
     }
 
     #[test]
     fn reject_invalid_ids_before_indexing_the_mask() {
-        let mut allowed = CpuSet::new();
-        allowed.set(0);
-        allowed.set(1);
         for bad in [
             "", "0,", "1-0", "0--1", "-1", "0-", "+1", "x", "0, 1", "0-1-2",
         ] {
-            assert!(parse(bad, &allowed).is_err(), "{bad:?}");
+            assert!(requested_mask(bad, unexpected_read).is_err(), "{bad:?}");
         }
-        assert!(parse(&CpuSet::MAX_CPU.to_string(), &allowed).is_err());
-        assert!(parse(&format!("0-{}0", usize::MAX), &allowed).is_err());
+        assert!(requested_mask(&CpuSet::MAX_CPU.to_string(), unexpected_read).is_err());
+        assert!(requested_mask(&format!("0-{}0", usize::MAX), unexpected_read).is_err());
     }
 
     #[test]

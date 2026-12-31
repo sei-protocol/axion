@@ -917,11 +917,21 @@ pub(super) fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded
     use axion_state_layout::flat::{account_row_key, code_row_key};
     use rayon::prelude::*;
     recoverer.install(|| {
-        road.txs().par_iter().for_each(|tx| {
-            for address in std::iter::once(tx.sender).chain(tx.to()) {
-                // A row that fails to read here fails again when execution reads it.
-                let _ = rows.get_shared(&account_row_key(&address));
-                let _ = rows.get_shared(&code_row_key(&address));
+        // Token transfers often all call one contract. Let the first
+        // transaction prefetch its address for the road, without building
+        // a set or serialising lookups when all destinations differ.
+        let first = road.txs().first().and_then(|tx| tx.to());
+        let prefetch = |address| {
+            // Execution still reads these rows and handles any errors.
+            let _ = rows.get_shared(&account_row_key(&address));
+            let _ = rows.get_shared(&code_row_key(&address));
+        };
+        road.txs().par_iter().enumerate().for_each(|(i, tx)| {
+            prefetch(tx.sender);
+            if let Some(to) = tx.to() {
+                if to != tx.sender && (i == 0 || Some(to) != first) {
+                    prefetch(to);
+                }
             }
         })
     });

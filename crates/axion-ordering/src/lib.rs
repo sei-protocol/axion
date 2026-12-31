@@ -88,6 +88,75 @@ pub struct Ordered {
 /// every nonce after a gap are left out.
 pub fn order<E>(
     txs: &[TxMeta],
+    next_nonce: impl FnMut(usize) -> Result<u64, E>,
+) -> Result<Ordered, E> {
+    let mut valid = txs.iter().filter(|tx| tx.tip.is_some());
+    if let Some(first) = valid.next() {
+        if valid.all(|tx| tx.nonce == first.nonce) {
+            return order_one_nonce(txs, first, next_nonce);
+        }
+    }
+    order_chains(txs, next_nonce)
+}
+
+/// With one candidate nonce, no winner can unlock a successor. Filtering
+/// in priority order therefore gives the final order in a single pass.
+fn order_one_nonce<E>(
+    txs: &[TxMeta],
+    first: &TxMeta,
+    mut next_nonce: impl FnMut(usize) -> Result<u64, E>,
+) -> Result<Ordered, E> {
+    use alloy_primitives::map::Entry;
+    use rayon::prelude::*;
+
+    let mut ranked = Vec::with_capacity(txs.len());
+    let mut equal_tips = true;
+    for (i, tx) in txs.iter().enumerate() {
+        if tx.tip.is_some() {
+            equal_tips &= tx.tip == first.tip;
+            ranked.push(i);
+        }
+    }
+    // Sort only indices. Input position breaks ties between duplicates.
+    let by_hash = |&i: &usize, &j: &usize| txs[i].hash.cmp(&txs[j].hash).then(i.cmp(&j));
+    if equal_tips {
+        ranked.par_sort_unstable_by(by_hash);
+    } else {
+        ranked
+            .par_sort_unstable_by(|i, j| txs[*j].tip.cmp(&txs[*i].tip).then_with(|| by_hash(i, j)));
+    }
+    let mut removed = Removed::default();
+    removed[Removal::InvalidFee as usize] = (txs.len() - ranked.len()) as u64;
+    let mut winners: HashMap<Address, ()> =
+        HashMap::with_capacity_and_hasher(ranked.len(), Default::default());
+    let mut previous = None;
+    let mut kept = Vec::with_capacity(ranked.len());
+    for i in ranked {
+        let tx = &txs[i];
+        if previous.replace(tx.hash) == Some(tx.hash) {
+            removed[Removal::Duplicate as usize] += 1;
+            continue;
+        }
+        let Entry::Vacant(slot) = winners.entry(tx.sender) else {
+            removed[Removal::NonceConflict as usize] += 1;
+            continue;
+        };
+        // Only a winner claims the sender. A stale or gapped bid leaves
+        // the next occurrence eligible for its own parent read.
+        match tx.nonce.cmp(&next_nonce(i)?) {
+            std::cmp::Ordering::Less => removed[Removal::NonceTooLow as usize] += 1,
+            std::cmp::Ordering::Greater => removed[Removal::NonceGap as usize] += 1,
+            std::cmp::Ordering::Equal => {
+                slot.insert(());
+                kept.push(i);
+            }
+        }
+    }
+    Ok(Ordered { txs: kept, removed })
+}
+
+fn order_chains<E>(
+    txs: &[TxMeta],
     mut next_nonce: impl FnMut(usize) -> Result<u64, E>,
 ) -> Result<Ordered, E> {
     use rayon::prelude::*;
@@ -358,6 +427,35 @@ mod tests {
     }
 
     #[test]
+    fn one_nonce_keeps_first_duplicate_and_reads_only_until_a_winner() {
+        let mut invalid = tx(1, 0, 0, 1);
+        invalid.tip = None;
+        let txs = [
+            invalid,
+            tx(1, 7, 5, 3),
+            tx(2, 7, 5, 1),
+            tx(2, 7, 5, 1),
+            tx(2, 7, 5, 2),
+            tx(1, 7, 5, 4),
+            tx(3, 7, 5, 5),
+            tx(3, 7, 5, 6),
+        ];
+        let mut reads = Vec::new();
+        let out = order(&txs, |i| {
+            reads.push(i);
+            Ok::<_, Infallible>(match i {
+                1 => 8,
+                6 | 7 => 6,
+                _ => 7,
+            })
+        })
+        .unwrap();
+        assert_eq!(reads, [2, 1, 5, 6, 7]);
+        assert_eq!(out.txs, [2, 5]);
+        assert_eq!(out.removed, [1, 1, 1, 1, 2]);
+    }
+
+    #[test]
     fn ranked_bids_unlock_a_prefix_and_read_each_parent_once() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -389,6 +487,32 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn one_nonce_matches_both_sorts_including_reads_and_errors(
+            raw in prop::collection::vec((0u8..8, 0u8..8, 0u64..5, any::<bool>()), 0..96),
+            same_tip in any::<bool>(),
+            fail_at in 0usize..96,
+        ) {
+            let txs: Vec<_> = raw.iter().map(|&(s, h, t, paid)| {
+                let mut bid = tx(s, 4, if same_tip { 1 } else { t }, 8 * s + h);
+                if !paid {
+                    bid.tip = None;
+                    bid.nonce = 9;
+                }
+                bid
+            }).collect();
+            let run = |fast| {
+                let mut reads = Vec::new();
+                let lookup = |i: usize| {
+                    reads.push(i);
+                    if i == fail_at { Err(i) } else { Ok(3 + (i % 3) as u64) }
+                };
+                let result = if fast { order(&txs, lookup) } else { order_chains(&txs, lookup) };
+                (result, reads)
+            };
+            prop_assert_eq!(run(true), run(false));
+        }
+
         #[test]
         fn ranked_matches_both_sorts_including_removals(
             raw in prop::collection::vec((0u8..4, 0u64..16, 0u64..5), 0..128),

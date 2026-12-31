@@ -1421,6 +1421,81 @@ fn a_stale_transaction_over_the_block_gas_is_refused_for_gas() {
 }
 
 #[test]
+fn receipt_reuses_logs_without_carrying_over_bloom_bits() {
+    use revm::context::result::{ExecutionResult, HaltReason, Output, ResultGas, SuccessReason};
+
+    let tx = decode(&signed_transfer().0).unwrap();
+    let mut cache = BloomInputs::default();
+    let gas = ResultGas::new_with_state_gas(21_000, 0, 0, 0);
+    // The topics below all map to the same entry, even though their
+    // contents and Bloom contributions differ.
+    let a = B256::repeat_byte(3);
+    let b = B256::repeat_byte(7);
+    let log = |emitter, topics| {
+        alloy_primitives::Log::new(
+            Address::repeat_byte(emitter),
+            topics,
+            Bytes::from_static(&[5, 6]),
+        )
+        .unwrap()
+    };
+    let logs = vec![
+        log(1, vec![]),
+        log(1, vec![a, a, b, B256::ZERO]),
+        log(2, vec![b]),
+    ];
+    let mut results = [
+        ExecutionResult::Success {
+            reason: SuccessReason::Stop,
+            gas,
+            logs,
+            output: Output::Call(Bytes::new()),
+        },
+        ExecutionResult::Revert {
+            gas,
+            logs: vec![log(2, vec![b, a])],
+            output: Bytes::new(),
+        },
+        ExecutionResult::Halt {
+            reason: HaltReason::OpcodeNotFound,
+            gas,
+            logs: vec![log(1, vec![a])],
+        },
+        ExecutionResult::Success {
+            reason: SuccessReason::Stop,
+            gas,
+            logs: vec![],
+            output: Output::Call(Bytes::new()),
+        },
+    ];
+    for (i, result) in results.iter_mut().enumerate() {
+        let mut bloom = Bloom::ZERO;
+        bloom.accrue_logs(result.logs());
+        let expected = result.logs().to_vec();
+        let receipt = receipt(
+            &tx,
+            i as u64,
+            21_000 * (i as u64 + 1),
+            U256::ONE,
+            result,
+            &mut cache,
+        );
+        assert_eq!(receipt.status, result.is_success());
+        assert_eq!(receipt.bloom, *bloom.0);
+        assert_eq!(receipt.logs.len(), expected.len());
+        for (got, original) in receipt.logs.iter().zip(expected) {
+            assert_eq!(got.address, original.address.into_array());
+            assert!(got
+                .topics
+                .iter()
+                .copied()
+                .eq(original.topics().iter().map(|t| t.0)));
+            assert_eq!(got.data.as_slice(), original.data.data.as_ref());
+        }
+    }
+}
+
+#[test]
 fn receipt_indices_skip_rejections_but_input_positions_do_not() {
     let (first, sender) = transfer_at(0);
     let (second, _) = transfer_at(1);
@@ -1445,6 +1520,41 @@ fn receipt_indices_skip_rejections_but_input_positions_do_not() {
     assert_eq!(a.cumulative_gas_used, a.gas_used);
     assert_eq!(b.cumulative_gas_used, a.gas_used + b.gas_used);
     assert_eq!(output.gas_used, b.cumulative_gas_used);
+}
+
+#[test]
+fn receipt_order_survives_parallel_chunks_and_interleaved_rejections() {
+    let (_, sender) = signed_transfer();
+    let mut state =
+        FlatState::with_account(0, sender, U256::from(20_000_000u64), 0, Vec::new(), []).unwrap();
+    // The second submission of each nonce is rejected. Keep an odd
+    // number of receipts so the parallel chunks have uneven lengths.
+    let txs = (0..65)
+        .flat_map(|nonce| {
+            let (raw, _) = transfer_at(nonce);
+            [raw.clone(), raw]
+        })
+        .collect();
+    let input = block(txs);
+    let chain = ChainSpec {
+        chain_id: 713_715,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
+        h_batch: Some(0),
+    };
+    let output = execute_block(&mut state, &input, &chain).unwrap();
+    assert_eq!(output.receipts.len(), 65);
+    assert_eq!(output.rejected.len(), 65);
+    let mut cumulative = 0;
+    for (i, receipt) in output.receipts.iter().enumerate() {
+        cumulative += receipt.gas_used;
+        assert_eq!(output.txs[i], i * 2);
+        assert_eq!(receipt.tx_index, i as u64);
+        assert_eq!(receipt.tx_hash, keccak256(&input.txs[i * 2]).0);
+        assert_eq!(receipt.cumulative_gas_used, cumulative);
+        assert_eq!(output.rejected[i].nonce, i as u64);
+        assert_eq!(output.rejected[i].hash, receipt.tx_hash);
+    }
+    assert_eq!(output.gas_used, cumulative);
 }
 
 #[test]

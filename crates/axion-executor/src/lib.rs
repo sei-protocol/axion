@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use alloy_primitives::{Address, Bloom, B256, U256};
+use alloy_primitives::{keccak256, Address, Bloom, B256, U256};
 use axion_engine::{
     effective_gas_price, BlockFees, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState,
     Sequential,
@@ -626,9 +626,21 @@ fn plan_input<T: Send>(
     let mut prices = natives
         .needs_tip_total()
         .then(|| Vec::with_capacity(decoded.len()));
-    for (position, outcome) in output.outcomes.iter().enumerate() {
-        let Outcome::Executed(result) = outcome else {
-            continue;
+    let mut rejected = Vec::new();
+    for (position, outcome) in output.outcomes.iter_mut().enumerate() {
+        let result = match outcome {
+            Outcome::Executed(result) => result,
+            Outcome::Rejected(refusal) => {
+                let tx = &decoded[position];
+                rejected.push(Rejected {
+                    hash: tx.hash,
+                    sender: tx.sender,
+                    nonce: tx.nonce(),
+                    gas_limit: tx.gas_limit(),
+                    refusal: refusal.clone(),
+                });
+                continue;
+            }
         };
         let gas = result.tx_gas_used();
         gas_used = gas_used
@@ -655,29 +667,41 @@ fn plan_input<T: Send>(
         axion_engine::end_block(&env, &over, natives, &[], fees).map_err(BlockError::Engine)?;
     output.changes = axion_engine::merge(changes, ended);
 
-    let ((receipts, txs, mut rejected), writes) = rayon::join(
-        || {
-            let to_receipt =
-                |(index, &(position, result, cumulative)): (usize, &(usize, _, u64))| {
-                    let tx = &decoded[position];
-                    // Without tip accounting, pricing stays in the parallel receipt
-                    // pass. Otherwise reuse the exact price used in the block sum.
-                    let effective = match &prices {
-                        Some(prices) => prices[index],
-                        None => effective_gas_price(tx, env.base_fee),
-                    };
-                    receipt(tx, index as u64, cumulative, effective, result)
-                };
-            let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
-                executed.iter().enumerate().map(to_receipt).collect()
-            } else {
-                executed.par_iter().enumerate().map(to_receipt).collect()
-            };
-            let txs = executed.iter().map(|&(position, _, _)| position).collect();
-            let rejected = rejected(decoded, &output.outcomes);
-            (receipts, txs, rejected)
-        },
+    // Begin building the larger state diff on this worker. Other workers
+    // can start on receipts as the diff fans out.
+    let (writes, (receipts, txs)) = rayon::join(
         || materialise(state, absent, &output.changes, context.number),
+        || {
+            let txs = executed.iter().map(|(position, _, _)| *position).collect();
+            let to_receipt = |cache: &mut BloomInputs, (index, item): (usize, (usize, _, u64))| {
+                let (position, result, cumulative) = item;
+                let tx = &decoded[position];
+                // Without tip accounting, pricing stays in the parallel receipt
+                // pass. Otherwise reuse the exact price used in the block sum.
+                let effective = match &prices {
+                    Some(prices) => prices[index],
+                    None => effective_gas_price(tx, env.base_fee),
+                };
+                receipt(tx, index as u64, cumulative, effective, result, cache)
+            };
+            let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
+                let mut cache = BloomInputs::default();
+                executed
+                    .into_iter()
+                    .enumerate()
+                    .map(|item| to_receipt(&mut cache, item))
+                    .collect()
+            } else {
+                executed
+                    .into_par_iter()
+                    .enumerate()
+                    // Reuse a cache across several adjacent receipts.
+                    .with_min_len(16)
+                    .map_init(BloomInputs::default, to_receipt)
+                    .collect()
+            };
+            (receipts, txs)
+        },
     );
     let (writes, staged) = writes?;
     rejected.append(&mut denied);
@@ -824,22 +848,32 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> Dropped {
     }
 }
 
-/// The transactions of `decoded` that `outcomes` rejected.
-fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
-    decoded
-        .iter()
-        .zip(outcomes)
-        .filter_map(|(tx, outcome)| match outcome {
-            Outcome::Rejected(refusal) => Some(Rejected {
-                hash: tx.hash,
-                sender: tx.sender,
-                nonce: tx.nonce(),
-                gas_limit: tx.gas_limit(),
-                refusal: refusal.clone(),
-            }),
-            Outcome::Executed(_) => None,
-        })
-        .collect()
+/// Receipts in a batch often share an emitter and event signatures.
+/// Each parallel chunk keeps a bounded cache of their hashes. A hit
+/// requires exact equality. Colliding topics replace the previous entry.
+#[derive(Default)]
+struct BloomInputs {
+    emitter: Option<(Address, B256)>,
+    topics: [Option<(B256, B256)>; 16],
+}
+
+impl BloomInputs {
+    fn accrue(&mut self, bloom: &mut Bloom, address: Address, topics: &[B256]) {
+        let hash = match self.emitter {
+            Some((key, hash)) if key == address => hash,
+            _ => self.emitter.insert((address, keccak256(address))).1,
+        };
+        bloom.m3_2048_hashed(&hash);
+        for &topic in topics {
+            let at = usize::from(topic[0] ^ topic[31]) % self.topics.len();
+            let entry = &mut self.topics[at];
+            let hash = match *entry {
+                Some((key, hash)) if key == topic => hash,
+                _ => entry.insert((topic, keccak256(topic))).1,
+            };
+            bloom.m3_2048_hashed(&hash);
+        }
+    }
 }
 
 fn receipt(
@@ -847,20 +881,30 @@ fn receipt(
     index: u64,
     cumulative: u64,
     effective: U256,
-    result: &revm::context::result::ExecutionResult,
+    result: &mut revm::context::result::ExecutionResult,
+    cache: &mut BloomInputs,
 ) -> Receipt {
-    let logs = result
-        .logs()
-        .iter()
-        .map(|log| Log {
-            address: log.address.into_array(),
-            topics: log.topics().iter().map(|topic| topic.0).collect(),
-            data: log.data.data.to_vec(),
-        })
-        .collect::<Vec<_>>();
+    use revm::context::result::ExecutionResult;
+
     let mut bloom = Bloom::ZERO;
-    for log in result.logs() {
-        bloom.accrue_log(log);
+    // The engine output is dropped after this pass. Let the receipt
+    // take ownership of topic and payload buffers where possible.
+    let events = match result {
+        ExecutionResult::Success { logs, .. }
+        | ExecutionResult::Revert { logs, .. }
+        | ExecutionResult::Halt { logs, .. } => std::mem::take(logs),
+    };
+    // Size the outer buffer explicitly. Collecting from the owned vector
+    // can retain four event slots for each single-log receipt.
+    let mut logs = Vec::with_capacity(events.len());
+    for event in events {
+        let (topics, data) = event.data.split();
+        cache.accrue(&mut bloom, event.address, &topics);
+        logs.push(Log {
+            address: event.address.into_array(),
+            topics: topics.into_iter().map(|topic| topic.0).collect(),
+            data: data.into(),
+        });
     }
     Receipt {
         tx_type: tx.tx_type(),

@@ -1,17 +1,47 @@
 //! Controlled replay using the follower's sender cache, pools and Chain.
 //! No networking, AppQCs, disk recording or external arrival delays.
+//! AXION_FOLLOW_ENGINE_TIME=1 adds one row per replay with the configured
+//! engine's invocation count and total elapsed nanoseconds inside planning.
 use super::{bench_chain, decode_apart, genesis, txs, Block, Chain, Network, Tip, DECODED_AHEAD};
-use crate::metrics::METRICS;
+use crate::metrics::{Metrics, METRICS};
 use alloy_primitives::keccak256;
 use axion_blockstm::{BlockStm, ExactRepair};
-use axion_engine::Sequential;
-use axion_evm_tx::{Path, Signed, RECOVERED};
+use axion_engine::{Engine, EngineError, EngineOutput, Env, Natives, PreState, Sequential};
+use axion_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 use axion_giga::block::execute;
 use axion_storage::Computed;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs};
+
+#[derive(Default)]
+struct EngineTimes {
+    calls: AtomicU64,
+    nanos: AtomicU64,
+}
+
+struct TimedEngine {
+    inner: Box<dyn Engine + Send>,
+    times: Arc<EngineTimes>,
+}
+
+impl Engine for TimedEngine {
+    fn execute(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+    ) -> Result<EngineOutput, EngineError> {
+        let start = Instant::now();
+        let result = self.inner.execute(env, txs, state, natives);
+        Metrics::add_nanos(&self.times.nanos, start.elapsed());
+        self.times.calls.fetch_add(1, Relaxed);
+        result
+    }
+}
 
 #[derive(Default)]
 struct Times {
@@ -171,6 +201,7 @@ fn signed_overlap() {
     let mode = number("ENGINE", 51);
     let passes = number("PASSES", 4);
     let step = env::var("AXION_FOLLOW_STEP").is_ok_and(|v| v == "1");
+    let time_engine = env::var("AXION_FOLLOW_ENGINE_TIME").is_ok_and(|v| v == "1");
     assert!(matches!(mode, 1 | 51) && passes > 0 && road > 0);
     let profiles = env::var("PROFILES").unwrap_or_else(|_| "inline,0,50,100".into());
     let profiles: Vec<_> = profiles.split(',').collect();
@@ -207,6 +238,13 @@ fn signed_overlap() {
                 let mut chain = bench_chain(genesis(&text), None);
                 if mode == 51 {
                     chain.engine = Box::new(ExactRepair::with_mode(BlockStm::default(), mode));
+                }
+                let engine_times = time_engine.then(|| Arc::new(EngineTimes::default()));
+                if let Some(times) = &engine_times {
+                    chain.engine = Box::new(TimedEngine {
+                        inner: chain.engine,
+                        times: Arc::clone(times),
+                    });
                 }
                 // Model successful RPCs verified before the first road arrives.
                 for (i, tx) in signed.iter().enumerate() {
@@ -252,6 +290,13 @@ fn signed_overlap() {
                     signed.len() * known / 100,
                     "expected distinct classical transactions fitting the forwarding cache"
                 );
+                if let Some(times) = engine_times {
+                    println!(
+                        "engine_time,{name},{mode},{pass},{profile},{},{}",
+                        times.calls.load(Relaxed),
+                        times.nanos.load(Relaxed)
+                    );
+                }
                 println!("overlap,{name},{mode},{pass},{profile},{},{hits},{misses},{},{},{},{},{},{},{},{plan},{seal},{apply},{wait_seal},{wait_plan}",
                     blocks.len(), times.ready, times.stalls, times.wall.as_nanos(),
                     times.first.as_nanos(), times.empty.as_nanos(), times.decode.as_nanos(),

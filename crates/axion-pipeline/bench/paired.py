@@ -70,9 +70,9 @@ def run_steps(base, candidate, directory, env, overrides, names, profiles):
                 ready[i] = next(workers[i], None)
 
 
-def read_totals(path, profiles, expected, road, sizes):
+def read_totals(path, profiles, expected, road, sizes, time_engine=None):
     """Pool fixtures by pass after checking all inputs against the first observed size."""
-    groups = read_log(path)
+    groups = read_log(path, time_engine=time_engine)
     if groups.keys() != set(profiles):
         raise ValueError(f"unmatched profiles in {path}")
     totals = {}
@@ -107,8 +107,9 @@ def compare(base, candidate, directory, env, overrides):
     run_steps(base, candidate, directory, env, overrides, names, profiles)
     expected = {(name, env.get("ENGINE", "51"), rep) for name in names for rep in range(passes)}
     sizes = {}
-    a = read_totals(directory / "base.log", profiles, expected, road, sizes)
-    b = read_totals(directory / "candidate.log", profiles, expected, road, sizes)
+    time_engine = env.get("AXION_FOLLOW_ENGINE_TIME") == "1"
+    a = read_totals(directory / "base.log", profiles, expected, road, sizes, time_engine)
+    b = read_totals(directory / "candidate.log", profiles, expected, road, sizes, time_engine)
     return {p: [(a[p][rep], b[p][rep]) for rep in range(passes)] for p in profiles}
 
 
@@ -121,7 +122,7 @@ def report(runs, out):
         for key in rows[0][0]:
             pairs = [(a[key], b[key]) for a, b in rows]
             old, new = map(sum, zip(*pairs))
-            if key not in TIMERS:
+            if key not in TIMERS and key not in ("engine", "plan_minus_engine"):
                 writer.writerow([profile, key, old, new, "", "", len(rows), "", ""])
                 continue
             # A zero baseline is common for input stalls. Keep the times and omit undefined ratios.

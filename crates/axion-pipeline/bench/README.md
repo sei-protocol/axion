@@ -103,6 +103,31 @@ and `wait_plan_s` measures the reverse. Avoid summing concurrent intervals.
 The last three columns summarise that ratio for individual passes, each
 pooled across the same fixtures.
 
+### Time inside the engine
+
+Set `AXION_FOLLOW_ENGINE_TIME=1` on both builds to time the configured
+engine inside each plan. The wrapper lives only in the replay test.
+It times the whole engine invocation, including scheduling, VM calls,
+validation, repair and the final change set. Each raw log gains one
+`engine_time` row per fixture, mode, pass and profile, with the number
+of invocations and their total elapsed nanoseconds.
+
+`paired.py` checks for one invocation per road and matching timing
+coverage in both builds. It reports `engine_calls`, `engine_s` and
+`plan_minus_engine_s`. The latter includes the rest of planning, such
+as processing outcomes and staging state. The two intervals partition
+`plan_s`. Both can overlap sealing. With timing disabled the original
+log and CSV columns are unchanged.
+
+```sh
+export AXION_FOLLOW_ENGINE_TIME=1 ENGINE=1 PROFILES=100 PASSES=6
+python3 -B crates/axion-pipeline/bench/paired.py "$OLD" "$NEW" "$out/timed"
+```
+
+Use the signed fixture paths, pool sizes and road size above. Here
+`OLD` and `NEW` are the two pipeline test executables and the output
+directory must be new.
+
 ## Measurements on the research branch
 
 This offline run used nine available logical CPUs and eight threads each

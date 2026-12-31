@@ -10,9 +10,11 @@ from paired import compare, report
 
 
 class PairedTests(unittest.TestCase):
-    def run_logs(self, profiles="0,100", fault=None, passes=2):
+    def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False):
         env = dict(AXION_FOLLOW_BENCH="loads/orders,loads/zipf", ROAD="5",
                    AXION_SEAL_THREADS="8", PROFILES=profiles, PASSES=str(passes))
+        if time_engine:
+            env["AXION_FOLLOW_ENGINE_TIME"] = "1"
         launches, order, waiting = [], {}, set()
 
         def replay(arm, stdin):
@@ -36,7 +38,19 @@ class PairedTests(unittest.TestCase):
                         n = 9 if arm == "b" and fault == "changed" else 10
                         hits = int(profile) * n // 100
                         wall = {"a": [10, 20], "b": [9, 22]}[arm][rep]
-                        yield f"overlap,{key},2,{hits},{n-hits},1,0,{wall * 10**9},1,0,3,4,5,6,7,8,9\n"
+                        if time_engine and fault != "no timing":
+                            calls = 1 if fault == "wrong calls" else 2
+                            engine = 3 if arm == "a" else 2
+                            if fault == "over plan":
+                                engine = 6
+                            timing = f"engine_time,{key},{calls},{engine * 10**9}\n"
+                            if fault == "duplicate":
+                                yield timing
+                            skip = (fault == "partial" and rep == 0) or (fault == "one arm" and arm == "b")
+                            if not skip:
+                                yield timing
+                        yield (f"overlap,{key},2,{hits},{n-hits},1,0,{wall * 10**9},"
+                               f"1,0,3,4,{5 * 10**9},6,7,8,9\n")
             waiting.add(arm)  # Exited workers are idle too.
             if fault != "incomplete":
                 yield "test result: ok. 1 passed\n"
@@ -70,6 +84,19 @@ class PairedTests(unittest.TestCase):
         self.assertEqual((wall["omit_one_low_pct"], wall["omit_one_high_pct"]), ("-10.00", "10.00"))
         self.assertEqual(rows["100", "hits"]["candidate"], "40")
         self.assertEqual(rows["0", "empty_s"]["change_pct"], "")
+        self.assertNotIn(("0", "engine_s"), rows)
+
+    def test_engine_times(self):
+        rows = self.run_logs(time_engine=True)
+        self.assertEqual(rows["0", "engine_calls"]["candidate"], "8")
+        self.assertEqual(rows["100", "engine_s"]["base"], "12.000000")
+        self.assertEqual(rows["100", "engine_s"]["change_pct"], "-33.33")
+        self.assertEqual(rows["100", "plan_minus_engine_s"]["candidate"], "12.000000")
+
+    def test_reject_incomplete_or_invalid_engine_times(self):
+        for fault in ("no timing", "partial", "one arm", "duplicate", "wrong calls", "over plan"):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                self.run_logs(fault=fault, time_engine=True)
 
     def test_warm_only(self):
         self.assertEqual(self.run_logs("100")["100", "misses"]["base"], "0")

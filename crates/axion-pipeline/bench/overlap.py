@@ -8,12 +8,22 @@ from statistics import median
 TIMERS = "wall first empty decode full plan seal apply wait_seal wait_plan".split()
 
 
-def read_log(path):
+def read_log(path, *, time_engine=None):
+    """Auto-detect engine timing, or require the specified setting on every replay."""
     groups = defaultdict(dict)
+    engines = {}
     fields = "roads hits misses ready stalls".split() + TIMERS
     with open(path) as stream:
         text = stream.read()
     for line in text.splitlines():
+        _, marker, payload = line.partition("engine_time,")
+        if marker:
+            name, mode, rep, profile, calls, nanos = payload.split(",")
+            sample = profile, (name, mode, int(rep))
+            if sample in engines:
+                raise ValueError(f"duplicate engine time {line}")
+            engines[sample] = int(calls), int(nanos)
+            continue
         _, marker, payload = line.partition("overlap,")
         if not marker:
             continue
@@ -30,6 +40,16 @@ def read_log(path):
         groups[profile][key] = row
     if "test result: ok. 1 passed" not in text or not groups:
         raise ValueError("missing completed replay")
+    if time_engine is not None and bool(engines) != time_engine:
+        raise ValueError(f"engine timing does not match AXION_FOLLOW_ENGINE_TIME in {path}")
+    if engines:
+        if engines.keys() != {(profile, key) for profile, data in groups.items() for key in data}:
+            raise ValueError(f"unmatched engine times in {path}")
+        for (profile, key), (calls, nanos) in engines.items():
+            row = groups[profile][key]
+            if calls <= 0 or calls != row["roads"] or not 0 < nanos <= row["plan"] <= row["wall"]:
+                raise ValueError(f"invalid engine calls or timing for {key} profile {profile}")
+            row.update(engine_calls=calls, engine=nanos, plan_minus_engine=row["plan"] - nanos)
     return groups
 
 

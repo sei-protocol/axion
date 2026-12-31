@@ -57,6 +57,10 @@ pub(super) struct State {
     /// The epoch of the road being decided.
     pub(super) epoch: Epoch,
     pub(super) consensus: Consensus,
+    /// None selects the default policy for the road being proposed.
+    pub(super) max_road_bytes: Option<u64>,
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    pub(super) sedna_height: Option<u64>,
     pub(super) commits: Log,
     /// The road before which every CommitQC is on disk.
     pub(super) synced: u64,

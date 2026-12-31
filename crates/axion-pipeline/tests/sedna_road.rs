@@ -1594,7 +1594,9 @@ mod pq_sedna {
                 })
                 .collect();
             let mut by_lane = std::collections::BTreeMap::<_, Vec<_>>::new();
+            let mut proposal_gas = 0u64;
             for bundle in groups.into_iter().flatten() {
+                proposal_gas += bundle.gas_reservation();
                 by_lane
                     .entry(bundle.lane)
                     .or_default()
@@ -1617,10 +1619,32 @@ mod pq_sedna {
                     continue;
                 }
             }
-            let lanes = by_lane
-                .iter()
-                .map(|(&l, b)| (lane_id_for(l), b.len()))
-                .collect();
+            // lane_txs emits one range per lane block. A busy lane can
+            // contribute several consecutive blocks to one road.
+            let mut lanes = Vec::new();
+            let mut wire_bytes = 0;
+            for (&lane, bundles) in &by_lane {
+                use axion_p2p::verify::{MAX_TXS, MAX_TXS_BYTES};
+                let (mut count, mut bytes) = (0, 0);
+                for bundle in bundles {
+                    assert!(bundle.len() <= MAX_TXS_BYTES);
+                    if count == MAX_TXS || bytes + bundle.len() > MAX_TXS_BYTES {
+                        lanes.push((lane_id_for(lane), count));
+                        (count, bytes) = (0, 0);
+                    }
+                    count += 1;
+                    bytes += bundle.len();
+                    wire_bytes += bundle.len();
+                }
+                lanes.push((lane_id_for(lane), count));
+            }
+            if height == 1 {
+                println!(
+                    "lanes={} lane_blocks={} wire_bytes={wire_bytes} proposal_gas={proposal_gas}",
+                    by_lane.len(),
+                    lanes.len(),
+                );
+            }
             let block = road(height, by_lane.into_values().flatten().collect());
             cuts.push((block, lanes, hashes));
         }

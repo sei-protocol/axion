@@ -71,6 +71,8 @@ pub struct Options {
     pub params: ConsensusParams,
     pub lane_votes_to_owner: bool,
     pub production_window: Option<u64>,
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    pub sedna_height: Option<u64>,
     pub rewards: Option<axion_validator::node::RewardConfig>,
     pub tick: Duration,
     pub mempool: usize,
@@ -126,6 +128,10 @@ pub async fn start(
     };
     let node = Node::open_with_rewards(config, opts.production_window, opts.rewards)
         .map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    if let Some(height) = opts.sedna_height {
+        node.set_sedna_proposal_height(height);
+    }
     let listener = TcpListener::bind(&opts.listen)
         .await
         .map_err(|e| format!("validator on {}: {e}", opts.listen))?;

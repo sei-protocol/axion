@@ -382,6 +382,22 @@ async fn wait(delay: Duration) {
     }
 }
 
+/// Align the target itself so a full request uses its own last scheduled
+/// slot without waiting for a fragment that belongs to the next request.
+fn batch_target(args: &Args, step: Option<RampStep>, capacity: usize, remaining: usize) -> usize {
+    let members = usize::from(args.microbatch_size);
+    if args.adaptive_batching
+        && args.mode == Mode::Sedna
+        && step.is_some()
+        && remaining > capacity
+        && capacity >= members
+    {
+        capacity / members * members
+    } else {
+        remaining.min(capacity)
+    }
+}
+
 /// For dense paced traffic, allow up to two microbatches' worth of signing
 /// time. Keep a trailing fragment for the next send when complete groups
 /// can go out now. A full request or the final ready tail never waits.
@@ -502,7 +518,7 @@ impl Benchmark<'_> {
             if !feeding && driver.requests.pending.is_empty() && driver.receipts.is_empty() {
                 break;
             }
-            let target = remaining.min(capacity);
+            let target = batch_target(args, step, capacity, remaining);
             let (size, partial_wait) = if feeding {
                 let batch = match driver
                     .pool
@@ -650,6 +666,28 @@ mod tests {
         assert!(requests.ordered.is_empty());
         requests.observe(3, vec![vec![(lane, false)]], &mut client, &mut totals);
         assert_eq!(totals.excluded_lanes, 1);
+    }
+
+    #[test]
+    fn adaptive_full_requests_align_without_delaying_the_last_group() {
+        let argv = ["bench", "--adaptive-batching", "--microbatch-size", "12"];
+        let mut args = Args::parse_from(argv);
+        let step = Some(RampStep::parse("2000:72ms").unwrap());
+        // A 32 ms window holds 64 transactions. Use five groups of twelve
+        // per full request, then send all remaining transactions together.
+        let mut remaining = 144;
+        for expected in [60, 60, 24] {
+            let target = batch_target(&args, step, 64, remaining);
+            assert_eq!(target, expected);
+            remaining -= target;
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(batch_target(&args, step, 64, 64), 64);
+        assert_eq!(batch_target(&args, step, 64, 13), 13);
+        assert_eq!(batch_target(&args, step, 8, 144), 8);
+        assert_eq!(batch_target(&args, None, 64, 144), 64);
+        args.adaptive_batching = false;
+        assert_eq!(batch_target(&args, step, 64, 144), 64);
     }
 
     #[test]

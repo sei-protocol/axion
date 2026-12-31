@@ -974,3 +974,147 @@ both binary and fixture order for the second run. Repeat both runs
 with `PROFILES=100,0`. Pair individual replays by fixture, direction,
 pass and cache coverage within each set. For the third set, use
 `PROFILES=0` and `PASSES=4` in both directions.
+
+## Parent reads and receipt sealing
+
+The baseline is `1b1e2c1`. Commit `259bb21` changes parent reads and
+`aa6a94f` adds the seal changes.
+
+* Private contract queues and independent payment partitions read an
+  immutable parent. When a prefix has executed, its overlay is part of
+  that parent. Workers keep their own speculative writes and fees until
+  certification. They no longer allocate a 64-shard version table or
+  per-transaction write lists and fee locks. A lookup can go straight
+  to the parent. The ordered publisher still allocates versions even
+  with no scheduler jobs. It needs to observe writes in its prefix.
+* The sealer projects each executed receipt directly into a leaf hash.
+  This removes an intermediate vector of receipt headers. Serial
+  Merkle levels reuse the input array, writing each parent only after
+  consuming both children. An unpaired child moves up unchanged.
+  Parallel levels still write to a separate array. The wire encoding
+  and 96-bit price bound remain unchanged.
+
+### Isolated stages
+
+Each comparison uses the same eleven signed workloads, eight workers,
+500 inputs per road, 40 roads per workload and both launch orders.
+The table reports median paired changes in elapsed time. The last
+column uses the sums of elapsed times. Negative values are faster.
+
+| Change | Workload | Road pairs | Engine | Seal | Whole road | Whole road wins | Pooled whole road |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Parent reads | ERC-20 | 480 | +0.27% | −3.06% | +0.31% | 237 | −1.82% |
+| Parent reads | Native | 400 | −31.15% | +0.11% | −4.76% | 286 | −7.57% |
+| Sealing | ERC-20 | 480 | +0.21% | −0.29% | +1.01% | 223 | +0.21% |
+| Sealing | Native | 400 | −1.52% | −2.87% | −2.13% | 234 | −3.74% |
+| Both | ERC-20 | 480 | −0.83% | +0.15% | −0.77% | 251 | −0.51% |
+| Both | Native | 400 | −31.28% | −4.10% | −4.32% | 270 | −4.97% |
+
+The clearest improvement is native execution. Across the two launch
+orders the combined change reduced median native engine time by 31.7%
+and 30.7%. Median whole-road time fell 4.3% in both. The corresponding
+ERC-20 whole-road changes were +1.1% and −2.5%. The isolated results
+do not establish a consistent ERC-20 speedup. The seal-only run removed
+the copy but its median ERC-20 seal time barely changed.
+
+### Concurrent follower
+
+The `local` rows in the [paired timings](parent-and-seal-wall.csv)
+compare both changes together against the baseline. Each pair uses 20,000 distinct inputs
+and 40 roads. Across 176 pairs each build processed 3.52 million
+signed inputs. The throughput changes use old wall time divided by
+new wall time, within each pair or pooled across the row. Positive
+values are faster.
+
+| Workload | Sender cache | Old seconds | New seconds | Median throughput change | Pooled change | Wins |
+|---|---|---:|---:|---:|---:|---:|
+| ERC-20 | Empty | 20.358 | 19.477 | +3.37% | +4.52% | 30/48 |
+| ERC-20 | Full | 8.883 | 9.311 | −3.73% | −4.59% | 23/48 |
+| ERC-20 | Both | 29.241 | 28.788 | +2.13% | +1.58% | 53/96 |
+| Native | Empty | 19.003 | 20.274 | +5.31% | −6.27% | 28/40 |
+| Native | Full | 8.787 | 7.285 | +12.51% | +20.62% | 27/40 |
+| Native | Both | 27.790 | 27.558 | +6.69% | +0.84% | 55/80 |
+| All | Both | 57.032 | 56.346 | +3.69% | +1.22% | 108/176 |
+
+These were paired synthetic replays on a shared nine-CPU host. The
+first set gained 4.91% pooled across workloads. The second lost 0.98%.
+Median throughput rose in both sets, by 4.36% and 2.91%. The median
+concurrent engine time fell 27.33% for native transfers and 2.24%
+for ERC-20. The stages overlap, so their savings cannot be added.
+
+Two results warrant caution. With a full sender cache, pooled ERC-20
+throughput fell in both sets, by 8.25% and 1.23%. Removing any one
+cached ERC-20 pair still gave a loss between 2.6% and 6.4%. Cold native
+throughput improved at the median in both sets, but pooled throughput
+rose 7.06% in the first and fell 11.30% in the second. Dropping any one
+cold native pair gives a pooled change between −10.6% and +0.9%.
+Every pair is included in the table.
+
+### Correctness checks
+
+With `CHECK_OUTPUT=1`, both builds matched sequential VM results and
+agreed on receipt counts, gas and the application, legacy, state,
+receipt and BUD hashes on 1,194 paired roads. These covered 732,000
+signed inputs per build, including repeated fixtures at different
+sizes or engine settings.
+
+* Run the previous 17 fixtures at 500 inputs per road in mode 1
+  for 340,000 inputs.
+* For `erc20-disjoint`, `erc20-shared` and `transfer-one`, replay
+  each full 20,000-input fixture in mode 1 at road sizes 1,023,
+  1,024, 1,025 and 2,049. Keep the final partial road. This adds
+  240,000 inputs across the parallel leaf and parent thresholds.
+* At 500 per road, replay `flow-holdout`, `transfer-tight`,
+  `mix-erc20` and `partial-shared` in modes 1 and 51. The holdout
+  has 16,000 inputs and the other fixtures have 20,000 each. This
+  adds 152,000 inputs.
+
+The unit tests also cover an empty tree, odd tails, mixed log counts,
+the largest 96-bit gas price and refusal on overflow. A memory test
+compares account and slot reads with an unpublished version table and
+checks the ordinary publisher still forwards storage and fee writes.
+
+### Reproduction
+
+Use the [previous fixtures and replay setup](#recovery-contention-and-vm-write-buffers)
+with the baseline and the indicated changes. For the parent-only run
+apply just the changes under `crates/axion-blockstm`. For the seal-only
+run apply just those under `crates/axion-giga`. Use a separate target
+directory per build or force both crates to rebuild when switching.
+Use the same [stage driver](../../axion-giga/examples/frontier/stages.py)
+and keep `FOLLOW_PLAN=1` for every comparison.
+
+For the concurrent replay use all eleven fixtures in each process.
+Run `paired.py` with `PASSES=2`, `AXION_FOLLOW_ORACLE=1` and
+`PROFILES=0,100`, then reverse both the fixture list and binary order.
+Repeat the two invocations with `PROFILES=100,0`. Use the same
+engine 1 test harness, local sender cache, mimalloc and bulk
+priority on both sides. Each pair runs the same fixture, pass and
+cache coverage. Keep the sequential gas and hash checks enabled.
+
+### Standard follower check
+
+The `forwarded` rows in the same CSV use the repository test binary
+without the local-cache or allocator edits. This is a separate check
+on a subset of the workloads. Build both revisions with
+`cargo test --release --locked --lib -p axion-pipeline --features pq,exact-repair --no-run`.
+Use the same eight workers per pool and the same replay flags as above
+with `PROFILES=0,100` and two passes in each direction. Run
+`blend-erc20`, `multi-held`, `multi-8`, `skew-8`, `transfer` and
+`transfer-hub`, then reverse both the binaries and the fixture order.
+
+| Workload | Sender cache | Median throughput change | Pooled change | Wins |
+|---|---|---:|---:|---:|
+| ERC-20 | Empty | +4.34% | +16.76% | 8/16 |
+| ERC-20 | Full | −7.07% | +33.90% | 6/16 |
+| Native | Empty | −2.74% | −18.03% | 3/8 |
+| Native | Full | +4.08% | −1.23% | 5/8 |
+| All | Both | −0.96% | +11.88% | 22/48 |
+
+The forward order gained 27.38% pooled and the reverse order lost
+10.83%. Two cached baseline replays of `blend-erc20` in the same process
+took 679 ms and 139 ms. The local and forwarded replays agreed on all
+sequential references for the common workloads. The timing spread and
+the reversal by launch order leave end-to-end throughput unresolved.
+Cached ERC-20 lost at the median in both harnesses. A useful next test
+is to isolate the two changes on reserved cores with a full cache.

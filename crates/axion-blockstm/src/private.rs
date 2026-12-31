@@ -448,11 +448,10 @@ impl BlockStm {
             base: state,
             changes: &prefix.changes,
         };
-        let block = Block::new(Interpreter::Revm, env, suffix, &overlay, natives, 0)?;
+        let block = Block::private(env, suffix, &overlay, natives)?;
         let mut discarded = 0;
         let result = certify(&block, 0, &homes, lanes, gas, &mut discarded, true);
-        // No shared versions to free. Avoid two parallel drop passes.
-        block.defer_drop();
+        drop(block);
         // A bad opening or two recipients sharing one slot can lead the
         // VM down a path the serial execution never visits. Confirm any
         // error on the real state before exposing it to the caller.

@@ -194,15 +194,26 @@ enum Fee {
 
 impl<'a> Memory<'a> {
     pub(crate) fn new(pre: &'a dyn PreState, len: usize, coinbase: Address) -> Self {
+        let mut memory = Self::parent(pre, coinbase);
+        memory.shards = (0..SHARDS).map(|_| RwLock::default()).collect();
+        memory.written = (0..len).map(|_| Mutex::default()).collect();
+        memory.fees = (0..len).map(|_| Mutex::new(Fee::None)).collect();
+        memory
+    }
+
+    /// Private workers keep writes, including fees, in their own queues.
+    /// A retained prefix is already part of `pre`. Never use this view
+    /// for publication, which requires the tables allocated by `new`.
+    pub(super) fn parent(pre: &'a dyn PreState, coinbase: Address) -> Self {
         Self {
             pre,
-            shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
-            written: (0..len).map(|_| Mutex::default()).collect(),
+            shards: Vec::new(),
+            written: Vec::new(),
             resets: AtomicBool::new(false),
             first_registry_writer: AtomicUsize::new(usize::MAX),
             code: RwLock::default(),
             coinbase,
-            fees: (0..len).map(|_| Mutex::new(Fee::None)).collect(),
+            fees: Vec::new(),
         }
     }
 
@@ -246,6 +257,9 @@ impl<'a> Memory<'a> {
         tx: usize,
         read: impl FnOnce(&Entry) -> T,
     ) -> Result<Option<(usize, T)>, MemoryError> {
+        if self.shards.is_empty() {
+            return Ok(None);
+        }
         let shard = self
             .shard(&location)
             .read()
@@ -788,6 +802,9 @@ impl Memory<'_> {
 
 impl Drop for Memory<'_> {
     fn drop(&mut self) {
+        if self.shards.is_empty() {
+            return;
+        }
         std::mem::take(&mut self.shards)
             .into_par_iter()
             .for_each(drop);
@@ -822,6 +839,51 @@ mod tests {
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.slot_value)
         }
+    }
+
+    #[test]
+    fn parent_view_matches_unpublished_memory_without_version_tables() {
+        let pre = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::from(7),
+        };
+        let miner = Address::repeat_byte(1);
+        let sender = Address::repeat_byte(2);
+        let parent = Memory::parent(&pre, miner);
+        let full = Memory::new(&pre, 500, miner);
+        assert!(parent.shards.is_empty() && parent.written.is_empty() && parent.fees.is_empty());
+        for tx in [0, 1, 499] {
+            for address in [miner, sender] {
+                assert_eq!(
+                    parent.reads_parent(address, tx).unwrap(),
+                    full.reads_parent(address, tx).unwrap()
+                );
+                assert_eq!(
+                    parent.account(address, tx).unwrap(),
+                    full.account(address, tx).unwrap()
+                );
+                assert_eq!(
+                    parent.storage(address, U256::ONE, tx).unwrap(),
+                    full.storage(address, U256::ONE, tx).unwrap()
+                );
+            }
+        }
+        // The ordinary publisher still sees earlier fees and writes.
+        full.record(
+            0,
+            vec![
+                (Location::Account(miner), Entry::Credit(U256::ONE)),
+                (Location::Slot(sender, U256::ONE), Entry::Slot(U256::ZERO)),
+            ],
+        );
+        assert_eq!(
+            full.account(miner, 1).unwrap().0.unwrap().balance,
+            U256::ONE
+        );
+        assert_eq!(
+            full.storage(sender, U256::ONE, 1).unwrap(),
+            (U256::ZERO, false)
+        );
     }
 
     #[test]

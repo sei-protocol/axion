@@ -376,8 +376,44 @@ impl<'a> Block<'a> {
         natives: &'a dyn Natives,
         stm_jobs: usize,
     ) -> Result<Self, EngineError> {
+        Self::with_memory(
+            interpreter,
+            env,
+            txs,
+            Memory::new(state, txs.len(), env.coinbase),
+            natives,
+            stm_jobs,
+        )
+    }
+
+    // Zero scheduler jobs alone does not imply a read-only view. The
+    // ordered publisher still needs versions for its committed prefix.
+    fn private(
+        env: &'a Env,
+        txs: &'a [DecodedTx],
+        state: &'a dyn PreState,
+        natives: &'a dyn Natives,
+    ) -> Result<Self, EngineError> {
+        Self::with_memory(
+            Interpreter::Revm,
+            env,
+            txs,
+            Memory::parent(state, env.coinbase),
+            natives,
+            0,
+        )
+    }
+
+    fn with_memory(
+        interpreter: Interpreter,
+        env: &'a Env,
+        txs: &'a [DecodedTx],
+        memory: Memory<'a>,
+        natives: &'a dyn Natives,
+        stm_jobs: usize,
+    ) -> Result<Self, EngineError> {
         let pq_active =
-            axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
+            axion_evm_tx::pq_active(|slot| memory.pre_storage(axion_evm_tx::PQ_REGISTRY, slot))
                 .map_err(EngineError::State)?;
         Ok(Self {
             interpreter,
@@ -385,7 +421,7 @@ impl<'a> Block<'a> {
             natives,
             txs,
             pq_active,
-            memory: Memory::new(state, txs.len(), env.coinbase),
+            memory,
             scheduler: Scheduler::new(stm_jobs),
             runs: (0..stm_jobs).map(|_| Mutex::new(None)).collect(),
             error: Mutex::new(None),

@@ -57,7 +57,7 @@ impl Block<'_> {
             // Empty calldata can invoke code. This speculative probe may
             // precede nonce validation, so defer an unavailable target to STM.
             // Let the VM and subsequent credits reuse this parent lookup.
-            // MemoryDb still checks versions and records the actual VM read.
+            // MemoryDb still records the actual VM read for certification.
             let cached = &mut evm.ctx.journaled_state.db_mut().cached_parent;
             if cached.as_ref().is_none_or(|(address, _)| *address != to) {
                 let Ok(info) = state.account_without_code(to) else {
@@ -148,7 +148,7 @@ impl BlockStm {
         if !independent_senders(txs, env.coinbase, natives) {
             return Ok(None);
         }
-        let block = Block::new(Interpreter::Revm, env, txs, state, natives, 0)?;
+        let block = Block::private(env, txs, state, natives)?;
         let width = txs.len().div_ceil(self.workers.get()).max(32);
         // Keep a declined chunk distinct from an actual execution error.
         let chunks: Vec<_> = txs

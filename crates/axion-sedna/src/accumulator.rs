@@ -246,6 +246,7 @@ pub struct PreparedRoad {
     height: u64,
     order: Vec<(usize, usize)>,
     candidates: Vec<Option<bundle::Candidate>>,
+    signatures: bundle::RoadSignatures,
     checks: Option<bundle::RoadChecks>,
 }
 
@@ -343,15 +344,18 @@ impl PreparedRoad {
             order,
         } = DistinctBundles::new(bundles);
         // Reject malformed IDs and lane metadata before either signature check.
+        let headers = bundle::RoadHeaders::new(distinct.len());
         let candidates: Vec<_> = distinct
             .par_iter()
-            .map(|&&(lane, raw)| bundle::Candidate::decode(raw, lane, height).ok())
+            .enumerate()
+            .map(|(i, &&(lane, raw))| headers.prepare(i, raw, lane, height).ok())
             .collect();
 
         Self {
             height,
             order,
             candidates,
+            signatures: headers.finish(),
             checks: None,
         }
     }
@@ -360,9 +364,8 @@ impl PreparedRoad {
     /// The cache only reuses exact admission receipts. No gas, priority or
     /// checkpoint decisions are made until the accumulator consumes this road.
     pub fn authenticate(&mut self, cache: &bundle::IngressCache) {
-        self.checks.get_or_insert_with(|| {
-            bundle::RoadSignatures::new(&self.candidates).verify(Some(cache))
-        });
+        self.checks
+            .get_or_insert_with(|| self.signatures.verify(&self.candidates, Some(cache)));
     }
 
     /// Drop an entirely rejected shard list before the pipeline's parent
@@ -373,8 +376,8 @@ impl PreparedRoad {
             return 0;
         }
         let rejected = self.order.len();
-        self.order.clear();
-        self.candidates.clear();
+        self.order = Vec::new();
+        self.candidates = Vec::new();
         rejected
     }
 
@@ -476,14 +479,13 @@ impl Accumulator {
             height,
             order,
             mut candidates,
+            signatures,
             checks,
         } = prepared;
         let bundle::RoadChecks {
             verified,
             reused_checks,
-        } = checks.unwrap_or_else(|| {
-            bundle::RoadSignatures::new(&candidates).verify(self.ingress.as_deref())
-        });
+        } = checks.unwrap_or_else(|| signatures.verify(&candidates, self.ingress.as_deref()));
         let mut outcome = RoadOutcome {
             reused_checks,
             ..Default::default()
@@ -521,10 +523,11 @@ impl Accumulator {
             // In finalized order, charge only the distinct rows we will
             // actually store. A header cannot reserve space for future symbols.
             // Preflight the entire update before creating an entry or index.
-            let pre = b.header.pre;
+            let input = signatures.header(b);
+            let pre = input.header.pre;
             let mut incoming = std::mem::take(&mut b.symbols);
             let full = self.entries.len() >= self.capacity.max_ids;
-            let slot = self.entries.entry(b.tx_id);
+            let slot = self.entries.entry(input.tx_id);
             let existing = match &slot {
                 hash_map::Entry::Occupied(slot) => {
                     let EntryState::Pending { symbols, .. } = &slot.get().state else {
@@ -543,7 +546,7 @@ impl Accumulator {
             if incoming.is_empty() {
                 continue;
             }
-            if finishing.contains_key(&b.tx_id) {
+            if finishing.contains_key(&input.tx_id) {
                 // Keep only the first finishing bundle in finalized order.
                 outcome.dropped_capacity += 1;
                 continue;
@@ -560,14 +563,14 @@ impl Accumulator {
                     scratch_left -= raw_len;
                     let ready = priority();
                     finishing.insert(
-                        b.tx_id,
+                        input.tx_id,
                         Finishing {
                             ready,
                             lane: b.lane,
                             rows: incoming,
                         },
                     );
-                    self.deferred.insert((ready, b.tx_id));
+                    self.deferred.insert((ready, input.tx_id));
                 } else {
                     outcome.dropped_capacity += 1;
                 }
@@ -579,13 +582,21 @@ impl Accumulator {
                 let ids = &mut bucket.ids;
                 self.pages
                     .insert((pre.expiry, ids.len() / checkpoint::PAGE));
-                ids.push(b.tx_id);
+                ids.push(input.tx_id);
                 Entry {
                     ready_since: None,
                     state: EntryState::Pending {
                         pre,
-                        commitment: b.header.commitment,
-                        symbols: Symbols::default(),
+                        commitment: input.header.commitment,
+                        // Most round lanes contribute one row. This is only
+                        // an allocation hint. Capacity is charged above on
+                        // actual distinct rows and sparse survivors trim below.
+                        symbols: Symbols {
+                            rows: Vec::with_capacity(
+                                signatures.row_hint(b).min(max_rows(&pre)).min(32),
+                            ),
+                            ..Symbols::default()
+                        },
                         persisted_slots: 0,
                     },
                 }
@@ -600,7 +611,7 @@ impl Accumulator {
             };
             // The first append after a checkpoint marks the entire ID dirty.
             if existing == usize::from(*persisted_slots) {
-                self.dirty.insert(b.tx_id);
+                self.dirty.insert(input.tx_id);
             }
             for (j, y) in incoming {
                 symbols.push(j, b.lane, y);
@@ -608,7 +619,7 @@ impl Accumulator {
             if entry.ready_since.is_none() && symbols.len() >= usize::from(pre.decode_threshold) {
                 let ready = priority();
                 entry.ready_since = Some(ready);
-                self.deferred.insert((ready, b.tx_id));
+                self.deferred.insert((ready, input.tx_id));
             }
         }
 
@@ -781,6 +792,11 @@ impl Accumulator {
                 ..
             }) = self.entries.get_mut(&id)
             {
+                // Multiple lanes can carry the same row, or hit the cap.
+                // Don't retain an entire round's allocation for a tiny prefix.
+                if *persisted_slots == 0 && symbols.rows.capacity() > (2 * symbols.len()).max(4) {
+                    symbols.rows.shrink_to(symbols.len().max(4));
+                }
                 let total = symbols.len() as u16;
                 if *persisted_slots < total {
                     // Distinguish waiting for more rows from waiting for a solve.
@@ -1165,6 +1181,45 @@ mod tests {
         capped.capacity.free_symbol_bytes = 4 * row_bytes(&bundles[0].header.pre);
         assert_eq!(capped.ingest_road(1, &input), out);
         assert_eq!(capped.take_changes(), acc.take_changes());
+    }
+
+    #[test]
+    fn sparse_round_does_not_retain_the_whole_lane_allocation() {
+        let sk = SigningKey::from_bytes(&[23; 32]);
+        let lanes: Vec<_> = (0..21).map(|i| [i; 32]).collect();
+        let params = SendParams {
+            variant: Variant::Rateless,
+            nonce: 1,
+            expiry: 20,
+            fee_per_byte: 0,
+            gas_limit: 21_000,
+            bounty: 0,
+            symbol_len: 64,
+            decode_threshold: 9,
+            symbols_per_lane: 1,
+            lanes: &lanes,
+            sigma: [6; SIGMA_LEN],
+        };
+        let (id, bundles) = bundle::build_round_bundles_from(&sk, &params, &[11; 512], 1).unwrap();
+        let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
+        let input: Vec<_> = lanes
+            .iter()
+            .copied()
+            .zip(raw.iter().map(Vec::as_slice))
+            .collect();
+        let mut capped = Accumulator::new();
+        capped.capacity.free_symbol_bytes = row_bytes(&bundles[0].header.pre);
+        let out = capped.ingest_road(1, &input);
+        assert_eq!(out.dropped_capacity, lanes.len() - 1);
+        assert_eq!(out.incomplete_first_road, 1);
+        let EntryState::Pending { symbols, .. } = &capped.entries[&id].state else {
+            panic!("expected an incomplete payload");
+        };
+        assert_eq!(symbols.len(), 1);
+        assert!(symbols.rows.capacity() <= 4);
+        let mut single = Accumulator::new();
+        single.ingest_road(1, &input[..1]);
+        assert_eq!(single.take_changes(), capped.take_changes());
     }
 
     #[test]

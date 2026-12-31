@@ -229,3 +229,52 @@ fn the_same_row_in_both_formats_counts_once_toward_threshold() {
     assert!(out.decoded.is_empty());
     assert_eq!(out.remaining_gas, Some(u64::MAX));
 }
+
+#[test]
+fn parallel_header_index_preserves_mixed_repairs_and_conflicting_variants() {
+    let lanes = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let key = SigningKey::from_bytes(&[21; 32]);
+    let payload = vec![19; 3 * 64 - SIGMA_LEN];
+    let mut road = Vec::new();
+    let mut seeds = Vec::new();
+    // Enough distinct inputs to spread the headers over multiple locks.
+    for nonce in 0..48 {
+        let p = SendParams {
+            nonce,
+            ..params(&lanes, 3)
+        };
+        let (_, first) = build_round_bundles_from(&key, &p, &payload, 1).unwrap();
+        let (_, repair) = build_round_bundles_from(&key, &p, &payload, 5).unwrap();
+        let (_, direct) = build_bundles_from(&key, &p, &payload, 9).unwrap();
+        let mut bad = first[0].clone();
+        bad.header.header_sig[0] ^= 1;
+        let mut wrong_id = first[0].clone();
+        wrong_id.header.pre.nonce += 1;
+        road.extend([
+            wire(&bad),
+            wire(&wrong_id),
+            wire(&first[0]),
+            wire(&first[0]),
+            wire(&first[1]),
+            wire(&repair[2]),
+            wire(&direct[3]),
+        ]);
+        if nonce == 0 {
+            seeds.extend([first[1].clone(), direct[3].clone()]);
+        }
+    }
+    for (seed, hits) in seeds.iter().zip([2, 1]) {
+        let out = replay(seed, road.clone(), hits);
+        assert_eq!(out.dropped_invalid, 48 * 2);
+        assert_eq!(out.verified_bundles, 48 * 5);
+        assert_eq!(out.decoded.len(), 48);
+        for dec in out.decoded {
+            assert_eq!(dec.payload, payload);
+            assert_eq!(
+                dec.pivotal_shares,
+                [(lanes[0], 1), (lanes[1], 1), (lanes[2], 1)]
+            );
+        }
+        road.reverse();
+    }
+}

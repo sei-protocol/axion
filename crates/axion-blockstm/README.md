@@ -799,6 +799,94 @@ and both builds agreed on gas, receipt counts and all five hashes.
 The two overflow cases restarted sequentially and reproduced one
 and 247 reverted receipts respectively.
 
+### Mixed ERC-20 recipients in one road
+
+The comparison from `ba9e675` to `3e0ffd5` keeps the single-recipient
+optimisation on both sides. The change concerns calls with a mixture
+of first arguments to the same two-word method. At least one argument
+must occur four times. The trial tracks up to 16 repeated arguments
+and allows any number of singletons. As before, only actual VM writes
+can identify a candidate balance.
+
+* **Short groups.** When every group fits one worker's share, retain
+  the first two executions and put each repeated argument's remaining
+  calls in one queue. Pack singleton calls separately. Within each
+  queue execution follows block order. The usual exclusivity check
+  covers every written slot, including reads by other queues.
+* **Long groups.** Otherwise keep a sequential prefix through the first
+  occurrence of each repeated argument, with a minimum of two calls.
+  Decline if this would exceed 128 calls or a quarter of the road.
+  Assign consecutive ranges to workers. Each range starts with a
+  predicted balance for every tracked slot and must finish at the
+  corresponding checked prefix sum for every slot.
+
+The second check also covers a range with no expected deposits to a
+given balance. A different call might read or write it. Passing the
+balance through unchanged is valid, and a wrong boundary invalidates
+the entire trial. A failed trial restarts sequentially. In particular
+two recipients may alias one slot and cause a speculative read that
+serial execution never makes. Replay determines whether the error is
+real. Prefix discovery misses leave the prior schedules available.
+
+On the ten mixed workloads the executor retained 3,000 opening
+calls and verified 197,000 suffix calls. All 400 roads completed
+without discards, re-execution or fallback. In the broader check,
+756,000 default inputs, 56,000 mode 51 inputs and 4,000 edge-case
+inputs matched sequential VM outcomes. Both builds agreed on gas,
+receipt counts and five hashes for all 1,632 roads. The only two
+sequential restarts were the intentional overflow cases.
+
+Each timing row covers 80 pairs of 500 signed calls across both build
+orders. The time columns give median paired changes. The last column
+compares summed wall times, including outliers.
+
+| Input | Engine | Engine wins | Whole road | Road wins | Total wall |
+|---|---:|---:|---:|---:|---:|
+| Main blend | −54.6% | 67 | −17.2% | 57 | −17.2% |
+| Held-out blend | −47.2% | 68 | −12.8% | 55 | −13.9% |
+| One recipient gets 25% | −37.6% | 68 | −11.5% | 60 | −19.9% |
+| One recipient gets 85% | −62.9% | 72 | −20.7% | 65 | −13.9% |
+| One recipient gets 80% | −63.7% | 73 | −15.1% | 51 | +4.0% |
+| Two balanced | −57.9% | 76 | −17.6% | 70 | −16.5% |
+| Eight balanced | −23.9% | 70 | −1.8% | 45 | −5.2% |
+| Sixteen balanced | −7.8% | 54 | −2.0% | 43 | −2.6% |
+| Two skewed | −61.1% | 78 | −21.3% | 73 | −25.2% |
+| Eight skewed | −53.5% | 74 | −18.8% | 63 | −13.5% |
+
+Across 800 pairs, median engine time fell 50.7% (700 wins), median
+whole-road time fell 14.5% (582 wins) and summed wall time fell 13.7%.
+The eight schedules using predictions saved 17.3% at the whole-road
+median. For eight and sixteen balanced recipients the median saving
+was just 1.8% across 160 pairs. The original scheduler already ran
+those independent chains in parallel.
+
+On 400 control pairs with one recipient or all distinct recipients,
+median engine time rose 2.3%, median whole-road time rose 0.9% and
+summed wall time rose 0.5%. The largest median whole-road increase
+was 2.3% on zero-amount transfers. These small regressions merit a
+repeat under a fixed CPU allocation.
+
+The [paired follower timings](../axion-pipeline/bench/erc20-mixed-wall.csv)
+cover six schedules with 20,000 calls per replay. Each build processed
+1.92 million signed calls. The baseline is `ba9e675` and the latest
+column measures `3e0ffd5`.
+The median takes the throughput ratio within each pair. The pooled
+ratio divides the old summed wall time by the new summed wall time.
+
+| Sender cache | Old seconds | New seconds | Median throughput | Pooled throughput | Wins |
+|---|---:|---:|---:|---:|---:|
+| Empty | 23.616 | 18.046 | +16.2% | +30.9% | 37/48 |
+| Full | 10.617 | 8.319 | +38.4% | +27.6% | 41/48 |
+| Both | 34.233 | 26.365 | +25.1% | +29.8% | 78/96 |
+
+The first set of 48 pairs gained 29.1% at the median and the repeat
+gained 19.8%. Host stalls affected the totals. One cold two-recipient
+pair took 4.160 seconds on the old build and 0.310 on the new one.
+Leaving out that pair reduces the pooled gain to 15.4%. All pairs
+are included above. On the sixteen-recipient fixture the median gain
+was 8.1% but pooled throughput fell 2.5%. These are local follower
+replays with the same nine-CPU setup as the single-balance comparison.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)
@@ -1116,3 +1204,56 @@ For the follower set `PASSES=6` in each direction and use only
 first 500 unit transfers in `erc20-shared`. Set the recipient's initial
 token balance to `U256::MAX - 500` for exact success, then to
 `U256::MAX - 499` and `U256::MAX - 253` for the two revert cases.
+
+### Replaying mixed recipients
+
+With the same pinned sei-load checkout in `SEI_LOAD` and the standard
+signed fixtures already in `LOADS`, generate the additional schedules
+with the newer checkout. Use `ba9e675` as `OLD` and `3e0ffd5` as `NEW`.
+
+```sh
+lab=crates/axion-giga/examples/frontier
+python3 -B "$lab/token_mix.py" "$SEI_LOAD" "$LOADS"
+python3 -B "$lab/blend.py" "$LOADS" "$LOADS"
+python3 -B "$lab/blend.py" "$LOADS" "$LOADS/holdout" --holdout
+ln -s holdout/blend-erc20 "$LOADS/multi-held"
+```
+
+The two blends vary the shared fraction across roads. The generator
+also produces single-recipient shares of 25%, 85% and 80% in
+`multi-quarter`, `multi-burst` and `multi-late`. The placement applies
+to the signed input. Canonical ordering can change which calls execute
+first. A separate unit test fixes the VM order to test the discovery
+limit. The balanced fixtures split 500 calls as evenly as possible
+across two, eight or sixteen recipients. The skewed fixtures start
+with sixteen and redirect all but the first two or eight to the first
+recipient.
+
+Run the staged comparison in both orders. `multi-held` gives the
+second blend a distinct name in the output.
+
+```sh
+set -eu
+out=$(mktemp -d)
+export RAYON_NUM_THREADS=8 FOLLOW_PLAN=1
+unset CHECK_OUTPUT RECOVERY_ONLY
+cases="blend-erc20 multi-held multi-quarter multi-burst multi-late multi-2 multi-8 multi-16 skew-2 skew-8"
+forward=""
+reverse=""
+for name in $cases; do
+    forward="${forward:+$forward,}$LOADS/$name"
+    reverse="$LOADS/$name${reverse:+,$reverse}"
+done
+python3 -B "$lab/stages.py" "$OLD" "$NEW" "$forward" 20000 500 8 1 1 > "$out/forward.csv"
+python3 -B "$lab/stages.py" "$NEW" "$OLD" "$reverse" 20000 500 8 1 1 > "$out/reverse.csv"
+```
+
+Repeat the two staged commands with `cases` set to
+`erc20-shared partial-shared erc20-disjoint partial-disjoint erc20-transfer`
+and rebuild both lists for the controls. Use a fresh output directory.
+
+For the paired follower use the same local sender-cache harness
+described above. Set `PASSES=2` in each direction and keep
+`PROFILES=0,100`. Run `blend-erc20`, `multi-held`, `multi-2`,
+`multi-8`, `multi-16` and `skew-8`, then reverse both the fixture
+and binary order. Repeat the two runs with fresh processes.

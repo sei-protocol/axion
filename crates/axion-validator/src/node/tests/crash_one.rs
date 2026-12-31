@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::crash_matrix::{kill_at, log_sent, point, records, vote, POINTS};
+use super::crash_matrix::{assert_kept_qcs, kill_at, log_sent, point, records, vote, POINTS};
 use super::*;
 
 /// How long the other three may take to finalise five roads while member 0
@@ -104,6 +104,7 @@ fn one_child() {
             let conflicts = Arc::new(AtomicUsize::new(0));
             let votes = Arc::new(AtomicUsize::new(0));
             if resumed.is_some() {
+                assert_kept_qcs(&n, &acked, "crash_one");
                 let mut before = HashMap::new();
                 for r in &sent {
                     let (key, signed) = vote(&ConsensusMsg::decode(&r[..]).unwrap()).unwrap();
@@ -137,10 +138,6 @@ fn one_child() {
                 let at = point(&var("AXION_ONE_AT"));
                 return kill_at(&n, &base, at, 1).await;
             };
-            for (road, qc) in acked.iter().enumerate() {
-                let kept = n.commit_qc(road as u64).await.unwrap();
-                assert_eq!(&kept.encode_to_vec(), qc, "CommitQC {road}");
-            }
             reach(&n, target.parse().unwrap()).await;
             assert_eq!(conflicts.load(Relaxed), 0, "a vote differs from one sent");
             tokio::time::timeout(CATCH_UP, async {

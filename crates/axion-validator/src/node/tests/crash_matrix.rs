@@ -118,12 +118,47 @@ pub(super) async fn kill_at(n: &Node, base: &Path, at: Point, hit: u32) {
         let upto = *synced.borrow_and_update();
         while road < upto {
             let qc = n.commit_qc(road).await.unwrap();
+            let got = road_of(&qc).expect("CommitQC road");
             append(&mut acked, &qc.encode_to_vec());
-            road += 1;
+            road = got + 1;
         }
         if synced.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// Checks that `n` reopened with every synced CommitQC in `acked` at or
+/// behind its committed frontier, and identical bytes for each road that
+/// remains in the commit journal (not replaced by a later catch-up jump or
+/// pruned past `KEEP_QCS`).
+pub(super) fn assert_kept_qcs(n: &Node, acked: &[Vec<u8>], ctx: &str) {
+    let Some(last) = acked.last() else {
+        return;
+    };
+    let last_road = road_of(&CommitQc::decode(&last[..]).unwrap()).expect("acked CommitQC road");
+    let st = n.lock();
+    assert!(
+        st.consensus.index() > last_road,
+        "{ctx}: recovered frontier {} regressed behind acked road {last_road}",
+        st.consensus.index()
+    );
+    let first_kept =
+        st.qcs.front().and_then(road_of).unwrap_or_else(|| {
+            panic!("{ctx}: no CommitQCs recovered after acked road {last_road}")
+        });
+    for raw in acked {
+        let qc = CommitQc::decode(&raw[..]).unwrap();
+        let road = road_of(&qc).expect("acked CommitQC road");
+        if road < first_kept {
+            continue;
+        }
+        let kept = st
+            .qcs
+            .iter()
+            .find(|q| road_of(q) == Some(road))
+            .unwrap_or_else(|| panic!("{ctx}: missing CommitQC {road}"));
+        assert_eq!(&kept.encode_to_vec(), raw, "{ctx}: CommitQC {road}");
     }
 }
 
@@ -278,6 +313,7 @@ async fn members_killed_at_each_write_keep_their_votes() {
 
             let net = Net::at(1 << 20, base.path(), genesis);
             let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
+            assert_kept_qcs(&nodes[0], &acked, &format!("{at} {hit}"));
             let top = nodes.iter().map(|n| n.index()).max().unwrap() + 3;
             let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
             let log = sent.clone();
@@ -293,10 +329,6 @@ async fn members_killed_at_each_write_keep_their_votes() {
                 for b in (0..4).filter(|&b| b != a) {
                     tasks.extend(link(nodes[a].clone(), nodes[b].clone()).await);
                 }
-            }
-            for (road, qc) in acked.iter().enumerate() {
-                let kept = nodes[0].commit_qc(road as u64).await.unwrap();
-                assert_eq!(&kept.encode_to_vec(), qc, "{at} {hit}: CommitQC {road}");
             }
             for n in &nodes {
                 reach(n, top).await;

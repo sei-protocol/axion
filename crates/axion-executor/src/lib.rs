@@ -286,8 +286,9 @@ pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> DecodedTxs {
     decode_block_with(txs, chain, Path::Block, &|_| None)
 }
 
-/// [`decode_block`], taking each sender `known` has for a transaction's hash
-/// instead of recovering it.
+/// [`decode_block`], taking a cached sender when available. Identical
+/// classical envelopes in this block may share one lookup and recovery.
+/// Every occurrence is still passed to ordering or recorded as dropped.
 pub fn decode_block_with(
     txs: &[Vec<u8>],
     chain: &ChainSpec,
@@ -295,16 +296,36 @@ pub fn decode_block_with(
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> DecodedTxs {
     let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain, path, known);
+    let copies = repeated_envelopes(txs);
     let decoded: Vec<_> = if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
+    } else if !copies.is_empty() {
+        let mut results: Vec<_> = txs
+            .par_iter()
+            .enumerate()
+            .map(|(i, raw)| (copies[i] == i).then(|| decode_one((i, raw))))
+            .collect();
+        for (i, &first) in copies.iter().enumerate() {
+            if first != i {
+                let mut copy = results[first].clone().expect("first occurrence decoded");
+                if let Err(error) = &mut copy {
+                    error.index = i;
+                }
+                results[i] = Some(copy);
+            }
+        }
+        return compact_decoded(results.into_iter().flatten());
     } else {
         txs.par_iter().enumerate().map(decode_one).collect()
     };
+    compact_decoded(decoded.into_iter())
+}
+
+fn compact_decoded(decoded: impl Iterator<Item = Result<DecodedTx, Dropped>>) -> DecodedTxs {
     // Consuming the ordered results lets Vec compact successes in place
     // when the layouts allow it. Each failure keeps its original index.
     let mut dropped = Vec::new();
     let txs = decoded
-        .into_iter()
         .filter_map(|result| match result {
             Ok(tx) => Some(tx),
             Err(error) => {
@@ -314,6 +335,34 @@ pub fn decode_block_with(
         })
         .collect();
     DecodedTxs { txs, dropped }
+}
+
+/// Return an empty vector for an all-distinct block. Only compare small
+/// classical envelopes here. Keep large payloads and SIP-5 on the ordinary
+/// parallel path. A match requires equality of the entire signed byte slice.
+fn repeated_envelopes(txs: &[Vec<u8>]) -> Vec<usize> {
+    const LIMIT: usize = 4096;
+    let mut copies = Vec::new();
+    if txs.len() < 2 {
+        return copies;
+    }
+    let mut seen = std::collections::HashMap::<&[u8], usize>::new();
+    for (i, raw) in txs.iter().enumerate() {
+        if raw.len() > LIMIT || !matches!(raw.first(), Some(1 | 2 | 4 | 0xc0..)) {
+            continue;
+        }
+        if seen.is_empty() {
+            seen.reserve(txs.len());
+        }
+        let first = *seen.entry(raw).or_insert(i);
+        if first != i {
+            if copies.is_empty() {
+                copies.extend(0..txs.len());
+            }
+            copies[i] = first;
+        }
+    }
+    copies
 }
 
 /// Decodes a transaction offered for blocks at up to `base_fee`, refusing

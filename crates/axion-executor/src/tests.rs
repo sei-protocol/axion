@@ -569,6 +569,62 @@ fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
     transfer_at(0)
 }
 
+#[test]
+fn repeated_envelopes_share_one_lookup_but_keep_their_positions() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (a, sender) = transfer_at(0);
+    let (b, _) = transfer_at(1);
+    let mut malformed = a.clone();
+    malformed.push(0);
+    let raw = vec![
+        a.clone(),
+        malformed.clone(),
+        b.clone(),
+        a.clone(),
+        malformed,
+        b,
+        a.clone(),
+    ];
+    let hash = keccak256(&a).0;
+    for cached in [false, true] {
+        let calls = AtomicUsize::new(0);
+        let decoded = decode_block_with(&raw, &CHAIN, Path::Follow, &|h| {
+            calls.fetch_add(1, Relaxed);
+            (cached && *h == hash).then_some(sender)
+        });
+        assert_eq!(calls.load(Relaxed), 2);
+        let expected = [0, 2, 3, 5, 6];
+        assert_eq!(decoded.positions().unwrap(), expected);
+        for (&i, tx) in expected.iter().zip(&decoded.txs) {
+            assert_eq!(tx.hash, keccak256(&raw[i]).0);
+            assert_eq!(tx.sender, sender);
+        }
+        let dropped =
+            [1, 4].map(|i| decode_tx(i, &raw[i], &CHAIN, Path::Follow, &|_| None).unwrap_err());
+        assert_eq!(decoded.dropped, dropped);
+    }
+}
+
+#[test]
+fn repeated_envelopes_do_not_cross_block_or_authorization_boundaries() {
+    let (raw, _) = signed_transfer();
+    let wrong = ChainSpec {
+        chain_id: 1,
+        ..CHAIN
+    };
+    let inputs = [raw.clone(), raw.clone()];
+    let rejected = decode_block(&inputs, &wrong);
+    assert!(rejected.txs.is_empty());
+    assert_eq!(
+        rejected.dropped,
+        [0, 1].map(|i| decode_tx(i, &raw, &wrong, Path::Block, &|_| None).unwrap_err())
+    );
+    assert_eq!(decode_block(&inputs, &CHAIN).txs.len(), 2);
+    for item in [vec![0x70, 0x01], vec![0x74; 90], vec![2; 4097]] {
+        assert!(repeated_envelopes(&[item.clone(), item]).is_empty());
+    }
+}
+
 fn transfer_at(nonce: u64) -> (Vec<u8>, [u8; 20]) {
     sign(TxEip1559 {
         chain_id: 713_715,

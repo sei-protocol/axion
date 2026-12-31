@@ -645,6 +645,9 @@ allocator behaviour and scheduling can affect these two measurements
 differently. Neither measurement includes live consensus or network
 delay.
 
+The [next comparison](../axion-executor/README.md) measures receipt
+construction and state staging after the engine returns.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)

@@ -156,7 +156,7 @@ struct Args {
     #[arg(long)]
     fixed_symbol_grid: bool,
 
-    /// Extra wire bytes allowed for lower decode work (default 3%, flexible rateless only).
+    /// Extra wire bytes allowed for lower decode work (0 to 16%, default 3%, flexible rateless only).
     /// An explicit allowance requires a zero bounty.
     #[arg(long,
         value_parser = clap::value_parser!(u8).range(0..=i64::from(axion_sedna::MAX_EXTRA_WIRE_PERCENT)),
@@ -846,13 +846,14 @@ mod tests {
     #[test]
     fn wire_budget_distinguishes_an_explicit_default_from_an_omitted_flag() {
         let bounty = Args::parse_from(["bench", "--bounty", "1"]);
-        assert!(bounty.wire_budget().is_ok());
+        assert_eq!(bounty.wire_budget().unwrap(), 3);
         let budget = |bounty: &str, percent: &str| {
             let argv = ["bench", "--bounty", bounty, "--extra-wire-percent", percent];
             Args::parse_from(argv).wire_budget()
         };
-        assert_eq!(budget("0", "6").unwrap(), 6);
-        for percent in ["0", "3", "6"] {
+        assert_eq!(budget("0", "16").unwrap(), 16);
+        assert!(Args::try_parse_from(["bench", "--extra-wire-percent", "17"]).is_err());
+        for percent in ["0", "3", "6", "16"] {
             let err = budget("1", percent).unwrap_err();
             assert!(err.contains("--extra-wire-percent") && err.contains("--bounty"));
         }

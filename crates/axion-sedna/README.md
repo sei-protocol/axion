@@ -26,22 +26,22 @@ One microbatch has one Sedna ID, one commitment and one set of PIVOT-K shares. M
 
 The loader uses `plan_rateless_first_round` for flexible widths without a bounty. It trims padding on a single row per lane while keeping the source count and inclusion threshold unchanged. If a smaller wire cannot carry the gas reservation or fails the decode bound, the original width stays in place. Fixed-grid, explicit-overhead and MDS plans keep their own rules.
 
-The sender then compares one-row plans within the certified first round. It ranks them by reconstruction work with all contacted lanes present, then by lane count, wire bytes and summed lane reservation. It charges at most `K + 16` rows just as the accumulator does. A candidate may use at most 3% more raw bytes and 11% more aggregate proposal gas than the trimmed plan. Neither fan-out, inclusion failure probability nor early reconstruction probability may increase. These are sender defaults. They leave the execution charge and codec unchanged. The wire allowance compares direct-signature plans. Round proofs add the bytes described below after this comparison.
+The sender then compares one-row plans within the certified first round. It ranks them by reconstruction work with all contacted lanes present, then by lane count, wire bytes and summed lane reservation. It charges at most `K + 16` rows just as the accumulator does. By default a candidate may use up to 3% more raw bytes than the trimmed plan. Aggregate proposal gas breaks ties and has no percentage cap in the planner. Every bundle must still satisfy the proportional gas reservation and decode bounds. Neither fan-out, inclusion failure probability nor early reconstruction probability may increase. These are sender defaults. They leave the execution charge and codec unchanged. The wire allowance compares direct-signature plans. Round proofs add the bytes described below after this comparison.
 
 For example, with 40 eligible lanes, 13 withholding lanes, a 35,374-byte payload and 2,000,000 gas, the sender selects 19 of 32 instead of 25 of 38. With all 32 lanes present each such solve costs 348,004 units, so the work budget alone allows 431 groups per road. This estimate assumes enough remaining gas and timely lane publication.
 
-Use `plan_rateless_first_round_with_wire_budget` or the loader's `--extra-wire-percent` to choose a wire allowance from 0 to 6%. The planner chooses the recovery threshold and number of contacted lanes from the current eligible committee, omission bound, payload and reservation. A larger allowance must preserve both probability bounds achieved by the default plan. Wire and gas limits always use the original trimmed plan.
+Use `plan_rateless_first_round_with_wire_budget` or the loader's `--extra-wire-percent` to choose a wire allowance from 0 to 16%. The planner chooses the recovery threshold and number of contacted lanes from the current eligible committee, omission bound, payload and reservation. A larger allowance must preserve both probability bounds achieved by the default plan. The byte allowance always uses the original trimmed plan. Lower thresholds can make earlier reconstruction possible for observers who see more lanes than the model assumes.
 
 For a 35,374-byte payload, 2,000,000 gas, an omission bound of `floor((n - 1) / 3)` and failure target `0.0001`, the planner selects the following recovery thresholds and fan-outs.
 
-| Eligible lanes | 3% extra wire | 6% extra wire |
-| --- | --- | --- |
-| 5 | 4 of 5 | 3 of 4 |
-| 6 | 5 of 6 | 4 of 5 |
-| 7 | 5 of 7 | 5 of 7 |
-| 8 | 6 of 8 | 5 of 7 |
-| 10 | 7 of 10 | 6 of 9 |
-| 40 | 19 of 32 | 19 of 32 |
+| Eligible lanes | 3% extra wire | 6% extra wire | 16% extra wire |
+| --- | --- | --- | --- |
+| 5 | 4 of 5 | 3 of 4 | 3 of 4 |
+| 6 | 5 of 6 | 4 of 5 | 3 of 4 |
+| 7 | 5 of 7 | 5 of 7 | 4 of 6 |
+| 8 | 6 of 8 | 5 of 7 | 4 of 6 |
+| 10 | 7 of 10 | 6 of 9 | 5 of 8 |
+| 40 | 19 of 32 | 17 of 30 | 14 of 27 |
 
 With five eligible lanes, total bundle size rises from 45,820 to 48,456 bytes and aggregate lane reservations rise from 2,500,000 to 2,666,668 gas. The sender still pays ordinary execution fees. Different groups can sample different lanes, so a batched request can still contact all five validators.
 

@@ -386,8 +386,8 @@ pub fn plan_rateless_compact(
 /// no bounty. Seed the search with the historical 5% overhead. Once the
 /// source and inclusion thresholds are known, certified rows need no
 /// trailing padding beyond what preserves those counts and the gas bound.
-/// Then trade up to 3% more wire bytes and 11% more aggregate lane gas for
-/// fewer decode operations. Never increase fan-out or either probability.
+/// Then trade up to 3% more wire bytes for fewer decode operations.
+/// Never increase fan-out or either probability.
 /// Use [`plan_rateless_compact`] for an explicit coding overhead.
 pub fn plan_rateless_first_round(
     n: usize,
@@ -411,11 +411,12 @@ pub fn plan_rateless_first_round(
 /// Default additional first-round wire bytes as a percentage of the trimmed seed.
 pub const DEFAULT_EXTRA_WIRE_PERCENT: u8 = 3;
 /// Maximum sender allowance for reducing reconstruction work.
-pub const MAX_EXTRA_WIRE_PERCENT: u8 = 6;
+pub const MAX_EXTRA_WIRE_PERCENT: u8 = 16;
 
 /// Search eligible one-row plans within a sender's extra wire budget.
-/// The byte and aggregate gas limits both use the same trimmed seed. Raising
-/// the allowance above the default cannot worsen either default probability.
+/// Measure extra bytes against the trimmed seed. Each bundle must fit its
+/// gas reservation. Aggregate lane gas breaks ties without vetoing a plan.
+/// Raising the allowance above the default preserves both probability bounds.
 pub fn plan_rateless_first_round_with_wire_budget(
     n: usize,
     c_e: usize,
@@ -430,14 +431,13 @@ pub fn plan_rateless_first_round_with_wire_budget(
     }
     let mut plan = first_round_seed(n, c_e, delta, payload_len, gas_limit, seed_widths)?;
     let msg = SIGMA_LEN + payload_len;
-    let seed = first_round_cost(plan, msg, gas_limit);
-    let max_gas = seed.gas * (100 + EXTRA_LANE_GAS_PERCENT) / 100;
+    let seed_bytes = plan.total_bytes;
     let search = |start, percent: u8| {
-        let max_bytes = seed.bytes * (100 + usize::from(percent)) / 100;
-        prefer_lower_work(start, n, c_e, msg, gas_limit, max_bytes, max_gas)
+        let max_bytes = seed_bytes * (100 + usize::from(percent)) / 100;
+        prefer_lower_work(start, n, c_e, msg, gas_limit, max_bytes)
     };
     // A probabilistic default may already improve on the seed's risks.
-    // Preserve those gains without compounding the wire or gas allowances.
+    // Preserve those gains without compounding the wire allowance.
     if extra_wire_percent > DEFAULT_EXTRA_WIRE_PERCENT
         && (plan.failure_prob > 0.0 || plan.early_decode_prob > 0.0)
     {
@@ -446,7 +446,7 @@ pub fn plan_rateless_first_round_with_wire_budget(
     Some(search(plan, extra_wire_percent))
 }
 
-// Wire and gas allowances start here, after removing any redundant padding.
+// Measure extra wire after removing any redundant padding.
 fn first_round_seed(
     n: usize,
     c_e: usize,
@@ -482,8 +482,6 @@ fn first_round_seed(
     }
     Some(plan)
 }
-
-const EXTRA_LANE_GAS_PERCENT: u128 = 11;
 
 // Field order is the tie-breaking order for feasible plans.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -526,7 +524,6 @@ fn prefer_lower_work(
     msg: usize,
     gas_limit: u64,
     max_bytes: usize,
-    max_gas: u128,
 ) -> RatelessPlan {
     let honest = n - c_e;
     let mut best = seed;
@@ -549,7 +546,7 @@ fn prefer_lower_work(
         // Zero risk requires all k honest lanes even if every withholding
         // lane is sampled. Otherwise the failure tail decreases with m.
         let min = if seed.failure_prob == 0.0 { k + c_e } else { k };
-        if min > limit || u128::from(gas) * min as u128 > max_gas {
+        if min > limit {
             continue;
         }
         if hypergeom_lt(n, honest, limit, k) > seed.failure_prob {
@@ -579,7 +576,7 @@ fn prefer_lower_work(
             early_decode_prob: early,
         };
         let next = first_round_cost(candidate, msg, gas_limit);
-        if next.gas <= max_gas && next < cost {
+        if next < cost {
             best = candidate;
             cost = next;
         }
@@ -621,10 +618,10 @@ mod tests {
         assert_eq!((plan.failure_prob, plan.early_decode_prob), (0.0, 0.0));
         assert_eq!((before.bytes, after.bytes), (45_820, 48_456));
         assert!(100 * after.bytes <= 106 * before.bytes);
-        assert!(100 * after.gas <= 111 * before.gas);
+        assert_eq!((before.gas, after.gas), (2_500_000, 2_666_668));
         assert!(after.ops < before.ops);
 
-        // The extra share bytes exceed the 6% cap for a 128 KiB payload.
+        // The extra share bytes exceed a 6% allowance for a 128 KiB payload.
         let max = MAX_PAYLOAD_LEN as usize;
         assert_eq!(standard(5, 1, max).unwrap().lanes, 5);
         assert_eq!(opt_in(5, 1, max), standard(5, 1, max));
@@ -633,7 +630,7 @@ mod tests {
             (7, 2, (5, 7), (5, 7)),
             (8, 2, (6, 8), (5, 7)),
             (10, 3, (7, 10), (6, 9)),
-            (40, 13, (19, 32), (19, 32)),
+            (40, 13, (19, 32), (17, 30)),
         ] {
             let a = standard(n, faults, len).unwrap();
             let b = opt_in(n, faults, len).unwrap();
@@ -646,7 +643,43 @@ mod tests {
             |pct| plan_rateless_first_round_with_wire_budget(5, 1, 1e-4, len, gas, grid, pct);
         assert_eq!(budget(0), Some(base));
         assert_eq!(budget(5), Some(base));
-        assert!(budget(7).is_none());
+        assert!(budget(MAX_EXTRA_WIRE_PERCENT).is_some());
+        assert!(budget(MAX_EXTRA_WIRE_PERCENT + 1).is_none());
+    }
+
+    #[test]
+    fn forty_lane_groups_can_trade_proposal_gas_for_less_decode_work() {
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        // 32 individually signed ML-DSA-65 transfers plus group framing.
+        let (len, gas) = (108_646, 5_120_000);
+        let seed = first_round_seed(40, 13, 1e-4, len, gas, grid).unwrap();
+        let cost = |p| first_round_cost(p, SIGMA_LEN + len, gas);
+        for (pct, k, lanes, groups) in [
+            (3, 19, 32, 143),
+            (6, 18, 31, 151),
+            (7, 17, 30, 160),
+            (9, 16, 29, 171),
+            (12, 15, 28, 182),
+            (16, 14, 27, 195),
+        ] {
+            let plan =
+                plan_rateless_first_round_with_wire_budget(40, 13, 1e-4, len, gas, grid, pct)
+                    .unwrap();
+            assert_eq!(
+                (plan.decode_threshold, plan.lanes, plan.symbols_per_lane),
+                (k, lanes, 1)
+            );
+            assert_eq!((plan.failure_prob, plan.early_decode_prob), (0.0, 0.0));
+            assert_eq!(crate::MAX_ROAD_DECODE_OPS / cost(plan).ops, groups);
+            assert!(100 * plan.total_bytes <= (100 + usize::from(pct)) * seed.total_bytes);
+            if pct >= 7 {
+                // These plans were excluded by the former aggregate gas limit.
+                assert!(100 * cost(plan).gas > 111 * cost(seed).gas);
+            }
+            if pct == MAX_EXTRA_WIRE_PERCENT {
+                check_forty_lane_recovery(plan, len, gas, true);
+            }
+        }
     }
 
     #[test]
@@ -659,16 +692,25 @@ mod tests {
             (80, 26, 1e-4, 131_072),
         ] {
             let default = plan_rateless_first_round(n, faults, delta, len, gas, grid).unwrap();
-            let expanded =
-                plan_rateless_first_round_with_wire_budget(n, faults, delta, len, gas, grid, 6)
-                    .unwrap();
             let seed = first_round_seed(n, faults, delta, len, gas, grid).unwrap();
-            assert!(expanded.failure_prob <= default.failure_prob);
-            assert!(expanded.early_decode_prob <= default.early_decode_prob);
             let cost = |p| first_round_cost(p, SIGMA_LEN + len, gas);
-            assert!(cost(expanded) <= cost(default));
-            assert!(100 * cost(expanded).gas <= 111 * cost(seed).gas);
-            assert!(100 * expanded.total_bytes <= 106 * seed.total_bytes);
+            for pct in DEFAULT_EXTRA_WIRE_PERCENT + 1..=MAX_EXTRA_WIRE_PERCENT {
+                let expanded = plan_rateless_first_round_with_wire_budget(
+                    n, faults, delta, len, gas, grid, pct,
+                )
+                .unwrap();
+                assert!(expanded.failure_prob <= default.failure_prob);
+                assert!(expanded.early_decode_prob <= default.early_decode_prob);
+                assert!(expanded.lanes <= seed.lanes);
+                assert!(cost(expanded) <= cost(default));
+                assert!(100 * expanded.total_bytes <= (100 + usize::from(pct)) * seed.total_bytes);
+                let reserved = proportional_gas(
+                    gas,
+                    expanded.symbols_per_lane,
+                    expanded.decode_threshold as u16,
+                );
+                assert!(check_reservation(reserved, expanded.total_bytes / expanded.lanes).is_ok());
+            }
         }
     }
 
@@ -687,7 +729,11 @@ mod tests {
         assert!(400 * after.ops <= crate::MAX_ROAD_DECODE_OPS);
         assert_eq!(after.bytes, 69_632);
         assert_eq!(after.gas, 3_368_448);
+        assert_eq!(after.ops, 348_004);
+        check_forty_lane_recovery(plan, len, gas, false);
+    }
 
+    fn check_forty_lane_recovery(plan: RatelessPlan, len: usize, gas: u64, round_proofs: bool) {
         let lanes: Vec<_> = (0..plan.lanes).map(|i| [i as u8; 32]).collect();
         let params = SendParams {
             variant: Variant::Rateless,
@@ -703,10 +749,14 @@ mod tests {
             sigma: [3; SIGMA_LEN],
         };
         let payload = vec![0x42; len];
-        let (_, bundles) =
-            build_bundles(&SigningKey::from_bytes(&[7; 32]), &params, &payload).unwrap();
-        assert_eq!(bundles[0].header.pre.decode_ops(plan.lanes), 1_144_864);
-        assert_eq!(after.ops, 348_004);
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let (_, bundles) = if round_proofs {
+            crate::build_round_bundles_from(&key, &params, &payload, 1).unwrap()
+        } else {
+            let direct = build_bundles(&key, &params, &payload).unwrap();
+            assert_eq!(direct.1[0].header.pre.decode_ops(plan.lanes), 1_144_864);
+            direct
+        };
         let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
         let input: Vec<_> = lanes
             .iter()
@@ -730,7 +780,9 @@ mod tests {
                 let before = first_round_cost(seed, SIGMA_LEN + len, gas);
                 let after = first_round_cost(plan, SIGMA_LEN + len, gas);
                 assert!(after.ops <= before.ops && after.lanes <= before.lanes);
-                assert!(100 * after.gas <= 111 * before.gas);
+                let reserved =
+                    proportional_gas(gas, plan.symbols_per_lane, plan.decode_threshold as u16);
+                assert!(check_reservation(reserved, plan.total_bytes / plan.lanes).is_ok());
                 assert!(100 * after.bytes <= 103 * before.bytes);
                 let s = plan.symbols_per_lane;
                 assert!(plan.lanes * s <= MDS_SYMBOLS);

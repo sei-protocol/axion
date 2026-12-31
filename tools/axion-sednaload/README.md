@@ -32,7 +32,7 @@ args=(--lanes-file lanes.json --auth mldsa65 --seed 1,2,3,4,5,6,7,8,9,10,11,12,1
 | `--value` | 1 | Wei sent per transaction in both modes. Use `--value 0 --payload-bytes 0` for zero-value transfers without calldata. Each sender still pays gas. |
 | `--microbatch-size` | 8 | Group 1 to 32 independently signed transactions under one coded commitment. A singleton uses the original raw payload. |
 | `--adaptive-batching` | disabled | In paced Sedna runs, collect ready signatures and prefer complete groups when more signed transactions can become ready. |
-| `--extra-wire-percent` | 3 | Allow 0 to 6% more bytes than the trimmed seed to reduce reconstruction work. The planner selects the threshold and number of contacted lanes for the eligible committee. Only flexible rateless Sedna plans use this allowance. The loader rejects an explicit value with plain mode, MDS, a fixed symbol grid or a nonzero `--bounty`. |
+| `--extra-wire-percent` | 3 | Allow 0 to 16% more bytes than the trimmed seed to reduce reconstruction work. The planner selects the threshold and number of contacted lanes for the eligible committee. Only flexible rateless Sedna plans use this allowance. The loader rejects an explicit value with plain mode, MDS, a fixed symbol grid or a nonzero `--bounty`. |
 | `--shard-batch-size` | 32 | Send up to 64 coded payloads to each validator per call. A value of 1 selects `sedna_sendBundle`. Larger values use `sedna_sendBundles` with 1 MiB maximum decoded bytes per request. |
 | `--sedna-in-flight` | 4 | Maximum concurrent sets of per-validator requests. |
 | `--expiry-spread` | 1 | Rotate successive Sedna payloads across this many expiry heights, starting at `--expiry-window` (default 32) roads after the observed head. The last offset must be at most 1,000. |
@@ -74,14 +74,20 @@ Set `SEDNA_GROUP=1 SEDNA_TXS=1200 SEDNA_EXPIRIES=4` to check single transfers at
 
 For a network run use `--mode sedna --round-proofs --auth mldsa65 --value 0 --payload-bytes 0 --gas-limit 160000 --microbatch-size 32 --adaptive-batching --block-receipts`. Use the same transaction flags and accounts for the plain control. At 30,000 TPS and 500 ms receipt latency the loaders collectively need at least 15,000 funded senders. Use disjoint accounts across loaders and compare the combined attempted, submitted and executed rates. A client must have the signed members available together before coding. Validators do not combine independent wallet submissions.
 
-For a 40-lane committee with 13 possible omissions, 4,512 transfers form 141 complete groups. For 3,383-byte signed inputs with round proofs and all selected lanes delivering in one cut, the planner gives the following costs. Wire sizes exclude transport framing.
+For a 40-lane committee with 13 possible omissions, 4,512 transfers form 141 complete groups. Each group contains 32 signed inputs of 3,383 bytes and 390 bytes of framing. The table assumes 160,000 gas per transfer, round proofs and all selected lanes delivering in one cut. The planner measures the wire allowance against the trimmed plan before adding round proofs. The byte totals include these proofs and exclude transport framing.
 
 | `--extra-wire-percent` | Lanes required / contacted | Bundle bytes per cut | Proposal gas per cut | Groups fitting the reconstruction budget |
 | --- | --- | ---: | ---: | ---: |
 | 3 (default) | 19 / 32 | 27,667,584 | 1,215,866,688 | 143 |
 | 6 | 18 / 31 | 28,192,950 | 1,243,309,095 | 151 |
+| 7 | 17 / 30 | 28,785,150 | 1,273,978,710 | 160 |
+| 9 | 16 / 29 | 29,461,245 | 1,308,480,000 | 171 |
+| 12 | 15 / 28 | 30,233,784 | 1,347,586,632 | 182 |
+| 16 | 14 / 27 | 31,122,225 | 1,392,277,005 | 195 |
 
-Allow room above the proposal gas in `epoch.max_gas` and above 721,920,000 in `block_gas_limit` for full execution reservations. Both examples assume only this workload. Extra groups, repairs and other traffic consume capacity too. The reconstruction budget limits admission to a solve and does not guarantee execution within 150 ms. In either replay use `SEDNA_EXTRA_WIRE_PERCENT=6` to test the second row.
+Lower thresholds reduce reconstruction work and raise aggregate proposal gas. The sender no longer caps the percentage increase in proposal gas. For these 141 groups, allow room above the proposal gas in `epoch.max_gas` and above 721,920,000 in `block_gas_limit` for full execution reservations. Check the per-lane `epoch.max_gas_wanted` too. At 16% each selected lane reserves 365,715 gas per group. A lane selected by all 141 groups would need 51,565,815 gas to fit them in one lane block, above the 50,000,000 default.
+
+Extra groups, repairs and other traffic consume capacity too. The last column accounts only for the reconstruction budget. It does not guarantee execution within 150 ms. Set `SEDNA_EXTRA_WIRE_PERCENT=16` in either replay to test the last row.
 
 ### Matched execution replay
 

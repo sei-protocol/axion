@@ -116,24 +116,38 @@ impl Pending {
 }
 
 fn row_delta(changes: &[RowChange]) -> LtHash {
-    let add = |mut delta: LtHash, (key, old, new): &RowChange| {
+    let apply = |delta: &mut LtHash, (key, old, new): &RowChange| {
         let old = old.as_ref().map(|(_, value)| value.as_slice());
         let new = new.as_ref().map(|(_, value)| value.as_slice());
         if old != new {
             delta.update(key, old, new);
         }
-        delta
     };
     if changes.len() < PARALLEL_WRITES {
-        changes.iter().fold(LtHash::new(), add)
+        let mut delta = LtHash::new();
+        for change in changes {
+            apply(&mut delta, change);
+        }
+        delta
     } else {
-        changes
+        // Box the 2 KiB LtHash accumulator so rayon's recursive join frames
+        // do not overflow the 2 MiB worker stack in unoptimized builds.
+        *changes
             .par_iter()
-            .fold(LtHash::new, add)
-            .reduce(LtHash::new, |mut left, right| {
-                left.merge(&right);
-                left
-            })
+            .fold(
+                || Box::new(LtHash::new()),
+                |mut delta, change| {
+                    apply(&mut delta, change);
+                    delta
+                },
+            )
+            .reduce(
+                || Box::new(LtHash::new()),
+                |mut left, right| {
+                    left.merge(&right);
+                    left
+                },
+            )
     }
 }
 

@@ -322,8 +322,7 @@ impl BlockStm {
         // authorization lists, different callees and native destinations.
         if prefix.changes.contains_key(&axion_evm_tx::PQ_REGISTRY)
             || !txs.iter().all(|tx| {
-                tx.input() == first.input()
-                    && tx.value().is_zero()
+                tx.value().is_zero()
                     && tx.sender != target
                     && Address::from(tx.sender) != env.coinbase
                     && seen.insert(tx.sender)
@@ -370,8 +369,8 @@ impl BlockStm {
                 .fetch_add(discarded as u64, Relaxed);
             return Ok(None);
         };
-        // Both opening calls changed destination storage. The destination
-        // account is already present and no suffix call changed its fields.
+        // Both opening calls touched the destination. Its account is
+        // already present and no suffix call changed its fields.
         let Some(destination) = prefix.changes.get_mut(&target) else {
             return Ok(None);
         };

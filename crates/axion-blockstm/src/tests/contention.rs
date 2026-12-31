@@ -183,6 +183,53 @@ fn short_queues_still_validate_aliases_between_distinct_arguments() {
 }
 
 #[test]
+fn distinct_arguments_require_a_storage_certificate() {
+    // Increment slot k, read k without changing it, increment k mod 16,
+    // or write k from the value at k xor 32. The latter two alias across
+    // queues despite disjoint writes in the opening pair.
+    for (code, independent) in [
+        (&hex!("6004358054600101905500")[..], true),
+        (&hex!("600435545000")[..], true),
+        // k < 2 reads slot k. The suffix increments k XOR 2, so the
+        // first two suffix writes must supersede both cached reads.
+        (
+            &hex!("6004358060021160155760021880546001019055005b545000")[..],
+            true,
+        ),
+        (&hex!("600435600f168054600101905500")[..], false),
+        (&hex!("6004358060201854600101905500")[..], false),
+    ] {
+        let (stm, env, txs, state) = counters(code, CALLS);
+        let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+        let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+        else {
+            panic!("expected a private trial");
+        };
+        assert_eq!(prefix.outcomes.len(), 2);
+        let trial = stm
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix)
+            .unwrap();
+        assert_eq!(trial.is_some(), independent);
+        compare_calls(&stm, &env, &txs, &state);
+    }
+}
+
+#[test]
+fn distinct_arguments_can_still_share_a_counter_or_run_out_of_gas() {
+    let shared = compare(&hex!("5f546001015f5500"), CALLS, FULL_GAS);
+    assert_eq!(
+        shared.changes[&TARGET].storage[&U256::ZERO],
+        U256::from(CALLS)
+    );
+    let limited = compare(&hex!("6004358054600101905500"), CALLS, 2_500_000);
+    let accepted = limited.changes[&TARGET].storage.len();
+    assert!((4..CALLS).contains(&accepted));
+    assert!(limited.outcomes[accepted..]
+        .iter()
+        .all(|o| matches!(o, Outcome::Rejected(Refusal::GasLimitReached))));
+}
+
+#[test]
 fn identical_calls_can_increment_shared_or_sender_specific_counters() {
     let shared = compare(&hex!("5f546001015f5500"), 1, FULL_GAS);
     assert_eq!(

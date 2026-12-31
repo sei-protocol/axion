@@ -18,6 +18,7 @@ pub(super) struct Calls {
     target: Address,
     long: Vec<Vec<usize>>,
     short: Vec<Vec<usize>>,
+    distinct_keys: bool,
 }
 
 impl Calls {
@@ -43,12 +44,14 @@ impl Calls {
         {
             return None;
         }
+        let whole = |distinct_keys| Self {
+            target: target.into(),
+            long: vec![(0..txs.len()).collect()],
+            short: Vec::new(),
+            distinct_keys,
+        };
         if txs.iter().all(|tx| key(tx) == key(first)) {
-            return Some(Self {
-                target: target.into(),
-                long: vec![(0..txs.len()).collect()],
-                short: Vec::new(),
-            });
+            return Some(whole(false));
         }
         // A repeated key can first recur well beyond the opening calls.
         // Allocate a queue only on the second occurrence.
@@ -64,6 +67,18 @@ impl Calls {
                 })
                 .or_insert((i, Vec::new()));
         }
+        if by_input.len() == txs.len() {
+            // A single method called on distinct objects, e.g. token
+            // recipients. Probe the actual writes before choosing a schedule.
+            // Unique arguments alone say nothing about storage aliases.
+            let input = first.input();
+            return (input.len() >= 36
+                && first.value().is_zero()
+                && txs
+                    .iter()
+                    .all(|tx| tx.input().len() == input.len() && tx.input()[..4] == input[..4]))
+            .then(|| whole(true));
+        }
         // A short queue fits within one worker's share by transaction
         // count. Skip serial sampling on it. A pair or triple would
         // have at most one unclaimed job after sampling anyway.
@@ -72,15 +87,13 @@ impl Calls {
             .into_values()
             .filter_map(|(_, g)| (!g.is_empty()).then_some(g))
             .partition(|g| g.len() <= share);
-        if short.is_empty() && groups.is_empty() {
-            return None;
-        }
         groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.len()), g[0]));
         groups.truncate(MAX_SAMPLED_GROUPS);
         Some(Self {
             target: target.into(),
             long: groups,
             short,
+            distinct_keys: false,
         })
     }
 
@@ -131,9 +144,19 @@ impl Calls {
             }
             if !shared.is_empty() {
                 PrefixAction::Continue
+            } else if self.distinct_keys && index < 2 && !account.storage.is_empty() {
+                // A zero-value token transfer can read both balances without
+                // changing either. Keep the two calls and certify the suffix
+                // even when one or both write sets are empty.
+                if index == 0 {
+                    PrefixAction::Continue
+                } else {
+                    PrefixAction::StopAfter
+                }
             } else if group.len() == txs.len()
                 && index == 1
                 && account.changed_storage_slots().next().is_some()
+                && txs.iter().all(|tx| tx.input() == txs[0].input())
             {
                 // Two disjoint nonempty write sets suggest private storage.
                 // Keep both calls while the suffix is checked.

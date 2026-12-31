@@ -1082,6 +1082,67 @@ fn a_block_drops_what_does_not_decode_and_executes_the_rest() {
 }
 
 #[test]
+fn nonce_gaps_keep_original_positions_after_decode_and_ordering() {
+    let transfer = |nonce, gas_price| {
+        sign(TxLegacy {
+            chain_id: Some(CHAIN.chain_id),
+            nonce,
+            gas_price,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            ..Default::default()
+        })
+    };
+    let (first, sender) = transfer(1, 10);
+    let future = transfer(4, 10).0;
+    let input = block(vec![
+        vec![0xc0],
+        future.clone(),
+        transfer(1, 9).0, // lost nonce conflict
+        first,
+        transfer(0, 10).0, // stale
+        transfer(2, 6).0,  // below base fee
+        future,            // duplicate
+        transfer(3, 10).0,
+    ]);
+    let state = FlatState::with_account(0, sender, U256::from(1_000_000), 1, vec![], []).unwrap();
+    let decode = || decode_block(&input.txs, &CHAIN);
+    let expected = plan_cut(
+        &Sequential,
+        &NoNatives,
+        state.view(),
+        &|_| None,
+        &input.context,
+        decode(),
+        &CHAIN,
+    )
+    .unwrap();
+    let (plan, removed, gaps) = plan_cut_with_gaps(
+        &Sequential,
+        &NoNatives,
+        state.view(),
+        &|_| None,
+        &input.context,
+        decode(),
+        &CHAIN,
+    )
+    .unwrap();
+    assert_eq!(plan.txs, [3]);
+    assert_eq!(removed, [1, 1, 1, 1, 2]);
+    assert_eq!((plan, removed), expected);
+    assert_eq!(
+        gaps,
+        [(1, 4), (7, 3)].map(|(index, nonce)| NonceGap {
+            index,
+            sender,
+            nonce,
+            hash: keccak256(&input.txs[index]).0,
+            gas_limit: 21_000,
+        })
+    );
+}
+
+#[test]
 fn a_fee_above_128_bits_wins_its_nonce_and_never_runs() {
     // Nonces 0 and 1 at a fee cap of 10, and nonce 0 at a fee cap of 2^128,
     // each with a tip cap of 1. At a base fee of 10 only the last pays a tip.

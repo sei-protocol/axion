@@ -2,7 +2,9 @@
 
 This describes the feature-gated implementation of [Sedna](https://arxiv.org/abs/2512.17045v2). An absent `sedna_height` keeps it off. Build with `--features sedna` when `sedna_height` is set. If the SIP-5 registry is active, every validator also needs `pq`, so build with `--features pq,sedna`.
 
-V5 removes deposit funding, adds batched shard admission and lets one coded payload carry multiple signed transactions. Use a fresh V5 test chain with the same build on all validators. The signed bundle layout and symbol codec are unchanged. The activation marker changes genesis and local store fingerprints only on networks with a configured Sedna activation height. Earlier experimental checkpoints are incompatible. The activation fixtures under `crates/axion-conformance/tests/sedna/` cover the version boundary.
+V7 rotates gas priority between ordinary transactions, ready payloads and nonce retries. Use a fresh V7 test chain with the same build on all validators. The signed bundle layout and symbol codec are unchanged. The activation marker changes genesis and local store fingerprints only on networks with a configured Sedna activation height. Earlier experimental checkpoints are incompatible. The activation fixtures under `crates/axion-conformance/tests/sedna/` cover the version boundary.
+
+The intended privacy benefit is probabilistic. Whether a validator sees enough symbols to reconstruct early depends on which full lane blocks it receives and when. The f+1 availability threshold is a minimum voting weight. It places no upper bound on how many validators receive a block. Axion subscribes to connected peers’ lanes, so broad connectivity can greatly reduce this benefit.
 
 ## Execution fees and spam exposure
 
@@ -53,7 +55,7 @@ Send each bundle to its addressed validator with `sedna_sendBundle` or group sev
 
 Both RPCs check the lane, expiry and gas limits. The validator verifies an Ed25519 signature on the ID binding the signed pre-header and hidden payload commitment, and another on the ID, full 32-byte lane key, symbol indices and symbol bytes. Strict verification rejects weak sender keys. These checks authenticate the bundle sender. They cannot establish spending authority or the consistency of all coded rows. Reconstruction checks the commitment before the inner transactions reach authorization.
 
-The live decoder can prepare lane mapping, deduplication and wire checks while the previous road applies. On shard-only roads the decoder needs no parent balance or nonce reads. Each distinct pair of lane and wire bytes needs verification once per road. Identical sender keys, transaction IDs and header signatures share a header check. Distinct lane bundles still need their own signature checks. A validator can reuse its last 1,024 successful local admission checks on an exact match of verifying key, signed ID, signed lane digest and both signatures. Lane, expiry, reservation and ID binding checks still apply. Replay with an empty cache produces identical payloads and checkpoint rows.
+The live decoder can prepare lane mapping, deduplication and wire checks while the previous road applies. On shard-only roads, only retry-first reconstruction waits for the applied parent. It reads the retry index and the current nonce of each waiting sender so it can reserve gas before decoding fresh payloads. Each distinct pair of lane and wire bytes needs verification once per road. Identical sender keys, transaction IDs and header signatures share a header check. Distinct lane bundles still need their own signature checks. A validator can reuse its last 1,024 successful local admission checks on an exact match of verifying key, signed ID, signed lane digest and both signatures. Lane, expiry, reservation and ID binding checks still apply. Replay with an empty cache produces identical payloads and checkpoint rows.
 
 ## Gas reservation and execution order
 
@@ -61,9 +63,29 @@ RPC admission caps the signed outer `gas_limit` at the road gas limit. For a bun
 
 When both queues have work, the producer alternates priority and initially limits Sedna to a quarter of the lane's gas, bytes and slots. This first plan still decides when to seal. At sealing, if the entire ordinary queue fits, the producer packs additional bundles in FIFO order until the next bundle would exceed a lane limit. A waiting ordinary batch prevents this extra fill.
 
-Before reconstruction, reserve gas for ordinary transactions using SIP-6 ordering against the applied parent. Exclude transactions above the block gas limit. Classical networks count types `0x00`, `0x01`, `0x02` and `0x04`. Axion PQ counts `0x70`, `0x71`, `0x72`, `0x74` and `0x76` before SIP-5 authorization. An ordinary transaction that fails authorization later can therefore defer a ready payload. The Chapter 07 `road_gas_reservation` vectors cover both modes.
+V7 uses the absolute road height to decide who gets first claim on gas. Each class can use capacity left by earlier classes. A whole road can fit a single large microbatch or retry.
+
+| Height modulo 8 | First | Second | Last |
+| --- | --- | --- | --- |
+| 1, 2, 3, 5, 6, 7 | Ordinary | Ready payloads | Eligible retries |
+| 4 | Ready payloads | Eligible retries | Ordinary |
+| 0 | Eligible retries | Ready payloads | Ordinary |
+
+The rotation gives each Sedna class first claim once every eight roads under continuous contention. It guarantees an opportunity for the class. Individual transactions remain subject to backlog, expiry, authorization limits, competing nonces and available gas. A short expiry can end before the next turn.
+
+On ordinary-first roads, reserve gas for ordinary transactions using SIP-6 ordering against the applied parent. Exclude transactions above the block gas limit. Classical networks count types `0x00`, `0x01`, `0x02` and `0x04`. Axion PQ counts `0x70`, `0x71`, `0x72`, `0x74` and `0x76` before SIP-5 authorization. An ordinary transaction that fails authorization later can therefore defer a ready payload. The Chapter 07 `road_gas_reservation` vectors cover both modes.
 
 Reject a whole frame if any reservation exceeds the network transaction limit. Append the remaining reconstructed transactions after the ordinary cut, in payload ID order and then member wire order. Drop individual transactions that are malformed or exceed their own reservation. Axion PQ also drops classical reconstructed transactions. Preserve original positions when filtering. Apply SIP-5 authorization and batch rules alongside ordinary transactions before SIP-6 resolves competing nonces and orders execution. A failed authorization rejects the transaction and leaves the road valid.
+
+On a Sedna-first road, retain SIP-6 order if the winners fit. Otherwise walk backwards through the winners, moving lower-ranked ordinary transactions to the end until the rest fit. Protect selected Sedna hashes and all their nonce predecessors, including a matching ordinary copy. If these prefixes alone exceed the limit, serve the independently executable Sedna prefixes first, then the prefixes requiring ordinary predecessors, then the overflow. Preserve SIP-6 order within each group. The engine still tries the overflow against actual gas remaining, so a transfer that reserves 42,000 gas and uses 21,000 leaves the other 21,000 available on that road. The road gas limit and execution charges are unchanged.
+
+### When the predecessor arrives late
+
+An ordinary transaction held by a validator becomes eligible when the applied sender nonce advances through either submission path. On receipt handoff the validator rechecks held successors against the new nonce and balance. This part is local to the validator.
+
+After reconstruction, SIP-6 can identify a gap even for a correctly signed transaction. V7 retains the exact signed bytes of each such independent member in committed state, in fresh payload and member order. On a protected turn, a fresh member can also wait if a necessary ordinary predecessor uses up the gas it needs to run. A matching ordinary copy in the same cut does not suppress retention. A Sedna microbatch can leave just one member waiting. Members covered by a single SIP-5 batch signature cannot be retried individually.
+
+The queue holds at most 1,024 transactions and 8 MiB of signed bytes, with at most 64 per sender and at most 64 nonces ahead of the parent. Excess entries are skipped. A transaction hash occupies at most one slot. Stale entries are removed. On each subsequent road, consider entries at the parent nonce in insertion order, including on empty roads. Reserve their individual gas limits according to the rotation above. If there is insufficient room, the transaction can wait through its signed expiry road. Each selected retry gets one attempt under the current authorization, fee, ordering and execution rules. Retries follow newly reconstructed bytes in the cut. The original ID stays closed, so no new symbols or PIVOT-K shares are needed.
 
 ## Ordering and deviations from the paper
 
@@ -89,7 +111,9 @@ Keys below are logical keys under the `sedna/` store. Slashes shown between fiel
 
 | Key components | Value |
 | --- | --- |
-| `activation` | ASCII `sedna-height-v5` followed by the first active road, u64. Genesis and local store fingerprints use the same marker. Restore rejects height-only, v2, v3 and v4 markers. |
+| `activation` | ASCII `sedna-height-v7` followed by the first active road, u64. Genesis and local store fingerprints use the same marker. Restore rejects height-only, v2, v3, v4, v5 and v6 markers. |
+| `gaps` | Concatenated 80-byte records in insertion order. Each record holds sender (20 bytes), nonce u64, expiry u64, gas reservation u64, byte length u32 and transaction hash (32 bytes). Absent when empty. |
+| `gap/` + transaction hash | Exact signed bytes of one waiting member. |
 | `index/` + expiry u64 + page u64 | Up to 16 concatenated 32-byte IDs in insertion order. Pages start at zero. |
 | `tx/` + ID | Tag 0 alone for closed. Tag 1 for pending or tag 2 for deferred, followed for tag 2 only by ready road u64, lane turn u32 and position u32. Both live tags then carry the 81-byte pre-header (ending in the u64 bounty), 32-byte commitment and u16 slot count. |
 | `sym/` + ID + slot u16 | Symbol index u32, 32-byte contributing lane key, then the symbol bytes. Slots start at zero in arrival order. |

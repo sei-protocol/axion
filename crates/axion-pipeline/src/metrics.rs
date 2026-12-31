@@ -2217,6 +2217,7 @@ mod tests {
             decoded: vec![axion_sedna::DecodedPayload {
                 tx_id: [0; 32],
                 height: 1,
+                expiry: 5,
                 payload: vec![1],
                 gas_limit: 21_000,
                 pivotal_shares: vec![],

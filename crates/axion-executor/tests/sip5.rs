@@ -1405,7 +1405,7 @@ fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
     plan_cut_counted(chain, raw).0
 }
 
-fn plan_cut_counted(chain: &Chain, raw: &[Vec<u8>]) -> (Planned, axion_ordering::Removed) {
+fn cut_context(chain: &Chain) -> (ChainSpec, BlockContext) {
     let spec = ChainSpec {
         chain_id: CHAIN_ID,
         forks: axion_executor::ForkSchedule::AMSTERDAM_AT_GENESIS,
@@ -1424,6 +1424,11 @@ fn plan_cut_counted(chain: &Chain, raw: &[Vec<u8>]) -> (Planned, axion_ordering:
         epoch: None,
         closing_epoch: None,
     };
+    (spec, context)
+}
+
+fn plan_cut_counted(chain: &Chain, raw: &[Vec<u8>]) -> (Planned, axion_ordering::Removed) {
+    let (spec, context) = cut_context(chain);
     let decoded = axion_executor::decode_block(raw, &spec);
     axion_executor::plan_cut(
         &Sequential,
@@ -1435,6 +1440,50 @@ fn plan_cut_counted(chain: &Chain, raw: &[Vec<u8>]) -> (Planned, axion_ordering:
         &spec,
     )
     .unwrap()
+}
+
+#[test]
+fn ranked_nonce_gaps_exclude_denied_and_whole_batch_members() {
+    let mut chain = Chain::new();
+    let me = address(&classical(1));
+    let other = address(&classical(2));
+    let key = pq(ML_DSA_65, 1);
+    chain.bind_genesis(me, &key, 1);
+    let mut raw = vec![
+        pq_transfer(me, &pq(ML_DSA_65, 2), None, 2, other), // wrong key, leaves a gap
+        pq_transfer(me, &key, None, 6, other),
+        pq_transfer(me, &key, None, 1, other),
+        pq_transfer(me, &key, None, 3, other),
+    ];
+    raw.push(raw[1].clone());
+    raw.extend(pq_batch(me, &key, 4, 2, other).iter().map(PqAuthTx::encode));
+    let (spec, context) = cut_context(&chain);
+    let mut prepared = axion_executor::PreparedCut::from(axion_executor::decode_block(&raw, &spec));
+    prepared.rank(U256::from(7));
+    let (plan, removed, gaps) = axion_executor::plan_cut_with_gaps(
+        &Sequential,
+        &NoNatives,
+        chain.state.view(),
+        &|_| None,
+        &context,
+        prepared,
+        &spec,
+    )
+    .unwrap();
+    assert_eq!(plan.txs, [2]);
+    assert_eq!(plan.rejected.len(), 1);
+    assert_eq!(removed, [0, 1, 0, 0, 4]);
+    assert_eq!((plan, removed), plan_cut_counted(&chain, &raw));
+    assert_eq!(
+        gaps,
+        [(1, 6), (3, 3)].map(|(index, nonce)| axion_executor::NonceGap {
+            index,
+            sender: me.into_array(),
+            nonce,
+            hash: keccak256(&raw[index]).0,
+            gas_limit: 200_000 + surcharge(key.alg()),
+        })
+    );
 }
 
 #[test]

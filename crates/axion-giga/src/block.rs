@@ -32,8 +32,12 @@ use crate::cursor::{
 };
 use crate::epochs::{ConsensusParams, EpochError, EpochParams, Registry, EPOCH_KEY, EPOCH_STORE};
 
+mod road_gas;
+pub use road_gas::RoadGas;
 #[cfg(feature = "sedna")]
 mod sedna;
+#[cfg(feature = "sedna")]
+pub use sedna::{gas_after_retries, GasTurn};
 
 /// The balance an account with no state reads as on giga-testnet-0, which
 /// started without `evm_alloc`.
@@ -46,9 +50,9 @@ pub const SEDNA_STORE: &str = "sedna";
 pub const SEDNA_ACTIVATION: &[u8] = b"activation";
 
 /// Bind genesis, local stores and imported snapshots to the same rules.
-/// V5 expands coded microbatches and charges only ordinary execution fees.
+/// V7 requires a fresh chain. Earlier activation rows are incompatible.
 pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
-    [b"sedna-height-v5".as_slice(), &height.to_be_bytes()].concat()
+    [b"sedna-height-v7".as_slice(), &height.to_be_bytes()].concat()
 }
 
 /// What a network fixes for every block.
@@ -322,27 +326,31 @@ impl Decoded {
     /// Append reconstructed transactions in wire order, including each member
     /// of a microbatch. Check their individual reservations after EVM decoding
     /// so sender recovery runs once and receipt positions stay aligned.
+    /// Pass the decoder's remaining gas after all solve attempts, including
+    /// failed ones. Only a road without solves may omit this budget.
+    /// Each reconstructed member keeps its own reservation and the inclusive
+    /// expiry of the envelope that supplied it. Positions include dropped inputs.
     #[cfg(feature = "sedna")]
-    pub fn with_sedna(
+    pub fn with_sedna_members(
         mut self,
         network: &Network,
         known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
         changes: Vec<Write>,
-        payloads: impl Iterator<Item = (Vec<u8>, u64)>,
+        payloads: impl Iterator<Item = (Vec<u8>, u64, u64)>,
+        remaining_gas: Option<u64>,
     ) -> Self {
         let first = self.block.txs.len();
-        self.sedna = Some(sedna::Road {
-            changes,
-            #[cfg(feature = "pq")]
-            first_tx: first,
-        });
         let count = payloads.size_hint().0;
         self.block.txs.reserve(count);
-        let mut limits = Vec::with_capacity(count);
-        for (raw, limit) in payloads {
+        let mut members = Vec::with_capacity(count);
+        for (raw, limit, expiry) in payloads {
             self.block.txs.push(raw);
-            limits.push(limit);
+            members.push((limit, expiry));
         }
+        let road = self
+            .sedna
+            .insert(sedna::Road::new(changes, first, members, remaining_gas));
+        let limits = &road.members;
         if limits.is_empty() {
             return self;
         }
@@ -353,8 +361,8 @@ impl Decoded {
             && suffix
                 .txs
                 .iter()
-                .zip(&limits)
-                .all(|(tx, &limit)| tx.gas_limit() <= limit)
+                .zip(limits)
+                .all(|(tx, &(limit, _))| tx.gas_limit() <= limit)
         {
             if self.txs.txs.is_empty() {
                 self.txs.txs = suffix.txs;
@@ -365,7 +373,7 @@ impl Decoded {
         }
         let mut dropped = suffix.dropped.into_iter().peekable();
         let mut txs = suffix.txs.into_iter();
-        for (offset, limit) in limits.into_iter().enumerate() {
+        for (offset, &(limit, _)) in limits.iter().enumerate() {
             let index = first + offset;
             if let Some(mut bad) = dropped.next_if(|d| d.index == offset) {
                 bad.index = index;
@@ -413,10 +421,10 @@ impl Decoded {
         &self.block
     }
 
-    /// Takes the raw transaction bytes from the block without cloning them.
-    /// Execution uses the already-decoded transactions and never reads them.
-    pub fn take_txs(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.block.txs)
+    /// Consume the decoded road for inspection. Planning needs intact input
+    /// positions and signed bytes for any member waiting for its nonce.
+    pub fn into_txs(self) -> Vec<Vec<u8>> {
+        self.block.txs
     }
 
     /// The decoded transactions, without those the block drops.
@@ -457,6 +465,7 @@ pub fn decode_with(
 /// A block executed on a state without changing it, and the rows it changes.
 #[derive(Debug)]
 pub struct Plan {
+    raw: Vec<Vec<u8>>,
     height: u64,
     hash: Hash,
     planned: Planned,
@@ -468,6 +477,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// All original input positions followed by any due Sedna retries.
+    /// The receipt indices refer to this exact sequence.
+    pub fn take_txs(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.raw)
+    }
+
     /// The rows the plan changes.
     pub fn pending(&self) -> &Pending {
         &self.pending
@@ -517,7 +532,7 @@ pub fn plan(
 /// No begin-block effects can run until participation is bound to the seal.
 struct Prepared<'a> {
     state: View<'a>,
-    block: &'a Block,
+    block: &'a mut Block,
     txs: axion_executor::PreparedCut,
     epoch_registry: Option<Registry>,
     scheduled: Vec<U256>,
@@ -539,7 +554,7 @@ fn prepare_on<'a>(
     parent_base_fees: Option<&[U256]>,
     decoded: &'a mut Decoded,
 ) -> Result<Prepared<'a>, ExecuteError> {
-    let block = &decoded.block;
+    let block = &mut decoded.block;
     #[cfg(feature = "sedna")]
     let sedna = decoded.sedna.take();
     #[cfg(feature = "sedna")]
@@ -551,12 +566,17 @@ fn prepare_on<'a>(
             "road decoder does not match Sedna activation".into(),
         ));
     }
+    let scheduled = match parent_base_fees {
+        Some(fees) => fees.to_vec(),
+        None => scheduled_base_fees(state)?,
+    };
     #[cfg(feature = "sedna")]
     let sedna = {
         let mut road = sedna.unwrap_or_default();
         if resolved {
             #[cfg(not(feature = "pq"))]
             axion_executor::require_classical_state(state).map_err(ExecuteError::Invalid)?;
+            road.release(state, network, block, &mut decoded.txs, scheduled[1])?;
             if network.sedna_height == Some(block.height) {
                 road.changes.push(Write {
                     key: SEDNA_ACTIVATION.to_vec(),
@@ -586,10 +606,6 @@ fn prepare_on<'a>(
         d.validate_epoch_length(length)
             .map_err(|e| ExecuteError::Invalid(BlockError::Internal(e)))?;
     }
-    let scheduled = match parent_base_fees {
-        Some(fees) => fees.to_vec(),
-        None => scheduled_base_fees(state)?,
-    };
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let context = block_context(
         network,
@@ -658,7 +674,7 @@ fn finish_plan(
         #[cfg(feature = "zero-downtime-upgrades")]
             versions: (active_protocol_version, next_protocol_version),
         #[cfg(feature = "sedna")]
-        sedna,
+        mut sedna,
         #[cfg(all(feature = "pq", feature = "sedna"))]
         resolved,
         activities: (production, checked),
@@ -714,7 +730,7 @@ fn finish_plan(
     // On Axion PQ, Sedna payloads are hidden until post-finality reconstruction,
     // so malformed, over-gas, or classical reconstructed payloads are dropped
     // without invalidating the road block.
-    #[cfg(all(feature = "pq", feature = "sedna"))]
+    #[cfg(feature = "sedna")]
     let mut txs = txs;
     #[cfg(all(feature = "pq", feature = "sedna"))]
     let sedna_remap = if resolved
@@ -726,24 +742,49 @@ fn finish_plan(
     } else {
         None
     };
+    // A solve reservation alone would still let a higher-tip ordinary
+    // transaction exhaust the road before the protected winner can run.
+    #[cfg(feature = "sedna")]
+    if network.sedna_active(block.height) && GasTurn::at(block.height) != GasTurn::Ordinary {
+        txs.reserve_suffix_gas(sedna.first_tx, context.gas_limit);
+    }
     // The cut still contains nonce conflicts. Authorization must precede ordering.
     #[allow(unused_mut)]
-    let (mut planned, removed) = plan_cut(
-        engine,
-        natives,
-        state,
-        &move |_| absent.clone(),
-        &context,
-        txs,
-        &network.evm,
-    )
+    let (mut planned, removed, mut gaps) = {
+        let absent = move |_| absent.clone();
+        #[cfg(feature = "sedna")]
+        let track = !sedna.members.is_empty();
+        #[cfg(not(feature = "sedna"))]
+        let track = false;
+        if track {
+            axion_executor::plan_cut_with_gaps(
+                engine,
+                natives,
+                state,
+                &absent,
+                &context,
+                txs,
+                &network.evm,
+            )
+        } else {
+            plan_cut(engine, natives, state, &absent, &context, txs, &network.evm)
+                .map(|(plan, removed)| (plan, removed, Vec::new()))
+        }
+    }
     .map_err(ExecuteError::Invalid)?;
     #[cfg(all(feature = "pq", feature = "sedna"))]
     if let Some(remap) = sedna_remap {
         for position in &mut planned.txs {
             *position = remap[*position];
         }
+        for gap in &mut gaps {
+            gap.index = remap[gap.index];
+        }
     }
+    #[cfg(feature = "sedna")]
+    sedna.retain_gaps(state, block, gaps)?;
+    #[cfg(not(feature = "sedna"))]
+    drop(gaps);
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     // Stage writes for the next road to read while this one is being hashed.
     // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
@@ -790,6 +831,7 @@ fn finish_plan(
         })
         .map_err(|error| ExecuteError::Apply(error.into()))?;
     Ok(Plan {
+        raw: std::mem::take(&mut block.txs),
         height: block.height,
         hash: block.hash,
         planned,

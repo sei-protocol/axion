@@ -8,10 +8,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alloy_primitives::U256;
 use axion_executor::{Dropped, Rows};
+pub use axion_giga::block::RoadGas;
+#[cfg(feature = "sedna")]
+use axion_giga::block::{gas_after_retries, GasTurn};
 use axion_giga::block::{prevrandao, unix_nanos, Block, Decoded, Network};
-use axion_ordering::TxMeta;
 use axion_p2p::autobahn::{LaneId, LaneRange};
 use axion_p2p::follow::{Epochs, Follower, RoadBlock};
 use axion_p2p::rewards::{Evidence, MAX_LANE_BYTES, MAX_LANE_RECORDS};
@@ -623,10 +624,14 @@ fn attach_sedna(
         for tx in &mut outcome.decoded {
             match axion_sedna::decode_microbatch(&tx.payload, tx.gas_limit) {
                 Ok(None) if tx.gas_limit <= limit => {
-                    members.push((std::mem::take(&mut tx.payload), tx.gas_limit));
+                    members.push((std::mem::take(&mut tx.payload), tx.gas_limit, tx.expiry));
                 }
                 Ok(Some(items)) if items.iter().all(|(_, gas)| *gas <= limit) => {
-                    members.extend(items.into_iter().map(|(raw, gas)| (raw.to_vec(), gas)));
+                    members.extend(
+                        items
+                            .into_iter()
+                            .map(|(raw, gas)| (raw.to_vec(), gas, tx.expiry)),
+                    );
                 }
                 // A failed frame is already closed and cannot be reinterpreted
                 // as one transaction, or release a valid prefix.
@@ -640,95 +645,12 @@ fn attach_sedna(
     if live {
         METRICS.record_sedna(&outcome);
     }
-    plain.with_sedna(network, known, changes, members.into_iter())
-}
-
-/// Chapter 07 section 7.9.1 budgets the ordinary cut before SIP-5 authorization.
-/// This calculation only needs transaction metadata and applied parent nonces.
-pub struct RoadGas {
-    pub limit: u64,
-    pub base_fee: U256,
-    pub pq_active: bool,
-}
-
-impl RoadGas {
-    /// An excluded transaction cannot win a nonce conflict or fill a gap.
-    pub fn tip(&self, ty: u8, gas: u64, cap: U256, tip_cap: Option<U256>) -> Option<U256> {
-        let eligible = if self.pq_active {
-            matches!(ty, 0x70 | 0x71 | 0x72 | 0x74 | 0x76)
-        } else {
-            matches!(ty, 0 | 1 | 2 | 4)
-        };
-        if !eligible || gas > self.limit {
-            return None;
-        }
-        cap.checked_sub(self.base_fee)
-            .map(|room| room.min(tip_cap.unwrap_or(cap)))
-    }
-
-    /// Subtract only the gas limits kept by SIP-6, reading each sender once.
-    pub fn remaining(
-        &self,
-        metas: &[TxMeta],
-        gas_limit: impl Fn(usize) -> u64,
-        parent_nonce: impl Fn([u8; 20]) -> std::result::Result<u64, String>,
-    ) -> std::result::Result<u64, String> {
-        use std::collections::hash_map::Entry;
-
-        let mut nonces = std::collections::HashMap::new();
-        let cut = axion_ordering::order(metas, |i| {
-            let sender = metas[i].sender;
-            match nonces.entry(sender) {
-                Entry::Occupied(e) => Ok::<_, String>(*e.get()),
-                Entry::Vacant(e) => {
-                    let nonce = parent_nonce(sender)?;
-                    e.insert(nonce);
-                    Ok(nonce)
-                }
-            }
-        })?;
-        Ok(cut
-            .txs
-            .into_iter()
-            .fold(self.limit, |gas, i| gas.saturating_sub(gas_limit(i))))
-    }
-}
-
-/// The final cut runs again with reconstructed transactions in their real slots.
-#[cfg(feature = "sedna")]
-fn remaining_gas(
-    plain: &Decoded,
-    limit: u64,
-    base_fee: U256,
-    ledger: &impl SednaLedger,
-    pq_active: bool,
-) -> std::result::Result<u64, String> {
-    let txs = plain.txs();
-    if txs.is_empty() {
-        return Ok(limit);
-    }
-    let gas = RoadGas {
-        limit,
-        base_fee,
-        pq_active,
-    };
-    let metas: Vec<_> = txs
-        .iter()
-        .map(|tx| TxMeta {
-            hash: tx.hash,
-            sender: tx.sender,
-            nonce: tx.nonce(),
-            tip: gas.tip(tx.tx_type(), tx.gas_limit(), tx.fee_cap(), tx.tip_cap()),
-        })
-        .collect();
-    gas.remaining(
-        &metas,
-        |i| txs[i].gas_limit(),
-        |sender| {
-            ledger.read_parent(plain.block().height, |state| {
-                state.nonce(&sender).map_err(|e| e.to_string())
-            })
-        },
+    plain.with_sedna_members(
+        network,
+        known,
+        changes,
+        members.into_iter(),
+        outcome.remaining_gas,
     )
 }
 
@@ -789,8 +711,8 @@ fn split_sedna_block(
     (block, prepared, invalid)
 }
 
-/// Only the ordinary prefix needs parent nonces and the scheduled gas price.
-/// A pure shard road can reconstruct while its predecessor is applying.
+/// Payload-first roads need no parent reads. Retry-first solves must
+/// budget against the applied parent's nonce queue even on shard-only roads.
 #[cfg(feature = "sedna")]
 async fn sedna_parent_ready(
     applied: &mut tokio::sync::watch::Receiver<u64>,
@@ -799,7 +721,12 @@ async fn sedna_parent_ready(
     plain: usize,
     deferred: bool,
 ) -> bool {
-    if plain == 0 || (!has_bundles && !deferred) {
+    let needs_parent = match GasTurn::at(height) {
+        GasTurn::Ordinary => plain != 0,
+        GasTurn::Payloads => false,
+        GasTurn::Retries => true,
+    };
+    if !needs_parent || (!has_bundles && !deferred) {
         return true;
     }
     let started = Instant::now();
@@ -827,20 +754,34 @@ fn finish_sedna_road(
         };
         return Ok((plain, outcome));
     }
-    let (base_fee, pq_active) = if plain.txs().is_empty() {
-        (U256::ZERO, false)
-    } else {
-        ledger.read_parent(height, |state| {
-            let schedule = axion_giga::block::scheduled_base_fees(state.view())
-                .map_err(|e| format!("Sedna base fee read failed: {e:?}"))?;
-            let pq_active = network
-                .pq_active(state.view(), height)
-                .map_err(|e| format!("Sedna registry read failed: {e:?}"))?;
-            Ok((schedule[1], pq_active))
-        })?
+    let budget = match GasTurn::at(height) {
+        GasTurn::Payloads => network.gas_limit,
+        GasTurn::Retries => ledger.read_parent(height, |state| {
+            gas_after_retries(state.view(), height, network.gas_limit)
+                .map_err(|e| format!("Sedna retry gas reservation failed: {e:?}"))
+        })?,
+        GasTurn::Ordinary if plain.txs().is_empty() => network.gas_limit,
+        GasTurn::Ordinary => {
+            let gas = ledger.read_parent(height, |state| {
+                let schedule = axion_giga::block::scheduled_base_fees(state.view())
+                    .map_err(|e| format!("Sedna base fee read failed: {e:?}"))?;
+                let pq_active = network
+                    .pq_active(state.view(), height)
+                    .map_err(|e| format!("Sedna registry read failed: {e:?}"))?;
+                Ok(RoadGas {
+                    limit: network.gas_limit,
+                    base_fee: schedule[1],
+                    pq_active,
+                })
+            })?;
+            gas.after_plain(plain.txs(), |sender| {
+                ledger.read_parent(height, |state| {
+                    state.nonce(&sender).map_err(|e| e.to_string())
+                })
+            })?
+        }
     };
-    let after_plain = remaining_gas(&plain, network.gas_limit, base_fee, ledger, pq_active)?;
-    let mut outcome = acc.ingest_prepared_road(bundles, after_plain);
+    let mut outcome = acc.ingest_prepared_road(bundles, budget);
     outcome.dropped_invalid += invalid;
     if !outcome.decoded.is_empty() {
         lanes.push((LaneId::default(), outcome.decoded.len()));
@@ -866,8 +807,8 @@ fn finish_sedna_decode(
     ))
 }
 
-/// Decode the plain prefix once and use its gas limits to budget every
-/// reconstruction. Keep the resulting suffix separate until its signed
+/// Decode the plain prefix once and budget reconstruction for this
+/// road's turn. Keep the resulting suffix separate until its signed
 /// limits can be checked against the recovered EVM transactions.
 #[cfg(feature = "sedna")]
 pub fn resolve_sedna_road(
@@ -930,4 +871,8 @@ async fn empty_deferred_road_can_run_ahead_of_the_applied_parent() {
     assert!(!sedna_parent_ready(&mut applied, 2, false, 1, true).await);
     assert!(sedna_parent_ready(&mut applied, 2, true, 0, false).await);
     assert!(!sedna_parent_ready(&mut applied, 2, true, 1, false).await);
+    assert!(sedna_parent_ready(&mut applied, 4, true, 1, true).await);
+    assert!(sedna_parent_ready(&mut applied, 8, false, 1, false).await);
+    assert!(!sedna_parent_ready(&mut applied, 8, true, 0, false).await);
+    assert!(!sedna_parent_ready(&mut applied, 8, false, 0, true).await);
 }

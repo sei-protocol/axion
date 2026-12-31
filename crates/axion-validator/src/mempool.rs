@@ -1034,6 +1034,41 @@ impl Mempool {
         );
     }
 
+    /// A predecessor can execute through Sedna or another lane without ever
+    /// entering this lane's ordinary queue. Only receipt senders with held
+    /// transactions need a fresh account read, including senders of reverts.
+    pub(crate) fn try_executed_with_senders<E>(
+        &mut self,
+        road: u64,
+        senders: impl IntoIterator<Item = [u8; 20]>,
+        account: impl Fn(&[u8; 20]) -> Result<(u64, U256), E>,
+        nonce: impl Fn(&[u8; 20]) -> Result<u64, E>,
+        pays: impl Fn(&[u8; 20], &[u8; 32]) -> Result<bool, E>,
+        gas_limited: impl Fn(&[u8; 20], u64) -> bool,
+    ) -> Result<(), E> {
+        // Read once per affected sender before advancing the cursor. A read
+        // error leaves both held entries and the road eligible for retry.
+        let mut affected = BTreeMap::new();
+        if !self.held.is_empty() && road >= self.executed_below {
+            for sender in senders {
+                if !self.held.contains_key(&sender) {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) = affected.entry(sender) {
+                    slot.insert(account(&sender)?);
+                }
+            }
+        }
+        self.try_executed(road, nonce, pays, gas_limited)?;
+        for (sender, (executed, balance)) in affected {
+            // Forget a superseded run and its cost before testing the
+            // successor against the new balance and replacement floors.
+            self.next_nonce(&sender, executed);
+            self.release(sender, executed, balance);
+        }
+        Ok(())
+    }
+
     /// Reconciles a road with fallible reads of executed state, where `pays`
     /// tells whether a sender's balance covers a cost and `gas_limited` tells
     /// whether `(sender, nonce)` was refused for hitting the road gas limit. A
@@ -1456,6 +1491,82 @@ mod tests {
                 gas_wanted: u64::MAX,
                 gas_estimated: u64::MAX,
             }
+        }
+
+        fn apply_senders(
+            pool: &mut Mempool,
+            road: u64,
+            senders: &[[u8; 20]],
+            account: impl Fn(&[u8; 20]) -> Result<(u64, U256), &'static str>,
+        ) -> Result<(), &'static str> {
+            pool.try_executed_with_senders(
+                road,
+                senders.iter().copied(),
+                account,
+                |_| unreachable!("no ordinary transaction finalised"),
+                |_, _| unreachable!(),
+                |_, _| false,
+            )
+        }
+
+        #[test]
+        fn sedna_execution_releases_held_ordinary_successors_without_another_submission() {
+            let mut pool = Mempool::new(limits(10), 100);
+            pool.executed(0, |_| 0);
+            pool.insert_sedna(vec![0x7e], 1, 5, 21_000).unwrap();
+            for (sender, nonce) in [(1, 2), (1, 1), (1, 4), (2, 1)] {
+                pool.insert(from(sender, nonce), 0, U256::MAX).unwrap();
+            }
+            assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs, [vec![0x7e]]);
+            pool.finalise(1);
+            let reads = std::cell::Cell::new(0);
+            apply_senders(&mut pool, 1, &[[1; 20], [3; 20], [1; 20]], |sender| {
+                assert_eq!(*sender, [1; 20]);
+                reads.set(reads.get() + 1);
+                Ok((1, U256::MAX))
+            })
+            .unwrap();
+            assert_eq!(reads.get(), 1);
+            assert_eq!(pool.next_nonce(&[1; 20], 1), 3);
+            assert_eq!(pool.held_len, 2);
+            assert_eq!(
+                pool.queue.iter().map(|t| t.nonce).collect::<Vec<_>>(),
+                [1, 2]
+            );
+            // Replaying the same handoff cannot promote the held nonce 4.
+            apply_senders(&mut pool, 1, &[[1; 20]], |_| unreachable!()).unwrap();
+        }
+
+        #[test]
+        fn held_successors_retry_failed_reads_and_pay_from_the_applied_balance() {
+            let mut pool = Mempool::new(limits(10), 100);
+            pool.executed(0, |_| 0);
+            for nonce in 1..=3 {
+                let tx = Tx {
+                    cost: U256::from(10).to_be_bytes(),
+                    ..from(1, nonce)
+                };
+                pool.insert(tx, 0, U256::MAX).unwrap();
+            }
+            let senders = [[1; 20]];
+            let err = apply_senders(&mut pool, 1, &senders, |_| Err("read failed"));
+            assert_eq!(err, Err("read failed"));
+            assert_eq!(
+                (pool.executed_below(), pool.held_len, pool.len()),
+                (1, 3, 0)
+            );
+            // Sedna already spent nonce 1. Only nonce 2 is still affordable.
+            apply_senders(&mut pool, 1, &senders, |_| Ok((2, U256::from(15)))).unwrap();
+            assert_eq!((pool.held_len, pool.len()), (0, 1));
+            assert_eq!(pool.queue[0].nonce, 2);
+            assert_eq!(pool.pending[&[1; 20]].owed, U256::from(10));
+
+            pool.insert(from(2, 1), 0, U256::MAX).unwrap();
+            apply_senders(&mut pool, 2 + HELD_ROADS, &[[2; 20]], |_| {
+                Ok((1, U256::MAX))
+            })
+            .unwrap();
+            assert_eq!((pool.held_len, pool.len()), (0, 1));
         }
 
         #[test]
@@ -1918,6 +2029,29 @@ mod tests {
                 tip: U256::from(fee),
                 cap: U256::from(fee),
             }
+        }
+
+        #[test]
+        fn a_held_successor_released_by_execution_keeps_its_replacement_price() {
+            let mut pool = roomy();
+            pool.executed(0, |_| 0);
+            pool.insert(single(1, 1, 100), 0, U256::MAX).unwrap();
+            pool.try_executed_with_senders(
+                1,
+                [[1; 20]],
+                |_| Ok::<_, Infallible>((1, U256::MAX)),
+                |_| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| false,
+            )
+            .unwrap();
+            assert_eq!(nonces(&pool), [(1, 100)]);
+            assert_eq!(
+                pool.insert(single(1, 1, 109), 1, U256::MAX),
+                Err(Refused::Underpriced { want: fees(110) })
+            );
+            pool.insert(single(1, 1, 110), 1, U256::MAX).unwrap();
+            assert_eq!(nonces(&pool), [(1, 110)]);
         }
 
         #[cfg(feature = "sedna")]

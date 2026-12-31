@@ -367,6 +367,7 @@ pub fn plan_decoded(
 /// permutation tied to the exact transactions from which it was computed.
 pub struct PreparedCut {
     decoded: DecodedTxs,
+    gas_priority: Option<cut::GasPriority>,
     #[cfg(feature = "pq")]
     candidates: Option<cut::Candidates>,
 }
@@ -375,6 +376,7 @@ impl From<DecodedTxs> for PreparedCut {
     fn from(decoded: DecodedTxs) -> Self {
         Self {
             decoded,
+            gas_priority: None,
             #[cfg(feature = "pq")]
             candidates: None,
         }
@@ -399,8 +401,17 @@ impl PreparedCut {
         let _ = base_fee;
     }
 
-    /// A Sedna suffix may need filtering. Any edit invalidates the permutation.
+    /// Protect the reconstructed suffix against gas starvation, without
+    /// changing which bids win authorization or a nonce conflict. The offset
+    /// refers to raw inputs and includes dropped ordinary transactions.
+    pub fn reserve_suffix_gas(&mut self, first: usize, limit: u64) {
+        let dropped = self.decoded.dropped.partition_point(|d| d.index < first);
+        self.gas_priority = cut::GasPriority::new(&self.decoded.txs, first - dropped, limit);
+    }
+
+    /// A Sedna suffix may need filtering. Any edit invalidates both plans.
     pub fn decoded_mut(&mut self) -> &mut DecodedTxs {
+        self.gas_priority = None;
         #[cfg(feature = "pq")]
         {
             self.candidates = None;
@@ -421,10 +432,66 @@ pub fn plan_cut(
     decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
 ) -> Result<(Planned, axion_ordering::Removed), BlockError> {
-    let prepared = decoded.into();
+    let (plan, removed, _) = plan_cut_inner::<false>(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded.into(),
+        chain,
+    )?;
+    Ok((plan, removed))
+}
+
+/// An independently signed candidate waiting for a predecessor or road gas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonceGap {
+    /// Original cut position, including any earlier dropped inputs.
+    pub index: usize,
+    pub sender: [u8; 20],
+    pub nonce: u64,
+    pub hash: [u8; 32],
+    pub gas_limit: u64,
+}
+
+/// As [`plan_cut`], also returning nonce gaps in original cut order.
+/// When protecting a suffix, include members displaced by prefix gas.
+/// A member of a SIP-5 batch cannot be resubmitted independently.
+pub fn plan_cut_with_gaps(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: impl Into<PreparedCut>,
+    chain: &ChainSpec,
+) -> Result<(Planned, axion_ordering::Removed, Vec<NonceGap>), BlockError> {
+    plan_cut_inner::<true>(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded.into(),
+        chain,
+    )
+}
+
+fn plan_cut_inner<const REPORT: bool>(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    prepared: PreparedCut,
+    chain: &ChainSpec,
+) -> Result<(Planned, axion_ordering::Removed, Vec<NonceGap>), BlockError> {
     let decoded = prepared.decoded;
     let positions = decoded.positions();
     let mut cut = cut::Cut::new(decoded.txs);
+    cut.gaps = REPORT.then(Vec::new);
+    cut.gas_priority = prepared.gas_priority;
     #[cfg(feature = "pq")]
     {
         cut.prepared = prepared.candidates;
@@ -445,7 +512,45 @@ pub fn plan_cut(
             *position = positions[*position];
         }
     }
-    Ok((plan, cut.removed))
+    let mut gaps = cut.gaps.unwrap_or_default();
+    if REPORT {
+        // An ordinary predecessor can unlock a protected member in SIP-6
+        // but consume the gas needed to run it. Keep the original position
+        // even when deduplication chose an identical ordinary copy.
+        if let Some(priority) = &cut.gas_priority {
+            let limited: std::collections::HashSet<_> = plan
+                .rejected
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.refusal.reason(),
+                        Rejection::GasLimitReached | Rejection::NonceTooHigh
+                    ) && priority.contains(&r.hash)
+                })
+                .map(|r| r.hash)
+                .collect();
+            if !limited.is_empty() {
+                for (tx, &index) in cut.txs.iter().zip(&cut.positions) {
+                    if limited.contains(&tx.hash) && axion_evm_tx::batch_of(tx).is_none() {
+                        gaps.push(NonceGap {
+                            index,
+                            sender: tx.sender,
+                            nonce: tx.nonce(),
+                            hash: tx.hash,
+                            gas_limit: tx.gas_limit(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(positions) = &positions {
+            for gap in &mut gaps {
+                gap.index = positions[gap.index];
+            }
+        }
+        gaps.sort_unstable_by_key(|gap| gap.index);
+    }
+    Ok((plan, cut.removed, gaps))
 }
 
 enum Input<'a> {

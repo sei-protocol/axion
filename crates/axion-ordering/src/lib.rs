@@ -88,7 +88,17 @@ pub struct Ordered {
 /// every nonce after a gap are left out.
 pub fn order<E>(
     txs: &[TxMeta],
+    next_nonce: impl FnMut(usize) -> Result<u64, E>,
+) -> Result<Ordered, E> {
+    order_reporting(txs, next_nonce, None)
+}
+
+/// As [`order`], optionally reporting the input index of each
+/// [`Removal::NonceGap`]. Ignore reports if a state read fails.
+pub fn order_reporting<E>(
+    txs: &[TxMeta],
     mut next_nonce: impl FnMut(usize) -> Result<u64, E>,
+    mut on_gap: Option<&mut dyn FnMut(usize)>,
 ) -> Result<Ordered, E> {
     use rayon::prelude::*;
 
@@ -118,6 +128,9 @@ pub fn order<E>(
                     let removal = if before == nonce {
                         Removal::NonceConflict
                     } else {
+                        if let Some(report) = &mut on_gap {
+                            report(i);
+                        }
                         Removal::NonceGap
                     };
                     removed[removal as usize] += 1;
@@ -132,6 +145,9 @@ pub fn order<E>(
                     let removal = if nonce < next {
                         Removal::NonceTooLow
                     } else {
+                        if let Some(report) = &mut on_gap {
+                            report(i);
+                        }
                         Removal::NonceGap
                     };
                     removed[removal as usize] += 1;
@@ -160,6 +176,16 @@ pub fn order<E>(
 pub fn order_ranked<E: Send>(
     ranked: impl ExactSizeIterator<Item = (Address, u64)>,
     next_nonce: impl Fn(&Address) -> Result<u64, E> + Sync,
+) -> Result<Ordered, E> {
+    order_ranked_reporting(ranked, next_nonce, None)
+}
+
+/// As [`order_ranked`], optionally reporting the rank of each bid beyond
+/// a nonce gap. Bids at an unreached slot are all gaps under SIP-6.
+pub fn order_ranked_reporting<E: Send>(
+    ranked: impl ExactSizeIterator<Item = (Address, u64)>,
+    next_nonce: impl Fn(&Address) -> Result<u64, E> + Sync,
+    on_gap: Option<&mut dyn FnMut(usize)>,
 ) -> Result<Ordered, E> {
     use rayon::prelude::*;
 
@@ -233,6 +259,20 @@ pub fn order_ranked<E: Send>(
     removed[Removal::NonceGap as usize] = (bids.len() - txs.len()) as u64
         - removed[Removal::NonceTooLow as usize]
         - removed[Removal::NonceConflict as usize];
+    if let Some(report) = on_gap.filter(|_| removed[Removal::NonceGap as usize] != 0) {
+        // The winners of each sender form a contiguous nonce prefix. Reuse
+        // first for its last reached nonce. For an empty prefix the sender's
+        // parent nonce was absent, so the same strict comparison works.
+        for &winner in &txs {
+            let (id, nonce) = bids[winner];
+            chains[id].first = nonce;
+        }
+        for (rank, &(id, nonce)) in bids.iter().enumerate() {
+            if nonce > chains[id].first {
+                report(rank);
+            }
+        }
+    }
     Ok(Ordered { txs, removed })
 }
 
@@ -401,6 +441,19 @@ mod tests {
             let nonce = |s: &Address| Ok::<_, Infallible>(parent[s[0] as usize]);
             let expected = order(&candidates, |i| nonce(&candidates[i].sender)).unwrap();
             let ranked = candidates.iter().map(|t| (t.sender, t.nonce));
+            let mut gaps = Vec::new();
+            let plain = order_reporting(
+                &candidates, |i| nonce(&candidates[i].sender), Some(&mut |i| gaps.push(i)),
+            ).unwrap();
+            let mut ranked_gaps = Vec::new();
+            let reported = order_ranked_reporting(
+                ranked.clone(), nonce, Some(&mut |i| ranked_gaps.push(i)),
+            ).unwrap();
+            gaps.sort_unstable();
+            prop_assert_eq!(gaps.len() as u64, expected.removed[Removal::NonceGap as usize]);
+            prop_assert_eq!(gaps, ranked_gaps);
+            prop_assert_eq!(&plain, &expected);
+            prop_assert_eq!(&reported, &expected);
             prop_assert_eq!(order_ranked(ranked, nonce).unwrap(), expected);
         }
 

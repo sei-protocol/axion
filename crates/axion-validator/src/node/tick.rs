@@ -264,25 +264,50 @@ impl Node {
         let mut tick = tokio::time::interval(self.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut views = self.view.subscribe();
-        let mut available_since = None;
+        let mut available_since: Option<Instant> = None;
+        #[cfg(feature = "sedna")]
+        let interval = self.lock().pace.interval;
         let mut blocked_since: Option<Instant> = None;
         loop {
+            // Wait for eligibility before consuming the admission permit. A
+            // tick or view change cancelling this future cannot lose the
+            // wakeup. Blocked lanes still resume on their normal ticks.
+            #[cfg(feature = "sedna")]
+            let sedna_ready = async {
+                let Some(at) = available_since.and_then(|t| t.checked_add(interval)) else {
+                    return std::future::pending::<()>().await;
+                };
+                if at > Instant::now() {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+                self.sedna_ready.notified().await;
+            };
+            #[cfg(not(feature = "sedna"))]
+            let sedna_ready = std::future::pending::<()>();
+
             // A view entered on a TimeoutQC is proposed in at once, as its
             // road has already waited out a view.
-            let ticked = tokio::select! {
-                _ = tick.tick() => true,
+            let lane = tokio::select! {
+                _ = tick.tick() => Some(true),
+                _ = sedna_ready => Some(false),
                 r = views.changed() => {
                     r.map_err(other)?;
                     if views.borrow_and_update().is_none_or(|v| v.number == 0) {
                         continue;
                     }
-                    false
+                    None
                 }
             };
-            if let Some(written) =
-                self.produce_lane_block(ticked, &mut available_since, &mut blocked_since)?
-            {
-                self.sync_and_vote(written).await?;
+            if let Some(periodic) = lane {
+                if let Some(written) =
+                    self.produce_lane_block(periodic, &mut available_since, &mut blocked_since)?
+                {
+                    self.sync_and_vote(written).await?;
+                }
+                // A shard arrival does not drive consensus or release a view.
+                if !periodic {
+                    continue;
+                }
             }
             let mut st = self.lock();
             let st = &mut *st;
@@ -354,27 +379,47 @@ impl Node {
                 .is_ok_and(|(first, _, _)| first == committed)
     }
 
-    /// A view change can trigger a proposal but only a tick seals a lane block.
+    /// Seal on a regular tick or a Sedna wakeup, never on a view change.
     /// Acquire the blocks lock under the state lock to preserve append order,
     /// then release state before writing. Neither lock crosses the sync await.
     pub(super) fn produce_lane_block(
         &self,
-        ticked: bool,
+        periodic: bool,
         available_since: &mut Option<Instant>,
         blocked_since: &mut Option<Instant>,
     ) -> Result<Option<(BlockHeader, Syncer)>> {
-        if !ticked {
-            return Ok(None);
-        }
         if let Some(rewards) = &self.rewards {
+            // Capture can sign commits and must run outside both locks.
+            #[cfg(feature = "sedna")]
+            if !periodic && !self.lock_mempool().has_sedna() {
+                return Ok(None);
+            }
             rewards.capture_commits(self);
         }
         let mut guard = self.lock();
         let st = &mut *guard;
-        self.send_overdue(st);
+        if periodic {
+            self.send_overdue(st);
+        }
         let in_committee = st.epoch.committee.member(&self.key).is_some();
-        if !st.lanes.has_capacity() || !in_committee || !has_room(st) {
+        let available = st.lanes.has_capacity() && in_committee && has_room(st);
+        // A regular tick or expiry can leave a stale permit. Check under
+        // the lock held through sealing, before changing pacing or stats.
+        // Blocked periodic ticks still do not need the mempool lock.
+        let wake_pool = (!periodic).then(|| self.lock_mempool());
+        #[cfg(feature = "sedna")]
+        if wake_pool.as_ref().is_some_and(|pool| !pool.has_sedna()) {
+            return Ok(None);
+        }
+        if !available {
             *available_since = None;
+            // A live wake consumed the queue's only permit. Restore it for
+            // the next deadline. With no available_since, the loop cannot
+            // consume it again until a periodic tick sees capacity.
+            #[cfg(feature = "sedna")]
+            if !periodic {
+                self.sedna_ready.notify_one();
+            }
             if in_committee {
                 blocked_since.get_or_insert_with(Instant::now);
                 self.stats.lane_capacity_waiting.store(1, Relaxed);
@@ -391,7 +436,7 @@ impl Node {
         // Time waiting for lane capacity does not fill a partial block.
         let since = available_since.get_or_insert_with(Instant::now);
         let payload = {
-            let mut pool = self.lock_mempool();
+            let mut pool = wake_pool.unwrap_or_else(|| self.lock_mempool());
             let buffer = st.tally.limits.buffer();
             let next = st.consensus.index();
             let mut queue = self.rewards.as_ref().map(|r| {
@@ -411,6 +456,12 @@ impl Node {
             let Some(mut payload) = payload else {
                 return Ok(None);
             };
+            // Admission only wakes an empty queue. Keep a permit for the
+            // next paced seal if this block could not drain the queue.
+            #[cfg(feature = "sedna")]
+            if pool.has_sedna() {
+                self.sedna_ready.notify_one();
+            }
             if let Some((q, space)) = &mut queue {
                 payload.reward_evidence = q.pack(next, *space);
             }

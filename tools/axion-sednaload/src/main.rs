@@ -146,6 +146,17 @@ struct Args {
     #[arg(long)]
     fixed_symbol_grid: bool,
 
+    /// Extra wire bytes allowed for lower decode work (default 3%, flexible rateless only).
+    /// An explicit allowance requires a zero bounty.
+    #[arg(long,
+        value_parser = clap::value_parser!(u8).range(0..=i64::from(axion_sedna::MAX_EXTRA_WIRE_PERCENT)),
+        conflicts_with = "fixed_symbol_grid")]
+    extra_wire_percent: Option<u8>,
+
+    /// Coalesce partial groups briefly when more signatures are due.
+    #[arg(long)]
+    adaptive_batching: bool,
+
     /// Maximum concurrent groups of per-lane requests.
     #[arg(long, default_value = "4")]
     sedna_in_flight: std::num::NonZeroUsize,
@@ -230,6 +241,21 @@ struct Args {
     /// Emit JSON summary instead of human-readable text.
     #[arg(long)]
     json: bool,
+}
+
+impl Args {
+    fn wire_budget(&self) -> Result<u8, String> {
+        let Some(percent) = self.extra_wire_percent else {
+            return Ok(axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT);
+        };
+        if self.mode != Mode::Sedna || !matches!(self.variant, CodecChoice::Rateless) {
+            return Err("--extra-wire-percent requires --mode sedna and --variant rateless".into());
+        }
+        if self.bounty != 0 {
+            return Err("--extra-wire-percent requires --bounty 0 (flexible symbol grid)".into());
+        }
+        Ok(percent)
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -532,6 +558,41 @@ struct Benchmark<'a> {
     summary: Summary,
 }
 
+// Query independent accounts concurrently before the first timed step. Keep
+// the seed order stable even if the RPC replies arrive in a different order.
+async fn prepare_senders(args: &Args, observer: &HttpClient) -> Result<Vec<Sender>, String> {
+    const NONCE_WINDOW: usize = 16;
+    let mut senders = Vec::with_capacity(args.seeds.len());
+    let mut addresses = BTreeSet::new();
+    let mut queries = JoinSet::new();
+    for seeds in args.seeds.chunks(NONCE_WINDOW) {
+        for &seed in seeds {
+            let sender = Account::new(seed, args.chain_id, args.auth)?;
+            let address = sender.address;
+            if !addresses.insert(address) {
+                return Err("duplicate payload sender".into());
+            }
+            let slot = senders.len();
+            let rpc = observer.clone();
+            queries.spawn(async move { (slot, rpc::nonce(&rpc, address, "pending").await) });
+            let sk = EdSigningKey::from_bytes(&seed_bytes(seed, args.auth));
+            senders.push((Arc::new(sender), sk, 0));
+        }
+        while let Some(joined) = queries.join_next().await {
+            let (slot, result) = joined.map_err(|e| format!("nonce query failed ({e})"))?;
+            let start = result?;
+            if args.start_nonce.is_some_and(|requested| requested != start) {
+                return Err(format!(
+                    "expected pending nonce {start} for {:#x}",
+                    senders[slot].0.address
+                ));
+            }
+            senders[slot].2 = start;
+        }
+    }
+    Ok(senders)
+}
+
 impl Benchmark<'_> {
     async fn run(
         &mut self,
@@ -539,6 +600,7 @@ impl Benchmark<'_> {
         ramp: &[RampStep],
     ) -> Result<(), String> {
         let args = self.args;
+        let extra_wire_percent = args.wire_budget()?;
         if (ramp.is_empty() && args.count == 0)
             || args.payload_bytes > axion_sedna::MAX_PAYLOAD_LEN as usize
         {
@@ -578,29 +640,14 @@ impl Benchmark<'_> {
         self.observer = self.lanes[&first.lane].clone();
         // Independent Sedna IDs can complete out of order. Keep at most one
         // outstanding nonce per sender, including in the plain control.
-        let mut senders = Vec::new();
-        let mut addresses = BTreeSet::new();
-        for &seed in &args.seeds {
-            let sender = Account::new(seed, args.chain_id, args.auth)?;
-            if !addresses.insert(sender.address) {
-                return Err("duplicate payload sender".into());
-            }
-            let start = rpc::nonce(&self.observer, sender.address, "pending").await?;
-            if args.start_nonce.is_some_and(|requested| requested != start) {
-                return Err(format!(
-                    "expected pending nonce {start} for {:#x}",
-                    sender.address
-                ));
-            }
-            let sk = EdSigningKey::from_bytes(&seed_bytes(seed, args.auth));
-            senders.push((Arc::new(sender), sk, start));
-        }
+        let mut senders = prepare_senders(args, &self.observer).await?;
         let cfg = SednaPlanConfig {
             variant: match args.variant {
                 CodecChoice::Rateless => Variant::Rateless,
                 CodecChoice::Mds => Variant::Mds,
             },
             epsilon: args.epsilon,
+            extra_wire_percent,
             gas_limit,
             bounty: args.bounty,
             expiry_window: args.expiry_window,
@@ -728,6 +775,32 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_budget_distinguishes_an_explicit_default_from_an_omitted_flag() {
+        let bounty = Args::parse_from(["bench", "--bounty", "1"]);
+        assert!(bounty.wire_budget().is_ok());
+        let budget = |bounty: &str, percent: &str| {
+            let argv = ["bench", "--bounty", bounty, "--extra-wire-percent", percent];
+            Args::parse_from(argv).wire_budget()
+        };
+        assert_eq!(budget("0", "6").unwrap(), 6);
+        for percent in ["0", "3", "6"] {
+            let err = budget("1", percent).unwrap_err();
+            assert!(err.contains("--extra-wire-percent") && err.contains("--bounty"));
+        }
+    }
+
+    #[test]
+    fn only_rateless_sedna_accepts_an_explicit_wire_budget() {
+        for [flag, value] in [["--mode", "plain"], ["--variant", "mds"]] {
+            let args = Args::parse_from(["bench", flag, value]);
+            assert!(args.wire_budget().is_ok());
+            let args = Args::parse_from(["bench", flag, value, "--extra-wire-percent", "6"]);
+            let err = args.wire_budget().unwrap_err();
+            assert!(err.contains("--extra-wire-percent") && err.contains(flag));
+        }
+    }
 
     #[test]
     fn extended_sender_ids_are_distinct_and_keep_existing_fixtures() {

@@ -17,6 +17,7 @@ const START_NONCE: u64 = 7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Normal,
+    DistinctNonces,
     RejectOnePayload,
     ShortReply,
     WrongId,
@@ -136,8 +137,14 @@ impl Mock {
             "eth_blockNumber" => json!("0x10"),
             "eth_getTransactionCount" => {
                 assert_eq!(req["params"][1], "pending");
-                self.senders.insert(first().parse().unwrap());
-                json!(format!("{START_NONCE:#x}"))
+                let address = first().parse::<Address>().unwrap();
+                self.senders.insert(address);
+                let nonce = if case == Case::DistinctNonces {
+                    START_NONCE + u64::from(address[19])
+                } else {
+                    START_NONCE
+                };
+                json!(format!("{nonce:#x}"))
             }
             "eth_getBalance" => {
                 assert!(self.senders.contains(&first().parse::<Address>().unwrap()));
@@ -360,6 +367,7 @@ fn run(args: &[&str], case: Case) -> (Mock, Value) {
         matches!(
             case,
             Case::Normal
+                | Case::DistinctNonces
                 | Case::LaggingHash
                 | Case::LaggingBlock
                 | Case::QuietGap
@@ -450,6 +458,63 @@ fn batched_shards_keep_transactions_and_receipts_independent() {
             assert!(!pq.pq_signature.is_empty());
         }
     }
+}
+
+#[test]
+fn pending_nonces_stay_with_their_own_accounts_across_query_windows() {
+    let (mock, stats) = run(
+        &[
+            "--auth",
+            "mldsa65",
+            "--seed",
+            "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18",
+            "--count",
+            "18",
+        ],
+        Case::DistinctNonces,
+    );
+    assert_eq!(stats["txs_executed"], 18);
+    let txs = mock.transactions();
+    mock.assert_receipts(&txs);
+    for tx in txs {
+        assert_eq!(tx.nonce(), START_NONCE + u64::from(tx.sender[19]));
+    }
+}
+
+#[test]
+fn adaptive_three_of_four_preserves_a_full_group_and_a_final_pair() {
+    let (mock, stats) = run(
+        &[
+            "--auth",
+            "mldsa65",
+            "--seed",
+            "1,2,3,4,5,6,7,8,9,10",
+            "--ramp",
+            "2000:5ms",
+            "--microbatch-size",
+            "8",
+            "--extra-wire-percent",
+            "6",
+            "--adaptive-batching",
+        ],
+        Case::Normal,
+    );
+    assert_eq!(stats["txs_executed"], 10);
+    assert_eq!(stats["coded_payloads"], 2);
+    let groups = mock.reconstruct();
+    let mut sizes: Vec<_> = groups.values().map(Vec::len).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [2, 8]);
+    let id = groups.iter().find(|(_, txs)| txs.len() == 8).unwrap().0;
+    let full: Vec<_> = mock
+        .bundles
+        .iter()
+        .map(|(_, raw)| Bundle::decode(raw).unwrap())
+        .filter(|b| &b.tx_id == id)
+        .collect();
+    assert_eq!(full.len(), 4);
+    assert!(full.iter().all(|b| b.header.pre.decode_threshold == 3));
+    mock.assert_receipts(&groups.into_values().flatten().collect::<Vec<_>>());
 }
 
 #[test]

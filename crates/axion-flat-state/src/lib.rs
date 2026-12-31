@@ -165,6 +165,12 @@ impl Layer {
     pub fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
         self.rows.changes()
     }
+
+    /// As in [`Self::changes`], but a store can retain a value without
+    /// copying its bytes or keeping this layer alive.
+    pub fn shared_changes(&self) -> impl Iterator<Item = (&[u8], Option<&SharedRow>)> {
+        self.rows.shared_changes()
+    }
 }
 
 impl Rows for Layer {
@@ -275,9 +281,14 @@ impl Shards {
 
     /// The rows, `None` for deleted ones, a shard at a time.
     fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
+        self.shared_changes()
+            .map(|(key, row)| (key, row.map(SharedRow::as_ref)))
+    }
+
+    fn shared_changes(&self) -> impl Iterator<Item = (&[u8], Option<&SharedRow>)> {
         self.0.iter().flat_map(|shard| {
             let written = shard.entries.iter();
-            let written = written.map(|(key, row)| (key.as_ref(), Some(row.as_ref())));
+            let written = written.map(|(key, row)| (key.as_ref(), Some(row)));
             written.chain(shard.deleted.iter().map(|key| (key.as_ref(), None)))
         })
     }

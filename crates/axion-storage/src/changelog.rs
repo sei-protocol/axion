@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 
 use axion_engine::StateReadError;
-use axion_flat_state::{FlatState, Row, Rows, SharedRow};
+use axion_flat_state::{FlatState, Layer, Row, Rows, SharedRow};
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
 use axion_lthash::LtHash;
@@ -152,16 +152,30 @@ impl ChangelogState {
         })
     }
 
+    fn write_parts<'a, V: SaveValue>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        parts: &[Part<'_, V>],
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        let seq = self.pending.load(SeqCst);
+        self.each_shard(parts, |log, _, part| log.append(seq, part, true))?;
+        self.commit(encode_tip(at, lattice, unchecked))?;
+        self.apply(parts)?;
+        Ok(self.rows.clone())
+    }
+
     /// Applies `parts` to the rows in memory and rewrites the snapshot of
     /// each shard whose log has outgrown it.
-    fn apply(&self, parts: &[Vec<(&[u8], Option<&Row>)>]) -> Result<()> {
+    fn apply<V: SaveValue>(&self, parts: &[Part<'_, V>]) -> Result<()> {
         let committed = self.pending.load(SeqCst) - 1;
         self.each_shard(parts, |log, rows, part| {
             {
                 let mut rows = rows.write().unwrap_or_else(PoisonError::into_inner);
                 for (key, row) in part {
                     match row {
-                        Some(row) => rows.insert((*key).into(), SharedRow::new((*row).clone())),
+                        Some(row) => rows.insert((*key).into(), row.retain()),
                         None => rows.remove(*key),
                     };
                 }
@@ -290,12 +304,17 @@ impl State for ChangelogState {
         changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
         lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>> {
-        let parts = partition(changes);
-        let seq = self.pending.load(SeqCst);
-        self.each_shard(&parts, |log, _, part| log.append(seq, part, true))?;
-        self.commit(encode_tip(at, lattice, unchecked))?;
-        self.apply(&parts)?;
-        Ok(self.rows.clone())
+        self.write_parts(at, unchecked, &partition(changes), lattice)
+    }
+
+    fn write_layer<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        layer: &'a Layer,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.write_parts(at, unchecked, &partition(layer.shared_changes()), lattice)
     }
 }
 
@@ -353,7 +372,12 @@ impl Log {
     }
 
     /// Appends `rows` as frames of save `seq`.
-    fn append(&mut self, seq: u64, rows: &[(&[u8], Option<&Row>)], sync: bool) -> Result<()> {
+    fn append<V: SaveValue>(
+        &mut self,
+        seq: u64,
+        rows: &[(&[u8], Option<&V>)],
+        sync: bool,
+    ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -361,7 +385,7 @@ impl Log {
         for chunk in rows.chunks(FRAME_ROWS) {
             let mut payload = Vec::new();
             for (key, row) in chunk {
-                put(&mut payload, key, *row)?;
+                put(&mut payload, key, row.map(std::borrow::Borrow::borrow))?;
             }
             out.extend(frame(seq, &payload));
         }
@@ -651,11 +675,31 @@ fn decode_tip(bytes: &[u8]) -> Result<Tipped> {
     Ok((next, checked, tip, lattice, computed))
 }
 
-type Parts<'a> = Vec<Vec<(&'a [u8], Option<&'a Row>)>>;
+// Encoding only borrows a row. The committed index retains it after
+// the log is durable, sharing a frozen value if the caller has one.
+trait SaveValue: std::borrow::Borrow<Row> + Sync {
+    fn retain(&self) -> SharedRow;
+}
+
+impl SaveValue for Row {
+    fn retain(&self) -> SharedRow {
+        SharedRow::new(self.clone())
+    }
+}
+
+impl SaveValue for SharedRow {
+    fn retain(&self) -> SharedRow {
+        self.clone()
+    }
+}
+
+type Part<'a, V> = Vec<(&'a [u8], Option<&'a V>)>;
 
 /// `changes` split by shard.
-fn partition<'a>(changes: impl Iterator<Item = (&'a [u8], Option<&'a Row>)>) -> Parts<'a> {
-    let mut parts: Parts = vec![Vec::new(); SHARDS];
+fn partition<'a, V: 'a>(
+    changes: impl Iterator<Item = (&'a [u8], Option<&'a V>)>,
+) -> Vec<Part<'a, V>> {
+    let mut parts = vec![Vec::new(); SHARDS];
     for (key, row) in changes {
         parts[shard(key)].push((key, row));
     }
@@ -760,6 +804,73 @@ mod tests {
         (0..n)
             .map(|i| [b"evm/\x03".as_slice(), &[i; 20]].concat())
             .collect()
+    }
+
+    #[test]
+    fn saving_a_layer_retains_values_without_pinning_the_layer() {
+        use crate::storage::Store;
+        use axion_state_layout::{flat, storage_key};
+
+        let dir = dir("shared-save");
+        let key = |n| flat::storage_row_key(&[n; 20], &[4; 32]);
+        let write = |n, byte| flat::Write {
+            key: storage_key(&[n; 20], &[4; 32]).to_vec(),
+            value: (byte != 0).then(|| vec![byte; 32]),
+        };
+        let mut state = FlatState::new();
+        let store = open(&dir, Retention::ALL).unwrap();
+        let reference = ChangelogState::open(&dir.join("reference")).unwrap();
+        let save = |state: &mut FlatState, height: u64| {
+            let layer = state.freeze();
+            let weak = Arc::downgrade(&layer);
+            let held = layer.get_shared(&key(1)).unwrap().unwrap();
+            let tip = tip(height as u8);
+            let at = (height + 1, height, &tip);
+            reference
+                .write(
+                    at,
+                    &mut iter::empty(),
+                    &mut layer.changes(),
+                    state.lattice(),
+                )
+                .unwrap();
+            let base = store
+                .save_layer(at, &mut iter::empty(), &layer, state.lattice())
+                .unwrap();
+            assert!(SharedRow::ptr_eq(
+                &held,
+                &base.get_shared(&key(1)).unwrap().unwrap()
+            ));
+            state.unfreeze(&layer, base);
+            drop(layer);
+            assert!(weak.upgrade().is_none());
+            held
+        };
+        state.apply(1, &[write(1, 5), write(2, 6)]).unwrap();
+        let old = save(&mut state, 1);
+        state.apply(2, &[write(1, 7), write(2, 0)]).unwrap();
+        let new = save(&mut state, 2);
+        assert_eq!(&old.1[9..], &[5; 32]);
+        assert_eq!(&new.1[9..], &[7; 32]);
+        assert!(state.row(&key(2)).unwrap().is_none());
+        let checksum = state.checksum();
+        drop(state);
+        drop(store);
+        drop(reference);
+
+        // Both writers must produce exactly the same tip and shard frames.
+        let bytes = |path: &Path| logs(path).into_iter().map(|(_, data)| data.unwrap());
+        assert!(bytes(&dir.join(DIR)).eq(bytes(&dir.join("reference"))));
+
+        let store = open(&dir, Retention::ALL).unwrap();
+        let (next, _, _, _, loaded) = store.load().unwrap().unwrap();
+        assert_eq!(next, 3);
+        assert_eq!(loaded.checksum(), checksum);
+        assert_eq!(loaded.row(&key(1)).unwrap().unwrap().as_ref(), new.as_ref());
+        assert!(loaded.row(&key(2)).unwrap().is_none());
+        drop(loaded);
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

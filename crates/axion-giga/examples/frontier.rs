@@ -364,7 +364,14 @@ fn equal(a: &Executed, b: &Executed) -> bool {
         && a.removed == b.removed
         && a.epoch_written == b.epoch_written
 }
-fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Executed>) {
+fn run(
+    f: &Fixture,
+    road: usize,
+    arm: usize,
+    rep: usize,
+    expected: &mut Vec<Executed>,
+    repeat: Option<u8>,
+) {
     let network = Network::giga_testnet_0(u64::MAX / 4);
     let mut state = genesis(&f.text);
     let mut tip = Tip::default();
@@ -413,13 +420,17 @@ fn run(f: &Fixture, road: usize, arm: usize, rep: usize, expected: &mut Vec<Exec
         let n = out.output.receipts.len();
         let failed = out.output.receipts.iter().filter(|r| !r.status).count();
         let gas = out.output.gas_used;
-        assert_eq!(
-            n,
-            chunk.len(),
-            "omitted txs {} road {i} {:?}",
-            f.name,
-            out.removed
-        );
+        if let Some(percent) = repeat {
+            paired::check_repeats(&out, chunk.len(), percent);
+        } else {
+            assert_eq!(
+                n,
+                chunk.len(),
+                "omitted txs {} road {i} {:?}",
+                f.name,
+                out.removed
+            );
+        }
         if !f.prefix.is_empty() {
             // Canonical cut order can differ from the signed input order.
             let ds: Vec<_> = out
@@ -578,11 +589,11 @@ fn main() {
                 generated(name, n)
             };
             if env::var_os("PAIRED").is_some() {
-                paired::run(&f, road, &arms, reps);
+                paired::run(f, road, &arms, reps);
                 return;
             }
             let mut expected = Vec::new();
-            run(&f, road, 0, 0, &mut expected);
+            run(&f, road, 0, 0, &mut expected, None);
             for r in 0..reps {
                 for j in 0..arms.len() {
                     let idx = if j % 2 == 0 {
@@ -591,7 +602,7 @@ fn main() {
                         arms.len() - j.div_ceil(2)
                     };
                     let arm = arms[(idx + r) % arms.len()];
-                    run(&f, road, arm, r, &mut expected);
+                    run(&f, road, arm, r, &mut expected, None);
                 }
             }
         });

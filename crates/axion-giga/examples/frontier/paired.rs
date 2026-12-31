@@ -1,6 +1,12 @@
 //! Replay each road across all engines before advancing any engine to the
 //! next road. One separate state and model per engine survive the full pass.
+//! For distinct classical inputs, REPEAT_PERCENT=0..99 replaces the tail
+//! of each road with copies of its prefix. CSV n still counts receipts.
+//! stderr reports repeat_recoveries,name,rep,arm,raw,effective,recovered.
+//! EXPECT_RECOVERIES=raw or unique additionally checks every timed road.
 use super::*;
+use axion_executor::{Path, RECOVERED};
+use axion_ordering::{Removal, Removed};
 
 struct Lane {
     probe: Probe,
@@ -189,7 +195,32 @@ fn position(width: usize, rep: usize, road: usize, j: usize) -> usize {
     (offset + rep + road) % width
 }
 
-pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
+fn unique(raw: usize, percent: u8) -> usize {
+    raw - raw * usize::from(percent) / 100
+}
+
+fn repeat_tail(chunk: &mut [Vec<u8>], percent: u8) {
+    let (prefix, tail) = chunk.split_at_mut(unique(chunk.len(), percent));
+    for (copy, original) in tail.iter_mut().zip(prefix.iter().cycle()) {
+        copy.clone_from(original);
+    }
+}
+
+// Check the sequential oracle itself. SIP-6 may permute the first
+// occurrences, but no second occurrence may take the first one's place.
+pub(super) fn check_repeats(out: &Executed, raw: usize, percent: u8) {
+    let n = unique(raw, percent);
+    let mut removed = Removed::default();
+    removed[Removal::Duplicate as usize] = (raw - n) as u64;
+    assert_eq!(out.removed, removed);
+    assert_eq!(out.output.receipts.len(), n);
+    assert!(out.output.rejected.is_empty());
+    let mut positions = out.output.txs.clone();
+    positions.sort_unstable();
+    assert!(positions.into_iter().eq(0..n));
+}
+
+pub(super) fn run(mut fixture: Fixture, road: usize, arms: &[usize], reps: usize) {
     assert!(!arms.is_empty() && road > 0 && reps > 0);
     for (j, arm) in arms.iter().enumerate() {
         assert!(!arms[..j].contains(arm), "duplicate arm {arm}");
@@ -197,14 +228,31 @@ pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
     let network = Network::giga_testnet_0(u64::MAX / 4);
     let check = env::var_os("CHECK_OUTPUT").is_some();
     let step = env::var_os("FRONTIER_STEP").is_some();
+    let repeat = env::var("REPEAT_PERCENT").ok().map(|value| {
+        let percent = value.parse::<u8>().expect("REPEAT_PERCENT: expected 0..99");
+        assert!(percent < 100, "REPEAT_PERCENT: expected 0..99");
+        for chunk in fixture.txs.chunks_mut(road) {
+            repeat_tail(chunk, percent);
+        }
+        percent
+    });
+    let expect = env::var("EXPECT_RECOVERIES").ok();
+    if expect.is_some() {
+        assert!(
+            repeat.is_some(),
+            "EXPECT_RECOVERIES requires REPEAT_PERCENT"
+        );
+    }
+    let f = &fixture;
     // Includes the canonical-order prefix comparison when the fixture has
     // a scan. Every timed result below must equal that complete reference.
     let mut expected = Vec::new();
-    super::run(f, road, 0, 0, &mut expected);
+    super::run(f, road, 0, 0, &mut expected, repeat);
     assert_eq!(expected.len(), f.txs.len().div_ceil(road));
 
     for rep in 0..reps {
         let mut lanes: Vec<_> = arms.iter().map(|&arm| Lane::new(f, arm, check)).collect();
+        let mut recoveries = repeat.map(|_| vec![0u64; arms.len()]);
         for (i, chunk) in f.txs.chunks(road).enumerate() {
             let height = i as u64 + 1;
             let block = Block {
@@ -230,10 +278,24 @@ pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
                     std::io::stdin().read_line(&mut line).unwrap();
                     assert_eq!(line.trim(), "go");
                 }
+                let counter = || RECOVERED[Path::Follow as usize].count.load(Relaxed);
+                let before = repeat.map(|_| counter());
                 let (out, sample) = lanes[idx].execute(&network, block.clone());
+                if let (Some(before), Some(counts)) = (before, &mut recoveries) {
+                    let count = counter().wrapping_sub(before);
+                    let raw = chunk.len() as u64;
+                    let effective = expected[i].output.receipts.len() as u64;
+                    match expect.as_deref() {
+                        Some("raw") => assert_eq!(count, raw),
+                        Some("unique") => assert_eq!(count, effective),
+                        None => assert!((effective..=raw).contains(&count)),
+                        _ => panic!("EXPECT_RECOVERIES: expected raw or unique"),
+                    }
+                    counts[idx] += count;
+                }
                 assert_eq!(
                     out.output.receipts.len(),
-                    chunk.len(),
+                    expected[i].output.receipts.len(),
                     "omitted txs {} road {i} arm {arm}",
                     f.name
                 );
@@ -255,12 +317,39 @@ pub(super) fn run(f: &Fixture, road: usize, arms: &[usize], reps: usize) {
                 }
             }
         }
+        if let Some(counts) = recoveries {
+            let raw = f.txs.len();
+            let effective: usize = expected.iter().map(|out| out.output.receipts.len()).sum();
+            for (arm, recovered) in arms.iter().zip(counts) {
+                eprintln!(
+                    "repeat_recoveries,{},{rep},{arm},{raw},{effective},{recovered}",
+                    f.name
+                );
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::position;
+    use super::{position, repeat_tail};
+
+    #[test]
+    fn repeats_stay_within_each_road_even_above_half() {
+        for (percent, keep) in [(0, 500), (10, 450), (50, 250), (99, 5)] {
+            let mut txs: Vec<_> = (0..1003u32).map(|i| i.to_be_bytes().to_vec()).collect();
+            for chunk in txs.chunks_mut(500) {
+                repeat_tail(chunk, percent);
+            }
+            for (i, tx) in txs[..1000].iter().enumerate() {
+                assert_eq!(tx, &((i / 500 * 500 + i % 500 % keep) as u32).to_be_bytes());
+            }
+            assert_eq!(txs[1000], 1000u32.to_be_bytes());
+            if percent == 99 {
+                assert_eq!(txs[1002], txs[1000]);
+            }
+        }
+    }
     #[test]
     fn equal_positions_and_carryover() {
         for width in 1..=12 {

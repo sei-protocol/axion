@@ -49,9 +49,9 @@ pub struct Metrics {
     pub roads: [AtomicU64; RoadOutcome::ALL.len()],
     /// Executed transactions discarded when a sequential prefix declines.
     pub discarded_prefix: AtomicU64,
-    /// Suffix calls verified by the independent storage check.
+    /// Suffix calls verified by storage exclusivity and any shared boundaries.
     pub verified_private: AtomicU64,
-    /// Private suffix attempts discarded before ordinary STM.
+    /// Suffix attempts discarded before STM or a sequential restart.
     pub discarded_private: AtomicU64,
     /// Completed speculative STM runs, including later invalidations.
     pub stm_executions: AtomicU64,

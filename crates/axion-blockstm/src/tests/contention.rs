@@ -7,7 +7,7 @@ const CALLS: usize = 96;
 const FULL_GAS: u64 = 30_000_000;
 
 fn counters(code: &[u8], groups: usize) -> (BlockStm, Env, Vec<DecodedTx>, FlatState) {
-    let (env, txs, mut state) = transfer_fixture(CALLS, &[0], |i, tx| {
+    contract_calls(code, |i| {
         let mut input = [0; 36];
         input[..4].copy_from_slice(&[1, 2, 3, 4]);
         if groups > 1 {
@@ -15,7 +15,16 @@ fn counters(code: &[u8], groups: usize) -> (BlockStm, Env, Vec<DecodedTx>, FlatS
             input[0] += ((i / groups) % 2) as u8;
         }
         input[35] = (i % groups) as u8;
-        tx.input = Bytes::copy_from_slice(&input);
+        Bytes::copy_from_slice(&input)
+    })
+}
+
+fn contract_calls(
+    code: &[u8],
+    input: impl Fn(usize) -> Bytes,
+) -> (BlockStm, Env, Vec<DecodedTx>, FlatState) {
+    let (env, txs, mut state) = transfer_fixture(CALLS, &[0], |i, tx| {
+        tx.input = input(i);
         tx.to = TxKind::Call(TARGET);
         tx.value = U256::ZERO;
         tx.gas_limit = 200_000;
@@ -40,6 +49,120 @@ fn counters(code: &[u8], groups: usize) -> (BlockStm, Env, Vec<DecodedTx>, FlatS
         ..BlockStm::default()
     };
     (stm, env, txs, state)
+}
+
+// Debit storage[caller], add the second argument to storage[0], log
+// and return the new total. The optional fragment acts on the amount
+// just before the addition. It can invalidate the opening prediction.
+fn credits(
+    fragment: &[u8],
+    amount: impl Fn(usize) -> u8,
+    initial: U256,
+) -> (BlockStm, Env, Vec<DecodedTx>, FlatState) {
+    let mut code = hex!("60243533540333555f54602435").to_vec();
+    code.extend_from_slice(fragment);
+    code.extend_from_slice(&hex!("01805f555f5260205fa060205ff3"));
+    let (stm, env, txs, mut state) = contract_calls(&code, |i| {
+        let mut input = [0; 68];
+        input[67] = amount(i);
+        Bytes::copy_from_slice(&input)
+    });
+    let slot = |key: U256, value: U256| flat::Write {
+        key: axion_state_layout::storage_key(&TARGET.into_array(), &key.to_be_bytes()).to_vec(),
+        value: Some(value.to_be_bytes::<32>().to_vec()),
+    };
+    let mut funding: Vec<_> = txs
+        .iter()
+        .map(|tx| slot(U256::from_be_slice(&tx.sender), U256::from(5)))
+        .collect();
+    if !initial.is_zero() {
+        funding.push(slot(U256::ZERO, initial));
+    }
+    state.apply(2, &funding).unwrap();
+    (stm, env, txs, state)
+}
+
+fn check_credit_trial(
+    stm: &BlockStm,
+    env: &Env,
+    txs: &[DecodedTx],
+    state: &FlatState,
+    accepted: bool,
+) {
+    let mut plan = Calls::find(stm, txs, &NoNatives).unwrap();
+    let PrefixRun::Stopped(prefix) = plan.run_prefix(env, txs, state, &NoNatives).unwrap() else {
+        panic!("missing shared balance trial");
+    };
+    assert_eq!(plan.credit, Some(U256::ZERO));
+    assert_eq!(prefix.outcomes.len(), 4);
+    let trial = stm
+        .independent_calls(env, txs, state, &NoNatives, prefix, plan.credit)
+        .unwrap();
+    assert_eq!(trial.is_some(), accepted);
+    let expected = Sequential.execute(env, txs, state, &NoNatives).unwrap();
+    if let Some(output) = trial {
+        assert_eq!(output, expected);
+    }
+    assert_eq!(stm.execute(env, txs, state, &NoNatives).unwrap(), expected);
+}
+
+#[test]
+fn shared_credit_checks_variable_amounts_logs_refunds_and_remaining_gas() {
+    let (stm, mut env, txs, state) = credits(&[], |i| (i % 5 + 1) as u8, U256::ZERO);
+    check_credit_trial(&stm, &env, &txs, &state, true);
+    env.gas_limit = 1_500_000;
+    check_credit_trial(&stm, &env, &txs, &state, false);
+}
+
+#[test]
+fn shared_credit_checks_each_boundary_even_when_the_final_sum_matches() {
+    // Amount 4 credits 5 and amount 5 credits 4. In a single queue the
+    // real intermediate balance must be visible to the log and return.
+    // Moving the second adjustment to the next queue must force replay.
+    let adjust = hex!("8060041481600514900301");
+    for (second, accept) in [(7, true), (50, false), (CALLS, false)] {
+        let amounts = |i| {
+            if i == 6 {
+                4
+            } else if i == second {
+                5
+            } else {
+                1
+            }
+        };
+        let (stm, env, txs, state) = credits(&adjust, amounts, U256::from(71));
+        check_credit_trial(&stm, &env, &txs, &state, accept);
+    }
+}
+
+#[test]
+fn shared_credit_declines_overflow_and_a_wrong_last_write() {
+    for (fragment, initial, accept) in [
+        (&[][..], U256::MAX - U256::from(CALLS + 3), true),
+        (&[][..], U256::MAX - U256::from(CALLS + 2), false),
+        (&hex!("8060041401")[..], U256::ZERO, false),
+    ] {
+        let (stm, env, txs, state) =
+            credits(fragment, |i| if i == CALLS - 1 { 4 } else { 1 }, initial);
+        check_credit_trial(&stm, &env, &txs, &state, accept);
+    }
+}
+
+#[test]
+fn shared_credit_does_not_exempt_other_storage_or_repeated_senders() {
+    // All calls read slot 1, but only the last writes it. Every balance
+    // prediction for slot 0 is correct. The read/write overlap must veto.
+    let extra_slot = hex!("8060041460015401600155");
+    let (stm, env, txs, state) = credits(
+        &extra_slot,
+        |i| if i == CALLS - 1 { 4 } else { 1 },
+        U256::ZERO,
+    );
+    check_credit_trial(&stm, &env, &txs, &state, false);
+
+    let (stm, env, mut txs, state) = credits(&[], |_| 1, U256::ZERO);
+    txs[CALLS - 1] = txs[0].clone();
+    check_credit_trial(&stm, &env, &txs, &state, false);
 }
 
 fn compare(code: &[u8], groups: usize, gas_limit: u64) -> EngineOutput {
@@ -183,6 +306,52 @@ fn short_queues_still_validate_aliases_between_distinct_arguments() {
 }
 
 #[test]
+fn shared_credit_rechecks_errors_on_the_serial_path() {
+    struct Fault {
+        state: FlatState,
+        key: U256,
+        reached: AtomicBool,
+    }
+    impl PreState for Fault {
+        fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+            self.state.account(address)
+        }
+        fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+            if address == TARGET && slot == self.key {
+                self.reached.store(true, Relaxed);
+                return Err(StateReadError::new("balance-dependent read"));
+            }
+            PreState::storage(&self.state, address, slot)
+        }
+        fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+            PreState::code_by_hash(&self.state, hash)
+        }
+    }
+
+    // Read storage[128 + balance]. The last call of the first queue
+    // adds 5 instead of 4. The predicted next opening is 23, the real
+    // one is 24. A fault at 151 is speculative, one at 152 is real.
+    let fragment = hex!("8160800154508060041401");
+    let (stm, env, txs, state) = credits(&fragment, |i| if i == 19 { 4 } else { 1 }, U256::ZERO);
+    let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    let mut fault = Fault {
+        state,
+        key: U256::from(151),
+        reached: AtomicBool::new(false),
+    };
+    assert_eq!(
+        stm.execute(&env, &txs, &fault, &NoNatives).unwrap(),
+        expected
+    );
+    assert!(fault.reached.load(Relaxed));
+    fault.key = U256::from(152);
+    assert!(matches!(
+        stm.execute(&env, &txs, &fault, &NoNatives),
+        Err(EngineError::State(_))
+    ));
+}
+
+#[test]
 fn distinct_arguments_require_a_storage_certificate() {
     // Increment slot k, read k without changing it, increment k mod 16,
     // or write k from the value at k xor 32. The latter two alias across
@@ -207,7 +376,7 @@ fn distinct_arguments_require_a_storage_certificate() {
         };
         assert_eq!(prefix.outcomes.len(), 2);
         let trial = stm
-            .independent_calls(&env, &txs, &state, &NoNatives, prefix)
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix, plan.credit)
             .unwrap();
         assert_eq!(trial.is_some(), independent);
         compare_calls(&stm, &env, &txs, &state);

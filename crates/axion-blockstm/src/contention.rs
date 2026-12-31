@@ -14,11 +14,33 @@ fn key(tx: &DecodedTx) -> &[u8] {
     tx.input().get(4..36).unwrap_or(tx.input())
 }
 
+/// A two-word method whose second argument matches both a debit and a
+/// credit. This only predicts a good partition. No token ABI is trusted.
+fn credit_slot(account: &revm::state::Account, tx: &DecodedTx) -> Option<U256> {
+    if tx.input().len() != 68 || !tx.value().is_zero() {
+        return None;
+    }
+    let amount = U256::from_be_slice(&tx.input()[36..]);
+    let mut changes = account.changed_storage_slots();
+    let mut debit = changes.next()?;
+    let mut credit = changes.next()?;
+    if changes.next().is_some() {
+        return None;
+    }
+    if debit.1.present_value() > debit.1.original_value() {
+        std::mem::swap(&mut debit, &mut credit);
+    }
+    (debit.1.original_value().checked_sub(amount) == Some(debit.1.present_value())
+        && credit.1.original_value().checked_add(amount) == Some(credit.1.present_value()))
+    .then_some(*credit.0)
+}
+
 pub(super) struct Calls {
     target: Address,
     long: Vec<Vec<usize>>,
     short: Vec<Vec<usize>>,
     distinct_keys: bool,
+    pub(super) credit: Option<U256>,
 }
 
 impl Calls {
@@ -49,6 +71,7 @@ impl Calls {
             long: vec![(0..txs.len()).collect()],
             short: Vec::new(),
             distinct_keys,
+            credit: None,
         };
         if txs.iter().all(|tx| key(tx) == key(first)) {
             return Some(whole(false));
@@ -94,6 +117,7 @@ impl Calls {
             long: groups,
             short,
             distinct_keys: false,
+            credit: None,
         })
     }
 
@@ -117,6 +141,7 @@ impl Calls {
         // select sender-private storage. Common reads alone are insufficient.
         let group = self.long.remove(0);
         let mut shared = Vec::new();
+        let mut credit = None;
         let mut completed = 0;
         let output = Sequential.run_until(env, txs, state, natives, prefix, |index, writes| {
             completed += 1;
@@ -134,6 +159,9 @@ impl Calls {
             }
             if index == group[0] {
                 shared.extend(account.changed_storage_slots().map(|(key, _)| *key));
+                if group.len() == txs.len() && !self.distinct_keys {
+                    credit = credit_slot(account, &txs[index]);
+                }
             } else {
                 shared.retain(|key| {
                     account
@@ -141,6 +169,20 @@ impl Calls {
                         .get(key)
                         .is_some_and(|slot| slot.is_changed())
                 });
+                if credit.is_some() && credit != credit_slot(account, &txs[index]) {
+                    credit = None;
+                }
+            }
+            // Only a whole, consecutive group can seed a balance prediction.
+            if index + 1 == SAMPLE
+                && credit.is_some()
+                && shared.len() == 1
+                && txs
+                    .iter()
+                    .all(|tx| tx.input().len() == 68 && tx.input()[..4] == txs[0].input()[..4])
+            {
+                self.credit = credit;
+                return PrefixAction::StopAfter;
             }
             if !shared.is_empty() {
                 PrefixAction::Continue

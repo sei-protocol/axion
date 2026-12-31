@@ -1,7 +1,7 @@
 //! A lane owns the last value of each destination slot it accesses.
-//! Commit only when every slot written by one lane is absent from every
-//! other lane, including their read-only sets. A failed attempt leaves
-//! the input state untouched for fallback.
+//! A single shared slot can cross contiguous lanes if every boundary
+//! matches. All other written slots must be absent from every other
+//! lane, including its read-only set. Nothing is published on failure.
 use super::*;
 use axion_engine::{AccountChange, Overlay};
 use std::collections::{BTreeMap, HashSet};
@@ -20,8 +20,8 @@ struct Slots {
 
 impl SlotView for Slots {
     fn tracks(&self, address: Address) -> bool {
-        // Every load inserts a cell, including reverted and read-only
-        // accesses. Other contracts must remain in the rejection check.
+        // Every load has a cell, including reverted and read-only accesses.
+        // Other contracts must remain in the rejection check.
         self.lean && address == self.target
     }
 
@@ -62,15 +62,54 @@ impl SlotView for Slots {
     }
 }
 
+struct Boundary {
+    key: U256,
+    opening: U256,
+    closing: U256,
+}
+
 #[derive(Default)]
 struct Lane {
     accounts: Vec<(Address, AccountInfo)>,
     fee: U256,
     cells: HashMap<U256, Cell, Fx>,
     attempted: usize,
+    boundary: Option<Boundary>,
 }
 
 impl Lane {
+    fn empty(count: usize) -> Vec<Self> {
+        (0..count).map(|_| Self::default()).collect()
+    }
+
+    /// Partition the suffix into consecutive ranges. The first opening
+    /// comes from the real prefix. Each later opening is exactly the
+    /// closing value the preceding lane must prove, including when
+    /// amounts vary. The last lane also has to prove its final value.
+    fn predict(
+        lanes: &mut [Self],
+        suffix: &[DecodedTx],
+        width: usize,
+        key: U256,
+        mut value: U256,
+    ) -> Option<U256> {
+        let chunks = suffix.chunks(width);
+        assert_eq!(lanes.len(), chunks.len());
+        for (lane, chunk) in lanes.iter_mut().zip(chunks) {
+            let opening = value;
+            for tx in chunk {
+                let amount = tx.input().get(36..)?.try_into().ok()?;
+                value = value.checked_add(U256::from_be_bytes::<32>(amount))?;
+            }
+            lane.boundary = Some(Boundary {
+                key,
+                opening,
+                closing: value,
+            });
+        }
+        Some(value)
+    }
+
     fn run(
         &mut self,
         block: &Block<'_>,
@@ -80,7 +119,7 @@ impl Lane {
         empty_prefix: bool,
     ) -> Result<bool, EngineError> {
         if queue.is_empty() {
-            return Ok(true);
+            return Ok(self.boundary.is_none());
         }
         let mut evm = block.evm_with_slots(Slots {
             target,
@@ -91,6 +130,17 @@ impl Lane {
                 Fx::default(),
             ),
         });
+        if let Some(b) = &self.boundary {
+            // Seed only the lane's backing store. The VM still does every
+            // load, gas charge, refund, branch and write in transaction order.
+            evm.ctx.journaled_state.db_mut().slots.cells.insert(
+                b.key,
+                Cell {
+                    value: b.opening,
+                    written: false,
+                },
+            );
+        }
         self.accounts.reserve(queue.len());
         for (i, outcome) in queue {
             let from = Address::from(block.txs[i].sender);
@@ -100,6 +150,9 @@ impl Lane {
             self.attempted += 1;
             let (run, writes) = match block.execute(&mut evm, i) {
                 Ok(done) => done,
+                // A wrong opening may have sent the VM down a path the
+                // serial execution never visits. Confirm on real inputs.
+                Err(Stop::Fatal(_)) if self.boundary.is_some() => return Ok(false),
                 Err(Stop::Fatal(error)) => return Err(error),
                 Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(false),
             };
@@ -147,6 +200,17 @@ impl Lane {
             *outcome = Some(run.outcome);
         }
         self.cells = std::mem::take(&mut evm.ctx.journaled_state.db_mut().slots.cells);
+        if let Some(b) = &self.boundary {
+            // This is the only cell exempt from the cross-lane sort. Its
+            // actual final VM write must equal the next lane's initial value.
+            if !self
+                .cells
+                .remove(&b.key)
+                .is_some_and(|c| c.written && c.value == b.closing)
+            {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 }
@@ -187,7 +251,7 @@ fn certify(
     block: &Block<'_>,
     start: usize,
     homes: &[usize],
-    workers: usize,
+    mut lanes: Vec<Lane>,
     mut gas: u64,
     discarded: &mut usize,
     lean: bool,
@@ -200,12 +264,11 @@ fn certify(
         return Ok(None);
     }
     let mut results: Vec<_> = (0..n).map(|_| None).collect();
-    let mut queues: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut queues: Vec<Vec<_>> = (0..lanes.len()).map(|_| Vec::new()).collect();
     assert_eq!(homes.len(), n);
     for (j, out) in results.iter_mut().enumerate() {
         queues[homes[j]].push((start + j, out));
     }
-    let mut lanes: Vec<_> = (0..workers).map(|_| Lane::default()).collect();
     let ok = lanes
         .par_iter_mut()
         .zip(queues)
@@ -261,7 +324,15 @@ pub(super) fn attempt(
         storage: mut updates,
         fee,
         results,
-    })) = certify(block, start, homes, workers, gas, discarded, lean)
+    })) = certify(
+        block,
+        start,
+        homes,
+        Lane::empty(workers),
+        gas,
+        discarded,
+        lean,
+    )
     else {
         return Ok(None);
     };
@@ -304,7 +375,7 @@ pub(super) fn attempt(
 
 impl BlockStm {
     /// Resume a stopped, non-rejected prefix without changing the GASLIMIT
-    /// opcode. Every suffix account and slot read sees that exact prefix.
+    /// opcode. Anchor the first lane at that exact prefix.
     pub(super) fn independent_calls(
         &self,
         env: &Env,
@@ -312,6 +383,7 @@ impl BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
         mut prefix: EngineOutput,
+        credit: Option<U256>,
     ) -> Result<Option<EngineOutput>, EngineError> {
         let first = &txs[0];
         let Some(target) = first.to() else {
@@ -338,11 +410,6 @@ impl BlockStm {
             };
             gas = gas.saturating_sub(result.tx_gas_used());
         }
-        let overlay = Overlay {
-            base: state,
-            changes: &prefix.changes,
-        };
-        let block = Block::new(Interpreter::Revm, env, suffix, &overlay, natives, 0)?;
         // Keep several short queues per worker so that a slow call does not
         // strand the other workers. The proof treats each queue separately.
         let queues = self
@@ -352,8 +419,29 @@ impl BlockStm {
             .min(suffix.len().div_ceil(16));
         let width = suffix.len().div_ceil(queues);
         let homes = (0..suffix.len()).map(|i| i / width).collect::<Vec<_>>();
+        let mut lanes = Lane::empty(suffix.len().div_ceil(width));
+        // The research publisher can use non-contiguous assignments. Only
+        // this schedule may seed the shared cell from a prefix sum.
+        let closing = if let Some(key) = credit {
+            let Some(value) = prefix
+                .changes
+                .get(&target)
+                .and_then(|a| a.storage.get(&key))
+                .and_then(|&v| Lane::predict(&mut lanes, suffix, width, key, v))
+            else {
+                return Ok(None);
+            };
+            Some((key, value))
+        } else {
+            None
+        };
+        let overlay = Overlay {
+            base: state,
+            changes: &prefix.changes,
+        };
+        let block = Block::new(Interpreter::Revm, env, suffix, &overlay, natives, 0)?;
         let mut discarded = 0;
-        let result = certify(&block, 0, &homes, queues, gas, &mut discarded, true);
+        let result = certify(&block, 0, &homes, lanes, gas, &mut discarded, true);
         // No shared versions to free. Avoid two parallel drop passes.
         block.defer_drop();
         let Some(Certified {
@@ -369,7 +457,10 @@ impl BlockStm {
                 .fetch_add(discarded as u64, Relaxed);
             return Ok(None);
         };
-        // Both opening calls touched the destination. Its account is
+        if let Some((key, value)) = closing {
+            storage.insert(key, value);
+        }
+        // The opening calls touched the destination. Its account is
         // already present and no suffix call changed its fields.
         let Some(destination) = prefix.changes.get_mut(&target) else {
             return Ok(None);

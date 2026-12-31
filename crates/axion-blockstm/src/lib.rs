@@ -192,7 +192,7 @@ impl BlockStm {
                 PrefixRun::Stopped(prefix) => {
                     let opening = prefix.outcomes.len();
                     if let Some(output) =
-                        self.independent_calls(env, txs, state, natives, prefix)?
+                        self.independent_calls(env, txs, state, natives, prefix, plan.credit)?
                     {
                         METRICS
                             .verified_private
@@ -205,6 +205,16 @@ impl BlockStm {
                         return Ok(Some(output));
                     }
                     METRICS.discarded_prefix.fetch_add(opening as u64, Relaxed);
+                    if plan.credit.is_some() {
+                        // We already observed a serial dependency. A failed
+                        // prediction should not trigger another STM trial.
+                        METRICS.record_attempted(
+                            RoadOutcome::Fallback,
+                            0,
+                            [0; ConflictKind::ALL.len()],
+                        );
+                        return Ok(None);
+                    }
                 }
                 PrefixRun::Unavailable => {}
             }

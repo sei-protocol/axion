@@ -105,6 +105,13 @@ pooled across the same fixtures.
 
 ### Time inside the engine
 
+Set `AXION_FOLLOW_BULK=1` on both builds to start the global Rayon pool
+at the same bulk priority as `axion-follow`. Run the test alone in a
+fresh process. Recovery and sealing workers already request this
+priority. Without the flag, execution inherits the test runner's
+priority, which can leave the other pools waiting for CPU under load
+on Linux. Keep these two settings separate when comparing timings.
+
 Set `AXION_FOLLOW_ENGINE_TIME=1` on both builds to time the configured
 engine inside each plan. The wrapper lives only in the replay test.
 It times the whole engine invocation, including scheduling, VM calls,

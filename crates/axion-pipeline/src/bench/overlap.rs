@@ -196,6 +196,14 @@ fn replay(
 #[test]
 #[ignore = "set AXION_FOLLOW_BENCH to signed fixture directories and run alone"]
 fn signed_overlap() {
+    // The follower lowers the priority of all three worker pools. The
+    // test binary otherwise lowers only the recovery and sealing pools.
+    if env::var("AXION_FOLLOW_BULK").is_ok_and(|v| v == "1") {
+        rayon::ThreadPoolBuilder::new()
+            .start_handler(|_| crate::priority::bulk())
+            .build_global()
+            .expect("run signed_overlap alone in a fresh process");
+    }
     let number = |name, default| env::var(name).map_or(default, |v| v.parse::<usize>().unwrap());
     let road = number("ROAD", 500);
     let mode = number("ENGINE", 51);

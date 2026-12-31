@@ -648,6 +648,98 @@ delay.
 The [next comparison](../axion-executor/README.md) measures receipt
 construction and state staging after the engine returns.
 
+## ERC-20 transfers with distinct recipients
+
+We repeated the two nonzero ERC-20 workloads from the broader
+comparison against the branch point `3d9070a`. Before the changes
+below, `e7d5bb6` won 28 of 32 follower pairs and processed 29.6%
+more transfers per second in aggregate. The earlier pooled slowdown
+did not repeat. Inside the engine, however, disjoint transfers still
+took 9.6% longer in total. That comparison used inherited Rayon
+priority. The new comparison below sets it explicitly, so the two
+ratios should be kept separate.
+
+The original private-book schedule required identical calldata. Token
+transfers to different recipients missed that path, even if each sender
+and recipient appeared only once. The executor now also considers a
+road with a common target, zero native value, a common selector and
+input length, and distinct first ABI words. These conditions select a
+trial. They give no guarantee about the slots accessed by the contract.
+
+The first two calls execute in order. When both access destination
+storage and their changed slots are disjoint, the existing
+[private storage check](#private-books) can keep their output and run
+the suffix in parallel. This includes zero-token transfers that leave
+both balances unchanged. The suffix sees the opening reads and writes
+through the overlay. A subsequent write takes precedence over a cached
+read. If the opening calls share a write, the existing four-call probe
+can continue sequentially. Cross-queue aliases, repeated senders or
+insufficient remaining gas still require ordinary execution from the
+original state.
+
+Receipt hashing also reuses an encoding buffer, hashes event data
+directly from the log and skips the intermediate tree vector for a
+single event. A separate reference test compares the encoded roots
+below, at and above the threshold for parallel hashing.
+
+### Measurements against `e7d5bb6`
+
+Each row covers 160 paired roads of 500 signed calls. Times are median
+paired changes in elapsed time. The engine includes certification.
+Whole-road time includes decoding, planning, sealing and apply.
+
+| Token transfers | Engine | Engine wins | Whole road | Whole-road wins |
+|---|---:|---:|---:|---:|
+| Distinct recipients, empty the sender | −13.2% | 109 | −1.7% | 87 |
+| Distinct recipients, leave one unit | −13.5% | 107 | −1.4% | 87 |
+| Distinct recipients, zero amount | −13.9% | 99 | −5.7% | 99 |
+| One shared recipient | +1.5% | 76 | −4.1% | 91 |
+| Mixed recipients within a road | −4.5% | 89 | −4.7% | 94 |
+
+Across the three distinct-recipient rows the executor retained 960
+opening calls and certified 239,040 suffix calls without discarding any.
+Across all five rows median road time fell 3.2% and total time fell
+3.2%. The shared and mixed rows bypassed the new private trial.
+For mixed recipients, total road time rose 5.0% despite the lower
+median. These local runs were sensitive to host load.
+
+On a separate correctness pass, VM outcomes matched sequential execution
+on 596,000 signed inputs across 30 schedules using default Block-STM and
+56,000 more on mode 51. The two builds agreed on gas, receipt counts and
+all five hashes on 1,304 roads. The only discarded opening calls were
+the 97 on the two mixed book fixtures. Neither build needed a late
+fallback.
+
+### Concurrent ERC-20 follower
+
+We ran eight passes in each sender-cache condition on a nine-CPU
+host. Each pair covered 20,000 transfers through the follower. Both
+builds used mimalloc, eight workers per pool and the follower's bulk
+priority for execution, recovery and sealing. The test processes
+alternated after whole replays. We reversed the fixtures and binaries
+after four passes. Each row pools cold and fully cached runs.
+
+| Transfers | Median engine | Median wall | Total wall | Wall wins |
+|---|---:|---:|---:|---:|
+| Distinct recipients, empty the sender | −20.2% | −13.3% | −33.0% | 13/16 |
+| Distinct recipients, leave one unit | −21.6% | −5.3% | −17.0% | 11/16 |
+| Distinct recipients, zero amount | −24.4% | −9.7% | −2.6% | 11/16 |
+| One shared recipient | −1.3% | +3.3% | +26.6% | 7/16 |
+
+Across all 64 pairs the median wall time fell 8.3% and summed time
+fell 2.0%. Summed cold time rose 1.4% and summed cached time fell 7.9%.
+The shared-recipient workload was particularly noisy. One cold pair
+took 0.714 and 3.185 seconds. Its engine took 0.150 and 0.172 seconds,
+while the wait for sealing increased by 0.973 seconds. All samples
+are included.
+
+A separate repeat focused on the same shared recipient. The original
+one-unit balance fixture took 1.1% longer at the median and 2.3% less
+time in total (7/16 wins). Starting with two units per sender, median
+time rose 6.7% and total time rose 27.4% (5/16 wins). No shared-recipient
+gain is established. The next comparison should isolate delays in
+planning, sealing and apply on a machine with a stable CPU allocation.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)
@@ -906,3 +998,46 @@ For the diagnostic worker profile on `8caf4ff`, time `Block::work`,
 flag. Time `memory.changes()` separately inside `Block::finish` and
 divide each duration by that road's engine time. Run one pass of
 the five `calls_fast` fixtures outside the paired measurements.
+
+### Replaying ERC-20 transfers
+
+Use the frontier binaries before and after the change as `OLD` and
+`NEW`. Use the fixture generator above and the within-road
+`blend-erc20` fixture. Derive the partial-balance control from the
+one-unit transfer fixture by doubling the initial token balances.
+This keeps every signed transaction unchanged.
+
+```sh
+set -eu
+out=$(mktemp -d)
+dest="$LOADS/partial-disjoint"
+mkdir "$dest"
+cp "$LOADS/erc20-disjoint/txs.bin" "$dest/"
+sed '/^S /s/1$/2/' "$LOADS/erc20-disjoint/genesis.txt" > "$dest/genesis.txt"
+lab=crates/axion-giga/examples/frontier
+export RAYON_NUM_THREADS=8 FOLLOW_PLAN=1
+unset CHECK_OUTPUT RECOVERY_ONLY
+forward="$LOADS/erc20-disjoint,$dest,$LOADS/erc20-shared,$LOADS/erc20-transfer,$LOADS/blend-erc20"
+reverse="$LOADS/blend-erc20,$LOADS/erc20-transfer,$LOADS/erc20-shared,$dest,$LOADS/erc20-disjoint"
+python3 -B "$lab/stages.py" "$OLD" "$NEW" "$forward" 20000 500 8 2 1 > "$out/forward.csv"
+python3 -B "$lab/stages.py" "$NEW" "$OLD" "$reverse" 20000 500 8 2 1 > "$out/reverse.csv"
+```
+
+Swap the build labels back in the second CSV. For each fixture and
+timer, take the median of the individual paired elapsed-time changes
+across both orders. Run a separate untimed pass with
+`CHECK_OUTPUT=1` for direct comparison with sequential VM outcomes.
+
+For the [paired follower](../axion-pipeline/bench/README.md#time-inside-the-engine),
+use the same test harness on both revisions. Copy the bulk-priority
+initialisation to the reference test. We built the release test with
+`pq` and mimalloc, fixed the test to mode 1 without the experimental
+engine, and seeded the local admission cache with
+`keep(tx.tx().hash, tx.tx().sender, 1)` on both revisions. Count
+`senders_taken` in place of `forwarded_senders_taken`. Set
+`AXION_FOLLOW_BULK=1 AXION_FOLLOW_ENGINE_TIME=1 ENGINE=1 ROAD=500 PROFILES=0,100 PASSES=4`.
+Use eight workers in each pool. Start with `erc20-disjoint`,
+`erc20-shared`, `erc20-transfer` and `partial-disjoint`. Reverse
+both builds and fixtures for the second run. Repeat with
+`erc20-shared` and `partial-shared`, deriving the latter from
+`erc20-shared` in the same way as the partial-balance control above.

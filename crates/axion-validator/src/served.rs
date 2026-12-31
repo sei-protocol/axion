@@ -250,11 +250,22 @@ impl Disk {
     }
 }
 
-/// What a lookup among the served roads found: a copy of what is held in
-/// memory, or a road to read from disk.
+/// What a lookup among the served roads found in memory or on disk.
 pub enum Found<T> {
     Held(T),
     OnDisk(Arc<Disk>, u64),
+}
+
+/// Keeps the selected block available if its road is evicted during a read.
+pub(crate) struct BlockRef {
+    record: Arc<Record>,
+    offset: usize,
+}
+
+impl BlockRef {
+    pub(crate) fn get(&self) -> &Block {
+        &self.record.blocks[self.offset]
+    }
 }
 
 /// What the log thread writes: a road, and the AppQCs added since the last
@@ -581,10 +592,22 @@ impl Served {
 
     /// The lane block at `offset` among road `index`'s headers, if served.
     pub fn block(&self, index: u64, offset: u64) -> Option<Found<Block>> {
+        Some(match self.block_ref(index, offset)? {
+            Found::Held(b) => Found::Held(b.get().clone()),
+            Found::OnDisk(disk, index) => Found::OnDisk(disk, index),
+        })
+    }
+
+    /// Pins an in-memory block so the caller can copy it after releasing the lock.
+    pub(crate) fn block_ref(&self, index: u64, offset: u64) -> Option<Found<BlockRef>> {
         let i = self.roads.partition_point(|(r, ..)| *r < index);
         if let Some((_, record, _)) = self.roads.get(i).filter(|(r, ..)| *r == index) {
-            let b = record.blocks.get(usize::try_from(offset).ok()?)?;
-            return b.header.is_some().then(|| Found::Held(b.clone()));
+            let offset = usize::try_from(offset).ok()?;
+            record.blocks.get(offset)?.header.as_ref()?;
+            return Some(Found::Held(BlockRef {
+                record: record.clone(),
+                offset,
+            }));
         }
         let (first, end) = self.disk.window();
         (first..end)
@@ -915,10 +938,15 @@ mod tests {
         assert_eq!(s.block_now(1, 0), None);
         assert_eq!(s.block_now(1, 1), Some(lane.clone()));
         assert_eq!(s.block_now(1, 2), None);
+        let Some(Found::Held(read)) = s.block_ref(1, 1) else {
+            panic!("expected the lane block in memory");
+        };
+        assert!(std::ptr::eq(read.get(), &s.roads[0].1.blocks[1]));
 
         s.push_road(2, qc(2), Vec::new()).unwrap();
         assert_eq!(s.bytes, qc(2).encoded_len());
         assert_eq!(s.roads.front().unwrap().0, 2);
+        assert_eq!(read.get(), &lane);
         writer.send(first).unwrap();
         writer.send(pending.recv().unwrap()).unwrap();
         s.writes.as_mut().unwrap().0 = writer;

@@ -207,10 +207,14 @@ impl Lanes {
     }
 
     pub fn block(&self, validator: &[u8; 32], number: u64) -> Option<&SignedBlock> {
+        Some(&self.held_block(validator, number)?.signed)
+    }
+
+    pub(crate) fn held_block(&self, validator: &[u8; 32], number: u64) -> Option<&Arc<HeldBlock>> {
         let lane = self.lanes.get(validator)?;
         let i = number.checked_sub(lane.first)?;
         let (_, block) = lane.blocks.get(usize::try_from(i).ok()?)?;
-        Some(&block.signed)
+        Some(block)
     }
 
     /// A carried block gets a new signature and a fresh cache together.
@@ -382,7 +386,8 @@ impl Lanes {
     /// The lane's parent becomes the dropped block `first - 1`, else `parent`,
     /// the header hash of that block if the caller knows it.
     pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Option<Hash>) {
-        self.prune_keeping(validator, first, parent, |_, _| {});
+        // A finalised road may still hold the block. Drop only the lane's reference.
+        self.prune_with(validator, first, parent, |_, _| {});
     }
 
     /// Like [`Self::prune`], passing each dropped block and its header hash to
@@ -394,6 +399,20 @@ impl Lanes {
         parent: Option<Hash>,
         mut keep: impl FnMut(Hash, Block),
     ) {
+        self.prune_with(validator, first, parent, |h, b| {
+            if let Some(msg) = Arc::unwrap_or_clone(b).signed.msg {
+                keep(h, msg);
+            }
+        });
+    }
+
+    fn prune_with(
+        &mut self,
+        validator: &[u8; 32],
+        first: u64,
+        parent: Option<Hash>,
+        mut keep: impl FnMut(Hash, Arc<HeldBlock>),
+    ) {
         let Some(lane) = self.lanes.get_mut(validator) else {
             return;
         };
@@ -404,9 +423,7 @@ impl Lanes {
         let drop = skip.min(lane.blocks.len() as u64);
         let mut last = None;
         for (h, b) in lane.blocks.drain(..drop as usize) {
-            if let Some(msg) = Arc::unwrap_or_clone(b).signed.msg {
-                keep(h, msg);
-            }
+            keep(h, b);
             last = Some(h);
         }
         lane.first = first;

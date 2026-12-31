@@ -1245,6 +1245,44 @@ fn rank_one_leader(window: u64) -> (Net, Arc<Node>) {
 }
 
 #[tokio::test]
+async fn committed_road_moves_lane_payload_unless_a_sender_shares_it() {
+    for shared in [false, true] {
+        let (_net, node) = rank_one_leader(3);
+        let tx = Tx {
+            raw: vec![7; 1024],
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+            ..Default::default()
+        };
+        node.submit(tx, 0, U256::ZERO, node.index(), false).unwrap();
+        let payload = tick_lane(&node).await.unwrap();
+        let tx_ptr = |b: &Block| b.payload.as_ref().unwrap().txs[0].as_ptr();
+        let (original, sending) = {
+            let st = node.lock();
+            let held = st.lanes.held_block(&node.key, 0).unwrap();
+            (
+                tx_ptr(held.signed.msg.as_ref().unwrap()),
+                shared.then(|| held.clone()),
+            )
+        };
+        commit_lane_road(&node, true);
+
+        // This node has no sync task running, so the first road is still queued.
+        let st = node.lock();
+        assert!(st.lanes.block(&node.key, 0).is_none());
+        let road = st.unserved.front().unwrap();
+        assert!(road.complete());
+        assert_eq!(st.unserved_bytes, road.bytes());
+        let block = road.blocks[0].as_ref().unwrap();
+        assert_eq!(block.payload.as_ref(), Some(&payload));
+        assert_eq!(tx_ptr(block) == original, !shared);
+        if let Some(sending) = sending {
+            assert_eq!(sending.signed.msg.as_ref(), Some(block));
+        }
+    }
+}
+
+#[tokio::test]
 async fn idle_lane_seals_once_at_its_nonzero_slot() {
     let (_net, node) = rank_one_leader(3);
     // The second window starts with a nonzero committed lane prefix.

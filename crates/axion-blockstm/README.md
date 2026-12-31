@@ -156,6 +156,174 @@ setting use only the first three fixtures. Prefix every name with
 size and the variability of host scheduling limit the precision of
 these estimates.
 
+## Choosing when to speculate
+
+A block can have a thousand identical calls to a contract and still
+have no conflicts. For instance, the private order book selects storage
+by sender. Different methods can also modify the same book. We use
+calldata to choose what to inspect and actual storage changes to choose
+a schedule. The policy has no history across blocks.
+
+The default revm scheduler considers roads of at least 64 calls that
+pass its ordinary worker, gas and size checks. Calls must have one
+destination and value, 4 to 256 bytes of input and at most 2 million
+declared gas each. It skips network natives, registry operations and
+authorization lists. The existing wide-fee, native payment and explicit
+research schedules retain their own dispatch.
+
+1. Group calls by the first ABI word, or by the entire input if shorter.
+   Skip grouping when the first 32 calls have no repeated key. Keep up
+   to eight groups, largest first, breaking ties by first occurrence.
+   Each must cover at least 16 calls and a sixteenth of the road. At
+   least one must cover a tenth. These thresholds bound the time spent
+   sampling short queues.
+2. If one group covers at least 60% and four of its calls occur within
+   the first 12 transactions, start sequentially. Run every intervening
+   transaction in order. Intersect the destination slots changed by
+   those four calls. If any slot survives, continue in the same VM with
+   the same gas pool, outcomes, batch checks and state cache. If the
+   intersection empties, an input is rejected or the sample exceeds
+   the storage bound, discard the private prefix and skip that group
+   when seeding STM. A state or execution error propagates normally.
+3. With distinct senders, run the first two transactions of each
+   remaining group as ordinary STM jobs before starting the workers.
+   Their writes and reads stay in multi-version memory and the run
+   buffers. A common changed slot queues the rest of that group in
+   order. Groups without that evidence stay on the ordinary ready
+   queue. The worker limit is the configured maximum capped at one
+   plus the road length divided by the largest linked group, rounded
+   up. The extra capacity allows concurrent validation. Repeated
+   senders retain the existing sender queues.
+
+Both tests bound the storage sample at 64 entries per call. The
+sequential test counts storage entries at the destination. STM samples
+up to 64 written locations across accounts and declines resets. All
+STM jobs, including the early pair, must pass ordinary validation. An
+earlier write by another group can invalidate a sampled result. Gas
+limit repair and the contention fallback still apply. A wrong prediction
+can waste time but cannot certify a transaction or publish a partial
+block.
+
+For engine arm 1 in `frontier`, `action=0` now identifies direct
+sequential execution. A later switch from STM has `action=1` and
+`fallback=1`. The `discarded` column counts executed transactions
+in a declined sequential prefix. The `reruns` column still counts
+validation aborts. Neither column counts waits on estimates.
+
+## Checking the dispatch
+
+We compared `6fa3d86` with `407ab46` on 26 signed schedules. The
+separate output check matched the sequential engine on 516,000 inputs.
+All 1,032 paired roads agreed across builds on receipt counts, gas
+and five hashes. The new build chose sequential execution directly
+on 222 roads. It finished the other 810 through the parallel engine.
+The old build fell back after speculation on 312 roads. The new one
+had no late fallbacks in this check. These counts can vary when worker
+timing changes. We also checked 56,000 inputs on the separate mode 51
+research path.
+
+The differential tests include a pair of groups that write disjoint
+counters but each read both. Both groups initially qualify for queueing.
+The later publication of a preceding transaction makes a sampled read
+stale. The test checks the resulting recurrence against sequential
+execution. A separate test with independent groups checks that the four
+early jobs are among the 96 executions, with no repeats.
+
+## Repeated-call timings
+
+These runs exclude the extra sequential check. The table compares
+`6fa3d86` with `407ab46` on eight workers, one pass in each fixture
+order. Each row reports the median paired percentage change on roads
+of 500 transactions. Negative changes mean less time. Whole-road time
+includes decoding, planning, sealing and applying the block without
+overlap between successive roads. We pooled the two within-road blend
+schedules, each with five levels of sharing.
+
+| Fixture | Pairs | Old fallbacks | New direct sequential | Old aborts | New aborts | Engine | Whole road |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared ERC-20 | 80 | 80 | 80 | 3,963 | 0 | −12.0% | −2.5% |
+| One book | 80 | 80 | 80 | 3,548 | 0 | −5.3% | −3.4% |
+| Two books | 80 | 80 | 0 | 3,784 | 0 | −24.4% | −14.4% |
+| Four books | 80 | 80 | 0 | 7,082 | 0 | −52.6% | −36.2% |
+| Eight books | 80 | 17 | 0 | 24,701 | 0 | −16.8% | −7.5% |
+| Four books, mixed methods | 80 | 80 | 0 | 6,651 | 0 | −53.9% | −35.1% |
+| Changing market mix | 80 | 34 | 32 | 12,995 | 0 | −10.7% | −3.9% |
+| Mixed holdout | 64 | 32 | 12 | 9,478 | 1,245 | −11.7% | −9.2% |
+| Zipf | 80 | 0 | 0 | 14,465 | 3,910 | −2.5% | +2.4% |
+| Short queues | 80 | 0 | 0 | 12,580 | 12,435 | +3.4% | −0.9% |
+| Private books | 80 | 0 | 0 | 0 | 0 | +9.4% | −2.2% |
+| Disjoint ERC-20 | 80 | 0 | 0 | 0 | 0 | +4.3% | 0.0% |
+| Zero-value ERC-20 | 80 | 0 | 0 | 0 | 0 | +0.4% | +2.2% |
+| Blended books | 160 | 86 | 64 | 12,258 | 131 | −6.0% | −4.6% |
+| Blended ERC-20 | 160 | 67 | 64 | 15,245 | 107 | −6.8% | −1.7% |
+
+Across these 1,344 pairs, 332 roads ran directly in sequence. The
+remaining 1,012 finished in parallel. There were no late fallbacks
+in the new build. Validation aborts fell from 126,750 to 17,828.
+The median paired changes were −9.6% in the engine and −5.5% over
+the whole road. Summed times fell 23.0% and 11.4% respectively. These
+figures depend on the fixture mix and cannot predict network throughput.
+
+The shared book still has a serial dependency. Its gain comes from
+avoiding the discarded STM attempt. The larger gain on four books
+comes from executing four independent queues concurrently. In the
+mixed-method case the new engine won 79 of 80 pairs.
+
+The prefix check discarded 354 completed calls. Private books accounted
+for 160, exactly two per road. The other 194 came from the blended
+book schedules. Identical inputs are therefore a real cost on private
+storage even when validation never aborts. The Zipf case also shows
+why fewer aborts alone do not establish a wall-time gain.
+
+## Follower results with repeated calls
+
+Each pair here covers a fresh chain and 20,000 signed transactions.
+We reversed both launch and fixture order for the second run and kept
+all samples. The follower overlaps decoding, execution, sealing and
+application. Each batch has its tip, gas and computed hashes checked
+against the serial reference.
+
+| Workload | Sender cache | Total old (s) | Total new (s) | Median elapsed change | Faster |
+| --- | --- | ---: | ---: | ---: | ---: |
+| One book | Full | 11.704 | 10.846 | −6.3% | 9/12 |
+| Four books | Full | 12.295 | 8.328 | −32.4% | 12/12 |
+| Four books, mixed methods | Full | 12.231 | 6.855 | −45.4% | 12/12 |
+| Private books | Full | 6.923 | 8.238 | +12.7% | 3/12 |
+| One book | Cold | 10.123 | 8.334 | −12.3% | 6/8 |
+| Four books | Cold | 9.729 | 5.893 | −38.4% | 8/8 |
+
+Four books improved in both cache settings. The smaller single-book
+effect varied with launch order. For example, the median cold saving
+was 26.3% in one order and 9.2% in the other. Private books ran slower
+in both orders with cached senders. Treat the exact percentages as
+local replay estimates.
+
+## Comparison with sequential execution
+
+The comparison against the previous STM build includes the cost of
+its frequent restarts. To isolate parallelism, we also interleaved the
+new build with the sequential reference on the same inputs. The table
+shows median reference time divided by new time across 80 pairs per
+fixture. Values above one mean the new scheduler was faster.
+
+| Fixture | Engine speedup | Whole-road speedup |
+| --- | ---: | ---: |
+| One book | 0.98× | 0.98× |
+| Two books | 1.26× | 1.10× |
+| Four books | 1.80× | 1.37× |
+| Eight books | 2.41× | 1.57× |
+| Four books, mixed methods | 2.02× | 1.47× |
+| Private books | 2.98× | 1.66× |
+
+On one shared book, the new engine stays near sequential speed. On
+private books the old parallel path remains preferable. In a separate
+four-pass comparison with the old build, the new one took 8.1% longer
+in the engine on the median private road. Across those 160 pairs,
+median whole-road time fell 1.1% while summed whole-road time rose
+0.7%. Disjoint ERC-20 engine time fell 2.2% on the median road in
+that repeat. The small effects on the disjoint control changed sign
+across runs.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)
@@ -236,3 +404,82 @@ For the instrumented counts, time `Block::work` and `handler.run` per
 worker in a disposable build. Count `worker.execute` attempts and
 `memory.record` calls in `try_execute`. The diagnostic run used the
 three ERC-20 fixtures, both order books and the mixed holdout.
+
+### Shared contract calls
+
+For the scheduling comparison set `OLD` to the `407ab46` binary and
+`NEW` to `6fa3d86`. Keep the `run_pair` function and environment above.
+Use the existing order-flow fixtures and generate the extra schedules
+from the same pinned inputs. Set `SEI_LOAD` to the pinned checkout.
+
+```sh
+python3 -B "$lab/markets.py" "$SEI_LOAD" "$LOADS"
+python3 -B "$lab/blend.py" "$LOADS" "$LOADS"
+python3 -B "$lab/blend.py" "$LOADS" "$LOADS/holdout" --holdout
+run_pair calls 1 erc20-shared clob-shared clob-2 clob-4 clob-8 flow-cross flow-shift \
+    flow-holdout flow-zipf flow-tail clob erc20-disjoint erc20-transfer blend-clob blend-erc20
+run_pair calls_rev 1 blend-erc20 blend-clob erc20-transfer erc20-disjoint clob \
+    flow-tail flow-zipf flow-holdout flow-shift flow-cross clob-8 clob-4 clob-2 clob-shared erc20-shared
+run_pair hold 1 holdout/blend-clob holdout/blend-erc20
+run_pair hold_rev 1 holdout/blend-erc20 holdout/blend-clob
+```
+
+The following pools the two blend schedules by fixture name. It prints
+road count, old and new fallbacks, new direct sequential choices, new
+discarded prefix transactions, old and new validation aborts, and median
+percentage changes in engine and whole-road duration.
+
+```sh
+PYTHONPATH="$lab" python3 -B - "$out/calls.csv" "$out/calls_rev.csv" "$out/hold.csv" "$out/hold_rev.csv" <<'PY'
+from pathlib import Path
+from statistics import median
+import sys
+from stages_report import read_pairs
+
+def result(pair):
+    a, b = zip(*pair)
+    def total(side, key):
+        return sum(r[key] for r in side)
+    def med(key):
+        return 100 * (median(y[key] / x[key] for x, y in pair) - 1)
+    print(len(pair), total(a, "fallback"), total(b, "fallback"),
+          len(pair) - total(b, "action"), total(b, "discarded"),
+          total(a, "reruns"), total(b, "reruns"),
+          round(med("engine"), 1), round(med("wall"), 1))
+
+rows = {}
+for path in sys.argv[1:]:
+    for name, old, new in read_pairs(Path(path)):
+        rows.setdefault(name, []).append((old, new))
+for name, pair in rows.items():
+    print(name, end=" ")
+    result(pair)
+PY
+```
+
+For the separate `CHECK_OUTPUT=1` pass use the first fixture order,
+adding `transfer`, `transfer-one`, `transfer-tight`, `transfer-hub`,
+`transfer-fan`, `transfer-hub-wide`, `mix-clob`, `mix-erc20` and
+`erc20-switch`. Keep the two holdout blends in their own invocation.
+Repeat the three `flow-holdout`, `flow-zipf` and `flow-tail` fixtures
+with arm 51 as a check on the separate research schedule.
+
+For the [overlapped follower](../axion-pipeline/bench/README.md#reproduce-the-comparison)
+use the same two revisions, `ENGINE=1` and the mimalloc builds.
+Use `PROFILES=100 PASSES=6` with `clob-shared,clob-4,flow-cross,clob`
+and `PROFILES=0 PASSES=4` with `clob-shared,clob-4`. Prefix every
+fixture with `$LOADS/`. For each setting, repeat with both the fixture
+order and the binaries reversed. Restore the baseline and candidate
+labels before pooling pairs.
+
+For the longer private control run `run_pair control 4 erc20-disjoint clob`
+with the same two frontier binaries. To compare the new scheduler with
+the reference VM in the same binary, run
+
+```sh
+files="$LOADS/clob-shared,$LOADS/clob-2,$LOADS/clob-4,$LOADS/clob-8,$LOADS/flow-cross,$LOADS/clob"
+PAIRED=1 nice -n 19 "$NEW" "$files" 20000 500 8 2 0,1 > "$out/reference.csv"
+```
+
+Match on fixture, repetition and road number. For each fixture, take
+the median of the per-road ratio of arm 0 time to arm 1 time.

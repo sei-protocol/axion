@@ -249,6 +249,14 @@ pub(super) fn cap_proposal(
     }
 }
 
+/// Waits until `at`, or forever without one.
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Node {
     /// Proposes, produces lane blocks and times views out until an error.
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -285,14 +293,20 @@ impl Node {
             #[cfg(not(feature = "sedna"))]
             let sedna_ready = std::future::pending::<()>();
 
-            // A view entered on a TimeoutQC is proposed in at once, as its
-            // road has already waited out a view.
+            let (held, paced) = {
+                let st = self.lock();
+                (st.held, !st.pace.interval.is_zero())
+            };
+            // A view is proposed in as soon as it starts or its road is due.
+            // Without a road interval, only the tick paces first views.
             let lane = tokio::select! {
                 _ = tick.tick() => Some(true),
                 _ = sedna_ready => Some(false),
+                () = sleep_until(held) => None,
                 r = views.changed() => {
                     r.map_err(other)?;
-                    if views.borrow_and_update().is_none_or(|v| v.number == 0) {
+                    let view = *views.borrow_and_update();
+                    if view.is_none_or(|v| v.number == 0 && !paced) {
                         continue;
                     }
                     None

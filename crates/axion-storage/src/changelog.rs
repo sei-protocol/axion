@@ -23,7 +23,7 @@ use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
 use axion_lthash::LtHash;
 
-use crate::storage::{self, crash, Result, Retention, Split, State, OTHER_NETWORK};
+use crate::storage::{self, crash, Result, Retention, Split, State, OLD_TIP, OTHER_NETWORK};
 use crate::store::{array, database_byte, database_of, hashes, RedbHistory};
 use crate::Computed;
 
@@ -617,7 +617,11 @@ type Tipped = (u64, u64, Tip, LtHash, BTreeMap<u64, Computed>);
 
 fn decode_tip(bytes: &[u8]) -> Result<Tipped> {
     const FIXED: usize = 8 + 8 + 64 + 2048;
-    if bytes.len() < FIXED || !(bytes.len() - FIXED).is_multiple_of(8 + 128) {
+    let extra = bytes.len().checked_sub(FIXED).map(|n| n % (8 + 128));
+    if extra == Some(32) {
+        return Err(OLD_TIP.into());
+    }
+    if extra != Some(0) {
         return Err(format!("tip of {} bytes", bytes.len()).into());
     }
     let next = u64::from_be_bytes(array(&bytes[..8])?);
@@ -752,6 +756,14 @@ mod tests {
         (0..n)
             .map(|i| [b"evm/\x03".as_slice(), &[i; 20]].concat())
             .collect()
+    }
+
+    #[test]
+    fn names_an_older_tip_format() {
+        for unchecked in 0..3 {
+            let old = vec![0; 8 + 8 + 96 + 2048 + unchecked * (8 + 128)];
+            assert_eq!(decode_tip(&old).err().unwrap().to_string(), OLD_TIP);
+        }
     }
 
     #[test]

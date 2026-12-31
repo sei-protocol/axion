@@ -27,6 +27,11 @@ pub struct Computed {
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Tips held a third hash, 32 bytes more, before `block_info` rows replaced
+/// the cursor row.
+pub(crate) const OLD_TIP: &str = "the state was saved in an older format; \
+    start from an empty data directory, or import or restore a current snapshot into one";
+
 /// Why a store refuses state from a different network or an older commitment.
 pub const OTHER_NETWORK: &str = "the network's committee, first road, chain ID, gas limit, \
     genesis alloc, epoch parameters or PQ schedule differ from those this state followed, or the state \

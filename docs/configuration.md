@@ -332,7 +332,9 @@ epoch length. For example, if two-road epochs start at road 7, an interval
 of two selects only closing roads and produces no new snapshots while
 that schedule holds.
 
-Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex> --block-hash <hex>`. The block hash is that of the dump's road, which the next road needs as its parent.
+Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex> --block-hash <hex>`. The dump does not carry its road's block hash, so the import trusts `--block-hash` as given. The next road uses it as its parent hash, and a wrong one makes the node's app hash differ from its peers.
+
+A data directory saved before `block_info` rows replaced the cursor row does not open. Start from an empty directory, or import or restore a current snapshot into one.
 
 ## Environment variables
 

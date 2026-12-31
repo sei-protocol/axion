@@ -133,18 +133,23 @@ async fn unread_proposals_do_not_hold_back_votes() {
     let (sender, peer) = (n.clone(), ed25519::public(&net.seeds[1]));
     tasks.spawn(async move { drop(sender.run_peer(client, peer).await) });
 
-    for t in [
-        Msg::Proposal(Default::default()),
-        Msg::CommitVote(Default::default()),
-    ] {
-        n.persister.send(ConsensusMsg { t: Some(t) }).unwrap();
-    }
-    // Reads one message from each stream and leaves the rest unread.
     let vote = async {
+        let mut reads = JoinSet::new();
+        for _ in 0..5 {
+            let s = giga::CONSENSUS.serve(&server).await.unwrap();
+            // Reads one message and leaves the rest unread.
+            reads.spawn(async move { (s.recv_msg::<ConsensusMsg>().await.unwrap(), s) });
+        }
+        for t in [
+            Msg::Proposal(Default::default()),
+            Msg::Proposal(Default::default()),
+            Msg::CommitVote(Default::default()),
+        ] {
+            n.persister.send(ConsensusMsg { t: Some(t) }).unwrap();
+        }
         let mut streams = Vec::new();
         loop {
-            let s = giga::CONSENSUS.serve(&server).await.unwrap();
-            let m = s.recv_msg::<ConsensusMsg>().await.unwrap();
+            let (m, s) = reads.join_next().await.unwrap().unwrap();
             streams.push(s);
             if matches!(m.t, Some(Msg::CommitVote(_))) {
                 break;
@@ -627,7 +632,7 @@ fn consensus_waits_out_the_road_interval() {
     assert_eq!(st.refused.len(), 2);
 }
 
-/// Paced roads follow their interval, however long the tick is.
+/// Paced roads start when due, neither sooner nor on the next tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paced_roads_do_not_wait_for_the_tick() {
     let _one = COMMITTEE.lock().await;
@@ -635,8 +640,10 @@ async fn paced_roads_do_not_wait_for_the_tick() {
     net.pace = Duration::from_millis(50);
     net.tick = Duration::from_secs(3600);
     net.view_timeout = Duration::from_secs(3600);
+    let began = Instant::now();
     let up = start(&net, 0..4).await;
     reach(&up[0].0, u64::from(PACE_BURST) + 5).await;
+    assert!(began.elapsed() >= net.pace * 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3664,8 +3671,8 @@ fn time_out(n: &Node) -> FullTimeoutVote {
 
 /// The timeout vote `n` has sent, if any.
 fn sent_timeout_vote(n: &Node) -> Option<FullTimeoutVote> {
-    n.persister.last().into_iter().find_map(|m| match m.t {
-        Some(Msg::TimeoutVote(v)) => Some(v),
+    n.persister.last().iter().find_map(|m| match &m.t {
+        Some(Msg::TimeoutVote(v)) => Some(v.clone()),
         _ => None,
     })
 }

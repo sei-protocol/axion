@@ -503,15 +503,30 @@ impl<'a> RoadSignatures<'a> {
         let mut verified = vec![false; self.lanes.len()];
         let mut reused_checks = 0;
         if let Some(cache) = cache {
+            // Each V8 lane has already folded its own leaf and path. The
+            // slot identifies the signer, derived message and signature.
+            // Probe the admission cache once per round, including misses.
+            for (first, key) in &mut self.headers {
+                if matches!(first.bundle.auth, BundleAuth::Round(_)) {
+                    *key = cache.lookup(first);
+                }
+            }
             for (ok, lane) in verified.iter_mut().zip(&self.lanes) {
                 let Some((candidate, slot)) = lane else {
                     continue;
                 };
-                if let Some(key) = cache.lookup(candidate) {
-                    self.headers[*slot].1 = Some(key);
+                let (first, key) = &mut self.headers[*slot];
+                if matches!(candidate.bundle.auth, BundleAuth::Round(_))
+                    && matches!(first.bundle.auth, BundleAuth::Round(_))
+                    && candidate.bundle.tx_id == first.bundle.tx_id
+                {
+                    *ok = key.is_some();
+                } else if let Some(hit) = cache.lookup(candidate) {
+                    // Direct signatures still require an exact lane receipt.
+                    *key = Some(hit);
                     *ok = true;
-                    reused_checks += 1;
                 }
+                reused_checks += usize::from(*ok);
             }
         }
         // Parallelize over independent signatures, so lanes of the same

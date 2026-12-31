@@ -6,7 +6,9 @@ pub mod accumulator;
 pub mod bundle;
 pub mod codec;
 mod microbatch;
-pub use microbatch::{decode_microbatch, encode_microbatch, MicrobatchMembers, MAX_MICROBATCH};
+pub use microbatch::{
+    decode_microbatch, encode_microbatch, has_microbatch_tag, MicrobatchMembers, MAX_MICROBATCH,
+};
 pub mod gf256;
 pub mod planner;
 pub mod ratchet;

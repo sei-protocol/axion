@@ -614,34 +614,64 @@ fn attach_sedna(
             value: row.value,
         })
         .collect();
-    let mut members = Vec::with_capacity(outcome.decoded.len());
     let limit = network.epochs.as_ref().map_or(network.gas_limit, |e| {
         network
             .gas_limit
             .min(e.params.max_gas_wanted)
             .min(e.params.max_gas)
     });
+    let mut members = Vec::new();
     if !outcome.decoded.is_empty() {
-        // resolve_sedna_road records the number of reconstructed envelopes.
-        // Replace that count with the exact number of raw EVM positions.
-        lanes.pop();
-        for tx in &mut outcome.decoded {
-            match axion_sedna::decode_microbatch(&tx.payload, tx.gas_limit) {
-                Ok(None) if tx.gas_limit <= limit => {
-                    members.push((std::mem::take(&mut tx.payload), tx.gas_limit, tx.expiry));
+        use rayon::prelude::*;
+
+        // The indexed chunks keep payload ID order. Release each frame on
+        // its worker once its members own their bytes, before EVM decoding.
+        let expand = |chunk: &mut [axion_sedna::DecodedPayload]| {
+            let mut rows = Vec::with_capacity(chunk.len());
+            let mut invalid = 0;
+            for tx in chunk {
+                let payload = std::mem::take(&mut tx.payload);
+                match axion_sedna::decode_microbatch(&payload, tx.gas_limit) {
+                    Ok(None) if tx.gas_limit <= limit => {
+                        rows.push((payload, tx.gas_limit, tx.expiry));
+                    }
+                    Ok(Some(items)) if items.iter().all(|(_, gas)| *gas <= limit) => {
+                        rows.extend(
+                            items
+                                .into_iter()
+                                .map(|(raw, gas)| (raw.to_vec(), gas, tx.expiry)),
+                        );
+                    }
+                    // Never publish the valid prefix of a failed frame.
+                    _ => invalid += 1,
                 }
-                Ok(Some(items)) if items.iter().all(|(_, gas)| *gas <= limit) => {
-                    members.extend(
-                        items
-                            .into_iter()
-                            .map(|(raw, gas)| (raw.to_vec(), gas, tx.expiry)),
-                    );
-                }
-                // A failed frame is already closed and cannot be reinterpreted
-                // as one transaction, or release a valid prefix.
-                _ => outcome.dropped_invalid += 1,
+            }
+            (rows, invalid)
+        };
+        // Singletons already own their bytes. Only schedule parallel copies
+        // when there are at least two chunks' worth of tagged frames.
+        const CHUNK: usize = 4;
+        const MIN_FRAMES: usize = 2 * CHUNK;
+        let frames = outcome
+            .decoded
+            .iter()
+            .filter(|tx| axion_sedna::has_microbatch_tag(&tx.payload))
+            .take(MIN_FRAMES)
+            .count();
+        if frames < MIN_FRAMES {
+            let (rows, invalid) = expand(&mut outcome.decoded);
+            members = rows;
+            outcome.dropped_invalid += invalid;
+        } else {
+            let chunks: Vec<_> = outcome.decoded.par_chunks_mut(CHUNK).map(expand).collect();
+            members.reserve(chunks.iter().map(|(rows, _)| rows.len()).sum());
+            for (rows, invalid) in chunks {
+                members.extend(rows);
+                outcome.dropped_invalid += invalid;
             }
         }
+        // Replace the envelope count with the exact number of raw EVM positions.
+        lanes.pop();
         if !members.is_empty() {
             lanes.push((LaneId::default(), members.len()));
         }

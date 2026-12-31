@@ -11,11 +11,17 @@ const ENTRY: usize = 8 + 4;
 // before expanding a single payload into multiple sender recoveries.
 const MIN_MEMBER_GAS: u64 = 21_000;
 
+/// Whether the payload uses the reserved framing tag. A tagged payload
+/// still needs full validation by [`decode_microbatch`].
+pub fn has_microbatch_tag(bytes: &[u8]) -> bool {
+    bytes.first() == PREFIX.first()
+}
+
 fn valid_member(raw: &[u8], gas: u64) -> Result<(), &'static str> {
     if gas < MIN_MEMBER_GAS {
         return Err("Sedna microbatch member reserves less than 21,000 gas");
     }
-    if raw.is_empty() || raw[0] == PREFIX[0] {
+    if raw.is_empty() || has_microbatch_tag(raw) {
         return Err("invalid or nested Sedna microbatch member");
     }
     Ok(())
@@ -56,7 +62,7 @@ pub fn decode_microbatch(
     bytes: &[u8],
     reservation: u64,
 ) -> Result<Option<MicrobatchMembers<'_>>, &'static str> {
-    if bytes.first() != PREFIX.first() {
+    if !has_microbatch_tag(bytes) {
         return Ok(None);
     }
     if bytes.len() > MAX_PAYLOAD_LEN as usize || bytes.len() < HEADER || !bytes.starts_with(PREFIX)

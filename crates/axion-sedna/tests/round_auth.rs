@@ -184,6 +184,27 @@ fn fresh_proofs_and_direct_signatures_repair_the_same_id_after_restart() {
 }
 
 #[test]
+fn cache_hits_follow_a_signed_round_or_one_direct_lane() {
+    let lanes = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let key = SigningKey::from_bytes(&[8; 32]);
+    let params = params(&lanes, 3);
+    let payload = vec![19; 3 * 64 - SIGMA_LEN];
+    let (_, first) = build_round_bundles_from(&key, &params, &payload, 1).unwrap();
+    let (_, repair) = build_round_bundles_from(&key, &params, &payload, 5).unwrap();
+    let (_, direct) = build_bundles_from(&key, &params, &payload, 9).unwrap();
+    // Interleave distinct rounds and direct signatures for the same payload ID.
+    let road: Vec<_> = (0..lanes.len())
+        .flat_map(|i| [wire(&first[i]), wire(&repair[i]), wire(&direct[i])])
+        .collect();
+    for (seed, hits) in [(&first[2], 4), (&repair[1], 4), (&direct[3], 1)] {
+        let out = replay(seed, road.clone(), hits);
+        assert_eq!(out.verified_bundles, 12);
+        assert_eq!(out.decoded.len(), 1);
+        assert_eq!(out.decoded[0].payload, payload);
+    }
+}
+
+#[test]
 fn the_same_row_in_both_formats_counts_once_toward_threshold() {
     let lanes = [[1; 32], [2; 32], [3; 32]];
     let payload = vec![63; 3 * 64 - SIGMA_LEN];

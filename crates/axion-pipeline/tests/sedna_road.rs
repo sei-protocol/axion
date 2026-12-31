@@ -919,6 +919,53 @@ fn microbatch_reserves_full_gas_then_orders_each_member_after_restart() {
 }
 
 #[test]
+fn parallel_expansion_keeps_payload_and_member_order_across_bad_frames() {
+    let network = active_network(30_000_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let transfer = |nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 1_000_000_000);
+    let mut by_id = std::collections::BTreeMap::new();
+    let mut wires = vec![transfer(0)];
+    let mut lanes = vec![(lane_id_for(lane_key(4)), 1)];
+    // Include a partial final worker chunk and frames that fail after the first member.
+    for i in 0..19 {
+        let a = transfer(2 * i + 1);
+        let b = transfer(2 * i + 2);
+        let (payload, gas, expected) = if i % 3 == 0 {
+            (a.clone(), 21_000, vec![a])
+        } else {
+            let mut frame = encode_microbatch(&[(&a, 21_000), (&b, 21_000)]).unwrap();
+            if i % 3 == 1 {
+                frame.pop();
+                (frame, 42_000, Vec::new())
+            } else {
+                (frame, 42_000, vec![a, b])
+            }
+        };
+        let group = sharded_fixture(&payload, gas);
+        let id = Bundle::decode(&group[0]).unwrap().tx_id;
+        assert!(by_id.insert(id, expected).is_none());
+        lanes.extend((1..=3).map(|i| (lane_id_for(lane_key(i)), 1)));
+        wires.extend(group);
+    }
+    let mut acc = Accumulator::new();
+    let decoded = decode_sedna(
+        &network,
+        road(1, wires),
+        &mut lanes,
+        &mut acc,
+        &funded_senders(&network),
+        &|_| None,
+    )
+    .unwrap();
+    let mut expected = vec![transfer(0)];
+    expected.extend(by_id.into_values().flatten());
+    assert_eq!(decoded.block().txs, expected);
+    assert_eq!(lanes.last(), Some(&(LaneId::default(), expected.len() - 1)));
+    assert_eq!(decoded.txs().len(), expected.len());
+    assert_eq!(acc.pending_count(), 0);
+}
+
+#[test]
 fn malformed_microbatches_do_not_leak_a_prefix_or_shift_an_ordinary_transaction() {
     let network = active_network(30_000_000);
     let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();

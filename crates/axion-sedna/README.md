@@ -22,6 +22,8 @@ The microbatch starts with `0x7d53444e01`, then a one-byte count. Each member ha
 
 One microbatch has one Sedna ID, one commitment and one set of PIVOT-K shares. Members retain their own transaction hashes, signatures and nonces. They enter ordinary processing individually, so a failed member does not roll back its neighbors. This framing is independent of SIP-5 signature batching.
 
+On x86-64, encoding and reconstruction select a row operation at runtime. CPUs with AVX2 and GFNI multiply 32 bytes at once. AVX2 alone uses two lookup tables per factor. Other CPUs and any trailing bytes use the scalar implementation. All paths use the same field, symbol format and reconstruction work charges.
+
 ### First-round planning and measurement
 
 The loader uses `plan_rateless_first_round` for flexible widths without a bounty. It trims padding on a single row per lane while keeping the source count and inclusion threshold unchanged. If a smaller wire cannot carry the gas reservation or fails the decode bound, the original width stays in place. Fixed-grid, explicit-overhead and MDS plans keep their own rules.

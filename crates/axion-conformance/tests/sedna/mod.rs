@@ -15,7 +15,7 @@ use crate::{decimals, json_u64, u64_of};
 
 pub fn check(case: &Value) -> Result<(), String> {
     // Chapter 07 at the CI pin uses V3. Its exact activation bytes must
-    // fail restoration under V6, just like V4 and V5.
+    // fail restoration under V7, just like V4 through V6.
     check_legacy(case, b"sedna-height-v3")
 }
 
@@ -238,7 +238,7 @@ fn reject_legacy_checkpoint(height: u64, marker: Vec<u8>) -> Result<(), String> 
     match network.check_sedna_state(&state, next) {
         Err(e) if e == "Sedna activation mismatch in restored state" => Ok(()),
         Err(e) => Err(e),
-        Ok(()) => Err("restored a legacy checkpoint under Sedna V6".into()),
+        Ok(()) => Err("restored a legacy checkpoint under Sedna V7".into()),
     }
 }
 
@@ -261,6 +261,14 @@ fn sedna_v5_vectors() {
 #[test]
 fn sedna_v6_vectors() {
     let doc: Value = serde_json::from_str(include_str!("v6.json")).unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        check_legacy(case, b"sedna-height-v6").unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+    }
+}
+
+#[test]
+fn sedna_v7_vectors() {
+    let doc: Value = serde_json::from_str(include_str!("v7.json")).unwrap();
     for case in doc["cases"].as_array().unwrap() {
         check_current(case).unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
     }

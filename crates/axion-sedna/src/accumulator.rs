@@ -51,7 +51,7 @@ pub struct DecodedPayload {
 /// Summary of ingesting all Sedna bundles from one finalized road block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoadOutcome {
-    /// Room after the ordinary cut and all budgeted solves, including failed ones.
+    /// Gas left from the supplied solve budget, including the cost of failed solves.
     pub remaining_gas: Option<u64>,
     /// Payloads decoded at this height, ordered deterministically by `tx_id`.
     /// The caller expands microbatches before normal transaction processing.

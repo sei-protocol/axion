@@ -4,7 +4,27 @@
 use axion_state_layout::flat::Write;
 
 mod gaps;
+pub use gaps::gas_after_retries;
 use gaps::Waiting;
+
+/// First claim on execution gas. Rotate whole roads so that even a
+/// road-sized reservation can make progress. Unused capacity is shared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GasTurn {
+    Ordinary,
+    Payloads,
+    Retries,
+}
+
+impl GasTurn {
+    pub fn at(height: u64) -> Self {
+        match height % 8 {
+            0 => Self::Retries,
+            4 => Self::Payloads,
+            _ => Self::Ordinary,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Road {
@@ -36,7 +56,13 @@ mod tests {
             hash: [height as u8; 32],
             txs: vec![],
         };
-        decode(network, block).with_sedna(network, &|_| None, vec![], std::iter::empty())
+        decode(network, block).with_sedna_members(
+            network,
+            &|_| None,
+            vec![],
+            std::iter::empty(),
+            None,
+        )
     }
 
     #[cfg(feature = "pq")]
@@ -75,7 +101,8 @@ mod tests {
             (b"sedna-height-v3".as_slice(), false),
             (b"sedna-height-v4".as_slice(), false),
             (b"sedna-height-v5".as_slice(), false),
-            (b"sedna-height-v6".as_slice(), true),
+            (b"sedna-height-v6".as_slice(), false),
+            (b"sedna-height-v7".as_slice(), true),
         ] {
             let mut state = FlatState::new();
             state

@@ -1,11 +1,11 @@
-//! V6 nonce-gap retries. The applied parent (or its staged overlay) is the
+//! V7 nonce-gap retries. The applied parent (or its staged overlay) is the
 //! only source of retries. The speculative symbol accumulator never owns them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use axion_executor::NonceGap;
 
-use super::Road;
+use super::{GasTurn, Road};
 use crate::block::{
     decode_block_with, internal, physical_key, value_header, Block, DecodedTxs, ExecuteError,
     Network, Path, RoadGas, View, Write, SEDNA_STORE, U256,
@@ -76,6 +76,75 @@ fn read(state: View<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, ExecuteError> {
         .transpose()
 }
 
+/// On a retry-first road the decoder must leave space for due retries.
+/// Read the bounded index only. Planning repeats the identical selection
+/// against the same parent and loads signed bytes only for selected entries.
+pub fn gas_after_retries(state: View<'_>, height: u64, limit: u64) -> Result<u64, ExecuteError> {
+    let Some(index) = read(state, INDEX)? else {
+        return Ok(limit);
+    };
+    select(state, &index, height, limit, limit, |_, _| {})
+}
+
+enum Action {
+    Release,
+    Keep,
+    Remove,
+}
+
+fn select(
+    state: View<'_>,
+    index: &[u8],
+    height: u64,
+    limit: u64,
+    mut gas: u64,
+    mut visit: impl FnMut(Entry, Action),
+) -> Result<u64, ExecuteError> {
+    let (rows, tail) = index.as_chunks::<ENTRY_SIZE>();
+    if rows.is_empty() || rows.len() > MAX_WAITING || !tail.is_empty() {
+        return Err(internal("invalid Sedna nonce index".into()));
+    }
+    let mut senders = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut bytes = 0usize;
+    for row in rows {
+        let entry = Entry::read(row);
+        let len = entry.len as usize;
+        bytes += len;
+        if len == 0
+            || len > 128 * 1024
+            || bytes > MAX_BYTES
+            || entry.gas < 21_000
+            || entry.gas > limit
+            || !seen.insert(entry.hash)
+        {
+            return Err(internal("invalid Sedna nonce entry".into()));
+        }
+        let (nonce, count) = match senders.entry(entry.sender) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let nonce = state
+                    .nonce(&entry.sender)
+                    .map_err(|e| internal(e.to_string()))?;
+                slot.insert((nonce, 0usize))
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        *count += 1;
+        if *count > MAX_PER_SENDER {
+            return Err(internal("Sedna sender retry limit exceeded".into()));
+        }
+        if entry.nonce == *nonce && entry.expiry >= height && entry.gas <= gas {
+            gas -= entry.gas;
+            visit(entry, Action::Release);
+        } else if entry.nonce >= *nonce && entry.expiry > height {
+            visit(entry, Action::Keep);
+        } else {
+            visit(entry, Action::Remove);
+        }
+    }
+    Ok(gas)
+}
+
 impl Road {
     pub(crate) fn new(
         changes: Vec<Write>,
@@ -92,9 +161,9 @@ impl Road {
         }
     }
 
-    /// Retry only a nonce reached in the parent. Reserve room after all fresh
-    /// solves, including failed ones. A plain-only road skips the solve budget
-    /// pass, so run that same reservation here only if a retry queue exists.
+    /// Retry only a nonce reached in the parent. On retry-first roads the
+    /// decoder already budgeted solves against what this selection leaves.
+    /// Without solves there is no decoder reservation to reuse.
     pub(crate) fn release(
         &mut self,
         state: View<'_>,
@@ -103,17 +172,16 @@ impl Road {
         txs: &mut DecodedTxs,
         base_fee: U256,
     ) -> Result<(), ExecuteError> {
+        if self.remaining_gas.is_none() && !self.members.is_empty() {
+            return Err(internal("missing Sedna solve budget".into()));
+        }
         let Some(index) = read(state, INDEX)? else {
             return Ok(());
         };
-        let (rows, tail) = index.as_chunks::<ENTRY_SIZE>();
-        if rows.is_empty() || rows.len() > MAX_WAITING || !tail.is_empty() {
-            return Err(internal("invalid Sedna nonce index".into()));
-        }
-        let mut gas = match self.remaining_gas {
-            Some(left) => left,
-            None if txs.txs.is_empty() => network.gas_limit,
-            None => RoadGas {
+        let gas = match (GasTurn::at(block.height), self.remaining_gas) {
+            (GasTurn::Retries, _) | (GasTurn::Payloads, None) => network.gas_limit,
+            (_, Some(left)) => left,
+            (GasTurn::Ordinary, None) => RoadGas {
                 limit: network.gas_limit,
                 base_fee,
                 pq_active: network
@@ -125,68 +193,45 @@ impl Road {
             })
             .map_err(internal)?,
         };
-        let mut senders = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        let mut bytes = 0usize;
         let mut due = Vec::new();
-        let first = block.txs.len();
-        for row in rows {
-            let entry = Entry::read(row);
-            let len = entry.len as usize;
-            bytes += len;
-            if len == 0
-                || len > 128 * 1024
-                || bytes > MAX_BYTES
-                || entry.gas < 21_000
-                || entry.gas > network.gas_limit
-                || !seen.insert(entry.hash)
-            {
-                return Err(internal("invalid Sedna nonce entry".into()));
-            }
-            let (nonce, count) = match senders.entry(entry.sender) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    let nonce = state
-                        .nonce(&entry.sender)
-                        .map_err(|e| internal(e.to_string()))?;
-                    slot.insert((nonce, 0usize))
+        select(
+            state,
+            &index,
+            block.height,
+            network.gas_limit,
+            gas,
+            |entry, action| {
+                if matches!(action, Action::Keep) {
+                    self.waiting.entries.push(entry);
+                } else {
+                    self.waiting.updates.insert(entry.hash, None);
+                    if matches!(action, Action::Release) {
+                        due.push(entry);
+                    }
                 }
-                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-            };
-            *count += 1;
-            if *count > MAX_PER_SENDER {
-                return Err(internal("Sedna sender retry limit exceeded".into()));
-            }
-            if entry.nonce == *nonce && entry.expiry >= block.height && entry.gas <= gas {
-                let raw = read(state, &gap_key(&entry.hash))?
-                    .ok_or_else(|| internal("missing Sedna retry".into()))?;
-                if raw.len() != len {
-                    return Err(internal("wrong Sedna retry length".into()));
-                }
-                gas -= entry.gas;
-                block.txs.push(raw);
-                due.push((entry.hash, entry.sender, entry.nonce, entry.gas));
-            } else if entry.nonce >= *nonce && entry.expiry > block.height {
-                self.waiting.entries.push(entry);
-                continue;
-            }
-            self.waiting.updates.insert(entry.hash, None);
-        }
+            },
+        )?;
         if due.is_empty() {
             return Ok(());
+        }
+        let first = block.txs.len();
+        for entry in &due {
+            let raw = read(state, &gap_key(&entry.hash))?
+                .ok_or_else(|| internal("missing Sedna retry".into()))?;
+            if raw.len() != entry.len as usize {
+                return Err(internal("wrong Sedna retry length".into()));
+            }
+            block.txs.push(raw);
         }
         let suffix = decode_block_with(&block.txs[first..], &network.evm, Path::Follow, &|_| None);
         if !suffix.dropped.is_empty()
             || suffix.txs.len() != due.len()
-            || suffix
-                .txs
-                .iter()
-                .zip(due)
-                .any(|(tx, (hash, sender, nonce, limit))| {
-                    tx.hash != hash
-                        || tx.sender != sender
-                        || tx.nonce() != nonce
-                        || tx.gas_limit() > limit
-                })
+            || suffix.txs.iter().zip(due).any(|(tx, entry)| {
+                tx.hash != entry.hash
+                    || tx.sender != entry.sender
+                    || tx.nonce() != entry.nonce
+                    || tx.gas_limit() > entry.gas
+            })
         {
             return Err(internal(
                 "Sedna retry does not match signed transaction".into(),
@@ -196,9 +241,9 @@ impl Road {
         Ok(())
     }
 
-    /// The executor reports only independent, authorized nonce gaps. Only the
-    /// original reconstructed suffix can create rows. A retry gets one attempt
-    /// at its parent nonce under the usual authorization and ordering rules.
+    /// Independent, authorized members can wait for a missing nonce or for
+    /// gas consumed by a predecessor. Only fresh members create rows. A
+    /// retry gets one attempt under the usual authorization and ordering rules.
     pub(crate) fn retain_gaps(
         &mut self,
         state: View<'_>,

@@ -1,6 +1,8 @@
 //! SIP-6 ordering for a finalized cut. Positions always refer to the original
 //! cut, even when authorization leaves transactions out.
 
+use std::collections::HashSet;
+
 use alloy_primitives::U256;
 use axion_ordering::{order_ranked_reporting, order_reporting, Removed, TxMeta};
 use rayon::prelude::*;
@@ -12,8 +14,82 @@ pub(super) struct Cut {
     pub positions: Vec<usize>,
     pub removed: Removed,
     pub gaps: Option<Vec<NonceGap>>,
+    pub gas_priority: Option<GasPriority>,
     #[cfg(feature = "pq")]
     pub prepared: Option<Candidates>,
+}
+
+/// A mixed cut on a reserved road. Match by hash because duplicate removal
+/// can keep the ordinary occurrence of an identical signed transaction.
+pub(super) struct GasPriority {
+    limit: u64,
+    hashes: HashSet<[u8; 32]>,
+}
+
+impl GasPriority {
+    pub fn new(txs: &[DecodedTx], first: usize, limit: u64) -> Option<Self> {
+        if first == 0
+            || first >= txs.len()
+            || txs
+                .iter()
+                .try_fold(limit, |gas, tx| gas.checked_sub(tx.gas_limit()))
+                .is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            limit,
+            hashes: txs[first..].iter().map(|tx| tx.hash).collect(),
+        })
+    }
+
+    pub fn contains(&self, hash: &[u8; 32]) -> bool {
+        self.hashes.contains(hash)
+    }
+
+    /// Remove excess bids from the back of SIP-6 order, preserving each
+    /// protected sender's nonce prefix. Run the overflow at the end so actual
+    /// gas savings and failed executions immediately benefit ordinary traffic.
+    fn apply(&self, txs: &[DecodedTx], order: &mut [usize]) {
+        let mut gas: u128 = order.iter().map(|&i| u128::from(txs[i].gas_limit())).sum();
+        let limit = u128::from(self.limit);
+        if gas <= limit {
+            return;
+        }
+        let mut needed = HashSet::new();
+        let mut tier = vec![0u8; txs.len()];
+        for &i in order.iter().rev() {
+            if gas <= limit {
+                break;
+            }
+            let tx = &txs[i];
+            if self.contains(&tx.hash) {
+                needed.insert(tx.sender);
+            } else if !needed.contains(&tx.sender) {
+                tier[i] = 2;
+                gas -= u128::from(tx.gas_limit());
+            }
+        }
+        if needed.is_empty() {
+            return;
+        }
+        if gas > limit {
+            // Even the protected prefixes together exceed the limit. Give
+            // independently runnable chains (including due retries) room
+            // before chains that need additional ordinary predecessors.
+            let mut mixed = HashSet::new();
+            for &i in order.iter() {
+                let tx = &txs[i];
+                if !self.contains(&tx.hash) {
+                    mixed.insert(tx.sender);
+                }
+                if tier[i] == 0 && mixed.contains(&tx.sender) {
+                    tier[i] = 1;
+                }
+            }
+        }
+        order.sort_by_key(|&i| tier[i]);
+    }
 }
 
 fn meta(tx: &DecodedTx, base_fee: U256) -> TxMeta {
@@ -67,6 +143,7 @@ impl Cut {
             positions: Vec::new(),
             removed: Removed::default(),
             gaps: None,
+            gas_priority: None,
             #[cfg(feature = "pq")]
             prepared: None,
         }
@@ -152,6 +229,9 @@ impl Cut {
         }
         for i in &mut ordered.txs {
             *i = candidate(*i);
+        }
+        if let Some(priority) = &self.gas_priority {
+            priority.apply(&self.txs, &mut ordered.txs);
         }
         auth.refused.clear();
         if !auth.whole.is_empty() {

@@ -12,7 +12,7 @@ use axion_p2p::autobahn::{
     Timestamp, View as WireView,
 };
 use axion_p2p::verify::{
-    allowing_hashed_empty_ranges, block_header_hash, check_parent, lane_range, road_header,
+    self, allowing_hashed_empty_ranges, block_header_hash, check_parent, lane_range, road_header,
     verify_commit_qc, verify_commit_vote, verify_full_proposal, verify_full_timeout_vote,
     verify_prepare_qc_with_parent, verify_prepare_vote, verify_timeout_qc, Epoch, Result, View,
     ViewSpec,
@@ -413,13 +413,16 @@ impl Consensus {
         self.epoch.committee.member(k).map_or(0, |m| m.weight)
     }
 
-    /// Whether a vote or proposal for `view` is close enough to keep.
+    /// Whether a vote or proposal for `view` is close enough to keep. Peers
+    /// that finalise this road first already send theirs for the next.
     fn near(&self, view: View) -> bool {
         let cur = self.view();
-        view.epoch == cur.epoch
-            && view.index == cur.index
-            && view >= cur
-            && view.number <= cur.number + AHEAD
+        let first = match view.index.checked_sub(cur.index) {
+            Some(0) => cur.number,
+            Some(1) => 0,
+            _ => return false,
+        };
+        view.epoch == cur.epoch && (first..=first + AHEAD).contains(&view.number)
     }
 
     fn persisted(&self) -> Step {
@@ -539,6 +542,10 @@ impl Consensus {
         else {
             return Ok(Step::default());
         };
+        if view.epoch > self.epoch.index {
+            // Refused rather than ignored, so the node retries it on entry.
+            return Err(verify::Error::new("proposal for a later epoch"));
+        }
         if !self.near(view) {
             return Ok(Step::default());
         }
@@ -689,7 +696,9 @@ impl Consensus {
     /// Counts a timeout vote, moving to the next view once they form a TimeoutQC.
     pub fn on_timeout_vote(&mut self, v: FullTimeoutVote) -> Result<Step> {
         let (signer, view) = verify_full_timeout_vote(&v, &self.epoch)?;
-        if !self.near(view) {
+        // A TimeoutQC is only taken for the current road, and a view forms one
+        // once, so the next road's votes wait for their sender to repeat them.
+        if view.index != self.index() || !self.near(view) {
             return Ok(Step::default());
         }
         let quorum = self.epoch.committee.quorum();
@@ -1343,5 +1352,75 @@ mod tests {
         for &j in &up {
             assert_eq!(net.nodes[j].view().number, 1, "node {j}");
         }
+    }
+
+    /// Finalises a road at every node but one that neither led it nor leads
+    /// the next, returning that node, the next leader and the CommitQC.
+    fn one_behind(net: &mut Net) -> (usize, usize, CommitQc) {
+        let n = &net.nodes[0];
+        let next = n.epoch.committee.leader(n.index() + 1, 0);
+        let next = net.nodes.iter().position(|n| n.signer.key == next).unwrap();
+        let late = (0..4).find(|&i| i != net.leader() && i != next).unwrap();
+        let up: Vec<usize> = (0..4).filter(|&i| i != late).collect();
+        net.propose(&HashMap::new(), &up);
+        let qc = net.committed[next][0].clone();
+        (late, next, qc)
+    }
+
+    #[test]
+    fn messages_for_the_next_road_are_held_until_this_one_is_final() {
+        let mut net = Net::new();
+        let (late, next, qc) = one_behind(&mut net);
+        let early = net.nodes[next].propose(now(), &HashMap::new());
+        let early = early.unwrap().unwrap();
+        let mut votes = Vec::new();
+        for i in (0..4).filter(|&i| i != late) {
+            votes.extend(net.nodes[i].on_proposal(early.clone()).unwrap().send);
+        }
+
+        let n = &mut net.nodes[late];
+        assert!(n.on_proposal(early).unwrap().send.is_empty());
+        for vote in votes {
+            let Out::Prepare(v) = vote else {
+                panic!("{vote:?}")
+            };
+            assert!(n.on_prepare_vote(v).unwrap().send.is_empty());
+        }
+        let step = n.on_commit_qc(qc).unwrap();
+        assert!(matches!(step.send[..], [Out::Prepare(_), Out::Commit(_)]));
+    }
+
+    #[test]
+    fn repeated_timeout_votes_for_the_next_road_still_end_its_view() {
+        let mut net = Net::new();
+        let (late, _, qc) = one_behind(&mut net);
+        let mut votes = Vec::new();
+        for i in (0..4).filter(|&i| i != late) {
+            let view = net.nodes[i].view();
+            votes.extend(net.nodes[i].on_view_timeout(view).unwrap().send);
+        }
+        let n = &mut net.nodes[late];
+        let deliver = |n: &mut Consensus| {
+            for vote in &votes {
+                let Out::Timeout(v) = vote.clone() else {
+                    panic!("{vote:?}")
+                };
+                n.on_timeout_vote(v).unwrap();
+            }
+        };
+        deliver(n);
+        n.on_commit_qc(qc).unwrap();
+        assert_eq!(n.view().number, 0);
+        deliver(n);
+        assert_eq!(n.view().number, 1);
+    }
+
+    #[test]
+    fn a_proposal_for_a_later_epoch_is_refused_for_retry() {
+        let mut net = Net::new();
+        let mut p = net.propose(&HashMap::new(), &[]);
+        let msg = p.proposal.as_mut().unwrap().msg.as_mut().unwrap();
+        msg.header.as_mut().unwrap().epoch_index = Some(net.nodes[0].epoch.index + 1);
+        assert!(net.nodes[0].on_proposal(p).is_err());
     }
 }

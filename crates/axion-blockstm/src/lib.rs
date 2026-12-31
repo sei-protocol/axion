@@ -61,9 +61,16 @@ use memory::{account_fields, seen, Entry, Fx, Location, Memory, Read};
 use metrics::{ConflictKind, RoadOutcome, METRICS};
 use scheduler::{Scheduler, Task};
 
-/// Executions after which a block where most validations fail falls back
-/// to [`Sequential`].
+/// Completed executions before considering a contention fallback.
 const CONTENTION_SAMPLE: usize = 64;
+
+fn too_much_replay(sample: usize, executions: usize, aborts: usize, blocked: usize) -> bool {
+    // Blocked VM calls end before producing a write set. The normal abort
+    // ratio misses this work. Require sustained validation failures too,
+    // so one temporary estimate with many readers cannot force a fallback.
+    executions >= sample
+        && (aborts * 2 > executions || (aborts * 2 >= sample && blocked > executions))
+}
 
 /// The Block-STM engine.
 #[derive(Debug, Clone, Copy)]
@@ -290,10 +297,11 @@ struct Block<'a> {
     runs: Vec<Mutex<Option<Run>>>,
     error: Mutex<Option<EngineError>>,
     executions: AtomicUsize,
+    blocked: AtomicUsize,
     aborts: AtomicUsize,
     conflicts: [AtomicUsize; ConflictKind::ALL.len()],
-    /// Most transactions conflict, or a case only the sequential engine
-    /// handles came up: the block runs on [`Sequential`] instead.
+    /// Conflicts exhausted the retry budget, or execution reached a case
+    /// only the sequential engine handles.
     contended: AtomicBool,
 }
 
@@ -321,6 +329,7 @@ impl<'a> Block<'a> {
             runs: (0..stm_jobs).map(|_| Mutex::new(None)).collect(),
             error: Mutex::new(None),
             executions: AtomicUsize::new(0),
+            blocked: AtomicUsize::new(0),
             aborts: AtomicUsize::new(0),
             conflicts: [const { AtomicUsize::new(0) }; ConflictKind::ALL.len()],
             contended: AtomicBool::new(false),
@@ -379,6 +388,7 @@ impl<'a> Block<'a> {
                     return self.scheduler.finish_execution(tx, incarnation, wrote_new);
                 }
                 Err(Stop::Blocked(blocking)) => {
+                    self.blocked.fetch_add(1, Relaxed);
                     if self.scheduler.add_dependency(tx, blocking) {
                         return None;
                     }
@@ -421,7 +431,12 @@ impl<'a> Block<'a> {
             self.memory.estimate(tx);
             let aborts = self.aborts.fetch_add(1, SeqCst) + 1;
             let executions = self.executions.load(SeqCst);
-            if executions >= CONTENTION_SAMPLE.min(self.txs.len()) && aborts * 2 > executions {
+            if too_much_replay(
+                CONTENTION_SAMPLE.min(self.txs.len()),
+                executions,
+                aborts,
+                self.blocked.load(Relaxed),
+            ) {
                 self.contended.store(true, SeqCst);
                 self.scheduler.halt();
             }
@@ -1040,6 +1055,21 @@ mod tests {
                 assert_eq!(parallel.changes[&sender], sequential.changes[&sender]);
             }
         }
+    }
+
+    #[test]
+    fn replay_budget_requires_a_sample_and_sustained_aborts() {
+        let n = CONTENTION_SAMPLE;
+        // Even a long stall on an estimate is insufficient by itself.
+        assert!(!too_much_replay(n, n - 1, n / 2, n * 10));
+        assert!(!too_much_replay(n, n, 0, n * 10));
+        assert!(!too_much_replay(n, n, n / 2 - 1, n * 10));
+        // A majority of blocked attempts can bring the fallback forward.
+        assert!(!too_much_replay(n, 2 * n, n / 2, 2 * n));
+        assert!(too_much_replay(n, 2 * n, n / 2, 2 * n + 1));
+        // Keep the original strict majority rule without any blocked calls.
+        assert!(!too_much_replay(n, n, n / 2, 0));
+        assert!(too_much_replay(n, n, n / 2 + 1, 0));
     }
 
     #[test]

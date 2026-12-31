@@ -57,7 +57,7 @@ use revm::{
 };
 
 use codes::Codes;
-use memory::{seen, Entry, Fx, Location, Memory, Read};
+use memory::{account_fields, seen, Entry, Fx, Location, Memory, Read};
 use metrics::{ConflictKind, RoadOutcome, METRICS};
 use scheduler::{Scheduler, Task};
 
@@ -442,6 +442,7 @@ impl<'a> Block<'a> {
             tx: 0,
             reads: Vec::new(),
             codes: Codes::default(),
+            cached_parent: None,
         };
         axion_engine::evm(self.env, db, self.natives)
     }
@@ -624,7 +625,7 @@ impl<'a> Block<'a> {
             if let Some(code) = new_code(&original, &info) {
                 self.memory.add_code(info.code_hash, code.clone());
             }
-            if created || address == coinbase || seen(&Some(info.clone())) != seen(&Some(original))
+            if created || address == coinbase || account_fields(&info) != account_fields(&original)
             {
                 let info = (!info.is_empty()).then_some(info);
                 writes.push((Location::Account(address), Entry::Account(info)));
@@ -844,12 +845,25 @@ struct MemoryDb<'a, S> {
     reads: Vec<Read>,
     /// This worker's code, for the whole block.
     codes: Codes,
+    /// One contract or payment target from the immutable parent. Preserve
+    /// absence separately from an account whose balance is zero.
+    cached_parent: Option<(Address, Option<AccountInfo>)>,
 }
 
 impl<S: SlotView> Database for MemoryDb<'_, S> {
     type Error = MemoryError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
+        if let Some((key, info)) = &self.cached_parent {
+            if *key == address && self.memory.reads_parent(address, self.tx)? {
+                self.reads.push(Read::Account {
+                    address,
+                    seen: seen(info),
+                    from_pre: true,
+                });
+                return Ok(info.clone());
+            }
+        }
         let (mut info, from_pre) = self.memory.account(address, self.tx)?;
         self.reads.push(Read::Account {
             address,
@@ -863,6 +877,9 @@ impl<S: SlotView> Database for MemoryDb<'_, S> {
                     .get(hash, || code.map_or_else(|| memory.code_by_hash(hash), Ok))
                     .map_err(MemoryError::State)?,
             );
+            if from_pre {
+                self.cached_parent = Some((address, Some(info.clone())));
+            }
         }
         Ok(info)
     }
@@ -1408,6 +1425,134 @@ mod tests {
             .expect("callee code");
         decline(&env, &txs, &state);
         decline(&env, &shared, &state);
+    }
+
+    #[test]
+    fn shared_payee_loads_once_per_worker_chunk_even_when_absent() {
+        struct Count<'a>(&'a FlatState, Address, AtomicUsize);
+        impl PreState for Count<'_> {
+            fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+                if address == self.1 {
+                    self.2.fetch_add(1, Relaxed);
+                }
+                self.0.account(address)
+            }
+            fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+                PreState::storage(self.0, address, slot)
+            }
+            fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+                PreState::code_by_hash(self.0, hash)
+            }
+        }
+        let to = Address::repeat_byte(0x90);
+        let (env, txs, state) = transfer_fixture(65, &[0], |_, tx| tx.to = TxKind::Call(to));
+        let parent = Count(&state, to, AtomicUsize::new(0));
+        let engine = BlockStm {
+            workers: NonZeroUsize::new(4).unwrap(),
+            ..BlockStm::default()
+        };
+        let paid = engine
+            .independent_transfers(&env, &txs, &parent, &NoNatives)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parent.2.load(Relaxed), 3);
+        assert_eq!(
+            paid,
+            Sequential.execute(&env, &txs, &state, &NoNatives).unwrap()
+        );
+    }
+
+    #[test]
+    fn worker_reuses_parent_contract_only_while_its_read_is_valid() {
+        struct Parent {
+            reads: AtomicUsize,
+            code: Bytecode,
+        }
+        impl PreState for Parent {
+            fn account(&self, _: Address) -> Result<Option<AccountInfo>, StateReadError> {
+                self.reads.fetch_add(1, Relaxed);
+                Ok(Some(AccountInfo::default().with_code(self.code.clone())))
+            }
+            fn storage(&self, _: Address, _: U256) -> Result<U256, StateReadError> {
+                Ok(U256::ZERO)
+            }
+            fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+                assert_eq!(hash, self.code.hash_slow());
+                Ok(self.code.clone())
+            }
+        }
+        let parent = Parent {
+            reads: AtomicUsize::new(0),
+            code: Bytecode::new_legacy(Bytes::from_static(&[0x60, 0x00, 0x00])),
+        };
+        let (env, txs, _) = transfer_fixture(3, &[0], |_, _| {});
+        let block = Block::new(Interpreter::Revm, &env, &txs, &parent, &NoNatives, 0).unwrap();
+        let mut evm = block.evm();
+        let db = evm.ctx.journaled_state.db_mut();
+        let address = Address::repeat_byte(0x90);
+        db.tx = 1;
+        let first = db.basic(address).unwrap().unwrap();
+        db.tx = 2;
+        db.reads.clear();
+        let cached = db.basic(address).unwrap().unwrap();
+        assert_eq!(parent.reads.load(Relaxed), 1);
+        assert_eq!(cached.code.as_ref(), Some(&parent.code));
+        assert_eq!(
+            db.reads,
+            [Read::Account {
+                address,
+                seen: Some(account_fields(&first)),
+                from_pre: true,
+            }]
+        );
+        assert_eq!(block.memory.validate(2, &db.reads).unwrap(), None);
+
+        // A lower transaction publishes after the cache hit. Validation
+        // must fail and the retry must see the writer, then its estimate.
+        let updated = AccountInfo {
+            balance: U256::from(9),
+            ..first.clone()
+        };
+        block.memory.record(
+            1,
+            vec![(
+                Location::Account(address),
+                Entry::Account(Some(updated.clone())),
+            )],
+        );
+        assert_eq!(
+            block.memory.validate(2, &db.reads).unwrap(),
+            Some(ConflictKind::Account)
+        );
+        db.reads.clear();
+        assert_eq!(db.basic(address).unwrap(), Some(updated));
+        assert!(matches!(
+            db.reads.as_slice(),
+            [Read::Account {
+                from_pre: false,
+                ..
+            }]
+        ));
+        block.memory.estimate(1);
+        assert!(matches!(db.basic(address), Err(MemoryError::Blocked(1))));
+        db.tx = 1;
+        assert_eq!(db.basic(address).unwrap(), Some(first));
+        assert_eq!(parent.reads.load(Relaxed), 1);
+
+        // The coinbase also has code, but its balance includes pending fees.
+        db.tx = 2;
+        let coinbase = env.coinbase;
+        assert_eq!(db.basic(coinbase).unwrap().unwrap().balance, U256::ZERO);
+        block.memory.record(
+            0,
+            vec![(Location::Account(coinbase), Entry::Credit(U256::ONE))],
+        );
+        assert_eq!(db.basic(coinbase).unwrap().unwrap().balance, U256::ONE);
+        assert_eq!(parent.reads.load(Relaxed), 3);
+        assert!(db
+            .cached_parent
+            .as_ref()
+            .is_none_or(|(key, _)| *key != coinbase));
     }
 
     #[test]

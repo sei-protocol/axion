@@ -63,9 +63,12 @@ pub(crate) enum Entry {
 /// The part of an account a transaction can observe through `basic`.
 pub(crate) type Seen = Option<(U256, u64, B256)>;
 
+pub(crate) fn account_fields(info: &AccountInfo) -> (U256, u64, B256) {
+    (info.balance, info.nonce, info.code_hash)
+}
+
 pub(crate) fn seen(info: &Option<AccountInfo>) -> Seen {
-    info.as_ref()
-        .map(|info| (info.balance, info.nonce, info.code_hash))
+    info.as_ref().map(account_fields)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +96,20 @@ pub(crate) enum Read {
 struct Versions(Vec<(usize, Entry)>);
 
 impl Versions {
+    // Account entries are large and most keys have exactly one writer.
+    fn compact() -> Self {
+        Self(Vec::with_capacity(1))
+    }
+
+    fn publish(&mut self, tx: usize, entry: Entry) {
+        if self.0.last().is_none_or(|(writer, _)| *writer < tx) {
+            self.0.push((tx, entry));
+        } else {
+            // Replacement, estimate or out-of-order writer.
+            self.insert(tx, entry);
+        }
+    }
+
     /// The entries of writers below `tx`.
     fn below(&self, tx: usize) -> &[(usize, Entry)] {
         &self.0[..self.0.partition_point(|(writer, _)| *writer < tx)]
@@ -193,8 +210,8 @@ impl<'a> Memory<'a> {
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(location)
-                .or_default()
-                .insert(tx, Entry::Estimate);
+                .or_insert_with(Versions::compact)
+                .publish(tx, Entry::Estimate);
             self.written[tx]
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
@@ -232,6 +249,15 @@ impl<'a> Memory<'a> {
             Some((writer, entry)) => Ok(Some((*writer, read(entry)))),
             None => Ok(None),
         }
+    }
+
+    /// A worker may reuse an immutable contract only when the current
+    /// transaction still reads the parent. Estimates must block as usual.
+    pub(crate) fn reads_parent(&self, address: Address, tx: usize) -> Result<bool, MemoryError> {
+        Ok(address != self.coinbase
+            && self
+                .latest(Location::Account(address), tx, |_| ())?
+                .is_none())
     }
 
     /// The account `tx` sees, and whether it came directly from immutable
@@ -525,8 +551,8 @@ impl<'a> Memory<'a> {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(location)
-                .or_default()
-                .insert(tx, entry);
+                .or_insert_with(Versions::compact)
+                .publish(tx, entry);
         }
         let wrote_new = new_fee || !next.is_subset(&written);
         *written = next;
@@ -691,15 +717,10 @@ impl Memory<'_> {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if COMPACT {
-                let versions = shard
+                shard
                     .entry(location)
-                    .or_insert_with(|| Versions(Vec::with_capacity(1)));
-                if versions.0.last().is_none_or(|(writer, _)| *writer < tx) {
-                    versions.0.push((tx, entry));
-                } else {
-                    // Another lane can own an alias and finish out of order.
-                    versions.insert(tx, entry);
-                }
+                    .or_insert_with(Versions::compact)
+                    .publish(tx, entry);
             } else {
                 shard.entry(location).or_default().insert(tx, entry);
             }
@@ -769,6 +790,38 @@ mod tests {
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.slot_value)
         }
+    }
+
+    #[test]
+    fn compact_versions_handle_reverse_order_estimates_and_withdrawals() {
+        let parent = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::from(7),
+        };
+        let memory = Memory::new(&parent, 5, Address::ZERO);
+        let addr = Address::repeat_byte(0x24);
+        let slot = U256::from(3);
+        let write = |tx, value: u64| {
+            memory.record(
+                tx,
+                vec![(Location::Slot(addr, slot), Entry::Slot(U256::from(value)))],
+            );
+        };
+        let read = |tx| memory.storage(addr, slot, tx);
+        write(3, 30);
+        write(1, 10);
+        write(2, 20);
+        assert_eq!(read(1).unwrap(), (U256::from(7), true));
+        assert_eq!(read(2).unwrap(), (U256::from(10), false));
+        assert_eq!(read(3).unwrap(), (U256::from(20), false));
+        memory.estimate(2);
+        assert!(matches!(read(3), Err(MemoryError::Blocked(2))));
+        assert_eq!(read(4).unwrap(), (U256::from(30), false));
+        write(2, 21);
+        memory.record(3, vec![]);
+        assert_eq!(read(4).unwrap(), (U256::from(21), false));
+        memory.record(2, vec![]);
+        assert_eq!(read(4).unwrap(), (U256::from(10), false));
     }
 
     #[test]

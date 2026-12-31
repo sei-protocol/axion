@@ -56,9 +56,18 @@ impl Block<'_> {
             let to = Address::from(tx.to().expect("checked payment"));
             // Empty calldata can invoke code. This speculative probe may
             // precede nonce validation, so defer an unavailable target to STM.
-            let (balance, nonce) = match state.account_without_code(to) {
-                Ok(None) => (U256::ZERO, 0),
-                Ok(Some(i))
+            // Let the VM and subsequent credits reuse this parent lookup.
+            // MemoryDb still checks versions and records the actual VM read.
+            let cached = &mut evm.ctx.journaled_state.db_mut().cached_parent;
+            if cached.as_ref().is_none_or(|(address, _)| *address != to) {
+                let Ok(info) = state.account_without_code(to) else {
+                    return Ok(None);
+                };
+                *cached = Some((to, info));
+            }
+            let (balance, nonce) = match &cached.as_ref().expect("loaded payee").1 {
+                None => (U256::ZERO, 0),
+                Some(i)
                     if i.code_hash == KECCAK_EMPTY
                         && i.code.as_ref().is_none_or(Bytecode::is_empty) =>
                 {

@@ -130,13 +130,18 @@ pub(super) async fn kill_at(n: &Node, base: &Path, at: Point, hit: u32) {
 
 /// Checks that `n` reopened with every synced CommitQC in `acked` at or
 /// behind its committed frontier, and identical bytes for each road that
-/// remains in the commit journal (not replaced by a later catch-up jump or
-/// pruned past `KEEP_QCS`).
+/// was not replaced by a later catch-up jump.
 pub(super) fn assert_kept_qcs(n: &Node, acked: &[Vec<u8>], ctx: &str) {
-    let Some(last) = acked.last() else {
+    let entries: Vec<(u64, &[u8])> = acked
+        .iter()
+        .map(|raw| {
+            let qc = CommitQc::decode(&raw[..]).unwrap();
+            (road_of(&qc).expect("acked CommitQC road"), raw.as_slice())
+        })
+        .collect();
+    let Some(&(last_road, _)) = entries.last() else {
         return;
     };
-    let last_road = road_of(&CommitQc::decode(&last[..]).unwrap()).expect("acked CommitQC road");
     let st = n.lock();
     assert!(
         st.consensus.index() > last_road,
@@ -147,10 +152,20 @@ pub(super) fn assert_kept_qcs(n: &Node, acked: &[Vec<u8>], ctx: &str) {
         st.qcs.front().and_then(road_of).unwrap_or_else(|| {
             panic!("{ctx}: no CommitQCs recovered after acked road {last_road}")
         });
-    for raw in acked {
-        let qc = CommitQc::decode(&raw[..]).unwrap();
-        let road = road_of(&qc).expect("acked CommitQC road");
-        if road < first_kept {
+    // Only roads before a catch-up `commits.replace` gap may be absent: either
+    // a gap already observed in `acked`, or a replace past `last_road` before
+    // the kill (in which case `first_kept > last_road`).
+    let skip_below = if first_kept > last_road {
+        first_kept
+    } else {
+        entries
+            .windows(2)
+            .filter_map(|w| (w[1].0 > w[0].0 + 1).then_some(w[1].0))
+            .next_back()
+            .unwrap_or(0)
+    };
+    for &(road, raw) in &entries {
+        if road < skip_below {
             continue;
         }
         let kept = st

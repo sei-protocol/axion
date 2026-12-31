@@ -737,8 +737,67 @@ A separate repeat focused on the same shared recipient. The original
 one-unit balance fixture took 1.1% longer at the median and 2.3% less
 time in total (7/16 wins). Starting with two units per sender, median
 time rose 6.7% and total time rose 27.4% (5/16 wins). No shared-recipient
-gain is established. The next comparison should isolate delays in
-planning, sealing and apply on a machine with a stable CPU allocation.
+gain was established for that change.
+
+### One shared ERC-20 balance
+
+The next comparison isolates the shared balance change in `870b45f`
+against `85507c6`. Default Block-STM keeps the first four VM executions
+of a batch with one target, method and recipient. If all four debit
+one slot and credit the same other slot by the second argument, it
+tries consecutive queues. Starting from the fourth call's actual
+balance, a checked prefix sum of the amounts predicts each queue's
+opening and closing balance. Only the opening value is seeded. The
+VM executes every call, including intermediate reads, refunds and logs.
+
+The first queue starts from the actual prefix. Each queue must write
+the shared slot and end at the next queue's predicted opening. The last
+queue must also reach its predicted close. This proves the openings in
+order, provided the other reads and writes pass the usual checks.
+Senders must be distinct. No other slot written by one queue may be
+accessed by another. Account, fee and remaining gas checks still apply.
+Two incorrect boundaries could cancel in the final sum and still give
+wrong logs, so checking the last balance alone would be insufficient.
+Overflow, failed validation or a speculative execution error causes a
+sequential restart before publication.
+
+Each row below covers 240 paired roads of 500 signed calls. Times are
+median paired changes, including decode, planning, sealing and apply in
+the whole-road column. The last two fixtures change recipient patterns
+between roads.
+
+| Transfers | Engine | Engine wins | Whole road | Whole-road wins |
+|---|---:|---:|---:|---:|
+| Shared recipient, empty the sender | −63.9% | 236 | −20.8% | 216 |
+| Shared recipient, leave one unit | −65.7% | 238 | −24.1% | 225 |
+| `mix-erc20` | −47.5% | 178 | −12.6% | 172 |
+| `erc20-switch` | −17.9% | 171 | −10.0% | 166 |
+
+Across the first two rows, 1,920 opening calls and 238,080 suffix
+calls ran without a discard or retry. Median engine time fell 64.87%
+and median whole-road time fell 22.95%. The within-road mixture
+(`blend-erc20`) bypassed the prediction. Across 80 control pairs its
+median road time fell 0.7% and total time rose 1.4%.
+
+The concurrent follower replayed 20,000 transfers per pair on a
+nine-CPU host. Each cache condition pools both shared fixtures, 12
+pairs each. Throughput divides total calls by summed wall time.
+
+| Sender cache | Old seconds | New seconds | Throughput change | Wins |
+|---|---:|---:|---:|---:|
+| Empty | 9.898 | 7.147 | +38.5% | 22/24 |
+| Full | 6.132 | 3.553 | +72.6% | 23/24 |
+| Pooled | 16.029 | 10.700 | +49.8% | 45/48 |
+
+These are local follower replays with classical signatures and
+overlapping stages. The pooled figure weights the two cache conditions
+equally by call count. It excludes network and consensus.
+
+Separate sequential checks covered 596,000 default inputs, 56,000
+on mode 51 and eight 500-call token edge cases. VM outputs matched
+and both builds agreed on gas, receipt counts and all five hashes.
+The two overflow cases restarted sequentially and reproduced one
+and 247 reverted receipts respectively.
 
 ## Reproduction
 
@@ -1041,3 +1100,19 @@ Use eight workers in each pool. Start with `erc20-disjoint`,
 both builds and fixtures for the second run. Repeat with
 `erc20-shared` and `partial-shared`, deriving the latter from
 `erc20-shared` in the same way as the partial-balance control above.
+
+For the shared balance comparison use `85507c6` and `870b45f` with
+the same settings. After creating `partial-shared`, run
+
+```sh
+forward="$LOADS/erc20-shared,$LOADS/partial-shared,$LOADS/mix-erc20,$LOADS/erc20-switch"
+reverse="$LOADS/erc20-switch,$LOADS/mix-erc20,$LOADS/partial-shared,$LOADS/erc20-shared"
+python3 -B "$lab/stages.py" "$OLD" "$NEW" "$forward" 20000 500 8 3 1 > "$out/shared.csv"
+python3 -B "$lab/stages.py" "$NEW" "$OLD" "$reverse" 20000 500 8 3 1 > "$out/shared-reverse.csv"
+```
+
+For the follower set `PASSES=6` in each direction and use only
+`erc20-shared` and `partial-shared`. For the overflow checks use the
+first 500 unit transfers in `erc20-shared`. Set the recipient's initial
+token balance to `U256::MAX - 500` for exact success, then to
+`U256::MAX - 499` and `U256::MAX - 253` for the two revert cases.

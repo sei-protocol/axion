@@ -79,24 +79,29 @@ impl Pending {
     /// What applying these changes adds to the lattice, computed once.
     pub fn delta(&self) -> &LtHash {
         self.delta.get_or_init(|| {
-            let add = |mut delta: LtHash, (key, old, new): &RowChange| {
-                let old = old.as_ref().map(|(_, value)| value.as_slice());
-                let new = new.as_ref().map(|(_, value)| value.as_slice());
-                if old != new {
-                    delta.update(key, old, new);
+            // Amortise each 2 KiB accumulator and merge over a batch of rows.
+            let accumulate = |rows: &[RowChange]| {
+                let mut delta = LtHash::new();
+                for (key, old, new) in rows {
+                    let old = old.as_ref().map(|(_, value)| value.as_slice());
+                    let new = new.as_ref().map(|(_, value)| value.as_slice());
+                    if old != new {
+                        delta.update(key, old, new);
+                    }
                 }
                 delta
             };
-            if self.changes.len() < PARALLEL_WRITES {
-                self.changes.iter().fold(LtHash::new(), add)
+            if self.changes.len() <= PARALLEL_WRITES {
+                accumulate(&self.changes)
             } else {
-                self.changes.par_iter().fold(LtHash::new, add).reduce(
-                    LtHash::new,
-                    |mut left, right| {
+                self.changes
+                    .par_chunks(PARALLEL_WRITES)
+                    .map(accumulate)
+                    .reduce_with(|mut left, right| {
                         left.merge(&right);
                         left
-                    },
-                )
+                    })
+                    .unwrap_or_default()
             }
         })
     }
@@ -637,6 +642,32 @@ impl FlatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_delta_matches_serial_updates_across_chunk_boundaries() {
+        let state = FlatState::new();
+        let n = PARALLEL_WRITES;
+        for count in [0, 1, n - 1, n, n + 1, 2 * n, 3 * n + 7] {
+            let mut expected = LtHash::new();
+            let mut changes = Vec::new();
+            for i in 0..count {
+                let key = i.to_be_bytes().to_vec();
+                let old = vec![1; 41];
+                let new = vec![2; if i.is_multiple_of(7) { 1031 } else { 41 }];
+                let (before, after) = match i % 4 {
+                    0 => (None, Some(new)),
+                    1 => (Some(old), None),
+                    2 => (Some(old), Some(new)),
+                    _ => (Some(old.clone()), Some(old)),
+                };
+                expected.update(&key, before.as_deref(), after.as_deref());
+                let row = |bytes| (flat::Database::Misc, bytes);
+                changes.push((key, before.map(row), after.map(row)));
+            }
+            let pending = state.view().pending(changes, BTreeMap::new());
+            assert_eq!(pending.delta(), &expected, "{count} rows");
+        }
+    }
 
     #[test]
     fn pending_index_checks_full_keys_even_on_collisions() {

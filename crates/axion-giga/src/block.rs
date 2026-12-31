@@ -4,7 +4,7 @@
 use alloy_primitives::{hex, keccak256, U256};
 use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
-    decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
+    decode_block_with, plan_cut_staged, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
     DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned, RowChange, View,
 };
 use axion_gov::distribution::{Participation, ParticipationRoad};
@@ -720,7 +720,7 @@ fn finish_plan(
     };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
     #[allow(unused_mut)]
-    let (mut planned, removed) = plan_cut(
+    let (mut planned, removed, staged) = plan_cut_staged(
         engine,
         natives,
         state,
@@ -741,17 +741,13 @@ fn finish_plan(
     // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
     // `apply` so `legacy_hash` overlaps with the next road's execution.
     #[cfg(not(feature = "zero-downtime-upgrades"))]
-    let (epochs, staged) = {
-        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
-        let epochs = epoch_writes(
-            network,
-            state,
-            epoch_registry,
-            block.height,
-            &planned.writes,
-        )?;
-        (epochs, staged)
-    };
+    let epochs = epoch_writes(
+        network,
+        state,
+        epoch_registry,
+        block.height,
+        &planned.writes,
+    )?;
     #[cfg(feature = "zero-downtime-upgrades")]
     let (epochs, staged) = {
         let (epochs, upgrade_clears) = epoch_writes(
@@ -761,25 +757,28 @@ fn finish_plan(
             block.height,
             &planned.writes,
         )?;
-        planned.writes.extend(upgrade_clears);
-        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
+        let staged = stage_upgrade_clears(
+            state,
+            block.height,
+            staged,
+            &mut planned.writes,
+            upgrade_clears,
+        )?;
         (epochs, staged)
     };
     let epoch_written = !epochs.is_empty();
     let misc = misc_writes(network, block);
-    let pending = staged
-        .and_then(|staged| {
-            state.stage_onto(
-                staged,
-                block.height,
-                &[
-                    (CURSOR_STORE, &misc),
-                    (EPOCH_STORE, &epochs),
-                    #[cfg(feature = "sedna")]
-                    (SEDNA_STORE, &sedna.changes),
-                ],
-            )
-        })
+    let pending = state
+        .stage_onto(
+            staged,
+            block.height,
+            &[
+                (CURSOR_STORE, &misc),
+                (EPOCH_STORE, &epochs),
+                #[cfg(feature = "sedna")]
+                (SEDNA_STORE, &sedna.changes),
+            ],
+        )
         .map_err(|error| ExecuteError::Apply(error.into()))?;
     Ok(Plan {
         height: block.height,
@@ -1030,6 +1029,26 @@ fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
         });
     }
     misc
+}
+
+/// A closing road may clear an upgrade slot written earlier in the same
+/// road. Replay in write order against the original view in that case.
+#[cfg(feature = "zero-downtime-upgrades")]
+fn stage_upgrade_clears(
+    state: View<'_>,
+    height: u64,
+    staged: Pending,
+    writes: &mut Vec<Write>,
+    clears: Vec<Write>,
+) -> Result<Pending, ExecuteError> {
+    if clears.is_empty() {
+        return Ok(staged);
+    }
+    drop(staged);
+    writes.extend(clears);
+    state
+        .stage(height, &[("evm", writes)])
+        .map_err(|error| ExecuteError::Apply(error.into()))
 }
 
 /// The new committee and epoch params depend on staking and governance changes

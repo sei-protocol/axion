@@ -23,7 +23,7 @@ mod cut;
 #[cfg(feature = "pq")]
 pub mod pq;
 
-use axion_flat_state::{diff_writes, FlatStateError, WithAbsent};
+use axion_flat_state::{diff_staged, diff_writes, FlatStateError, WithAbsent};
 
 pub use axion_engine::{
     ForkSchedule, Log, NoNatives, Receipt, Refusal, Rejection, SpecId, StateReadError,
@@ -258,7 +258,7 @@ pub fn plan_block(
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
     let decoded = decode_block(&block.txs, chain);
-    let mut plan = plan_input(
+    let (mut plan, ()) = plan_input(
         engine,
         natives,
         state.view(),
@@ -267,6 +267,7 @@ pub fn plan_block(
         Input::Ordered(&decoded.txs),
         &decoded.dropped,
         chain,
+        writes_only,
     )?;
     if let Some(positions) = decoded.positions() {
         for position in &mut plan.txs {
@@ -363,7 +364,9 @@ pub fn plan_decoded(
         Input::Ordered(decoded),
         &[],
         chain,
+        writes_only,
     )
+    .map(|(plan, ())| plan)
 }
 
 /// A cut and its optional SIP-5 permutation. Owning the input keeps the
@@ -424,6 +427,71 @@ pub fn plan_cut(
     decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
 ) -> Result<(Planned, axion_ordering::Removed), BlockError> {
+    plan_cut_with(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded,
+        chain,
+        writes_only,
+    )
+    .map(|(plan, removed, ())| (plan, removed))
+}
+
+/// Like [`plan_cut`], also prepare the physical EVM rows from the same
+/// pre-state reads. Restage if the caller changes any logical writes.
+pub fn plan_cut_staged(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: impl Into<PreparedCut>,
+    chain: &ChainSpec,
+) -> Result<(Planned, axion_ordering::Removed, Pending), BlockError> {
+    plan_cut_with(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded,
+        chain,
+        diff_staged,
+    )
+}
+
+// The normal executor only needs logical writes. The pipelined executor
+// also needs a pending view on which to plan the following road.
+type Materialise<T> = fn(
+    View<'_>,
+    &Absent,
+    &std::collections::BTreeMap<Address, axion_engine::AccountChange>,
+    u64,
+) -> Result<(Vec<flat::Write>, T), FlatStateError>;
+
+fn writes_only(
+    state: View<'_>,
+    absent: &Absent,
+    changes: &std::collections::BTreeMap<Address, axion_engine::AccountChange>,
+    _height: u64,
+) -> Result<(Vec<flat::Write>, ()), FlatStateError> {
+    Ok((diff_writes(state, absent, changes)?, ()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_cut_with<T: Send>(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: impl Into<PreparedCut>,
+    chain: &ChainSpec,
+    materialise: Materialise<T>,
+) -> Result<(Planned, axion_ordering::Removed, T), BlockError> {
     let prepared = decoded.into();
     let decoded = prepared.decoded;
     let positions = decoded.positions();
@@ -432,7 +500,7 @@ pub fn plan_cut(
     {
         cut.prepared = prepared.candidates;
     }
-    let mut plan = plan_input(
+    let (mut plan, staged) = plan_input(
         engine,
         natives,
         state,
@@ -441,6 +509,7 @@ pub fn plan_cut(
         Input::Cut(&mut cut),
         &decoded.dropped,
         chain,
+        materialise,
     )?;
     for position in &mut plan.txs {
         *position = cut.positions[*position];
@@ -448,7 +517,7 @@ pub fn plan_cut(
             *position = positions[*position];
         }
     }
-    Ok((plan, cut.removed))
+    Ok((plan, cut.removed, staged))
 }
 
 enum Input<'a> {
@@ -508,7 +577,7 @@ pub fn require_classical_state(state: View<'_>) -> Result<(), BlockError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_input(
+fn plan_input<T: Send>(
     engine: &dyn Engine,
     natives: &dyn Natives,
     state: View<'_>,
@@ -517,7 +586,8 @@ fn plan_input(
     mut input: Input<'_>,
     #[cfg_attr(not(feature = "pq"), allow(unused_variables))] dropped: &[Dropped],
     chain: &ChainSpec,
-) -> Result<Planned, BlockError> {
+    materialise: Materialise<T>,
+) -> Result<(Planned, T), BlockError> {
     let env = environment(context, chain)?;
     let pre = WithAbsent { state, absent };
     #[cfg(not(feature = "pq"))]
@@ -607,18 +677,21 @@ fn plan_input(
             let rejected = rejected(decoded, &output.outcomes);
             (receipts, txs, rejected)
         },
-        || diff_writes(state, absent, &output.changes),
+        || materialise(state, absent, &output.changes, context.number),
     );
-    let writes = writes?;
+    let (writes, staged) = writes?;
     rejected.append(&mut denied);
     rayon::spawn(move || drop(output));
-    Ok(Planned {
-        receipts,
-        txs,
-        gas_used,
-        writes,
-        rejected,
-    })
+    Ok((
+        Planned {
+            receipts,
+            txs,
+            gas_used,
+            writes,
+            rejected,
+        },
+        staged,
+    ))
 }
 
 fn environment(context: &BlockContext, chain: &ChainSpec) -> Result<Env, BlockError> {

@@ -2290,3 +2290,30 @@ fn seal_with_bud_matches_seal_and_builds_verifiable_proofs() {
         }
     }
 }
+
+#[cfg(feature = "zero-downtime-upgrades")]
+#[test]
+fn upgrade_clear_wins_over_a_same_road_write() {
+    let addr = axion_gov::upgrade::ADDRESS.into_array();
+    let slot = U256::from(axion_gov::upgrade::SLOT_PENDING_VERSION).to_be_bytes();
+    let write = |value| Write {
+        key: storage_key(&addr, &slot).to_vec(),
+        value,
+    };
+    let mut state = FlatState::new();
+    state.apply(1, &[write(Some(vec![1; 32]))]).unwrap();
+    let mut writes = vec![write(Some(vec![2; 32]))];
+    let view = state.view();
+    let staged = view.stage(2, &[("evm", &writes)]).unwrap();
+    let staged = stage_upgrade_clears(view, 2, staged, &mut writes, vec![write(None)]).unwrap();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(staged.changes().len(), 1);
+    let (_, old, new) = &staged.changes()[0];
+    assert_eq!(&old.as_ref().unwrap().1[9..], &[1; 32]);
+    assert!(new.is_none());
+    let mut reference = state.clone();
+    reference.apply(2, &writes).unwrap();
+    state.apply_pending(staged).unwrap();
+    assert_eq!(state.entries(), reference.entries());
+    assert_eq!(state.checksum(), reference.checksum());
+}

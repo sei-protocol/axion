@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
 
-/// V8 per-road reconstruction budget in weighted work units. Admission
+/// V9 per-road reconstruction budget in weighted work units. Admission
 /// bounds a full generic solve, including repairs, to 1/8 of this budget.
 pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
 
@@ -958,9 +958,16 @@ mod tests {
 
     #[test]
     fn prefix_budget_boundary_includes_the_last_retained_or_temporary_row() {
+        // At width 512 V8 used the generic charge of 33,280. V9 fits
+        // two prefix solves in 50,176 units, but still only one repair.
+        check_prefix_boundary(512, 25_088);
+        check_prefix_boundary(1024, 33_280);
+    }
+
+    fn check_prefix_boundary(width: usize, price: u64) {
         let key = SigningKey::from_bytes(&[71; 32]);
         let lanes: Vec<_> = (0..8).map(|i| [i; 32]).collect();
-        let payload = vec![3; 8 * 1024 - SIGMA_LEN];
+        let payload = vec![3; 8 * width - SIGMA_LEN];
         let make = |nonce, first, lanes: &[LaneKey]| {
             let params = SendParams {
                 variant: Variant::Rateless,
@@ -969,7 +976,7 @@ mod tests {
                 fee_per_byte: 0,
                 gas_limit: 21_000,
                 bounty: 0,
-                symbol_len: 1024,
+                symbol_len: width as u16,
                 decode_threshold: 8,
                 symbols_per_lane: 1,
                 lanes,
@@ -988,7 +995,6 @@ mod tests {
             .map(|(lane, raw)| (*lane, raw.as_slice()))
             .collect();
         let first = make(0, 8, &lanes[7..])[0].encode();
-        let price = bundle::solve_work(8, 1024, 8, 8);
         for scratch in [false, true] {
             for (last, budget, decoded) in [
                 (255, price * 2, 2),
@@ -997,7 +1003,7 @@ mod tests {
             ] {
                 let mut acc = Accumulator::with_decode_budget(budget);
                 if scratch {
-                    acc.capacity.free_symbol_bytes = 14 * (1024 + 36);
+                    acc.capacity.free_symbol_bytes = 14 * (width + 36);
                 }
                 assert_eq!(acc.ingest_road(1, &input).incomplete_first_road, 2);
                 acc.take_changes();

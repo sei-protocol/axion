@@ -69,17 +69,18 @@ pub(crate) fn row_ops(k: u64, width: u64) -> u64 {
     k.saturating_mul(k + width)
 }
 
-/// V8 scheduling charge for validated rows. Admission always uses the
+/// V9 scheduling charge for validated rows. Admission always uses the
 /// full generic bound. Interpolation only touches k rows of data, even
 /// when additional prefix rows are available. Keep the matrix allowance
 /// on *all* rows and charge one work unit per pair of interpolated bytes.
-/// Floors avoid discounting very short rows or tiny payloads excessively.
+/// A 768-byte floor retains at least 3/4 of the V8 charge on short rows.
+/// This is a consensus weight, independent of the local CPU features.
 pub(crate) fn solve_work(k: u64, width: u64, rows: usize, last_index: u32) -> u64 {
     let full = row_ops(k, width) * rows as u64;
     if k > codec::MDS_SYMBOLS as u64 || last_index > codec::MDS_SYMBOLS as u32 {
         return full;
     }
-    let data = (k * k.max(8) * width.max(1024)).div_ceil(2);
+    let data = (k * k.max(8) * width.max(768)).div_ceil(2);
     full.min(k * k * rows as u64 + data)
 }
 
@@ -1024,21 +1025,27 @@ mod tests {
     }
 
     #[test]
-    fn v8_prefix_charge_is_bounded_and_repairs_keep_generic_cost() {
+    fn v9_prefix_charge_is_bounded_and_repairs_keep_generic_cost() {
         let (k, width, n) = (19, 5720, 32);
         let full = row_ops(k, width) * n as u64;
         assert_eq!(solve_work(k, width, n, 255), 1_044_012);
         assert!(141 * solve_work(k, width, n, 255) <= MAX_ROAD_DECODE_OPS);
         assert_eq!(solve_work(k, width, n, 256), full);
         assert_eq!(solve_work(256, width, 256, 255), 256 * row_ops(256, width));
-        // V8 never exceeds the generic price, and one unit pays for at
-        // most two byte updates even when a cut contains only prefix work.
+        // Check both floors, the former floor and the generic cap. One
+        // unit still pays for at most two interpolation byte updates.
         for k in 1..=255 {
-            for w in [64, 1023, 1024, 1025, 5720, 65535] {
+            for w in [64, 380, 767, 768, 769, 1023, 1024, 1025, 5720, 65535] {
                 for n in [k, k + 1, k + 16] {
                     let cost = solve_work(k, w, n as usize, 255);
-                    assert!(cost <= n * row_ops(k, w));
+                    let generic = n * row_ops(k, w);
+                    let v8 = generic.min(n * k * k + (k * k.max(8) * w.max(1024)).div_ceil(2));
+                    assert!(cost <= v8 && 4 * cost >= 3 * v8);
+                    if w >= 1024 {
+                        assert_eq!(cost, v8);
+                    }
                     assert!(cost * 2 >= k * k * w);
+                    assert_eq!(solve_work(k, w, n as usize, 256), generic);
                 }
             }
         }

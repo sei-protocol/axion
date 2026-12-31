@@ -648,6 +648,29 @@ mod tests {
     }
 
     #[test]
+    fn forty_lane_singletons_fit_the_v9_reconstruction_budget() {
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        let (len, gas) = (3383, 160_000);
+        for extra in [DEFAULT_EXTRA_WIRE_PERCENT, MAX_EXTRA_WIRE_PERCENT] {
+            let plan =
+                plan_rateless_first_round_with_wire_budget(40, 13, 1e-4, len, gas, grid, extra)
+                    .unwrap();
+            assert_eq!(
+                (plan.decode_threshold, plan.lanes, plan.symbol_len),
+                (9, 21, 380)
+            );
+            assert_eq!(plan.symbols_per_lane, 1);
+            let cost = first_round_cost(plan, SIGMA_LEN + len, gas);
+            assert_eq!(cost.ops, 32_805);
+            assert_eq!(crate::MAX_ROAD_DECODE_OPS / cost.ops, 4572);
+            // Even the largest retained prefix fits at 4,512 payloads.
+            let rows = plan.decode_threshold + crate::accumulator::MAX_REPAIR_ROWS;
+            assert!(4512 * solve_work(9, 380, rows, 255) <= crate::MAX_ROAD_DECODE_OPS);
+            assert_eq!(solve_work(9, 380, 21, 256), 73_521);
+        }
+    }
+
+    #[test]
     fn forty_lane_groups_can_trade_proposal_gas_for_less_decode_work() {
         let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
         // 32 individually signed ML-DSA-65 transfers plus group framing.

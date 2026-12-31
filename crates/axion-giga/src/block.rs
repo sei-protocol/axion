@@ -22,9 +22,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "bud-proofs")]
 use crate::apphash::{bud_payload, BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
-use crate::apphash::{
-    compute_bud_hash, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash, Receipt,
-};
+use crate::apphash::{compute_bud_hash, executed_receipt_hash, AppHashData, Budlet, Hash};
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
@@ -1412,26 +1410,8 @@ fn seal_inner(
         ))
     };
     let receipts = || {
-        let receipts: Vec<Receipt> = plan
-            .planned
-            .receipts
-            .iter()
-            .map(|r| {
-                Ok(Receipt {
-                    success: r.status,
-                    tx_hash: r.tx_hash,
-                    gas_used: r.gas_used,
-                    tx_type: r.tx_type,
-                    from: r.sender,
-                    to: r.to,
-                    contract_address: r.contract_address,
-                    effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
-                        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))?,
-                    logs: &r.logs,
-                })
-            })
-            .collect::<Result<_, ExecuteError>>()?;
-        Ok::<_, ExecuteError>(receipt_hash(&receipts))
+        executed_receipt_hash(&plan.planned.receipts)
+            .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))
     };
     let (cursor, (receipts, delta)) = rayon::join(cursor_and_bud, || {
         rayon::join(receipts, || plan.pending().delta())

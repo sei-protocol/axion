@@ -10,6 +10,7 @@ pub use axion_bud::{
 use axion_executor::Log;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::convert::Infallible;
 
 pub type Hash = [u8; 32];
 
@@ -36,24 +37,36 @@ pub(super) fn root_of(mut level: Vec<Hash>) -> Hash {
     if level.is_empty() {
         return Sha256::digest([]).into();
     }
+    let hash_pair = |left: &Hash, right: &Hash| -> Hash {
+        Sha256::new()
+            .chain_update([1])
+            .chain_update(left)
+            .chain_update(right)
+            .finalize()
+            .into()
+    };
     while level.len() > 1 {
-        let (pairs, odd) = level.as_chunks::<2>();
-        let hash_pair = |[left, right]: &[Hash; 2]| -> Hash {
-            Sha256::new()
-                .chain_update([1])
-                .chain_update(left)
-                .chain_update(right)
-                .finalize()
-                .into()
-        };
-        let mut next = Vec::with_capacity(pairs.len() + odd.len());
-        if pairs.len() < PARALLEL_LEAVES {
-            next.extend(pairs.iter().map(hash_pair));
+        let n = level.len() / 2;
+        if n < PARALLEL_LEAVES {
+            // Write each parent over already consumed children. Carry the
+            // unpaired final node to the next level without hashing it.
+            for i in 0..n {
+                level[i] = hash_pair(&level[2 * i], &level[2 * i + 1]);
+            }
+            if level.len() % 2 == 1 {
+                level[n] = level[2 * n];
+            }
+            level.truncate(level.len().div_ceil(2));
         } else {
-            pairs.par_iter().map(hash_pair).collect_into_vec(&mut next);
+            let (pairs, odd) = level.as_chunks::<2>();
+            let mut next = Vec::with_capacity(n + odd.len());
+            pairs
+                .par_iter()
+                .map(|[a, b]| hash_pair(a, b))
+                .collect_into_vec(&mut next);
+            next.extend_from_slice(odd);
+            level = next;
         }
-        next.extend_from_slice(odd);
-        level = next;
     }
     level[0]
 }
@@ -150,28 +163,63 @@ fn log_hash(log: &Log, out: &mut Vec<u8>) -> Hash {
 
 /// The receipt hash of a block's receipts, in block order (chapter 02 §2.6.2).
 pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
+    let Ok(hash) = hash_receipts(receipts, |out, r| Ok::<_, Infallible>(r.leaf_hash(out)));
+    hash
+}
+
+/// Project the executor's receipts one at a time instead of retaining a
+/// second array of receipt headers throughout the seal.
+pub(super) fn executed_receipt_hash(
+    receipts: &[axion_executor::Receipt],
+) -> Result<Hash, &'static str> {
+    hash_receipts(receipts, |out, r| {
+        let receipt = Receipt {
+            success: r.status,
+            tx_hash: r.tx_hash,
+            gas_used: r.gas_used,
+            tx_type: r.tx_type,
+            from: r.sender,
+            to: r.to,
+            contract_address: r.contract_address,
+            effective_gas_price: effective_gas_price_u96(r.effective_gas_price)?,
+            logs: &r.logs,
+        };
+        Ok(receipt.leaf_hash(out))
+    })
+}
+
+fn hash_receipts<T: Sync, E: Send>(
+    receipts: &[T],
+    leaf: impl Fn(&mut Vec<u8>, &T) -> Result<Hash, E> + Sync,
+) -> Result<Hash, E> {
     // Both varints can occupy ten bytes and both addresses can be present.
     // One buffer holds a complete receipt or a prefixed log header.
     let scratch = || Vec::with_capacity(160);
-    let leaves = if receipts.is_empty() {
-        Vec::new()
-    } else if receipts.len() < PARALLEL_LEAVES {
+    let mut leaves = Vec::with_capacity(receipts.len());
+    if !receipts.is_empty() && receipts.len() < PARALLEL_LEAVES {
         let mut out = scratch();
-        receipts.iter().map(|r| r.leaf_hash(&mut out)).collect()
-    } else {
-        receipts
-            .par_iter()
-            .map_init(scratch, |out, r| r.leaf_hash(out))
-            .collect()
-    };
+        for r in receipts {
+            leaves.push(leaf(&mut out, r)?);
+        }
+    } else if !receipts.is_empty() {
+        // Each worker writes to the original receipt's index.
+        leaves.resize(receipts.len(), [0; 32]);
+        leaves
+            .par_iter_mut()
+            .zip(receipts)
+            .try_for_each_init(scratch, |out, (slot, r)| {
+                *slot = leaf(out, r)?;
+                Ok::<_, E>(())
+            })?;
+    }
     let root = root_of(leaves);
-    Sha256::new()
+    Ok(Sha256::new()
         .chain_update(b"sei-receipts")
         .chain_update([RECEIPT_VERSION])
         .chain_update((receipts.len() as u64).to_be_bytes())
         .chain_update(root)
         .finalize()
-        .into()
+        .into())
 }
 
 #[cfg(test)]
@@ -200,6 +248,12 @@ mod tests {
             }
         }
         for n in [
+            0,
+            1,
+            2,
+            3,
+            5,
+            500,
             PARALLEL_LEAVES - 1,
             PARALLEL_LEAVES,
             PARALLEL_LEAVES + 1,
@@ -330,6 +384,24 @@ mod tests {
             })
             .collect();
         let leaves: Vec<_> = receipts.iter().map(receipt_leaf).collect();
+        let mut executed: Vec<_> = receipts
+            .iter()
+            .enumerate()
+            .map(|(i, r)| axion_executor::Receipt {
+                tx_type: r.tx_type,
+                status: r.success,
+                gas_used: r.gas_used,
+                cumulative_gas_used: 123,
+                effective_gas_price: U256::from_be_slice(&r.effective_gas_price),
+                logs: r.logs.to_vec(),
+                bloom: [0xab; 256],
+                tx_hash: r.tx_hash,
+                tx_index: i as u64,
+                sender: r.from,
+                to: r.to,
+                contract_address: r.contract_address,
+            })
+            .collect();
         for n in [
             0,
             1,
@@ -347,6 +419,22 @@ mod tests {
                 .finalize()
                 .into();
             assert_eq!(receipt_hash(&receipts[..n]), expected, "{n} receipts");
+            assert_eq!(
+                executed_receipt_hash(&executed[..n]),
+                Ok(expected),
+                "{n} executed receipts"
+            );
+        }
+        // The largest 96-bit price above is valid. One more must refuse
+        // the complete commitment in both the serial and parallel paths.
+        for n in [500, PARALLEL_LEAVES + 1] {
+            let price = executed[n - 1].effective_gas_price;
+            executed[n - 1].effective_gas_price = price + U256::from(1);
+            assert_eq!(
+                executed_receipt_hash(&executed[..n]),
+                Err("effective gas price exceeds 96 bits")
+            );
+            executed[n - 1].effective_gas_price = price;
         }
     }
 

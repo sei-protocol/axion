@@ -1,0 +1,60 @@
+{
+  "description": "Sedna V8 activation, genesis hash, state lattice and round authentication.",
+  "source": "Axion vectors derived from chapters 03 and 07 at sei-protocol/specs@5e4ccab.",
+  "sip": "Giga",
+  "genesis": {
+    "name": "genesis-hash-sedna",
+    "source": "Chapter 03 genesis-hash-sedna input with only the activation prefix changed to sedna-height-v8.",
+    "v3": {
+      "genesis_hash": "78bee92fc3969ae15981924dbcfa943fb9ddc6fb55ed7fc92dc2902aa6301cde"
+    },
+    "v4": {
+      "genesis_hash": "bb1c55407d130071baa5a47ebb0b1cdab587ce337650b60b7846a2125ff1d153"
+    },
+    "v5": {
+      "genesis_hash": "96d6a5c9e7837337b6c917ae74199bf12698a4b608a91ee10b99a2037abcf37f"
+    },
+    "v6": {
+      "genesis_hash": "d61fa367bfe9badaeee2c1d80cb0edcb257704d975344d2b1fff22d78a3dad32"
+    },
+    "v7": {
+      "genesis_hash": "9ac23dd4772ec29aacc2ff311695a2715090c486beb1fedee507ac8661b006be"
+    },
+    "v8": {
+      "genesis_hash": "6262f1775e3a7b89475f78983dadc3892e7efcb6bb7166d8d765d767f7d4a9cc"
+    }
+  },
+  "cases": [
+    {
+      "computes": "activation_marker",
+      "input": {
+        "sedna_height": 1
+      },
+      "name": "activation marker at road 1",
+      "output": "7365646e612d6865696768742d76380000000000000001"
+    },
+    {
+      "computes": "sedna_lattice",
+      "input": {
+        "height": 1,
+        "writes": [
+          {
+            "logical_key": "61637469766174696f6e",
+            "value": "7365646e612d6865696768742d76380000000000000001"
+          }
+        ]
+      },
+      "name": "sedna activation row lattice checksum with versioned value header",
+      "output": "c5eaa17635362fcbccabdbca7f6f9c8bcbcfc76a6794d976c171e7eb0c7ea550"
+    },
+    {
+      "computes": "bundle_valid",
+      "name": "V8 rateless round, last leaf of five, padded to eight",
+      "source": "Independent SHA-256 and Ed25519 encoding. Seed 07 repeated 32 times, salt 09 repeated 32 times, payload 01, lane i is byte i repeated 32 times for i from 1 through 5.",
+      "input": {
+        "raw": "7e8280ebc31769564d14ebe07c4ccc9c413ed90958cac75ba34bdaf932fbe47974050505050505050505050505050505050505050505050505050505050505050580ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c0000000000000001000000000000000a0000000000000001000000010040000100000000000052080000000000000000da5ee773a29ee9a7dc6fe481ff0b524b7907debf6448baadf0c62f631500a7599a1d15e852437321fa608961f20ed19e595703447c6e3ebcd4e0345c32087067623f89067510b70f2bb9821844742201bd0c7e1d86e0e10e3005c7938d687f04000500041245e9dd96bc0dcbee8a711e6fe4031d7ea0d891627be542bda42a76e8a9230e5aba7728a6e05329db7d88e6f16c8849f06e39ae943828b479fdeb72c0e822c63fb6653453f948f858dbe258ae4d8de2310c927b25a1037e5024da50484c036b00010000000509090909090909090909090909090909090909090909090909090909090909090100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "output": true
+    }
+  ]
+}

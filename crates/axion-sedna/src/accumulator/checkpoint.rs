@@ -314,7 +314,10 @@ mod tests {
 
         let (_, a) = pair(1, 8);
         let mut bad = Bundle::decode(&a[0]).unwrap();
-        bad.bundle_sig[0] ^= 1;
+        let crate::BundleAuth::Signature(sig) = &mut bad.auth else {
+            unreachable!()
+        };
+        sig[0] ^= 1;
         let invalid = bad.encode();
         bad.tx_id[0] ^= 1;
         let wrong_id = bad.encode();

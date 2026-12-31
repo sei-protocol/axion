@@ -1,6 +1,7 @@
 //! Cross-height deterministic symbol accumulator and decoder (arXiv:2512.17045v2 §4–5).
 
 use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::Arc;
 
 pub(crate) const MAX_REPAIR_ROWS: usize = 16;
@@ -23,8 +24,8 @@ use rayon::prelude::*;
 use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
 
-/// Per-road elimination budget in GF(256) elements, including both the
-/// coefficient matrix and symbol bytes. Each admitted solve fits in 1/8.
+/// V8 per-road reconstruction budget in weighted work units. Admission
+/// bounds a full generic solve, including repairs, to 1/8 of this budget.
 pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
 
 /// One signed transaction or microbatch reconstructed and commitment-verified at `height`.
@@ -204,7 +205,21 @@ impl ExpiryBucket {
 pub struct PreparedRoad {
     height: u64,
     order: Vec<(usize, usize)>,
-    candidates: Vec<Option<Bundle>>,
+    candidates: Vec<Option<bundle::Candidate>>,
+}
+
+// Compute the expensive part of deduplication in parallel. Equality still
+// compares the full lane and wire. Hash collisions cannot suppress a bundle.
+#[derive(PartialEq, Eq)]
+struct RoadInput<'a> {
+    digest: u64,
+    wire: &'a (LaneKey, &'a [u8]),
+}
+
+impl Hash for RoadInput<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
 }
 
 impl PreparedRoad {
@@ -212,15 +227,26 @@ impl PreparedRoad {
         // Preserve every finalized position for metrics and scheduling, but
         // parse and verify an exact repeat only once. Include the actual lane
         // so a misplaced copy cannot borrow another lane's successful check.
+        let hasher = RandomState::new();
         let mut distinct = Vec::new();
         let mut seen = HashMap::new();
         let mut order = Vec::with_capacity(bundles.len());
-        for &input in bundles {
-            let index = seen.entry(input).or_insert_with(|| {
-                distinct.push(input);
-                distinct.len() - 1
-            });
-            order.push((*index, input.1.len()));
+        for chunk in bundles.chunks(8192) {
+            let inputs: Vec<_> = chunk
+                .par_iter()
+                .map(|wire| RoadInput {
+                    wire,
+                    digest: hasher.hash_one(wire),
+                })
+                .collect();
+            for input in inputs {
+                let wire = input.wire;
+                let index = seen.entry(input).or_insert_with(|| {
+                    distinct.push(*wire);
+                    distinct.len() - 1
+                });
+                order.push((*index, wire.1.len()));
+            }
         }
         drop(seen);
         // Reject malformed IDs and lane metadata before either signature check.
@@ -230,7 +256,7 @@ impl PreparedRoad {
                 let b = Bundle::decode(raw).ok()?;
                 b.check_accounting(Some(lane), height).ok()?;
                 b.check_id().ok()?;
-                Some(b)
+                Some(bundle::Candidate::new(b))
             })
             .collect();
 
@@ -388,7 +414,10 @@ impl Accumulator {
                 outcome.dropped_invalid += 1;
                 continue;
             }
-            let b = candidates[index].as_mut().expect("verified candidate");
+            let b = &mut candidates[index]
+                .as_mut()
+                .expect("verified candidate")
+                .bundle;
             outcome.verified_bundles += 1;
             outcome.verified_bytes += raw_len;
             // Only the first verified copy contributes rows. Capacity cannot
@@ -511,8 +540,14 @@ impl Accumulator {
             let Some(remaining) = gas.checked_sub(pre.gas_limit) else {
                 continue;
             };
-            let rows = symbols.len() + finishing.get(&tx_id).map_or(0, |b| b.rows.len());
-            let ops = pre.decode_ops(rows);
+            let extra = finishing.get(&tx_id).map_or(&[][..], |b| b.rows.as_slice());
+            // Both inputs are strictly increasing and nonzero. Even one
+            // surplus repair beyond the prefix forces the generic solver.
+            let last = *symbols.last_key_value().expect("ready rows").0;
+            let last = last.max(extra.last().map_or(0, |&(j, _)| j));
+            let width = u64::from(pre.symbol_len);
+            let k = (SIGMA_LEN as u64 + u64::from(pre.payload_len)).div_ceil(width);
+            let ops = bundle::solve_work(k, width, symbols.len() + extra.len(), last);
             // Only deliberately tiny test budgets allow an oversized first solve.
             if ops > left && !budgeted.is_empty() {
                 break;
@@ -832,6 +867,63 @@ mod tests {
         assert_eq!(updates.len(), 7); // 1 closed metadata row + 6 deleted symbol rows.
         assert_eq!(updates[0].value, Some(vec![0]));
         assert!(updates[1..].iter().all(|c| c.value.is_none()));
+    }
+
+    #[test]
+    fn prefix_budget_boundary_includes_the_last_retained_or_temporary_row() {
+        let key = SigningKey::from_bytes(&[71; 32]);
+        let lanes: Vec<_> = (0..8).map(|i| [i; 32]).collect();
+        let payload = vec![3; 8 * 1024 - SIGMA_LEN];
+        let make = |nonce, first, lanes: &[LaneKey]| {
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce,
+                expiry: 10,
+                fee_per_byte: 0,
+                gas_limit: 21_000,
+                bounty: 0,
+                symbol_len: 1024,
+                decode_threshold: 8,
+                symbols_per_lane: 1,
+                lanes,
+                sigma: [9; 32],
+            };
+            crate::build_bundles_from(&key, &params, &payload, first)
+                .unwrap()
+                .1
+        };
+        let initial: Vec<_> = (0..2)
+            .flat_map(|nonce| make(nonce, 1, &lanes[..7]))
+            .map(|b| (b.lane, b.encode()))
+            .collect();
+        let input: Vec<_> = initial
+            .iter()
+            .map(|(lane, raw)| (*lane, raw.as_slice()))
+            .collect();
+        let first = make(0, 8, &lanes[7..])[0].encode();
+        let price = bundle::solve_work(8, 1024, 8, 8);
+        for scratch in [false, true] {
+            for (last, budget, decoded) in [
+                (255, price * 2, 2),
+                (255, price * 2 - 1, 1),
+                (256, price * 2, 1),
+            ] {
+                let mut acc = Accumulator::with_decode_budget(budget);
+                if scratch {
+                    acc.capacity.free_symbol_bytes = 14 * (1024 + 36);
+                }
+                assert_eq!(acc.ingest_road(1, &input).incomplete_first_road, 2);
+                acc.take_changes();
+                let next = make(1, last, &lanes[7..])[0].encode();
+                let out = acc.ingest_road(2, &[(lanes[7], &first), (lanes[7], &next)]);
+                assert_eq!(out.decoded.len(), decoded);
+                assert_eq!(out.dropped_capacity, if scratch { 2 - decoded } else { 0 });
+                assert_eq!(
+                    out.deferred_payload_roads,
+                    if scratch { 0 } else { 2 - decoded }
+                );
+            }
+        }
     }
 
     #[test]

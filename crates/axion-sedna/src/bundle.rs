@@ -1,7 +1,7 @@
 //! Sedna bundle wire format and 4-step verification (arXiv:2512.17045v2 §4).
 //!
 //! Bundles travel inside Autobahn lane payloads (`Payload.txs`) prefixed by
-//! [`BUNDLE_TYPE_BYTE`] so no consensus changes are needed.
+//! [`BUNDLE_TYPE_BYTE`]. V8 also accepts signed Merkle rounds.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 use crate::accumulator::{MAX_REPAIR_ROWS, MAX_ROAD_DECODE_OPS};
 use crate::codec::{self, CodecError, Variant};
+
+mod round;
+pub use round::{round_proof_overhead, BundleAuth, RoundProof};
 
 /// Envelope prefix byte distinguishing Sedna bundles from EIP-2718 and SIP-5
 /// transactions inside `autobahn::Payload.txs`.
@@ -47,7 +50,7 @@ pub const MAX_EXPIRY_WINDOW: u64 = 1_000;
 /// Fixed byte length of `PreHeader` (`H_pre`).
 pub const PRE_HEADER_LEN: usize = 1 + 32 + 8 + 8 + 8 + 4 + 2 + 2 + 8 + 8;
 
-/// Fixed byte overhead of a serialized bundle excluding symbol payloads
+/// Base overhead for direct signatures. Add [`round_proof_overhead`] for a round
 /// (`M_h`: type byte + txID + lane + pre-header + commitment + 2 sigs + count).
 pub const BUNDLE_HEADER_OVERHEAD: usize = 1 + 32 + LANE_KEY_LEN + PRE_HEADER_LEN + 32 + 64 + 64 + 2;
 
@@ -64,6 +67,20 @@ pub const MAX_GAS_PER_BYTE: u64 = 128;
 
 pub(crate) fn row_ops(k: u64, width: u64) -> u64 {
     k.saturating_mul(k + width)
+}
+
+/// V8 scheduling charge for validated rows. Admission always uses the
+/// full generic bound. Interpolation only touches k rows of data, even
+/// when additional prefix rows are available. Keep the matrix allowance
+/// on *all* rows and charge one work unit per pair of interpolated bytes.
+/// Floors avoid discounting very short rows or tiny payloads excessively.
+pub(crate) fn solve_work(k: u64, width: u64, rows: usize, last_index: u32) -> u64 {
+    let full = row_ops(k, width) * rows as u64;
+    if k > codec::MDS_SYMBOLS as u64 || last_index > codec::MDS_SYMBOLS as u32 {
+        return full;
+    }
+    let data = (k * k.max(8) * width.max(1024)).div_ceil(2);
+    full.min(k * k * rows as u64 + data)
 }
 
 /// Shared by the planner and the wire decoder after checking codec bounds.
@@ -228,7 +245,7 @@ pub struct Bundle {
     pub tx_id: [u8; 32],
     pub lane: LaneKey,
     pub header: PubHeader,
-    pub bundle_sig: [u8; 64],
+    pub auth: BundleAuth,
     pub symbols: Vec<(u32, Vec<u8>)>,
 }
 
@@ -252,6 +269,7 @@ pub enum BundleError {
     TxIdMismatch,
     HeaderSignatureInvalid,
     BundleSignatureInvalid,
+    InvalidRoundProof,
     Expired { expiry: u64, height: u64 },
     WrongLane { expected: LaneKey, actual: LaneKey },
     Codec(CodecError),
@@ -288,6 +306,7 @@ impl fmt::Display for BundleError {
             }
             Self::InvalidSenderKey => write!(f, "invalid Ed25519 sender public key"),
             Self::TxIdMismatch => write!(f, "txID does not match H(H_pre || C)"),
+            Self::InvalidRoundProof => write!(f, "invalid Sedna round size or leaf index"),
             Self::HeaderSignatureInvalid => write!(f, "header signature failed verification"),
             Self::BundleSignatureInvalid => write!(f, "bundle signature failed verification"),
             Self::Expired { expiry, height } => {
@@ -351,7 +370,9 @@ pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
     BUNDLE_HEADER_OVERHEAD + rows * (SYMBOL_META_OVERHEAD + usize::from(symbol_len))
 }
 
-/// The exact inputs of two successful strict Ed25519 checks. Only
+type LaneReceipt = ([u8; 32], [u8; 64]);
+
+/// The exact inputs of the successful strict Ed25519 checks. Only
 /// Bundle::verify_for_admission can issue a receipt. It grants no credit
 /// towards expiry, lane assignment or spending authorization.
 #[derive(Clone, Copy)]
@@ -360,7 +381,7 @@ pub struct VerifiedBundle {
     tx_id: [u8; 32],
     header_sig: [u8; 64],
     digest: [u8; 32],
-    bundle_sig: [u8; 64],
+    bundle_sig: Option<[u8; 64]>,
 }
 
 #[derive(Default)]
@@ -379,7 +400,7 @@ impl IngressCache {
 
     pub fn remember(&self, verified: VerifiedBundle) {
         let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let sig = verified.bundle_sig;
+        let sig = verified.bundle_sig.unwrap_or(verified.header_sig);
         if recent.by_signature.contains_key(&sig) {
             return;
         }
@@ -391,26 +412,60 @@ impl IngressCache {
         recent.by_signature.insert(sig, verified);
     }
 
-    fn lookup(&self, bundle: &Bundle) -> Option<VerifyingKey> {
-        // The signature is only an index. Check both signed messages and
-        // the signer as well. Hash the lane and rows outside the lock.
+    fn lookup(&self, candidate: &Candidate) -> Option<VerifyingKey> {
+        let bundle = &candidate.bundle;
+        let sig = match &bundle.auth {
+            BundleAuth::Signature(sig) => sig,
+            BundleAuth::Round(_) => &bundle.header.header_sig,
+        };
         let hit = self
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .by_signature
-            .get(&bundle.bundle_sig)
+            .get(sig)
             .copied()?;
+        // Never reuse a signature based on its bytes alone. For a round,
+        // the candidate has already folded its own leaf and path.
         (hit.key.as_bytes() == &bundle.header.pre.sender
             && hit.tx_id == bundle.tx_id
             && hit.header_sig == bundle.header.header_sig
-            && hit.digest == bundle_signing_digest(&bundle.tx_id, bundle.lane, &bundle.symbols))
+            && match (&bundle.auth, hit.bundle_sig) {
+                (BundleAuth::Signature(_), Some(_)) => {
+                    hit.digest == bundle_signing_digest(&bundle.tx_id, bundle.lane, &bundle.symbols)
+                }
+                (BundleAuth::Round(_), None) => hit.digest == candidate.message,
+                _ => false,
+            })
         .then_some(hit.key)
     }
 }
 
-// Exact inputs to the header check. The signature itself is outside tx_id.
+/// Prepared in parallel before indexing shared signatures. Derive the
+/// message from the received rows, never from a sender-supplied root.
+pub(crate) struct Candidate {
+    pub(crate) bundle: Bundle,
+    message: [u8; 32],
+}
+
 type HeaderInputs<'a> = (&'a [u8; 32], &'a [u8; 32], &'a [u8; 64]);
+
+impl Candidate {
+    pub(crate) fn new(bundle: Bundle) -> Self {
+        Self {
+            message: bundle.header_message(),
+            bundle,
+        }
+    }
+
+    fn header_inputs(&self) -> HeaderInputs<'_> {
+        (
+            &self.bundle.header.pre.sender,
+            &self.message,
+            &self.bundle.header.header_sig,
+        )
+    }
+}
 
 /// Share header verification across lanes for one road. Each bundle must
 /// already have passed check_id.
@@ -419,7 +474,7 @@ pub(crate) struct RoadSignatures<'a> {
 }
 
 impl<'a> RoadSignatures<'a> {
-    pub(crate) fn new(bundles: impl Iterator<Item = &'a Bundle>) -> Self {
+    pub(crate) fn new(bundles: impl Iterator<Item = &'a Candidate>) -> Self {
         let mut headers = HashMap::new();
         for bundle in bundles {
             headers.entry(bundle.header_inputs()).or_default();
@@ -428,7 +483,7 @@ impl<'a> RoadSignatures<'a> {
     }
 
     /// Prime an exact header match before scheduling lane verification.
-    pub(crate) fn seed(&self, bundle: &Bundle, cache: &IngressCache) -> bool {
+    pub(crate) fn seed(&self, bundle: &Candidate, cache: &IngressCache) -> bool {
         let Some(key) = cache.lookup(bundle) else {
             return false;
         };
@@ -438,20 +493,24 @@ impl<'a> RoadSignatures<'a> {
         check.get_or_init(|| Some(key)).is_some()
     }
 
-    pub(crate) fn verify(&self, bundle: &Bundle) -> bool {
+    pub(crate) fn verify(&self, bundle: &Candidate) -> bool {
         let Some(check) = self.headers.get(&bundle.header_inputs()) else {
             return false;
         };
         check
-            .get_or_init(|| bundle.verify_header_signature().ok())
+            .get_or_init(|| bundle.bundle.verify_header_signature(&bundle.message).ok())
             .as_ref()
-            .is_some_and(|key| bundle.verify_bundle_signature(key).is_ok())
+            .is_some_and(|key| bundle.bundle.verify_lane(key).is_ok())
     }
 }
 
 impl Bundle {
     fn encoded_len(&self) -> usize {
         bundle_len(self.header.pre.symbol_len, self.symbols.len())
+            + match &self.auth {
+                BundleAuth::Signature(_) => 0,
+                BundleAuth::Round(proof) => proof.overhead(),
+            }
     }
 
     /// Serializes the bundle into wire bytes prefixed by [`BUNDLE_TYPE_BYTE`].
@@ -460,10 +519,19 @@ impl Bundle {
         out.push(BUNDLE_TYPE_BYTE);
         out.extend_from_slice(&self.tx_id);
         out.extend_from_slice(&self.lane);
-        out.extend_from_slice(&self.header.pre.encode());
+        // The flag is a wire discriminator only. Repair rounds under the
+        // same txID may use different trees or direct signatures.
+        let mut pre = self.header.pre.encode();
+        if matches!(self.auth, BundleAuth::Round(_)) {
+            pre[0] |= round::ROUND_FLAG;
+        }
+        out.extend_from_slice(&pre);
         out.extend_from_slice(&self.header.commitment);
         out.extend_from_slice(&self.header.header_sig);
-        out.extend_from_slice(&self.bundle_sig);
+        match &self.auth {
+            BundleAuth::Signature(sig) => out.extend_from_slice(sig),
+            BundleAuth::Round(proof) => proof.encode(&mut out),
+        }
         out.extend_from_slice(&(self.symbols.len() as u16).to_be_bytes());
         for (j, y) in &self.symbols {
             out.extend_from_slice(&j.to_be_bytes());
@@ -488,14 +556,25 @@ impl Bundle {
         at += 32;
         let lane: LaneKey = raw[at..at + LANE_KEY_LEN].try_into().unwrap();
         at += LANE_KEY_LEN;
-        let pre = PreHeader::decode(&raw[at..at + PRE_HEADER_LEN])?;
+        let mut pre: [u8; PRE_HEADER_LEN] = raw[at..at + PRE_HEADER_LEN].try_into().unwrap();
+        let is_round = pre[0] & round::ROUND_FLAG != 0;
+        pre[0] &= !round::ROUND_FLAG;
+        let pre = PreHeader::decode(&pre)?;
         at += PRE_HEADER_LEN;
         let commitment: [u8; 32] = raw[at..at + 32].try_into().unwrap();
         at += 32;
         let header_sig: [u8; 64] = raw[at..at + 64].try_into().unwrap();
         at += 64;
-        let bundle_sig: [u8; 64] = raw[at..at + 64].try_into().unwrap();
-        at += 64;
+        let auth = if is_round {
+            BundleAuth::Round(RoundProof::decode(raw, &mut at)?)
+        } else {
+            let sig = raw[at..at + 64].try_into().unwrap();
+            at += 64;
+            BundleAuth::Signature(sig)
+        };
+        if raw.len() < at + 2 {
+            return Err(BundleError::Truncated);
+        }
         let count = usize::from(u16::from_be_bytes(raw[at..at + 2].try_into().unwrap()));
         at += 2;
         if count == 0 {
@@ -538,7 +617,7 @@ impl Bundle {
                 commitment,
                 header_sig,
             },
-            bundle_sig,
+            auth,
             symbols,
         })
     }
@@ -558,50 +637,54 @@ impl Bundle {
     }
 
     pub fn verify_signatures(&self) -> Result<(), BundleError> {
-        self.verify_bundle_signature(&self.verify_header_signature()?)
+        self.verify_lane(&self.verify_header_signature(&self.header_message())?)
             .map(|_| ())
     }
 
     /// Check the full envelope and return a receipt to retain after admission.
     pub fn verify_for_admission(&self) -> Result<VerifiedBundle, BundleError> {
         self.check_id()?;
-        let key = self.verify_header_signature()?;
-        let digest = self.verify_bundle_signature(&key)?;
+        let message = self.header_message();
+        let key = self.verify_header_signature(&message)?;
+        let lane = self.verify_lane(&key)?;
         Ok(VerifiedBundle {
             key,
             tx_id: self.tx_id,
             header_sig: self.header.header_sig,
-            digest,
-            bundle_sig: self.bundle_sig,
+            digest: lane.map_or(message, |(digest, _)| digest),
+            bundle_sig: lane.map(|(_, sig)| sig),
         })
     }
 
-    fn header_inputs(&self) -> HeaderInputs<'_> {
-        (
-            &self.header.pre.sender,
-            &self.tx_id,
-            &self.header.header_sig,
-        )
+    fn header_message(&self) -> [u8; 32] {
+        match &self.auth {
+            BundleAuth::Signature(_) => self.tx_id,
+            BundleAuth::Round(proof) => proof.message(self),
+        }
     }
 
-    fn verify_header_signature(&self) -> Result<VerifyingKey, BundleError> {
+    fn verify_header_signature(&self, message: &[u8; 32]) -> Result<VerifyingKey, BundleError> {
         let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
             .map_err(|_| BundleError::InvalidSenderKey)?;
         if vk.is_weak() {
             return Err(BundleError::InvalidSenderKey);
         }
         let h_sig = Signature::from_bytes(&self.header.header_sig);
-        vk.verify_strict(&self.tx_id, &h_sig)
+        vk.verify_strict(message, &h_sig)
             .map_err(|_| BundleError::HeaderSignatureInvalid)?;
         Ok(vk)
     }
 
-    fn verify_bundle_signature(&self, vk: &VerifyingKey) -> Result<[u8; 32], BundleError> {
+    fn verify_lane(&self, vk: &VerifyingKey) -> Result<Option<LaneReceipt>, BundleError> {
+        let BundleAuth::Signature(sig) = &self.auth else {
+            // The round signature directly authenticated the derived root.
+            return Ok(None);
+        };
         let b_digest = bundle_signing_digest(&self.tx_id, self.lane, &self.symbols);
-        let b_sig = Signature::from_bytes(&self.bundle_sig);
+        let b_sig = Signature::from_bytes(sig);
         vk.verify_strict(&b_digest, &b_sig)
             .map_err(|_| BundleError::BundleSignatureInvalid)?;
-        Ok(b_digest)
+        Ok(Some((b_digest, *sig)))
     }
 
     /// Proportional lane gas reservation for this bundle's symbol count.
@@ -668,10 +751,11 @@ pub fn build_bundles(
     build_bundles_from(sk, params, payload, 1)
 }
 
-pub(crate) fn checked_pre_header(
+fn checked_pre_header(
     params: &SendParams<'_>,
     sender: [u8; 32],
     payload_len: usize,
+    round_auth: bool,
 ) -> Result<PreHeader, BundleError> {
     let payload_len =
         u32::try_from(payload_len).map_err(|_| BundleError::InvalidPayloadLen(u32::MAX))?;
@@ -685,7 +769,12 @@ pub(crate) fn checked_pre_header(
         return Err(BundleError::TooManySymbols(params.symbols_per_lane));
     }
 
-    let encoded_len = bundle_len(params.symbol_len, params.symbols_per_lane);
+    let extra = if round_auth {
+        round_proof_overhead(params.lanes.len()).ok_or(BundleError::InvalidRoundProof)?
+    } else {
+        0
+    };
+    let encoded_len = bundle_len(params.symbol_len, params.symbols_per_lane) + extra;
     if encoded_len > MAX_BUNDLE_LEN {
         return Err(BundleError::OversizedBundle);
     }
@@ -721,16 +810,46 @@ pub fn build_bundles_from(
     payload: &[u8],
     first_symbol_index: u32,
 ) -> Result<([u8; 32], Vec<Bundle>), BundleError> {
+    build(sk, params, payload, first_symbol_index, false)
+}
+
+/// Sign one Merkle root over the addressed bundles of a dissemination
+/// round. A later repair round keeps the same txID, with its own signature.
+pub fn build_round_bundles_from(
+    sk: &SigningKey,
+    params: &SendParams<'_>,
+    payload: &[u8],
+    first_symbol_index: u32,
+) -> Result<([u8; 32], Vec<Bundle>), BundleError> {
+    build(sk, params, payload, first_symbol_index, true)
+}
+
+fn build(
+    sk: &SigningKey,
+    params: &SendParams<'_>,
+    payload: &[u8],
+    first_symbol_index: u32,
+    round_auth: bool,
+) -> Result<([u8; 32], Vec<Bundle>), BundleError> {
     if first_symbol_index == 0 {
         return Err(BundleError::Codec(CodecError::InvalidSymbolIndex(0)));
     }
-    let pre = checked_pre_header(params, sk.verifying_key().to_bytes(), payload.len())?;
+    let pre = checked_pre_header(
+        params,
+        sk.verifying_key().to_bytes(),
+        payload.len(),
+        round_auth,
+    )?;
     let mut msg = Vec::with_capacity(SIGMA_LEN + payload.len());
     msg.extend_from_slice(&params.sigma);
     msg.extend_from_slice(payload);
     let commitment = commit(&params.sigma, payload);
     let tx_id = compute_tx_id(&pre, &commitment);
-    let header_sig = sk.sign(&tx_id).to_bytes();
+    let header_sig = if round_auth {
+        [0; 64]
+    } else {
+        sk.sign(&tx_id).to_bytes()
+    };
     let header = PubHeader {
         pre,
         commitment,
@@ -750,17 +869,24 @@ pub fn build_bundles_from(
                 .checked_add(1)
                 .ok_or(BundleError::TooManySymbols(usize::MAX))?;
         }
-        let b_digest = bundle_signing_digest(&tx_id, lane, &symbols);
-        let bundle_sig = sk.sign(&b_digest).to_bytes();
+        let sig = if round_auth {
+            [0; 64]
+        } else {
+            sk.sign(&bundle_signing_digest(&tx_id, lane, &symbols))
+                .to_bytes()
+        };
         bundles.push(Bundle {
             tx_id,
             lane,
             header: header.clone(),
-            bundle_sig,
+            auth: BundleAuth::Signature(sig),
             symbols,
         });
     }
 
+    if round_auth {
+        round::sign(sk, &tx_id, &mut bundles);
+    }
     Ok((tx_id, bundles))
 }
 
@@ -822,6 +948,86 @@ mod tests {
     }
 
     #[test]
+    fn v8_prefix_charge_is_bounded_and_repairs_keep_generic_cost() {
+        let (k, width, n) = (19, 5720, 32);
+        let full = row_ops(k, width) * n as u64;
+        assert_eq!(solve_work(k, width, n, 255), 1_044_012);
+        assert!(141 * solve_work(k, width, n, 255) <= MAX_ROAD_DECODE_OPS);
+        assert_eq!(solve_work(k, width, n, 256), full);
+        assert_eq!(solve_work(256, width, 256, 255), 256 * row_ops(256, width));
+        // V8 never exceeds the generic price, and one unit pays for at
+        // most two byte updates even when a cut contains only prefix work.
+        for k in 1..=255 {
+            for w in [64, 1023, 1024, 1025, 5720, 65535] {
+                for n in [k, k + 1, k + 16] {
+                    let cost = solve_work(k, w, n as usize, 255);
+                    assert!(cost <= n * row_ops(k, w));
+                    assert!(cost * 2 >= k * k * w);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_encoding_shares_only_the_exact_authenticated_message() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        for n in [3, 4, 5, 32, 33, 255, 256, 257] {
+            let lanes: Vec<_> = (0..n).map(|i| [i as u8; 32]).collect();
+            let params = SendParams {
+                lanes: &lanes,
+                ..single_symbol()
+            };
+            let (_, bundles) = build_round_bundles_from(&sk, &params, &[1], 1).unwrap();
+            let candidates: Vec<_> = bundles
+                .into_iter()
+                .map(|b| {
+                    let wire = b.encode();
+                    assert_eq!(wire.len(), 376 + round_proof_overhead(n).unwrap());
+                    assert_eq!(Bundle::decode(&wire).unwrap(), b);
+                    Candidate::new(b)
+                })
+                .collect();
+            let checks = RoadSignatures::new(candidates.iter());
+            assert_eq!(checks.headers.len(), 1);
+            assert!(candidates.iter().all(|c| checks.verify(c)));
+        }
+        assert_eq!(round_proof_overhead(2), None);
+        assert_eq!(round_proof_overhead(65535), Some(452));
+        assert_eq!(round_proof_overhead(65536), None);
+    }
+
+    #[test]
+    fn round_wire_rejects_noncanonical_size_position_and_path() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let lanes = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+        let params = SendParams {
+            lanes: &lanes,
+            ..single_symbol()
+        };
+        let (_, b) = build_round_bundles_from(&sk, &params, &[1], 1).unwrap();
+        let wire = b[4].encode();
+        for end in 0..wire.len() {
+            assert!(Bundle::decode(&wire[..end]).is_err());
+        }
+        let start = BUNDLE_HEADER_OVERHEAD - 64 - 2;
+        for (off, value) in [(0, 0), (0, 2), (2, 5), (2, u16::MAX)] {
+            let mut raw = wire.clone();
+            raw[start + off..start + off + 2].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(Bundle::decode(&raw), Err(BundleError::InvalidRoundProof));
+        }
+        // Increasing the count within a depth cannot authorize a padded leaf.
+        for (offset, xor) in [(1, 3), (3, 1 << 2), (4, 1), (99, 1)] {
+            let mut raw = wire.clone();
+            raw[start + offset] ^= xor;
+            let altered = Bundle::decode(&raw).unwrap();
+            assert!(altered.verify_for_admission().is_err());
+        }
+        let mut oversized = wire;
+        oversized.push(0);
+        assert_eq!(Bundle::decode(&oversized), Err(BundleError::TrailingBytes));
+    }
+
+    #[test]
     fn reservation_scales_with_serialized_bundle_bytes() {
         let sk = SigningKey::from_bytes(&[7; 32]);
         let mut params = single_symbol();
@@ -840,6 +1046,29 @@ mod tests {
             assert_eq!(Bundle::decode(&b.encode()).unwrap_err(), error);
             assert_eq!(b.check_accounting(Some(b.lane), 1).unwrap_err(), error);
         }
+    }
+
+    #[test]
+    fn round_reservation_counts_path_bytes_in_both_directions() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let lanes: Vec<_> = (0..32).map(|i| [i; 32]).collect();
+        let mut params = SendParams {
+            lanes: &lanes,
+            gas_limit: 476 * MAX_GAS_PER_BYTE,
+            ..single_symbol()
+        };
+        assert!(build_bundles(&sk, &params, &[1]).is_err());
+        let (_, b) = build_round_bundles_from(&sk, &params, &[1], 1).unwrap();
+        assert_eq!(b[0].encode().len(), 476);
+        Bundle::decode(&b[0].encode())
+            .unwrap()
+            .check_accounting(Some(lanes[0]), 1)
+            .unwrap();
+        params.gas_limit += 1;
+        assert!(matches!(
+            build_round_bundles_from(&sk, &params, &[1], 1),
+            Err(BundleError::ExcessiveGasReservation { .. })
+        ));
     }
 
     #[test]
@@ -895,27 +1124,33 @@ mod tests {
         let receipt = original.verify_for_admission().unwrap();
         cache.remember(receipt);
         cache.remember(receipt);
-        assert_eq!(cache.lookup(&original), Some(sk.verifying_key()));
+        assert_eq!(
+            cache.lookup(&Candidate::new(original.clone())),
+            Some(sk.verifying_key())
+        );
         let mut changes = vec![original.clone(); 7];
         changes[0].tx_id[0] ^= 1;
         changes[1].header.pre.sender[0] ^= 1;
         changes[2].header.header_sig[0] ^= 1;
-        changes[3].bundle_sig[0] ^= 1;
+        let BundleAuth::Signature(sig) = &mut changes[3].auth else {
+            unreachable!()
+        };
+        sig[0] ^= 1;
         changes[4].lane[0] ^= 1;
         changes[5].symbols[0].0 += 1;
         changes[6].symbols[0].1[0] ^= 1;
         for changed in changes {
-            assert!(cache.lookup(&changed).is_none());
+            assert!(cache.lookup(&Candidate::new(changed.clone())).is_none());
             assert!(changed.verify_for_admission().is_err());
         }
         // Exercise FIFO bookkeeping with synthetic indices, without signing
         // a thousand messages. Real receipts have private fields.
         for n in 0..IngressCache::CAPACITY {
             let mut extra = receipt;
-            extra.bundle_sig[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            extra.bundle_sig.as_mut().unwrap()[..8].copy_from_slice(&(n as u64).to_le_bytes());
             cache.remember(extra);
         }
-        assert!(cache.lookup(&original).is_none());
+        assert!(cache.lookup(&Candidate::new(original.clone())).is_none());
         let recent = cache.0.lock().unwrap();
         assert_eq!(recent.order.len(), IngressCache::CAPACITY);
         assert_eq!(recent.by_signature.len(), IngressCache::CAPACITY);
@@ -931,6 +1166,7 @@ mod tests {
         let (_, mut bundles) = build_bundles(&sk, &params, &[1]).unwrap();
         bundles[0].header.header_sig[0] ^= 1;
         bundles[2].symbols[0].1[0] ^= 1;
+        let bundles: Vec<_> = bundles.into_iter().map(Candidate::new).collect();
         let checks = RoadSignatures::new(bundles.iter());
         assert_eq!(checks.headers.len(), 2);
         assert!(checks.headers.values().all(|cell| cell.get().is_none()));

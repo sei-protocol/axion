@@ -16,10 +16,11 @@ pub use accumulator::{
     MAX_RETAINED_SYMBOL_BYTES, MAX_ROAD_DECODE_OPS,
 };
 pub use bundle::{
-    build_bundles, build_bundles_from, commit, compute_tx_id, is_sedna_bundle, Bundle, BundleError,
-    IngressCache, LaneKey, PreHeader, PubHeader, SendParams, VerifiedBundle,
-    BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE, MAX_DECODE_OVERHEAD, MAX_EXPIRY_WINDOW,
-    MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+    build_bundles, build_bundles_from, build_round_bundles_from, commit, compute_tx_id,
+    is_sedna_bundle, round_proof_overhead, Bundle, BundleAuth, BundleError, IngressCache, LaneKey,
+    PreHeader, PubHeader, SendParams, VerifiedBundle, BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE,
+    MAX_DECODE_OVERHEAD, MAX_EXPIRY_WINDOW, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE,
+    MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
 pub use codec::{CodecError, Variant};
 pub use planner::{

@@ -2,7 +2,7 @@
 //! (Theorems 3–5) and adversarial early-decode probability (Lemma 7).
 
 use crate::bundle::{
-    check_reservation, fits_decode_budget, proportional_gas, row_ops, BUNDLE_HEADER_OVERHEAD,
+    check_reservation, fits_decode_budget, proportional_gas, solve_work, BUNDLE_HEADER_OVERHEAD,
     MAX_BUNDLE_LEN, MAX_DECODE_OVERHEAD, MAX_GAS_PER_BYTE, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE,
     MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
@@ -496,11 +496,16 @@ struct FirstRoundCost {
 
 fn first_round_cost(plan: RatelessPlan, msg: usize, gas_limit: u64) -> FirstRoundCost {
     // All addressed lanes publish together. The accumulator truncates at
-    // K + MAX_REPAIR_ROWS before charging PreHeader::decode_ops.
+    // K + MAX_REPAIR_ROWS. A partial road can retain higher repair indices.
     let rows = (plan.lanes * plan.symbols_per_lane)
         .min(plan.decode_threshold + crate::accumulator::MAX_REPAIR_ROWS);
     let sources = msg.div_ceil(plan.symbol_len);
-    let ops = row_ops(sources as u64, plan.symbol_len as u64) * rows as u64;
+    let ops = solve_work(
+        sources as u64,
+        plan.symbol_len as u64,
+        rows,
+        (plan.lanes * plan.symbols_per_lane) as u32,
+    );
     let gas = proportional_gas(
         gas_limit,
         plan.symbols_per_lane,
@@ -678,8 +683,8 @@ mod tests {
         assert_eq!((plan.failure_prob, plan.early_decode_prob), (0.0, 0.0));
         let before = first_round_cost(seed, SIGMA_LEN + len, gas);
         let after = first_round_cost(plan, SIGMA_LEN + len, gas);
-        assert!(128 * before.ops > crate::MAX_ROAD_DECODE_OPS);
-        assert!(128 * after.ops <= crate::MAX_ROAD_DECODE_OPS);
+        assert!(400 * before.ops > crate::MAX_ROAD_DECODE_OPS);
+        assert!(400 * after.ops <= crate::MAX_ROAD_DECODE_OPS);
         assert_eq!(after.bytes, 69_632);
         assert_eq!(after.gas, 3_368_448);
 
@@ -700,7 +705,8 @@ mod tests {
         let payload = vec![0x42; len];
         let (_, bundles) =
             build_bundles(&SigningKey::from_bytes(&[7; 32]), &params, &payload).unwrap();
-        assert_eq!(bundles[0].header.pre.decode_ops(plan.lanes), after.ops);
+        assert_eq!(bundles[0].header.pre.decode_ops(plan.lanes), 1_144_864);
+        assert_eq!(after.ops, 348_004);
         let raw: Vec<_> = bundles.iter().map(Bundle::encode).collect();
         let input: Vec<_> = lanes
             .iter()

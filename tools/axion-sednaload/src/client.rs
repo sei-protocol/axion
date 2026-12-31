@@ -5,8 +5,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axion_sedna::{
-    build_bundles_from, plan_mds_with_gas, plan_rateless_first_round, plan_rateless_with_gas,
-    Bundle, LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
+    build_bundles_from, plan_mds_with_gas, plan_rateless_first_round_with_wire_budget,
+    plan_rateless_with_gas, Bundle, LaneKey, SendParams, SenderRatchet, Variant, SIGMA_LEN,
 };
 use ed25519_dalek::SigningKey;
 use jsonrpsee::core::client::ClientT;
@@ -27,6 +27,9 @@ pub struct LaneEndpoint {
 #[derive(Debug, Clone)]
 pub struct SednaPlanConfig {
     pub variant: Variant,
+    /// Additional wire bytes allowed for less first-round reconstruction work
+    /// on flexible, zero-bounty rateless sends, as a percentage of the trimmed seed.
+    pub extra_wire_percent: u8,
     pub epsilon: f64,
     pub gas_limit: u64,
     pub bounty: u64,
@@ -45,6 +48,7 @@ impl Default for SednaPlanConfig {
     fn default() -> Self {
         Self {
             variant: Variant::Rateless,
+            extra_wire_percent: axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT,
             epsilon: 1e-4,
             gas_limit: 21_000,
             bounty: 0,
@@ -215,6 +219,12 @@ impl SednaClient {
         seed: [u8; 32],
         config: SednaPlanConfig,
     ) -> Result<Self, String> {
+        if config.extra_wire_percent > axion_sedna::MAX_EXTRA_WIRE_PERCENT {
+            return Err(format!(
+                "extra wire allowance exceeds {}%",
+                axion_sedna::MAX_EXTRA_WIRE_PERCENT
+            ));
+        }
         let mut map = BTreeMap::new();
         for ep in endpoints {
             let client = build_http(&ep.rpc_url, config.rpc_timeout)?;
@@ -293,7 +303,7 @@ impl SednaClient {
                         &[64, 128, 256, 512, 1024],
                     )
                 } else {
-                    plan_rateless_first_round(
+                    plan_rateless_first_round_with_wire_budget(
                         n,
                         byzantine,
                         self.config.epsilon,
@@ -304,6 +314,7 @@ impl SednaClient {
                         } else {
                             &[64, 128, 256, 512, 1024]
                         },
+                        self.config.extra_wire_percent,
                     )
                 }?;
                 RoundPlan {
@@ -924,6 +935,67 @@ mod tests {
         let fixed = auto.with_fixed_symbol_grid().plan_for_payload(3382, 1);
         assert_eq!(fixed, client(1000).plan_for_payload(3382, 1));
         assert_eq!(fixed.unwrap().symbols_per_lane, 19);
+    }
+
+    #[test]
+    fn three_of_four_recovers_without_any_one_of_the_sampled_lanes() {
+        let endpoints: Vec<_> = (0..5)
+            .map(|i| LaneEndpoint {
+                lane: [i; 32],
+                rpc_url: "http://127.0.0.1:9000".into(),
+            })
+            .collect();
+        let config = SednaPlanConfig {
+            extra_wire_percent: 6,
+            gas_limit: 2_000_000,
+            ..Default::default()
+        };
+        let mut client = SednaClient::new(endpoints.clone(), [1; 32], config.clone()).unwrap();
+        let payload = vec![0x42; 35_374];
+        let plan = client.plan_for_payload(payload.len(), 1).unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let round = client
+            .prepare_round(
+                &key,
+                &payload,
+                0,
+                32,
+                [0; SIGMA_LEN],
+                &plan,
+                1,
+                config.gas_limit,
+            )
+            .unwrap();
+        assert_eq!((round.required_lanes(), round.bundles.len()), (3, 4));
+        let wires: Vec<_> = round.bundles.iter().map(Bundle::encode).collect();
+        assert_eq!(wires.iter().map(Vec::len).sum::<usize>(), plan.total_bytes);
+        for missing in 0..4 {
+            let input: Vec<_> = round
+                .lanes()
+                .zip(&wires)
+                .enumerate()
+                .filter(|(index, _)| *index != missing)
+                .map(|(_, (lane, wire))| (lane, wire.as_slice()))
+                .collect();
+            let out = axion_sedna::Accumulator::new().ingest_road(1, &input);
+            assert_eq!(out.decoded.len(), 1);
+            assert_eq!(out.decoded[0].payload, payload);
+        }
+
+        let fixed = client
+            .with_fixed_symbol_grid()
+            .plan_for_payload(payload.len(), 1);
+        let bounty = SednaClient::new(
+            endpoints,
+            [1; 32],
+            SednaPlanConfig {
+                bounty: 1,
+                ..config
+            },
+        )
+        .unwrap();
+        assert_ne!(fixed, Some(plan));
+        assert_eq!(fixed, bounty.plan_for_payload(payload.len(), 1));
     }
 
     #[test]

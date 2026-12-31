@@ -465,6 +465,11 @@ impl Mempool {
         }
     }
 
+    #[cfg(feature = "sedna")]
+    pub(crate) fn has_sedna(&self) -> bool {
+        !self.sedna_queue.is_empty()
+    }
+
     /// Preflight never reserves space. Only an exact pending retry can
     /// skip verification, even when the queue is full.
     #[cfg(feature = "sedna")]
@@ -511,14 +516,28 @@ impl Mempool {
         expiry: u64,
         gas: u64,
     ) -> Result<(), Refused> {
-        let wire = wire.into();
+        self.enqueue_sedna(wire.into(), next, expiry, gas)
+            .map(|_| ())
+    }
+
+    /// Return true only when this insertion starts a new queue. The check
+    /// can expire the last queued shard, so inspect the queue afterwards.
+    #[cfg(feature = "sedna")]
+    pub(crate) fn enqueue_sedna(
+        &mut self,
+        wire: SednaWire,
+        next: u64,
+        expiry: u64,
+        gas: u64,
+    ) -> Result<bool, Refused> {
         if self.check_sedna(&wire, next, expiry, gas)? {
-            return Ok(());
+            return Ok(false);
         }
+        let first = self.sedna_queue.is_empty();
         self.sedna_pending.reserve(&wire);
         self.sedna_queue.push_back(Bundle { wire, expiry, gas });
         self.ids += 1;
-        Ok(())
+        Ok(first)
     }
 
     #[cfg(feature = "sedna")]

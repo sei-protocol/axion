@@ -5,6 +5,8 @@ use axion_sednaload::client::RoundReport;
 const SIGN_WINDOW: usize = 4;
 const RELOAD_HEAD: Duration = Duration::from_millis(50);
 const RELOAD_PRICE: Duration = Duration::from_secs(1);
+const PARTIAL_WAIT: Duration = Duration::from_millis(1);
+const MAX_ADAPTIVE_WAIT: Duration = Duration::from_millis(8);
 
 #[derive(Clone)]
 struct Signed {
@@ -51,12 +53,47 @@ impl Pool {
     }
 
     async fn signed_one(&mut self, senders: &[Sender]) -> Result<(), String> {
-        let (id, nonce, raw) = self
-            .jobs
-            .join_next()
-            .await
-            .unwrap()
-            .map_err(|e| format!("payload signing failed ({e})"))?;
+        let job = self.jobs.join_next().await.unwrap();
+        self.finish_signing(senders, job)
+    }
+
+    // The biased select can otherwise dispatch a partial batch ahead of
+    // completed signatures. Do not refill here, so this takes at most SIGN_WINDOW jobs.
+    fn collect_signed(&mut self, senders: &[Sender]) -> Result<(), String> {
+        while let Some(job) = self.jobs.try_join_next() {
+            self.finish_signing(senders, job)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_batch(
+        &mut self,
+        args: &Args,
+        step: Option<RampStep>,
+        senders: &[Sender],
+        target: usize,
+    ) -> Result<(usize, Duration), String> {
+        let adaptive = step.filter(|_| args.mode == Mode::Sedna && args.adaptive_batching);
+        if adaptive.is_some() && self.ready.len() < target {
+            self.collect_signed(senders)?;
+        }
+        let size = target.min(self.ready.len());
+        // A speculative successor cannot be sent until its predecessor's
+        // receipt. Only extend the wait if signing alone can release a key.
+        Ok(match adaptive {
+            Some(rate) if self.ready.len() + self.outstanding < senders.len() => {
+                adaptive_batch(size, target, usize::from(args.microbatch_size), rate)
+            }
+            _ => (size, PARTIAL_WAIT),
+        })
+    }
+
+    fn finish_signing(
+        &mut self,
+        senders: &[Sender],
+        job: Result<(usize, u64, Signed), tokio::task::JoinError>,
+    ) -> Result<(), String> {
+        let (id, nonce, raw) = job.map_err(|e| format!("payload signing failed ({e})"))?;
         self.signed[id] = Some(raw);
         if nonce == senders[id].2 {
             self.ready.push_back(id);
@@ -345,7 +382,40 @@ async fn wait(delay: Duration) {
     }
 }
 
-/// A partial batch is due at its own last slot, allowing up to 1 ms to
+/// Align the target itself so a full request uses its own last scheduled
+/// slot without waiting for a fragment that belongs to the next request.
+fn batch_target(args: &Args, step: Option<RampStep>, capacity: usize, remaining: usize) -> usize {
+    let members = usize::from(args.microbatch_size);
+    if args.adaptive_batching
+        && args.mode == Mode::Sedna
+        && step.is_some()
+        && remaining > capacity
+        && capacity >= members
+    {
+        capacity / members * members
+    } else {
+        remaining.min(capacity)
+    }
+}
+
+/// For dense paced traffic, allow up to two microbatches' worth of signing
+/// time. Keep a trailing fragment for the next send when complete groups
+/// can go out now. A full request or the final ready tail never waits.
+fn adaptive_batch(size: usize, target: usize, members: usize, step: RampStep) -> (usize, Duration) {
+    let group_secs = members as f64 / step.target_tps;
+    if members <= 1
+        || target < members
+        || size == target
+        || group_secs > MAX_ADAPTIVE_WAIT.as_secs_f64()
+    {
+        return (size, PARTIAL_WAIT);
+    }
+    let complete = size / members * members;
+    let wait = Duration::from_secs_f64(2.0 * group_secs).clamp(PARTIAL_WAIT, MAX_ADAPTIVE_WAIT);
+    (if complete > 0 { complete } else { size }, wait)
+}
+
+/// A partial batch is due at its own last slot, allowing a bounded wait to
 /// collect nearby completions. With no ready keys, time the next missed slot.
 fn batch_deadline(
     step: Option<RampStep>,
@@ -354,6 +424,7 @@ fn batch_deadline(
     target: usize,
     now: Duration,
     ready_since: &mut Option<Duration>,
+    partial_wait: Duration,
 ) -> Duration {
     let due = step.map_or(Duration::ZERO, |s| {
         let offset = attempted + size.saturating_sub(1);
@@ -364,7 +435,7 @@ fn batch_deadline(
         return due;
     }
     let first = *ready_since.get_or_insert(now);
-    due.max(first + Duration::from_millis(1))
+    due.max(first + partial_wait)
 }
 
 impl Benchmark<'_> {
@@ -447,13 +518,25 @@ impl Benchmark<'_> {
             if !feeding && driver.requests.pending.is_empty() && driver.receipts.is_empty() {
                 break;
             }
-            if feeding {
+            let target = batch_target(args, step, capacity, remaining);
+            let (size, partial_wait) = if feeding {
+                let batch = match driver
+                    .pool
+                    .dispatch_batch(args, step, driver.senders, target)
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        problem = Some(err);
+                        continue;
+                    }
+                };
                 driver
                     .pool
                     .fill(driver.senders, calldata, gas_limit, driver.price);
-            }
-            let target = remaining.min(capacity);
-            let size = target.min(driver.pool.ready.len());
+                batch
+            } else {
+                (0, PARTIAL_WAIT)
+            };
             let room = feeding && driver.requests.pending.len() < concurrency;
             let now = start.elapsed();
             let due = batch_deadline(
@@ -463,6 +546,7 @@ impl Benchmark<'_> {
                 target,
                 now,
                 &mut ready_since,
+                partial_wait,
             );
             let delay = due.saturating_sub(now);
             let stalled = room && driver.pool.outstanding == width;
@@ -585,22 +669,176 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_full_requests_align_without_delaying_the_last_group() {
+        let argv = ["bench", "--adaptive-batching", "--microbatch-size", "12"];
+        let mut args = Args::parse_from(argv);
+        let step = Some(RampStep::parse("2000:72ms").unwrap());
+        // A 32 ms window holds 64 transactions. Use five groups of twelve
+        // per full request, then send all remaining transactions together.
+        let mut remaining = 144;
+        for expected in [60, 60, 24] {
+            let target = batch_target(&args, step, 64, remaining);
+            assert_eq!(target, expected);
+            remaining -= target;
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(batch_target(&args, step, 64, 64), 64);
+        assert_eq!(batch_target(&args, step, 64, 13), 13);
+        assert_eq!(batch_target(&args, step, 8, 144), 8);
+        assert_eq!(batch_target(&args, None, 64, 144), 64);
+        args.adaptive_batching = false;
+        assert_eq!(batch_target(&args, step, 64, 144), 64);
+    }
+
+    #[test]
+    fn adaptive_dispatch_carries_a_fragment_across_requests() {
+        let ordinary = Args::parse_from(["bench"]);
+        let adaptive = Args::parse_from(["bench", "--adaptive-batching"]);
+        let step = Some(RampStep::parse("2000:40ms").unwrap());
+        let account = Arc::new(Account::new(1, 1328, AuthChoice::Mldsa44).unwrap());
+        let senders = vec![(account, EdSigningKey::from_bytes(&[1; 32]), 0); 80];
+        let mut pool = Pool::new(&senders).unwrap();
+        // The first 64 have been sent. Thirteen of the last sixteen
+        // signatures are ready, with three still waiting to sign.
+        pool.outstanding = 64;
+        pool.waiting.drain(..77);
+        let sign = |pool: &mut Pool, id| {
+            let signed = Signed {
+                price: 2,
+                raw: vec![1],
+            };
+            pool.finish_signing(&senders, Ok((id, 0, signed))).unwrap();
+        };
+        for id in 64..77 {
+            sign(&mut pool, id);
+        }
+        assert_eq!(
+            pool.dispatch_batch(&ordinary, step, &senders, 16).unwrap(),
+            (13, PARTIAL_WAIT)
+        );
+        let (size, wait) = pool.dispatch_batch(&adaptive, step, &senders, 16).unwrap();
+        assert_eq!((size, wait), (8, MAX_ADAPTIVE_WAIT));
+        pool.ready.drain(..size);
+        pool.outstanding += size;
+        while let Some((id, _)) = pool.waiting.pop_front() {
+            sign(&mut pool, id);
+        }
+        assert_eq!(
+            pool.dispatch_batch(&adaptive, step, &senders, 8).unwrap(),
+            (8, PARTIAL_WAIT)
+        );
+        assert!(pool.ready.iter().copied().eq(72..80));
+    }
+
+    #[test]
+    fn adaptive_groups_preserve_pacing_and_do_not_restart_the_wait() {
+        let step = RampStep::parse("2000:1s").unwrap();
+        let ms = Duration::from_millis;
+        let mut since = None;
+        // Start behind schedule. Another signing completion must not
+        // postpone an underfilled group indefinitely.
+        let (size, wait) = adaptive_batch(2, 64, 8, step);
+        assert_eq!((size, wait), (2, ms(8)));
+        assert_eq!(
+            batch_deadline(Some(step), 64, size, 64, ms(40), &mut since, wait),
+            ms(48)
+        );
+        let (size, wait) = adaptive_batch(13, 64, 8, step);
+        assert_eq!(size, 8);
+        assert_eq!(
+            batch_deadline(Some(step), 64, size, 64, ms(45), &mut since, wait),
+            ms(48)
+        );
+        // A newly available group still needs all its scheduled slots.
+        let (size, wait) = adaptive_batch(47, 64, 8, step);
+        assert_eq!(size, 40);
+        assert_eq!(
+            batch_deadline(Some(step), 64, size, 64, ms(47), &mut since, wait),
+            Duration::from_micros(51_500)
+        );
+        // A ready final tail (including the fragment) needs no delay.
+        let (size, wait) = adaptive_batch(13, 13, 8, step);
+        assert_eq!(size, 13);
+        assert_eq!(
+            batch_deadline(Some(step), 64, size, 13, ms(47), &mut since, wait),
+            ms(38)
+        );
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn adaptive_wait_tracks_group_rate_and_leaves_sparse_traffic_alone() {
+        let sparse = RampStep::parse("500:1s").unwrap();
+        let dense = RampStep::parse("4000:1s").unwrap();
+        assert_eq!(adaptive_batch(11, 16, 8, sparse), (11, PARTIAL_WAIT));
+        assert_eq!(adaptive_batch(9, 64, 1, dense), (9, PARTIAL_WAIT));
+        assert_eq!(adaptive_batch(2, 5, 8, dense), (2, PARTIAL_WAIT));
+        assert_eq!(
+            adaptive_batch(19, 64, 8, dense),
+            (16, Duration::from_millis(4))
+        );
+    }
+
+    #[tokio::test]
+    async fn collecting_completed_signatures_keeps_successors_gated_on_receipts() {
+        let account = Arc::new(Account::new(1, 1328, AuthChoice::Mldsa44).unwrap());
+        let mut senders = [
+            (Arc::clone(&account), EdSigningKey::from_bytes(&[1; 32]), 3),
+            (account, EdSigningKey::from_bytes(&[2; 32]), 4),
+        ];
+        let mut pool = Pool::new(&senders).unwrap();
+        pool.waiting.clear();
+        pool.outstanding = 1;
+        let signed = Signed {
+            price: 2,
+            raw: vec![1],
+        };
+        for (id, nonce) in [(0, 3), (1, 5)] {
+            let result = signed.clone();
+            let job = pool.jobs.spawn(async move { (id, nonce, result) });
+            while !job.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        pool.collect_signed(&senders).unwrap();
+        assert!(pool.jobs.is_empty());
+        assert_eq!(pool.ready, [0]);
+        pool.confirmed(&mut senders, 1);
+        assert_eq!(pool.ready, [0, 1]);
+    }
+
+    #[test]
     fn partial_batches_use_their_own_slots_and_a_fresh_coalescing_window() {
         let step = Some(RampStep::parse("2000:1s").unwrap());
         let ms = Duration::from_millis;
         let mut since = None;
         // After the first 64 slots, one available transaction is due at
         // 32 ms, not at the last slot of the next full batch (63.5 ms).
-        assert_eq!(batch_deadline(step, 64, 1, 64, ms(30), &mut since), ms(32));
-        assert_eq!(batch_deadline(step, 64, 3, 64, ms(31), &mut since), ms(33));
         assert_eq!(
-            batch_deadline(step, 64, 64, 64, ms(32), &mut since),
+            batch_deadline(step, 64, 1, 64, ms(30), &mut since, PARTIAL_WAIT),
+            ms(32)
+        );
+        assert_eq!(
+            batch_deadline(step, 64, 3, 64, ms(31), &mut since, PARTIAL_WAIT),
+            ms(33)
+        );
+        assert_eq!(
+            batch_deadline(step, 64, 64, 64, ms(32), &mut since, PARTIAL_WAIT),
             Duration::from_micros(63_500)
         );
         assert_eq!(since, None);
-        assert_eq!(batch_deadline(step, 128, 1, 64, ms(70), &mut since), ms(71));
-        assert_eq!(batch_deadline(step, 128, 2, 64, ms(71), &mut since), ms(71));
-        assert_eq!(batch_deadline(step, 128, 0, 64, ms(73), &mut since), ms(64));
+        assert_eq!(
+            batch_deadline(step, 128, 1, 64, ms(70), &mut since, PARTIAL_WAIT),
+            ms(71)
+        );
+        assert_eq!(
+            batch_deadline(step, 128, 2, 64, ms(71), &mut since, PARTIAL_WAIT),
+            ms(71)
+        );
+        assert_eq!(
+            batch_deadline(step, 128, 0, 64, ms(73), &mut since, PARTIAL_WAIT),
+            ms(64)
+        );
         assert_eq!(since, None);
     }
 

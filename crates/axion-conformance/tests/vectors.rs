@@ -10,7 +10,7 @@ use axion_giga::apphash::{
     effective_gas_price_u96, receipt_hash, AppHashData, Receipt as AppHashReceipt,
 };
 use axion_giga::base_fee::Rules;
-use axion_giga::cursor::{cursor_value, legacy_hash};
+use axion_giga::block_info::{block_info_writes, BLOCK_INFO_STORE};
 use axion_giga::epochs::{
     staking_weights, ConsensusParams, Epoch, EpochError, EpochParams, LaneLimits, Member, Registry,
 };
@@ -277,54 +277,44 @@ fn check_receipt_hash(case: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn check_execution_hash(case: &Value) -> Result<(), String> {
+fn check_block_info(case: &Value) -> Result<(), String> {
     let input = &case["input"];
-    let block_hash = fixed_hex(&input["block_hash"], "block_hash")?;
-    let height = u64_of(&input["height"])?;
-    let got = if case["computes"] == "cursor" {
-        let base_fees = input["base_fees"]
-            .as_array()
-            .ok_or("base_fees missing")?
-            .iter()
-            .map(decimal)
-            .collect::<Result<Vec<_>, _>>()?;
-        let hash = fixed_hex(&input["execution_hash"], "execution_hash")?;
-        let gas_limit = u64_of(&input["gas_limit"])?;
-        cursor_value(height, &hash, &block_hash, gas_limit, &base_fees)
-    } else {
-        let mut writes = Vec::new();
-        for w in input["writes"].as_array().ok_or("writes missing")? {
-            let address = fixed_hex(&w["address"], "address")?;
-            let key = match w["kind"].as_str() {
-                Some("balance") => axion_state_layout::balance_key(&address).to_vec(),
-                Some("nonce") => axion_state_layout::nonce_key(&address).to_vec(),
-                Some("code") => axion_state_layout::code_key(&address).to_vec(),
-                Some("storage") => {
-                    axion_state_layout::storage_key(&address, &fixed_hex(&w["slot"], "slot")?)
-                        .to_vec()
-                }
-                other => return Err(format!("unknown write kind {other:?}")),
-            };
-            let value = match &w["value"] {
-                Value::Null => None,
-                value => Some(hex_value(value)?),
-            };
-            writes.push(Write { key, value });
+    let base_fee = decimal(&input["base_fee"])?;
+    let gas_used = u64_of(&input["gas_used"])?;
+    let gas_limit = u64_of(&input["gas_limit"])?;
+    let scheduled = input["scheduled_base_fees"]
+        .as_array()
+        .ok_or("scheduled_base_fees missing")?
+        .iter()
+        .map(decimal)
+        .collect::<Result<Vec<_>, _>>()?;
+    let writes = block_info_writes(&base_fee, gas_used, gas_limit, &scheduled);
+    let want = case["output"].as_array().ok_or("output missing")?;
+    if writes.len() != want.len() {
+        return Err(format!("got {} rows, want {}", writes.len(), want.len()));
+    }
+    for (write, row) in writes.iter().zip(want) {
+        let got_key = axion_state_layout::flat::physical_key(BLOCK_INFO_STORE, &write.key).1;
+        let want_key = hex_value(&row["key"])?;
+        if got_key != want_key {
+            return Err(format!(
+                "key mismatch: got {}, want {}",
+                hex::encode(got_key),
+                hex::encode(want_key)
+            ));
         }
-        legacy_hash(
-            &fixed_hex(&input["previous"], "previous")?,
-            height,
-            &block_hash,
-            &U256::from_be_bytes(fixed_hex::<32>(&input["base_fee"], "base_fee")?),
-            u64_of(&input["gas_used"])?,
-            &writes,
-        )
-        .to_vec()
-    };
-    let want = hex_value(&case["output"])?;
-    (got == want)
-        .then_some(())
-        .ok_or_else(|| format!("got {}", hex::encode(got)))
+        let got_val = write.value.as_deref().unwrap_or_default();
+        let want_val = hex_value(&row["value"])?;
+        if got_val != want_val.as_slice() {
+            return Err(format!(
+                "value mismatch for {}: got {}, want {}",
+                String::from_utf8_lossy(&write.key),
+                hex::encode(got_val),
+                hex::encode(want_val)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_base_fee(case: &Value) -> Result<(), String> {
@@ -2871,7 +2861,7 @@ fn vectors() {
                 "02" if stem == "02-app-hash" => check_app_hash(case),
                 "02" if stem == "02-bud" => check_bud(case),
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
-                "02" if stem == "02-execution-hash" => check_execution_hash(case),
+                "02" if stem == "02-block-info" => check_block_info(case),
                 "02" if stem == "02-messages" => check_message(case),
                 "02" if stem == "02-receipt-hash" => check_receipt_hash(case),
                 "02" if stem == "02-road-parent" => check_road_parent(case),

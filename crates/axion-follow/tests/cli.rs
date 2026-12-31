@@ -299,6 +299,8 @@ fn fee_build_accepts_only_compatible_genesis() {
                     "unused",
                     "--app-hash",
                     &"01".repeat(32),
+                    "--block-hash",
+                    &"02".repeat(32),
                     "--genesis",
                 ])
                 .arg(&path)
@@ -1094,7 +1096,6 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
         store.sync().unwrap();
         let tip = Tip {
             app_hash: [0xaa; 32],
-            legacy_hash: [0xbb; 32],
             block_hash: [10u8; 32],
         };
         store
@@ -1191,6 +1192,8 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
             data.to_str().unwrap(),
             "--app-hash",
             "not-hex",
+            "--block-hash",
+            &"02".repeat(32),
             "--genesis",
             dir.path().join("genesis.json").to_str().unwrap(),
             "--data",
@@ -1697,7 +1700,6 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
         let tip = Tip {
             app_hash: [0x11; 32],
             block_hash: [0x22; 32],
-            legacy_hash: [0; 32],
         };
         let changes = [(b"k1".as_slice(), Some(&row))];
         store
@@ -1745,7 +1747,6 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
         let tip = Tip {
             app_hash: [0x11; 32],
             block_hash: [0x22; 32],
-            legacy_hash: [0; 32],
         };
         let changes = [(b"k1".as_slice(), Some(&row))];
         store

@@ -33,7 +33,8 @@ use redb::{
 use crate::history::{self, Road};
 use crate::metrics::METRICS;
 use crate::storage::{
-    crash, valid_row_length, History, Result, Retention, Saved, Split, State, OTHER_NETWORK,
+    crash, valid_row_length, History, Result, Retention, Saved, Split, State, OLD_TIP,
+    OTHER_NETWORK,
 };
 use crate::Computed;
 
@@ -380,10 +381,13 @@ impl State for RedbState {
         if checked >= next {
             return Err(format!("checked road {checked} not below road {next}").into());
         }
-        let [app_hash, legacy_hash, block_hash] = hashes(&get("tip")?)?;
+        let tip = get("tip")?;
+        if tip.len() == 96 {
+            return Err(OLD_TIP.into());
+        }
+        let [app_hash, block_hash] = hashes(&tip)?;
         let tip = Tip {
             app_hash,
-            legacy_hash,
             block_hash,
         };
         let mut computed = BTreeMap::new();
@@ -1379,7 +1383,7 @@ fn put_tip(
 ) -> Result<()> {
     meta.insert("next", next.to_be_bytes().as_slice())?;
     meta.insert("checked", checked.to_be_bytes().as_slice())?;
-    let tip = [tip.app_hash, tip.legacy_hash, tip.block_hash].concat();
+    let tip = [tip.app_hash, tip.block_hash].concat();
     meta.insert("tip", tip.as_slice())?;
     meta.insert("lattice", lattice.to_bytes().as_slice())?;
     Ok(())
@@ -1570,6 +1574,27 @@ mod tests {
 
     use super::*;
     use crate::history::tests::{road, shared};
+
+    #[test]
+    fn names_an_older_tip_format() {
+        let dir = env::temp_dir().join(format!("axion-old-tip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = RedbState::new(redb::Database::create(dir.join("state.redb")).unwrap());
+        let tip = Tip {
+            app_hash: [1; 32],
+            block_hash: [2; 32],
+        };
+        state.start_at(1, &tip, &LtHash::new()).unwrap();
+        let txn = state.0.begin_write().unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert("tip", &[0; 96][..])
+            .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(state.load().err().unwrap().to_string(), OLD_TIP);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A cached snapshot reads what its rows hold, also once its shards have
     /// started over or a later snapshot has superseded it. More keys than

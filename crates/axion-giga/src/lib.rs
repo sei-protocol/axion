@@ -7,8 +7,8 @@
 //!
 //! - App hash in sei-chain's `apphash_spec.md` format with app chain ID 0, a
 //!   BUD hash and a receipt hash without rejected transactions (spec 2.6 OPEN).
-//! - The `evmonly/cursor` row with its SHA-256 hash chain and base fee
-//!   schedule, written every block.
+//! - The four `block_info/*` rows holding base fee, gas used, gas limit, and
+//!   scheduled base fees, written every block.
 //! - [`block::Network::giga_testnet_0`] reads accounts with no state as
 //!   2^200 wei, to replay giga-testnet-0, which started without `evm_alloc`.
 //!   `axion-follow` refuses to start without one.
@@ -26,7 +26,7 @@ pub mod apphash;
 pub mod autobahn;
 pub mod base_fee;
 pub mod block;
-pub mod cursor;
+pub mod block_info;
 pub mod epochs;
 pub mod genesis;
 pub mod governance;

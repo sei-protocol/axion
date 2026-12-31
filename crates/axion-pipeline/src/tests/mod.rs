@@ -17,7 +17,7 @@ use axion_executor::{FlatState, Rows, StateReadError};
 use axion_giga::apphash::Hash;
 use axion_giga::autobahn::Alloc;
 use axion_giga::block::{plan, unix_nanos, Block, Network, Tip};
-use axion_giga::cursor::{CURSOR_STORE, GENESIS_ALLOC_KEY};
+use axion_giga::block_info::{EVMONLY_STORE, GENESIS_ALLOC_KEY};
 use axion_giga::epochs::{ConsensusParams, EpochParams};
 use axion_giga::governance;
 use axion_gov::upgrade;
@@ -100,7 +100,6 @@ pub(super) fn chain() -> Chain {
         state: FlatState::new(),
         tip: Tip {
             app_hash: [5; 32],
-            legacy_hash: [6; 32],
             block_hash: [7; 32],
         },
         head: None,

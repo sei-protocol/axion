@@ -37,7 +37,8 @@ pub(super) struct Flags {
     pub(super) rpc_addr: Option<SocketAddr>,
     pub(super) forward: Option<String>,
     pub(super) backend: Backend,
-    pub(super) dump: Option<PathBuf>,
+    /// A dump to import and the block hash of its road.
+    pub(super) dump: Option<(PathBuf, [u8; 32])>,
     pub(super) app_hash: Option<[u8; 32]>,
     /// The history to keep. Only an explicit `--history` drops older roads
     /// found on opening; any default, including a role's, refuses them.

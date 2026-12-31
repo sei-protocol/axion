@@ -634,7 +634,7 @@ mod tests {
 
     use alloy_primitives::U256;
     use axion_giga::apphash::AppHashData;
-    use axion_giga::cursor::cursor_value;
+    use axion_giga::block_info::{encode_base_fee, encode_gas, encode_scheduled_base_fees};
     use axion_giga::epochs::EpochParams;
     use axion_lthash::LtHash;
     use axion_p2p::autobahn::{
@@ -736,14 +736,7 @@ mod tests {
             weights: vec![(pk, 1)],
         };
         let reg = ep_params.genesis().unwrap();
-        let cursor_payload = cursor_value(
-            road,
-            &[0x11; 32],
-            &header_hash,
-            gas_limit,
-            &[U256::from(1_000_000_000u64), U256::from(1_000_000_000u64)],
-        );
-
+        let gwei = U256::from(1_000_000_000u64);
         let mut stor_k = b"evm/\x03".to_vec();
         stor_k.extend_from_slice(&[1u8; 52]);
         let mut acct_k = b"evm/\x0a".to_vec();
@@ -756,8 +749,20 @@ mod tests {
             (stor_k, flat_row(Database::Storage, road, &[0x22; 32])),
             (acct_k, flat_row(Database::Account, road, &[0x11; 40])),
             (
-                b"evmonly/cursor".to_vec(),
-                flat_row(Database::Misc, road, &cursor_payload),
+                b"block_info/base_fee".to_vec(),
+                flat_row(Database::Misc, road, &encode_base_fee(&gwei)),
+            ),
+            (
+                b"block_info/gas_limit".to_vec(),
+                flat_row(Database::Misc, road, &encode_gas(gas_limit)),
+            ),
+            (
+                b"block_info/gas_used".to_vec(),
+                flat_row(Database::Misc, road, &encode_gas(0)),
+            ),
+            (
+                b"block_info/scheduled_base_fees".to_vec(),
+                flat_row(Database::Misc, road, &encode_scheduled_base_fees(&[gwei])),
             ),
         ];
         rows_vec.sort_by(|a, b| a.0.cmp(&b.0));

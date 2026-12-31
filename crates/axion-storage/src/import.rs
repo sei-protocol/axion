@@ -10,10 +10,10 @@ use std::path::Path;
 use axion_flat_state::Row;
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
-use axion_giga::cursor::cursor_base_fees;
 use axion_giga::epochs::{ConsensusParams, Registry};
 use axion_lthash::LtHash;
 use axion_state_layout::flat::{self, database_name, Database, Kind};
+use axion_state_sync::import::{BlockInfoRows, ParsedBlockInfo, EPOCH_REGISTRY_PHYSICAL_KEY};
 
 use crate::storage::{crash, valid_row_length, Backend, Result, Retention, State, Store};
 
@@ -36,22 +36,23 @@ const DATABASES: [Database; 4] = [
 ];
 
 /// Opens the `backend` store in `data`, first importing the dump in `dump`,
-/// whose AppQC signed its app hash, if `data` is empty. Returns the store and
-/// whether it was empty. See [`open_with`].
+/// the state after the road whose app hash and block hash come with it, if
+/// `data` is empty. Returns the store and whether it was empty. See
+/// [`open_with`].
 pub fn open(
     backend: Backend,
     data: &Path,
     keep: Retention,
-    dump: Option<(&Path, Hash)>,
+    dump: Option<(&Path, Tip)>,
     chain: ChainParams,
     committee: &[u8],
 ) -> Result<(Box<dyn Store>, bool)> {
-    let mut build = dump.map(|(dump, app_hash)| {
+    let mut build = dump.map(|(dump, tip)| {
         let build = move |store: &dyn State| {
-            import_into(store, dump, app_hash, chain)
+            import_into(store, dump, tip, chain)
                 .map_err(|e| format!("{}: {e}", dump.display()).into())
         };
-        (app_hash, build)
+        (tip.app_hash, build)
     });
     let build = build
         .as_mut()
@@ -111,11 +112,11 @@ pub fn open_with(
     Ok((backend.open(data, keep)?, fresh))
 }
 
-fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, chain: ChainParams) -> Result<u64> {
+fn import_into(store: &dyn State, dir: &Path, tip: Tip, chain: ChainParams) -> Result<u64> {
     let mut dump = Dump::open(dir)?;
     store.import(&mut dump)?;
     crash::point("rows");
-    dump.checker.start(store, app_hash, chain, None)?;
+    dump.checker.start(store, tip, chain)?;
     Ok(dump.checker.road)
 }
 
@@ -126,7 +127,7 @@ pub struct Checker {
     pub rows: u64,
     /// The bytes of the keys and values of the rows.
     pub bytes: u64,
-    cursor: Option<Vec<u8>>,
+    block_info: BlockInfoRows,
     registry: Option<Registry>,
 }
 
@@ -137,7 +138,7 @@ impl Checker {
             lattice: LtHash::new(),
             rows: 0,
             bytes: 0,
-            cursor: None,
+            block_info: BlockInfoRows::default(),
             registry: None,
         }
     }
@@ -178,11 +179,12 @@ impl Checker {
         if !valid_row_length(database, value.len()) {
             return Err(format!("malformed {} row", database_name(database)).into());
         }
-        if key == axion_state_sync::import::CURSOR_PHYSICAL_KEY {
-            cursor_base_fees(&value[9..]).ok_or("malformed cursor row")?;
-            self.cursor = Some(value[9..].to_vec());
-        } else if key == axion_state_sync::import::EPOCH_REGISTRY_PHYSICAL_KEY {
-            self.registry = Some(Registry::decode(&value[9..])?);
+        if database == Database::Misc {
+            if key == EPOCH_REGISTRY_PHYSICAL_KEY {
+                self.registry = Some(Registry::decode(&value[9..])?);
+            } else {
+                self.block_info.record(&key, &value);
+            }
         }
         self.rows += 1;
         self.bytes += (key.len() + value.len()) as u64;
@@ -190,20 +192,11 @@ impl Checker {
     }
 
     /// Starts `store`, which holds the rows checked, at their road, whose
-    /// AppQC signed `app_hash`.
-    pub fn start(
-        &self,
-        store: &dyn State,
-        app_hash: Hash,
-        chain: ChainParams,
-        block_hash: Option<Hash>,
-    ) -> Result<()> {
+    /// AppQC signed the app hash in `tip`.
+    pub fn start(&self, store: &dyn State, tip: Tip, chain: ChainParams) -> Result<()> {
         let road = self.road;
-        let cursor = self.cursor.as_deref().ok_or("no cursor row")?;
-        let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
-        if field(0) != road {
-            return Err(format!("cursor at height {}, state at road {road}", field(0)).into());
-        }
+        let block_info = ParsedBlockInfo::from_rows(&self.block_info, road)
+            .ok_or_else(|| format!("block_info rows missing, malformed, or not at road {road}"))?;
         let ChainParams {
             chain_id,
             gas_limit,
@@ -219,16 +212,12 @@ impl Checker {
         {
             return Err("epoch registry does not cover the imported road".into());
         }
-        if field(72) != gas_limit {
-            return Err(format!("cursor gas limit {}, not {gas_limit}", field(72)).into());
-        }
-        let tip = Tip {
-            app_hash,
-            legacy_hash: cursor[8..40].try_into().unwrap(),
-            block_hash: cursor[40..72].try_into().unwrap(),
-        };
-        if block_hash.is_some_and(|want| want != tip.block_hash) {
-            return Err("cursor block hash is not that of the road the proof commits".into());
+        if block_info.gas_limit != gas_limit {
+            return Err(format!(
+                "block_info gas limit {}, not {gas_limit}",
+                block_info.gas_limit
+            )
+            .into());
         }
         store.start_at(road, &tip, &self.lattice)
     }
@@ -333,7 +322,7 @@ pub mod tests {
 
     use axion_flat_state::FlatState;
     #[cfg(test)]
-    use axion_giga::cursor::{cursor_value, CURSOR_KEY, CURSOR_STORE};
+    use axion_giga::block_info::{block_info_writes, BLOCK_INFO_STORE};
     use axion_state_layout::flat::Write;
     #[cfg(test)]
     use axion_state_layout::{balance_key, code_key, nonce_key, storage_key};
@@ -393,16 +382,9 @@ pub mod tests {
         state
             .apply(2, &[write(&storage_key(&a, &[1; 32]), &[2; 32])])
             .unwrap();
-        let cursor = cursor_value(
-            2,
-            &[3; 32],
-            &[4; 32],
-            GAS,
-            &axion_giga::base_fee::Rules::genesis_schedule(),
-        );
-        state
-            .apply_store(CURSOR_STORE, 2, &[write(CURSOR_KEY, &cursor)])
-            .unwrap();
+        let sched = axion_giga::base_fee::Rules::genesis_schedule();
+        let bi = block_info_writes(&sched[0], 0, GAS, &sched[1..]);
+        state.apply_store(BLOCK_INFO_STORE, 2, &bi).unwrap();
         fs::create_dir_all(dir).unwrap();
         for database in DATABASES {
             let name = database_name(database);
@@ -417,6 +399,14 @@ pub mod tests {
             fs::write(dir.join(name), text).unwrap();
         }
         state
+    }
+
+    #[cfg(test)]
+    fn tip(app_hash: Hash) -> Tip {
+        Tip {
+            app_hash,
+            block_hash: [4; 32],
+        }
     }
 
     /// Imports the dump in `dump` into a `backend` store in `data`, replacing it, as the
@@ -434,7 +424,7 @@ pub mod tests {
     ) -> Result<u64> {
         let mut road = 0;
         backend.build(data, |store| {
-            road = import_into(store, dump, app_hash, chain(gas_limit))?;
+            road = import_into(store, dump, tip(app_hash), chain(gas_limit))?;
             store.check_committee(committee, true)
         })?;
         crash::point("imported");
@@ -479,10 +469,7 @@ pub mod tests {
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (3, 2));
         assert!(computed.is_empty());
-        assert_eq!(
-            (tip.app_hash, tip.legacy_hash, tip.block_hash),
-            ([5; 32], [3; 32], [4; 32])
-        );
+        assert_eq!((tip.app_hash, tip.block_hash), ([5; 32], [4; 32]));
         assert_eq!(state.checksum(), want.checksum());
         for (key, row) in &want.entries() {
             assert_eq!(state.row(key).unwrap().as_deref(), Some(row));
@@ -590,7 +577,9 @@ pub mod tests {
                 fs::create_dir_all(&data).unwrap();
                 let open = |dump: Option<Hash>| {
                     let dump = dump.map(|hash| (dir.join("dump"), hash));
-                    let dump = dump.as_ref().map(|(path, hash)| (path.as_path(), *hash));
+                    let dump = dump
+                        .as_ref()
+                        .map(|(path, hash)| (path.as_path(), tip(*hash)));
                     open(backend, &data, Retention::ALL, dump, chain(GAS), COMMITTEE)
                 };
                 crash::AT.set(Some(step));
@@ -626,7 +615,7 @@ pub mod tests {
             Backend::Redb,
             &dir,
             Retention::ALL,
-            Some((&dump, [5; 32])),
+            Some((&dump, tip([5; 32]))),
             other,
             COMMITTEE,
         );

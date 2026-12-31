@@ -9,7 +9,7 @@ use alloy_primitives::U256;
 use axion_executor::FlatState;
 use axion_giga::autobahn::Alloc;
 use axion_giga::block::Network;
-use axion_giga::cursor::{CURSOR_STORE, GENESIS_ALLOC_KEY};
+use axion_giga::block_info::{EVMONLY_STORE, GENESIS_ALLOC_KEY};
 use axion_giga::epochs::{ConsensusParams, EpochParams};
 use axion_giga::genesis::Genesis as NativeGenesis;
 use axion_p2p::verify::{Committee, Member};
@@ -38,7 +38,7 @@ pub fn check_alloc_resume(
     alloc: &Alloc,
     next: u64,
 ) -> std::result::Result<(), String> {
-    let key = flat::physical_key(CURSOR_STORE, GENESIS_ALLOC_KEY).1;
+    let key = flat::physical_key(EVMONLY_STORE, GENESIS_ALLOC_KEY).1;
     let row = state
         .row(&key)
         .map_err(|e| format!("read the genesis alloc row: {e}"))?;

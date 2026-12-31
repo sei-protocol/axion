@@ -556,6 +556,9 @@ pub enum SnapshotCmd {
         /// Required pinned 32-byte app hash (64 hex chars).
         #[arg(long)]
         app_hash: String,
+        /// Block hash of the dump's road (64 hex chars), the next road's parent.
+        #[arg(long)]
+        block_hash: String,
         /// Path to native genesis.json.
         #[arg(long)]
         genesis: Option<PathBuf>,
@@ -1394,6 +1397,7 @@ fn run_snapshot(
         SnapshotCmd::Import {
             path,
             app_hash,
+            block_hash,
             genesis,
             data,
             store,
@@ -1405,7 +1409,7 @@ fn run_snapshot(
             layer.storage.store = store;
             layer.storage.history = history;
             let resolved = load_and_resolve(home, config_path, log_level, log_format, layer)?;
-            crate::db_snap::run_snapshot_import(&resolved, path, &app_hash, json)
+            crate::db_snap::run_snapshot_import(&resolved, path, &app_hash, &block_hash, json)
         }
     }
 }

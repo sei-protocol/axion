@@ -32,7 +32,7 @@ fn leaf_hash(leaf: &[u8]) -> Hash {
 }
 
 /// The Merkle root over leaf hashes `level`.
-fn root_of(mut level: Vec<Hash>) -> Hash {
+pub(super) fn root_of(mut level: Vec<Hash>) -> Hash {
     if level.is_empty() {
         return Sha256::digest([]).into();
     }

@@ -18,11 +18,11 @@ use rayon::ThreadPool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::apphash::{
-    bud_hash, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash, Receipt,
-};
 #[cfg(feature = "bud-proofs")]
 use crate::apphash::{bud_payload, BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
+use crate::apphash::{
+    compute_bud_hash, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash, Receipt,
+};
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
@@ -1296,9 +1296,9 @@ fn seal_inner(
         .check_staged(&plan.pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     let changes = plan.pending.changes();
-    // The cursor needs the legacy digest. The BUD can start immediately
-    // afterwards without waiting for either receipts or the lattice.
-    let cursor_and_bud = || {
+    // Only the cursor leaf depends on the legacy digest. Hash all the
+    // other rows while computing it, then insert that leaf in key order.
+    let cursor = || {
         let legacy = legacy_hash(
             &tip.legacy_hash,
             plan.height,
@@ -1324,27 +1324,33 @@ fn seal_inner(
                 &[(CURSOR_STORE, std::slice::from_ref(&cursor))],
             )
             .map_err(|error| ExecuteError::Apply(error.into()))?;
+        Ok::<_, ExecuteError>((legacy, cursor_pending))
+    };
+    let cursor_and_bud = || {
         #[cfg(feature = "bud-proofs")]
-        let (bud_hash, bud_tree) = if retain_bud {
+        if retain_bud {
+            let (legacy, cursor_pending) = cursor()?;
             let (budlets, tree) =
                 budlets_tree(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
-            (tree.bud_hash(), Some((budlets, tree)))
-        } else {
-            (
-                budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?,
-                None,
-            )
-        };
-        #[cfg(not(feature = "bud-proofs"))]
-        let bud_hash =
-            budlets_hash(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
+            return Ok((
+                legacy,
+                cursor_pending,
+                tree.bud_hash(),
+                Some((budlets, tree)),
+            ));
+        }
 
+        let (cursor, leaves) = rayon::join(cursor, || PendingLeaves::hash(changes));
+        let (legacy, cursor_pending) = cursor?;
+        let bud_hash = leaves
+            .and_then(|leaves| leaves.with_cursor(cursor_pending.changes()))
+            .map_err(ExecuteError::Apply)?;
         Ok::<_, ExecuteError>((
             legacy,
             cursor_pending,
             bud_hash,
             #[cfg(feature = "bud-proofs")]
-            bud_tree,
+            None,
         ))
     };
     let receipts = || {
@@ -1615,57 +1621,94 @@ fn seal_and_plan_inner(
     (sealed.expect("the seal ran"), next)
 }
 
-/// The BUD hash of the rows a block changes, merging `extra` (sorted) into
-/// `changes` (sorted) in key order without cloning `changes`.
-fn budlets_hash(changes: &[RowChange], extra: &[RowChange]) -> Result<Hash, BlockError> {
-    let malformed = |key: &[u8]| {
-        BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
-    };
-    // Keep the payloads in one allocation. A value contributes all its
-    // stored bytes except the 8-byte height. Validate headers as we append.
-    let bytes = changes
-        .iter()
-        .chain(extra)
-        .flat_map(|(_, old, new)| old.iter().chain(new))
-        .map(|(_, stored)| stored.len().saturating_sub(8))
-        .sum();
-    let mut data = Vec::with_capacity(bytes);
-    let mut payloads = Vec::with_capacity(changes.len() + extra.len());
-    let (mut i, mut j) = (0, 0);
-    while i < changes.len() || j < extra.len() {
-        let row = if j >= extra.len() || (i < changes.len() && changes[i].0 <= extra[j].0) {
-            let r = &changes[i];
-            i += 1;
-            r
-        } else {
-            let r = &extra[j];
-            j += 1;
-            r
-        };
-        let (key, old, new) = row;
-        let start = data.len();
-        if let Some((_, stored)) = new {
-            axion_bud::append_bud_payload(stored, &mut data).ok_or_else(|| malformed(key))?;
+/// Hash-only sealing keeps just one digest per row. The proof path still
+/// retains the owned budlets and every level of their tree.
+struct PendingLeaves<'a> {
+    rows: &'a [RowChange],
+    hashes: Vec<Hash>,
+}
+
+impl<'a> PendingLeaves<'a> {
+    fn hash(rows: &'a [RowChange]) -> Result<Self, BlockError> {
+        use rayon::prelude::*;
+
+        if !rows.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(BlockError::Internal(
+                "BUD keys are not strictly increasing".into(),
+            ));
         }
-        let split = data.len();
-        let since = match old {
-            Some((_, stored)) => {
-                axion_bud::append_bud_payload(stored, &mut data).ok_or_else(|| malformed(key))?
+        let mut hashes = Vec::with_capacity(rows.len() + 1);
+        if rows.len() < 256 {
+            let mut buf = Vec::new();
+            for row in rows {
+                hashes.push(row_leaf(row, &mut buf)?);
             }
-            None => 0,
-        };
-        payloads.push((key, start..split, split..data.len(), since));
+        } else {
+            // Keep scratch local to a run of rows. Return the first bad
+            // header in key order, regardless of worker completion order.
+            hashes.resize(rows.len(), [0; 32]);
+            let error = rows
+                .par_chunks(64)
+                .zip(hashes.par_chunks_mut(64))
+                .find_map_first(|(rows, hashes)| {
+                    let mut buf = Vec::new();
+                    for (row, hash) in rows.iter().zip(hashes) {
+                        match row_leaf(row, &mut buf) {
+                            Ok(value) => *hash = value,
+                            Err(e) => return Some(e),
+                        }
+                    }
+                    None
+                });
+            if let Some(e) = error {
+                return Err(e);
+            }
+        }
+        Ok(Self { rows, hashes })
     }
-    let budlets: Vec<Budlet> = payloads
-        .into_iter()
-        .map(|(key, value, previous, since)| Budlet {
-            key,
-            value: &data[value],
-            previous: &data[previous],
-            not_modified_since: since,
-        })
-        .collect();
-    bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))
+
+    fn with_cursor(mut self, extra: &[RowChange]) -> Result<Hash, BlockError> {
+        let [cursor] = extra else {
+            return Err(BlockError::Internal("expected one cursor row".into()));
+        };
+        let at = match self.rows.binary_search_by(|row| row.0.cmp(&cursor.0)) {
+            Ok(_) => {
+                return Err(BlockError::Internal(
+                    "BUD keys are not strictly increasing".into(),
+                ))
+            }
+            Err(at) => at,
+        };
+        self.hashes.insert(at, row_leaf(cursor, &mut Vec::new())?);
+        // BUD and receipts both carry an unpaired node up unchanged.
+        Ok(compute_bud_hash(
+            self.hashes.len() as u64,
+            crate::apphash::root_of(self.hashes),
+        ))
+    }
+}
+
+fn row_leaf((key, old, new): &RowChange, buf: &mut Vec<u8>) -> Result<Hash, BlockError> {
+    let malformed =
+        || BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)));
+    buf.clear();
+    if let Some((_, stored)) = new {
+        axion_bud::append_bud_payload(stored, buf).ok_or_else(malformed)?;
+    }
+    let split = buf.len();
+    let since = match old {
+        Some((_, stored)) => axion_bud::append_bud_payload(stored, buf).ok_or_else(malformed)?,
+        None => 0,
+    };
+    let (value, previous) = buf.split_at(split);
+    Budlet {
+        key,
+        value,
+        previous,
+        not_modified_since: since,
+    }
+    .leaf_hash()
+    .map_err(|e| BlockError::Internal(e.to_string()))
 }
 
 /// Builds the sorted owned budlets and retained BUD Merkle tree for the rows a

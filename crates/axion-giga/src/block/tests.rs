@@ -7,7 +7,10 @@ use axion_engine::{Engine, Sequential};
 use k256::ecdsa::SigningKey;
 
 #[test]
-fn shared_payload_buffer_keeps_current_previous_and_extra_rows_distinct() {
+fn pending_leaves_keep_current_previous_and_cursor_rows_distinct() {
+    use crate::apphash::bud_hash;
+    let budlets_hash =
+        |rows: &[RowChange], cursor: &[RowChange]| PendingLeaves::hash(rows)?.with_cursor(cursor);
     use axion_state_layout::flat::Database;
     let row = |height, byte| {
         let mut stored = value_header(height).to_vec();
@@ -41,11 +44,77 @@ fn shared_payload_buffer_keeps_current_previous_and_extra_rows_distinct() {
         bud_hash(&expected).unwrap()
     );
     assert!(budlets_hash(&changes, &changes).is_err());
+    let bad_cursor = [(vec![2], None, Some((Database::Misc, vec![0; 8])))];
+    assert!(matches!(budlets_hash(&changes, &bad_cursor),
+        Err(BlockError::Internal(s)) if s == "malformed stored value at 02"));
     changes[1].2.as_mut().unwrap().1.truncate(8);
     assert!(budlets_hash(&changes, &extra).is_err());
     changes[0].1.as_mut().unwrap().1.clear();
     let err = budlets_hash(&changes, &extra).unwrap_err();
     assert!(matches!(err, BlockError::Internal(s) if s == "malformed stored value at 01"));
+}
+
+#[test]
+fn pending_leaves_match_the_retained_tree_at_cursor_boundaries_and_midpoint() {
+    use axion_bud::{bud_payload, BudTree, OwnedBudlet};
+    use axion_state_layout::flat::Database;
+
+    let row = |index: u32| {
+        let make = |height, byte| {
+            let mut stored = value_header(height).to_vec();
+            stored[0] = 3;
+            stored.resize(if index.is_multiple_of(97) { 4099 } else { 41 }, byte);
+            (Database::Misc, stored)
+        };
+        let old = (!index.is_multiple_of(3)).then(|| make(8, 1));
+        let new = (!index.is_multiple_of(5)).then(|| make(9, 2));
+        (index.to_be_bytes().to_vec(), old, new)
+    };
+    for count in [1, 2, 3, 64, 255, 256, 257, 258, 1024, 1025, 2049] {
+        let mut rows: Vec<_> = (0..count).map(row).collect();
+        let owned: Vec<_> = rows
+            .iter()
+            .map(|(key, old, new)| {
+                let (previous, not_modified_since) = old
+                    .as_ref()
+                    .map(|r| bud_payload(&r.1).unwrap())
+                    .unwrap_or_default();
+                let value = new
+                    .as_ref()
+                    .map(|r| bud_payload(&r.1).unwrap().0)
+                    .unwrap_or_default();
+                OwnedBudlet {
+                    key: key.clone(),
+                    value,
+                    previous,
+                    not_modified_since,
+                }
+            })
+            .collect();
+        let expected = BudTree::from_owned(&owned).unwrap().bud_hash();
+        for at in [0, rows.len() / 2, rows.len() - 1] {
+            let cursor = rows.remove(at);
+            let actual = PendingLeaves::hash(&rows)
+                .unwrap()
+                .with_cursor(std::slice::from_ref(&cursor))
+                .unwrap();
+            assert_eq!(actual, expected, "{count} leaves, cursor at {at}");
+            rows.insert(at, cursor);
+        }
+    }
+
+    assert!(PendingLeaves::hash(&[row(1), row(1)]).is_err());
+    assert!(PendingLeaves::hash(&[row(2), row(1)]).is_err());
+    assert!(PendingLeaves::hash(&[row(2)])
+        .unwrap()
+        .with_cursor(&[row(2)])
+        .is_err());
+    let mut broken: Vec<_> = (0..512).map(row).collect();
+    for at in [1, 401] {
+        broken[at].2.as_mut().unwrap().1.clear();
+    }
+    assert!(matches!(PendingLeaves::hash(&broken),
+        Err(BlockError::Internal(s)) if s == "malformed stored value at 00000001"));
 }
 
 const GAS_LIMIT: u64 = 30_000_000;

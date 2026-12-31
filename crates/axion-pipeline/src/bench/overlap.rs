@@ -170,6 +170,7 @@ fn signed_overlap() {
     let road = number("ROAD", 500);
     let mode = number("ENGINE", 51);
     let passes = number("PASSES", 4);
+    let step = env::var("AXION_FOLLOW_STEP").is_ok_and(|v| v == "1");
     assert!(matches!(mode, 1 | 51) && passes > 0 && road > 0);
     let profiles = env::var("PROFILES").unwrap_or_else(|_| "inline,0,50,100".into());
     let profiles: Vec<_> = profiles.split(',').collect();
@@ -225,6 +226,17 @@ fn signed_overlap() {
                         METRICS.seal_plan_wait_nanos.load(Relaxed),
                     ]
                 };
+                // The driver alternates two builds on complete replays so that
+                // each keeps its normal overlap within a fixture. All setup and
+                // the handshake finish before either timer starts.
+                if step {
+                    use std::io::{self, Write};
+                    println!("ready,{name},{mode},{pass},{profile}");
+                    io::stdout().flush().unwrap();
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "go");
+                }
                 let before = stages();
                 let times = replay(&mut chain, blocks.clone(), inline, &expected);
                 let mut elapsed = stages();

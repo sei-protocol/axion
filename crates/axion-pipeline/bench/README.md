@@ -206,3 +206,131 @@ took 9.90 s with eight and 7.58 s with two. This pattern is consistent
 with competition for CPU. Even the inline controls varied substantially.
 These measurements leave the production worker defaults and queue depth
 unchanged. Repeat under node load before choosing a smaller pool.
+
+## Sealing while the successor executes
+
+Only the cursor needs the legacy digest. The hash-only sealer now hashes the
+other BUD leaves while computing that digest, then inserts the cursor hash at
+its physical key position. Each chunk reuses a payload buffer. The proof
+path still retains the complete tree. The lattice calculation batches 32
+changes per accumulator and frames ordinary rows on the stack. The admission
+view skips unrelated storage by searching the sorted pending rows for each
+relevant prefix. The successor still reads the same immutable pending view.
+
+### Isolated check against `6d606ea`
+
+The two builds alternated at each road with the previous road already
+committed. Receipt counts, gas and all five hashes matched on 768 paired
+roads. Totals in seconds include 224,000 signed calls per build on the
+mixed fixtures and 160,000 transactions per build for the transfer controls.
+
+| Workload | Roads | Old seal | New seal | Faster seals | Old seal + apply | New seal + apply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed, mode 51 | 448 | 0.791 | 0.725 | 251 | 1.348 | 1.229 |
+| Transfers, BlockSTM | 320 | 0.218 | 0.214 | 144 | 0.388 | 0.372 |
+
+Mixed sealing time fell 8.3% in aggregate and improved in each of four
+passes. Transfer sealing fell 2.1% in aggregate, though the median road
+was slower. Even the unchanged execution engine varied by 7% to 8% in total
+time between builds. The follower measurements below include contention
+between the pools and show how much of a seal is visible to the caller.
+
+### Concurrent follower replay
+
+The same nine logical CPUs ran eight threads each for execution, recovery
+and sealing. Both builds used mimalloc. We ran each suite twice, reversing
+fixture order the second time. Each mixed row covers 16 paired passes of
+56,000 transactions per build. Each BlockSTM row covers eight paired
+passes of 80,000 transactions per build. Cold means no cached senders.
+Full means the cache holds every sender before the timer starts.
+
+| Replay | Old seal s | New seal s | Old wall s | New wall s | Wall change | Faster passes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed / cold | 10.991 | 10.204 | 27.842 | 26.685 | -4.2% | 10 / 16 |
+| Mixed / full | 5.265 | 4.183 | 19.571 | 18.854 | -3.7% | 10 / 16 |
+| Transfers / cold | 4.871 | 4.548 | 11.629 | 11.788 | +1.4% | 5 / 8 |
+| Transfers / full | 1.271 | 1.070 | 6.448 | 6.794 | +5.4% | 3 / 8 |
+
+Mixed sealing time fell 7.2% cold (13 of 16 passes) and 20.5% with full
+reuse (15 of 16). Dropping any one paired pass left the wall time saving
+between 2.4% and 6.4% cold and between 0.8% and 5.7% with reuse. Both
+builds had all 1,744 successors ready cold and missed one with full reuse.
+
+For a paired road, let P and S be the times when planning and sealing
+finish, measured from a common start. If planning is unchanged, making
+sealing instantaneous can save at most `max(0, S - P)` at that join. A
+reduction in CPU contention could also change P.
+
+The cold follower spent 23.98 of its 26.69 seconds planning. Across
+overlapping roads the old sealer finished later than planning by a total
+of 26.6 ms. The new one trailed by 7.4 ms. With full reuse these
+totals were 5.6 ms and 1.6 ms. This measures the excess on paired roads,
+excluding the final unpaired seal. It explains little of the wall time
+difference. Planning and decoding also varied, so these runs cannot
+isolate the contribution of lower CPU contention.
+
+The transfer controls were slower overall. With full reuse the native
+fixture alone went from 1.084 s to 1.471 s, losing all eight comparisons.
+The three ERC-20 fixtures together saved 41 ms. Replaying only native
+transfers with full reuse for 32 passes in each binary launch order gave
+6.744 s versus 7.239 s overall (+7.3%). The candidate won 33 of 64
+individual passes. The median paired wall time ratio was 0.996.
+
+We also tried restoring the old parallel threshold of 1,024 BUD leaves
+including the cursor. In a direct comparison on that same native fixture
+it took 9.044 s against 8.426 s when splitting at 256 pending rows.
+Two copies of the baseline differed by 3.0% in wall time over 32 passes.
+These estimates depend on host load. We kept the threshold at 256
+rows and left the node engine and pool defaults unchanged.
+
+A separate pilot built the pending lookup index in the background. That
+build lost all four cold process pairs on the mixed workload, taking 18.5%
+longer than the baseline. The index remains synchronous.
+
+### Reproduce the comparison
+
+Follow the [isolated stage instructions](../../axion-flat-state/README.md#reproduce)
+with `base=6d606ea014209e206b80716eca7bec3b50ba6da5`, using
+`nice -n 19` for both runs of `stages.py`. Keep that cross-build check.
+Each follower also checks every road against serial execution in its build.
+
+For follower timings use two disposable checkouts. Copy this revision's
+`crates/axion-pipeline/src/bench/overlap.rs` to the baseline before building
+so both test binaries support the same barrier. Apply the test-only
+mimalloc changes in the linked instructions to both checkouts. In each
+checkout build the test binary with the same package and feature set.
+
+```sh
+cargo test --release --locked --lib -p axion-pipeline -p axion-giga \
+    -p axion-flat-state -p axion-executor --features pq,exact-repair --no-run
+```
+
+Set `OLD` and `NEW` to the respective `axion_pipeline` test executables
+printed by Cargo. Use a fresh output directory for each invocation.
+
+```sh
+export RAYON_NUM_THREADS=8 AXION_RECOVER_THREADS=8 AXION_SEAL_THREADS=8
+export PROFILES=0,100 ROAD=500
+driver=crates/axion-pipeline/bench/paired.py
+export AXION_FOLLOW_BENCH="$LOADS/flow-holdout,$LOADS/flow-zipf,$LOADS/flow-tail"
+ENGINE=51 PASSES=8 nice -n 19 python3 -B "$driver" "$OLD" "$NEW" target/pairs-mixed
+export AXION_FOLLOW_BENCH="$LOADS/transfer,$LOADS/erc20-disjoint,$LOADS/erc20-shared,$LOADS/erc20-transfer"
+ENGINE=1 PASSES=4 nice -n 19 python3 -B "$driver" "$OLD" "$NEW" target/pairs-stock
+```
+
+Repeat with both fixture lists in reverse order and fresh output paths.
+For the mixed repeat use `PROFILES=100,0`. Keep `PROFILES=0,100` for
+the transfer repeat. This flips the initial build for every fixture and
+profile in both suites. Sum the two runs' times before computing changes.
+
+The driver runs a complete fixture on one build while the other waits.
+It rotates the first build by pass, fixture and cache profile. Each paired
+pass pools the same fixtures, with no samples removed. The last two columns
+show the extremes obtained by leaving out one paired pass at a time. These
+are sensitivity checks. The output directory retains both raw logs.
+
+For the native diagnostic set `AXION_FOLLOW_BENCH="$LOADS/transfer"`,
+`ENGINE=1 PROFILES=100 PASSES=32`. Run twice with fresh directories,
+swapping the binary arguments for the second run. Restore the build labels
+before pooling. The threshold control changes only the serial condition in
+`PendingLeaves::hash` to `rows.len() + 1 < 1024`.

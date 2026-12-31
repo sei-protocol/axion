@@ -24,6 +24,7 @@ pub use exact_repair::{ExactRepair, RepairStats};
 mod memory;
 pub mod metrics;
 mod scheduler;
+mod transfers;
 
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -152,6 +153,15 @@ impl BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<Option<EngineOutput>, EngineError> {
+        if self.interpreter == Interpreter::Revm
+            && txs.first().is_some_and(|tx| tx.input().is_empty())
+            && self.parallel(txs)
+        {
+            if let Some(output) = self.independent_transfers(env, txs, state, natives)? {
+                METRICS.record_attempted(RoadOutcome::Parallel, 0, [0; ConflictKind::ALL.len()]);
+                return Ok(Some(output));
+            }
+        }
         self.speculate_observing(env, txs, state, natives, |_| {}, |_| {})
     }
 
@@ -888,7 +898,7 @@ mod tests {
     use alloy_primitives::{keccak256, Bytes, Signature, TxKind, B256};
     use axion_engine::NoNatives;
     use axion_executor::{decode_block, ChainSpec, FlatState, ForkSchedule};
-    use axion_state_layout::{balance_key, flat};
+    use axion_state_layout::{balance_key, code_hash_key, code_key, flat};
     use k256::ecdsa::SigningKey;
 
     #[test]
@@ -901,17 +911,19 @@ mod tests {
         check_transfers(&[(0, true), (0, false), (1, true), (2, true)]);
     }
 
-    /// Each round gives the submitted nonce and whether it should succeed.
-    fn check_transfers(cases: &[(u64, bool)]) {
-        const SENDERS: usize = 8;
+    fn transfer_fixture(
+        senders: usize,
+        nonces: &[u64],
+        customize: impl Fn(usize, &mut TxEip1559),
+    ) -> (Env, Vec<DecodedTx>, FlatState) {
         let chain = ChainSpec {
             chain_id: 713_715,
             forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
             h_batch: Some(0),
         };
-        let keys = (1..=SENDERS as u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+        let keys = (1..=senders as u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
         let mut writes = Vec::new();
-        let mut rounds = vec![Vec::new(); cases.len()];
+        let mut rounds = vec![Vec::new(); nonces.len()];
         for (i, key) in keys.enumerate() {
             let point = key.verifying_key().to_encoded_point(false);
             let sender = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
@@ -919,8 +931,8 @@ mod tests {
                 key: balance_key(&sender.into()).to_vec(),
                 value: Some(U256::from(10u64.pow(18)).to_be_bytes::<32>().to_vec()),
             });
-            for (round, &(nonce, _)) in rounds.iter_mut().zip(cases) {
-                let tx = TxEip1559 {
+            for (round, &nonce) in rounds.iter_mut().zip(nonces) {
+                let mut tx = TxEip1559 {
                     chain_id: chain.chain_id,
                     nonce,
                     max_priority_fee_per_gas: 1,
@@ -930,6 +942,7 @@ mod tests {
                     value: U256::from(1),
                     ..Default::default()
                 };
+                customize(i, &mut tx);
                 let (sig, recid) = key
                     .sign_prehash_recoverable(tx.signature_hash().as_slice())
                     .expect("signature");
@@ -957,6 +970,15 @@ mod tests {
             epoch: None,
             closing_epoch: None,
         };
+        assert_eq!(txs.len(), senders * nonces.len());
+        (env, txs, state)
+    }
+
+    /// Each round gives the submitted nonce and whether it should succeed.
+    fn check_transfers(cases: &[(u64, bool)]) {
+        const SENDERS: usize = 8;
+        let nonces: Vec<_> = cases.iter().map(|&(nonce, _)| nonce).collect();
+        let (env, txs, state) = transfer_fixture(SENDERS, &nonces, |_, _| {});
         for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
             let engine = BlockStm {
                 workers: NonZeroUsize::new(4).expect("workers"),
@@ -964,8 +986,9 @@ mod tests {
                 min_gas: 0,
                 interpreter,
             };
+            // Exercise the scheduler even when every payment is independent.
             let parallel = engine
-                .speculate(&env, &txs, &state, &NoNatives)
+                .speculate_observing(&env, &txs, &state, &NoNatives, |_| {}, |_| {})
                 .expect("execute")
                 .unwrap_or_else(|| panic!("{interpreter:?} fell back to sequential"));
             let sequential = interpreter
@@ -991,6 +1014,242 @@ mod tests {
                 assert_eq!(parallel.changes[&sender], sequential.changes[&sender]);
             }
         }
+    }
+
+    #[test]
+    fn independent_payments_match_stm_at_the_last_gas_limit() {
+        // Two full chunks and a final transaction with exactly its declared
+        // gas left. Earlier payments consume less than their declared caps.
+        let (mut env, txs, state) = transfer_fixture(65, &[0], |i, tx| {
+            tx.gas_limit = 200_000;
+            tx.value = U256::from(i % 2);
+            tx.max_priority_fee_per_gas = (i % 3) as u128 + 1;
+            tx.max_fee_per_gas = 10;
+        });
+        // The default coinbase is itself one of this fixture's 65 payees.
+        env.coinbase = Address::repeat_byte(0x71);
+        env.gas_limit = 64 * 21_000 + 200_000;
+        let engine = BlockStm {
+            workers: NonZeroUsize::new(4).expect("workers"),
+            ..BlockStm::default()
+        };
+        let direct = engine
+            .independent_transfers(&env, &txs, &state, &NoNatives)
+            .expect("execute")
+            .expect("disjoint payments");
+        let stm = |env: &Env| {
+            engine
+                .speculate_observing(env, &txs, &state, &NoNatives, |_| {}, |_| {})
+                .expect("execute")
+                .expect("parallel STM")
+        };
+        assert_eq!(direct, stm(&env));
+        let mut fees = U256::ZERO;
+        for (i, tx) in txs.iter().enumerate() {
+            let fee = U256::from(21_000 * (8 + i % 3));
+            fees += fee;
+            let sender = direct.changes[&Address::from(tx.sender)]
+                .info
+                .as_ref()
+                .unwrap();
+            assert_eq!(sender.nonce, 1);
+            assert_eq!(sender.balance, U256::from(10u64.pow(18)) - fee - tx.value());
+            let recipient = direct.changes.get(&Address::from(tx.to().unwrap()));
+            let credited = recipient
+                .and_then(|c| c.info.as_ref())
+                .map_or(U256::ZERO, |info| info.balance);
+            assert_eq!(credited, tx.value());
+        }
+        assert_eq!(
+            direct.changes[&env.coinbase].info.as_ref().unwrap().balance,
+            fees
+        );
+
+        env.gas_limit -= 1;
+        assert!(engine
+            .independent_transfers(&env, &txs, &state, &NoNatives)
+            .expect("execute")
+            .is_none());
+        let fallback = engine
+            .execute(&env, &txs, &state, &NoNatives)
+            .expect("fallback");
+        assert_eq!(
+            fallback.outcomes.last(),
+            Some(&Outcome::Rejected(Refusal::GasLimitReached))
+        );
+        assert_eq!(fallback, stm(&env));
+    }
+
+    #[test]
+    fn independent_payments_check_accumulated_coinbase_credit() {
+        let (env, txs, mut state) = transfer_fixture(2, &[0], |_, _| {});
+        let balance = U256::MAX - env.fee(&txs[0], 21_000);
+        state
+            .apply(
+                1,
+                &[flat::Write {
+                    key: balance_key(&env.coinbase.into_array()).to_vec(),
+                    value: Some(balance.to_be_bytes::<32>().to_vec()),
+                }],
+            )
+            .expect("fund coinbase");
+        let engine = BlockStm::default();
+        let first = engine
+            .independent_transfers(&env, &txs[..1], &state, &NoNatives)
+            .expect("exact fit")
+            .expect("independent");
+        assert_eq!(
+            first.changes[&env.coinbase].info.as_ref().unwrap().balance,
+            U256::MAX
+        );
+        assert!(matches!(
+            engine.independent_transfers(&env, &txs, &state, &NoNatives),
+            Err(EngineError::BalanceOverflow)
+        ));
+        // A fee from a suffix that cannot fit must not cause an overflow.
+        let limited = Env {
+            gas_limit: 21_000,
+            ..env
+        };
+        assert!(engine
+            .independent_transfers(&limited, &txs, &state, &NoNatives)
+            .expect("discard the speculative credit")
+            .is_none());
+    }
+
+    #[test]
+    fn independent_payments_preserve_fee_collector_code() {
+        let (env, txs, mut state) = transfer_fixture(2, &[0], |_, _| {});
+        let payee = env.coinbase.into_array();
+        let code = [0x60, 0x00, 0x00];
+        state
+            .apply(
+                1,
+                &[
+                    flat::Write {
+                        key: code_key(&payee).to_vec(),
+                        value: Some(code.to_vec()),
+                    },
+                    flat::Write {
+                        key: code_hash_key(&payee).to_vec(),
+                        value: Some(keccak256(code).to_vec()),
+                    },
+                ],
+            )
+            .expect("collector code");
+        let paid = BlockStm::default()
+            .independent_transfers(&env, &txs, &state, &NoNatives)
+            .expect("execute")
+            .expect("independent");
+        let info = paid.changes[&env.coinbase].info.as_ref().unwrap();
+        assert_eq!(info.code_hash, keccak256(code));
+        assert_eq!(info.code.as_ref().unwrap().original_bytes().as_ref(), code);
+    }
+
+    #[test]
+    fn independent_payments_do_not_retry_an_execution_read_error() {
+        struct Flaky {
+            state: FlatState,
+            address: Address,
+            fail: AtomicBool,
+        }
+        impl PreState for Flaky {
+            fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+                if address == self.address && self.fail.swap(false, Relaxed) {
+                    return Err(StateReadError::new("one-shot read failure"));
+                }
+                self.state.account(address)
+            }
+            fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+                PreState::storage(&self.state, address, slot)
+            }
+            fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+                PreState::code_by_hash(&self.state, hash)
+            }
+        }
+        let (env, txs, state) = transfer_fixture(2, &[0], |_, _| {});
+        let flaky = Flaky {
+            state,
+            address: Address::from(txs[1].sender),
+            fail: AtomicBool::new(true),
+        };
+        let engine = BlockStm {
+            min_gas: 0,
+            min_txs: 2,
+            workers: NonZeroUsize::new(2).unwrap(),
+            ..BlockStm::default()
+        };
+        assert!(matches!(
+            engine.execute(&env, &txs, &flaky, &NoNatives),
+            Err(EngineError::State(_))
+        ));
+        assert!(!flaky.fail.load(Relaxed));
+    }
+
+    #[test]
+    fn independent_payments_decline_ambiguous_endpoints_and_rejections() {
+        let engine = BlockStm::default();
+        let decline = |env: &Env, txs: &[DecodedTx], state: &FlatState| {
+            assert!(engine
+                .independent_transfers(env, txs, state, &NoNatives)
+                .expect("execute")
+                .is_none());
+        };
+        let (env, txs, state) = transfer_fixture(2, &[0], |_, tx| {
+            tx.to = TxKind::Call(Address::repeat_byte(0x90));
+        });
+        decline(&env, &txs, &state);
+        let (env, txs, state) = transfer_fixture(2, &[1], |_, _| {});
+        decline(&env, &txs, &state);
+        // A payee who also spends in this road invalidates independence,
+        // whichever of those two transactions comes first.
+        for i in [0, 1] {
+            let other = Address::from(txs[1 - i].sender);
+            let (env, linked, state) = transfer_fixture(2, &[0], |j, tx| {
+                if i == j {
+                    tx.to = TxKind::Call(other);
+                }
+            });
+            decline(&env, &linked, &state);
+        }
+        let (env, repeated, state) = transfer_fixture(1, &[0, 1], |_, tx| {
+            tx.to = TxKind::Call(Address::repeat_byte(0x80 + tx.nonce as u8));
+        });
+        decline(&env, &repeated, &state);
+        let (env, txs, mut state) = transfer_fixture(2, &[0], |_, _| {});
+        let to = txs[1].to().unwrap();
+        for coinbase in [txs[1].sender, to] {
+            decline(
+                &Env {
+                    coinbase: Address::from(coinbase),
+                    ..env
+                },
+                &txs,
+                &state,
+            );
+        }
+        // Even a contract whose only instruction is STOP is not an EOA.
+        let code = [0x00];
+        state
+            .apply(
+                1,
+                &[flat::Write {
+                    key: code_key(&to).to_vec(),
+                    value: Some(code.to_vec()),
+                }],
+            )
+            .expect("code without an account hash");
+        decline(&env, &txs, &state);
+        state
+            .apply(
+                2,
+                &[flat::Write {
+                    key: code_hash_key(&to).to_vec(),
+                    value: Some(keccak256(code).to_vec()),
+                }],
+            )
+            .expect("callee code");
+        decline(&env, &txs, &state);
     }
 
     #[test]

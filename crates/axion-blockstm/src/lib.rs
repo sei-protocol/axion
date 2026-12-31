@@ -1,8 +1,9 @@
 //! A Block-STM engine (Gelashvili et al., 2022) for Axion.
 //!
-//! Every transaction runs optimistically on a worker against multi-version
-//! memory and records what it read. Validation re-reads those values in
-//! block order; a transaction whose reads changed runs again. Fee credits
+//! Independent native payments can run directly against the parent state.
+//! For other parallel work, each transaction runs against multi-version
+//! memory and records its reads. Workers validate those reads in block
+//! order and rerun transactions whose inputs changed. Fee credits
 //! to `COINBASE` are kept as commutative credits, so they conflict only with
 //! transactions that read the coinbase account. The result equals the
 //! [`Sequential`] engine's.
@@ -71,9 +72,9 @@ pub struct BlockStm {
     pub workers: NonZeroUsize,
     /// Blocks with fewer transactions run on [`Sequential`].
     pub min_txs: usize,
-    /// Blocks whose transactions declare less gas than this beyond the
-    /// intrinsic 21,000 each run on [`Sequential`]: their transactions are
-    /// too cheap for parallel execution to pay off.
+    /// Minimum declared gas for parallel work. The ordinary scheduler
+    /// excludes the intrinsic 21,000 per transaction. Independent native
+    /// payments count it because they avoid shared scheduling and validation.
     pub min_gas: u64,
     /// The interpreter transactions run on.
     pub interpreter: Interpreter,
@@ -137,11 +138,18 @@ impl Engine for BlockStm {
 
 impl BlockStm {
     fn parallel(&self, txs: &[DecodedTx]) -> bool {
+        self.enough_work(txs, 21_000)
+    }
+
+    fn enough_work(&self, txs: &[DecodedTx], discount_per_tx: u64) -> bool {
+        if self.workers.get() < 2 || txs.len() < self.min_txs.max(2) {
+            return false;
+        }
         let gas = txs
             .iter()
-            .map(|tx| tx.gas_limit().saturating_sub(21_000))
+            .map(|tx| tx.gas_limit().saturating_sub(discount_per_tx))
             .fold(0u64, u64::saturating_add);
-        self.workers.get() > 1 && txs.len() >= self.min_txs.max(2) && gas >= self.min_gas
+        gas >= self.min_gas
     }
 
     /// Runs the block in parallel, or `None` when it needs the sequential
@@ -155,7 +163,7 @@ impl BlockStm {
     ) -> Result<Option<EngineOutput>, EngineError> {
         if self.interpreter == Interpreter::Revm
             && txs.first().is_some_and(|tx| tx.input().is_empty())
-            && self.parallel(txs)
+            && self.enough_work(txs, 0)
         {
             if let Some(output) = self.independent_transfers(env, txs, state, natives)? {
                 METRICS.record_attempted(RoadOutcome::Parallel, 0, [0; ConflictKind::ALL.len()]);
@@ -938,7 +946,7 @@ mod tests {
                     max_priority_fee_per_gas: 1,
                     max_fee_per_gas: 8,
                     gas_limit: 21_000,
-                    to: TxKind::Call(Address::repeat_byte(0x90 + i as u8)),
+                    to: TxKind::Call(Address::repeat_byte(0x90u8.wrapping_add(i as u8))),
                     value: U256::from(1),
                     ..Default::default()
                 };
@@ -1014,6 +1022,54 @@ mod tests {
                 assert_eq!(parallel.changes[&sender], sequential.changes[&sender]);
             }
         }
+    }
+
+    #[test]
+    fn independent_payments_count_intrinsic_gas_only_for_disjoint_endpoints() {
+        let (env, txs, state) = transfer_fixture(191, &[0], |i, tx| {
+            tx.to = TxKind::Call(Address::repeat_byte(1 + i as u8));
+        });
+        let engine = BlockStm {
+            workers: NonZeroUsize::new(4).expect("workers"),
+            ..BlockStm::default()
+        };
+        let run = |engine: BlockStm, txs: &[DecodedTx]| {
+            engine
+                .speculate(&env, txs, &state, &NoNatives)
+                .expect("execute")
+        };
+        // 190 payments declare 3,990,000 gas and 191 declare 4,011,000.
+        assert!(!engine.parallel(&txs));
+        assert!(run(engine, &txs[..190]).is_none());
+        let paid = run(engine, &txs).expect("independent payments");
+        let expected = Sequential
+            .execute(&env, &txs, &state, &NoNatives)
+            .expect("sequential");
+        assert_eq!(paid.outcomes, expected.outcomes);
+        assert_eq!(paid.changes, expected.changes);
+        for limited in [
+            BlockStm {
+                workers: NonZeroUsize::MIN,
+                ..engine
+            },
+            BlockStm {
+                min_txs: 192,
+                ..engine
+            },
+            BlockStm {
+                min_gas: 4_011_001,
+                ..engine
+            },
+            BlockStm {
+                interpreter: Interpreter::Evm2,
+                ..engine
+            },
+        ] {
+            assert!(run(limited, &txs).is_none());
+        }
+        let mut linked = txs;
+        linked[190] = linked[0].clone();
+        assert!(run(engine, &linked).is_none());
     }
 
     #[test]

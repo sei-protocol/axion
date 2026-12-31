@@ -15,15 +15,16 @@ script works in a temporary copy and verifies all twenty-two generated files.
 The three signed native fixtures share the same 20,000 funded senders,
 distinct recipients, gas price and genesis. Each sender signs once.
 
-| Fixture | Payment in wei | Declared gas limit | Default Block-STM decision at 500 transactions |
-| --- | ---: | ---: | --- |
-| `transfer` | 0 | 200,000 | Eligible for parallel execution |
-| `transfer-one` | 1 | 200,000 | Eligible for parallel execution |
-| `transfer-tight` | 1 | 21,000 | Sequential |
+| Fixture | Payment in wei | Gas limit | At 500 transactions on `daee46c` | With independent payments |
+| --- | ---: | ---: | --- | --- |
+| `transfer` | 0 | 200,000 | Parallel STM | Parallel payments |
+| `transfer-one` | 1 | 200,000 | Parallel STM | Parallel payments |
+| `transfer-tight` | 1 | 21,000 | Sequential | Parallel payments |
 
 The original stock workload still uses `transfer`. Use the one-wei
 fixtures to include recipient balance changes and isolate the effect of
-the gas limit. See the [paired follower measurements](../../../axion-pipeline/bench/README.md#independent-native-transfers).
+the gas limit. The table assumes multiple workers and the default
+Block-STM thresholds. See the [paired follower measurements](../../../axion-pipeline/bench/README.md#independent-native-transfers).
 
 ```sh
 lab=crates/axion-giga/examples/frontier

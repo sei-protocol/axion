@@ -516,6 +516,135 @@ median whole-road time fell 1.1% while summed whole-road time rose
 that repeat. The small effects on the disjoint control changed sign
 across runs.
 
+## Cost of successful calls
+
+On `8caf4ff` we timed the ordinary Block-STM workers on five signed
+workloads, with 40 roads of 500 calls per workload. The first four
+columns of percentages divide accumulated elapsed time by the sum of
+worker lifetimes. Handler time includes database reads. The last column
+uses a different denominator. It is the median fraction of engine time
+spent assembling the final state changes after the workers join.
+
+| Fixture | VM handler | Parent slot reads | Publication | Validation | Final changes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `flow-zipf` | 58.6% | 8.6% | 6.9% | 3.0% | 9.7% |
+| `flow-tail` | 75.0% | 10.8% | 8.9% | 3.9% | 12.8% |
+| `flow-cross` | 64.8% | 5.3% | 6.0% | 2.5% | 6.7% |
+| `clob-8` | 69.4% | 5.5% | 7.6% | 2.7% | 10.1% |
+| `erc20-disjoint` | 65.0% | 12.7% | 10.6% | 3.8% | 20.6% |
+
+A parent slot read includes checking for local writers. Reads satisfied
+by an earlier write accounted for at most 2.4% of worker time. The
+instrumentation adds overhead. Worker intervals overlap and include
+time off CPU. These percentages describe where elapsed time went.
+They cannot be summed to predict a speedup.
+
+### Version lookup and publication
+
+If the last writer is earlier than the reader, every version is visible.
+If it is the reader, exclude that final entry. A later writer still
+requires a search. Estimates still block readers of that version.
+
+On first publication, the reverse index records a vector of locations.
+A write set is already unique by account, reset and storage key. Fee
+credits stay separate. Replacing an incarnation withdraws every old
+location missing from the new set and reports any newly written key
+or fee. If either set has at most four keys, direct comparisons take
+linear time in the larger set. For two larger sets the replacement
+builds hash tables. The ordered publisher clears and rebuilds only the
+affected range of the index before replacements.
+
+Final assembly reserves space from the actual shard counts. It sorts
+up to 8,192 slot changes on the calling thread and larger sets in
+parallel. Validation, scheduling and the rules for resets and fees
+are unchanged.
+
+### Matched results on `420bb9a`
+
+The reference is `dd5f0f6`. Both versions matched sequential execution
+on the same 516,000 signed transactions across 1,032 roads and 26
+schedules. They agreed on receipts, gas and all five hashes. Each
+completed 255,000 ordinary STM runs, with zero validation aborts,
+blocked attempts or restarts. Both discarded 97 calls on the two
+blended book schedules. The separate mode 51 check matched sequential
+execution on 56,000 inputs from the mixed fixtures.
+
+The timing runs omit the extra outcome check. Each fixture contributes
+160 paired roads. Negative numbers mean less time. The last column
+combines both launch orders for each fixture, pass and road by taking
+the geometric mean of the two new-to-old engine time ratios, then
+reports the median across those matched groups.
+
+| Fixture | Engine wins | Median engine | Median whole road | Engine with orders combined |
+| --- | ---: | ---: | ---: | ---: |
+| `flow-zipf` | 88 | −3.9% | −3.9% | −6.9% |
+| `flow-tail` | 85 | −4.2% | 0.0% | −4.8% |
+| `flow-cross` | 97 | −6.4% | −1.6% | −4.1% |
+| `clob-8` | 97 | −6.5% | −4.2% | −10.3% |
+| `erc20-disjoint` | 100 | −9.6% | −3.5% | −9.0% |
+| All 800 pairs | 467 | −6.0% | −2.9% | −6.6% |
+
+The build that ran first on each road had an advantage. The median
+engine change was −11.7% when the candidate ran first and +1.9% when
+it ran second. Combining both orders gave 236 engine wins out of
+400 groups and a median whole-road change of −2.3%. Across all 800
+pairs total engine time fell from 6.451 to 5.858 seconds. The
+disjoint ERC-20 total rose 2.2% despite its lower median. We kept
+all samples.
+
+Across 464 further pairs covering private books, four books, the mixed
+holdout, two native payment fixtures and shared ERC-20, median engine
+time fell 2.2% and median whole-road time fell 2.7%. Some of these
+controls bypass the changed STM path. Their movement gives an indication
+of the noise in these timings.
+
+### Warm follower with concurrent sealing
+
+Each pair covers one fully cached replay of 20,000 calls over 40
+consecutive roads. Both builds use mimalloc as in the Axion binary.
+The first two time columns give median paired changes for the engine
+inside the follower and the complete replay. Wins count faster replays.
+The final three columns give median shares of candidate wall time
+measured within each replay. Other planning is `plan - engine`.
+The shares need not sum to 100%.
+
+| Fixture | Pairs | Engine change | Wall change | Wins | Engine share | Other planning | Apply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `flow-zipf` | 32 | −5.9% | +0.8% | 16 | 58.8% | 30.4% | 7.6% |
+| `flow-tail` | 32 | −3.6% | −2.3% | 17 | 59.1% | 28.3% | 8.2% |
+| `erc20-disjoint` | 32 | +7.6% | +5.8% | 14 | 41.2% | 41.6% | 11.1% |
+| All | 96 | +0.6% | +1.1% | 47 | 55.3% | 31.5% | 8.7% |
+
+This is an isolated engine improvement with no demonstrated follower
+speedup. With mimalloc the first 60 replay pairs gave a 6.2% higher
+median elapsed time. The repeat on 36 pairs gave a 1.9% lower median.
+Over all 96 pairs elapsed time rose from 79.608 to 85.954 seconds
+in total (+8.0%). The reference had four decode stalls and the
+candidate had two. Recorded waits for sealing summed to 1.066 and
+1.293 seconds respectively. The disjoint ERC-20 regression warrants
+investigation before adopting this change outside the research branch.
+
+The default pipeline test uses the system allocator. Its first 36
+pairs gave a 16.8% higher median elapsed time and the next 60 gave
+a 2.8% lower median. Pooling all 96 gave a 1.4% higher median,
+46 wins and 2.3% lower summed time. These runs give no consistent
+evidence of an end-to-end gain with that allocator.
+
+In the separate stage harness, the median time after the engine
+returned and before planning finished was 1.56 ms on `flow-zipf`,
+1.73 ms on `flow-tail` and 0.77 ms on `erc20-disjoint`. Per road,
+divide `post_engine_ns` by `plan_ns - engine`. The median result
+was 64.4%, 66.9% and 53.9% respectively. That interval includes
+processing outcomes and staging state. The timer does not separate
+those costs.
+
+The stage harness alternates builds after each road, giving background
+cleanup time between roads. The follower runs 40 consecutive roads
+against pending state while decoding and sealing overlap. Host load,
+allocator behaviour and scheduling can affect these two measurements
+differently. Neither measurement includes live consensus or network
+delay.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)
@@ -736,3 +865,41 @@ builds with `ENGINE=1 PROFILES=100 PASSES=6`, first in the order of
 `queues` and then in reverse fixture and binary order. Add a separate
 run of `flow-zipf` alone with `PASSES=10` in each binary order. Pool
 the pairs after restoring the labels.
+
+### Replaying successful calls
+
+Use frontier builds of `dd5f0f6` and `420bb9a` as `OLD` and `NEW`.
+The engine code in the older build matches `8caf4ff`. Use the same
+500-transaction road size and eight workers as above.
+
+```sh
+run_pair calls_fast 2 flow-zipf flow-tail erc20-disjoint clob-8 flow-cross
+run_pair controls_fast 1 clob clob-4 flow-holdout transfer transfer-one erc20-shared
+original=$OLD
+OLD=$NEW
+NEW=$original
+run_pair calls_swap 2 flow-cross clob-8 erc20-disjoint flow-tail flow-zipf
+run_pair controls_swap 1 erc20-shared transfer-one transfer flow-holdout clob-4 clob
+```
+
+Restore the build labels in the two swapped files before pooling.
+For outcome checks use a separate `CHECK_OUTPUT=1` pass over the 26
+schedules and another on arm 51 for the three mixed fixtures.
+
+Use the same revisions for the
+[paired follower replay](../axion-pipeline/bench/README.md#time-inside-the-engine).
+Set `AXION_FOLLOW_ENGINE_TIME=1 ENGINE=1 PROFILES=100 ROAD=500` and use
+eight workers in each pool. Supply the full paths of `flow-zipf`,
+`flow-tail` and `erc20-disjoint`, then reverse both fixture and binary
+order. Use `PASSES=6` and `PASSES=10` in each direction with the default
+test allocator. For the [mimalloc variant](../axion-flat-state/README.md#reproduce),
+also use ten and six passes in each direction. Match raw samples by fixture,
+profile, mode and pass, restoring labels before pooling.
+
+For the diagnostic worker profile on `8caf4ff`, time `Block::work`,
+`handler.run`, `memory.record`, `Block::validate` and
+`self.slots.load` using per-worker counters reset on entry to
+`Block::work`. Split successful slot reads by the returned `from_pre`
+flag. Time `memory.changes()` separately inside `Block::finish` and
+divide each duration by that road's engine time. Run one pass of
+the five `calls_fast` fixtures outside the paired measurements.

@@ -337,6 +337,10 @@ before pooling. The threshold control changes only the serial condition in
 
 ## Independent native transfers
 
+This section describes the first version in `a11f3d4`. The
+[shared recipient extension](#shared-native-recipients) below relaxes
+the restriction on repeated recipients.
+
 The original `transfer` fixture moves zero wei. Each transaction pays the
 fee and increments a nonce without crediting its recipient. The
 [new fixtures](../../axion-giga/examples/frontier/README.md#reproduction)
@@ -519,3 +523,46 @@ replace `stm: BlockStm::default()` in
 Compare the two frontier binaries with `stages.py`, arm 1, on
 `transfer-tight`. Use four passes at 500 transactions and two at the
 other sizes.
+
+## Shared native recipients
+
+A recipient can now receive several credits in the same road. No sender
+can pay twice or receive a credit. All the previous checks on calldata,
+code, native contracts, fees and gas remain in force.
+
+A successful plain transfer can change its recipient's balance but cannot
+execute code that observes it. Under the gas rules in `axion_engine::cfg`,
+the intrinsic charge and transfer log are independent of whether the
+recipient already has a balance. Each worker verifies the original nonce
+and the exact credit against the parent. The merge takes the first
+absolute recipient write, then adds only subsequent payment amounts.
+Zero-value calls contribute no credit. If the running sum overflows,
+the ordinary engine determines the outcome in order. A recipient who
+spends anywhere in the road would invalidate this argument.
+
+### Measurements against `a11f3d4`
+
+All fixtures contain 20,000 distinct senders paying one wei each.
+We used eight workers in each pool and roads of 500 payments. Values are
+median paired changes in elapsed time. The engine and whole-road columns
+use 160 paired roads per fixture. Each follower pair covers all 20,000
+transactions, with 20 pairs per fixture for full reuse and 12 cold.
+
+| Recipients | Gas limit | Engine | Whole road | Cached follower | Cold follower |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 21,000 | −31.7% | −6.5% | −6.5% | −8.4% |
+| 16 | 21,000 | −31.0% | −5.1% | −7.0% | −4.6% |
+| 1 | 200,000 | −51.4% | −11.7% | −16.2% | −16.9% |
+
+The new engine was faster in 430 of 480 pairs. All agreed on gas,
+receipt counts and five hashes. The extra outcome check matched sequential
+execution on all 60,000 inputs. On 240 paired roads of the original
+three native fixtures, median engine time fell 1.0% and whole-road time
+rose 1.7%. The zero-value control alone took 12.5% longer in the engine
+in this run. These local runs are sensitive to host load.
+
+To reproduce, use the commands above with `base=a11f3d45e6f77c6542c7e728075844b5d48f2b18`.
+Set `native="$LOADS/transfer-hub,$LOADS/transfer-fan,$LOADS/transfer-hub-wide"`
+and reverse that list for `reverse`. Use ten passes per warm command and
+six per cold command, with fresh output directories. Keep the four
+paired passes and the separate outcome check for the stage comparison.

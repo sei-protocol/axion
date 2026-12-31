@@ -11,9 +11,10 @@ The cumulative patch applies to sei-protocol/axion at
 `da6d12d19edc616cfb642d20c261c35c81f990b1`. Run from the repository root.
 Fixture generation uses an authorized checkout of sei-load at
 `d0506ff4477d1f32ac3ad712a10f2eafdb7c75de` with Go 1.27.5. The fixture
-script works in a temporary copy and verifies all twenty-two generated files.
-The three signed native fixtures share the same 20,000 funded senders,
-distinct recipients, gas price and genesis. Each sender signs once.
+script works in a temporary copy and verifies all twenty-eight generated files.
+The six signed native fixtures share the same 20,000 funded senders,
+gas price and genesis. Each sender signs once. The first three fixtures
+use a different recipient for every sender.
 
 | Fixture | Payment in wei | Gas limit | At 500 transactions on `daee46c` | With independent payments |
 | --- | ---: | ---: | --- | --- |
@@ -25,6 +26,11 @@ The original stock workload still uses `transfer`. Use the one-wei
 fixtures to include recipient balance changes and isolate the effect of
 the gas limit. The table assumes multiple workers and the default
 Block-STM thresholds. See the [paired follower measurements](../../../axion-pipeline/bench/README.md#independent-native-transfers).
+
+Three more fixtures test [shared recipients](../../../axion-pipeline/bench/README.md#shared-native-recipients).
+Each payment moves one wei. At 21,000 gas, `transfer-hub` pays one
+recipient and `transfer-fan` cycles through 16 recipients.
+`transfer-hub-wide` pays one recipient at a 200,000 gas limit.
 
 ```sh
 lab=crates/axion-giga/examples/frontier

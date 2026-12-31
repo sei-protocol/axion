@@ -65,6 +65,12 @@ epoch flag. Set `CHECK_OUTPUT=1` for additional comparisons of raw outcomes
 including return bytes with serial execution. These extra runs include the
 reference in the wall time and must be excluded from performance results.
 
+With `PAIRED=1 FOLLOW_PLAN=1`, the measured lanes use the
+[compact follower plan](../../../axion-flat-state/README.md#compact-follower-staging).
+The reference keeps owned writes. Public apply expands the compact writes
+for an exact comparison. Use the pipeline replay to measure follower
+wall time without that expansion.
+
 ## Modes
 
 | ID | Behavior |

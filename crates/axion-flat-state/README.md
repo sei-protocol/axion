@@ -127,6 +127,186 @@ pending rows while the next plan runs. All 872 eligible successors were
 ready on both builds, so waiting for decoded input cannot explain this
 difference.
 
+## Compact follower staging
+
+A follower needs ordered logical writes for the legacy cursor, but drops
+them after apply. `plan_for_follow` keeps the physical rows and three flags
+per changed account. The flags identify which of balance, nonce and code
+hash the diff emitted. The cursor reads the keys and values directly from
+the pending rows. `apply_for_follow` consumes those rows and returns
+`Executed<()>`. Successor plans inherit this mode through both the ordinary
+and weighted participation paths.
+
+The owned interfaces remain available. `plan` and `plan_cut_staged` still
+build logical writes during the diff. Passing a compact plan to public
+`apply` expands it first. The follower calls the matching compact apply path.
+
+### Recovering the writes
+
+Removing the store and kind prefixes leaves the logical key suffix for
+each row. Storage and code values follow the height header. The three
+account fields share one physical row. For each kind, selecting the
+changed fields from that ordered sequence preserves the logical key
+order. A missing account can have a synthetic opening balance, so the
+same physical nonce row can represent either a balance deletion or no
+balance write. The flags distinguish these cases even when both the old
+and new physical rows are absent.
+
+The epoch registry can sort before the EVM range. Other metadata can
+sort after it. The compact view finds the start of that range after all
+metadata is staged. It rejects extensions in the EVM namespace. Staking
+and governance reads look up the pending slot before consulting the
+pre-state, distinguishing a deletion from a miss. If a protocol upgrade
+adds clears, the plan expands the ordered writes and replays them with
+the clears appended. This preserves both writes to a repeated slot in
+the legacy cursor and the final value in the physical row.
+
+Workers fill preallocated ranges of batches. At apply, each shard gets
+space for its actual row count, avoiding repeated copies during vector
+growth. This last change also applies to owned plans. In isolation it
+cut median apply time by 6.6% over 400 pairs (239 wins).
+
+### Allocation counts
+
+We repeated the [receipt and staging probes](../axion-executor/README.md#allocation-and-timing-probes)
+on five signed fixtures, 40 roads of 500 calls per fixture. Each cell is
+the median per road during state staging. The allocator counted requests
+and requested bytes, including reallocations. The probe separated receipt
+and staging work to attribute the counts. Peak memory was not measured.
+
+| Workload | Requests before | After | kB before | After |
+| --- | ---: | ---: | ---: | ---: |
+| `flow-zipf` | 14,331 | 7,595 | 1,642 | 990 |
+| `flow-tail` | 14,364 | 7,629 | 1,651 | 997 |
+| `erc20-disjoint` | 7,358 | 3,669 | 858 | 497 |
+| `clob-8` | 8,383 | 3,950 | 1,031 | 599 |
+| `transfer-one` | 5,891 | 2,761 | 673 | 384 |
+
+Across 100,000 calls the number of staging allocations fell from
+2,001,309 to 1,016,212 (−49.2%). Requested bytes fell from 232.60 MB
+to 137.66 MB (−40.8%). A separate run with normal overlap saw staging
+finish after receipts on 177 of 200 roads, down from 181. Both builds
+still retain the old and new row contents for sealing.
+
+### Signed output checks
+
+With the sequential reference using owned writes, the compact plans
+matched every logical write, receipt, transaction position, refusal and
+gas total. We checked 556,000 signed transactions across 28 schedules
+on the default engine and another 56,000 on research mode 51. The two
+builds also matched all five digests. Both reported 97 discarded opening
+calls, zero reruns and zero fallbacks. The VM implementation is unchanged.
+
+Tests cover a synthetic balance deletion with no physical value, a reset
+beside an unchanged slot, metadata ordering, successors planned before
+apply and replay through a protocol upgrade.
+
+### Paired timings
+
+In the stage harness, compact planning cut median time after the engine
+by 12.2% (273 wins in 400 pairs). The median after matching opposite
+launch orders was −11.9%. Total time in this interval fell from 371 to
+320 ms. Here the harness deliberately asks for owned writes at apply to
+check their contents. That extra conversion raised median apply time
+by 69.8% and whole-road time by 1.1%.
+
+| Workload | Pairs | Post-engine time | Wins |
+| --- | ---: | ---: | ---: |
+| `flow-zipf` | 80 | −14.5% | 66 |
+| `flow-tail` | 80 | −11.8% | 52 |
+| `erc20-disjoint` | 80 | −6.9% | 45 |
+| `clob-8` | 80 | −15.7% | 58 |
+| `transfer-one` | 80 | −10.2% | 52 |
+
+Each follower pair replays 40 consecutive roads of 500 calls. Other
+planning is plan time outside the engine. Planning, sealing and
+decoding overlap. The percentages are median paired changes in elapsed
+time, so a negative value means less time.
+
+#### All senders cached
+
+| Workload | Pairs | Other planning | Seal | Apply | Wall | Wall wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `flow-zipf` | 32 | +1.4% | −5.6% | −5.2% | −4.9% | 17 |
+| `flow-tail` | 32 | −1.1% | −17.1% | −10.7% | −5.4% | 18 |
+| `erc20-disjoint` | 32 | −3.8% | −6.5% | −4.0% | −5.7% | 18 |
+| `clob-8` | 32 | −2.3% | −4.4% | −6.1% | −4.3% | 17 |
+| `transfer-one` | 32 | −8.8% | −7.0% | −11.5% | −12.7% | 25 |
+| All | 160 | −4.5% | −7.5% | −9.3% | −6.4% | 95 |
+
+Median wall time fell 7.7% in the first 80 pairs and 5.8% in the next
+80. Across both runs, total time fell from 64.180 to 60.490 seconds.
+The reference stalled 21 times and the candidate 20 times over 6,240
+eligible successors per build.
+
+The size of the gain depends on how the pairs are combined. Matching
+opposite launch orders by workload and pass gave a median wall change
+of −1.5%, compared with −6.4% across individual pairs. The corresponding
+changes for apply were −8.6% and −9.3%. Even the unchanged engine took
+3.8% less time at the individual-pair median. The allocation counts and
+apply timings are more convincing than a precise follower speedup.
+
+#### Cold sender recovery
+
+| Workload | Pairs | Other planning | Seal | Apply | Wall | Wall wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `flow-zipf` | 8 | +11.7% | +1.0% | −5.1% | +0.7% | 3 |
+| `flow-tail` | 8 | −4.5% | −12.2% | −27.9% | −10.7% | 7 |
+| `erc20-disjoint` | 8 | +12.1% | +3.8% | +0.1% | +6.1% | 3 |
+| `clob-8` | 8 | −4.0% | +7.1% | +1.8% | +0.7% | 4 |
+| `transfer-one` | 8 | −8.4% | −10.6% | +2.9% | +8.2% | 3 |
+| All | 40 | −2.9% | −3.6% | −5.1% | +0.3% | 20 |
+
+The candidate won exactly half the cold pairs. Median elapsed time
+rose 0.3%. Input stalls increased from five to nine over 1,560 eligible
+successors per build. Total elapsed time fell from 29.463 to 27.771
+seconds but varied widely between runs. Both builds had eight-book
+runs near 3.9 seconds in the first order and none over a second in the
+second order. No samples were excluded. We cannot establish an
+end-to-end improvement with cold sender recovery.
+
+### Checking and reproducing the comparison
+
+The reference was `c3dbe1f` and the candidate was `3e9a3f0`. Use the
+[same fixtures and setup](../axion-executor/README.md#reproducing-the-comparison)
+with Rust 1.101.0, eight workers per pool and mimalloc. Nine logical CPUs
+were available. Tests ran locally on signed inputs. Network, consensus
+and durable storage delays are outside the replay.
+
+For the stage harness use `FOLLOW_PLAN=1` on the candidate. This chooses
+the follower planner only in the paired lanes. The untimed sequential
+reference keeps the ordinary planner. Both use public apply so the harness
+can check every logical write, receipt and rejection in addition to the
+five hashes, gas and receipt count checked across revisions. This also
+charges the candidate for expanding the writes. Use the stage comparison
+only for the time from engine return to plan completion. For the actual
+end-to-end effect use the pipeline replay, which omits expansion.
+
+Run the following with the [stage helper](../axion-blockstm/README.md#reproduction),
+then swap binaries and reverse fixture order for a second pass.
+
+```sh
+export FOLLOW_PLAN=1
+run_pair staging 1 flow-zipf flow-tail erc20-disjoint clob-8 transfer-one
+```
+
+For separate correctness runs, also set `CHECK_OUTPUT=1`. Run the 26
+schedules and two shuffled orders in the [queue comparison](../axion-blockstm/README.md#replaying-short-and-skewed-queues)
+under arm 1 and repeat the three mixed flows on arm 51. For allocation
+counts, use the [diagnostic method](../axion-executor/README.md#reproducing-the-comparison)
+with `plan_for_follow` on the candidate.
+
+For follower timings use the [paired pipeline driver](../axion-pipeline/bench/README.md#time-inside-the-engine)
+and the five fixtures above. Use `AXION_FOLLOW_ENGINE_TIME=1`, `ROAD=500`
+and `ENGINE=1`. Run `PROFILES=100 PASSES=8` and `PROFILES=0 PASSES=4`,
+reversing both fixture and binary order for a second run of each.
+Repeat the full cached comparison once. Restore the build labels
+before pooling. Measure the median of
+`100 * (candidate / reference - 1)` across matched pairs. For an
+order-balanced estimate, pair the two launch orders by fixture and pass
+within each repeat. Take the geometric mean of the two ratios in each
+group, then the median over groups.
+
 ## Reproduce
 
 From the repository root use the signed fixtures described in the

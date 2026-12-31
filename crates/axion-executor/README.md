@@ -65,6 +65,10 @@ In a separate diagnostic run with normal overlap, it finished last on
 end-block hooks took about 10–20 microseconds per road at the median.
 The timings below use release builds without either diagnostic probe.
 
+The [next comparison](../axion-flat-state/README.md#compact-follower-staging)
+measures how much of that staging cost the follower can avoid by
+borrowing logical writes from pending rows.
+
 ## Paired timings on `b99fcad`
 
 Each stage pair compares the same road against `48a7912`. Post-engine time

@@ -209,6 +209,7 @@ fn signed_overlap() {
     let mode = number("ENGINE", 51);
     let passes = number("PASSES", 4);
     let step = env::var("AXION_FOLLOW_STEP").is_ok_and(|v| v == "1");
+    let emit_oracle = env::var("AXION_FOLLOW_ORACLE").is_ok_and(|v| v == "1");
     let time_engine = env::var("AXION_FOLLOW_ENGINE_TIME").is_ok_and(|v| v == "1");
     assert!(matches!(mode, 1 | 51) && passes > 0 && road > 0);
     let profiles = env::var("PROFILES").unwrap_or_else(|_| "inline,0,50,100".into());
@@ -224,6 +225,15 @@ fn signed_overlap() {
             .map(|(i, x)| block(i, x))
             .collect();
         let expected = reference(&text, &blocks);
+        // Compare both binaries' sequential results outside the timed replay.
+        if emit_oracle {
+            for (i, (tip, computed, gas)) in expected.iter().enumerate() {
+                println!(
+                    "oracle,{name},{i},{gas},{:?},{:?},{:?},{:?},{:?}",
+                    tip.app_hash, tip.legacy_hash, computed.state, computed.bud, computed.receipts
+                );
+            }
+        }
         let signed: Vec<_> = txs
             .into_iter()
             .map(|raw| Signed::decode(raw).unwrap())

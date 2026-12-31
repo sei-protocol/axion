@@ -10,16 +10,36 @@ from paired import compare, report
 
 
 class PairedTests(unittest.TestCase):
-    def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False):
+    def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False, oracle=False):
         env = dict(AXION_FOLLOW_BENCH="loads/orders,loads/zipf", ROAD="5",
                    AXION_SEAL_THREADS="8", PROFILES=profiles, PASSES=str(passes))
         if time_engine:
             env["AXION_FOLLOW_ENGINE_TIME"] = "1"
+        if oracle:
+            env["AXION_FOLLOW_ORACLE"] = "1"
         launches, order, waiting = [], {}, set()
 
         def replay(arm, stdin):
             yield "running 1 test\n"
             for name in ("orders", "zipf"):
+                if oracle and fault != "no oracles":
+                    for index in range(2):
+                        change = fault if (arm, name, index) == ("b", "zipf", 1) else None
+                        if change == "missing road":
+                            continue
+                        hashes = [[i] * 32 for i in range(5)]
+                        if change == "different receipt":
+                            hashes[-1][-1] += 1
+                        if change == "short hash":
+                            hashes[0].pop()
+                        if change == "invalid byte":
+                            hashes[2][0] = 256
+                        gas = 43 if change == "different gas" else 42
+                        raw = ",".join(map(str, hashes))
+                        line = f"test ... oracle,{name},{index},{gas},{raw}\n"
+                        yield line
+                        if change == "duplicate road":
+                            yield line
                 for rep in range(passes):
                     for profile in profiles.split(","):
                         key = f"{name},51,{rep},{profile}"
@@ -100,6 +120,16 @@ class PairedTests(unittest.TestCase):
 
     def test_warm_only(self):
         self.assertEqual(self.run_logs("100")["100", "misses"]["base"], "0")
+
+    def test_sequential_oracles_checked_once_per_road(self):
+        self.assertEqual(self.run_logs(oracle=True, time_engine=True),
+                         self.run_logs(time_engine=True))
+
+    def test_reject_incomplete_or_different_sequential_oracles(self):
+        for fault in ("no oracles", "missing road", "duplicate road", "different gas",
+                      "different receipt", "short hash", "invalid byte"):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "oracle|mismatch"):
+                self.run_logs(fault=fault, oracle=True)
 
     def test_reject_incomplete_or_changed_inputs(self):
         for fault in ("out of step", "missing", "changed", "incomplete"):

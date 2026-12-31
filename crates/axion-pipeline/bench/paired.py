@@ -5,6 +5,7 @@ PASSES=4 PROFILES=0,100 python3 paired.py BASE CANDIDATE NEW_LOG_DIR
 """
 import argparse
 import csv
+import json
 import os
 import subprocess
 import sys
@@ -91,6 +92,40 @@ def read_totals(path, profiles, expected, road, sizes, time_engine=None):
     return totals
 
 
+def read_oracles(path, expected):
+    """Require one sequential gas value and five 32-byte hashes per fixture road."""
+    seen = {}
+    with path.open() as stream:
+        for line in stream:
+            _, marker, payload = line.partition("oracle,")
+            if not marker:
+                continue
+            name, index, gas, raw = payload.split(",", 3)
+            key = name, int(index)
+            if key not in expected or key in seen:
+                raise ValueError(f"unexpected or duplicate oracle for {key} in {path}")
+            hashes = json.loads(f"[{raw}]")
+            if (not gas.isdecimal() or len(hashes) != 5
+                    or any(not isinstance(h, list) or len(h) != 32
+                           or any(type(b) is not int or not 0 <= b < 256 for b in h)
+                           for h in hashes)):
+                raise ValueError(f"invalid oracle for {key} in {path}")
+            seen[key] = int(gas), tuple(map(bytes, hashes))
+    missing = expected.difference(seen)
+    if missing:
+        raise ValueError(f"missing oracle for {min(missing)} in {path}")
+    return seen
+
+
+def check_oracles(directory, sizes, road):
+    expected = {(name, i) for name, n in sizes.items() for i in range((n + road - 1) // road)}
+    base = read_oracles(directory / "base.log", expected)
+    candidate = read_oracles(directory / "candidate.log", expected)
+    for key in base:
+        if base[key] != candidate[key]:
+            raise ValueError(f"sequential gas or hash mismatch for {key}")
+
+
 def compare(base, candidate, directory, env, overrides):
     fixtures = env.get("AXION_FOLLOW_BENCH", "").split(",")
     names = [p.rsplit("/", 1)[-1] for p in fixtures]
@@ -110,6 +145,8 @@ def compare(base, candidate, directory, env, overrides):
     time_engine = env.get("AXION_FOLLOW_ENGINE_TIME") == "1"
     a = read_totals(directory / "base.log", profiles, expected, road, sizes, time_engine)
     b = read_totals(directory / "candidate.log", profiles, expected, road, sizes, time_engine)
+    if env.get("AXION_FOLLOW_ORACLE") == "1":
+        check_oracles(directory, sizes, road)
     return {p: [(a[p][rep], b[p][rep]) for rep in range(passes)] for p in profiles}
 
 

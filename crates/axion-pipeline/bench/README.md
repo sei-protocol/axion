@@ -136,6 +136,17 @@ Use the signed fixture paths, pool sizes and road size above. Here
 `OLD` and `NEW` are the two pipeline test executables and the output
 directory must be new.
 
+### Comparing sequential results across builds
+
+Set `AXION_FOLLOW_ORACLE=1` for `paired.py` with two binaries built
+with this version of `overlap.rs`. Each binary prints its sequential
+reference once per fixture road before timing. The driver requires
+identical gas used and identical application, legacy, state, bud and
+receipt hashes across the binaries. It rejects missing, duplicate,
+malformed or unexpected references before reporting timings. This
+supplements the existing checks within each binary. Leave it unset
+when replaying old binaries without this output.
+
 ## Measurements on the research branch
 
 This offline run used nine available logical CPUs and eight threads each
@@ -832,3 +843,134 @@ inputs. All outcomes matched sequential execution and the two builds
 agreed on gas, counts and five hashes. The unit tests also cover wrapped
 probes, colliding suffixes, the overflow tree, malformed repeats and a
 parent read error on a bid below the fee floor.
+
+## Recovery contention and VM write buffers
+
+This experiment compared `1bd03f5` with `dce6a65` using eight workers
+per pool. The branch retains the original allocation strategy.
+In the candidate, a private contract queue or independent
+payment partition owns one write buffer for its lifetime. Each VM call
+clears it before any refusal can return. The worker drains the entries
+into its usual checks, retaining the capacity. A failed speculative
+queue still loses all its local writes. Ordinary speculative jobs that
+transfer ownership of the vector to versioned memory keep that ownership.
+
+A regression test deliberately leaves the first transaction's writes
+in the buffer, forces a gas-limit refusal, then executes a third sender.
+It checks both that no earlier writes survive and that the buffer retains
+its capacity.
+
+### Allocations and execution time
+
+The [buffer counts](worker-buffer-counts.csv) come from a separate
+instrumented pass. For each nonempty write set, record the capacity
+before and after `Block::writes`. A zero starting capacity means an
+initial allocation. Otherwise count a reuse and record whether capacity
+increased. Take counter differences around each road. The old code
+started at zero for every call, so its initial allocation count for the
+same work is the number of nonempty sets. These counts cover only the
+write vector. Each queue retains its peak capacity until it finishes.
+
+| Workload | Nonempty sets | Initial allocations | Reuses | Reuses requiring growth |
+|---|---:|---:|---:|---:|
+| Mixed ERC-20 | 117,788 | 5,913 | 111,875 | 0 |
+| Native transfers | 100,000 | 1,600 | 98,400 | 0 |
+| Both | 217,788 | 7,513 | 210,275 | 0 |
+
+The timings below exclude counters. Each pair uses the same signed
+road in both builds. A negative time change is faster.
+
+| Workload | Pairs | Median engine time change | Engine wins | Pooled engine time change | Median whole road time change | Pooled whole road time change |
+|---|---:|---:|---:|---:|---:|---:|
+| Mixed ERC-20 | 480 | −3.33% | 272 | +4.94% | −2.14% | +0.53% |
+| Native transfers | 400 | −3.84% | 218 | −2.48% | +0.86% | +0.18% |
+| Both | 880 | −3.73% | 490 | +2.62% | −0.72% | +0.39% |
+
+Median engine time fell in both launch orders, by 4.9% and 2.7%.
+The pooled result is sensitive to one road. In the reverse run on
+`multi-8`, road 21 took 12.209 ms in the old engine and 75.980 ms
+in the new one. Omitting that pair changes pooled engine time across
+the two workloads from +2.62% to −1.33%. The table includes every pair.
+
+### Concurrent follower
+
+The [follower timings](erc20-workers.csv) pair 20,000 distinct signed
+ERC-20 inputs per replay. The first two sets each use both sender
+cache profiles. Across them, each build processed 1.92 million inputs.
+Throughput ratios use old wall time divided by new wall time. The pooled
+ratio uses the sums of both times across the same pairs.
+
+| Sender cache | Old seconds | New seconds | Median throughput change | Pooled change | Wins |
+|---|---:|---:|---:|---:|---:|
+| Empty | 19.292 | 21.285 | −0.67% | −9.36% | 23/48 |
+| Full | 8.877 | 8.584 | +0.28% | +3.41% | 26/48 |
+| Both | 28.169 | 29.869 | +0.08% | −5.69% | 49/96 |
+
+Cold median throughput changed by −2.25% and +0.44% in the two sets.
+Pooled cold throughput fell in both, by 8.86% and 10.12%. The largest
+gap was on `multi-held`, where one replay took 300 ms on the baseline
+and 884 ms with reuse. Both runs count in full.
+
+A third set with only the empty cache and four passes per direction
+gave 21 wins in 48 pairs. Median throughput fell 2.24% and pooled
+throughput fell 3.20%. Across all 96 cold pairs throughput fell 1.65%
+at the median and 6.95% pooled. The shared host had nine logical CPUs
+and variable load. The timings do not establish the cause of the loss.
+With the pooled loss repeated in all three sets, `04610c4` restored
+the original code. The buffer experiment remains available at
+`dce6a65`.
+
+### Recovery scheduling experiments
+
+Seven recovery workers versus eight gave −0.2% median throughput with
+an empty sender cache and +2.3% with a full cache in a fresh 16 pairs
+per profile. Pooled throughput fell 2.2% and 3.4% respectively.
+
+In separate experiments, limiting decode parallelism with one queued
+road raised cold input stalls from 1 to 165 out of 312 opportunities.
+Waiting for two queued roads still raised stalls from 1 to 10. A more
+selective rule required four waiting roads and a previous blocked send
+that took longer than the preceding decode. Only then did it set the
+minimum Rayon job length to 250 inputs on a road of 500.
+
+On `blend-erc20` and `multi-8` that rule gained 10.6% and 10.5% at the
+median in eight pairs per cache profile. Reversing the profile order
+and adding `multi-held` and `skew-8` gave −0.9% and −2.9% across 16
+pairs per profile. The branch retains the existing pool sizes and
+scheduling. The scheduling prototypes ran in the benchmark harness only.
+
+### Reproduction
+
+Use the [mixed signed fixtures](../../axion-blockstm/README.md#replaying-mixed-recipients)
+and the existing paired scripts. Run the six mixed ERC-20 fixtures
+in this order, `blend-erc20`, `multi-held`, `multi-2`, `multi-8`,
+`multi-16` and `skew-8`. Append `transfer`, `transfer-one`,
+`transfer-hub`, `transfer-fan` and `transfer-hub-wide`. Use
+`FOLLOW_PLAN=1`, arm 1, 20,000 inputs per fixture, 500 per road, eight
+workers and one pass. Reverse both fixture and binary order for the
+second run. Leave repeat and cache overrides unset.
+
+For the additional outcome check, run those eleven fixtures once with
+`CHECK_OUTPUT=1` and append `erc20-disjoint`, `erc20-shared`,
+`erc20-transfer`, `partial-disjoint`, `clob-shared` and `flow-zipf`.
+The two builds matched sequential execution and agreed on gas, counts
+and five hashes across 340,000 inputs.
+
+For the follower, use the test allocator from the
+[sealing comparison](#reproduce-the-comparison) in both disposable
+checkouts. Copy this revision's `overlap.rs` to both. The measured
+builds used `pq` with the benchmark enabled for engine 1 alone. Remove
+the test's `exact-repair` feature guard, import of `BlockStm` and
+`ExactRepair` and mode 51 selection in both builds. For the local
+sender cache use `chain.senders.keep(tx.tx().hash, tx.tx().sender, 1)`
+and `METRICS.senders_taken` in place of `keep_forwarded` and
+`forwarded_senders_taken` in the replay. Set `AXION_FOLLOW_ORACLE=1`.
+The paired logs agreed on every recorded reference.
+
+Use the six mixed ERC-20 fixtures with `AXION_FOLLOW_BULK=1`,
+`AXION_FOLLOW_ENGINE_TIME=1`, `ENGINE=1`, `ROAD=500`,
+`PASSES=2` and `PROFILES=0,100`. Reverse
+both binary and fixture order for the second run. Repeat both runs
+with `PROFILES=100,0`. Pair individual replays by fixture, direction,
+pass and cache coverage within each set. For the third set, use
+`PROFILES=0` and `PASSES=4` in both directions.

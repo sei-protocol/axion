@@ -46,7 +46,11 @@ HASHES = {
     "mix-erc20/genesis.txt": "d3933f404a23c7a6641226b4ce99f3167246e27d74e0ffdae39df13f5575ac42",
     "mix-erc20/txs.bin": "7f7e337b9f92d0cfc4975fb11b0218e99bfacfc57b9dc49e6b669a8f88ca2871",
     "transfer/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
-    "transfer/txs.bin": "d7bc085fd6d702ada34d9544636b101e106cdb9ff41e03335d0cdbfadf1aae9e"
+    "transfer/txs.bin": "d7bc085fd6d702ada34d9544636b101e106cdb9ff41e03335d0cdbfadf1aae9e",
+    "transfer-one/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
+    "transfer-one/txs.bin": "a36867db2ea09f224966d8a38a6394be48940ca604aecb17a10d7f17c1ab1f15",
+    "transfer-tight/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
+    "transfer-tight/txs.bin": "94116d250c74bf92004d70d7855fdec18f57124dd5bc770d09cf0a937a459704"
 }
 COUNT = 20_000
 ROAD = 500
@@ -71,9 +75,9 @@ def build(tmp: Path, name: str):
     return binary
 
 
-def generate(binary: Path, output: Path, kind: str, fixture: str):
+def generate(binary: Path, output: Path, kind: str, fixture: str, gas: int = 0):
     subprocess.run([binary, "-kind", kind, "-senders", str(COUNT),
-                    "-out", output / fixture], check=True)
+                    "-gas", str(gas), "-out", output / fixture], check=True)
 
 
 def signed(path: Path):
@@ -115,10 +119,14 @@ def workloads(src: Path, tmp: Path):
     # Line addresses are specific to the verified command blob.
     main = tmp / "cmd/offline-inputs/main.go"
     lines = main.read_text().splitlines(keepends=True)
-    # Transfer one unit, funding each sender with one unit in genesis.
+    # The upstream native transfer moves zero wei. Use the same senders and
+    # recipients for one wei with the default 200,000 and exact 21,000 gas limits.
     lines[79] = lines[79].partition(":")[0] + ": big.NewInt(1),\n"
     main.write_text("".join(lines))
     one = build(tmp, "one")
+    generate(one, output, "transfer", "transfer-one")
+    generate(one, output, "transfer", "transfer-tight", gas=21_000)
+    # The ERC-20 generator also funds each sender with one token unit.
     generate(one, output, "erc20-transfer", "erc20-disjoint")
 
     # Fix transfer recipient to the first recipient. Change the order-book

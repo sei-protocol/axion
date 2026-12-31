@@ -60,7 +60,31 @@ impl RoundProof {
         }
     }
 
-    pub(super) fn decode(raw: &[u8], at: &mut usize) -> Result<Self, BundleError> {
+    pub(super) fn message(&self, bundle: &Bundle) -> [u8; 32] {
+        let leaf = bundle_signing_digest(&bundle.tx_id, bundle.lane, &bundle.symbols);
+        ProofRef {
+            count: self.count,
+            index: self.index,
+            siblings: &self.siblings,
+        }
+        .message(&bundle.tx_id, leaf)
+    }
+
+    pub(super) fn overhead(&self) -> usize {
+        4 + 32 * self.siblings.len() - 64
+    }
+}
+
+/// A finalized lane can fold its proof directly from the wire. Only a
+/// caller requesting an owned Bundle needs a copy of the siblings.
+pub(super) struct ProofRef<'a> {
+    count: u16,
+    index: u16,
+    siblings: &'a [[u8; 32]],
+}
+
+impl<'a> ProofRef<'a> {
+    pub(super) fn decode(raw: &'a [u8], at: &mut usize) -> Result<Self, BundleError> {
         let fields = raw.get(*at..*at + 4).ok_or(BundleError::Truncated)?;
         let count = u16::from_be_bytes([fields[0], fields[1]]);
         let index = u16::from_be_bytes([fields[2], fields[3]]);
@@ -71,7 +95,7 @@ impl RoundProof {
         let end = *at + 32 * depth(count);
         let path = raw.get(*at..end).ok_or(BundleError::Truncated)?;
         *at = end;
-        let siblings = path.as_chunks::<32>().0.to_vec();
+        let siblings = path.as_chunks::<32>().0;
         Ok(Self {
             count,
             index,
@@ -79,10 +103,17 @@ impl RoundProof {
         })
     }
 
-    pub(super) fn message(&self, bundle: &Bundle) -> [u8; 32] {
-        let mut hash = bundle_signing_digest(&bundle.tx_id, bundle.lane, &bundle.symbols);
+    pub(super) fn into_owned(self) -> RoundProof {
+        RoundProof {
+            count: self.count,
+            index: self.index,
+            siblings: self.siblings.to_vec(),
+        }
+    }
+
+    pub(super) fn message(&self, tx_id: &[u8; 32], mut hash: [u8; 32]) -> [u8; 32] {
         let mut index = self.index;
-        for sibling in &self.siblings {
+        for sibling in self.siblings {
             hash = if index & 1 == 0 {
                 node(&hash, sibling)
             } else {
@@ -90,11 +121,7 @@ impl RoundProof {
             };
             index >>= 1;
         }
-        message(&bundle.tx_id, self.count, &hash)
-    }
-
-    pub(super) fn overhead(&self) -> usize {
-        4 + 32 * self.siblings.len() - 64
+        message(tx_id, self.count, &hash)
     }
 }
 

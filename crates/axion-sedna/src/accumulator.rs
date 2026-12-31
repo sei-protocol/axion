@@ -20,7 +20,7 @@ pub use checkpoint::Change;
 
 use rayon::prelude::*;
 
-use crate::bundle::{self, Bundle, LaneKey, PreHeader, SIGMA_LEN};
+use crate::bundle::{self, LaneKey, PreHeader, SIGMA_LEN};
 use crate::codec::{self, CodecError};
 
 /// V9 per-road reconstruction budget in weighted work units. Admission
@@ -148,7 +148,7 @@ type Ready = (u64, u32, u32);
 struct Finishing {
     ready: Ready,
     lane: LaneKey,
-    rows: Vec<(u32, Vec<u8>)>,
+    rows: bundle::CandidateRows,
 }
 
 struct Entry {
@@ -345,12 +345,7 @@ impl PreparedRoad {
         // Reject malformed IDs and lane metadata before either signature check.
         let candidates: Vec<_> = distinct
             .par_iter()
-            .map(|&&(lane, raw)| {
-                let b = Bundle::decode(raw).ok()?;
-                b.check_accounting(Some(lane), height).ok()?;
-                b.check_id().ok()?;
-                Some(bundle::Candidate::new(b))
-            })
+            .map(|&&(lane, raw)| bundle::Candidate::decode(raw, lane, height).ok())
             .collect();
 
         Self {
@@ -843,7 +838,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::bundle::{build_bundles, SendParams};
+    use crate::bundle::{build_bundles, Bundle, SendParams};
     use crate::codec::Variant;
 
     #[test]

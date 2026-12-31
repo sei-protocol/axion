@@ -132,6 +132,31 @@ pub struct PreHeader {
 }
 
 impl PreHeader {
+    fn check_location(
+        &self,
+        actual: LaneKey,
+        expected_lane: Option<LaneKey>,
+        current_height: u64,
+    ) -> Result<(), BundleError> {
+        if let Some(lane) = expected_lane {
+            if actual != lane {
+                return Err(BundleError::WrongLane {
+                    expected: lane,
+                    actual,
+                });
+            }
+        }
+        if self.expiry < current_height
+            || self.expiry > current_height.saturating_add(MAX_EXPIRY_WINDOW)
+        {
+            return Err(BundleError::Expired {
+                expiry: self.expiry,
+                height: current_height,
+            });
+        }
+        Ok(())
+    }
+
     /// Proportional lane gas reservation for a bundle carrying `symbols`
     /// coded rows: `ceil(gas_limit * min(symbols, K) / K)`.
     ///
@@ -350,16 +375,20 @@ pub fn compute_tx_id(pre: &PreHeader, commitment: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn bundle_hasher(tx_id: &[u8; 32], lane: LaneKey) -> Sha256 {
+    Sha256::new()
+        .chain_update(b"sedna/v1/bundle")
+        .chain_update(tx_id)
+        .chain_update(lane)
+}
+
 /// Digest signed by `Σ_i = Sig(txID || i || ⟨j, y_j⟩)` (§4).
 pub fn bundle_signing_digest(
     tx_id: &[u8; 32],
     lane: LaneKey,
     symbols: &[(u32, Vec<u8>)],
 ) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"sedna/v1/bundle");
-    h.update(tx_id);
-    h.update(lane);
+    let mut h = bundle_hasher(tx_id, lane);
     for (j, y) in symbols {
         h.update(j.to_be_bytes());
         h.update(y);
@@ -374,6 +403,13 @@ pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
 type LaneReceipt = ([u8; 32], [u8; 64]);
 
 impl PubHeader {
+    fn check_id(&self, tx_id: &[u8; 32]) -> Result<(), BundleError> {
+        if compute_tx_id(&self.pre, &self.commitment) != *tx_id {
+            return Err(BundleError::TxIdMismatch);
+        }
+        Ok(())
+    }
+
     fn verify_signature(&self, message: &[u8; 32]) -> Result<VerifyingKey, BundleError> {
         let vk = VerifyingKey::from_bytes(&self.pre.sender)
             .map_err(|_| BundleError::InvalidSenderKey)?;
@@ -466,13 +502,119 @@ impl IngressCache {
     }
 }
 
+enum WireAuth<'a> {
+    Signature([u8; 64]),
+    Round(round::ProofRef<'a>),
+}
+
+/// Shared wire validation for owned RPC bundles and finalized candidates.
+struct WireBundle<'a> {
+    tx_id: [u8; 32],
+    lane: LaneKey,
+    header: PubHeader,
+    auth: WireAuth<'a>,
+    rows: &'a [u8],
+}
+
+impl<'a> WireBundle<'a> {
+    fn parse(raw: &'a [u8]) -> Result<Self, BundleError> {
+        if raw.first() != Some(&BUNDLE_TYPE_BYTE) {
+            return Err(BundleError::NotSednaBundle);
+        }
+        if raw.len() > MAX_BUNDLE_LEN {
+            return Err(BundleError::OversizedBundle);
+        }
+        if raw.len() < BUNDLE_HEADER_OVERHEAD {
+            return Err(BundleError::Truncated);
+        }
+        let mut at = 1;
+        let tx_id: [u8; 32] = raw[at..at + 32].try_into().unwrap();
+        at += 32;
+        let lane: LaneKey = raw[at..at + LANE_KEY_LEN].try_into().unwrap();
+        at += LANE_KEY_LEN;
+        let mut pre: [u8; PRE_HEADER_LEN] = raw[at..at + PRE_HEADER_LEN].try_into().unwrap();
+        let is_round = pre[0] & round::ROUND_FLAG != 0;
+        pre[0] &= !round::ROUND_FLAG;
+        let pre = PreHeader::decode(&pre)?;
+        at += PRE_HEADER_LEN;
+        let commitment: [u8; 32] = raw[at..at + 32].try_into().unwrap();
+        at += 32;
+        let header_sig: [u8; 64] = raw[at..at + 64].try_into().unwrap();
+        at += 64;
+        let auth = if is_round {
+            WireAuth::Round(round::ProofRef::decode(raw, &mut at)?)
+        } else {
+            let sig = raw[at..at + 64].try_into().unwrap();
+            at += 64;
+            WireAuth::Signature(sig)
+        };
+        if raw.len() < at + 2 {
+            return Err(BundleError::Truncated);
+        }
+        let count = usize::from(u16::from_be_bytes(raw[at..at + 2].try_into().unwrap()));
+        at += 2;
+        if count == 0 {
+            return Err(BundleError::EmptySymbols);
+        }
+        if count > MAX_SYMBOLS_PER_BUNDLE {
+            return Err(BundleError::TooManySymbols(count));
+        }
+        let sym_len = usize::from(pre.symbol_len);
+        let expected_end = at + count * (SYMBOL_META_OVERHEAD + sym_len);
+        if raw.len() < expected_end {
+            return Err(BundleError::Truncated);
+        }
+        if raw.len() > expected_end {
+            return Err(BundleError::TrailingBytes);
+        }
+        // The signed limit is shared across bundles. Check this bundle's
+        // reservation as soon as its row count and wire length are known.
+        check_reservation(pre.bundle_gas_reservation(count), raw.len())?;
+        let rows = &raw[at..];
+        let mut prev_j = 0u32;
+        for row in rows.chunks_exact(SYMBOL_META_OVERHEAD + sym_len) {
+            let j = u32::from_be_bytes(row[..4].try_into().unwrap());
+            if j == 0 || j <= prev_j {
+                return Err(BundleError::UnsortedOrDuplicateIndex(j));
+            }
+            if pre.variant == Variant::Mds && j > codec::MDS_SYMBOLS as u32 {
+                return Err(BundleError::Codec(CodecError::InvalidSymbolIndex(j)));
+            }
+            prev_j = j;
+        }
+        Ok(Self {
+            tx_id,
+            lane,
+            header: PubHeader {
+                pre,
+                commitment,
+                header_sig,
+            },
+            auth,
+            rows,
+        })
+    }
+
+    fn symbols(&self) -> impl ExactSizeIterator<Item = (u32, Vec<u8>)> + 'a {
+        let stride = SYMBOL_META_OVERHEAD + usize::from(self.header.pre.symbol_len);
+        self.rows.chunks_exact(stride).map(|row| {
+            (
+                u32::from_be_bytes(row[..4].try_into().unwrap()),
+                row[4..].to_vec(),
+            )
+        })
+    }
+}
+
+pub(crate) type CandidateRows = smallvec::SmallVec<[(u32, Vec<u8>); 1]>;
+
 /// Prepared in parallel before indexing shared signatures. Derive the
 /// message from the received rows, never from a sender-supplied root.
 pub(crate) struct Candidate {
     pub(crate) tx_id: [u8; 32],
     pub(crate) lane: LaneKey,
     pub(crate) header: PubHeader,
-    pub(crate) symbols: Vec<(u32, Vec<u8>)>,
+    pub(crate) symbols: CandidateRows,
     lane_check: Option<LaneReceipt>,
     message: [u8; 32],
 }
@@ -480,6 +622,32 @@ pub(crate) struct Candidate {
 type HeaderInputs<'a> = (&'a [u8; 32], &'a [u8; 32], &'a [u8; 64]);
 
 impl Candidate {
+    pub(crate) fn decode(raw: &[u8], lane: LaneKey, height: u64) -> Result<Self, BundleError> {
+        let wire = WireBundle::parse(raw)?;
+        wire.header
+            .pre
+            .check_location(wire.lane, Some(lane), height)?;
+        wire.header.check_id(&wire.tx_id)?;
+        // The entire suffix after the count is exactly the signed sequence
+        // of big-endian indices and row bytes. Fold every lane independently.
+        let mut hash = bundle_hasher(&wire.tx_id, wire.lane);
+        hash.update(wire.rows);
+        let leaf = hash.finalize().into();
+        let (message, lane_check) = match &wire.auth {
+            WireAuth::Signature(sig) => (wire.tx_id, Some((leaf, *sig))),
+            WireAuth::Round(path) => (path.message(&wire.tx_id, leaf), None),
+        };
+        Ok(Self {
+            tx_id: wire.tx_id,
+            lane: wire.lane,
+            symbols: wire.symbols().collect(),
+            header: wire.header,
+            message,
+            lane_check,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(bundle: Bundle) -> Self {
         Self {
             // Bind every path to its own rows before discarding the proof
@@ -489,7 +657,7 @@ impl Candidate {
             tx_id: bundle.tx_id,
             lane: bundle.lane,
             header: bundle.header,
-            symbols: bundle.symbols,
+            symbols: CandidateRows::from_vec(bundle.symbols),
         }
     }
 
@@ -507,29 +675,66 @@ pub(crate) struct RoadChecks {
     pub(crate) reused_checks: usize,
 }
 
+struct HeaderCheck<'a> {
+    first: &'a Candidate,
+    key: Option<VerifyingKey>,
+    // Lanes sharing the entire round receipt, including the transaction ID.
+    round_lanes: usize,
+}
+
 /// Assign each distinct strict check a slot once. A candidate already
 /// binds its ID and, for round proofs, folds its own leaf and path.
 pub(crate) struct RoadSignatures<'a> {
-    headers: Vec<(&'a Candidate, Option<VerifyingKey>)>,
+    headers: Vec<HeaderCheck<'a>>,
     lanes: Vec<Option<(&'a Candidate, usize)>>,
+    // Direct signatures require their own exact admission receipts.
+    individual: Vec<usize>,
 }
 
 impl<'a> RoadSignatures<'a> {
     pub(crate) fn new(candidates: &'a [Option<Candidate>]) -> Self {
         let mut index = HashMap::new();
-        let mut headers = Vec::new();
+        let mut variants = HashMap::new();
+        let mut headers: Vec<HeaderCheck<'a>> = Vec::new();
+        let mut individual = Vec::new();
         let lanes = candidates
             .iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(i, item)| {
                 let candidate = item.as_ref()?;
-                let slot = *index.entry(candidate.header_inputs()).or_insert_with(|| {
-                    headers.push((candidate, None));
-                    headers.len() - 1
-                });
+                // Hash only the message in the common case. Compare all
+                // strict verification inputs before sharing a result. Index
+                // conflicting signers or signatures by their full tuple.
+                let next = headers.len();
+                let mut slot = *index.entry(&candidate.message).or_insert(next);
+                if slot != next && headers[slot].first.header_inputs() != candidate.header_inputs()
+                {
+                    slot = *variants.entry(candidate.header_inputs()).or_insert(next);
+                }
+                if slot == next {
+                    headers.push(HeaderCheck {
+                        first: candidate,
+                        key: None,
+                        round_lanes: 0,
+                    });
+                }
+                let check = &mut headers[slot];
+                if candidate.lane_check.is_none()
+                    && check.first.lane_check.is_none()
+                    && candidate.tx_id == check.first.tx_id
+                {
+                    check.round_lanes += 1;
+                } else {
+                    individual.push(i);
+                }
                 Some((candidate, slot))
             })
             .collect();
-        Self { headers, lanes }
+        Self {
+            headers,
+            lanes,
+            individual,
+        }
     }
 
     pub(crate) fn verify(mut self, cache: Option<&IngressCache>) -> RoadChecks {
@@ -538,37 +743,34 @@ impl<'a> RoadSignatures<'a> {
         let mut verified = vec![false; self.lanes.len()];
         let mut reused_checks = 0;
         if let Some(cache) = cache {
-            // Each V8 lane has already folded its own leaf and path. The
-            // slot identifies the signer, derived message and signature.
-            // Probe the admission cache once per round, including misses.
-            for (first, key) in &mut self.headers {
-                if first.lane_check.is_none() {
-                    *key = cache.lookup(first);
+            // One lookup per distinct round, including misses. A hit can
+            // account for all matching lanes without a second serial scan.
+            for check in &mut self.headers {
+                if check.round_lanes > 0 {
+                    check.key = cache.lookup(check.first);
+                    if check.key.is_some() {
+                        reused_checks += check.round_lanes;
+                    }
                 }
             }
-            for (ok, lane) in verified.iter_mut().zip(&self.lanes) {
-                let Some((candidate, slot)) = lane else {
-                    continue;
-                };
-                let (first, key) = &mut self.headers[*slot];
-                if candidate.lane_check.is_none()
-                    && first.lane_check.is_none()
-                    && candidate.tx_id == first.tx_id
-                {
-                    *ok = key.is_some();
-                } else if let Some(hit) = cache.lookup(candidate) {
-                    // Direct signatures still require an exact lane receipt.
-                    *key = Some(hit);
-                    *ok = true;
+            for i in self.individual {
+                let (candidate, slot) = self.lanes[i].expect("indexed candidate");
+                if let Some(hit) = cache.lookup(candidate) {
+                    self.headers[slot].key = Some(hit);
+                    verified[i] = true;
+                    reused_checks += 1;
                 }
-                reused_checks += usize::from(*ok);
             }
         }
         // Parallelize over independent signatures, so lanes of the same
         // round never block worker threads on a shared verification.
-        self.headers.par_iter_mut().for_each(|(first, key)| {
-            if key.is_none() {
-                *key = first.header.verify_signature(&first.message).ok();
+        self.headers.par_iter_mut().for_each(|check| {
+            if check.key.is_none() {
+                check.key = check
+                    .first
+                    .header
+                    .verify_signature(&check.first.message)
+                    .ok();
             }
         });
         verified
@@ -579,7 +781,7 @@ impl<'a> RoadSignatures<'a> {
                     // A shared header alone cannot authenticate a direct lane.
                     if !*ok {
                         *ok = self.headers[*slot]
-                            .1
+                            .key
                             .as_ref()
                             .is_some_and(|key| verify_lane(key, candidate.lane_check).is_ok());
                     }
@@ -630,83 +832,16 @@ impl Bundle {
 
     /// Parses a wire-encoded bundle without verifying cryptographic signatures.
     pub fn decode(raw: &[u8]) -> Result<Self, BundleError> {
-        if raw.first() != Some(&BUNDLE_TYPE_BYTE) {
-            return Err(BundleError::NotSednaBundle);
-        }
-        if raw.len() > MAX_BUNDLE_LEN {
-            return Err(BundleError::OversizedBundle);
-        }
-        if raw.len() < BUNDLE_HEADER_OVERHEAD {
-            return Err(BundleError::Truncated);
-        }
-        let mut at = 1;
-        let tx_id: [u8; 32] = raw[at..at + 32].try_into().unwrap();
-        at += 32;
-        let lane: LaneKey = raw[at..at + LANE_KEY_LEN].try_into().unwrap();
-        at += LANE_KEY_LEN;
-        let mut pre: [u8; PRE_HEADER_LEN] = raw[at..at + PRE_HEADER_LEN].try_into().unwrap();
-        let is_round = pre[0] & round::ROUND_FLAG != 0;
-        pre[0] &= !round::ROUND_FLAG;
-        let pre = PreHeader::decode(&pre)?;
-        at += PRE_HEADER_LEN;
-        let commitment: [u8; 32] = raw[at..at + 32].try_into().unwrap();
-        at += 32;
-        let header_sig: [u8; 64] = raw[at..at + 64].try_into().unwrap();
-        at += 64;
-        let auth = if is_round {
-            BundleAuth::Round(RoundProof::decode(raw, &mut at)?)
-        } else {
-            let sig = raw[at..at + 64].try_into().unwrap();
-            at += 64;
-            BundleAuth::Signature(sig)
-        };
-        if raw.len() < at + 2 {
-            return Err(BundleError::Truncated);
-        }
-        let count = usize::from(u16::from_be_bytes(raw[at..at + 2].try_into().unwrap()));
-        at += 2;
-        if count == 0 {
-            return Err(BundleError::EmptySymbols);
-        }
-        if count > MAX_SYMBOLS_PER_BUNDLE {
-            return Err(BundleError::TooManySymbols(count));
-        }
-        let sym_len = usize::from(pre.symbol_len);
-        let expected_end = at + count * (SYMBOL_META_OVERHEAD + sym_len);
-        if raw.len() < expected_end {
-            return Err(BundleError::Truncated);
-        }
-        if raw.len() > expected_end {
-            return Err(BundleError::TrailingBytes);
-        }
-        // The signed limit is shared across bundles. Check this bundle's
-        // reservation as soon as its row count and wire length are known.
-        check_reservation(pre.bundle_gas_reservation(count), raw.len())?;
-        let mut symbols = Vec::with_capacity(count);
-        let mut prev_j = 0u32;
-        for _ in 0..count {
-            let j = u32::from_be_bytes(raw[at..at + 4].try_into().unwrap());
-            at += 4;
-            if j == 0 || j <= prev_j {
-                return Err(BundleError::UnsortedOrDuplicateIndex(j));
-            }
-            if pre.variant == Variant::Mds && j > codec::MDS_SYMBOLS as u32 {
-                return Err(BundleError::Codec(CodecError::InvalidSymbolIndex(j)));
-            }
-            prev_j = j;
-            symbols.push((j, raw[at..at + sym_len].to_vec()));
-            at += sym_len;
-        }
+        let wire = WireBundle::parse(raw)?;
         Ok(Self {
-            tx_id,
-            lane,
-            header: PubHeader {
-                pre,
-                commitment,
-                header_sig,
+            tx_id: wire.tx_id,
+            lane: wire.lane,
+            symbols: wire.symbols().collect(),
+            header: wire.header,
+            auth: match wire.auth {
+                WireAuth::Signature(sig) => BundleAuth::Signature(sig),
+                WireAuth::Round(proof) => BundleAuth::Round(proof.into_owned()),
             },
-            auth,
-            symbols,
         })
     }
 
@@ -717,11 +852,7 @@ impl Bundle {
     }
 
     pub fn check_id(&self) -> Result<(), BundleError> {
-        let expected_id = compute_tx_id(&self.header.pre, &self.header.commitment);
-        if expected_id != self.tx_id {
-            return Err(BundleError::TxIdMismatch);
-        }
-        Ok(())
+        self.header.check_id(&self.tx_id)
     }
 
     pub fn verify_signatures(&self) -> Result<(), BundleError> {
@@ -775,22 +906,9 @@ impl Bundle {
         expected_lane: Option<LaneKey>,
         current_height: u64,
     ) -> Result<(), BundleError> {
-        if let Some(lane) = expected_lane {
-            if self.lane != lane {
-                return Err(BundleError::WrongLane {
-                    expected: lane,
-                    actual: self.lane,
-                });
-            }
-        }
-        if self.header.pre.expiry < current_height
-            || self.header.pre.expiry > current_height.saturating_add(MAX_EXPIRY_WINDOW)
-        {
-            return Err(BundleError::Expired {
-                expiry: self.header.pre.expiry,
-                height: current_height,
-            });
-        }
+        self.header
+            .pre
+            .check_location(self.lane, expected_lane, current_height)?;
         check_reservation(self.gas_reservation(), self.encoded_len())
     }
 }
@@ -1052,6 +1170,94 @@ mod tests {
     }
 
     #[test]
+    fn candidate_matches_owned_checks_for_direct_and_round_wires() {
+        let sk = SigningKey::from_bytes(&[11; 32]);
+        let lanes = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+        for rows in [1, 3] {
+            let params = SendParams {
+                lanes: &lanes,
+                symbols_per_lane: rows,
+                ..single_symbol()
+            };
+            for builder in [build_bundles_from, build_round_bundles_from] {
+                let (_, bundles) = builder(&sk, &params, &[2; 16], 255).unwrap();
+                let wire = bundles[4].encode();
+                let compare = |raw: &[u8], lane, height| {
+                    let owned = Bundle::decode(raw).and_then(|b| {
+                        b.check_accounting(Some(lane), height)?;
+                        b.check_id()?;
+                        Ok(Candidate::new(b))
+                    });
+                    match (owned, Candidate::decode(raw, lane, height)) {
+                        (Ok(a), Ok(b)) => {
+                            assert_eq!(a.header, b.header);
+                            assert_eq!(a.symbols, b.symbols);
+                            assert_eq!(a.message, b.message);
+                            assert_eq!(a.lane_check, b.lane_check);
+                            assert_eq!(b.symbols.spilled(), rows > 1);
+                        }
+                        (Err(a), Err(b)) => assert_eq!(a, b),
+                        _ => panic!("candidate and owned bundle disagree"),
+                    }
+                };
+                assert_eq!(Bundle::decode(&wire).unwrap(), bundles[4]);
+                compare(&wire, lanes[4], params.expiry);
+                compare(&wire, lanes[0], 1);
+                compare(&wire, lanes[4], params.expiry + 1);
+                for end in 0..wire.len() {
+                    compare(&wire[..end], lanes[4], 1);
+                }
+                let mut changed = wire.clone();
+                for byte in 0..wire.len() {
+                    changed[byte] ^= 1;
+                    compare(&changed, lanes[4], 1);
+                    changed[byte] ^= 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_cache_reuse_counts_only_exact_checks_in_a_mixed_road() {
+        let sk = SigningKey::from_bytes(&[13; 32]);
+        let params = SendParams {
+            lanes: &[[1; 32], [2; 32], [3; 32], [4; 32]],
+            ..single_symbol()
+        };
+        let (_, round) = build_round_bundles_from(&sk, &params, &[1], 1).unwrap();
+        let (_, direct) = build_bundles_from(&sk, &params, &[1], 5).unwrap();
+        let cache = IngressCache::default();
+        cache.remember(round[0].verify_for_admission().unwrap());
+        cache.remember(direct[1].verify_for_admission().unwrap());
+        let mut bad = round[0].clone();
+        bad.header.header_sig[0] ^= 1;
+        let mut other = round[1].clone();
+        other.header.header_sig[0] ^= 1;
+        let mut damaged = round[2].clone();
+        damaged.symbols[0].1[1] ^= 1;
+        for reversed in [false, true] {
+            let mut input = [
+                &round[0], &direct[0], &round[3], &other, &damaged, &direct[1], &bad,
+            ];
+            if reversed {
+                input.reverse();
+            }
+            let candidates: Vec<_> = input
+                .iter()
+                .map(|b| Some(Candidate::decode(&b.encode(), b.lane, 1).unwrap()))
+                .collect();
+            let checks = RoadSignatures::new(&candidates);
+            assert_eq!(checks.headers.len(), 4);
+            let warm = checks.verify(Some(&cache));
+            let cold = RoadSignatures::new(&candidates).verify(None);
+            assert_eq!(warm.reused_checks, 3);
+            assert_eq!(cold.reused_checks, 0);
+            assert_eq!(warm.verified, cold.verified);
+            assert_eq!(warm.verified, input.map(|b| b.verify_crypto().is_ok()));
+        }
+    }
+
+    #[test]
     fn round_encoding_shares_only_the_exact_authenticated_message() {
         let sk = SigningKey::from_bytes(&[7; 32]);
         for n in [3, 4, 5, 32, 33, 255, 256, 257] {
@@ -1067,7 +1273,7 @@ mod tests {
                     let wire = b.encode();
                     assert_eq!(wire.len(), 376 + round_proof_overhead(n).unwrap());
                     assert_eq!(Bundle::decode(&wire).unwrap(), b);
-                    Some(Candidate::new(b))
+                    Some(Candidate::decode(&wire, b.lane, 1).unwrap())
                 })
                 .collect();
             let checks = RoadSignatures::new(&candidates);

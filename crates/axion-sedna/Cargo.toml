@@ -9,6 +9,7 @@ description = "Sedna verifiable coded transaction dissemination for Autobahn lan
 ed25519-dalek.workspace = true
 rayon.workspace = true
 sha2.workspace = true
+smallvec.workspace = true
 
 [lints]
 workspace = true

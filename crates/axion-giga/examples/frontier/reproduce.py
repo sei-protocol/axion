@@ -50,7 +50,13 @@ HASHES = {
     "transfer-one/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
     "transfer-one/txs.bin": "a36867db2ea09f224966d8a38a6394be48940ca604aecb17a10d7f17c1ab1f15",
     "transfer-tight/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
-    "transfer-tight/txs.bin": "94116d250c74bf92004d70d7855fdec18f57124dd5bc770d09cf0a937a459704"
+    "transfer-tight/txs.bin": "94116d250c74bf92004d70d7855fdec18f57124dd5bc770d09cf0a937a459704",
+    "transfer-fan/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
+    "transfer-fan/txs.bin": "713c995f73c81ecc8d4eb8d9597f7b059cc41019a651ff5456fa8ce3d36f5c0b",
+    "transfer-hub/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
+    "transfer-hub/txs.bin": "648bcc43262eeb8cc7047a5dfca07a55648235385e7fea6ddc57e62df7d3409f",
+    "transfer-hub-wide/genesis.txt": "c767db8996d8587fd315cae7cecb69ed7ad4196578f5de796be749ac5662fddb",
+    "transfer-hub-wide/txs.bin": "5201a625615207948764f2a939b842a9b7afdea08c4da351640dae841ac5289c"
 }
 COUNT = 20_000
 ROAD = 500
@@ -129,12 +135,22 @@ def workloads(src: Path, tmp: Path):
     # The ERC-20 generator also funds each sender with one token unit.
     generate(one, output, "erc20-transfer", "erc20-disjoint")
 
+    # Keep the one-wei value and sender sequence. Cycle over the first 16
+    # recipients, then send all payments to the first recipient.
+    recipient = lines[95]
+    lines[95] = recipient.replace("+i", "+i%16")
+    main.write_text("".join(lines))
+    fan = build(tmp, "fan")
+    generate(fan, output, "transfer", "transfer-fan", gas=21_000)
+
     # Fix transfer recipient to the first recipient. Change the order-book
     # market argument to one, so all senders use the same order book.
-    lines[95] = lines[95].replace("+i", "")
+    lines[95] = recipient.replace("+i", "")
     lines[128] = "1".join(lines[128].rsplit("0", 1))
     main.write_text("".join(lines))
     shared = build(tmp, "shared")
+    generate(shared, output, "transfer", "transfer-hub", gas=21_000)
+    generate(shared, output, "transfer", "transfer-hub-wide", gas=200_000)
     generate(shared, output, "erc20-transfer", "erc20-shared")
     generate(shared, output, "clob", "clob-shared")
 

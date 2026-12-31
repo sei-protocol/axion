@@ -526,6 +526,9 @@ other sizes.
 
 ## Shared native recipients
 
+For later changes to account reuse and the contention fallback, see the
+[Block-STM measurements](../../axion-blockstm/README.md).
+
 A recipient can now receive several credits in the same road. No sender
 can pay twice or receive a credit. All the previous checks on calldata,
 code, native contracts, fees and gas remain in force.

@@ -6,6 +6,7 @@ struct Lane {
     probe: Probe,
     state: FlatState,
     tip: Tip,
+    follow_plan: bool,
 }
 
 impl Lane {
@@ -23,6 +24,7 @@ impl Lane {
             },
             state: genesis(&f.text),
             tip: Tip::default(),
+            follow_plan: env::var("FOLLOW_PLAN").is_ok_and(|value| value == "1"),
         }
     }
 
@@ -33,7 +35,15 @@ impl Lane {
         let start = Instant::now();
         let decoded = decode(network, block);
         let decode_ns = start.elapsed().as_nanos();
-        let planned = plan(&self.probe, &self.state, network, &self.tip, decoded).expect("plan");
+        // Keep the sequential reference on the ordinary plan. Even for a
+        // compact plan use public apply below to compare every owned write.
+        // The separate follower replay measures apply without expansion.
+        let planner = if self.follow_plan {
+            axion_giga::block::plan_for_follow
+        } else {
+            plan
+        };
+        let planned = planner(&self.probe, &self.state, network, &self.tip, decoded).expect("plan");
         let planned_ns = start.elapsed().as_nanos();
         let sealed = seal(&self.state, network, &self.tip, &planned).expect("seal");
         let sealed_ns = start.elapsed().as_nanos();

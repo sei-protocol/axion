@@ -9,6 +9,7 @@ use axion_engine::{AccountChange, StateReadError};
 use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use rayon::prelude::*;
 
+use crate::compact::{Fields, StagedEvm};
 use crate::{Absent, FlatStateError, Pending, RowChange, View, PARALLEL_WRITES};
 
 /// Each worker owns consecutive addresses. Logical fields have separate
@@ -24,6 +25,7 @@ struct Batch {
     balances: Vec<flat::Write>,
     code_rows: Vec<RowChange>,
     accounts: Vec<RowChange>,
+    fields: Vec<Fields>,
 }
 
 #[derive(Default)]
@@ -37,7 +39,7 @@ pub fn diff_writes(
     absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,
 ) -> Result<Vec<flat::Write>, FlatStateError> {
-    Ok(diff(original, absent, changes, None)?.0)
+    Ok(diff::<false>(original, absent, changes, None)?.writes)
 }
 
 /// Like [`diff_writes`] followed by staging just those writes at `height`.
@@ -49,34 +51,61 @@ pub fn diff_staged(
     changes: &BTreeMap<Address, AccountChange>,
     height: u64,
 ) -> Result<(Vec<flat::Write>, Pending), FlatStateError> {
-    let (writes, rows) = diff(original, absent, changes, Some(height))?;
-    Ok((writes, original.stage_rows(rows)))
+    let diff = diff::<false>(original, absent, changes, Some(height))?;
+    Ok((diff.writes, original.stage_rows(diff.rows)))
 }
 
-fn diff(
+/// Stage only physical rows and the field selection needed to read the
+/// corresponding logical writes without allocating their keys and values.
+pub fn diff_compact(
+    original: View<'_>,
+    absent: &Absent,
+    changes: &BTreeMap<Address, AccountChange>,
+    height: u64,
+) -> Result<StagedEvm, FlatStateError> {
+    let diff = diff::<true>(original, absent, changes, Some(height))?;
+    Ok(StagedEvm {
+        pending: original.stage_rows(diff.rows),
+        slots: diff.slots,
+        codes: diff.codes,
+        fields: diff.fields,
+    })
+}
+
+struct Diff {
+    writes: Vec<flat::Write>,
+    rows: Vec<RowChange>,
+    slots: usize,
+    codes: usize,
+    fields: Vec<Fields>,
+}
+
+fn diff<const COMPACT: bool>(
     original: View<'_>,
     absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,
     height: Option<u64>,
-) -> Result<(Vec<flat::Write>, Vec<RowChange>), FlatStateError> {
+) -> Result<Diff, FlatStateError> {
     let mut batches = if changes.len() <= PARALLEL_WRITES {
         let mut batch = Batch::default();
         for (addr, change) in changes {
-            batch.account(original, absent, addr, change, height)?;
+            batch.account::<COMPACT>(original, absent, addr, change, height)?;
         }
         vec![batch]
     } else {
         let accounts: Vec<_> = changes.iter().collect();
+        let mut batches = Vec::new();
+        batches.resize_with(accounts.len().div_ceil(PARALLEL_WRITES), Batch::default);
         accounts
             .par_chunks(PARALLEL_WRITES)
-            .map(|chunk| {
-                let mut batch = Batch::default();
+            .zip(batches.par_iter_mut())
+            .try_for_each(|(chunk, batch)| {
                 for &(addr, change) in chunk {
-                    batch.account(original, absent, addr, change, height)?;
+                    batch.account::<COMPACT>(original, absent, addr, change, height)?;
                 }
-                Ok(batch)
-            })
-            .collect::<Result<Vec<_>, FlatStateError>>()?
+                Ok::<_, FlatStateError>(())
+            })?;
+        batches
     };
 
     // The maps already order addresses and big-endian slots. Concatenating
@@ -84,46 +113,71 @@ fn diff(
     let slots: usize = batches
         .iter()
         .flat_map(|b| &b.slots)
-        .map(|part| part.writes.len())
+        .map(|part| {
+            if COMPACT {
+                part.rows.len()
+            } else {
+                part.writes.len()
+            }
+        })
         .sum();
-    let fields: usize = batches
-        .iter()
-        .map(|b| b.code.len() + b.hashes.len() + b.nonces.len() + b.balances.len())
-        .sum();
-    let mut writes = Vec::with_capacity(slots + fields);
+    let codes: usize = batches.iter().map(|b| b.code_rows.len()).sum();
+    let accounts: usize = batches.iter().map(|b| b.accounts.len()).sum();
     let mut rows = if height.is_some() {
-        let accounts: usize = batches
-            .iter()
-            .map(|b| b.code_rows.len() + b.accounts.len())
-            .sum();
         // Giga appends its chain ID immediately after these rows.
-        Vec::with_capacity(slots + accounts + 1)
+        Vec::with_capacity(slots + codes + accounts + 1)
     } else {
         Vec::new()
     };
+    let mut fields = Vec::with_capacity(if COMPACT { accounts } else { 0 });
+    let mut writes = if COMPACT {
+        Vec::new()
+    } else {
+        let n: usize = batches
+            .iter()
+            .map(|b| b.code.len() + b.hashes.len() + b.nonces.len() + b.balances.len())
+            .sum();
+        Vec::with_capacity(slots + n)
+    };
     for part in batches.iter_mut().flat_map(|b| &mut b.slots) {
-        writes.append(&mut part.writes);
+        if !COMPACT {
+            writes.append(&mut part.writes);
+        }
         rows.append(&mut part.rows);
     }
     for b in &mut batches {
-        writes.append(&mut b.code);
+        if !COMPACT {
+            writes.append(&mut b.code);
+        }
         rows.append(&mut b.code_rows);
     }
     for b in &mut batches {
-        writes.append(&mut b.hashes);
+        if COMPACT {
+            fields.append(&mut b.fields);
+        } else {
+            writes.append(&mut b.hashes);
+        }
         rows.append(&mut b.accounts);
     }
-    for b in &mut batches {
-        writes.append(&mut b.nonces);
+    if !COMPACT {
+        for b in &mut batches {
+            writes.append(&mut b.nonces);
+        }
+        for b in &mut batches {
+            writes.append(&mut b.balances);
+        }
     }
-    for mut b in batches {
-        writes.append(&mut b.balances);
-    }
-    Ok((writes, rows))
+    Ok(Diff {
+        writes,
+        rows,
+        slots,
+        codes,
+        fields,
+    })
 }
 
 impl Batch {
-    fn account(
+    fn account<const COMPACT: bool>(
         &mut self,
         original: View<'_>,
         absent: &Absent,
@@ -177,17 +231,21 @@ impl Batch {
         let code_changed = new_code != old_code;
         if new_balance != old_balance {
             row.balance = new_balance.to_be_bytes();
-            self.balances.push(flat::Write {
-                key: balance_key(&addr).to_vec(),
-                value: (!new_balance.is_zero()).then(|| row.balance.to_vec()),
-            });
+            if !COMPACT {
+                self.balances.push(flat::Write {
+                    key: balance_key(&addr).to_vec(),
+                    value: (!new_balance.is_zero()).then(|| row.balance.to_vec()),
+                });
+            }
         }
         if new_nonce != old_nonce {
             row.nonce = new_nonce.to_be_bytes();
-            self.nonces.push(flat::Write {
-                key: nonce_key(&addr).to_vec(),
-                value: (new_nonce != 0).then(|| row.nonce.to_vec()),
-            });
+            if !COMPACT {
+                self.nonces.push(flat::Write {
+                    key: nonce_key(&addr).to_vec(),
+                    value: (new_nonce != 0).then(|| row.nonce.to_vec()),
+                });
+            }
         }
         if code_changed {
             row.code_hash = if new_code.is_empty() {
@@ -195,14 +253,16 @@ impl Batch {
             } else {
                 keccak256(new_code).0
             };
-            self.code.push(flat::Write {
-                key: code_key(&addr).to_vec(),
-                value: (!new_code.is_empty()).then(|| new_code.to_vec()),
-            });
-            self.hashes.push(flat::Write {
-                key: code_hash_key(&addr).to_vec(),
-                value: (!new_code.is_empty()).then(|| row.code_hash.to_vec()),
-            });
+            if !COMPACT {
+                self.code.push(flat::Write {
+                    key: code_key(&addr).to_vec(),
+                    value: (!new_code.is_empty()).then(|| new_code.to_vec()),
+                });
+                self.hashes.push(flat::Write {
+                    key: code_hash_key(&addr).to_vec(),
+                    value: (!new_code.is_empty()).then(|| row.code_hash.to_vec()),
+                });
+            }
             if let Some(height) = height {
                 let encoded = flat::code_value(height, new_code).map(|v| (flat::Database::Code, v));
                 self.code_rows.push((
@@ -214,6 +274,13 @@ impl Batch {
         }
         if let Some(height) = height {
             if new_balance != old_balance || new_nonce != old_nonce || code_changed {
+                if COMPACT {
+                    self.fields.push(Fields {
+                        balance: new_balance != old_balance,
+                        nonce: new_nonce != old_nonce,
+                        code_hash: code_changed,
+                    });
+                }
                 self.accounts.push((
                     key.to_vec(),
                     stored.map(Cow::into_owned),
@@ -242,32 +309,38 @@ impl Batch {
             }
             let part = self.slots.last_mut().unwrap();
             for (slot, value) in storage.iter() {
-                part.push(original, &addr, slot, value, height)?;
+                part.push::<COMPACT>(original, &addr, slot, value, height)?;
             }
         } else {
             // A single contract can own almost all of the block's writes.
             let slots: Vec<_> = storage.iter().collect();
-            let parts = slots
+            let first = self.slots.len();
+            self.slots.resize_with(
+                first + slots.len().div_ceil(PARALLEL_WRITES),
+                Slots::default,
+            );
+            slots
                 .par_chunks(PARALLEL_WRITES)
-                .map(|chunk| {
-                    let mut part = Slots {
-                        writes: Vec::with_capacity(chunk.len()),
-                        rows: Vec::with_capacity(if height.is_some() { chunk.len() } else { 0 }),
-                    };
-                    for &(slot, value) in chunk {
-                        part.push(original, &addr, slot, value, height)?;
+                .zip(self.slots[first..].par_iter_mut())
+                .try_for_each(|(chunk, part)| {
+                    if !COMPACT {
+                        part.writes.reserve_exact(chunk.len());
                     }
-                    Ok(part)
-                })
-                .collect::<Result<Vec<_>, StateReadError>>()?;
-            self.slots.extend(parts);
+                    if height.is_some() {
+                        part.rows.reserve_exact(chunk.len());
+                    }
+                    for &(slot, value) in chunk {
+                        part.push::<COMPACT>(original, &addr, slot, value, height)?;
+                    }
+                    Ok::<_, StateReadError>(())
+                })?;
         }
         Ok(())
     }
 }
 
 impl Slots {
-    fn push(
+    fn push<const COMPACT: bool>(
         &mut self,
         original: View<'_>,
         addr: &[u8; 20],
@@ -282,10 +355,12 @@ impl Slots {
         if crate::view::slot_value(old.as_deref()) == new {
             return Ok(());
         }
-        self.writes.push(flat::Write {
-            key: storage_key(addr, &slot).to_vec(),
-            value: (!value.is_zero()).then(|| new.to_vec()),
-        });
+        if !COMPACT {
+            self.writes.push(flat::Write {
+                key: storage_key(addr, &slot).to_vec(),
+                value: (!value.is_zero()).then(|| new.to_vec()),
+            });
+        }
         if let Some(height) = height {
             self.rows.push((
                 key.to_vec(),

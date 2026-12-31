@@ -4,14 +4,16 @@
 use alloy_primitives::{hex, keccak256, U256};
 use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
-    decode_block_with, plan_cut_staged, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned, RowChange, View,
+    decode_block_with, plan_cut_compact, plan_cut_staged, AccountInfo, BlockError, BlockOutput,
+    ChainSpec, DecodedTx, DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned,
+    RowChange, StagedEvm, View,
 };
 use axion_gov::distribution::{Participation, ParticipationRoad};
 use axion_gov::Governance;
 use axion_ordering::Removed;
 use axion_p2p::rewards::Evidence;
 use axion_state_layout::flat::{physical_key, value_header, Write};
+#[cfg(feature = "zero-downtime-upgrades")]
 use axion_state_layout::storage_key;
 use axion_types::BlockContext;
 use rayon::ThreadPool;
@@ -26,7 +28,7 @@ use crate::apphash::{
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
-    cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
+    cursor_base_fees, cursor_value, staged_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
     GENESIS_ALLOC_KEY,
 };
 use crate::epochs::{ConsensusParams, EpochError, EpochParams, Registry, EPOCH_KEY, EPOCH_STORE};
@@ -268,8 +270,8 @@ impl BudBlock {
 }
 
 #[derive(Debug, Clone)]
-pub struct Executed {
-    pub output: BlockOutput,
+pub struct Executed<W = Vec<Write>> {
+    pub output: BlockOutput<W>,
     pub state_hash: Hash,
     pub bud_hash: Hash,
     pub receipt_hash: Hash,
@@ -443,18 +445,47 @@ pub fn decode_with(
 pub struct Plan {
     height: u64,
     hash: Hash,
-    planned: Planned,
+    planned: Planned<()>,
     base_fee: U256,
     base_fees: Vec<U256>,
-    pending: Pending,
+    changes: Changes,
+    for_follow: bool,
     removed: Removed,
     epoch_written: bool,
+}
+
+// A protocol upgrade can clear a slot the engine just wrote. The final
+// row alone cannot describe both writes to the legacy cursor, so that
+// road retains the ordered writes even on a follower.
+#[derive(Debug)]
+enum Changes {
+    Compact(StagedEvm),
+    Owned(Pending, Vec<Write>),
+}
+
+impl Changes {
+    fn pending(&self) -> &Pending {
+        match self {
+            Self::Compact(evm) => evm.pending(),
+            Self::Owned(pending, _) => pending,
+        }
+    }
+
+    fn into_owned(self) -> (Pending, Vec<Write>) {
+        match self {
+            Self::Compact(evm) => {
+                let writes = evm.writes().to_vec();
+                (evm.into_pending(), writes)
+            }
+            Self::Owned(pending, writes) => (pending, writes),
+        }
+    }
 }
 
 impl Plan {
     /// The rows the plan changes.
     pub fn pending(&self) -> &Pending {
-        &self.pending
+        self.changes.pending()
     }
 }
 
@@ -494,7 +525,20 @@ pub fn plan(
     mut decoded: Decoded,
 ) -> Result<Plan, ExecuteError> {
     let child = prepare_on(state.view(), network, &tip.block_hash, None, &mut decoded)?;
-    finish_plan(engine, network, child, Some(tip.app_hash))
+    finish_plan(engine, network, child, Some(tip.app_hash), false)
+}
+
+/// Like [`plan`], but leave logical writes borrowed from staged rows for
+/// [`apply_for_follow`]. Pipelined successors inherit this choice.
+pub fn plan_for_follow(
+    engine: &dyn Engine,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    mut decoded: Decoded,
+) -> Result<Plan, ExecuteError> {
+    let child = prepare_on(state.view(), network, &tip.block_hash, None, &mut decoded)?;
+    finish_plan(engine, network, child, Some(tip.app_hash), true)
 }
 
 /// Everything derived from the post-parent view and the verified cut.
@@ -630,6 +674,7 @@ fn finish_plan(
     network: &Network,
     child: Prepared<'_>,
     parent_app_hash: Option<Hash>,
+    for_follow: bool,
 ) -> Result<Plan, ExecuteError> {
     let Prepared {
         state,
@@ -719,17 +764,30 @@ fn finish_plan(
         None
     };
     // The cut still contains nonce conflicts. Authorization must precede ordering.
+    let absent = move |_| absent.clone();
     #[allow(unused_mut)]
-    let (mut planned, removed, staged) = plan_cut_staged(
-        engine,
-        natives,
-        state,
-        &move |_| absent.clone(),
-        &context,
-        txs,
-        &network.evm,
-    )
-    .map_err(ExecuteError::Invalid)?;
+    let (mut planned, removed, changes) = if for_follow {
+        let (plan, removed, staged) =
+            plan_cut_compact(engine, natives, state, &absent, &context, txs, &network.evm)
+                .map_err(ExecuteError::Invalid)?;
+        (plan, removed, Changes::Compact(staged))
+    } else {
+        let (plan, removed, pending) =
+            plan_cut_staged(engine, natives, state, &absent, &context, txs, &network.evm)
+                .map_err(ExecuteError::Invalid)?;
+        let writes = plan.writes;
+        (
+            Planned {
+                receipts: plan.receipts,
+                txs: plan.txs,
+                gas_used: plan.gas_used,
+                writes: (),
+                rejected: plan.rejected,
+            },
+            removed,
+            Changes::Owned(pending, writes),
+        )
+    };
     #[cfg(all(feature = "pq", feature = "sedna"))]
     if let Some(remap) = sedna_remap {
         for position in &mut planned.txs {
@@ -740,53 +798,48 @@ fn finish_plan(
     // Stage writes for the next road to read while this one is being hashed.
     // The cursor row (which carries `legacy_hash`) is deferred to `seal` and
     // `apply` so `legacy_hash` overlaps with the next road's execution.
-    #[cfg(not(feature = "zero-downtime-upgrades"))]
     let epochs = epoch_writes(
         network,
         state,
         epoch_registry,
         block.height,
-        &planned.writes,
+        changes.pending(),
     )?;
     #[cfg(feature = "zero-downtime-upgrades")]
-    let (epochs, staged) = {
-        let (epochs, upgrade_clears) = epoch_writes(
-            network,
-            state,
-            epoch_registry,
-            block.height,
-            &planned.writes,
-        )?;
-        let staged = stage_upgrade_clears(
-            state,
-            block.height,
-            staged,
-            &mut planned.writes,
-            upgrade_clears,
-        )?;
-        (epochs, staged)
-    };
+    let (epochs, clears) = epochs;
     let epoch_written = !epochs.is_empty();
     let misc = misc_writes(network, block);
-    let pending = state
-        .stage_onto(
-            staged,
-            block.height,
-            &[
-                (CURSOR_STORE, &misc),
-                (EPOCH_STORE, &epochs),
-                #[cfg(feature = "sedna")]
-                (SEDNA_STORE, &sedna.changes),
-            ],
-        )
-        .map_err(|error| ExecuteError::Apply(error.into()))?;
+    let stores: &[(&str, &[Write])] = &[
+        (CURSOR_STORE, &misc),
+        (EPOCH_STORE, &epochs),
+        #[cfg(feature = "sedna")]
+        (SEDNA_STORE, &sedna.changes),
+    ];
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let changes = if clears.is_empty() {
+        changes
+    } else {
+        let (pending, mut writes) = changes.into_owned();
+        let pending = stage_upgrade_clears(state, block.height, pending, &mut writes, clears)?;
+        Changes::Owned(pending, writes)
+    };
+    let changes = match changes {
+        Changes::Compact(evm) => evm
+            .stage_onto(state, block.height, stores)
+            .map(Changes::Compact),
+        Changes::Owned(pending, writes) => state
+            .stage_onto(pending, block.height, stores)
+            .map(|pending| Changes::Owned(pending, writes)),
+    }
+    .map_err(|error| ExecuteError::Apply(error.into()))?;
     Ok(Plan {
         height: block.height,
         hash: block.hash,
         planned,
         base_fee,
         base_fees,
-        pending,
+        changes,
+        for_follow,
         removed,
         epoch_written,
     })
@@ -1059,7 +1112,7 @@ fn epoch_writes(
     state: View<'_>,
     before: Option<Registry>,
     height: u64,
-    writes: &[Write],
+    writes: &Pending,
 ) -> Result<Vec<Write>, ExecuteError> {
     Ok(match &network.epochs {
         Some(params) => params
@@ -1102,7 +1155,7 @@ fn epoch_writes(
     state: View<'_>,
     before: Option<Registry>,
     height: u64,
-    writes: &[Write],
+    writes: &Pending,
 ) -> Result<(Vec<Write>, Vec<Write>), ExecuteError> {
     let Some(params) = &network.epochs else {
         return Ok((Vec::new(), Vec::new()));
@@ -1220,18 +1273,13 @@ fn epoch_writes(
 /// executed on `state`.
 fn storage_after(
     state: View<'_>,
-    writes: &[Write],
+    writes: &Pending,
     address: [u8; 20],
     slot: U256,
 ) -> Result<[u8; 32], EpochError> {
     let slot = slot.to_be_bytes::<32>();
-    let key = storage_key(&address, &slot);
-    match writes.iter().rev().find(|w| w.key[..] == key[..]) {
-        Some(write) => Ok(write.value.as_deref().map_or([0; 32], |v| {
-            let mut word = [0; 32];
-            word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
-            word
-        })),
+    match writes.storage_change(&address, &slot) {
+        Some(value) => Ok(value),
         None => state
             .storage(&address, &slot)
             .map_err(|e| EpochError::from(e.to_string())),
@@ -1293,20 +1341,30 @@ fn seal_inner(
     #[cfg_attr(not(feature = "bud-proofs"), allow(unused_variables))] retain_bud: bool,
 ) -> Result<Seal, ExecuteError> {
     state
-        .check_staged(&plan.pending)
+        .check_staged(plan.pending())
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-    let changes = plan.pending.changes();
+    let changes = plan.pending().changes();
     // Only the cursor leaf depends on the legacy digest. Hash all the
     // other rows while computing it, then insert that leaf in key order.
     let cursor = || {
-        let legacy = legacy_hash(
-            &tip.legacy_hash,
-            plan.height,
-            &plan.hash,
-            &plan.base_fee,
-            plan.planned.gas_used,
-            &plan.planned.writes,
-        );
+        let legacy = match &plan.changes {
+            Changes::Compact(staged) => staged_hash(
+                &tip.legacy_hash,
+                plan.height,
+                &plan.hash,
+                &plan.base_fee,
+                plan.planned.gas_used,
+                staged.writes(),
+            ),
+            Changes::Owned(_, writes) => crate::cursor::legacy_hash(
+                &tip.legacy_hash,
+                plan.height,
+                &plan.hash,
+                &plan.base_fee,
+                plan.planned.gas_used,
+                writes,
+            ),
+        };
         let cursor = Write {
             key: CURSOR_KEY.to_vec(),
             value: Some(cursor_value(
@@ -1376,7 +1434,7 @@ fn seal_inner(
         Ok::<_, ExecuteError>(receipt_hash(&receipts))
     };
     let (cursor, (receipts, delta)) = rayon::join(cursor_and_bud, || {
-        rayon::join(receipts, || plan.pending.delta())
+        rayon::join(receipts, || plan.pending().delta())
     });
     let receipt_hash = receipts?;
     #[cfg(feature = "bud-proofs")]
@@ -1454,11 +1512,33 @@ fn seal_inner(
 
 /// Applies a [`plan`] made on `state` with its [`seal`].
 pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, ExecuteError> {
+    apply_inner(state, plan, seal, Changes::into_owned)
+}
+
+/// Like [`apply`], omitting the owned logical writes that the follower
+/// does not retain. The seal already commits to them.
+pub fn apply_for_follow(
+    state: &mut FlatState,
+    plan: Plan,
+    seal: Seal,
+) -> Result<Executed<()>, ExecuteError> {
+    apply_inner(state, plan, seal, |changes| match changes {
+        Changes::Compact(evm) => (evm.into_pending(), ()),
+        Changes::Owned(pending, _) => (pending, ()),
+    })
+}
+
+fn apply_inner<W>(
+    state: &mut FlatState,
+    plan: Plan,
+    seal: Seal,
+    unpack: impl FnOnce(Changes) -> (Pending, W),
+) -> Result<Executed<W>, ExecuteError> {
     let Plan {
         hash,
         planned,
         base_fees,
-        pending,
+        changes,
         removed,
         epoch_written,
         ..
@@ -1468,6 +1548,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
             "seal of another block".to_owned(),
         )));
     }
+    let (pending, writes) = unpack(changes);
     state
         .apply_pending_with(pending, seal.cursor)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
@@ -1477,7 +1558,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
             txs: planned.txs,
             gas_used: planned.gas_used,
             evm_lattice: seal.evm_lattice,
-            writes: planned.writes,
+            writes,
             rejected: planned.rejected,
         },
         state_hash: seal.state_hash,
@@ -1515,7 +1596,7 @@ pub fn plan_next(
     mut next: Decoded,
 ) -> Result<Plan, ExecuteError> {
     let child = prepare_after(state, network, plan, &mut next)?;
-    finish_plan(engine, network, child, None)
+    finish_plan(engine, network, child, None, plan.for_follow)
 }
 
 fn prepare_after<'a>(
@@ -1525,7 +1606,7 @@ fn prepare_after<'a>(
     next: &'a mut Decoded,
 ) -> Result<Prepared<'a>, ExecuteError> {
     let after = state
-        .after(&plan.pending)
+        .after(plan.pending())
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     prepare_on(after, network, &plan.hash, Some(&plan.base_fees), next)
 }
@@ -1604,7 +1685,9 @@ fn seal_and_plan_inner(
         let sealed = sealed.expect("the seal ran");
         let started = Instant::now();
         let following = match &sealed.0 {
-            Ok(s) => child.and_then(|c| finish_plan(engine, network, c, Some(s.tip.app_hash))),
+            Ok(s) => child.and_then(|c| {
+                finish_plan(engine, network, c, Some(s.tip.app_hash), plan.for_follow)
+            }),
             Err(_) => Err(internal("parent seal failed".into())),
         };
         return (

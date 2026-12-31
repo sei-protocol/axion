@@ -12,7 +12,8 @@ use axion_engine::{Engine, EngineError};
 use axion_executor::{BlockError, BlockOutput, FlatState, Rejection, StateReadError};
 use axion_giga::apphash::Hash;
 use axion_giga::block::{
-    admission_base_fee, apply, plan, Block, Decoded, ExecuteError, Network, Plan, Seal, Tip,
+    admission_base_fee, apply_for_follow, plan_for_follow, Block, Decoded, ExecuteError, Network,
+    Plan, Seal, Tip,
 };
 #[cfg(not(feature = "bud-proofs"))]
 use axion_giga::block::{seal, seal_and_plan};
@@ -125,7 +126,7 @@ impl Chain {
         let _span = self.span("execute", road.block().height, None).entered();
         ExecutedRoad::of(road, |road| {
             let started = Instant::now();
-            let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
+            let plan = plan_for_follow(&*self.engine, &self.state, &self.network, &self.tip, road);
             let elapsed = started.elapsed();
             Metrics::add_nanos(&METRICS.plan_nanos, elapsed);
             METRICS.observe_stage(Stage::Plan, elapsed);
@@ -279,7 +280,7 @@ impl Chain {
             let started = Instant::now();
             accounts = of_plan;
             let applying = Instant::now();
-            let executed = apply(&mut self.state, plan, seal);
+            let executed = apply_for_follow(&mut self.state, plan, seal);
             let applied = applying.elapsed();
             let committed = started.elapsed();
             Metrics::add_nanos(&METRICS.apply_nanos, applied);
@@ -563,7 +564,7 @@ impl Chain {
 
 /// Logs a road of `txs` transactions that rejected some without running them,
 /// and each of those at debug level.
-fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
+fn log_rejected(road: u64, txs: usize, output: &BlockOutput<()>, gas_limit: u64) {
     if output.rejected.is_empty() {
         return;
     }

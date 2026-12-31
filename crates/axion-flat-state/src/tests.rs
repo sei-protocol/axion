@@ -196,7 +196,125 @@ fn check_diff_staged(
     assert_eq!(writes, expected);
     assert_eq!(staged.changes(), reference.changes());
     assert_eq!(staged.delta(), reference.delta());
+    let compact = crate::diff_compact(view, absent, changes, height).unwrap();
+    assert_eq!(compact.writes().to_vec(), expected);
+    assert_eq!(compact.pending().changes(), reference.changes());
+    assert_eq!(compact.pending().delta(), reference.delta());
     (writes, staged)
+}
+
+#[test]
+fn compact_writes_distinguish_implicit_balance_deletes_from_unchanged_balances() {
+    let state = FlatState::new();
+    let absent = |_| Some(AccountInfo::from_balance(U256::from(9)));
+    let with_nonce = |balance: u64| AccountChange {
+        info: Some(AccountInfo {
+            nonce: 7,
+            ..AccountInfo::from_balance(U256::from(balance))
+        }),
+        ..Default::default()
+    };
+    let changes = [
+        (Address::from([1; 20]), AccountChange::default()),
+        (Address::from([2; 20]), with_nonce(9)),
+        (Address::from([3; 20]), with_nonce(0)),
+    ]
+    .into();
+    let (writes, pending) = check_diff_staged(state.view(), &absent, &changes, 1);
+    let nonce = |seed| flat::Write {
+        key: nonce_key(&[seed; 20]).to_vec(),
+        value: Some(7u64.to_be_bytes().to_vec()),
+    };
+    let delete = |seed| flat::Write {
+        key: balance_key(&[seed; 20]).to_vec(),
+        value: None,
+    };
+    assert_eq!(writes, [nonce(2), nonce(3), delete(1), delete(3)]);
+    // The first delete has neither an old nor a new physical row. The
+    // other two rows have identical payloads but different logical writes.
+    let rows = pending.changes();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].1.is_none() && rows[0].2.is_none());
+    assert_eq!(rows[1].2, rows[2].2);
+}
+
+#[test]
+fn compact_writes_survive_metadata_before_and_after_the_evm_rows() {
+    let state = FlatState::new();
+    let view = state.view();
+    let mut info = AccountInfo::from_bytecode(revm::state::Bytecode::new_raw(
+        vec![0x60, 0x00, 0x00].into(),
+    ));
+    info.balance = U256::from(5);
+    info.nonce = 3;
+    let change = AccountChange {
+        info: Some(info),
+        storage: [(U256::from(1), U256::from(2))].into(),
+        ..Default::default()
+    };
+    let changes = [(Address::from([7; 20]), change)].into();
+    let expected = diff_writes(view, &|_| None, &changes).unwrap();
+    let misc = [flat::Write {
+        key: b"metadata".to_vec(),
+        value: Some(vec![1; 8]),
+    }];
+    let mut compact = crate::diff_compact(view, &|_| None, &changes, 1).unwrap();
+    for store in ["evmonly", "autobahn"] {
+        compact = compact.stage_onto(view, 1, &[(store, &misc)]).unwrap();
+        assert_eq!(compact.writes().to_vec(), expected);
+    }
+    let reference = view
+        .stage(
+            1,
+            &[("autobahn", &misc), ("evm", &expected), ("evmonly", &misc)],
+        )
+        .unwrap();
+    assert_eq!(compact.pending().changes(), reference.changes());
+    assert_eq!(compact.pending().delta(), reference.delta());
+    let other = FlatState::new();
+    assert!(compact.stage_onto(other.view(), 1, &[]).is_err());
+    for store in ["evm", "evm/extra"] {
+        let compact = crate::diff_compact(view, &|_| None, &changes, 1).unwrap();
+        assert!(compact.stage_onto(view, 1, &[(store, &misc)]).is_err());
+    }
+}
+
+#[test]
+fn staged_storage_distinguishes_a_reset_from_an_untouched_slot() {
+    let address = Address::repeat_byte(11);
+    let slot = U256::from(2);
+    let addr = address.into_array();
+    let key = slot.to_be_bytes();
+    let mut state = FlatState::new();
+    state
+        .apply(
+            1,
+            &[flat::Write {
+                key: storage_key(&addr, &key).to_vec(),
+                value: Some(vec![1; 32]),
+            }],
+        )
+        .unwrap();
+    let change = AccountChange {
+        storage_reset: true,
+        storage: [(U256::from(3), U256::from(4))].into(),
+        ..Default::default()
+    };
+    let changes = [(address, change)].into();
+    let staged = crate::diff_compact(state.view(), &|_| None, &changes, 2).unwrap();
+    let pending = staged.pending();
+    for pass in 0..2 {
+        if pass == 1 {
+            // Repeat with the follow-on view's index installed.
+            state.after(pending).unwrap();
+        }
+        assert_eq!(pending.storage_change(&addr, &key), Some([0; 32]));
+        assert_eq!(pending.storage_change(&addr, &[0; 32]), None);
+        assert_eq!(
+            pending.storage_change(&addr, &U256::from(3).to_be_bytes()),
+            Some(U256::from(4).to_be_bytes())
+        );
+    }
 }
 
 #[test]
@@ -297,6 +415,10 @@ fn diff_reset_only_deletes_unrestored_slots_and_checks_hash_only_code() {
     ));
     assert!(matches!(
         crate::diff_staged(state.view(), &|_| None, &bad, 2),
+        Err(crate::FlatStateError::Internal(_))
+    ));
+    assert!(matches!(
+        crate::diff_compact(state.view(), &|_| None, &bad, 2),
         Err(crate::FlatStateError::Internal(_))
     ));
 }

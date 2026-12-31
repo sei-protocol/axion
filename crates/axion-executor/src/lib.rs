@@ -23,14 +23,15 @@ mod cut;
 #[cfg(feature = "pq")]
 pub mod pq;
 
-use axion_flat_state::{diff_staged, diff_writes, FlatStateError, WithAbsent};
+use axion_flat_state::{diff_compact, diff_staged, diff_writes, FlatStateError, WithAbsent};
 
 pub use axion_engine::{
     ForkSchedule, Log, NoNatives, Receipt, Refusal, Rejection, SpecId, StateReadError,
 };
 pub use axion_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 pub use axion_flat_state::{
-    Absent, FlatState, Layer, Pending, Row, RowChange, Rows, View, Visit, VisitError,
+    Absent, EvmWrites, FlatState, Layer, Pending, Row, RowChange, Rows, StagedEvm, View, Visit,
+    VisitError,
 };
 pub use revm::state::AccountInfo;
 
@@ -56,19 +57,19 @@ impl ChainSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockOutput {
+pub struct BlockOutput<W = Vec<flat::Write>> {
     /// The receipts of the executed transactions, in block order.
     pub receipts: Vec<Receipt>,
     /// The position in the block of the transaction of each receipt.
     pub txs: Vec<usize>,
     pub gas_used: u64,
-    pub writes: Vec<flat::Write>,
+    pub writes: W,
     pub evm_lattice: [u8; 32],
     /// The transactions the block rejected without running them, in order.
     pub rejected: Vec<Rejected>,
 }
 
-impl BlockOutput {
+impl<W> BlockOutput<W> {
     /// Takes the executed transactions out of the block's `txs`, in receipt order.
     pub fn take_executed<T: Default>(&self, txs: &mut [T]) -> Vec<T> {
         self.txs
@@ -228,12 +229,12 @@ pub fn execute_block_over(
 
 /// A block's receipts and `evm` store writes, not yet applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Planned {
+pub struct Planned<W = Vec<flat::Write>> {
     pub receipts: Vec<Receipt>,
     /// The position in the block of the transaction of each receipt.
     pub txs: Vec<usize>,
     pub gas_used: u64,
-    pub writes: Vec<flat::Write>,
+    pub writes: W,
     /// The transactions the block rejected without running them, in order.
     pub rejected: Vec<Rejected>,
 }
@@ -463,14 +464,37 @@ pub fn plan_cut_staged(
     )
 }
 
+/// Execute a cut for a follower. The logical writes are available through
+/// the staged rows until the caller applies them.
+pub fn plan_cut_compact(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: impl Into<PreparedCut>,
+    chain: &ChainSpec,
+) -> Result<(Planned<()>, axion_ordering::Removed, StagedEvm), BlockError> {
+    plan_cut_with(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded,
+        chain,
+        |state, absent, changes, height| Ok(((), diff_compact(state, absent, changes, height)?)),
+    )
+}
+
 // The normal executor only needs logical writes. The pipelined executor
 // also needs a pending view on which to plan the following road.
-type Materialise<T> = fn(
+type Materialise<W, T> = fn(
     View<'_>,
     &Absent,
     &std::collections::BTreeMap<Address, axion_engine::AccountChange>,
     u64,
-) -> Result<(Vec<flat::Write>, T), FlatStateError>;
+) -> Result<(W, T), FlatStateError>;
 
 fn writes_only(
     state: View<'_>,
@@ -482,7 +506,7 @@ fn writes_only(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_cut_with<T: Send>(
+fn plan_cut_with<W: Send, T: Send>(
     engine: &dyn Engine,
     natives: &dyn Natives,
     state: View<'_>,
@@ -490,8 +514,8 @@ fn plan_cut_with<T: Send>(
     context: &BlockContext,
     decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
-    materialise: Materialise<T>,
-) -> Result<(Planned, axion_ordering::Removed, T), BlockError> {
+    materialise: Materialise<W, T>,
+) -> Result<(Planned<W>, axion_ordering::Removed, T), BlockError> {
     let prepared = decoded.into();
     let decoded = prepared.decoded;
     let positions = decoded.positions();
@@ -577,7 +601,7 @@ pub fn require_classical_state(state: View<'_>) -> Result<(), BlockError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_input<T: Send>(
+fn plan_input<W: Send, T: Send>(
     engine: &dyn Engine,
     natives: &dyn Natives,
     state: View<'_>,
@@ -586,8 +610,8 @@ fn plan_input<T: Send>(
     mut input: Input<'_>,
     #[cfg_attr(not(feature = "pq"), allow(unused_variables))] dropped: &[Dropped],
     chain: &ChainSpec,
-    materialise: Materialise<T>,
-) -> Result<(Planned, T), BlockError> {
+    materialise: Materialise<W, T>,
+) -> Result<(Planned<W>, T), BlockError> {
     let env = environment(context, chain)?;
     let pre = WithAbsent { state, absent };
     #[cfg(not(feature = "pq"))]

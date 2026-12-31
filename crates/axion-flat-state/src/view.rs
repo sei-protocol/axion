@@ -44,6 +44,13 @@ impl Pending {
         &self.changes
     }
 
+    /// Returns the changed word (zero for a deletion), or no result if
+    /// the caller must read the pre-state.
+    pub fn storage_change(&self, address: &[u8; 20], slot: &[u8; 32]) -> Option<[u8; 32]> {
+        self.get(&flat::storage_row_key(address, slot))
+            .map(slot_value)
+    }
+
     /// The row at `key` once these changes apply, if they change it.
     fn get(&self, key: &[u8]) -> Option<Option<&Row>> {
         if let Some(index) = self.index.get() {

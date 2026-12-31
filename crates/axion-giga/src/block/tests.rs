@@ -737,6 +737,26 @@ fn pipelined_roads_commit_as_sequential_ones() {
             sequential.iter().map(hashes).collect::<Vec<_>>()
         );
         assert_eq!(piped.entries(), state.entries());
+
+        // A successor planned against pending rows should stay compact,
+        // including after an empty road. Compare with the owned reference.
+        let (mut piped, mut tip) = (FlatState::new(), Tip::default());
+        let mut roads = decoded();
+        let mut ahead =
+            plan_for_follow(engine, &piped, &network, &tip, roads.next().unwrap()).unwrap();
+        for (next, expected) in roads.zip(&sequential) {
+            let ((sealed, ..), (child, ..)) =
+                seal_and_plan(engine, &sealer, &piped, &network, &tip, &ahead, next);
+            let out = apply_for_follow(&mut piped, ahead, sealed.unwrap()).unwrap();
+            assert_eq!(out.tip, expected.tip);
+            assert_eq!(out.output.receipts, expected.output.receipts);
+            tip = out.tip;
+            ahead = child.unwrap();
+            assert!(matches!(ahead.changes, Changes::Compact(_)));
+        }
+        let last = commit(&mut piped, &network, &tip, ahead).unwrap();
+        assert_eq!(last.output, sequential.last().unwrap().output);
+        assert_eq!(piped.entries(), state.entries());
     }
 }
 
@@ -1610,7 +1630,14 @@ fn zero_downtime_v1_to_v2_end_to_end() {
             hash: [height as u8; 32],
             txs,
         };
+        let follow = plan_for_follow(&Sequential, st, net, t, decode(net, blk.clone()))?;
+        let sealed = seal(st, net, t, &follow)?;
+        let mut replica = st.clone();
+        let compact = apply_for_follow(&mut replica, follow, sealed)?;
         let out = execute(&Sequential, st, net, t, blk)?;
+        assert_eq!(compact.tip, out.tip);
+        assert_eq!(compact.app_data, out.app_data);
+        assert_eq!(replica.entries(), st.entries());
         for (i, r) in out.output.receipts.iter().enumerate() {
             assert!(
                 r.status,
@@ -2385,4 +2412,55 @@ fn upgrade_clear_wins_over_a_same_road_write() {
     state.apply_pending(staged).unwrap();
     assert_eq!(state.entries(), reference.entries());
     assert_eq!(state.checksum(), reference.checksum());
+}
+
+#[test]
+fn follower_and_owned_plans_agree_on_writes_and_seals() {
+    let network = Network::giga_testnet_0(GAS_LIMIT);
+    let mut state = FlatState::new();
+    let mut tip = Tip::default();
+    for (i, txs) in [
+        vec![legacy_transfer(1), legacy_transfer(0)],
+        vec![legacy(
+            2,
+            TxKind::Create,
+            200_000,
+            0,
+            "600160005560aa60006000a160fe60005360016000f3",
+        )],
+        vec![legacy_transfer(2)],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let block = test_block(i as u64 + 1, txs);
+        let full = plan(
+            &Sequential,
+            &state,
+            &network,
+            &tip,
+            decode(&network, block.clone()),
+        )
+        .unwrap();
+        let follow =
+            plan_for_follow(&Sequential, &state, &network, &tip, decode(&network, block)).unwrap();
+        assert_eq!(follow.pending().changes(), full.pending().changes());
+        let (Changes::Compact(evm), Changes::Owned(_, writes)) = (&follow.changes, &full.changes)
+        else {
+            panic!("expected compact and owned staging");
+        };
+        assert_eq!(&evm.writes().to_vec(), writes);
+        let sealed = seal(&state, &network, &tip, &follow).unwrap();
+        let mut reference = state.clone();
+        let expected = commit(&mut reference, &network, &tip, full).unwrap();
+        let actual = apply_for_follow(&mut state, follow, sealed).unwrap();
+        assert_eq!(actual.tip, expected.tip);
+        assert_eq!(actual.app_data, expected.app_data);
+        assert_eq!(actual.output.receipts, expected.output.receipts);
+        assert_eq!(actual.output.rejected, expected.output.rejected);
+        assert_eq!(actual.output.evm_lattice, expected.output.evm_lattice);
+        assert_eq!(state.entries(), reference.entries());
+        tip = actual.tip;
+    }
 }

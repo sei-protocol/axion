@@ -2,6 +2,7 @@
 //! EVM-only app keeps in it. The chain feeds the state hash through that row.
 
 use alloy_primitives::U256;
+use axion_executor::EvmWrites;
 use axion_state_layout::flat::{kind, Kind, Write};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -64,13 +65,6 @@ pub fn legacy_hash(
     gas_used: u64,
     writes: &[Write],
 ) -> Hash {
-    let mut h = Sha256::new();
-    h.update(previous);
-    h.update(height.to_be_bytes());
-    h.update(block_hash);
-    h.update(base_fee.to_be_bytes::<32>());
-    h.update(gas_used.to_be_bytes());
-    sized(&mut h, CHANGESET_NAME);
     // The logical prefix order differs from the in-memory store order.
     // Bucket once, preserving the input order within each store.
     let mut balances = Vec::new();
@@ -86,21 +80,87 @@ pub fn legacy_hash(
             Kind::CodeHash | Kind::Misc => {}
         }
     }
-    for (logical, memory, of_kind, value_len) in [
-        (Kind::Balance, 1u8, balances, 32),
-        (Kind::Nonce, 2, nonces, 8),
-        (Kind::Code, 3, codes, 0),
-        (Kind::Storage, 4, storage, 32),
+    let bucket = |logical| match logical {
+        Kind::Balance => &balances,
+        Kind::Nonce => &nonces,
+        Kind::Code => &codes,
+        Kind::Storage => &storage,
+        Kind::CodeHash | Kind::Misc => unreachable!(),
+    };
+    hash_writes(
+        previous,
+        height,
+        block_hash,
+        base_fee,
+        gas_used,
+        |logical| bucket(logical).len(),
+        |logical, i| {
+            let write = bucket(logical)[i];
+            Some((&write.key[1..], write.value.as_deref()))
+        },
+    )
+}
+
+/// The same digest as [`legacy_hash`], borrowing fields from staged rows.
+pub(crate) fn staged_hash(
+    previous: &Hash,
+    height: u64,
+    block_hash: &Hash,
+    base_fee: &U256,
+    gas_used: u64,
+    writes: EvmWrites<'_>,
+) -> Hash {
+    hash_writes(
+        previous,
+        height,
+        block_hash,
+        base_fee,
+        gas_used,
+        |logical| writes.candidate_count(logical),
+        |logical, i| writes.get(logical, i),
+    )
+}
+
+fn hash_writes<'a>(
+    previous: &Hash,
+    height: u64,
+    block_hash: &Hash,
+    base_fee: &U256,
+    gas_used: u64,
+    len: impl Fn(Kind) -> usize,
+    get: impl Fn(Kind, usize) -> Option<(&'a [u8], Option<&'a [u8]>)> + Sync,
+) -> Hash {
+    let mut h = Sha256::new();
+    h.update(previous);
+    h.update(height.to_be_bytes());
+    h.update(block_hash);
+    h.update(base_fee.to_be_bytes::<32>());
+    h.update(gas_used.to_be_bytes());
+    sized(&mut h, CHANGESET_NAME);
+    for (logical, memory, value_len) in [
+        (Kind::Balance, 1u8, 32),
+        (Kind::Nonce, 2, 8),
+        (Kind::Code, 3, 0),
+        (Kind::Storage, 4, 32),
     ] {
-        let encoded = of_kind
-            .par_chunks(ENCODE_CHUNK)
+        let count = len(logical);
+        let encoded = (0..count.div_ceil(ENCODE_CHUNK))
+            .into_par_iter()
             .map(|chunk| {
-                // Two lengths and a deletion flag, plus the key and usual
-                // value. Code is variable length and may grow the buffer.
-                let bytes = 17 + chunk[0].key.len() + value_len;
-                let mut out = Vec::with_capacity(chunk.len() * bytes);
-                for write in chunk {
-                    encode(&mut out, logical, memory, write);
+                let start = chunk * ENCODE_CHUNK;
+                let end = (start + ENCODE_CHUNK).min(count);
+                let mut out = Vec::new();
+                for i in start..end {
+                    // An account row can leave one of its fields unchanged.
+                    let Some((key, value)) = get(logical, i) else {
+                        continue;
+                    };
+                    if out.is_empty() {
+                        // Two lengths, the store byte and deletion flag,
+                        // plus the key suffix and usual value.
+                        out.reserve_exact((end - i) * (18 + key.len() + value_len));
+                    }
+                    encode(&mut out, logical, memory, key, value);
                 }
                 out
             })
@@ -112,16 +172,16 @@ pub fn legacy_hash(
     h.finalize().into()
 }
 
-fn encode(out: &mut Vec<u8>, logical: Kind, memory: u8, write: &Write) {
-    let (delete, value): (bool, &[u8]) = match (&write.value, logical) {
+fn encode(out: &mut Vec<u8>, logical: Kind, memory: u8, key: &[u8], value: Option<&[u8]>) {
+    let (delete, value): (bool, &[u8]) = match (value, logical) {
         (Some(value), _) => (false, value),
         (None, Kind::Balance) => (false, &[0; 32]),
         (None, Kind::Nonce) => (false, &[0; 8]),
         (None, _) => (true, &[]),
     };
-    out.extend_from_slice(&(write.key.len() as u64).to_be_bytes());
+    out.extend_from_slice(&((1 + key.len()) as u64).to_be_bytes());
     out.push(memory);
-    out.extend_from_slice(&write.key[1..]);
+    out.extend_from_slice(key);
     out.push(delete as u8);
     out.extend_from_slice(&(value.len() as u64).to_be_bytes());
     out.extend_from_slice(value);
@@ -192,9 +252,30 @@ mod tests {
             (Kind::Storage, 4),
         ] {
             for write in writes.iter().filter(|w| kind(&w.key) == logical) {
-                let mut one = Vec::new();
-                encode(&mut one, logical, memory, write);
-                h.update(one);
+                let mut key = write.key.clone();
+                key[0] = memory;
+                sized(&mut h, &key);
+                match (&write.value, logical) {
+                    (Some(value), _) => {
+                        h.update([0]);
+                        sized(&mut h, value);
+                    }
+                    (None, Kind::Balance | Kind::Nonce) => {
+                        h.update([0]);
+                        sized(
+                            &mut h,
+                            if logical == Kind::Balance {
+                                &[0; 32]
+                            } else {
+                                &[0; 8]
+                            },
+                        );
+                    }
+                    (None, _) => {
+                        h.update([1]);
+                        sized(&mut h, &[]);
+                    }
+                }
             }
         }
         let expected: Hash = h.finalize().into();

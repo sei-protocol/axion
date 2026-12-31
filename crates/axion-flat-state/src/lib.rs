@@ -21,6 +21,7 @@ use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, 
 use rayon::prelude::*;
 use revm::state::Bytecode;
 
+mod compact;
 #[cfg(test)]
 mod materialise;
 #[cfg(test)]
@@ -28,8 +29,9 @@ mod tests;
 mod view;
 mod writes;
 
+pub use compact::{EvmWrites, StagedEvm};
 pub use view::{Absent, Pending, RowChange, View, WithAbsent};
-pub use writes::{diff_staged, diff_writes};
+pub use writes::{diff_compact, diff_staged, diff_writes};
 
 #[cfg(test)]
 use view::MissingCode;
@@ -252,10 +254,20 @@ impl Shards {
             [(key, _, _)] => return self.0[shard(key)].apply(changes, based),
             _ => {}
         }
-        let at: Vec<usize> = changes.par_iter().map(|(key, _, _)| shard(key)).collect();
-        let mut parts = vec![Vec::new(); SHARDS];
-        for (change, at) in changes.into_iter().zip(at) {
-            parts[at].push(change);
+        // A byte per row is sufficient to route the batch. Count each
+        // bucket first so growing it never recopies the row descriptors.
+        const { assert!(SHARDS <= u8::MAX as usize + 1) };
+        let at: Vec<u8> = changes
+            .par_iter()
+            .map(|(key, _, _)| shard(key) as u8)
+            .collect();
+        let mut counts = [0; SHARDS];
+        for &bucket in &at {
+            counts[usize::from(bucket)] += 1;
+        }
+        let mut parts = counts.map(Vec::with_capacity);
+        for (change, bucket) in changes.into_iter().zip(at) {
+            parts[usize::from(bucket)].push(change);
         }
         let shards = self.0.par_iter_mut().zip(parts);
         shards.for_each(|(shard, changes)| shard.apply(changes, based));

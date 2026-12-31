@@ -724,3 +724,111 @@ Follow the same mixed-recipient instructions for the follower with
 `PASSES=2` and `PROFILES=0,100`. Reverse fixture and binary order together.
 For the second set start with the reversed fixture list and the original
 binary order and use `PROFILES=100,0`, then reverse both again.
+
+## Materialising decoded transactions and ordering metadata
+
+This round compares `ad50b74` with `8758c6f` on the same nine logical
+CPUs. Both builds already share sender recovery within a road. The change
+reduces the work needed to find repeats and prepare a cut for ordering.
+
+* Instead of hashing every eligible envelope, try four slots starting
+  at an index derived from its last two bytes. A match always requires
+  equality of the complete signed bytes. If all four slots hold different
+  envelopes, look up the complete slice in an ordered map. Slots never
+  change owners during the scan, so the first occurrence remains reachable
+  even if every suffix is identical. Inputs shorter than two bytes start
+  at slot zero. Size and transaction type restrictions are unchanged.
+* In the presence of repeats, fill each skipped result from its first
+  occurrence and restore the drop index on errors. The following iterator
+  has one result per input. Only the ordinary drop handling removes entries.
+* For a classical cut, build the metadata and parent nonces in one indexed
+  parallel pass. Previously the nonce read traversed the metadata again
+  and collected temporary chunks. A failed read aborts before ordering,
+  including when the fee would have disqualified the bid. The ranked SIP-5
+  path is unchanged.
+
+### Paired roads
+
+Each row covers 160 paired roads with an empty sender cache. The percentages
+are median changes in elapsed time relative to the preceding executor.
+Both builds recovered the same number of senders on every road. Each build
+processed 560,000 signed inputs across the seven synthetic repeat rates.
+
+| Repeat share | Recoveries per road | Decode | Plan | Whole road | Faster roads |
+|---:|---:|---:|---:|---:|---:|
+| 0% | 500 | −2.9% | −4.4% | −2.9% | 94 |
+| 1% | 495 | −2.5% | −6.7% | −3.6% | 107 |
+| 5% | 475 | −6.2% | −8.4% | −5.6% | 114 |
+| 10% | 450 | −4.1% | −5.5% | −4.6% | 101 |
+| 25% | 375 | −2.1% | −4.6% | −2.8% | 94 |
+| 50% | 250 | −3.7% | −7.3% | −5.4% | 108 |
+| 90% | 50 | −1.6% | −6.1% | −2.6% | 88 |
+
+Across 1,120 pairs, the median reductions were 3.2% in decode, 6.7% in
+planning and 3.7% in whole-road time. The new build won 706 pairs and
+took 4.4% less time in aggregate. The 1% comparison measures an improvement
+over the earlier duplicate detector. Neither arm disables duplicate reuse.
+
+### Concurrent follower
+
+The [paired timings](erc20-materialisation-wall.csv) cover 96 pairs of
+20,000 distinct inputs across the same six ERC-20 schedules. Each build
+processed 1.92 million calls. Throughput changes use old elapsed time
+divided by new elapsed time, within each pair or pooled across the row.
+
+| Sender cache | Old seconds | New seconds | Median throughput change | Pooled change | Wins |
+|---|---:|---:|---:|---:|---:|
+| Empty | 14.213 | 13.815 | +5.2% | +2.9% | 28/48 |
+| Full | 6.597 | 6.562 | +1.6% | +0.5% | 27/48 |
+| Both | 20.810 | 20.377 | +4.0% | +2.1% | 55/96 |
+
+Cold throughput improved at the median in both sets of runs, by 6.0%
+and 3.9%. With the cache full, it fell 2.0% in the first set and rose
+5.3% in the second. The evidence for a warm improvement is weak.
+
+Planning outside the engine took 12.2% less time at the paired median.
+Concurrent decode took 2.3% longer overall and 9.2% longer with the cache
+full. Engine time rose 16.6% on cold replays. These are elapsed times on
+overlapping worker pools. They cannot be added to predict wall time.
+
+### Timing the overlap
+
+A separate cold check used `blend-erc20`, `multi-held`, `multi-8`
+and `skew-8` with `PROFILES=inline,0` and two passes in each direction.
+The inline control decodes the next road synchronously. Each profile
+had 16 old versus new pairs.
+
+With inline decode, median time in the engine fell 5.5%. With
+concurrent decode it rose 43.1%, while planning outside the engine
+fell 27.2%. Overall median throughput improved 3.8% inline and 6.2%
+with overlap. Pooled throughput changed by −3.2% and +1.7% respectively.
+This suggests scheduling affects how long the VM waits for CPU.
+It does not establish a change in the amount of VM work.
+
+On the same four fixtures with only the new build and `PROFILES=0`,
+comparing seven recovery workers with eight gave 2.5% higher median
+throughput, 3.8% higher pooled throughput and 10 wins out of 16.
+Median engine time fell 4.7%. Each configuration stalled once in
+624 opportunities. Both launch orders favoured seven, but this is
+a small sample on one CPU allocation. Pool defaults are unchanged.
+Reproduce with `AXION_RECOVER_THREADS=8` and
+`--candidate-env AXION_RECOVER_THREADS=7`, then reverse both the
+thread counts and fixture list.
+
+### Reproduction and checks
+
+Use the [repeat comparison](#reproduce-the-comparisons) with `OLD`
+built at `ad50b74` and `NEW` at `8758c6f`. Both wrappers now set
+`EXPECT_RECOVERIES=unique`. Use a single series with
+`up="0 1 5 10 25 50 90"` and `down="90 50 25 10 5 1 0"`. Use the same
+two sets of six-fixture follower runs as before. Each uses eight
+workers in each pool, bulk priority, roads of 500 calls, engine
+timing enabled and two passes in each direction.
+
+For the additional `CHECK_OUTPUT=1` runs, keep the same fourteen
+distinct fixtures. Then run `blend-erc20`, `multi-8` and `transfer-one`
+at each of 1%, 25% and 90% repeats. These checks cover 460,000 signed
+inputs. All outcomes matched sequential execution and the two builds
+agreed on gas, counts and five hashes. The unit tests also cover wrapped
+probes, colliding suffixes, the overflow tree, malformed repeats and a
+parent read error on a bid below the fee floor.

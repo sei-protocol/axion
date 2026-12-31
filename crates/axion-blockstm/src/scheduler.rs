@@ -72,7 +72,6 @@ pub(crate) struct Scheduler {
     status: Vec<Mutex<(usize, Status)>>,
     dependents: Vec<Mutex<Dependents>>,
     /// First-execution successors on paths longer than the fair share.
-    #[cfg(feature = "exact-repair")]
     priority: Vec<bool>,
 }
 
@@ -103,7 +102,6 @@ impl Scheduler {
             done: AtomicBool::new(len == 0),
             status: (0..len).map(|_| Mutex::new((0, Status::Ready))).collect(),
             dependents: (0..len).map(|_| Mutex::default()).collect(),
-            #[cfg(feature = "exact-repair")]
             priority: Vec::new(),
         }
     }
@@ -156,7 +154,6 @@ impl Scheduler {
     /// Only run before starting workers. Sender chains and accepted
     /// hints form disjoint forward paths. Walk from each ready head so
     /// that rejected hints cannot inflate the priority of a short path.
-    #[cfg(feature = "exact-repair")]
     pub(crate) fn prioritize_paths(&mut self, workers: usize) -> usize {
         if workers < 2 {
             return 0;
@@ -377,7 +374,6 @@ impl Scheduler {
         // An overfull path can set the makespan. Let this worker
         // continue it across lower ready indices. A dynamic waiter
         // conserves the original priority, as does immediate validation.
-        #[cfg(feature = "exact-repair")]
         if blocked.is_none() && self.priority.get(tx) == Some(&true) {
             return Some(tx);
         }

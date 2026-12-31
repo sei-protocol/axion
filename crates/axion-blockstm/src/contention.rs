@@ -1,11 +1,11 @@
-//! Schedule repeated contract calls from observed storage changes. Calldata
-//! only proposes groups. Neither it nor the sample can validate a result.
+//! Use calldata to order short queues and observed writes to select
+//! long ones. Neither the key nor a sample can validate a result.
 use super::*;
 use axion_engine::PrefixAction;
 
 const SAMPLE: usize = 4;
 const MAX_PREFIX: usize = 12;
-const MAX_GROUPS: usize = 8;
+const MAX_SAMPLED_GROUPS: usize = 8;
 const MAX_WRITES: usize = 64;
 
 /// Different methods can address the same object. Use the first ABI word
@@ -16,7 +16,8 @@ fn key(tx: &DecodedTx) -> &[u8] {
 
 pub(super) struct Calls {
     target: Address,
-    groups: Vec<Vec<usize>>,
+    long: Vec<Vec<usize>>,
+    short: Vec<Vec<usize>>,
 }
 
 impl Calls {
@@ -28,15 +29,6 @@ impl Calls {
         let target = first.to()?;
         if !(4..=256).contains(&first.input().len())
             || natives.addresses().contains(&Address::from(target))
-        {
-            return None;
-        }
-        // Avoid allocating one bucket per call for diffuse inputs.
-        let sample = txs.first_chunk::<32>()?;
-        if !sample
-            .iter()
-            .enumerate()
-            .any(|(i, tx)| sample[..i].iter().any(|prev| key(prev) == key(tx)))
         {
             return None;
         }
@@ -54,29 +46,41 @@ impl Calls {
         if txs.iter().all(|tx| key(tx) == key(first)) {
             return Some(Self {
                 target: target.into(),
-                groups: vec![(0..txs.len()).collect()],
+                long: vec![(0..txs.len()).collect()],
+                short: Vec::new(),
             });
         }
-        let mut by_input = HashMap::<&[u8], Vec<usize>>::new();
+        // A repeated key can first recur well beyond the opening calls.
+        // Allocate a queue only on the second occurrence.
+        let mut by_input = HashMap::<&[u8], (usize, Vec<usize>)>::with_capacity(txs.len());
         for (i, tx) in txs.iter().enumerate() {
-            by_input.entry(key(tx)).or_default().push(i);
+            by_input
+                .entry(key(tx))
+                .and_modify(|(first, group)| {
+                    if group.is_empty() {
+                        group.push(*first);
+                    }
+                    group.push(i);
+                })
+                .or_insert((i, Vec::new()));
         }
-        // A collection of short queues rarely repays the serial sampling
-        // cost. Require a tenth of the road in one group. This still
-        // leaves room for private calls alongside eight shared groups.
-        let min_size = txs.len().div_ceil(2 * MAX_GROUPS).max(16);
-        let mut groups: Vec<_> = by_input
+        // A short queue fits within one worker's share by transaction
+        // count. Skip serial sampling on it. A pair or triple would
+        // have at most one unclaimed job after sampling anyway.
+        let share = txs.len().div_ceil(stm.workers.get()).max(SAMPLE - 1);
+        let (short, mut groups): (Vec<_>, Vec<_>) = by_input
             .into_values()
-            .filter(|g| g.len() >= min_size)
-            .collect();
-        groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.len()), g[0]));
-        if groups.first()?.len() < txs.len().div_ceil(10) {
+            .filter_map(|(_, g)| (!g.is_empty()).then_some(g))
+            .partition(|g| g.len() <= share);
+        if short.is_empty() && groups.is_empty() {
             return None;
         }
-        groups.truncate(MAX_GROUPS);
+        groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.len()), g[0]));
+        groups.truncate(MAX_SAMPLED_GROUPS);
         Some(Self {
             target: target.into(),
-            groups,
+            long: groups,
+            short,
         })
     }
 
@@ -89,14 +93,16 @@ impl Calls {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<PrefixRun, EngineError> {
-        let group = &self.groups[0];
+        let Some(group) = self.long.first() else {
+            return Ok(PrefixRun::Unavailable);
+        };
         let prefix = group[SAMPLE - 1] + 1;
         if group.len() * 5 < txs.len() * 3 || prefix > MAX_PREFIX {
             return Ok(PrefixRun::Unavailable);
         }
         // Do not sample this group again on a miss. Identical inputs may
         // select sender-private storage. Common reads alone are insufficient.
-        let group = self.groups.remove(0);
+        let group = self.long.remove(0);
         let mut shared = Vec::new();
         let mut completed = 0;
         let output = Sequential.run_until(env, txs, state, natives, prefix, |index, writes| {
@@ -147,7 +153,11 @@ impl Calls {
     /// even if earlier calls outside their group have not yet executed.
     pub(super) fn seed(self, block: &mut Block<'_>, workers: usize) -> usize {
         let mut limit = workers;
-        for group in self.groups {
+        // When many short queues can fill the pool alongside one long
+        // queue, keep the workers and hand off the long chain directly.
+        // As with the worker cap, require a shared write first.
+        let skew = self.long.len() == 1 && self.short.len() >= workers;
+        for group in self.long {
             for &i in &group[..2] {
                 block.scheduler.claim_sample(i);
                 // There are no waiters or outstanding validations to hand off.
@@ -172,6 +182,15 @@ impl Calls {
                 // predicted chain, leaving one extra worker for validation.
                 limit = limit.min(1 + block.txs.len().div_ceil(group.len()));
             }
+        }
+        for group in self.short {
+            for pair in group.windows(2) {
+                block.scheduler.park_sender(pair[0], pair[1]);
+            }
+        }
+        if skew && limit < workers {
+            block.scheduler.prioritize_paths(workers);
+            return workers;
         }
         limit
     }

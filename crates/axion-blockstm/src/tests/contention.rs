@@ -95,10 +95,25 @@ fn sequential_prefix_requires_a_common_change_and_can_decline() {
     }
 }
 
-#[test]
-fn sampled_jobs_are_validated_without_reexecuting_independent_groups() {
-    let (stm, env, txs, state) = counters(&hex!("6004358054600101905500"), 2);
-    let plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+fn check_independent_queues(groups: usize, samples: usize) {
+    let (stm, env, txs, state) = counters(&hex!("6004358054600101905500"), groups);
+    let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+    assert!(matches!(
+        plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap(),
+        PrefixRun::Unavailable
+    ));
+    if samples == 0 {
+        // Only queue heads may start. Inspect a separate scheduler because
+        // claiming a task consumes its ready bit.
+        let mut probe = Block::new(stm.interpreter, &env, &txs, &state, &NoNatives, CALLS).unwrap();
+        Calls::find(&stm, &txs, &NoNatives)
+            .unwrap()
+            .seed(&mut probe, stm.workers.get());
+        for i in 0..groups {
+            assert_eq!(probe.scheduler.next_task(), Some(Task::Execute(i, 0)));
+        }
+        assert_eq!(probe.scheduler.next_task(), None);
+    }
     let out = stm
         .speculate_observing(
             &env,
@@ -108,7 +123,7 @@ fn sampled_jobs_are_validated_without_reexecuting_independent_groups() {
             |block, distinct| {
                 assert!(distinct);
                 let workers = plan.seed(block, stm.workers.get());
-                assert_eq!(block.executions.load(Relaxed), 4);
+                assert_eq!(block.executions.load(Relaxed), samples);
                 workers
             },
             |block| {
@@ -123,6 +138,48 @@ fn sampled_jobs_are_validated_without_reexecuting_independent_groups() {
         out,
         Sequential.execute(&env, &txs, &state, &NoNatives).unwrap()
     );
+}
+
+#[test]
+fn sampled_jobs_are_validated_without_reexecuting_independent_groups() {
+    check_independent_queues(2, 4);
+}
+
+#[test]
+fn pairs_and_triples_link_without_samples_even_when_repeats_start_late() {
+    check_independent_queues(48, 0);
+    check_independent_queues(32, 0);
+}
+
+#[test]
+fn one_long_chain_leaves_workers_for_the_short_queues() {
+    let code = hex!("6004358054600101905500");
+    let (stm, env, mut txs, state) = counters(&code, 2);
+    // Both fixtures sign at index i with the same sender. Keep the even
+    // calls on key zero and spread the odd calls across eight other keys.
+    let (_, _, spread, _) = counters(&code, 16);
+    for (tx, other) in txs.iter_mut().zip(spread).skip(1).step_by(2) {
+        *tx = other;
+    }
+    let mut probe = Block::new(stm.interpreter, &env, &txs, &state, &NoNatives, CALLS).unwrap();
+    let plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+    assert_eq!(plan.seed(&mut probe, stm.workers.get()), stm.workers.get());
+    assert_eq!(probe.executions.load(Relaxed), 2);
+    let out = compare_calls(&stm, &env, &txs, &state);
+    let slots = &out.changes[&TARGET].storage;
+    assert_eq!(slots[&U256::ZERO], U256::from(48));
+    for i in (1..16).step_by(2) {
+        assert_eq!(slots[&U256::from(i)], U256::from(6));
+    }
+}
+
+#[test]
+fn short_queues_still_validate_aliases_between_distinct_arguments() {
+    // Increment storage[k >> 1]. Neighbouring triples share one counter.
+    let out = compare(&hex!("60043560011c8054600101905500"), 32, FULL_GAS);
+    let slots = &out.changes[&TARGET].storage;
+    assert_eq!(slots.len(), 16);
+    assert!(slots.values().all(|value| *value == U256::from(6)));
 }
 
 #[test]

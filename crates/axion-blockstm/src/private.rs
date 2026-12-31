@@ -146,13 +146,14 @@ impl Lane {
             );
         }
         self.accounts.reserve(queue.len());
+        let mut writes = Vec::new();
         for (i, outcome) in queue {
             let from = Address::from(block.txs[i].sender);
             if from == target || from == block.env.coinbase {
                 return Ok(false);
             }
             self.attempted += 1;
-            let (run, writes) = match block.execute(&mut evm, i) {
+            let run = match block.execute_into(&mut evm, i, &mut writes) {
                 Ok(done) => done,
                 Err(Stop::Fatal(error)) => return Err(error),
                 Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(false),
@@ -174,7 +175,7 @@ impl Lane {
                 db.reads = run.reads;
             }
             let slots = &mut db.slots.cells;
-            for (key, entry) in writes {
+            for (key, entry) in writes.drain(..) {
                 match (key, entry) {
                     (Location::Account(a), Entry::Account(Some(info))) if a == from => {
                         self.accounts.push((a, info));

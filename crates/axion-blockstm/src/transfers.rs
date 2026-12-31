@@ -51,6 +51,7 @@ impl Block<'_> {
         let mut evm = self.evm();
         let mut payments = Vec::with_capacity(part.len());
         let mut fees = U256::ZERO;
+        let mut writes = Vec::new();
         for (offset, tx) in part.iter().enumerate() {
             let from = Address::from(tx.sender);
             let to = Address::from(tx.to().expect("checked payment"));
@@ -75,7 +76,7 @@ impl Block<'_> {
                 }
                 _ => return Ok(None),
             };
-            let (run, writes) = match self.execute(&mut evm, start + offset) {
+            let run = match self.execute_into(&mut evm, start + offset, &mut writes) {
                 Ok(result) => result,
                 Err(Stop::Fatal(e)) => return Err(e),
                 Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(None),
@@ -96,7 +97,7 @@ impl Block<'_> {
             evm.ctx.journaled_state.db_mut().reads = run.reads;
             let mut sender = None;
             let mut recipient = None;
-            for (location, entry) in writes {
+            for (location, entry) in writes.drain(..) {
                 match (location, entry) {
                     (Location::Account(a), Entry::Account(Some(info)))
                         if a == from && info.code_hash == KECCAK_EMPTY =>

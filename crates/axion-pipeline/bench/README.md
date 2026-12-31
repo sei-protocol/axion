@@ -334,3 +334,188 @@ For the native diagnostic set `AXION_FOLLOW_BENCH="$LOADS/transfer"`,
 swapping the binary arguments for the second run. Restore the build labels
 before pooling. The threshold control changes only the serial condition in
 `PendingLeaves::hash` to `rows.len() + 1 < 1024`.
+
+## Independent native transfers
+
+The original `transfer` fixture moves zero wei. Each transaction pays the
+fee and increments a nonce without crediting its recipient. The
+[new fixtures](../../axion-giga/examples/frontier/README.md#reproduction)
+keep the same sender and recipient pairs and move one wei. All three
+fixtures consume 21,000 gas per successful transaction.
+
+### When the payments can run together
+
+On revm, every sender and recipient must be distinct across the entire
+road. Workers execute the original VM on the same immutable parent.
+Every execution must succeed. Each transaction can access its own
+endpoints, check that the registry is unwritten and credit the collector.
+The path excludes calls to code, native contracts, storage changes,
+account deletion and reads of the fee collector.
+
+In transaction order, no earlier payment changes either endpoint of the
+next payment or the registry. Each worker therefore saw the same inputs
+as in sequential execution. The merge checks each declared gas limit
+against the remaining block budget before deducting actual use. Nobody
+observes intermediate fee credits, so the merge can add the nonnegative
+fees once with checked arithmetic. The engine publishes no changes until
+the full road qualifies. A failed eligibility check returns the original
+road to ordinary execution. Fatal VM or state errors during execution
+still propagate.
+
+The ordinary scheduler discounts 21,000 intrinsic gas per transaction.
+A batch of 21,000-gas transfers therefore could never clear the default
+four-million-gas threshold. Independent payments avoid the shared write
+log and its validation pass, so their threshold now counts the full
+declared gas. With multiple workers and the default settings, 190 tight
+payments stay sequential and 191 qualify for the independence check.
+Shared endpoints and rejected payments retain the old scheduling rule.
+
+To check the cutoff, we temporarily set `min_gas` to zero in the paired
+benchmark and compared against sequential execution on `transfer-tight`.
+With eight workers, parallel execution won 83/400 engine comparisons at
+100 transactions, 128/200 at 200, 120/160 at 250, 134/160 at 500 and
+37/40 at 1,000. This suggests a crossover between 100 and 200 under
+these conditions. It will depend on hardware and load.
+
+### Isolated engine results
+
+We alternated binaries after each road, measuring the engine separately
+from decoding, planning outside the engine, sealing and applying changes.
+The wall interval in this test includes those stages without pipelining.
+Each row covers four passes of 40 roads. Percentages use the median
+paired change in elapsed time.
+
+| Fixture | Engine | Engine wins | Whole road | Whole road wins |
+| --- | ---: | ---: | ---: | ---: |
+| `transfer` | +4.2% | 73/160 | −0.5% | 84/160 |
+| `transfer-one` | −16.4% | 115/160 | −3.0% | 90/160 |
+| `transfer-tight` | −42.4% | 140/160 | −8.4% | 110/160 |
+
+The clearest engine gain is for one-wei transfers that previously ran
+sequentially. The zero-value control had no consistent isolated gain.
+Concurrent follower wall times include contention with recovery and
+sealing. They cannot isolate the engine effect.
+
+The two builds agreed on gas, receipt counts and five hashes on all
+480 paired native roads, 240 ERC-20 roads and 224 mixed roads. Each
+build also checked its block outputs against sequential execution.
+A further pass compared individual outcomes on all 60,000 signed native
+transactions. The control workloads showed variation in both directions.
+For example, the median wall time for disjoint ERC-20 transfers rose
+2.1% even though token calldata excludes this optimisation.
+
+### Follower results against `daee46c`
+
+Each pair replays the same 20,000 signed transactions in roads of 500.
+A cached sender was recovered before the clock started. On a cold replay
+all signatures require recovery. Each of the execution, recovery and sealing
+pools has eight workers. We report the median of the percentage changes
+in wall time for individual pairs. A negative change means less time.
+The time columns sum all passes.
+
+| Payment | Gas limit | Sender cache | Baseline (s) | New (s) | Median change | New faster |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 0 wei | 200,000 | Full | 7.342 | 4.920 | −23.8% | 16/24 |
+| 1 wei | 200,000 | Full | 8.434 | 7.767 | −12.2% | 15/24 |
+| 1 wei | 21,000 | Full | 16.045 | 11.695 | +3.3% | 11/24 |
+| 0 wei | 200,000 | Cold | 8.611 | 7.676 | −5.1% | 11/16 |
+| 1 wei | 200,000 | Cold | 7.324 | 6.663 | −2.5% | 9/16 |
+| 1 wei | 21,000 | Cold | 6.355 | 6.647 | −6.5% | 9/16 |
+
+On the 200,000-gas payments with full reuse, both launch orders favoured
+the new engine on median wall time. The magnitude varied across builds.
+For example, before the change to count intrinsic gas, the median gains
+with full reuse were just 1.2% for zero wei and 3.9% for one wei.
+Both versions already ran these fixtures on the independent path.
+
+The 21,000-gas result is particularly sensitive to host load. A single
+cached baseline pass took 7.823 s. Dropping that pair would change the
+aggregate from 27.1% less time to 29.6% more. All samples are retained.
+
+We repeated only the cached 21,000-gas case, with 32 passes in each
+launch order. Across those 64 pairs, wall time fell from 12.366 s to
+9.613 s. The median change was −20.2% with 52 wins. Including the
+original 24, the median change across all 88 pairs was −16.9% with
+63 wins. Cold results are weaker. The new build won nine of 16 tight
+pairs but took 4.6% longer in total.
+
+### Original zero-value regression
+
+We compared the latest build directly with `6d606ea`, before the sealing
+changes. Across 64 cached pairs on `transfer`, the new build won 37 times.
+Total wall time fell from 8.985 s to 8.532 s (−5.0%). The median change
+was −3.3%. Total sealing time fell from 1.997 s to 1.616 s, while time
+waiting for sealing rose from 21 ms to 42 ms. The earlier 7.3% aggregate
+slowdown did not recur. Given the variation across runs, the evidence for
+a speedup on zero-value calls is weaker than for one-wei payments.
+
+### Reproduction
+
+Generate the signed fixtures using the updated script. Follow the
+[isolated stage instructions](../../axion-flat-state/README.md#reproduce)
+with `base=daee46c9897022cb3b91cea80a506b4cc4f265b6`. Use the same
+two mimalloc follower builds as in [the sealing comparison](#reproduce-the-comparison).
+Both versions already support the replay barrier.
+
+```sh
+export ENGINE=1 ROAD=500 RAYON_NUM_THREADS=8
+export AXION_RECOVER_THREADS=8 AXION_SEAL_THREADS=8
+driver=crates/axion-pipeline/bench/paired.py
+native="$LOADS/transfer,$LOADS/transfer-one,$LOADS/transfer-tight"
+reverse="$LOADS/transfer-tight,$LOADS/transfer-one,$LOADS/transfer"
+unset CHECK_OUTPUT RECOVERY_ONLY
+nice -n 19 python3 -B "$lab/stages.py" "$ref/$bin" "$bin" "$native" 20000 500 8 4 1 > target/native.csv
+CHECK_OUTPUT=1 nice -n 19 python3 -B "$lab/stages.py" "$ref/$bin" "$bin" "$native" 20000 500 8 1 1 > target/outcomes.csv
+python3 -B "$lab/stages_report.py" target/native.csv
+export AXION_FOLLOW_BENCH="$native"
+PROFILES=100 PASSES=12 nice -n 19 python3 -B "$driver" "$OLD" "$NEW" target/warm
+export AXION_FOLLOW_BENCH="$reverse"
+PROFILES=100 PASSES=12 nice -n 19 python3 -B "$driver" "$NEW" "$OLD" target/warmswap
+export AXION_FOLLOW_BENCH="$native"
+PROFILES=0 PASSES=8 nice -n 19 python3 -B "$driver" "$OLD" "$NEW" target/cold
+export AXION_FOLLOW_BENCH="$reverse"
+PROFILES=0 PASSES=8 nice -n 19 python3 -B "$driver" "$NEW" "$OLD" target/coldswap
+```
+
+Restore the build labels in the two swapped runs. Group the raw
+`overlap` records by fixture, cache profile and pass in each run, using
+`overlap.read_log`. Keep all passes, including startup and outliers.
+Use `stages_report.read_pairs` for the individual engine measurements.
+The summary script prints speed ratios in the opposite direction.
+
+```sh
+PYTHONPATH=crates/axion-pipeline/bench python3 -B - <<'PY'
+from collections import defaultdict
+from pathlib import Path
+from statistics import median
+from overlap import read_log
+
+pairs = defaultdict(list)
+for tag in ("warm", "warmswap", "cold", "coldswap"):
+    a, b = [read_log(Path("target", tag, arm + ".log")) for arm in ("base", "candidate")]
+    if tag.endswith("swap"):
+        a, b = b, a
+    for profile, rows in a.items():
+        assert rows.keys() == b[profile].keys()
+        for key, row in rows.items():
+            pairs[key[0], profile].append((row["wall"], b[profile][key]["wall"]))
+for key, data in pairs.items():
+    seconds = [round(sum(column) / 1e9, 3) for column in zip(*data)]
+    change = 100 * (median(y / x for x, y in data) - 1)
+    print(key, seconds, round(change, 1), sum(y < x for x, y in data), len(data))
+PY
+```
+
+For the 64 extra cached pairs, repeat both warm commands with
+`AXION_FOLLOW_BENCH="$LOADS/transfer-tight"`, 32 passes each and fresh
+output paths. Repeat with `transfer` and the earlier `6d606ea` baseline
+built with the same barrier to check the original sealing regression.
+
+For the batch size experiment, start with `0772066`. The pilot used
+`account` in place of `account_without_code` for the final collector read
+in both arms. The fixture collector has no code. In one copy,
+replace `stm: BlockStm::default()` in
+`frontier/paired.rs` with `stm: BlockStm { min_gas: 0, ..BlockStm::default() }`.
+Compare the two frontier binaries with `stages.py`, arm 1, on
+`transfer-tight`. Use four passes at 500 transactions and two at the
+other sizes.

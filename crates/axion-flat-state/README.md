@@ -316,11 +316,11 @@ Each replacement has a separate immutable value with its own height
 header. The old header is part of the lattice input and determines
 the previous modification height in the BUD leaf.
 
-A lookup in a pending block or the current shards borrows the key and
-row. Only emitted changes acquire references. A found key with no value
-masks older layers, including when a parent deletes a slot and its child
-recreates it. Reads through a frozen layer, a redb snapshot cache or the
-changelog can share the value. They still allocate a key when staging.
+A lookup in a pending block, a current shard or a frozen layer borrows
+the key and row. Only emitted changes acquire references. A found key
+with no value masks older layers, including when a parent deletes a
+slot and its child recreates it. Reads through the redb snapshot cache
+or the changelog share the value. They still allocate a key when staging.
 A backing that implements only `Rows::get` moves the returned value into
 a shared handle.
 
@@ -328,7 +328,7 @@ After the parent applies, its new row can move into a frozen layer.
 Releasing that layer leaves the child's old value intact. The child
 holds no reference to the layer. Saves, cache eviction and replacement
 of a changelog row cannot alter previously returned bytes. The redb
-cache charges three extra machine words per entry against its existing
+cache charges two extra machine words per entry against its existing
 byte budget. Read-ahead and admission use the same shared read interface.
 
 `Pending::shared_changes` supplies the compact cursor, seal, proof and
@@ -443,6 +443,87 @@ references on 556,000 signed transactions across 28 schedules and
 matched across revisions on all 1,224 roads. Each build reported 97
 discarded opening calls, zero reruns and zero fallbacks. Sharing rows
 does not change which calls the VM executes.
+
+### Smaller row handles and frozen keys
+
+The first shared layout above used a two-word key handle. Every pending
+change had four words, even when both values were absent. We now store
+the key length alongside its immutable bytes. The key, old value and new
+value each take one word. On a 64-bit build the descriptor falls from
+32 to 24 bytes. Comparing just the bytes preserves the same ordering for
+physical writes, borrowed lookups and prefix scans, including when a
+57-byte storage key precedes a 25-byte account key.
+
+Keys and values need only strong references. The layer itself still
+supports weak references. A child staging over a frozen layer borrows a
+resident key even for a tombstone, and retains it only on an emitted
+change. The tombstone still hides the backing row. A miss still searches
+the next layer. The child can outlive the layer without keeping it alive.
+
+The changelog now receives a frozen layer through `Store::save_layer`.
+It syncs history, appends the same row bytes, syncs the shard logs and
+commits the tip before installing values in memory. The index takes a
+reference to each replacement in place of cloning its byte buffer under
+the shard lock. Keys are still copied. Redb streams the existing borrowed
+change iterator. The ordinary `Store::save` interface remains available.
+
+#### Memory per 100,000 rows
+
+The baseline is `bce6450`, the shared layout measured above. The
+candidate is `3679493`, including the frozen lookup in `f270015`. We repeated
+the [single-worker test](#live-memory-after-apply), also freezing the
+state and staging the same rewrite on the frozen layer. The last two
+rows measure additional live heap requests in MB. Drop the first plan
+before freezing, and exclude the freeze itself from the second delta.
+
+| Scenario | Accounts before | After | Slots before | After |
+| --- | ---: | ---: | ---: | ---: |
+| In memory, no base | 19.39 | 17.12 | 21.79 | 19.52 |
+| Fresh rows over an empty base | 22.81 | 19.08 | 25.21 | 21.48 |
+| Pending rewrite, resident | 12.90 | 11.30 | 12.10 | 10.50 |
+| Pending rewrite, frozen | 17.70 | 11.30 | 20.10 | 10.50 |
+
+For a resident rewrite the descriptor saves eight bytes and the new
+value saves one eight-byte weak count. The old row is already live.
+For a frozen rewrite the new plan also avoids allocating a key. This
+does not remove the allocation for the replacement value or its buffer.
+The probe excludes allocator metadata, fragmentation and stack space.
+
+#### Checking signed inputs and follower time
+
+We tested the smaller handles against `bce6450` on in-memory genesis,
+before adding the frozen lookup and changelog changes.
+The signed checks use the same 28 schedules and 556,000 inputs as above
+and 56,000 more on mode 51. With `FOLLOW_PLAN=1 CHECK_OUTPUT=1` both
+executables matched their serial references. All five hashes, gas and
+receipt counts agreed across builds on 1,224 roads. Each build discarded
+97 opening calls with zero validation aborts, blocked attempts or restarts.
+
+The follower comparison used the same five fixtures and mimalloc setup
+as the [earlier replay](#follower-replay). For each build order we ran
+four passes per fixture with cached senders and two with cold recovery.
+The second order reversed both binaries and fixtures. Each pair covered
+20,000 calls over 40 roads. We kept every sample and report median
+paired changes in elapsed time.
+
+| Sender cache | Pairs | Apply | Wall | Wall wins | Wall first order | Wall reverse order |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | 40 | +2.5% | −2.7% | 22 | −13.3% | +7.6% |
+| Empty | 20 | +1.0% | −4.1% | 12 | −5.0% | +4.4% |
+
+Both wall medians changed sign with launch order. Summed cold wall
+time rose from 15.86 to 22.77 seconds. These runs show no consistent
+throughput gain. They exclude saving and therefore measure neither
+borrowing keys from a frozen layer nor retaining changelog values.
+
+The changelog regression saves two successive layers through the split store.
+It compares the tip and every shard log byte for byte with the original
+writer, checks identity of the retained values and releases both frozen
+layers. After overwriting one slot and deleting the other, it checks the
+old bytes and reopens the store. A separate redb smoke test with
+`STORE=1 KNOWN=1 ROAD=10` on `flow-tail` and `transfer-one` crossed the
+save interval. Each build ran 2,000 roads per fixture and returned the
+same displayed 16 hex digits of the final app hash.
 
 ## Reproduce
 

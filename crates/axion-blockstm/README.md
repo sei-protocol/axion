@@ -183,8 +183,9 @@ research schedules retain their own dispatch.
    those four calls. If any slot survives, continue in the same VM with
    the same gas pool, outcomes, batch checks and state cache. If the
    intersection empties, an input is rejected or the sample exceeds
-   the storage bound, discard the private prefix and skip that group
-   when seeding STM. A state or execution error propagates normally.
+   the storage bound, skip that group when seeding STM. The [private
+   books](#private-books) path can reuse a disjoint opening pair.
+   Otherwise discard the prefix. State and execution errors propagate.
 3. With distinct senders, run the first two transactions of each
    remaining group as ordinary STM jobs before starting the workers.
    Their writes and reads stay in multi-version memory and the run
@@ -206,11 +207,81 @@ block.
 
 For engine arm 1 in `frontier`, `action=0` now identifies direct
 sequential execution. A later switch from STM has `action=1` and
-`fallback=1`. The `discarded` column counts executed transactions
-in a declined sequential prefix. The `reruns` column still counts
-validation aborts. Neither column counts waits on estimates.
+`fallback=1`. The `discarded` column counts executed transactions lost
+in a declined prefix or private trial. The `verified` column counts
+certified suffix calls. The `reruns` column counts validation aborts.
+These columns exclude waits on estimates.
 
-## Checking the dispatch
+## Private books
+
+The earlier schedule regressed on `clob`. All orders have identical
+calldata but select a book by sender. With no common slot after two
+calls, the executor threw away those calls and started STM from scratch.
+
+Starting with `7f41556`, the revm path can keep both calls. It requires
+one destination, identical full inputs, zero value and distinct senders.
+The two opening calls must each change destination storage, with no slot
+changed by both. That observation only selects a trial.
+
+Each worker runs short queues against the **same post-prefix state**.
+Calls in a queue see earlier writes in that queue. Record every accessed
+destination slot, including read-only and reverted accesses. Sort the
+unique keys from each queue together. If a key appears in more than one
+queue, every occurrence must be read-only. Thus no omitted cross-queue
+write can change a read, and each final written slot has one owner.
+
+Suffix calls may read only their own sender and the destination, apart
+from the fixed registry check. Only sender account changes, destination
+storage writes and ordinary fee credits are allowed. Check remaining gas
+in transaction order while keeping the original block gas limit visible
+to the VM. A rejected call, a conflict or a failed eligibility check
+sends the original road to STM. State read errors propagate. On success,
+merge the final slots, accounts and fees into the prefix and return the
+outcomes in order. No tentative result reaches the parent state.
+
+On 26 signed schedules, 1,032 roads and 516,000 transactions matched
+sequential execution and the previous build. There were no late
+fallbacks. The 40 private roads retained 80 opening calls, verified
+19,920 suffix calls and discarded none. Another 20 roads of `mix-clob`
+used the same check. Arm 51 passed a separate 56,000-input comparison.
+
+The following changes are medians of paired elapsed times on eight
+workers. Each engine and whole-road comparison uses 160 pairs of 500
+orders each. Each follower pair covers a fresh chain of 20,000 orders.
+We pooled both launch orders, keeping all samples.
+
+| Private books | Against `6fa3d86` | Against `407ab46` |
+| --- | ---: | ---: |
+| Engine | −15.7% (127/160 faster) | −7.8% (106/160 faster) |
+| Whole road | −5.6% (105/160) | −3.2% (95/160) |
+| Warm follower | −10.5% (33/48) | −9.7% (36/48) |
+| Cold follower | −16.3% (7/8) | −0.3% (4/8) |
+
+Total engine time fell on all four passes against each baseline. In a
+separate 80-pair run against the sequential VM, the median speedups
+were 3.68× in the engine and 1.74× over the whole road.
+
+The warm result varied across runs. In the first 16 pairs against
+`6fa3d86`, the median rose 5.0% and summed time fell 1.6%. Across
+all 48, summed time fell from 18.520 to 16.802 seconds. Against
+`407ab46`, it fell from 18.454 to 16.272 seconds. The cold sample
+is small and showed little difference from the older build. These
+local replays do not establish a network throughput gain.
+
+Against `6fa3d86` we also ran 160 pairs per control, split equally
+between the two fixture orders. No control saw validation aborts or late
+fallbacks. Most shared schedules never take the private path. Small
+changes with opposite signs for the median and total are inconclusive.
+
+| Control | Median engine | Summed engine | Median whole road |
+| --- | ---: | ---: | ---: |
+| One shared book | +1.0% | −0.4% | +0.7% |
+| Four books | −3.9% | +1.8% | −3.1% |
+| Four books, mixed methods | −4.6% | +1.5% | −2.7% |
+| Private and shared books by road | −8.6% | −8.2% | −2.6% |
+| Shared ERC-20 | −2.7% | −13.9% | −1.7% |
+
+## Checking the dispatch on `6fa3d86`
 
 We compared `6fa3d86` with `407ab46` on 26 signed schedules. The
 separate output check matched the sequential engine on 516,000 inputs.
@@ -272,8 +343,8 @@ mixed-method case the new engine won 79 of 80 pairs.
 The prefix check discarded 354 completed calls. Private books accounted
 for 160, exactly two per road. The other 194 came from the blended
 book schedules. Identical inputs are therefore a real cost on private
-storage even when validation never aborts. The Zipf case also shows
-why fewer aborts alone do not establish a wall-time gain.
+storage in that build even when validation never aborts. The Zipf case
+also shows why fewer aborts alone do not establish a wall-time gain.
 
 ## Follower results with repeated calls
 
@@ -315,8 +386,8 @@ fixture. Values above one mean the new scheduler was faster.
 | Four books, mixed methods | 2.02× | 1.47× |
 | Private books | 2.98× | 1.66× |
 
-On one shared book, the new engine stays near sequential speed. On
-private books the old parallel path remains preferable. In a separate
+On one shared book, `6fa3d86` stayed near sequential speed. On
+private books, it regressed relative to `407ab46`. In a separate
 four-pass comparison with the old build, the new one took 8.1% longer
 in the engine on the median private road. Across those 160 pairs,
 median whole-road time fell 1.1% while summed whole-road time rose
@@ -483,3 +554,18 @@ PAIRED=1 nice -n 19 "$NEW" "$files" 20000 500 8 2 0,1 > "$out/reference.csv"
 
 Match on fixture, repetition and road number. For each fixture, take
 the median of the per-road ratio of arm 0 time to arm 1 time.
+
+### Replaying private books
+
+Use `7f41556` as `NEW` and repeat with `6fa3d86` and `407ab46`
+as `OLD`. Use the same `run_pair` and the per-road median calculation
+above. Run `run_pair private 4 clob`. Against `6fa3d86`, also run
+`run_pair controls 2 clob-shared clob-4 flow-cross mix-clob erc20-shared`
+and repeat in reverse fixture order with a new output name.
+For the reference comparison, set `files="$LOADS/clob"` in the paired
+arm 0 and 1 command above.
+
+Use the same follower setup on `$LOADS/clob` with `ENGINE=1`,
+`PROFILES=100` and both `PASSES=8` and `PASSES=16`. For each setting,
+run both binary orders and pool the results after restoring labels.
+For the cold comparison, use `PROFILES=0 PASSES=4` in both orders.

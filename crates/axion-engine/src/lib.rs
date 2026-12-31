@@ -782,9 +782,33 @@ impl Engine for Sequential {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        // An empty prefix can only decline for wide fees.
+        match self.try_prefix(env, txs, state, natives, 0, |_, _| true)? {
+            Some(output) => Ok(output),
+            None => Evm2Sequential.execute(env, txs, state, natives),
+        }
+    }
+}
+
+impl Sequential {
+    /// Start a sequential run and inspect the first `prefix` transactions.
+    /// Declining any of their write sets or rejecting a transaction in the
+    /// prefix drops the private cache and returns no output. On acceptance
+    /// the same VM finishes the block, including its gas and batch checks.
+    /// A prefix longer than the block or a wide-fee block also returns
+    /// `None`, since the required revm write sets are unavailable.
+    pub fn try_prefix(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        prefix: usize,
+        mut accept: impl FnMut(usize, &EvmState) -> bool,
+    ) -> Result<Option<EngineOutput>, EngineError> {
         // Revm stores the base fee as u64 and multiplies gas_limit * gas_price in u128.
-        if needs_wide_engine(env, txs) {
-            return Evm2Sequential.execute(env, txs, state, natives);
+        if prefix > txs.len() || needs_wide_engine(env, txs) {
+            return Ok(None);
         }
         let pq_active =
             axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
@@ -793,13 +817,19 @@ impl Engine for Sequential {
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
         let mut interrupted = InterruptedBatches::default();
-        for tx in txs {
+        for (index, tx) in txs.iter().enumerate() {
             if let Some(reason) = interrupted.refusal(tx) {
+                if index < prefix {
+                    return Ok(None);
+                }
                 outcomes.push(Outcome::Rejected(reason));
                 continue;
             }
             if tx.gas_limit() > remaining {
                 interrupted.reject(tx);
+                if index < prefix {
+                    return Ok(None);
+                }
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
@@ -834,6 +864,9 @@ impl Engine for Sequential {
                 .map_err(EngineError::State)?;
                 if let Err(reason) = verdict {
                     interrupted.reject(tx);
+                    if index < prefix {
+                        return Ok(None);
+                    }
                     outcomes.push(Outcome::Rejected(Refusal::Unauthorized(reason)));
                     continue;
                 }
@@ -847,6 +880,9 @@ impl Engine for Sequential {
                 Ok(result) => ExecResultAndState::new(result, state),
                 Err(EVMError::Transaction(error)) => {
                     interrupted.reject(tx);
+                    if index < prefix {
+                        return Ok(None);
+                    }
                     outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;
                 }
@@ -874,6 +910,9 @@ impl Engine for Sequential {
                 }),
                 base_fee_reward,
             )?;
+            if index < prefix && !accept(index, &outcome.state) {
+                return Ok(None);
+            }
             remaining = remaining.saturating_sub(gas_used);
             evm.commit(outcome.state);
             // revm pays the coinbase the tip; Giga also credits it the base fee.
@@ -892,7 +931,7 @@ impl Engine for Sequential {
             outcomes.push(Outcome::Executed(outcome.result));
         }
         let changes = cache_changes(&evm.ctx.journaled_state.db().cache);
-        Ok(EngineOutput { outcomes, changes })
+        Ok(Some(EngineOutput { outcomes, changes }))
     }
 }
 

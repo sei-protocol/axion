@@ -484,9 +484,8 @@ impl<'a> Memory<'a> {
         Ok(None)
     }
 
-    /// Sample only after all STM workers have joined. Keep the work
+    /// Sample before starting STM workers or after they join. Keep the work
     /// bounded even if one call produced a very large write set.
-    #[cfg(feature = "exact-repair")]
     pub(crate) fn sample_slots(&self, tx: usize, limit: usize) -> Option<Vec<Location>> {
         let written = self
             .written

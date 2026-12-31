@@ -122,6 +122,17 @@ impl Scheduler {
         *self.ready_exec[tx / 64].get_mut() &= !(1u64 << (tx % 64));
     }
 
+    /// Claim an ordinary first execution before starting any workers.
+    /// The caller supplies an unlinked, ready job with no sender edges.
+    pub(crate) fn claim_sample(&mut self, tx: usize) {
+        let status = self.status[tx].get_mut().unwrap();
+        debug_assert_eq!(*status, (0, Status::Ready));
+        debug_assert!(self.dependents[tx].get_mut().unwrap().sender_next.is_none());
+        *self.ready_exec[tx / 64].get_mut() &= !(1u64 << (tx % 64));
+        status.1 = Status::Executing;
+        self.num_active.fetch_add(1, SeqCst);
+    }
+
     /// Optional queue ordering only. An edge always points forward,
     /// consumes an empty handoff slot and parks a previously ready call.
     /// No sender edge is overwritten and no memory estimate is created.

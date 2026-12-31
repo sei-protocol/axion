@@ -91,13 +91,24 @@ impl Engine for Probe {
                 Sequential.execute(env, txs, state, natives)?,
                 RepairStats::default(),
             ),
-            1 => (
-                self.stm.execute(env, txs, state, natives)?,
-                RepairStats {
-                    action: 1,
+            1 => {
+                // The harness runs one engine at a time. Distinguish a direct
+                // sequential choice from both clean STM and a late fallback.
+                let serial = METRICS.roads[2].load(Relaxed);
+                let discarded = METRICS.discarded_prefix.load(Relaxed);
+                let output = self.stm.execute(env, txs, state, natives)?;
+                let sequential = METRICS.roads[2].load(Relaxed) != serial;
+                let stats = RepairStats {
+                    sequential,
+                    action: usize::from(!sequential),
+                    discarded: METRICS
+                        .discarded_prefix
+                        .load(Relaxed)
+                        .wrapping_sub(discarded) as usize,
                     ..Default::default()
-                },
-            ),
+                };
+                (output, stats)
+            }
             _ => self
                 .repair
                 .as_ref()

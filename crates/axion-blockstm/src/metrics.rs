@@ -15,7 +15,7 @@ pub enum RoadOutcome {
     Parallel = 0,
     /// Speculative execution fell back to sequential execution.
     Fallback = 1,
-    /// Road skipped speculation (single worker or below tx/gas thresholds).
+    /// Road skipped speculation (worker, size, gas or shared-write policy).
     Sequential = 2,
 }
 
@@ -47,6 +47,8 @@ impl ConflictKind {
 pub struct Metrics {
     /// Roads executed, indexed by [`RoadOutcome`].
     pub roads: [AtomicU64; RoadOutcome::ALL.len()],
+    /// Executed transactions discarded when a sequential prefix declines.
+    pub discarded_prefix: AtomicU64,
     /// Total validation aborts (speculative transaction reruns).
     pub reruns: AtomicU64,
     /// Validation conflicts, indexed by [`ConflictKind`].
@@ -61,6 +63,7 @@ impl Metrics {
     const fn new() -> Self {
         Self {
             roads: [const { AtomicU64::new(0) }; RoadOutcome::ALL.len()],
+            discarded_prefix: AtomicU64::new(0),
             reruns: AtomicU64::new(0),
             conflicts: [const { AtomicU64::new(0) }; ConflictKind::ALL.len()],
             rerun_depth_buckets: [const { AtomicU64::new(0) }; RERUN_DEPTH_BOUNDS.len() + 1],

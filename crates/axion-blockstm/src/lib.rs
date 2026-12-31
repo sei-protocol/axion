@@ -10,6 +10,7 @@
 //! [`Sequential`] engine's.
 
 mod codes;
+mod contention;
 #[cfg(feature = "exact-repair")]
 mod estimate;
 mod evm2_vm;
@@ -160,8 +161,8 @@ impl BlockStm {
         gas >= self.min_gas
     }
 
-    /// Runs the block in parallel, or `None` when it needs the sequential
-    /// engine instead.
+    /// Try the specialised schedules and ordinary STM. A missing output
+    /// requests a fresh sequential run against the original pre-state.
     fn speculate(
         &self,
         env: &Env,
@@ -178,11 +179,31 @@ impl BlockStm {
                 return Ok(Some(output));
             }
         }
-        self.speculate_observing(env, txs, state, natives, |_| {}, |_| {})
+        let mut calls = contention::Calls::find(self, txs, natives);
+        if let Some(plan) = &mut calls {
+            if let Some(output) = plan.try_sequential(env, txs, state, natives)? {
+                METRICS.record_sequential();
+                return Ok(Some(output));
+            }
+        }
+        self.speculate_observing(
+            env,
+            txs,
+            state,
+            natives,
+            |block, distinct| {
+                let workers = self.workers.get();
+                match calls {
+                    Some(plan) if distinct => plan.seed(block, workers),
+                    _ => workers,
+                }
+            },
+            |_| {},
+        )
     }
 
-    // The ordinary engine supplies a no-op, monomorphized away. A research
-    // observer sees one joined attempt with its own local counters. It runs
+    // Preparation gets the distinct-sender flag and returns the worker count.
+    // A research observer sees one joined attempt with local counters. It runs
     // before finish can consume the read sets or repair a gas-limited suffix.
     fn speculate_observing(
         &self,
@@ -190,7 +211,7 @@ impl BlockStm {
         txs: &[DecodedTx],
         state: &dyn PreState,
         natives: &dyn Natives,
-        prepare: impl FnOnce(&mut Scheduler),
+        prepare: impl FnOnce(&mut Block<'_>, bool) -> usize,
         observe: impl FnOnce(&Block<'_>),
     ) -> Result<Option<EngineOutput>, EngineError> {
         if !self.parallel(txs) {
@@ -212,9 +233,9 @@ impl BlockStm {
                 Some((previous, Location::Account(Address::from(tx.sender))))
             }));
         // Optional hints have lower priority than all real sender edges.
-        prepare(scheduler);
+        let workers = prepare(&mut block, last.len() == txs.len());
         rayon::scope(|scope| {
-            for _ in 1..self.workers.get() {
+            for _ in 1..workers {
                 scope.spawn(|_| block.work());
             }
             block.work();
@@ -933,6 +954,7 @@ impl<S: SlotView> Database for MemoryDb<'_, S> {
 
 #[cfg(test)]
 mod tests {
+    mod contention;
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
     use alloy_eips::eip2718::Encodable2718;
@@ -1029,7 +1051,14 @@ mod tests {
             };
             // Exercise the scheduler even when every payment is independent.
             let parallel = engine
-                .speculate_observing(&env, &txs, &state, &NoNatives, |_| {}, |_| {})
+                .speculate_observing(
+                    &env,
+                    &txs,
+                    &state,
+                    &NoNatives,
+                    |_, _| engine.workers.get(),
+                    |_| {},
+                )
                 .expect("execute")
                 .unwrap_or_else(|| panic!("{interpreter:?} fell back to sequential"));
             let sequential = interpreter
@@ -1143,7 +1172,14 @@ mod tests {
             .expect("disjoint payments");
         let stm = |env: &Env| {
             engine
-                .speculate_observing(env, &txs, &state, &NoNatives, |_| {}, |_| {})
+                .speculate_observing(
+                    env,
+                    &txs,
+                    &state,
+                    &NoNatives,
+                    |_, _| engine.workers.get(),
+                    |_| {},
+                )
                 .expect("execute")
                 .expect("parallel STM")
         };

@@ -264,11 +264,13 @@ impl ExactRepair {
                             txs,
                             state,
                             natives,
-                            |scheduler| {
+                            |block, _| {
+                                let scheduler = &mut block.scheduler;
                                 parked = dispatch.seed(scheduler);
                                 if self.mode == 41 && parked > 0 {
                                     priority = scheduler.prioritize_paths(stm.workers.get());
                                 }
+                                stm.workers.get()
                             },
                             |block| {
                                 hot = block.aborts.load(Relaxed) > txs.len() / 8;

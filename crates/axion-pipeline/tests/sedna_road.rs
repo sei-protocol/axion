@@ -1045,6 +1045,52 @@ fn dropped_positions_include_invalid_plain_and_reconstructed_transactions() {
 }
 
 #[test]
+fn shard_positions_do_not_reserve_plain_transaction_storage() {
+    let network = active_network(30_000_000);
+    let state = funded_senders(&network);
+    let wire = fixture(&network, 21_000).remove(0);
+    let lane = lane_id_for(lane_key(1));
+    let signer = SecpSigningKey::from_slice(&[3; 32]).unwrap();
+    let transfer = |nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 1_000_000_000);
+
+    // Repeated copies count at every position but leave the payload incomplete.
+    const SHARDS: usize = 256;
+    for mixed in [false, true] {
+        let mut txs = vec![wire.clone(); SHARDS];
+        let mut lanes = vec![(lane.clone(), SHARDS)];
+        let mut plain = Vec::new();
+        if mixed {
+            // One ordinary row inside the lane and one past its declared end.
+            txs.insert(SHARDS / 2, transfer(0));
+            lanes[0].1 += 1;
+            txs.push(transfer(1));
+            plain.push(txs[SHARDS / 2].as_ptr());
+            plain.push(txs.last().unwrap().as_ptr());
+        }
+        let (decoded, outcome) = resolve_sedna_road(
+            &network,
+            road(1, txs),
+            &mut lanes,
+            &mut Accumulator::new(),
+            &state,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(outcome.verified_bundles, SHARDS);
+        assert!(outcome.decoded.is_empty());
+        let kept = decoded.into_txs();
+        assert!(kept.iter().map(Vec::as_ptr).eq(plain));
+        if mixed {
+            assert_eq!(lanes, [(lane.clone(), 1), (LaneId::default(), 1)]);
+            assert!(kept.capacity() < SHARDS);
+        } else {
+            assert_eq!(lanes, [(lane.clone(), 0)]);
+            assert_eq!(kept.capacity(), 0);
+        }
+    }
+}
+
+#[test]
 fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
     let network = active_network(30_000_000);
     let bundles = fixture(&network, 21_000);
@@ -1459,11 +1505,35 @@ mod pq_sedna {
         }
     }
 
+    // The overlap benchmark permits one decoder to work ahead of apply.
+    // Wait only on a real parent read, including retry-first gas accounting.
+    struct ReplayParent<'a> {
+        state: &'a std::sync::Mutex<FlatState>,
+        next: std::cell::Cell<u64>,
+        applied: std::sync::mpsc::Receiver<u64>,
+    }
+
+    impl axion_pipeline::decoding::SednaLedger for ReplayParent<'_> {
+        fn read_parent<T>(
+            &self,
+            height: u64,
+            read: impl FnOnce(&FlatState) -> Result<T, String>,
+        ) -> Result<T, String> {
+            while self.next.get() < height {
+                let next = self.applied.recv().map_err(|e| e.to_string())?;
+                self.next.set(next);
+            }
+            assert_eq!(self.next.get(), height);
+            read(&self.state.lock().unwrap())
+        }
+    }
+
     /// Run in two fresh processes. SEDNA_PLAIN=1 selects the control so
     /// the process-wide signature cache cannot skew the second arm.
     /// Compare the same independently signed transfers through
     /// registry lookup, authorization, EVM, seal and in-memory apply.
-    /// No validator network, consensus, persistent storage or overlap.
+    /// No validator network, consensus or persistent storage. Set
+    /// SEDNA_PIPELINED=1 to overlap decoding with the previous execution.
     #[test]
     #[ignore = "release benchmark, set RAYON_NUM_THREADS explicitly"]
     fn forty_lane_execution() {
@@ -1650,7 +1720,7 @@ mod pq_sedna {
         }
         let mut elapsed = Vec::new();
         let mut admissions = admissions.into_iter();
-        for (block, mut lanes, expected) in cuts {
+        let cuts = cuts.into_iter().map(|(block, lanes, expected)| {
             let height = block.height;
             if let Some(cache) = &ingress {
                 let incoming = if height == 1 { ahead + 1 } else { 1 };
@@ -1660,35 +1730,99 @@ mod pq_sedna {
                     }
                 }
             }
-            let before = axion_pq_auth::auth::verified_so_far().0;
-            let start = Instant::now();
-            let decoded =
-                decode_sedna(&network, block, &mut lanes, &mut acc, &state, &|_| None).unwrap();
-            let parsed = Instant::now();
+            (block, lanes, expected)
+        });
+        let mut apply = |state: &mut FlatState,
+                         decoded: axion_giga::block::Decoded,
+                         expected: Vec<[u8; 32]>| {
             assert_eq!(decoded.txs().len(), count);
-            let planned = plan(&engine, &state, &network, &tip, decoded).unwrap();
+            let planned = plan(&engine, state, &network, &tip, decoded).unwrap();
             let planned_at = Instant::now();
-            let result = commit(&mut state, &network, &tip, planned).unwrap();
+            let result = commit(state, &network, &tip, planned).unwrap();
             let end = Instant::now();
-            assert_eq!(
-                axion_pq_auth::auth::verified_so_far().0 - before,
-                count as u64
-            );
             tip = result.tip;
             let receipts = result.output.receipts;
             assert!(receipts.iter().all(|r| r.status));
             let mut hashes: Vec<_> = receipts.into_iter().map(|r| r.tx_hash).collect();
             hashes.sort_unstable();
             assert_eq!(hashes, expected);
-            assert_eq!(acc.pending_count(), 0);
-            elapsed.push(end - start);
-            println!(
-                "cut={height} plain={plain} txs={count} decode={:?} plan={:?} commit={:?} total={:?}",
-                parsed - start,
-                planned_at - parsed,
-                end - planned_at,
-                end - start
+            (planned_at, end)
+        };
+        if std::env::var("SEDNA_PIPELINED").as_deref() == Ok("1") {
+            use std::sync::{mpsc, Mutex};
+            let state = Mutex::new(state);
+            let before = axion_pq_auth::auth::verified_so_far().0;
+            let start = Instant::now();
+            let mut last = start;
+            std::thread::scope(|scope| {
+                // Rendezvous bounds lookahead to one cut and keeps the
+                // decoder and execution on the same global Rayon pool.
+                let (send, receive) = mpsc::sync_channel(0);
+                let (ack, applied) = mpsc::channel();
+                let parent = ReplayParent {
+                    state: &state,
+                    next: 1.into(),
+                    applied,
+                };
+                let net = &network;
+                scope.spawn(move || {
+                    for (block, mut lanes, expected) in cuts {
+                        let height = block.height;
+                        let started = Instant::now();
+                        let decoded =
+                            decode_sedna(net, block, &mut lanes, &mut acc, &parent, &|_| None)
+                                .unwrap();
+                        let decode = started.elapsed();
+                        assert_eq!(acc.pending_count(), 0);
+                        send.send((height, decoded, expected, decode)).unwrap();
+                    }
+                });
+                for (height, decoded, expected, decode) in receive {
+                    assert_eq!(height, elapsed.len() as u64 + 1);
+                    let parsed = Instant::now();
+                    let (planned, end) = apply(&mut state.lock().unwrap(), decoded, expected);
+                    // The decoder may already have handed off its final cut.
+                    let _ = ack.send(height + 1);
+                    let interval = end - last;
+                    last = end;
+                    elapsed.push(interval);
+                    println!("cut={height} plain={plain} txs={count} decode={decode:?} plan={:?} commit={:?} interval={interval:?}", planned - parsed, end - planned);
+                }
+            });
+            assert_eq!(elapsed.len(), n);
+            assert_eq!(
+                axion_pq_auth::auth::verified_so_far().0 - before,
+                (n * count) as u64
             );
+            let seconds = (last - start).as_secs_f64();
+            println!(
+                "pipelined cuts={n} txs={} seconds={seconds:.4} tps={:.1}",
+                n * count,
+                (n * count) as f64 / seconds
+            );
+        } else {
+            for (block, mut lanes, expected) in cuts {
+                let height = block.height;
+                let before = axion_pq_auth::auth::verified_so_far().0;
+                let start = Instant::now();
+                let decoded =
+                    decode_sedna(&network, block, &mut lanes, &mut acc, &state, &|_| None).unwrap();
+                let parsed = Instant::now();
+                let (planned_at, end) = apply(&mut state, decoded, expected);
+                assert_eq!(
+                    axion_pq_auth::auth::verified_so_far().0 - before,
+                    count as u64
+                );
+                assert_eq!(acc.pending_count(), 0);
+                elapsed.push(end - start);
+                println!(
+                    "cut={height} plain={plain} txs={count} decode={:?} plan={:?} commit={:?} total={:?}",
+                    parsed - start,
+                    planned_at - parsed,
+                    end - planned_at,
+                    end - start
+                );
+            }
         }
         elapsed.sort_unstable();
         println!(

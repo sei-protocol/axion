@@ -91,7 +91,7 @@ Extra groups, repairs and other traffic consume capacity too. The last column ac
 
 ### Matched execution replay
 
-The pipeline test includes registry reads, signature verification, ordering, Block-STM, sealing and in-memory commit. It uses consecutive cuts and 40 synthetic lanes, with all selected lanes delivering. It excludes sender work, RPC, networking, consensus and disk. Timings cover sequential stages without live pipelining. Each arm checks successful receipts against the input hashes and counts one ML-DSA-65 verification per transaction. Use separate processes to isolate the signature cache.
+The pipeline test includes registry reads, signature verification, ordering, Block-STM, sealing and in-memory commit. It uses consecutive cuts and 40 synthetic lanes, with all selected lanes delivering. It excludes sender work, RPC, networking, consensus and disk. The default timing sums sequential decode, plan and commit for each cut. Each arm checks successful receipts against the input hashes and counts one ML-DSA-65 verification per transaction. Use separate processes to isolate the signature cache.
 
 ```sh
 for plain in 1 0; do
@@ -100,6 +100,10 @@ for plain in 1 0; do
     --test sedna_road forty_lane_execution -- --ignored --nocapture
 done
 ```
+
+Set `SEDNA_PIPELINED=1` to let the decoder work one cut ahead while the previous cut executes. Both stages share the global Rayon pool. Reads for gas accounting wait for the applied parent. This uses the replay decoder, so on retry-first cuts it can also wait before authenticating the bundles. Live validators authenticate before that wait and can use separate thread pools.
+
+In this mode `interval` measures the time between completed commits. The first interval includes pipeline startup. The summary counts intervals above 150 ms, and `tps` divides all successful receipts by elapsed time from startup through the last commit. This includes any receipt checks and admission cache inserts on the critical path. Use the sequential mode to compare individual stage costs.
 
 In this example each group supplies 32 independently signed, zero-value transfers without calldata. The plain arm submits them individually. The Sedna arm codes them together and uses round proofs. Use 112, 128 or 141 groups for 3,584, 4,096 or 4,512 transfers per cut respectively. Raising `SEDNA_EXEC_CUTS` from its default of 8 to 40 includes expiry pruning. All input cuts are held in memory before timing. Keep the group size, group count, cut count and thread count identical across arms.
 
@@ -113,7 +117,7 @@ With round proofs the rotating assignment places 94,752 bundles in 80 blocks acr
 
 On active PQ Sedna roads the default proposal policy permits 80 MiB total, including at most 64 MiB of ordinary transactions and evidence. A strict 64 MiB override will trim the workload. Use `SEDNA_GROUPS=3800` with the same expiry spread to fit 64 MiB and a single block per lane under the replay's assignment. Run the selector fixture separately with `cargo test --release --locked -p axion-validator --features pq,sedna --lib forty_lane_sedna_proposal -- --ignored`. It uses signed lane blocks with representative lengths, tags and gas, and injects their certified tips.
 
-By default the replay starts each cut without local admission receipts. Set `SEDNA_ADMISSION_LEAD=0` to admit the current cut on lane 0 before execution. Use `SEDNA_ADMISSION_LEAD=2` to admit two subsequent cuts as well. The benchmark verifies those local bundles and fills the receipt cache outside the timed interval. It generates extra inputs so the final measured cut has the same lead. This simulates cache residence only. It does not model queue limits, admission latency or consensus.
+By default the replay starts each cut without local admission receipts. Set `SEDNA_ADMISSION_LEAD=0` to admit the current cut on lane 0 before execution. Use `SEDNA_ADMISSION_LEAD=2` to admit two subsequent cuts as well. The benchmark verifies those local bundles before timing and inserts their receipts before each decode. Sequential timings exclude those inserts. It generates extra inputs so the final measured cut has the same lead. This simulates cache residence only. It does not model queue limits, admission latency or consensus.
 
 The live validator counts queued, sealed and finalized bundles awaiting execution against a separate Sedna allowance. The count cap is the smaller of the configured mempool size and 8,192. The wire buffer cap stays at 8 MiB. At 21 bundles per transfer and 12,000 transfers per second across 40 lanes, a lane receives 6,300 bundles per second on average, or 945 per 150 ms cut. Three such cuts of 792-byte bundles take 2,835 slots and about 2.14 MiB. Account for uneven lane traffic and spare buffer capacity. Monitor `mempool_full` alongside expiry and capacity counters. The separate 8,192-entry receipt cache keeps only verification inputs and has no effect on admission limits.
 

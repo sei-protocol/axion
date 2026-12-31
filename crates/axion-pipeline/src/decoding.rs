@@ -695,48 +695,49 @@ fn split_sedna_block(
     mut block: Block,
     lanes: &mut Vec<(LaneId, usize)>,
 ) -> (Block, axion_sedna::PreparedRoad, usize) {
-    let mut bundles = Vec::new();
-    let mut invalid = 0;
-    if block
+    if !block
         .txs
         .iter()
         .any(|raw| axion_sedna::is_sedna_bundle(raw))
     {
-        // Drain each original range separately so missing headers or short
-        // ranges cannot attribute a bundle to the next validator.
-        let mut txs = std::mem::take(&mut block.txs).into_iter();
-        block.txs.reserve(txs.len());
-        for (lane, count) in lanes.iter_mut() {
-            let key = sedna_lane_key(lane);
-            for raw in txs.by_ref().take(std::mem::take(count)) {
-                if !axion_sedna::is_sedna_bundle(&raw) {
-                    *count += 1;
-                    block.txs.push(raw);
-                } else if let Some(key) = key {
-                    bundles.push((key, raw));
-                } else {
-                    invalid += 1;
-                }
-            }
-        }
-        let mapped = block.txs.len();
-        for raw in txs {
-            if axion_sedna::is_sedna_bundle(&raw) {
-                invalid += 1;
+        let empty = axion_sedna::PreparedRoad::new(block.height, &[]);
+        return (block, empty, 0);
+    }
+
+    // Borrow shards in place until preparation finishes. Only plain rows
+    // need to move into the block that continues through execution.
+    let mut original = std::mem::take(&mut block.txs);
+    let mut txs = original.iter_mut();
+    let mut refs = Vec::new();
+    let mut invalid = 0;
+    // Consume each original range separately so missing headers or short
+    // ranges cannot attribute a bundle to the next validator.
+    for (lane, count) in lanes.iter_mut() {
+        let key = sedna_lane_key(lane);
+        for raw in txs.by_ref().take(std::mem::take(count)) {
+            if !axion_sedna::is_sedna_bundle(raw) {
+                *count += 1;
+                block.txs.push(std::mem::take(raw));
+            } else if let Some(key) = key {
+                refs.push((key, raw.as_slice()));
             } else {
-                block.txs.push(raw);
+                invalid += 1;
             }
         }
-        if block.txs.len() > mapped {
-            lanes.push((LaneId::default(), block.txs.len() - mapped));
+    }
+    let mapped = block.txs.len();
+    for raw in txs {
+        if axion_sedna::is_sedna_bundle(raw) {
+            invalid += 1;
+        } else {
+            block.txs.push(std::mem::take(raw));
         }
+    }
+    if block.txs.len() > mapped {
+        lanes.push((LaneId::default(), block.txs.len() - mapped));
     }
     // Parse, deduplicate and bind IDs on the recovery pool while the
     // previous road is applying. Preserve the finalized lane order.
-    let refs: Vec<_> = bundles
-        .iter()
-        .map(|(lane, raw)| (*lane, raw.as_slice()))
-        .collect();
     let mut prepared = axion_sedna::PreparedRoad::new(block.height, &refs);
     // Both the applied-parent wait and the later gas calculation use
     // is_empty(). A road of structural rejects needs neither unless an

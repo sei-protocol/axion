@@ -10,7 +10,9 @@ use std::{env, fs};
 use alloy_primitives::U256;
 use axion_executor::FlatState;
 use axion_giga::autobahn::Alloc;
-use axion_giga::cursor::{cursor_value, CURSOR_KEY, CURSOR_STORE, GENESIS_ALLOC_KEY};
+use axion_giga::block_info::{
+    block_info_writes, BLOCK_INFO_STORE, EVMONLY_STORE, GENESIS_ALLOC_KEY,
+};
 use axion_giga::epochs::{ConsensusParams, EpochParams, EPOCH_KEY, EPOCH_STORE};
 use axion_state_layout::flat::{database_name, Database, Write};
 use axion_state_layout::{balance_key, storage_key};
@@ -54,7 +56,7 @@ fn dump(dir: &Path) {
         .unwrap();
     state
         .apply_store(
-            CURSOR_STORE,
+            EVMONLY_STORE,
             1,
             &[write(GENESIS_ALLOC_KEY, &alloc().digest())],
         )
@@ -62,16 +64,9 @@ fn dump(dir: &Path) {
     state
         .apply(2, &[write(&storage_key(&a, &[1; 32]), &[2; 32])])
         .unwrap();
-    let cursor = cursor_value(
-        2,
-        &[3; 32],
-        &[4; 32],
-        GAS.parse().unwrap(),
-        &axion_giga::base_fee::Rules::genesis_schedule(),
-    );
-    state
-        .apply_store(CURSOR_STORE, 2, &[write(CURSOR_KEY, &cursor)])
-        .unwrap();
+    let sched = axion_giga::base_fee::Rules::genesis_schedule();
+    let bi = block_info_writes(&sched[0], 0, GAS.parse().unwrap(), &sched[1..]);
+    state.apply_store(BLOCK_INFO_STORE, 2, &bi).unwrap();
     fs::create_dir_all(dir).unwrap();
     for database in DATABASES {
         let name = database_name(database);

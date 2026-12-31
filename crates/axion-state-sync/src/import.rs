@@ -1,6 +1,7 @@
 //! Snapshot import verification (chapter 04 §4.4 and §4.5).
 
 use axion_giga::apphash::{hash_data, AppHashData, Hash};
+use axion_giga::block_info::{decode_base_fee, decode_gas, decode_scheduled_base_fees};
 use axion_giga::epochs;
 use axion_lthash::{framed_entry_hash, LtHash};
 use axion_p2p::autobahn::StateSyncProof;
@@ -15,38 +16,88 @@ use crate::{Error, ObjectId, Params, Step};
 
 /// FlatKV 9-byte row value prefix (`version: u8 || height: u64_be`).
 const ROW_HEADER_LEN: usize = 9;
-/// Physical key of the cursor row (chapter 02 §2.6, chapter 04 §4.5 A1/A3).
-pub const CURSOR_PHYSICAL_KEY: &[u8] = b"evmonly/cursor";
+/// Physical keys of the four `block_info` rows (chapter 02 §2.6.1, chapter 04 §4.5 A1).
+pub const BLOCK_INFO_BASE_FEE_KEY: &[u8] = b"block_info/base_fee";
+pub const BLOCK_INFO_GAS_USED_KEY: &[u8] = b"block_info/gas_used";
+pub const BLOCK_INFO_GAS_LIMIT_KEY: &[u8] = b"block_info/gas_limit";
+pub const BLOCK_INFO_SCHEDULED_BASE_FEES_KEY: &[u8] = b"block_info/scheduled_base_fees";
 /// Physical key of the epoch registry row (chapter 02 §2.4.1, chapter 04 §4.5 A2).
 pub const EPOCH_REGISTRY_PHYSICAL_KEY: &[u8] = b"autobahn/epoch_registry";
 
-/// Parsed fields from the `evmonly/cursor` row's payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedCursor {
-    pub height: u64,
-    pub legacy_hash: Hash,
-    pub block_hash: Hash,
-    pub gas_limit: u64,
-    pub raw_payload: Vec<u8>,
+/// Raw FlatKV values of the four `block_info/*` misc rows collected from a snapshot.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlockInfoRows {
+    pub base_fee: Option<Vec<u8>>,
+    pub gas_used: Option<Vec<u8>>,
+    pub gas_limit: Option<Vec<u8>>,
+    pub scheduled_base_fees: Option<Vec<u8>>,
 }
 
-impl ParsedCursor {
-    /// Decodes the FlatKV value of `evmonly/cursor` (stripping the 9-byte row header).
-    pub fn from_flatkv_value(value: &[u8]) -> Option<Self> {
-        let payload = value.get(ROW_HEADER_LEN..)?;
-        if payload.len() < 80 {
-            return None;
+impl BlockInfoRows {
+    pub fn record(&mut self, key: &[u8], value: &[u8]) {
+        if key == BLOCK_INFO_BASE_FEE_KEY {
+            self.base_fee = Some(value.to_vec());
+        } else if key == BLOCK_INFO_GAS_USED_KEY {
+            self.gas_used = Some(value.to_vec());
+        } else if key == BLOCK_INFO_GAS_LIMIT_KEY {
+            self.gas_limit = Some(value.to_vec());
+        } else if key == BLOCK_INFO_SCHEDULED_BASE_FEES_KEY {
+            self.scheduled_base_fees = Some(value.to_vec());
         }
-        let height = u64::from_be_bytes(payload[0..8].try_into().ok()?);
-        let legacy_hash: Hash = payload[8..40].try_into().ok()?;
-        let block_hash: Hash = payload[40..72].try_into().ok()?;
-        let gas_limit = u64::from_be_bytes(payload[72..80].try_into().ok()?);
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.base_fee.is_some() {
+            self.base_fee = other.base_fee;
+        }
+        if other.gas_used.is_some() {
+            self.gas_used = other.gas_used;
+        }
+        if other.gas_limit.is_some() {
+            self.gas_limit = other.gas_limit;
+        }
+        if other.scheduled_base_fees.is_some() {
+            self.scheduled_base_fees = other.scheduled_base_fees;
+        }
+    }
+}
+
+/// Verified fields from the four `block_info/*` rows at `road`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedBlockInfo {
+    pub height: u64,
+    pub base_fee: [u8; 32],
+    pub gas_used: u64,
+    pub gas_limit: u64,
+    pub scheduled_base_fees: Vec<[u8; 32]>,
+}
+
+impl ParsedBlockInfo {
+    /// Decodes and validates all four `block_info/*` rows, requiring each to
+    /// carry `0x00 || be64(road)` in its 9-byte FlatKV header.
+    pub fn from_rows(rows: &BlockInfoRows, road: u64) -> Option<Self> {
+        fn strip(raw: Option<&[u8]>, road: u64) -> Option<&[u8]> {
+            let v = raw?;
+            let hdr = v.get(..ROW_HEADER_LEN)?;
+            if hdr[0] != 0 || u64::from_be_bytes(hdr[1..9].try_into().ok()?) != road {
+                return None;
+            }
+            Some(&v[ROW_HEADER_LEN..])
+        }
+        let base_fee = decode_base_fee(strip(rows.base_fee.as_deref(), road)?)?.to_be_bytes();
+        let gas_used = decode_gas(strip(rows.gas_used.as_deref(), road)?)?;
+        let gas_limit = decode_gas(strip(rows.gas_limit.as_deref(), road)?)?;
+        let scheduled_base_fees =
+            decode_scheduled_base_fees(strip(rows.scheduled_base_fees.as_deref(), road)?)?
+                .into_iter()
+                .map(|f| f.to_be_bytes())
+                .collect();
         Some(Self {
-            height,
-            legacy_hash,
-            block_hash,
+            height: road,
+            base_fee,
+            gas_used,
             gas_limit,
-            raw_payload: payload.to_vec(),
+            scheduled_base_fees,
         })
     }
 }
@@ -58,8 +109,8 @@ pub struct VerifiedSnapshot {
     pub app_data: AppHashData,
     pub app_hash: Hash,
     pub lattice: LtHash,
-    /// Raw FlatKV value of `evmonly/cursor` if present in `misc`.
-    pub cursor_row: Option<Vec<u8>>,
+    /// Raw FlatKV values of the four `block_info/*` rows if present in `misc`.
+    pub block_info_rows: BlockInfoRows,
     /// Raw FlatKV value of `autobahn/epoch_registry` if present in `misc`.
     pub epoch_registry_row: Option<Vec<u8>>,
 }
@@ -69,7 +120,7 @@ pub struct VerifiedSnapshot {
 pub struct VerifiedImport {
     pub snapshot: VerifiedSnapshot,
     pub proof: VerifiedProof,
-    pub cursor: ParsedCursor,
+    pub block_info: ParsedBlockInfo,
 }
 
 /// Verifies manifest steps M1..M5 before fetching or decoding any chunks
@@ -210,7 +261,7 @@ pub fn chunk_jobs(manifest: &Manifest) -> Vec<ChunkJob<'_>> {
 #[derive(Debug)]
 pub struct ChunkOutcome {
     lthash: LtHash,
-    cursor_row: Option<Vec<u8>>,
+    block_info_rows: BlockInfoRows,
     epoch_registry_row: Option<Vec<u8>>,
 }
 
@@ -286,16 +337,16 @@ pub fn verify_chunk(
 
     let mut outcome = ChunkOutcome {
         lthash: LtHash::new(),
-        cursor_row: None,
+        block_info_rows: BlockInfoRows::default(),
         epoch_registry_row: None,
     };
     for row in &rows {
         outcome.lthash.add(&framed_entry_hash(row.framed));
         if job.db == Database::Misc {
-            if row.key == CURSOR_PHYSICAL_KEY {
-                outcome.cursor_row = Some(row.value.to_vec());
-            } else if row.key == EPOCH_REGISTRY_PHYSICAL_KEY {
+            if row.key == EPOCH_REGISTRY_PHYSICAL_KEY {
                 outcome.epoch_registry_row = Some(row.value.to_vec());
+            } else {
+                outcome.block_info_rows.record(row.key, row.value);
             }
         }
     }
@@ -307,16 +358,14 @@ pub fn verify_chunk(
 #[derive(Debug, Default)]
 pub struct ChunkTally {
     lattice: LtHash,
-    cursor_row: Option<Vec<u8>>,
+    block_info_rows: BlockInfoRows,
     epoch_registry_row: Option<Vec<u8>>,
 }
 
 impl ChunkTally {
     pub fn add(&mut self, outcome: ChunkOutcome) {
         self.lattice.merge(&outcome.lthash);
-        if outcome.cursor_row.is_some() {
-            self.cursor_row = outcome.cursor_row;
-        }
+        self.block_info_rows.merge(outcome.block_info_rows);
         if outcome.epoch_registry_row.is_some() {
             self.epoch_registry_row = outcome.epoch_registry_row;
         }
@@ -341,7 +390,7 @@ impl ChunkTally {
             app_data,
             app_hash: certified_app_hash,
             lattice: self.lattice,
-            cursor_row: self.cursor_row,
+            block_info_rows: self.block_info_rows,
             epoch_registry_row: self.epoch_registry_row,
         })
     }
@@ -423,16 +472,12 @@ pub fn verify_anchor(
         )?,
     };
 
-    // A1. Snapshot holds `evmonly/cursor` and its height is `road`.
-    let cursor = snapshot
-        .cursor_row
-        .as_deref()
-        .and_then(ParsedCursor::from_flatkv_value)
-        .filter(|c| c.height == road)
-        .ok_or_else(|| {
+    // A1. Snapshot holds the four valid `block_info/*` rows, each stamped at `road`.
+    let block_info =
+        ParsedBlockInfo::from_rows(&snapshot.block_info_rows, road).ok_or_else(|| {
             Error::new(
                 Step::A1,
-                format!("evmonly/cursor missing or height != {road}"),
+                format!("block_info rows missing, malformed, or not stamped at {road}"),
             )
         })?;
 
@@ -462,17 +507,17 @@ pub fn verify_anchor(
         }
     }
 
-    // A3. Block hash in `evmonly/cursor` equals the commit QC header's hash.
-    if cursor.block_hash != verified_proof.header_hash {
+    // A3. Block hash in `data(S)` equals the commit QC header's hash.
+    if snapshot.app_data.block_hash != verified_proof.header_hash {
         return Err(Error::new(
             Step::A3,
-            "evmonly/cursor block_hash does not match commit QC header hash",
+            "data(S) block_hash does not match commit QC header hash",
         ));
     }
 
     Ok(VerifiedImport {
         snapshot,
         proof: verified_proof,
-        cursor,
+        block_info,
     })
 }

@@ -76,10 +76,7 @@ fn reads_saved_rows_from(backend: Backend) {
         computed.iter().collect::<Vec<_>>(),
         chain.hashes.computed.range(7..).collect::<Vec<_>>()
     );
-    assert_eq!(
-        (tip.app_hash, tip.legacy_hash, tip.block_hash),
-        ([5; 32], [6; 32], [7; 32])
-    );
+    assert_eq!((tip.app_hash, tip.block_hash), ([5; 32], [7; 32]));
     assert!(state.entries().is_empty());
     assert_eq!(state.checksum(), want.checksum());
     assert_eq!(state.changes().count(), 0);

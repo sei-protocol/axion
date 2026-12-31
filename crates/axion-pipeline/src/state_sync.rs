@@ -740,7 +740,7 @@ fn live_objects(
 mod tests {
     use super::*;
     use axion_executor::{Row, VisitError};
-    use axion_giga::cursor::cursor_value;
+    use axion_giga::block_info::{encode_base_fee, encode_gas, encode_scheduled_base_fees};
     use axion_giga::epochs::Epoch;
     use axion_lthash::LtHash;
     use axion_p2p::verify::{Committee, Member};
@@ -848,27 +848,30 @@ mod tests {
         };
         let reg = ep_params.genesis().unwrap();
         let reg_bytes = reg.encode();
-        let cursor_payload = cursor_value(
-            road,
-            &[0x11; 32],
-            &header_hash,
-            gas_limit,
-            &[
-                alloy_primitives::U256::from(1_000_000_000u64),
-                alloy_primitives::U256::from(1_000_000_000u64),
-            ],
-        );
-
-        let rows_vec = vec![
+        let gwei = alloy_primitives::U256::from(1_000_000_000u64);
+        let mut rows_vec = vec![
             (
                 b"autobahn/epoch_registry".to_vec(),
                 flat_row(Database::Misc, road, &reg_bytes),
             ),
             (
-                b"evmonly/cursor".to_vec(),
-                flat_row(Database::Misc, road, &cursor_payload),
+                b"block_info/base_fee".to_vec(),
+                flat_row(Database::Misc, road, &encode_base_fee(&gwei)),
+            ),
+            (
+                b"block_info/gas_limit".to_vec(),
+                flat_row(Database::Misc, road, &encode_gas(gas_limit)),
+            ),
+            (
+                b"block_info/gas_used".to_vec(),
+                flat_row(Database::Misc, road, &encode_gas(0)),
+            ),
+            (
+                b"block_info/scheduled_base_fees".to_vec(),
+                flat_row(Database::Misc, road, &encode_scheduled_base_fees(&[gwei])),
             ),
         ];
+        rows_vec.sort_by(|a, b| a.0.cmp(&b.0));
         let mut acc = LtHash::new();
         for (k, (_, v)) in &rows_vec {
             acc.update(k, None, Some(v));
@@ -992,8 +995,8 @@ mod tests {
         };
         let proof = StateSyncProof::default();
         let rows = MemRows(vec![(
-            b"evmonly/cursor".to_vec(),
-            flat_row(Database::Misc, road, b"cursor"),
+            b"block_info/gas_used".to_vec(),
+            flat_row(Database::Misc, road, &encode_gas(0)),
         )]);
         let publish = || publish_periodic(root, road, app_data, &proof, &rows).unwrap();
         let id = publish().unwrap();

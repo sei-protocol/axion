@@ -604,7 +604,7 @@ fn encode_tip<'a>(
     unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
 ) -> Vec<u8> {
     let mut out = [next.to_be_bytes(), checked.to_be_bytes()].concat();
-    out.extend_from_slice(&[tip.app_hash, tip.legacy_hash, tip.block_hash].concat());
+    out.extend_from_slice(&[tip.app_hash, tip.block_hash].concat());
     out.extend_from_slice(&lattice.to_bytes());
     for (road, c) in unchecked {
         out.extend_from_slice(&road.to_be_bytes());
@@ -616,19 +616,18 @@ fn encode_tip<'a>(
 type Tipped = (u64, u64, Tip, LtHash, BTreeMap<u64, Computed>);
 
 fn decode_tip(bytes: &[u8]) -> Result<Tipped> {
-    const FIXED: usize = 8 + 8 + 96 + 2048;
+    const FIXED: usize = 8 + 8 + 64 + 2048;
     if bytes.len() < FIXED || !(bytes.len() - FIXED).is_multiple_of(8 + 128) {
         return Err(format!("tip of {} bytes", bytes.len()).into());
     }
     let next = u64::from_be_bytes(array(&bytes[..8])?);
     let checked = u64::from_be_bytes(array(&bytes[8..16])?);
-    let [app_hash, legacy_hash, block_hash] = hashes(&bytes[16..112])?;
+    let [app_hash, block_hash] = hashes(&bytes[16..80])?;
     let tip = Tip {
         app_hash,
-        legacy_hash,
         block_hash,
     };
-    let lattice = LtHash::from_bytes(&array(&bytes[112..FIXED])?);
+    let lattice = LtHash::from_bytes(&array(&bytes[80..FIXED])?);
     let mut computed = BTreeMap::new();
     for entry in bytes[FIXED..].chunks(8 + 128) {
         let [app, state, bud, receipts] = hashes(&entry[8..])?;
@@ -724,7 +723,6 @@ mod tests {
     fn tip(byte: u8) -> Tip {
         Tip {
             app_hash: [byte; 32],
-            legacy_hash: [byte + 1; 32],
             block_hash: [byte + 2; 32],
         }
     }

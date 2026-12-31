@@ -15,12 +15,12 @@ fn resumes_only_a_state_that_started_with_the_alloc() {
     assert!(check_alloc_resume(&state, &alloc, 1).is_ok());
     assert!(check_alloc_resume(&state, &alloc, 2).is_err());
     state
-        .apply_store(CURSOR_STORE, 1, &[write(&alloc.digest())])
+        .apply_store(EVMONLY_STORE, 1, &[write(&alloc.digest())])
         .unwrap();
     assert!(check_alloc_resume(&state, &other, 2).is_err());
     assert!(check_alloc_resume(&state, &alloc, 1).is_err());
     let mut short = FlatState::new();
-    short.apply_store(CURSOR_STORE, 1, &[write(&[])]).unwrap();
+    short.apply_store(EVMONLY_STORE, 1, &[write(&[])]).unwrap();
     assert!(check_alloc_resume(&short, &alloc, 1).is_err());
 
     let temp = tempfile::tempdir().unwrap();

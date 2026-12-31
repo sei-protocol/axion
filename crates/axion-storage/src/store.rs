@@ -380,10 +380,9 @@ impl State for RedbState {
         if checked >= next {
             return Err(format!("checked road {checked} not below road {next}").into());
         }
-        let [app_hash, legacy_hash, block_hash] = hashes(&get("tip")?)?;
+        let [app_hash, block_hash] = hashes(&get("tip")?)?;
         let tip = Tip {
             app_hash,
-            legacy_hash,
             block_hash,
         };
         let mut computed = BTreeMap::new();
@@ -1379,7 +1378,7 @@ fn put_tip(
 ) -> Result<()> {
     meta.insert("next", next.to_be_bytes().as_slice())?;
     meta.insert("checked", checked.to_be_bytes().as_slice())?;
-    let tip = [tip.app_hash, tip.legacy_hash, tip.block_hash].concat();
+    let tip = [tip.app_hash, tip.block_hash].concat();
     meta.insert("tip", tip.as_slice())?;
     meta.insert("lattice", lattice.to_bytes().as_slice())?;
     Ok(())

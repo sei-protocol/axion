@@ -1094,7 +1094,6 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
         store.sync().unwrap();
         let tip = Tip {
             app_hash: [0xaa; 32],
-            legacy_hash: [0xbb; 32],
             block_hash: [10u8; 32],
         };
         store
@@ -1697,7 +1696,6 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
         let tip = Tip {
             app_hash: [0x11; 32],
             block_hash: [0x22; 32],
-            legacy_hash: [0; 32],
         };
         let changes = [(b"k1".as_slice(), Some(&row))];
         store
@@ -1745,7 +1743,6 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
         let tip = Tip {
             app_hash: [0x11; 32],
             block_hash: [0x22; 32],
-            legacy_hash: [0; 32],
         };
         let changes = [(b"k1".as_slice(), Some(&row))];
         store

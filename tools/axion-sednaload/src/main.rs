@@ -134,6 +134,10 @@ enum CodecChoice {
     about = "Sedna vs plain Giga A/B load generator"
 )]
 struct Args {
+    /// Restrict this process to Linux logical CPUs (e.g. 0,2-4) before starting workers.
+    #[arg(long, env = "AXION_CPU_AFFINITY", hide = !cfg!(feature = "cpu-pinning"))]
+    cpu_affinity: Option<String>,
+
     /// Dissemination mode: `sedna` (coded fanout) or `plain` (eth_sendRawTransaction).
     #[arg(long, value_enum, default_value_t = Mode::Sedna)]
     mode: Mode,
@@ -679,9 +683,21 @@ impl Benchmark<'_> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if let Some(cpus) = args.cpu_affinity.as_deref() {
+        #[cfg(feature = "cpu-pinning")]
+        axion_affinity::apply(cpus)?;
+        #[cfg(not(feature = "cpu-pinning"))]
+        return Err(
+            format!("--cpu-affinity={cpus} requires a build with --features cpu-pinning").into(),
+        );
+    }
+    run(args)
+}
+
+#[tokio::main]
+async fn run(args: Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let endpoints = load_endpoints(&args)?;
     let mut lanes = BTreeMap::new();
     for ep in &endpoints {

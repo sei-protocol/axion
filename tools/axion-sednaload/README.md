@@ -4,6 +4,14 @@ Use a fresh, disposable V5 test chain. These deterministic keys are public. Run 
 
 Supply one `--lane <64-hex-validator-key>=<http-rpc-url>` per validator or pass a JSON array of objects with `lane` (32 byte values) and `rpc_url` (string) in `--lanes-file`. Use the validator's own RPC for each lane. The first reachable endpoint observes execution and receives plain transactions. The default chain ID is 1328.
 
+## Optional CPU placement on Linux
+
+Build the loader with `cargo build --release --locked -p axion-sednaload --features cpu-pinning`. To place validators too, build `axion-follow` with `--features pq,sedna,cpu-pinning`. The feature alone keeps the inherited CPU mask.
+
+On a host with logical CPUs 0 through 8 available, for example, start the five validators with `axion node --cpu-affinity 0` through `--cpu-affinity 4` respectively, keeping their usual node arguments. Add `--cpu-affinity 5-8` to each loader command. The flag overrides `AXION_CPU_AFFINITY` and applies before the Tokio runtime starts. Unavailable CPUs and builds without pinning support reject explicit requests.
+
+Use the same placement and pool sizes for both benchmark modes. Set thread counts explicitly when isolating placement effects, since automatic pool sizing can change with affinity. See [CPU pinning](../../docs/configuration.md#optional-linux-cpu-pinning) for details.
+
 ## Compare the two kinds of batching
 
 Run each command on a fresh chain with the same provisioned accounts. Set `--auth mldsa44` for the second scheme. The default `--payload-bytes 1024` adds 1 KiB of calldata to each transaction.

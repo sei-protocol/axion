@@ -69,6 +69,10 @@ fn version_reports_feature_gate() {
         stdout.contains("weighted-fees"),
         cfg!(feature = "weighted-fees")
     );
+    assert_eq!(
+        stdout.contains("cpu-pinning"),
+        cfg!(feature = "cpu-pinning")
+    );
     assert_eq!(stdout.contains("bud-proofs"), cfg!(feature = "bud-proofs"));
     #[cfg(feature = "pq")]
     assert!(stdout.contains("pq)"), "expected pq in version: {stdout}");
@@ -77,6 +81,25 @@ fn version_reports_feature_gate() {
         !stdout.contains("pq"),
         "classical build must not report pq: {stdout}"
     );
+}
+
+#[test]
+fn node_rejects_invalid_cpu_affinity_before_startup() {
+    let out = axion()
+        .arg("node")
+        .env("AXION_CPU_AFFINITY", "3-1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let err = String::from_utf8(out.stderr).unwrap();
+    let expected = if !cfg!(feature = "cpu-pinning") {
+        "--features cpu-pinning"
+    } else if cfg!(target_os = "linux") {
+        "reversed CPU range"
+    } else {
+        "requires Linux"
+    };
+    assert!(err.contains(expected), "{err}");
 }
 
 #[test]

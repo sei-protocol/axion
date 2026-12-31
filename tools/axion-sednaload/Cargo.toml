@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+cpu-pinning = ["dep:axion-affinity"]
+
 [dependencies]
+axion-affinity = { path = "../../crates/axion-affinity", optional = true }
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true

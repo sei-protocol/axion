@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod costs;
 mod driver;
+#[cfg(test)]
+mod road_costs;
 mod rpc;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -146,6 +148,10 @@ struct Args {
     #[arg(long, value_enum, default_value_t = CodecChoice::Rateless)]
     variant: CodecChoice,
 
+    /// Sign a Merkle root per round in place of separate lane signatures (V8).
+    #[arg(long)]
+    round_proofs: bool,
+
     /// Compare against the original rateless planner with fixed symbol widths.
     #[arg(long)]
     fixed_symbol_grid: bool,
@@ -189,6 +195,10 @@ struct Args {
     /// Extra calldata bytes per EIP-1559 transaction (controls payload size for A/B sweeps).
     #[arg(long, default_value_t = 1024)]
     payload_bytes: usize,
+
+    /// Wei sent per transaction in both plain and Sedna mode.
+    #[arg(long, default_value_t = 1)]
+    value: u128,
 
     /// Assumed Byzantine lane count `f` for the Sedna planner (defaults to `(n - 1) / 3`).
     #[arg(long)]
@@ -646,6 +656,7 @@ impl Benchmark<'_> {
         // outstanding nonce per sender, including in the plain control.
         let mut senders = prepare_senders(args, &self.observer).await?;
         let cfg = SednaPlanConfig {
+            round_proofs: args.round_proofs,
             variant: match args.variant {
                 CodecChoice::Rateless => Variant::Rateless,
                 CodecChoice::Mds => Variant::Mds,

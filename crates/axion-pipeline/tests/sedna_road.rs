@@ -1375,7 +1375,20 @@ mod pq_sedna {
         priority_fee: u128,
         gas_limit: u64,
     ) -> Vec<u8> {
-        let mut tx = PqAuthTx {
+        let mut tx = pq_transfer(alg_id, sender, chain_id, nonce, priority_fee, gas_limit);
+        tx.pq_signature = key.sign(tx.message().as_slice()).into();
+        tx.encode()
+    }
+
+    fn pq_transfer(
+        alg_id: u8,
+        sender: Address,
+        chain_id: u64,
+        nonce: u64,
+        priority_fee: u128,
+        gas_limit: u64,
+    ) -> PqAuthTx {
+        PqAuthTx {
             fees: Fees {
                 chain_id,
                 nonce,
@@ -1396,9 +1409,158 @@ mod pq_sedna {
             hash_id: KECCAK_256,
             leaves: Bytes::new(),
             relay: None,
-        };
-        tx.pq_signature = key.sign(tx.message().as_slice()).into();
-        tx.encode()
+        }
+    }
+
+    /// Run in two fresh processes. SEDNA_PLAIN=1 selects the control so
+    /// the process-wide signature cache cannot skew the second arm.
+    /// Compare the same independently signed transfers through
+    /// registry lookup, authorization, EVM, seal and in-memory apply.
+    /// No validator network, consensus, persistent storage or overlap.
+    #[test]
+    #[ignore = "release benchmark, set RAYON_NUM_THREADS explicitly"]
+    fn forty_lane_execution() {
+        use axion_sedna::{build_round_bundles_from, plan_rateless_first_round};
+        use rayon::prelude::*;
+        use std::time::Instant;
+
+        const GAS: u64 = 160_000;
+        const GROUP: usize = 32;
+        let groups: usize = std::env::var("SEDNA_GROUPS").map_or(141, |s| s.parse().unwrap());
+        let n: usize = std::env::var("SEDNA_EXEC_CUTS").map_or(8, |s| s.parse().unwrap());
+        assert!(groups > 0 && n > 0);
+        let count = groups * GROUP;
+        let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
+        let mut network = active_network(2_000_000_000);
+        if plain {
+            network.sedna_height = None;
+        }
+        let keys: Vec<_> = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let key = Key::from_seed(ML_DSA_65, &keccak256(i.to_be_bytes()).0).unwrap();
+                (pq_address(ML_DSA_65, &key.public()), key)
+            })
+            .collect();
+        let bindings: Vec<_> = keys.iter().map(|(a, k)| (*a, k)).collect();
+        let funded: Vec<_> = keys.iter().map(|(a, _)| *a).collect();
+        let mut state = pq_state(ML_DSA_65, &bindings, &funded);
+        let mut tip = Tip::default();
+        let engine = axion_blockstm::BlockStm::default();
+        let mut acc = Accumulator::new();
+        let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+        let gas_limit = GAS * GROUP as u64;
+        let mut cuts = Vec::new();
+        for height in 1u64..=n as u64 {
+            let raw: Vec<_> = keys
+                .par_iter()
+                .map(|(address, key)| {
+                    let mut tx = pq_transfer(
+                        ML_DSA_65,
+                        *address,
+                        network.evm.chain_id,
+                        height - 1,
+                        1_000_000_000,
+                        GAS,
+                    );
+                    tx.value = U256::ZERO;
+                    tx.pq_signature = key.sign(tx.message().as_slice()).into();
+                    tx.encode()
+                })
+                .collect();
+            let mut hashes: Vec<_> = raw.iter().map(|tx| keccak256(tx).0).collect();
+            hashes.sort_unstable();
+            if plain {
+                cuts.push((road(height, raw), Vec::new(), hashes));
+                continue;
+            }
+            let groups: Vec<_> = raw
+                .par_chunks(GROUP)
+                .enumerate()
+                .map(|(i, txs)| {
+                    let inputs: Vec<_> = txs.iter().map(|tx| (tx.as_slice(), GAS)).collect();
+                    let payload = encode_microbatch(&inputs).unwrap();
+                    let p = plan_rateless_first_round(40, 13, 1e-4, payload.len(), gas_limit, grid)
+                        .unwrap();
+                    let lanes: Vec<_> = (0..p.lanes)
+                        .map(|j| lane_key(((i + j) % 40) as u8))
+                        .collect();
+                    let params = SendParams {
+                        variant: Variant::Rateless,
+                        nonce: height - 1,
+                        expiry: height + 32,
+                        fee_per_byte: 0,
+                        gas_limit,
+                        bounty: 0,
+                        symbol_len: p.symbol_len as u16,
+                        decode_threshold: p.decode_threshold as u16,
+                        symbols_per_lane: p.symbols_per_lane,
+                        lanes: &lanes,
+                        sigma: keccak256(&payload).0,
+                    };
+                    let sk = SigningKey::from_bytes(&keccak256(i.to_be_bytes()).0);
+                    build_round_bundles_from(&sk, &params, &payload, 1)
+                        .unwrap()
+                        .1
+                })
+                .collect();
+            let mut by_lane = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for bundle in groups.into_iter().flatten() {
+                by_lane
+                    .entry(bundle.lane)
+                    .or_default()
+                    .push(bundle.encode());
+            }
+            let lanes = by_lane
+                .iter()
+                .map(|(&l, b)| (lane_id_for(l), b.len()))
+                .collect();
+            let block = road(height, by_lane.into_values().flatten().collect());
+            cuts.push((block, lanes, hashes));
+        }
+        let mut elapsed = Vec::new();
+        for (block, mut lanes, expected) in cuts {
+            let height = block.height;
+            let before = axion_pq_auth::auth::verified_so_far().0;
+            let start = Instant::now();
+            let decoded =
+                decode_sedna(&network, block, &mut lanes, &mut acc, &state, &|_| None).unwrap();
+            let parsed = Instant::now();
+            assert_eq!(decoded.txs().len(), count);
+            let planned = plan(&engine, &state, &network, &tip, decoded).unwrap();
+            let planned_at = Instant::now();
+            let result = commit(&mut state, &network, &tip, planned).unwrap();
+            let end = Instant::now();
+            assert_eq!(
+                axion_pq_auth::auth::verified_so_far().0 - before,
+                count as u64
+            );
+            tip = result.tip;
+            let receipts = result.output.receipts;
+            assert!(receipts.iter().all(|r| r.status));
+            let mut hashes: Vec<_> = receipts.into_iter().map(|r| r.tx_hash).collect();
+            hashes.sort_unstable();
+            assert_eq!(hashes, expected);
+            assert_eq!(acc.pending_count(), 0);
+            elapsed.push(end - start);
+            println!(
+                "cut={height} plain={plain} txs={count} decode={:?} plan={:?} commit={:?} total={:?}",
+                parsed - start,
+                planned_at - parsed,
+                end - planned_at,
+                end - start
+            );
+        }
+        elapsed.sort_unstable();
+        println!(
+            "plain={plain} txs={count} median={:?} worst={:?} over_150ms={}/{n}",
+            (elapsed[(n - 1) / 2] + elapsed[n / 2]) / 2,
+            elapsed[n - 1],
+            elapsed
+                .iter()
+                .filter(|&&d| d > std::time::Duration::from_millis(150))
+                .count()
+        );
     }
 
     fn pq_state(

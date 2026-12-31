@@ -1,6 +1,6 @@
 # Axion Sedna benchmark
 
-Use a fresh, disposable V7 test chain. These deterministic keys are public. Run the same revision on all validators and set an active `sedna_height` for the coded runs. For ML-DSA, build the node with `pq,sedna`, enable SIP-5 and bind each sender's public key in genesis. Give every sender enough balance for its own gas and value. No sponsor or Sedna deposit is needed. Anyone can submit shards without paying for admission or reconstruction.
+Use a fresh, disposable V8 test chain. These deterministic keys are public. Run the same revision on all validators and set an active `sedna_height` for the coded runs. For ML-DSA, build the node with `pq,sedna`, enable SIP-5 and bind each sender's public key in genesis. Give every sender enough balance for its own gas and value. No sponsor or Sedna deposit is needed. Anyone can submit shards without paying for admission or reconstruction.
 
 Supply one `--lane <64-hex-validator-key>=<http-rpc-url>` per validator or pass a JSON array of objects with `lane` (32 byte values) and `rpc_url` (string) in `--lanes-file`. Use the validator's own RPC for each lane. The first reachable endpoint observes execution and receives plain transactions. The default chain ID is 1328.
 
@@ -28,6 +28,8 @@ args=(--lanes-file lanes.json --auth mldsa65 --seed 1,2,3,4,5,6,7,8,9,10,11,12,1
 
 | Option | Default | Effect |
 | --- | --- | --- |
+| `--round-proofs` | disabled | V8 Merkle proofs for rounds with at least three lanes. This adds 100 bytes per bundle at 32 lanes after planning. Each member still has a separate account signature. |
+| `--value` | 1 | Wei sent per transaction in both modes. Use `--value 0 --payload-bytes 0` for zero-value transfers without calldata. Each sender still pays gas. |
 | `--microbatch-size` | 8 | Group 1 to 32 independently signed transactions under one coded commitment. A singleton uses the original raw payload. |
 | `--adaptive-batching` | disabled | In paced Sedna runs, collect ready signatures and prefer complete groups when more signed transactions can become ready. |
 | `--extra-wire-percent` | 3 | Allow 0 to 6% more bytes than the trimmed seed to reduce reconstruction work. The planner selects the threshold and number of contacted lanes for the eligible committee. Only flexible rateless Sedna plans use this allowance. The loader rejects an explicit value with plain mode, MDS, a fixed symbol grid or a nonzero `--bounty`. |
@@ -52,6 +54,36 @@ For ML-DSA, fund the address returned by `axion_pq_auth::pq_address(alg, public_
 Use `--ramp 100:2s,500:2s` in place of `--count` for paced tests. Each step schedules the rounded product of target rate and hold time across all senders. A coded send contains at most roughly 32 ms of offered traffic, with a minimum of one transaction. Its last scheduled slot determines the send deadline. When only some senders are ready, the loader allows a 1 ms coalescing interval and dispatches a partial batch. Signing, RPC latency and a small sender pool can still limit the achieved rate. Each step drains before the next step begins.
 
 With `--adaptive-batching`, the loader collects up to four finished signing jobs before deciding what to send. When one group's scheduled slots span at most 8 ms, it gives an incomplete request up to two groups' worth of time to fill, capped at 8 ms. A partial request can send complete groups and leave the remaining signed members for the next request. When at least one group fits, the loader rounds a non-final request cap down to a whole number of groups. A 64-transaction cap with groups of 12 sends 60 transactions when full. The last request can use the entire cap, including a partial group. Each request uses its own last scheduled slot. Waiting for receipts alone does not extend the usual 1 ms coalescing interval.
+
+## Forty-lane zero-transfer replay
+
+This release benchmark constructs consecutive 150 ms cuts with the real loader, 40 eligible lanes, 13 potential omissions, fresh nonces and one ML-DSA-65 signature per transfer. All planned lanes deliver. It times preparation on the validator, the production accumulator, checkpoint changes, member decoding and signature verification with in-memory public keys. It excludes sender work, RPC, consensus, state lookups, execution and disk. Check the number of transfers verified, deferrals and drops before interpreting timings. A replay rate is an input rate.
+
+```sh
+export RAYON_NUM_THREADS=8 SEDNA_GROUP=32 SEDNA_TXS=4512 SEDNA_CUTS=12
+for proofs in 0 1; do
+  SEDNA_ROUND_PROOFS=$proofs cargo test --release --locked -p axion-sednaload \
+    --bin axion-sednaload forty_lane_costs -- --ignored --nocapture
+done
+```
+
+Set `SEDNA_GROUP=1 SEDNA_TXS=1200 SEDNA_EXPIRIES=4` to check single transfers at 8,000 TPS. The replay can spread groups over several adjacent expiries to isolate CPU costs. The default uses one expiry per cut. Each expiry can contain 8,192 IDs and rows combined, so many singletons sharing an expiry can hit that limit first. Memory usage grows with the number and size of prepared cuts.
+
+For an actual network run use `--mode sedna --round-proofs --auth mldsa65 --value 0 --payload-bytes 0 --gas-limit 160000 --microbatch-size 32 --adaptive-batching --block-receipts`. Use the same transaction flags and accounts for the plain control. At 4,512 transfers per cut, 141 complete 19-of-32 groups send about 27.7 MB of bundle data before transport overhead. Their total lane reservations need about 1.22 billion gas and their full execution reservations need 722 million. Allow enough proposal and execution capacity. At 30,000 TPS and 500 ms receipt latency the loaders collectively need at least 15,000 funded senders. Use disjoint accounts across loaders and compare the combined attempted, submitted and executed rates. A client must have the signed members available together before coding. Validators do not combine independent wallet submissions.
+
+### Matched execution replay
+
+The pipeline test includes registry reads, signature verification, ordering, Block-STM, sealing and in-memory commit. It uses eight consecutive cuts and 40 synthetic lanes, with all selected lanes delivering. It excludes sender work, RPC, networking, consensus and disk. Timings cover sequential stages without live pipelining. Each arm checks successful receipts against the input hashes and counts one ML-DSA-65 verification per transaction. Use separate processes to isolate the signature cache.
+
+```sh
+for plain in 1 0; do
+  RAYON_NUM_THREADS=8 SEDNA_GROUPS=141 SEDNA_PLAIN=$plain \
+    cargo test --release --locked -p axion-pipeline --features pq,sedna \
+    --test sedna_road forty_lane_execution -- --ignored --nocapture
+done
+```
+
+Each group supplies 32 independently signed, zero-value transfers without calldata. The plain arm submits them individually. The Sedna arm codes them together and uses round proofs. Use 112, 128 or 141 groups for 3,584, 4,096 or 4,512 transfers per cut respectively. Set `SEDNA_EXEC_CUTS=40` to include expiry pruning. All input cuts are held in memory before timing. Keep the group count, cut count and thread count identical across arms.
 
 ## Five-validator comparison
 

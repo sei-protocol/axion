@@ -17,6 +17,7 @@ struct Signed {
 /// Keep at most one prepared successor per account. Signing and the previous
 /// receipt can complete in either order. Only their conjunction releases a key.
 struct Pool {
+    value: u128,
     waiting: VecDeque<(usize, u64)>,
     jobs: JoinSet<(usize, u64, Signed)>,
     signed: Vec<Option<Signed>>,
@@ -25,11 +26,12 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(senders: &[Sender]) -> Result<Self, String> {
+    fn new(senders: &[Sender], value: u128) -> Result<Self, String> {
         if senders.iter().any(|s| s.2 == u64::MAX) {
             return Err("payload nonce overflow".into());
         }
         Ok(Self {
+            value,
             waiting: senders.iter().enumerate().map(|(i, s)| (i, s.2)).collect(),
             jobs: JoinSet::new(),
             signed: vec![None; senders.len()],
@@ -45,8 +47,9 @@ impl Pool {
             };
             let account = Arc::clone(&senders[id].0);
             let input = calldata.clone();
+            let value = self.value;
             self.jobs.spawn_blocking(move || {
-                let raw = account.sign(nonce, price, gas, Address::repeat_byte(0xab), 1, input);
+                let raw = account.sign(nonce, price, gas, Address::repeat_byte(0xab), value, input);
                 (id, nonce, Signed { price, raw })
             });
         }
@@ -277,7 +280,8 @@ impl Dispatch<'_> {
         if args.ramp.is_empty() {
             for id in ids.clone() {
                 let price = self.pool.signed[id].as_ref().unwrap().price;
-                let cost = U256::from(price) * U256::from(self.coding.gas_limit) + U256::from(1);
+                let cost = U256::from(price) * U256::from(self.coding.gas_limit)
+                    + U256::from(self.pool.value);
                 let sender = &self.senders[id].0;
                 if rpc::balance(&benchmark.observer, sender.address).await? < cost {
                     return Err(format!(
@@ -467,7 +471,7 @@ impl Benchmark<'_> {
         let prep = Instant::now();
         let price = gas_price_rpc(&self.observer).await?.max(2_000_000_000);
         let mut price_time = Instant::now();
-        let mut pool = Pool::new(senders)?;
+        let mut pool = Pool::new(senders, args.value)?;
         while pool.ready.len() < width.min(capacity.max(64)) {
             pool.fill(senders, calldata, gas_limit, price);
             pool.signed_one(senders).await?;
@@ -697,7 +701,7 @@ mod tests {
         let step = Some(RampStep::parse("2000:40ms").unwrap());
         let account = Arc::new(Account::new(1, 1328, AuthChoice::Mldsa44).unwrap());
         let senders = vec![(account, EdSigningKey::from_bytes(&[1; 32]), 0); 80];
-        let mut pool = Pool::new(&senders).unwrap();
+        let mut pool = Pool::new(&senders, 1).unwrap();
         // The first 64 have been sent. Thirteen of the last sixteen
         // signatures are ready, with three still waiting to sign.
         pool.outstanding = 64;
@@ -786,7 +790,7 @@ mod tests {
             (Arc::clone(&account), EdSigningKey::from_bytes(&[1; 32]), 3),
             (account, EdSigningKey::from_bytes(&[2; 32]), 4),
         ];
-        let mut pool = Pool::new(&senders).unwrap();
+        let mut pool = Pool::new(&senders, 1).unwrap();
         pool.waiting.clear();
         pool.outstanding = 1;
         let signed = Signed {
@@ -846,7 +850,7 @@ mod tests {
     async fn stale_presigned_successor_is_replaced_at_the_confirmed_nonce() {
         let account = Account::new(1, 1328, AuthChoice::Mldsa44).unwrap();
         let mut senders = [(Arc::new(account), EdSigningKey::from_bytes(&[1; 32]), 3)];
-        let mut pool = Pool::new(&senders).unwrap();
+        let mut pool = Pool::new(&senders, 1).unwrap();
         let old = 2_000_000_000;
         let new = 3_000_000_000;
         let gas = 200_000;

@@ -172,11 +172,11 @@ authorization lists. The existing wide-fee, native payment and explicit
 research schedules retain their own dispatch.
 
 1. Group calls by the first ABI word, or by the entire input if shorter.
-   Skip grouping when the first 32 calls have no repeated key. Keep up
-   to eight groups, largest first, breaking ties by first occurrence.
-   Each must cover at least 16 calls and a sixteenth of the road. At
-   least one must cover a tenth. These thresholds bound the time spent
-   sampling short queues.
+   Check the entire road. Allocate a queue when a key first repeats,
+   even if all the first 32 calls were distinct. A group of at most
+   `max(3, ceil(road length / workers))` calls is short. Keep all short
+   groups and the eight largest longer ones, breaking ties by first
+   occurrence. Singletons stay on the ordinary ready queue.
 2. If one group covers at least 60% and four of its calls occur within
    the first 12 transactions, start sequentially. Run every intervening
    transaction in order. Intersect the destination slots changed by
@@ -186,15 +186,20 @@ research schedules retain their own dispatch.
    the storage bound, skip that group when seeding STM. The [private
    books](#private-books) path can reuse a disjoint opening pair.
    Otherwise discard the prefix. State and execution errors propagate.
-3. With distinct senders, run the first two transactions of each
-   remaining group as ordinary STM jobs before starting the workers.
-   Their writes and reads stay in multi-version memory and the run
-   buffers. A common changed slot queues the rest of that group in
-   order. Groups without that evidence stay on the ordinary ready
-   queue. The worker limit is the configured maximum capped at one
-   plus the road length divided by the largest linked group, rounded
-   up. The extra capacity allows concurrent validation. Repeated
-   senders retain the existing sender queues.
+3. With distinct senders, link short groups in transaction order. Only
+   their heads can start immediately. Sampling two jobs first would
+   leave at most one unclaimed job in a pair or triple. For each
+   remaining long group, run its first two jobs through STM before
+   starting workers. A common changed slot queues the rest in order.
+   Otherwise they stay on the ordinary ready queue. Repeated senders
+   retain their sender queues and skip these calldata hints.
+4. For a confirmed long queue, cap workers at one plus the road length
+   divided by the longest confirmed group size, rounded up. The extra
+   worker allows concurrent validation. When a single long candidate
+   would lower that cap and there is at least one short queue per
+   configured worker, keep the full pool instead. Give the remaining
+   long path priority if it still exceeds one worker's share. Immediate
+   validation and dynamic waiters keep their existing precedence.
 
 Both tests bound the storage sample at 64 entries per call. The
 sequential test counts storage entries at the destination. STM samples
@@ -210,7 +215,123 @@ sequential execution. A later switch from STM has `action=1` and
 `fallback=1`. The `discarded` column counts executed transactions lost
 in a declined prefix or private trial. The `verified` column counts
 certified suffix calls. The `reruns` column counts validation aborts.
-These columns exclude waits on estimates.
+The `retried` column counts attempts blocked on estimates.
+
+## Wasted VM execution
+
+The old scheduler required one group to cover a tenth of the road.
+On the signed short-queue fixture, the eight largest groups contain
+37 or 38 calls each. Another 200 calls form 40 pairs and 40 triples.
+The old rule therefore skipped **every** 500-call road, even though
+all 500 calls had another call for the same market.
+
+Short groups now use ordering hints without a serial probe. The only
+effect of a hint is to delay a first execution until an earlier call
+has produced a result. The edge points forward and is consumed once.
+It cannot suppress validation. If different keys alias the same slot,
+STM still invalidates stale reads. A misleading key can delay useful
+work if the grouped calls would have been independent.
+
+### Measuring the extra work
+
+`bd5bb30` adds counters to `11bf32b` without changing its schedule.
+`e7d59b4` changes scheduling. The default engine reports the following
+fields on arm 1 after all workers join.
+
+| Field | Count |
+| --- | --- |
+| `staged` | Completed speculative STM runs, including invalidated runs |
+| `reruns` | Completed runs that subsequently failed validation |
+| `retried` | Interrupted attempts that encountered an unresolved earlier write |
+| `discarded` | Calls lost on a declined sequential prefix or private trial |
+
+For a successful STM road with no gas repair or refusals, the attempt
+count is `staged + retried`. The excess over one run per transaction
+is `reruns + retried`. Each invalidated run is already in `staged`.
+An interruption can be cheaper than a full call, so a reduction in
+attempts does not determine elapsed time. Sequential execution,
+certified private calls and native transfer shortcuts have separate
+accounting. The table does not estimate work on a restart.
+
+On the original 26 schedules, all 1,032 paired roads covering 516,000
+signed transactions matched sequential execution. The old build logged
+11,914 validation aborts and 5,945 blocked attempts. Both fell to zero
+in this run. Completed STM runs fell from 266,914 to 255,000. Neither
+build restarted a road. Both discarded 97 opening calls on the two
+blended book schedules. These counts depend on worker timing.
+
+The same check passed another 152,000 transaction executions. We
+shuffled the signed short-queue and Zipf inputs and also replayed
+the original three order-flow schedules in 250- and 1,000-call roads.
+These reuse signed transactions. Across all 360 additional pairs,
+the candidate had zero aborts, blocked attempts or discarded calls.
+
+### Elapsed time with eight workers
+
+The timed runs omit the extra serial check. Changes below are
+medians of candidate time divided by baseline time minus one. Each
+pair has the same 500 signed calls. We alternate the two binaries,
+keep all samples and repeat the main fixtures in reverse order.
+Whole-road time includes decoding, planning, sealing and applying
+the block. Negative changes mean less time.
+
+| Schedule | Pairs | Old aborts | Old blocked | Median engine | Median whole road | Engine wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short queues | 160 | 23,582 | 16,126 | −21.6% | −9.3% | 137 |
+| Zipf | 160 | 7,769 | 2,187 | −10.2% | −4.4% | 115 |
+| Holdout | 128 | 2,790 | 1,239 | −7.1% | −3.2% | 83 |
+| Shuffled short queues | 40 | 6,172 | 3,795 | −27.9% | −14.4% | 33 |
+| Shuffled Zipf | 40 | 1,982 | 577 | −9.2% | −5.5% | 30 |
+
+The candidate had zero aborts and blocked attempts in all five rows.
+On the first three rows, 212,000 of 224,000 calls used STM. The
+remaining 12,000 ran directly in sequence. STM attempts fell from
+265,693 to 212,000. Over the 448 pairs, median engine time fell
+13.1% and median whole-road time fell 5.2%. The two shuffled rows
+use one pass each.
+
+### Controls without retries
+
+Both builds completed the seven controls without a validation abort or
+a blocked attempt. The first 560 pairs had a 1.2% higher median engine
+time. We reversed the binary arguments and added 1,120 pairs. Across
+all 1,680 pairs, median engine time fell 0.2% and median whole-road time
+was unchanged to one decimal place. Summed times changed by +0.2% and
+−0.3%. We retained outliers, including one 57.2 ms private-book run
+paired with a 4.6 ms baseline run.
+
+| Control, 240 pairs each | Median engine | Median whole road |
+| --- | ---: | ---: |
+| Changing market mix | −2.1% | +0.5% |
+| Four books, mixed methods | +2.5% | +0.3% |
+| Four books | +0.4% | −0.3% |
+| Eight books | −7.0% | −2.3% |
+| Private books | +0.8% | +1.9% |
+| Disjoint ERC-20 | +4.5% | +1.0% |
+| Shared ERC-20 | +1.5% | +0.7% |
+
+Scanning all eligible keys adds work on disjoint calls. The disjoint
+ERC-20 engine median fell 2.7% in the first 80 pairs and rose 4.5% in
+the full sample. We cannot attribute the entire difference to grouping.
+
+### Warm follower
+
+Each pair starts fresh chains and overlaps execution with decoding and
+sealing. The follower checks each batch against sequential execution.
+Each short-queue or Zipf replay contains 20,000 orders and each holdout
+replay contains 16,000. We kept both binary orders and all samples.
+
+| Schedule | Pairs | Median elapsed | Summed old (s) | Summed new (s) | Faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short queues | 12 | −18.2% | 6.140 | 4.654 | 12 |
+| Zipf | 32 | −2.1% | 15.873 | 15.716 | 17 |
+| Holdout | 12 | −13.9% | 5.768 | 5.058 | 8 |
+
+In the first 12 Zipf pairs the median fell 3.0% but summed time rose
+8.3%, so we ran another 20 pairs on that fixture. The table pools both
+runs. The short-queue median fell in both launch orders. The holdout
+changed by +0.2% in one and −25.9% in the other. These local estimates
+depend on scheduling and machine load.
 
 ## Private books
 
@@ -569,3 +690,49 @@ Use the same follower setup on `$LOADS/clob` with `ENGINE=1`,
 `PROFILES=100` and both `PASSES=8` and `PASSES=16`. For each setting,
 run both binary orders and pool the results after restoring labels.
 For the cold comparison, use `PROFILES=0 PASSES=4` in both orders.
+
+### Replaying short and skewed queues
+
+Use `bd5bb30` for `OLD` and `e7d59b4` for `NEW`. The two builds have
+identical instrumentation. Generate the two extra orders by shuffling
+each full set of signed frames once and retaining its own genesis.
+
+```sh
+PYTHONPATH="$lab" python3 -B - "$LOADS" <<'PY'
+from pathlib import Path
+from reproduce import signed
+from random import Random
+import sys
+root = Path(sys.argv[1])
+for label in ("flow-tail", "flow-zipf"):
+    source = root / label
+    out = root / ("shuffle-" + label)
+    frames = signed(source)
+    Random(431582).shuffle(frames)
+    out.mkdir(exist_ok=True)
+    for file, data in [("genesis.txt", (source / "genesis.txt").read_bytes()),
+                       ("txs.bin", b"".join(frames))]:
+        path = out / file
+        if not path.exists():
+            path.write_bytes(data)
+        assert path.read_bytes() == data
+PY
+run_pair queues 2 flow-tail flow-zipf flow-holdout
+run_pair queues_rev 2 flow-holdout flow-zipf flow-tail
+run_pair shuffled 1 shuffle-flow-tail shuffle-flow-zipf
+run_pair other 1 flow-shift flow-cross clob-4 clob-8 clob erc20-disjoint erc20-shared
+run_pair other_rev 1 erc20-shared erc20-disjoint clob clob-8 clob-4 flow-cross flow-shift
+```
+
+Swap `OLD` and `NEW` and repeat `other` and `other_rev` with two passes
+per order and distinct output names. Restore the labels before pooling.
+Use the previous paired calculation and sum `reruns`, `retried` and
+`staged` on each side. Run the separate `CHECK_OUTPUT=1` pass on the
+26 schedules above and on the shuffled fixtures. Repeat the three
+order-flow schedules with road sizes 250 and 1,000.
+
+For the follower use the original `11bf32b` and `e7d59b4` mimalloc
+builds with `ENGINE=1 PROFILES=100 PASSES=6`, first in the order of
+`queues` and then in reverse fixture and binary order. Add a separate
+run of `flow-zipf` alone with `PASSES=10` in each binary order. Pool
+the pairs after restoring the labels.

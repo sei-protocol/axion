@@ -570,6 +570,27 @@ fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
 }
 
 #[test]
+fn matching_suffixes_require_full_equality_even_after_overflow() {
+    // All four probes wrap at the end of the table. Include short
+    // malformed inputs, a shared prefix, and several overflow entries.
+    let mut txs: Vec<_> = (0..32_u8).map(|i| vec![2, i, 0xff, 0xff]).collect();
+    txs.extend([vec![1], vec![2], vec![0xc0], vec![2, 0xff, 0xff]]);
+    assert!(repeated_envelopes(&txs).is_empty());
+    let n = txs.len();
+    txs.extend_from_within(..);
+    txs.extend_from_within(..n);
+    let first = repeated_envelopes(&txs);
+    assert_eq!(first, (0..n).cycle().take(txs.len()).collect::<Vec<_>>());
+    let decoded = decode_block(&txs, &CHAIN);
+    assert!(decoded.txs.is_empty());
+    assert_eq!(decoded.dropped.len(), txs.len());
+    for (i, error) in decoded.dropped.iter().enumerate() {
+        assert_eq!(error.index, i);
+        assert_eq!(error.reason, decoded.dropped[i % n].reason);
+    }
+}
+
+#[test]
 fn repeated_envelopes_share_one_lookup_but_keep_their_positions() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let (a, sender) = transfer_at(0);

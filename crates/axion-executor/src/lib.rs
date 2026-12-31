@@ -314,7 +314,11 @@ pub fn decode_block_with(
                 results[i] = Some(copy);
             }
         }
-        return compact_decoded(results.into_iter().flatten());
+        return compact_decoded(
+            results
+                .into_iter()
+                .map(|r| r.expect("every occurrence decoded")),
+        );
     } else {
         txs.par_iter().enumerate().map(decode_one).collect()
     };
@@ -337,24 +341,40 @@ fn compact_decoded(decoded: impl Iterator<Item = Result<DecodedTx, Dropped>>) ->
     DecodedTxs { txs, dropped }
 }
 
-/// Return an empty vector for an all-distinct block. Only compare small
-/// classical envelopes here. Keep large payloads and SIP-5 on the ordinary
-/// parallel path. A match requires equality of the entire signed byte slice.
+/// Index only small classical envelopes. The last two bytes usually
+/// spread signed inputs across slots, but never establish identity:
+/// compare the entire slice before sharing any work. A short probe
+/// limit and an ordered overflow map also bound work on equal suffixes.
 fn repeated_envelopes(txs: &[Vec<u8>]) -> Vec<usize> {
     const LIMIT: usize = 4096;
     let mut copies = Vec::new();
     if txs.len() < 2 {
         return copies;
     }
-    let mut seen = std::collections::HashMap::<&[u8], usize>::new();
+    let mut slots = Vec::new();
+    let mut overflow = std::collections::BTreeMap::<&[u8], usize>::new();
     for (i, raw) in txs.iter().enumerate() {
         if raw.len() > LIMIT || !matches!(raw.first(), Some(1 | 2 | 4 | 0xc0..)) {
             continue;
         }
-        if seen.is_empty() {
-            seen.reserve(txs.len());
+        if slots.is_empty() {
+            // At most one slot per possible suffix. Zero means vacant.
+            slots = vec![0; 4 * txs.len().min(1 << 14).next_power_of_two()];
         }
-        let first = *seen.entry(raw).or_insert(i);
+        let mask = slots.len() - 1;
+        let hint = raw
+            .last_chunk()
+            .map_or(0, |tail| u16::from_be_bytes(*tail) as usize);
+        let first = (0..4)
+            .find_map(|offset| {
+                let slot = &mut slots[(hint + offset) & mask];
+                if *slot == 0 {
+                    *slot = i + 1;
+                    return Some(i);
+                }
+                (&txs[*slot - 1] == raw).then_some(*slot - 1)
+            })
+            .unwrap_or_else(|| *overflow.entry(raw).or_insert(i));
         if first != i {
             if copies.is_empty() {
                 copies.extend(0..txs.len());

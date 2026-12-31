@@ -332,7 +332,7 @@ epoch length. For example, if two-road epochs start at road 7, an interval
 of two selects only closing roads and produces no new snapshots while
 that schedule holds.
 
-Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex>`.
+Offline restore and import live under `axion snapshot restore <path>` and `axion snapshot import <dump> --app-hash <hex> --block-hash <hex>`. The block hash is that of the dump's road, which the next road needs as its parent.
 
 ## Environment variables
 

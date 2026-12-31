@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::thread;
 
 use axion_giga::apphash::AppHashData;
+use axion_giga::block::Tip;
 use axion_p2p::autobahn::{AppQc, Block, FullCommitQc, StateSyncProof};
 use axion_state_sync::{
     certify, chunk_jobs, decode_chunk, decode_manifest, encode_chunk, encode_manifest, object_id,
@@ -422,9 +423,11 @@ fn stage_snapshot(
     checker.lattice = verified.snapshot.lattice;
     checker.start(
         store,
-        verified.proof.app_hash,
+        Tip {
+            app_hash: verified.proof.app_hash,
+            block_hash: verified.proof.header_hash,
+        },
         expected,
-        Some(verified.proof.header_hash),
     )?;
     Ok(road)
 }

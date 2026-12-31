@@ -36,22 +36,23 @@ const DATABASES: [Database; 4] = [
 ];
 
 /// Opens the `backend` store in `data`, first importing the dump in `dump`,
-/// whose AppQC signed its app hash, if `data` is empty. Returns the store and
-/// whether it was empty. See [`open_with`].
+/// the state after the road whose app hash and block hash come with it, if
+/// `data` is empty. Returns the store and whether it was empty. See
+/// [`open_with`].
 pub fn open(
     backend: Backend,
     data: &Path,
     keep: Retention,
-    dump: Option<(&Path, Hash)>,
+    dump: Option<(&Path, Tip)>,
     chain: ChainParams,
     committee: &[u8],
 ) -> Result<(Box<dyn Store>, bool)> {
-    let mut build = dump.map(|(dump, app_hash)| {
+    let mut build = dump.map(|(dump, tip)| {
         let build = move |store: &dyn State| {
-            import_into(store, dump, app_hash, chain)
+            import_into(store, dump, tip, chain)
                 .map_err(|e| format!("{}: {e}", dump.display()).into())
         };
-        (app_hash, build)
+        (tip.app_hash, build)
     });
     let build = build
         .as_mut()
@@ -111,11 +112,11 @@ pub fn open_with(
     Ok((backend.open(data, keep)?, fresh))
 }
 
-fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, chain: ChainParams) -> Result<u64> {
+fn import_into(store: &dyn State, dir: &Path, tip: Tip, chain: ChainParams) -> Result<u64> {
     let mut dump = Dump::open(dir)?;
     store.import(&mut dump)?;
     crash::point("rows");
-    dump.checker.start(store, app_hash, chain, None)?;
+    dump.checker.start(store, tip, chain)?;
     Ok(dump.checker.road)
 }
 
@@ -191,14 +192,8 @@ impl Checker {
     }
 
     /// Starts `store`, which holds the rows checked, at their road, whose
-    /// AppQC signed `app_hash`.
-    pub fn start(
-        &self,
-        store: &dyn State,
-        app_hash: Hash,
-        chain: ChainParams,
-        block_hash: Option<Hash>,
-    ) -> Result<()> {
+    /// AppQC signed the app hash in `tip`.
+    pub fn start(&self, store: &dyn State, tip: Tip, chain: ChainParams) -> Result<()> {
         let road = self.road;
         let block_info = ParsedBlockInfo::from_rows(&self.block_info, road)
             .ok_or_else(|| format!("block_info rows missing, malformed, or not at road {road}"))?;
@@ -224,10 +219,6 @@ impl Checker {
             )
             .into());
         }
-        let tip = Tip {
-            app_hash,
-            block_hash: block_hash.unwrap_or_default(),
-        };
         store.start_at(road, &tip, &self.lattice)
     }
 }
@@ -410,6 +401,14 @@ pub mod tests {
         state
     }
 
+    #[cfg(test)]
+    fn tip(app_hash: Hash) -> Tip {
+        Tip {
+            app_hash,
+            block_hash: [4; 32],
+        }
+    }
+
     /// Imports the dump in `dump` into a `backend` store in `data`, replacing it, as the
     /// checked state of its road, whose AppQC signed `app_hash`. Returns the
     /// road. The store records `committee` with it. A failed import leaves
@@ -425,7 +424,7 @@ pub mod tests {
     ) -> Result<u64> {
         let mut road = 0;
         backend.build(data, |store| {
-            road = import_into(store, dump, app_hash, chain(gas_limit))?;
+            road = import_into(store, dump, tip(app_hash), chain(gas_limit))?;
             store.check_committee(committee, true)
         })?;
         crash::point("imported");
@@ -470,7 +469,7 @@ pub mod tests {
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (3, 2));
         assert!(computed.is_empty());
-        assert_eq!((tip.app_hash, tip.block_hash), ([5; 32], [0; 32]));
+        assert_eq!((tip.app_hash, tip.block_hash), ([5; 32], [4; 32]));
         assert_eq!(state.checksum(), want.checksum());
         for (key, row) in &want.entries() {
             assert_eq!(state.row(key).unwrap().as_deref(), Some(row));
@@ -578,7 +577,9 @@ pub mod tests {
                 fs::create_dir_all(&data).unwrap();
                 let open = |dump: Option<Hash>| {
                     let dump = dump.map(|hash| (dir.join("dump"), hash));
-                    let dump = dump.as_ref().map(|(path, hash)| (path.as_path(), *hash));
+                    let dump = dump
+                        .as_ref()
+                        .map(|(path, hash)| (path.as_path(), tip(*hash)));
                     open(backend, &data, Retention::ALL, dump, chain(GAS), COMMITTEE)
                 };
                 crash::AT.set(Some(step));
@@ -614,7 +615,7 @@ pub mod tests {
             Backend::Redb,
             &dir,
             Retention::ALL,
-            Some((&dump, [5; 32])),
+            Some((&dump, tip([5; 32]))),
             other,
             COMMITTEE,
         );

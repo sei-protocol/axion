@@ -299,6 +299,8 @@ fn fee_build_accepts_only_compatible_genesis() {
                     "unused",
                     "--app-hash",
                     &"01".repeat(32),
+                    "--block-hash",
+                    &"02".repeat(32),
                     "--genesis",
                 ])
                 .arg(&path)
@@ -1190,6 +1192,8 @@ fn db_inspect_and_prune_and_snapshot_inspect_errors() {
             data.to_str().unwrap(),
             "--app-hash",
             "not-hex",
+            "--block-hash",
+            &"02".repeat(32),
             "--genesis",
             dir.path().join("genesis.json").to_str().unwrap(),
             "--data",

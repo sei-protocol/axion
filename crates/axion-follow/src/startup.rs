@@ -458,7 +458,7 @@ fn mirror_trust_anchor(
 pub(crate) fn restore_or_import_native(
     cfg: &crate::config::ResolvedConfig,
     restore: Option<std::path::PathBuf>,
-    dump: Option<std::path::PathBuf>,
+    dump: Option<(std::path::PathBuf, [u8; 32])>,
     app_hash: Option<[u8; 32]>,
 ) -> std::result::Result<RestoredSummary, String> {
     if restore.is_some() && dump.is_some() {
@@ -700,7 +700,14 @@ fn open_store(
     let backend = flags.backend;
     let retention = flags.retention;
     let app_hash = flags.app_hash;
-    let dump = flags.dump.as_deref().zip(app_hash);
+    let dump = flags.dump.as_ref().zip(app_hash);
+    let dump = dump.map(|((dump, block_hash), app_hash)| {
+        let tip = Tip {
+            app_hash,
+            block_hash: *block_hash,
+        };
+        (dump.as_path(), tip)
+    });
     match &flags.restore {
         Some(chapter04_dir) if state_sync::is_snapshot_dir(chapter04_dir) => {
             // On fresh import, a genesis anchor verifies the proof before

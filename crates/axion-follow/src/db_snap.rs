@@ -265,9 +265,11 @@ pub(crate) fn run_snapshot_import(
     cfg: &ResolvedConfig,
     dump: PathBuf,
     app_hash_hex: &str,
+    block_hash_hex: &str,
     json: bool,
 ) -> Result<ExitCode, CliErr> {
     let app_hash = parse_hash32(app_hash_hex)?;
+    let dump = (dump, parse_hash32(block_hash_hex)?);
     let summary = crate::startup::restore_or_import_native(cfg, None, Some(dump), Some(app_hash))
         .map_err(CliErr::runtime)?;
     print_restored("imported", &summary, json);

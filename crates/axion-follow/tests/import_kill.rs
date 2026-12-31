@@ -103,6 +103,7 @@ fn follow(
             .args(["snapshot", "import"])
             .arg(dir.join("dump"))
             .args(["--app-hash", &hex::encode([byte; 32])])
+            .args(["--block-hash", &hex::encode([4; 32])])
             .arg("--genesis")
             .arg(dir.join("genesis.json"))
             .args(["--store", store, "--data"])

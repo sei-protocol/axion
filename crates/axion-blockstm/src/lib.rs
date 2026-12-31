@@ -580,33 +580,22 @@ impl<'a> Block<'a> {
         evm: &mut WorkerEvm<'_, S>,
         tx: usize,
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
-        let mut writes = Vec::new();
-        let run = self.execute_into(evm, tx, &mut writes)?;
-        Ok((run, writes))
-    }
-
-    /// Keep a private queue's write capacity across calls. Only a
-    /// successful return makes the current transaction's writes usable.
-    fn execute_into<S: SlotView>(
-        &self,
-        evm: &mut WorkerEvm<'_, S>,
-        tx: usize,
-        writes: &mut Vec<(Location, Entry)>,
-    ) -> Result<Run, Stop> {
-        writes.clear();
         let decoded = &self.txs[tx];
         if decoded.gas_limit() > self.env.gas_limit {
-            return Ok(Run::rejected(Refusal::GasLimitReached));
+            return Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()));
         }
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
         db.reads.clear();
         if let Err(reason) = self.check_live_authorization(tx, &mut db.reads)? {
             let reads = std::mem::take(&mut db.reads);
-            return Ok(Run {
-                outcome: Outcome::Rejected(Refusal::Unauthorized(reason)),
-                reads,
-            });
+            return Ok((
+                Run {
+                    outcome: Outcome::Rejected(Refusal::Unauthorized(reason)),
+                    reads,
+                },
+                Vec::new(),
+            ));
         }
         evm.precompiles.begin_tx(decoded);
         evm.ctx.set_tx(tx_env(decoded));
@@ -648,12 +637,12 @@ impl<'a> Block<'a> {
                 {
                     return Err(Stop::Sequential);
                 }
-                self.writes(state, fee, writes)?;
+                let writes = self.writes(state, fee)?;
                 let run = Run {
                     outcome: Outcome::Executed(result),
                     reads,
                 };
-                Ok(run)
+                Ok((run, writes))
             }
             Err(EVMError::Database(MemoryError::Blocked(blocking))) => Err(Stop::Blocked(blocking)),
             Err(EVMError::Database(MemoryError::State(error))) => {
@@ -665,7 +654,7 @@ impl<'a> Block<'a> {
                     outcome: Outcome::Rejected(Refusal::Invalid(error)),
                     reads,
                 };
-                Ok(run)
+                Ok((run, Vec::new()))
             }
             Err(EVMError::Header(error)) => Err(Stop::Fatal(EVMError::Header(error).into())),
             Err(EVMError::Custom(error)) => {
@@ -681,13 +670,9 @@ impl<'a> Block<'a> {
     }
 
     /// The writes of one transaction, with its `fee` credited to the coinbase.
-    fn writes(
-        &self,
-        state: EvmState,
-        fee: U256,
-        writes: &mut Vec<(Location, Entry)>,
-    ) -> Result<(), Stop> {
+    fn writes(&self, state: EvmState, fee: U256) -> Result<Vec<(Location, Entry)>, Stop> {
         let coinbase = self.env.coinbase;
+        let mut writes = Vec::new();
         let mut credited = fee.is_zero();
         for (address, account) in state {
             if !account.is_touched() {
@@ -733,7 +718,7 @@ impl<'a> Block<'a> {
         if !credited {
             writes.push((Location::Account(coinbase), Entry::Credit(fee)));
         }
-        Ok(())
+        Ok(writes)
     }
 
     /// Applies the block gas pool in order. Transactions from the first one
@@ -1090,43 +1075,6 @@ mod tests {
         };
         assert_eq!(txs.len(), senders * nonces.len());
         (env, txs, state)
-    }
-
-    #[test]
-    fn reusing_worker_writes_clears_the_previous_call_even_on_refusal() {
-        let (mut env, txs, state) = transfer_fixture(3, &[0], |i, tx| {
-            if i == 1 {
-                tx.gas_limit = 100_000;
-            }
-        });
-        env.gas_limit = 80_000;
-        let block = Block::new(Interpreter::Revm, &env, &txs, &state, &NoNatives, 0).unwrap();
-        let mut evm = block.evm();
-        let mut writes = Vec::new();
-        let first = block.execute_into(&mut evm, 0, &mut writes).ok().unwrap();
-        assert!(matches!(first.outcome, Outcome::Executed(_)));
-        assert!(!writes.is_empty());
-        let capacity = writes.capacity();
-
-        // Leave the first call's writes in the buffer deliberately.
-        let refused = block.execute_into(&mut evm, 1, &mut writes).ok().unwrap();
-        assert!(matches!(
-            refused.outcome,
-            Outcome::Rejected(Refusal::GasLimitReached)
-        ));
-        assert!(writes.is_empty());
-        assert_eq!(writes.capacity(), capacity);
-
-        let last = block.execute_into(&mut evm, 2, &mut writes).ok().unwrap();
-        assert!(matches!(last.outcome, Outcome::Executed(_)));
-        assert_eq!(writes.capacity(), capacity);
-        let owns = |sender| {
-            writes
-                .iter()
-                .any(|(key, _)| matches!(key, Location::Account(a) if *a == Address::from(sender)))
-        };
-        assert!(owns(txs[2].sender));
-        assert!(!owns(txs[0].sender));
     }
 
     /// Each round gives the submitted nonce and whether it should succeed.

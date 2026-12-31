@@ -2,8 +2,8 @@
 //!
 //! Native payments from independent senders can run against the parent
 //! state, including repeated credits to a recipient that never spends.
-//! Identical calls from distinct senders can use private queues if no
-//! queue writes a destination slot that another queue accesses.
+//! Calls from distinct senders can use private queues. Shared balances
+//! require checked boundaries, all other writes require exclusive slots.
 //! For other parallel work, each transaction runs against multi-version
 //! memory and records its reads. Workers validate those reads in block
 //! order and rerun transactions whose inputs changed. Fee credits
@@ -192,7 +192,7 @@ impl BlockStm {
                 PrefixRun::Stopped(prefix) => {
                     let opening = prefix.outcomes.len();
                     if let Some(output) =
-                        self.independent_calls(env, txs, state, natives, prefix, plan.credit)?
+                        self.independent_calls(env, txs, state, natives, prefix, plan)?
                     {
                         METRICS
                             .verified_private
@@ -205,9 +205,9 @@ impl BlockStm {
                         return Ok(Some(output));
                     }
                     METRICS.discarded_prefix.fetch_add(opening as u64, Relaxed);
-                    if plan.credit.is_some() {
-                        // We already observed a serial dependency. A failed
-                        // prediction should not trigger another STM trial.
+                    if plan.retry_serially() {
+                        // A failed balance prediction or recipient assignment
+                        // may hide dependencies the STM seed would also miss.
                         METRICS.record_attempted(
                             RoadOutcome::Fallback,
                             0,

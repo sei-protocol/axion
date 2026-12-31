@@ -62,9 +62,17 @@ fn credits(
     let mut code = hex!("60243533540333555f54602435").to_vec();
     code.extend_from_slice(fragment);
     code.extend_from_slice(&hex!("01805f555f5260205fa060205ff3"));
-    let (stm, env, txs, mut state) = contract_calls(&code, |i| {
+    funded_credits(&code, |i| (0, amount(i)), initial)
+}
+
+fn funded_credits(
+    code: &[u8],
+    arguments: impl Fn(usize) -> (u8, u8),
+    initial: U256,
+) -> (BlockStm, Env, Vec<DecodedTx>, FlatState) {
+    let (stm, env, txs, mut state) = contract_calls(code, |i| {
         let mut input = [0; 68];
-        input[67] = amount(i);
+        (input[35], input[67]) = arguments(i);
         Bytes::copy_from_slice(&input)
     });
     let slot = |key: U256, value: U256| flat::Write {
@@ -93,10 +101,10 @@ fn check_credit_trial(
     let PrefixRun::Stopped(prefix) = plan.run_prefix(env, txs, state, &NoNatives).unwrap() else {
         panic!("missing shared balance trial");
     };
-    assert_eq!(plan.credit, Some(U256::ZERO));
+    assert_eq!(plan.credits, vec![(0, U256::ZERO)]);
     assert_eq!(prefix.outcomes.len(), 4);
     let trial = stm
-        .independent_calls(env, txs, state, &NoNatives, prefix, plan.credit)
+        .independent_calls(env, txs, state, &NoNatives, prefix, &plan)
         .unwrap();
     assert_eq!(trial.is_some(), accepted);
     let expected = Sequential.execute(env, txs, state, &NoNatives).unwrap();
@@ -163,6 +171,183 @@ fn shared_credit_does_not_exempt_other_storage_or_repeated_senders() {
     let (stm, env, mut txs, state) = credits(&[], |_| 1, U256::ZERO);
     txs[CALLS - 1] = txs[0].clone();
     check_credit_trial(&stm, &env, &txs, &state, false);
+}
+
+// Debit the caller and credit slot 128 + recipient. Log and return slot
+// 130 even on singleton transfers. The second queue (indices 19..35)
+// has no predicted hot writes but must see the first queue's closing.
+fn mixed_credits(
+    fragment: &[u8],
+    args: impl Fn(usize) -> (u8, u8),
+) -> (BlockStm, Env, Vec<DecodedTx>, FlatState) {
+    let mut code = hex!("6024353354033355600435").to_vec();
+    code.extend_from_slice(fragment);
+    code.extend_from_slice(&hex!("60800180546024350190556082545f5260205fa060205ff3"));
+    funded_credits(&code, args, U256::ZERO)
+}
+
+fn recipient(i: usize) -> u8 {
+    match i {
+        0 => 1,
+        1 | 19..=34 => i as u8 + 3,
+        _ => 2 - (i % 2) as u8,
+    }
+}
+
+fn check_mixed(fragment: &[u8], args: impl Fn(usize) -> (u8, u8), accept: bool) {
+    let (stm, env, txs, state) = mixed_credits(fragment, args);
+    let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+    let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+    else {
+        panic!("missing mixed balance trial");
+    };
+    assert_eq!(prefix.outcomes.len(), 3);
+    assert_eq!(plan.credits.len(), 2);
+    assert!(plan.credits.contains(&(0, U256::from(129))));
+    assert!(plan.credits.contains(&(2, U256::from(130))));
+    let trial = stm
+        .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+        .unwrap();
+    assert_eq!(trial.is_some(), accept);
+    let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    if let Some(output) = trial {
+        assert_eq!(output, expected);
+    }
+    assert_eq!(
+        stm.execute(&env, &txs, &state, &NoNatives).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn mixed_credits_check_read_only_boundaries_and_unpredicted_writes() {
+    for alias in [false, true] {
+        // Masking the high bit can redirect a singleton to the second
+        // hot slot in a queue predicted to pass both balances through.
+        check_mixed(
+            &hex!("607f16"),
+            |i| {
+                let key = if alias && i == 27 { 130 } else { recipient(i) };
+                (key, (i % 5 + 1) as u8)
+            },
+            !alias,
+        );
+    }
+}
+
+#[test]
+fn mixed_credits_check_each_slot_even_when_both_final_balances_match() {
+    // Amount 5 swaps recipients 1 and 2. Two swaps in one queue preserve
+    // both boundaries. Across queues they only preserve the final totals.
+    for other in [6, 52] {
+        check_mixed(
+            &hex!("60243560051460030218"),
+            |i| (recipient(i), if i == 5 || i == other { 5 } else { 1 }),
+            other == 6,
+        );
+    }
+}
+
+#[test]
+fn mixed_credits_decline_two_recipients_mapped_to_one_slot() {
+    // Ignore the recipient and credit slot 130 for every transfer.
+    let (stm, env, txs, state) = mixed_credits(&hex!("506002"), |i| (recipient(i), 1));
+    let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+    assert!(!matches!(
+        plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap(),
+        PrefixRun::Stopped(_)
+    ));
+    compare_calls(&stm, &env, &txs, &state);
+}
+
+#[test]
+fn short_credit_groups_keep_order_and_require_exclusive_slots() {
+    // Credit (recipient & 127) + 128, returning the new balance.
+    // With aliasing, recipient 129 also writes the cell for recipient 1.
+    let code = hex!("6024353354033355600435607f166080018054602435018091555f5260205ff3");
+    for alias in [false, true] {
+        let (stm, env, txs, state) = funded_credits(
+            &code,
+            |i| {
+                let key = match i % 8 {
+                    7 if alias => 129,
+                    6 => 10 + i as u8,
+                    k => k as u8,
+                };
+                (key, (i % 5 + 1) as u8)
+            },
+            U256::ZERO,
+        );
+        let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+        let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+        else {
+            panic!("missing short queues");
+        };
+        assert_eq!(prefix.outcomes.len(), 2);
+        assert!(plan.credits.is_empty());
+        let trial = stm
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+            .unwrap();
+        let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        assert_eq!(trial.as_ref(), (!alias).then_some(&expected));
+        assert_eq!(
+            stm.execute(&env, &txs, &state, &NoNatives).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn mixed_credits_use_the_exact_prefix_at_the_discovery_limit() {
+    // The second repeated recipient appears at the last affordable
+    // position. Earlier unrelated calls and deposits must all be retained.
+    let limit = CALLS / 4;
+    let (mut stm, env, txs, state) = mixed_credits(&[], |i| {
+        let recipient = if i < limit - 1 && i % 3 != 0 {
+            3 + i as u8
+        } else if i < limit - 1 {
+            1
+        } else {
+            1 + (i % 2) as u8
+        };
+        (recipient, (i % 5 + 1) as u8)
+    });
+    let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    for workers in [3, 4, 8] {
+        stm.workers = NonZeroUsize::new(workers).unwrap();
+        let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+        let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+        else {
+            panic!("missing late balance trial");
+        };
+        assert_eq!(prefix.outcomes.len(), limit);
+        assert_eq!(plan.credits.len(), 2);
+        let trial = stm
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+            .unwrap();
+        assert_eq!(trial.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
+fn mixed_credits_bound_the_slot_count_and_opening_work() {
+    for late in [false, true] {
+        let (stm, env, txs, state) = mixed_credits(&[], |i| {
+            let key = match (late, i) {
+                (false, _) => i % 17,
+                (true, 0) => 0,
+                (true, n) if n < CALLS / 4 => n + 1,
+                (true, _) => (i + 1) % 2,
+            };
+            (key as u8, 1)
+        });
+        let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+        assert!(matches!(
+            plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap(),
+            PrefixRun::Unavailable
+        ));
+        compare_calls(&stm, &env, &txs, &state);
+    }
 }
 
 fn compare(code: &[u8], groups: usize, gas_limit: u64) -> EngineOutput {
@@ -305,29 +490,58 @@ fn short_queues_still_validate_aliases_between_distinct_arguments() {
     assert!(slots.values().all(|value| *value == U256::from(6)));
 }
 
+struct Fault {
+    state: FlatState,
+    key: U256,
+    reached: AtomicBool,
+}
+impl PreState for Fault {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        self.state.account(address)
+    }
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        if address == TARGET && slot == self.key {
+            self.reached.store(true, Relaxed);
+            return Err(StateReadError::new("balance-dependent read"));
+        }
+        PreState::storage(&self.state, address, slot)
+    }
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+        PreState::code_by_hash(&self.state, hash)
+    }
+}
+
+#[test]
+fn short_credit_groups_recheck_errors_after_unexpected_aliases() {
+    // All eight arguments share the same hidden balance. In serial order,
+    // the third call takes it from 2 to 7, skipping 3. A queue starting
+    // with an independent unit credit can instead read storage[128 + 3].
+    let code = hex!("60243533540333555f54608081015450602435015f5500");
+    let (stm, env, txs, state) = funded_credits(
+        &code,
+        |i| ((i % 8) as u8, if i == 2 { 5 } else { 1 }),
+        U256::ZERO,
+    );
+    let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    let mut fault = Fault {
+        state,
+        key: U256::from(131),
+        reached: AtomicBool::new(false),
+    };
+    assert_eq!(
+        stm.execute(&env, &txs, &fault, &NoNatives).unwrap(),
+        expected
+    );
+    assert!(fault.reached.load(Relaxed));
+    fault.key = U256::from(135);
+    assert!(matches!(
+        stm.execute(&env, &txs, &fault, &NoNatives),
+        Err(EngineError::State(_))
+    ));
+}
+
 #[test]
 fn shared_credit_rechecks_errors_on_the_serial_path() {
-    struct Fault {
-        state: FlatState,
-        key: U256,
-        reached: AtomicBool,
-    }
-    impl PreState for Fault {
-        fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
-            self.state.account(address)
-        }
-        fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
-            if address == TARGET && slot == self.key {
-                self.reached.store(true, Relaxed);
-                return Err(StateReadError::new("balance-dependent read"));
-            }
-            PreState::storage(&self.state, address, slot)
-        }
-        fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
-            PreState::code_by_hash(&self.state, hash)
-        }
-    }
-
     // Read storage[128 + balance]. The last call of the first queue
     // adds 5 instead of 4. The predicted next opening is 23, the real
     // one is 24. A fault at 151 is speculative, one at 152 is real.
@@ -376,7 +590,7 @@ fn distinct_arguments_require_a_storage_certificate() {
         };
         assert_eq!(prefix.outcomes.len(), 2);
         let trial = stm
-            .independent_calls(&env, &txs, &state, &NoNatives, prefix, plan.credit)
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
             .unwrap();
         assert_eq!(trial.is_some(), independent);
         compare_calls(&stm, &env, &txs, &state);

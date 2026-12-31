@@ -7,10 +7,12 @@ const SAMPLE: usize = 4;
 const MAX_PREFIX: usize = 12;
 const MAX_SAMPLED_GROUPS: usize = 8;
 const MAX_WRITES: usize = 64;
+const MAX_BALANCES: usize = 16;
+const MAX_CREDIT_PREFIX: usize = 128;
 
 /// Different methods can address the same object. Use the first ABI word
 /// when present and the complete input for shorter calls.
-fn key(tx: &DecodedTx) -> &[u8] {
+pub(super) fn key(tx: &DecodedTx) -> &[u8] {
     tx.input().get(4..36).unwrap_or(tx.input())
 }
 
@@ -40,7 +42,9 @@ pub(super) struct Calls {
     long: Vec<Vec<usize>>,
     short: Vec<Vec<usize>>,
     distinct_keys: bool,
-    pub(super) credit: Option<U256>,
+    /// First transaction for each repeated argument and its observed
+    /// credit slot. Used only with a retained, sequential prefix.
+    pub(super) credits: Vec<(usize, U256)>,
 }
 
 impl Calls {
@@ -71,7 +75,7 @@ impl Calls {
             long: vec![(0..txs.len()).collect()],
             short: Vec::new(),
             distinct_keys,
-            credit: None,
+            credits: Vec::new(),
         };
         if txs.iter().all(|tx| key(tx) == key(first)) {
             return Some(whole(false));
@@ -111,18 +115,98 @@ impl Calls {
             .filter_map(|(_, g)| (!g.is_empty()).then_some(g))
             .partition(|g| g.len() <= share);
         groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.len()), g[0]));
-        groups.truncate(MAX_SAMPLED_GROUPS);
         Some(Self {
             target: target.into(),
             long: groups,
             short,
             distinct_keys: false,
-            credit: None,
+            credits: Vec::new(),
         })
     }
 
-    /// For a dominant group, begin a real sequential run. Include intervening
-    /// calls in their original order but test only the four group members.
+    /// Select mixed calls and the first occurrences needed for prediction.
+    /// Bound both serial discovery and the number of slots per lane.
+    fn mixed_heads(&self, txs: &[DecodedTx]) -> Option<Vec<usize>> {
+        let first = &txs[0];
+        if self.distinct_keys
+            || self.long.first().is_some_and(|g| g.len() == txs.len())
+            || self.long.len() + self.short.len() > MAX_BALANCES
+            || first.input().len() != 68
+            || !first.value().is_zero()
+        {
+            return None;
+        }
+        let groups = self.long.iter().chain(&self.short);
+        if !groups.clone().any(|g| g.len() >= SAMPLE) {
+            return None;
+        }
+        if !txs
+            .iter()
+            .all(|tx| tx.input().len() == 68 && tx.input()[..4] == first.input()[..4])
+        {
+            return None;
+        }
+        // If each group fits one worker's share, keep it together.
+        // No balance needs a predicted opening, even for a late group.
+        if self.by_argument() {
+            return Some(Vec::new());
+        }
+        let mut heads: Vec<_> = groups.map(|g| g[0]).collect();
+        heads.sort_unstable();
+        (*heads.last()? < MAX_CREDIT_PREFIX.min(txs.len() / 4)).then_some(heads)
+    }
+
+    fn mixed_prefix(
+        &mut self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        heads: &[usize],
+    ) -> Result<PrefixRun, EngineError> {
+        let prefix = heads.last().map_or(2, |i| (i + 1).max(2));
+        let mut completed = 0;
+        let mut credits: Vec<(usize, U256)> = Vec::with_capacity(heads.len());
+        let run = Sequential.run_until(env, txs, state, natives, prefix, |index, writes| {
+            completed += 1;
+            let Some(slot) = writes
+                .get(&self.target)
+                .filter(|a| {
+                    a.is_touched() && !a.is_selfdestructed() && a.storage.len() <= MAX_WRITES
+                })
+                .and_then(|a| credit_slot(a, &txs[index]))
+            else {
+                return PrefixAction::Discard;
+            };
+            // Decline if the sample contradicts an earlier mapping in
+            // either direction. A singleton may also alias a tracked slot.
+            if credits
+                .iter()
+                .any(|&(i, k)| (key(&txs[i]) == key(&txs[index])) != (k == slot))
+            {
+                return PrefixAction::Discard;
+            }
+            if heads.get(credits.len()) == Some(&index) {
+                credits.push((index, slot));
+            }
+            if completed == prefix {
+                PrefixAction::StopAfter
+            } else {
+                PrefixAction::Continue
+            }
+        })?;
+        if matches!(run, PrefixRun::Stopped(_)) {
+            self.credits = credits;
+        } else {
+            METRICS
+                .discarded_prefix
+                .fetch_add(completed as u64, Relaxed);
+        }
+        Ok(run)
+    }
+
+    /// Try a mixed schedule first. Otherwise, when sampling a dominant
+    /// group, include intervening calls but inspect only the four members.
     pub(super) fn run_prefix(
         &mut self,
         env: &Env,
@@ -130,6 +214,9 @@ impl Calls {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<PrefixRun, EngineError> {
+        if let Some(heads) = self.mixed_heads(txs) {
+            return self.mixed_prefix(env, txs, state, natives, &heads);
+        }
         let Some(group) = self.long.first() else {
             return Ok(PrefixRun::Unavailable);
         };
@@ -173,16 +260,15 @@ impl Calls {
                     credit = None;
                 }
             }
-            // Only a whole, consecutive group can seed a balance prediction.
-            if index + 1 == SAMPLE
-                && credit.is_some()
-                && shared.len() == 1
-                && txs
-                    .iter()
-                    .all(|tx| tx.input().len() == 68 && tx.input()[..4] == txs[0].input()[..4])
-            {
-                self.credit = credit;
-                return PrefixAction::StopAfter;
+            // The single-group case requires all four samples to agree.
+            if index + 1 == SAMPLE && shared.len() == 1 {
+                if let Some(slot) = credit.filter(|_| {
+                    txs.iter()
+                        .all(|tx| tx.input().len() == 68 && tx.input()[..4] == txs[0].input()[..4])
+                }) {
+                    self.credits.push((0, slot));
+                    return PrefixAction::StopAfter;
+                }
             }
             if !shared.is_empty() {
                 PrefixAction::Continue
@@ -213,6 +299,39 @@ impl Calls {
         Ok(output)
     }
 
+    fn by_argument(&self) -> bool {
+        self.long.is_empty() && !self.short.is_empty() && self.credits.is_empty()
+    }
+
+    pub(super) fn retry_serially(&self) -> bool {
+        self.by_argument() || !self.credits.is_empty()
+    }
+
+    /// Repeated arguments get separate queues. Pack the remaining
+    /// singletons in order. Never use these non-contiguous assignments
+    /// with predicted balances, which require consecutive ranges.
+    pub(super) fn homes(&self, start: usize, n: usize, width: usize) -> (Vec<usize>, usize) {
+        if !self.by_argument() {
+            return ((0..n).map(|i| i / width).collect(), n.div_ceil(width));
+        }
+        let mut homes = vec![usize::MAX; n];
+        for (lane, group) in self.short.iter().enumerate() {
+            for &i in group {
+                if i >= start {
+                    homes[i - start] = lane;
+                }
+            }
+        }
+        let mut singles = 0usize;
+        for lane in &mut homes {
+            if *lane == usize::MAX {
+                *lane = self.short.len() + singles / width;
+                singles += 1;
+            }
+        }
+        (homes, self.short.len() + singles.div_ceil(width))
+    }
+
     /// Only called before workers start, with distinct senders and no edges.
     /// Groups are disjoint. The two sampled jobs enter ordinary validation
     /// even if earlier calls outside their group have not yet executed.
@@ -222,7 +341,7 @@ impl Calls {
         // queue, keep the workers and hand off the long chain directly.
         // As with the worker cap, require a shared write first.
         let skew = self.long.len() == 1 && self.short.len() >= workers;
-        for group in self.long {
+        for group in self.long.into_iter().take(MAX_SAMPLED_GROUPS) {
             for &i in &group[..2] {
                 block.scheduler.claim_sample(i);
                 // There are no waiters or outstanding validations to hand off.

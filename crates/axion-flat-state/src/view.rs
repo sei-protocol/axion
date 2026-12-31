@@ -110,6 +110,11 @@ pub struct View<'a> {
     pending: Option<&'a Pending>,
 }
 
+pub(super) fn slot_value(row: Option<&Row>) -> [u8; 32] {
+    row.and_then(|row| row.1.get(9..).and_then(|value| value.try_into().ok()))
+        .unwrap_or([0; 32])
+}
+
 impl<'a> View<'a> {
     /// The row at physical key `key`.
     pub fn row(&self, key: &[u8]) -> Result<Option<Cow<'a, Row>>, StateReadError> {
@@ -148,10 +153,9 @@ impl<'a> View<'a> {
     }
 
     pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> Result<[u8; 32], StateReadError> {
-        Ok(self
-            .row(&flat::storage_row_key(addr, slot))?
-            .and_then(|row| row.1.get(9..).and_then(|value| value.try_into().ok()))
-            .unwrap_or([0; 32]))
+        Ok(slot_value(
+            self.row(&flat::storage_row_key(addr, slot))?.as_deref(),
+        ))
     }
 
     /// Reads one block's writes to each store at `height` against this view
@@ -162,9 +166,14 @@ impl<'a> View<'a> {
         height: u64,
         stores: &[(&str, &[flat::Write])],
     ) -> Result<Pending, FlatStateError> {
-        let changes = self.changes(height, stores)?;
+        Ok(self.stage_rows(self.changes(height, stores)?))
+    }
+
+    /// The caller emits one change per physical key in strict key order.
+    pub(super) fn stage_rows(&self, changes: Vec<RowChange>) -> Pending {
+        debug_assert!(changes.is_sorted_by(|a, b| a.0 < b.0));
         let code = code_of(&changes);
-        Ok(self.pending(changes, code))
+        self.pending(changes, code)
     }
 
     /// [`View::stage`] of `stores` added to `staged`, which this view staged.
@@ -370,8 +379,10 @@ impl<'a> View<'a> {
 
 /// The contracts `changes` deploy, by code hash.
 fn code_of(changes: &[RowChange]) -> BTreeMap<[u8; 32], Bytecode> {
-    changes
+    let first = changes.partition_point(|(key, _, _)| key.as_slice() < crate::CODE_PREFIX);
+    changes[first..]
         .iter()
+        .take_while(|(key, _, _)| key.starts_with(crate::CODE_PREFIX))
         .filter_map(|(key, _, new)| new.as_ref().and_then(|(_, value)| code_entry(key, value)))
         .collect()
 }

@@ -22,12 +22,14 @@ use rayon::prelude::*;
 use revm::state::Bytecode;
 
 #[cfg(test)]
+mod materialise;
+#[cfg(test)]
 mod tests;
 mod view;
 mod writes;
 
 pub use view::{Absent, Pending, RowChange, View, WithAbsent};
-pub use writes::diff_writes;
+pub use writes::{diff_staged, diff_writes};
 
 #[cfg(test)]
 use view::MissingCode;

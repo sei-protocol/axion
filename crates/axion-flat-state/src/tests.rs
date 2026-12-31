@@ -181,6 +181,24 @@ fn an_account_read_without_code_points_at_its_code() {
     );
 }
 
+fn check_diff_staged(
+    view: crate::View<'_>,
+    absent: &crate::Absent,
+    changes: &std::collections::BTreeMap<Address, AccountChange>,
+    height: u64,
+) -> (Vec<flat::Write>, crate::Pending) {
+    let expected = diff_writes(view, absent, changes).unwrap();
+    // Force generic stable grouping, even for an ordered storage prefix.
+    let reference = view
+        .stage(height, &[("evm", &expected), ("misc", &[])])
+        .unwrap();
+    let (writes, staged) = crate::diff_staged(view, absent, changes, height).unwrap();
+    assert_eq!(writes, expected);
+    assert_eq!(staged.changes(), reference.changes());
+    assert_eq!(staged.delta(), reference.delta());
+    (writes, staged)
+}
+
 #[test]
 fn diff_emits_exact_logical_key_order_across_parallel_thresholds() {
     let code = vec![0x60, 0x00, 0x00];
@@ -226,10 +244,8 @@ fn diff_emits_exact_logical_key_order_across_parallel_thresholds() {
             changes.insert(Address::from(addr), change);
         }
         expected.sort_by(|a, b| a.key.cmp(&b.key));
-        assert_eq!(
-            diff_writes(state.view(), &|_| None, &changes).unwrap(),
-            expected
-        );
+        let (writes, _) = check_diff_staged(state.view(), &|_| None, &changes, 2);
+        assert_eq!(writes, expected);
     }
 }
 
@@ -258,25 +274,74 @@ fn diff_reset_only_deletes_unrestored_slots_and_checks_hash_only_code() {
         ]
         .into(),
     };
-    let diff = |change| diff_writes(state.view(), &|_| None, &[(address, change)].into());
+    let diff =
+        |change| check_diff_staged(state.view(), &|_| None, &[(address, change)].into(), 2).0;
     let write = |slot, value| flat::Write {
         key: storage_key(&addr, &[slot; 32]).to_vec(),
         value,
     };
     assert_eq!(
-        diff(change.clone()).unwrap(),
+        diff(change.clone()),
         [write(3, None), write(5, None), write(7, Some(vec![8; 32]))]
     );
     change.storage_reset = false;
     assert_eq!(
-        diff(change.clone()).unwrap(),
+        diff(change.clone()),
         [write(5, None), write(7, Some(vec![8; 32]))]
     );
     change.info.as_mut().unwrap().code_hash = keccak256([0xfe]);
+    let bad = [(address, change)].into();
     assert!(matches!(
-        diff(change),
+        diff_writes(state.view(), &|_| None, &bad),
         Err(crate::FlatStateError::Internal(_))
     ));
+    assert!(matches!(
+        crate::diff_staged(state.view(), &|_| None, &bad, 2),
+        Err(crate::FlatStateError::Internal(_))
+    ));
+}
+
+#[test]
+fn diff_staged_reads_pending_code_and_slots_and_preserves_implicit_balances() {
+    let mut state = FlatState::new();
+    let mut reference = state.clone();
+    let contract = Address::from([1; 20]);
+    let sender = Address::from([2; 20]);
+    let absent = move |addr| (addr == sender).then(|| AccountInfo::from_balance(U256::from(9)));
+    let code = revm::state::Bytecode::new_raw(vec![0x60, 0x00, 0x00].into());
+    let deploy = AccountInfo::from_bytecode(code.clone());
+    let mut account = AccountChange {
+        info: absent(sender),
+        ..Default::default()
+    };
+    let unchanged = [(sender, account.clone())].into();
+    let (noop, empty) = check_diff_staged(state.view(), &absent, &unchanged, 1);
+    assert!(noop.is_empty() && empty.changes().is_empty());
+
+    account.info.as_mut().unwrap().nonce = 1;
+    let create = AccountChange {
+        info: Some(deploy.clone()),
+        storage: [(U256::from(1), U256::from(2))].into(),
+        ..Default::default()
+    };
+    let first = [(contract, create), (sender, account)].into();
+    let (writes, parent) = check_diff_staged(state.view(), &absent, &first, 1);
+    reference.apply(1, &writes).unwrap();
+    let view = state.after(&parent).unwrap();
+    assert_eq!(view.code_by_hash(deploy.code_hash).unwrap(), code);
+    // The unmodified implicit balance must not leak into a new nonce row.
+    assert_eq!(view.balance(&sender.into_array()).unwrap(), U256::ZERO);
+    let remove = AccountChange {
+        storage_reset: true,
+        ..Default::default()
+    };
+    let second = [(contract, remove)].into();
+    let (writes, child) = check_diff_staged(view, &absent, &second, 2);
+    reference.apply(2, &writes).unwrap();
+    state.apply_pending(parent).unwrap();
+    state.apply_pending(child).unwrap();
+    assert_eq!(state.entries(), reference.entries());
+    assert_eq!(state.checksum(), reference.checksum());
 }
 
 #[test]

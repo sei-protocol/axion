@@ -920,8 +920,8 @@ pub(super) fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded
         road.txs().par_iter().for_each(|tx| {
             for address in std::iter::once(tx.sender).chain(tx.to()) {
                 // A row that fails to read here fails again when execution reads it.
-                let _ = rows.get(&account_row_key(&address));
-                let _ = rows.get(&code_row_key(&address));
+                let _ = rows.get_shared(&account_row_key(&address));
+                let _ = rows.get_shared(&code_row_key(&address));
             }
         })
     });

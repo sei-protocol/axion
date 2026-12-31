@@ -96,7 +96,9 @@ pub struct ChangelogState {
     pending: AtomicU64,
 }
 
-type Map = BTreeMap<Vec<u8>, Row>;
+// Saves replace whole values under the shard lock. A reader retaining the
+// old row for sealing can release the lock before the next save.
+type Map = BTreeMap<Box<[u8]>, Arc<Row>>;
 
 /// Every row, by shard.
 struct Shards(Vec<RwLock<Map>>);
@@ -159,7 +161,7 @@ impl ChangelogState {
                 let mut rows = rows.write().unwrap_or_else(PoisonError::into_inner);
                 for (key, row) in part {
                     match row {
-                        Some(row) => rows.insert(key.to_vec(), (*row).clone()),
+                        Some(row) => rows.insert((*key).into(), Arc::new((*row).clone())),
                         None => rows.remove(*key),
                     };
                 }
@@ -299,6 +301,10 @@ impl State for ChangelogState {
 
 impl Rows for Shards {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        Ok(self.get_shared(key)?.map(Arc::unwrap_or_clone))
+    }
+
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<Arc<Row>>, StateReadError> {
         let rows = self.0[shard(key)]
             .read()
             .unwrap_or_else(PoisonError::into_inner);
@@ -313,7 +319,7 @@ impl Rows for Shards {
             found.extend(
                 range
                     .take_while(|(key, _)| key.starts_with(prefix))
-                    .map(|(key, row)| (key.clone(), row.clone())),
+                    .map(|(key, row)| (key.to_vec(), row.as_ref().clone())),
             );
         }
         found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -576,15 +582,15 @@ fn put(out: &mut Vec<u8>, key: &[u8], row: Option<&Row>) -> Result<()> {
 fn apply(rows: &mut Map, mut payload: &[u8]) -> Result<()> {
     while !payload.is_empty() {
         let len = u16::from_le_bytes(array(take(&mut payload, 2)?)?);
-        let key = take(&mut payload, len.into())?.to_vec();
+        let key = take(&mut payload, len.into())?;
         let tag = take(&mut payload, 1)?[0];
         if tag == DELETED {
-            rows.remove(&key);
+            rows.remove(key);
             continue;
         }
         let len = u32::from_le_bytes(array(take(&mut payload, 4)?)?);
         let value = take(&mut payload, usize::try_from(len)?)?.to_vec();
-        rows.insert(key, (database_of(tag)?, value));
+        rows.insert(key.into(), Arc::new((database_of(tag)?, value)));
     }
     Ok(())
 }
@@ -772,9 +778,22 @@ mod tests {
                     .map(|k| (k.clone(), Some(row(1))))
                     .collect::<Vec<_>>(),
             );
+            let removed = state.rows.get_shared(&keys[0]).unwrap().unwrap();
+            let replaced = state.rows.get_shared(&keys[20]).unwrap().unwrap();
+            assert!(Arc::ptr_eq(
+                &replaced,
+                &state.rows.get_shared(&keys[20]).unwrap().unwrap()
+            ));
             let mut changes: Vec<_> = keys[..10].iter().map(|k| (k.clone(), None)).collect();
             changes.push((keys[20].clone(), Some(row(2))));
             save(&state, 8, &changes);
+            assert_eq!(removed.as_ref(), &row(1));
+            assert_eq!(replaced.as_ref(), &row(1));
+            assert!(state.rows.get_shared(&keys[0]).unwrap().is_none());
+            assert_eq!(
+                state.rows.get_shared(&keys[20]).unwrap().as_deref(),
+                Some(&row(2))
+            );
         }
         let state = ChangelogState::open(&dir).unwrap();
         let (next, checked, tip, computed, _) = state.load().unwrap().unwrap();

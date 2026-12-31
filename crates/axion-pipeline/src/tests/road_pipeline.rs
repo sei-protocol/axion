@@ -253,7 +253,11 @@ fn roads_executed_ahead_extend_as_sequential_ones() {
 struct ReadKeys(Mutex<Vec<Vec<u8>>>);
 
 impl Rows for ReadKeys {
-    fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+    fn get(&self, _: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        panic!("prefetch requested an owned copy");
+    }
+
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<Arc<Row>>, StateReadError> {
         self.0.lock().unwrap().push(key.to_vec());
         Ok(None)
     }

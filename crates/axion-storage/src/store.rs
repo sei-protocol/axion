@@ -1392,13 +1392,14 @@ struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 /// shards.
 const CACHED_BYTES: usize = 256 << 20;
 const CACHE_SHARDS: usize = 256;
-/// Bytes a kept row costs beyond its key and value.
-const KEPT_ROW_OVERHEAD: usize = 64;
+/// Bytes a kept row costs beyond its key and value, including the Arc
+/// pointer and its strong and weak counts.
+const KEPT_ROW_OVERHEAD: usize = 64 + 3 * size_of::<usize>();
 
 /// Rows of a snapshot, or their absence, by key.
 #[derive(Default)]
 struct Shard {
-    rows: HashMap<Box<[u8]>, Option<Row>>,
+    rows: HashMap<Box<[u8]>, Option<Arc<Row>>>,
     bytes: usize,
 }
 
@@ -1439,8 +1440,12 @@ impl Cached {
 
 impl Rows for Cached {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        Ok(self.get_shared(key)?.map(Arc::unwrap_or_clone))
+    }
+
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<Arc<Row>>, StateReadError> {
         if self.superseded.load(Relaxed) {
-            return self.rows.get(key);
+            return self.rows.get_shared(key);
         }
         let shard = &self.shards[self.hasher.hash_one(key) as usize % CACHE_SHARDS];
         if let Some(row) = shard
@@ -1451,9 +1456,9 @@ impl Rows for Cached {
         {
             return Ok(row.clone());
         }
-        let row = self.rows.get(key)?;
+        let row = self.rows.get_shared(key)?;
         let bytes =
-            key.len() + row.as_ref().map_or(0, |(_, value)| value.len()) + KEPT_ROW_OVERHEAD;
+            key.len() + row.as_deref().map_or(0, |(_, value)| value.len()) + KEPT_ROW_OVERHEAD;
         if bytes > self.per_shard {
             return Ok(row);
         }
@@ -1462,12 +1467,15 @@ impl Rows for Cached {
         if self.superseded.load(Relaxed) {
             return Ok(row);
         }
+        // Another reader may have filled the same slot while we read redb.
+        if let Some(kept_row) = kept.rows.get(key) {
+            return Ok(kept_row.clone());
+        }
         if kept.bytes + bytes > self.per_shard {
             *kept = Shard::default();
         }
-        if kept.rows.insert(key.into(), row.clone()).is_none() {
-            kept.bytes += bytes;
-        }
+        kept.rows.insert(key.into(), row.clone());
+        kept.bytes += bytes;
         Ok(row)
     }
 
@@ -1617,13 +1625,40 @@ mod tests {
         assert!(kept(&cached) < keys.len());
 
         let before = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
+        let saved = before.get_shared(&keys[0]).unwrap().unwrap();
         reads(&before);
+        assert!(Arc::ptr_eq(
+            &saved,
+            &before.get_shared(&keys[0]).unwrap().unwrap()
+        ));
+        assert!(before.get_shared(&keys[1]).unwrap().is_none());
+        let mut owned = before.get(&keys[0]).unwrap().unwrap();
+        assert_eq!(&owned, saved.as_ref());
+        owned.1.clear();
+        assert_ne!(&owned, saved.as_ref());
         assert_eq!(kept(&before), keys.len());
         let latest = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
         assert_eq!(kept(&before), 0);
+        assert_eq!(rows.get(&keys[0]).unwrap().as_ref(), Some(saved.as_ref()));
+        assert_eq!(
+            before.get_shared(&keys[0]).unwrap().as_deref(),
+            Some(saved.as_ref())
+        );
         reads(&before);
         reads(&latest);
         assert_eq!((kept(&before), kept(&latest)), (0, keys.len()));
+
+        let uncached = Cached::new(Snapshot(read.open_table(ROWS).unwrap()), 0);
+        assert_eq!(
+            uncached.get_shared(&keys[0]).unwrap().as_deref(),
+            Some(saved.as_ref())
+        );
+        assert_eq!(
+            uncached.get(&keys[0]).unwrap().as_ref(),
+            Some(saved.as_ref())
+        );
+        assert_eq!(kept(&uncached), 0);
+        drop(uncached);
 
         drop((cached, before, latest, rows, read, state));
         fs::remove_dir_all(&dir).unwrap();

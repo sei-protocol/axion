@@ -6,7 +6,7 @@ use axion_state_layout::{
     BALANCE_PREFIX, CODE_HASH_PREFIX, CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX,
 };
 
-use crate::{FlatStateError, Pending, RowChange, View};
+use crate::{FlatStateError, Pending, SharedChange, View};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Fields {
@@ -58,8 +58,8 @@ impl StagedEvm {
     pub fn writes(&self) -> EvmWrites<'_> {
         // The epoch registry can precede the EVM rows. The cursor and
         // Sedna stores follow them. No other store can interleave them.
-        let rows = self.pending.changes();
-        let first = rows.partition_point(|(key, _, _)| key.as_slice() < b"evm/".as_slice());
+        let rows = self.pending.shared_changes();
+        let first = rows.partition_point(|(key, _, _)| key.as_ref() < b"evm/".as_slice());
         let (slots, tail) = rows[first..].split_at(self.slots);
         let (codes, tail) = tail.split_at(self.codes);
         EvmWrites {
@@ -75,9 +75,9 @@ impl StagedEvm {
 /// have to be copied to read or hash this view.
 #[derive(Clone, Copy)]
 pub struct EvmWrites<'a> {
-    slots: &'a [RowChange],
-    codes: &'a [RowChange],
-    accounts: &'a [RowChange],
+    slots: &'a [SharedChange],
+    codes: &'a [SharedChange],
+    accounts: &'a [SharedChange],
     fields: &'a [Fields],
 }
 
@@ -104,7 +104,7 @@ impl<'a> EvmWrites<'a> {
         };
         // Skip "evm/" and the physical kind, and the 9-byte value header.
         let key = &row.0[5..];
-        let body = row.2.as_ref().map(|(_, v)| &v[9..]);
+        let body = row.2.as_deref().map(|(_, v)| &v[9..]);
         let value = match kind {
             Kind::Storage | Kind::Code => body,
             Kind::Balance if self.fields[index].balance => {

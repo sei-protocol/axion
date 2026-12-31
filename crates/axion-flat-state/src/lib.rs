@@ -30,7 +30,7 @@ mod view;
 mod writes;
 
 pub use compact::{EvmWrites, StagedEvm};
-pub use view::{Absent, Pending, RowChange, View, WithAbsent};
+pub use view::{Absent, Pending, RowChange, SharedChange, View, WithAbsent};
 pub use writes::{diff_compact, diff_staged, diff_writes};
 
 #[cfg(test)]
@@ -111,6 +111,13 @@ impl Error for VisitError {
 pub trait Rows: Send + Sync {
     /// The stored row, or `Ok(None)` if the key is absent.
     fn get(&self, key: &[u8]) -> Result<Option<Row>, StateReadError>;
+
+    /// The same result as [`Rows::get`], held independently of any snapshot
+    /// or lock. A later save must not change the returned bytes.
+    fn get_shared(&self, key: &[u8]) -> Result<Option<Arc<Row>>, StateReadError> {
+        Ok(self.get(key)?.map(Arc::new))
+    }
+
     /// Every row whose key starts with `prefix`, in key order.
     fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError>;
 
@@ -153,14 +160,20 @@ impl Layer {
 
 impl Rows for Layer {
     fn get(&self, key: &[u8]) -> Result<Option<Row>, StateReadError> {
-        let shard = self.rows.shard(key);
-        if let Some(row) = shard.entries.get(key) {
-            return Ok(Some(row.clone()));
+        match self.rows.lookup(key) {
+            Some((_, row)) => Ok(row.map(|row| row.as_ref().clone())),
+            None => self.base.as_ref().map_or(Ok(None), |base| base.get(key)),
         }
-        if shard.deleted.contains(key) {
-            return Ok(None);
+    }
+
+    fn get_shared(&self, key: &[u8]) -> Result<Option<Arc<Row>>, StateReadError> {
+        match self.rows.lookup(key) {
+            Some((_, row)) => Ok(row.cloned()),
+            None => self
+                .base
+                .as_ref()
+                .map_or(Ok(None), |base| base.get_shared(key)),
         }
-        self.base.as_ref().map_or(Ok(None), |base| base.get(key))
     }
 
     fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError> {
@@ -173,7 +186,7 @@ impl Rows for Layer {
             None => BTreeMap::new(),
         };
         let held = self.rows.prefixed(prefix);
-        rows.extend(held.map(|(key, row)| (key.clone(), row.clone())));
+        rows.extend(held.map(|(key, row)| (key.to_vec(), row.clone())));
         Ok(rows.into_iter().collect())
     }
 }
@@ -188,12 +201,12 @@ pub(crate) struct Shards(Vec<Shard>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Shard {
-    entries: flat::Entries,
+    entries: BTreeMap<Arc<[u8]>, Arc<Row>>,
     /// Rows of the base deleted since.
-    deleted: BTreeSet<Vec<u8>>,
+    deleted: BTreeSet<Arc<[u8]>>,
     /// Rows written since that the base does not hold, so deleting one
     /// leaves nothing to delete from the base.
-    fresh: BTreeSet<Vec<u8>>,
+    fresh: BTreeSet<Arc<[u8]>>,
 }
 
 impl Default for Shards {
@@ -206,15 +219,28 @@ impl From<flat::Entries> for Shards {
     fn from(entries: flat::Entries) -> Self {
         let mut shards = Self::default();
         for (key, row) in entries {
-            shards.0[shard(&key)].entries.insert(key, row);
+            shards.0[shard(&key)]
+                .entries
+                .insert(key.into(), Arc::new(row));
         }
         shards
     }
 }
 
+type Resident<'a> = (&'a Arc<[u8]>, Option<&'a Arc<Row>>);
+
 impl Shards {
     fn shard(&self, key: &[u8]) -> &Shard {
         &self.0[shard(key)]
+    }
+
+    /// A miss falls through to the base. A found key with no value is a tombstone.
+    fn lookup(&self, key: &[u8]) -> Option<Resident<'_>> {
+        let shard = self.shard(key);
+        if let Some((key, row)) = shard.entries.get_key_value(key) {
+            return Some((key, Some(row)));
+        }
+        shard.deleted.get(key).map(|key| (key, None))
     }
 
     fn is_deleted(&self, key: &[u8]) -> bool {
@@ -224,30 +250,32 @@ impl Shards {
     /// The rows, in key order.
     fn entries(&self) -> flat::Entries {
         let rows = self.0.iter().flat_map(|shard| shard.entries.iter());
-        rows.map(|(key, row)| (key.clone(), row.clone())).collect()
+        rows.map(|(key, row)| (key.to_vec(), row.as_ref().clone()))
+            .collect()
     }
 
     /// The rows, `None` for deleted ones, a shard at a time.
     fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
         self.0.iter().flat_map(|shard| {
             let written = shard.entries.iter();
-            let written = written.map(|(key, row)| (key.as_slice(), Some(row)));
-            written.chain(shard.deleted.iter().map(|key| (key.as_slice(), None)))
+            let written = written.map(|(key, row)| (key.as_ref(), Some(row.as_ref())));
+            written.chain(shard.deleted.iter().map(|key| (key.as_ref(), None)))
         })
     }
 
     /// The rows whose keys start with `prefix`, a shard at a time.
-    fn prefixed<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = (&'a Vec<u8>, &'a Row)> {
+    fn prefixed<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = (&'a [u8], &'a Row)> {
         self.0.iter().flat_map(move |shard| {
             let rows = shard
                 .entries
                 .range::<[u8], _>((Included(prefix), Unbounded));
             rows.take_while(move |(key, _)| key.starts_with(prefix))
+                .map(|(key, row)| (key.as_ref(), row.as_ref()))
         })
     }
 
     /// Applies `changes`, keeping the deleted keys of base rows if `based`.
-    fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
+    fn apply(&mut self, changes: Vec<SharedChange>, based: bool) {
         // A cursor update changes just one row. Skip partitioning and scheduling all shards.
         match changes.as_slice() {
             [] => return,
@@ -275,7 +303,7 @@ impl Shards {
 }
 
 impl Shard {
-    fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
+    fn apply(&mut self, changes: Vec<SharedChange>, based: bool) {
         for (key, old, new) in changes {
             if old.is_none() && new.is_none() {
                 continue;
@@ -434,17 +462,13 @@ impl FlatState {
 
     /// The stored row at physical key `key`.
     pub fn row(&self, key: &[u8]) -> Result<Option<Cow<'_, Row>>, StateReadError> {
-        let shard = self.rows.shard(key);
-        if let Some(row) = shard.entries.get(key) {
-            return Ok(Some(Cow::Borrowed(row)));
+        match self.rows.lookup(key) {
+            Some((_, row)) => Ok(row.map(|row| Cow::Borrowed(row.as_ref()))),
+            None => match &self.base {
+                Some(base) => Ok(base.get(key)?.map(Cow::Owned)),
+                None => Ok(None),
+            },
         }
-        let Some(base) = &self.base else {
-            return Ok(None);
-        };
-        if shard.deleted.contains(key) {
-            return Ok(None);
-        }
-        Ok(base.get(key)?.map(Cow::Owned))
     }
 
     pub fn lattice(&self) -> &LtHash {

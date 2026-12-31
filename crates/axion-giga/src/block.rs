@@ -6,7 +6,7 @@ use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
     decode_block_with, plan_cut_compact, plan_cut_staged, AccountInfo, BlockError, BlockOutput,
     ChainSpec, DecodedTx, DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned,
-    RowChange, StagedEvm, View,
+    SharedChange, StagedEvm, View,
 };
 use axion_gov::distribution::{Participation, ParticipationRoad};
 use axion_gov::Governance;
@@ -1343,7 +1343,7 @@ fn seal_inner(
     state
         .check_staged(plan.pending())
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-    let changes = plan.pending().changes();
+    let changes = plan.pending().shared_changes();
     // Only the cursor leaf depends on the legacy digest. Hash all the
     // other rows while computing it, then insert that leaf in key order.
     let cursor = || {
@@ -1388,8 +1388,8 @@ fn seal_inner(
         #[cfg(feature = "bud-proofs")]
         if retain_bud {
             let (legacy, cursor_pending) = cursor()?;
-            let (budlets, tree) =
-                budlets_tree(changes, cursor_pending.changes()).map_err(ExecuteError::Apply)?;
+            let (budlets, tree) = budlets_tree(changes, cursor_pending.shared_changes())
+                .map_err(ExecuteError::Apply)?;
             return Ok((
                 legacy,
                 cursor_pending,
@@ -1401,7 +1401,7 @@ fn seal_inner(
         let (cursor, leaves) = rayon::join(cursor, || PendingLeaves::hash(changes));
         let (legacy, cursor_pending) = cursor?;
         let bud_hash = leaves
-            .and_then(|leaves| leaves.with_cursor(cursor_pending.changes()))
+            .and_then(|leaves| leaves.with_cursor(cursor_pending.shared_changes()))
             .map_err(ExecuteError::Apply)?;
         Ok::<_, ExecuteError>((
             legacy,
@@ -1454,23 +1454,23 @@ fn seal_inner(
         .chain([(EPOCH_STORE, EPOCH_KEY)]);
     for (store, key) in misc {
         let key = physical_key(store, key).1;
-        if let Ok(at) = changes.binary_search_by(|(k, _, _)| k.as_slice().cmp(&key)) {
+        if let Ok(at) = changes.binary_search_by(|(k, _, _)| k.as_ref().cmp(&key)) {
             let (_, old, new) = &changes[at];
-            let new = new.as_ref().map(|(_, value)| value.as_slice());
-            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            let new = new.as_deref().map(|(_, value)| value.as_slice());
+            let old = old.as_deref().map(|(_, value)| value.as_slice());
             lattice.update(&key, new, old);
         }
     }
     #[cfg(feature = "sedna")]
     if network.sedna_active(plan.height) {
         let prefix = b"sedna/".as_slice();
-        let start = changes.partition_point(|(key, _, _)| key.as_slice() < prefix);
+        let start = changes.partition_point(|(key, _, _)| key.as_ref() < prefix);
         for (key, old, new) in changes[start..]
             .iter()
             .take_while(|(key, _, _)| key.starts_with(prefix))
         {
-            let new = new.as_ref().map(|(_, value)| value.as_slice());
-            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            let new = new.as_deref().map(|(_, value)| value.as_slice());
+            let old = old.as_deref().map(|(_, value)| value.as_slice());
             lattice.update(key, new, old);
         }
     }
@@ -1707,12 +1707,12 @@ fn seal_and_plan_inner(
 /// Hash-only sealing keeps just one digest per row. The proof path still
 /// retains the owned budlets and every level of their tree.
 struct PendingLeaves<'a> {
-    rows: &'a [RowChange],
+    rows: &'a [SharedChange],
     hashes: Vec<Hash>,
 }
 
 impl<'a> PendingLeaves<'a> {
-    fn hash(rows: &'a [RowChange]) -> Result<Self, BlockError> {
+    fn hash(rows: &'a [SharedChange]) -> Result<Self, BlockError> {
         use rayon::prelude::*;
 
         if !rows.is_sorted_by(|a, b| a.0 < b.0) {
@@ -1750,7 +1750,7 @@ impl<'a> PendingLeaves<'a> {
         Ok(Self { rows, hashes })
     }
 
-    fn with_cursor(mut self, extra: &[RowChange]) -> Result<Hash, BlockError> {
+    fn with_cursor(mut self, extra: &[SharedChange]) -> Result<Hash, BlockError> {
         let [cursor] = extra else {
             return Err(BlockError::Internal("expected one cursor row".into()));
         };
@@ -1771,15 +1771,15 @@ impl<'a> PendingLeaves<'a> {
     }
 }
 
-fn row_leaf((key, old, new): &RowChange, buf: &mut Vec<u8>) -> Result<Hash, BlockError> {
+fn row_leaf((key, old, new): &SharedChange, buf: &mut Vec<u8>) -> Result<Hash, BlockError> {
     let malformed =
         || BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)));
     buf.clear();
-    if let Some((_, stored)) = new {
+    if let Some((_, stored)) = new.as_deref() {
         axion_bud::append_bud_payload(stored, buf).ok_or_else(malformed)?;
     }
     let split = buf.len();
-    let since = match old {
+    let since = match old.as_deref() {
         Some((_, stored)) => axion_bud::append_bud_payload(stored, buf).ok_or_else(malformed)?,
         None => 0,
     };
@@ -1798,8 +1798,8 @@ fn row_leaf((key, old, new): &RowChange, buf: &mut Vec<u8>) -> Result<Hash, Bloc
 /// block changes, merging `extra` (sorted) into `changes` (sorted) in key order.
 #[cfg(feature = "bud-proofs")]
 fn budlets_tree(
-    changes: &[RowChange],
-    extra: &[RowChange],
+    changes: &[SharedChange],
+    extra: &[SharedChange],
 ) -> Result<(Vec<OwnedBudlet>, BudTree), BlockError> {
     let malformed = |key: &[u8]| {
         BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
@@ -1826,7 +1826,7 @@ fn budlets_tree(
             None => (Vec::new(), 0),
         };
         budlets.push(OwnedBudlet {
-            key: key.clone(),
+            key: key.to_vec(),
             value,
             previous,
             not_modified_since: since,

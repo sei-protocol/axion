@@ -9,14 +9,17 @@ use crate::{diff_writes, FlatState, Layer, MissingCode, Rows, Shards, PARALLEL_W
 
 #[test]
 fn applying_rows_one_at_a_time_matches_a_batch() {
-    let row = || Some((flat::Database::Misc, vec![1]));
+    let row = || Some(Arc::new((flat::Database::Misc, vec![1])));
     for based in [false, true] {
         let mut single = Shards::default();
         let mut batch = Shards::default();
         let base_row = if based { row() } else { None };
         for changes in [
-            vec![(vec![1], None, row()), (vec![2], base_row, None)],
-            vec![(vec![1], row(), None), (vec![2], None, row())],
+            vec![
+                (Arc::from([1]), None, row()),
+                (Arc::from([2]), base_row, None),
+            ],
+            vec![(Arc::from([1]), row(), None), (Arc::from([2]), None, row())],
         ] {
             batch.apply(changes.clone(), based);
             for change in changes {
@@ -82,6 +85,78 @@ fn a_frozen_state_reads_through_its_layer_until_saved() {
     check(&state);
     state.unfreeze(&layer, Arc::new(disk));
     check(&state);
+}
+
+#[test]
+fn a_successor_shares_prior_rows_without_pinning_the_saved_layer() {
+    let address = Address::repeat_byte(7);
+    let addr = address.into_array();
+    let word = |n: u8| U256::from(n).to_be_bytes::<32>();
+    let write = |slot, value| flat::Write {
+        key: storage_key(&addr, &word(slot)).to_vec(),
+        value: (value != 0).then(|| word(value).to_vec()),
+    };
+    let mut state = FlatState::new();
+    state
+        .apply(1, &[write(1, 1), write(2, 2), write(3, 3)])
+        .unwrap();
+    let first = [write(1, 4), write(2, 0)];
+    let parent = state.view().stage(2, &[("evm", &first)]).unwrap();
+    let change = AccountChange {
+        storage: [
+            (U256::from(1), U256::ZERO),
+            (U256::from(2), U256::from(5)),
+            (U256::from(3), U256::from(6)),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let after = state.after(&parent).unwrap();
+    let child = crate::diff_compact(after, &|_| None, &[(address, change)].into(), 3)
+        .unwrap()
+        .into_pending();
+    let rows = child.shared_changes();
+    assert!(Arc::ptr_eq(&rows[0].0, &parent.shared_changes()[0].0));
+    assert!(Arc::ptr_eq(&rows[1].0, &parent.shared_changes()[1].0));
+    let overwritten = rows[0].1.as_ref().unwrap();
+    assert!(Arc::ptr_eq(
+        overwritten,
+        parent.shared_changes()[0].2.as_ref().unwrap()
+    ));
+    assert!(
+        rows[1].1.is_none(),
+        "the parent deletion masks the original"
+    );
+    let untouched = state.row(&rows[2].0).unwrap().unwrap();
+    assert_eq!(rows[2].1.as_ref().unwrap().1.as_ptr(), untouched.1.as_ptr());
+
+    // The parent stages before a rebase and applies to the same rows on disk.
+    let mut reference = FlatState::from_entries(state.entries());
+    state.rebase(Arc::new(reference.entries()));
+    state.apply_pending(parent).unwrap();
+    reference.apply(2, &first).unwrap();
+    let layer = state.freeze();
+    let weak = Arc::downgrade(&layer);
+    let second = [write(1, 0), write(2, 5), write(3, 6)];
+    let frozen = state.view().stage(3, &[("evm", &second)]).unwrap();
+    assert!(Arc::ptr_eq(
+        overwritten,
+        frozen.shared_changes()[0].1.as_ref().unwrap()
+    ));
+    assert_eq!(rows, frozen.shared_changes());
+
+    state.unfreeze(&layer, Arc::new(reference.entries()));
+    drop(layer);
+    assert!(weak.upgrade().is_none());
+    // Hash only after the save has released the layer.
+    assert_eq!(child.delta(), frozen.delta());
+    state.apply_pending(child).unwrap();
+    reference.apply(3, &second).unwrap();
+    assert_eq!(state.held(), (2, 1));
+    assert_eq!(state.checksum(), reference.checksum());
+    for (key, _, _) in frozen.shared_changes() {
+        assert_eq!(state.row(key).unwrap(), reference.row(key).unwrap());
+    }
 }
 
 #[test]
@@ -573,6 +648,8 @@ fn stages_onto_as_in_one_go() {
         .stage(2, &[("evm", &evm), ("misc", &misc)])
         .expect("whole");
     let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
+    // A materialised compatibility view must not hide appended rows.
+    assert_eq!(staged.changes().len(), evm.len());
     let onto = view
         .stage_onto(staged, 2, &[("misc", &misc)])
         .expect("onto");
@@ -605,10 +682,12 @@ fn empty_stage_onto_keeps_rows_but_refreshes_revision() {
     }];
     let view = state.view();
     let staged = view.stage(2, &[("evm", &writes)]).unwrap();
+    let shared = staged.shared_changes().as_ptr();
     let rows = staged.changes().as_ptr();
     let delta = staged.delta().clone();
     let child = state.after(&staged).unwrap().stage(3, &[]).unwrap();
     let extended = view.stage_onto(staged, 2, &[("misc", &[])]).unwrap();
+    assert_eq!(extended.shared_changes().as_ptr(), shared);
     assert_eq!(extended.changes().as_ptr(), rows);
     assert_eq!(extended.delta(), &delta);
     let other = FlatState::new().view().stage(2, &[]).unwrap();

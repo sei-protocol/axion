@@ -10,7 +10,7 @@ use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, 
 use rayon::prelude::*;
 
 use crate::compact::{Fields, StagedEvm};
-use crate::{Absent, FlatStateError, Pending, RowChange, View, PARALLEL_WRITES};
+use crate::{Absent, FlatStateError, Pending, SharedChange, View, PARALLEL_WRITES};
 
 /// Each worker owns consecutive addresses. Logical fields have separate
 /// key prefixes, but nonce, balance and code hash share one physical row.
@@ -23,15 +23,15 @@ struct Batch {
     hashes: Vec<flat::Write>,
     nonces: Vec<flat::Write>,
     balances: Vec<flat::Write>,
-    code_rows: Vec<RowChange>,
-    accounts: Vec<RowChange>,
+    code_rows: Vec<SharedChange>,
+    accounts: Vec<SharedChange>,
     fields: Vec<Fields>,
 }
 
 #[derive(Default)]
 struct Slots {
     writes: Vec<flat::Write>,
-    rows: Vec<RowChange>,
+    rows: Vec<SharedChange>,
 }
 
 pub fn diff_writes(
@@ -74,7 +74,7 @@ pub fn diff_compact(
 
 struct Diff {
     writes: Vec<flat::Write>,
-    rows: Vec<RowChange>,
+    rows: Vec<SharedChange>,
     slots: usize,
     codes: usize,
     fields: Vec<Fields>,
@@ -100,6 +100,14 @@ fn diff<const COMPACT: bool>(
             .par_chunks(PARALLEL_WRITES)
             .zip(batches.par_iter_mut())
             .try_for_each(|(chunk, batch)| {
+                // Each account can emit at most one physical account row.
+                // Reserve once per worker range, including the field masks.
+                if height.is_some() {
+                    batch.accounts.reserve_exact(chunk.len());
+                }
+                if COMPACT {
+                    batch.fields.reserve_exact(chunk.len());
+                }
                 for &(addr, change) in chunk {
                     batch.account::<COMPACT>(original, absent, addr, change, height)?;
                 }
@@ -187,10 +195,8 @@ impl Batch {
     ) -> Result<(), FlatStateError> {
         let addr = address.into_array();
         let key = flat::account_row_key(&addr);
-        let stored = original.row(&key)?;
-        let parsed = stored
-            .as_ref()
-            .and_then(|row| flat::AccountRow::parse(&row.1));
+        let stored = original.prior(&key)?;
+        let parsed = stored.row().and_then(|row| flat::AccountRow::parse(&row.1));
         // A synthetic balance is visible to the engine, but must never leak
         // into the physical row when only a nonce or code change was emitted.
         let old_balance = match parsed {
@@ -200,9 +206,9 @@ impl Batch {
         let mut row = parsed.unwrap_or_default();
         let old_nonce = u64::from_be_bytes(row.nonce);
         let code_key_raw = flat::code_row_key(&addr);
-        let code_row = original.row(&code_key_raw)?;
+        let code_row = original.prior(&code_key_raw)?;
         let old_code = code_row
-            .as_ref()
+            .row()
             .and_then(|row| row.1.get(9..))
             .unwrap_or_default();
         let info = change.info.as_ref();
@@ -265,11 +271,7 @@ impl Batch {
             }
             if let Some(height) = height {
                 let encoded = flat::code_value(height, new_code).map(|v| (flat::Database::Code, v));
-                self.code_rows.push((
-                    code_key_raw.to_vec(),
-                    code_row.map(Cow::into_owned),
-                    encoded,
-                ));
+                self.code_rows.push(code_row.change(&code_key_raw, encoded));
             }
         }
         if let Some(height) = height {
@@ -281,9 +283,8 @@ impl Batch {
                         code_hash: code_changed,
                     });
                 }
-                self.accounts.push((
-                    key.to_vec(),
-                    stored.map(Cow::into_owned),
+                self.accounts.push(stored.change(
+                    &key,
                     row.encode(height).map(|v| (flat::Database::Account, v)),
                 ));
             }
@@ -350,9 +351,9 @@ impl Slots {
     ) -> Result<(), StateReadError> {
         let slot = slot.to_be_bytes::<32>();
         let key = flat::storage_row_key(addr, &slot);
-        let old = original.row(&key)?;
+        let old = original.prior(&key)?;
         let new = value.to_be_bytes::<32>();
-        if crate::view::slot_value(old.as_deref()) == new {
+        if crate::view::slot_value(old.row()) == new {
             return Ok(());
         }
         if !COMPACT {
@@ -362,9 +363,8 @@ impl Slots {
             });
         }
         if let Some(height) = height {
-            self.rows.push((
-                key.to_vec(),
-                old.map(Cow::into_owned),
+            self.rows.push(old.change(
+                &key,
                 flat::storage_value(height, &new).map(|v| (flat::Database::Storage, v)),
             ));
         }

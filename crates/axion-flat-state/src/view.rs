@@ -21,6 +21,10 @@ use crate::{analyzed, code_entry, FlatState, FlatStateError, Revision, Row, PARA
 /// after.
 pub type RowChange = (Vec<u8>, Option<Row>, Option<Row>);
 
+/// A physical change retaining only the affected rows, independently of
+/// the parent plan or frozen layer that supplied them.
+pub type SharedChange = (Arc<[u8]>, Option<Arc<Row>>, Option<Arc<Row>>);
+
 /// One block's row changes, read through a [`View`] but not yet applied, so
 /// the next block can execute on them while their lattice delta and the
 /// block's hashes are computed.
@@ -31,7 +35,8 @@ pub struct Pending {
     on: Revision,
     revision: Revision,
     /// One per physical key, in key order.
-    changes: Vec<RowChange>,
+    changes: Vec<SharedChange>,
+    owned: OnceLock<Vec<RowChange>>,
     code: BTreeMap<[u8; 32], Bytecode>,
     delta: OnceLock<LtHash>,
     /// A candidate row per key hash. The full keys stay in `changes`.
@@ -39,8 +44,25 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// The changed rows, in physical key order.
+    /// The changed rows in physical key order. Materialises an owned copy
+    /// on first use. Prefer [`Self::shared_changes`] when reading rows.
     pub fn changes(&self) -> &[RowChange] {
+        self.owned.get_or_init(|| {
+            self.changes
+                .iter()
+                .map(|(key, old, new)| {
+                    (
+                        key.to_vec(),
+                        old.as_deref().cloned(),
+                        new.as_deref().cloned(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// The changed rows in physical key order, without copying their bytes.
+    pub fn shared_changes(&self) -> &[SharedChange] {
         &self.changes
     }
 
@@ -48,25 +70,26 @@ impl Pending {
     /// the caller must read the pre-state.
     pub fn storage_change(&self, address: &[u8; 20], slot: &[u8; 32]) -> Option<[u8; 32]> {
         self.get(&flat::storage_row_key(address, slot))
-            .map(slot_value)
+            .map(|(_, row)| slot_value(row.map(Arc::as_ref)))
     }
 
     /// The row at `key` once these changes apply, if they change it.
-    fn get(&self, key: &[u8]) -> Option<Option<&Row>> {
+    fn get(&self, key: &[u8]) -> Option<crate::Resident<'_>> {
         if let Some(index) = self.index.get() {
             let at = *index.get(&index.hasher().hash_one(key))?;
             let (candidate, _, new) = &self.changes[at];
-            if candidate.as_slice() == key {
-                return Some(new.as_ref());
+            if candidate.as_ref() == key {
+                return Some((candidate, new.as_ref()));
             }
             // A collision can hide another changed key, including a deletion.
             // Fall back to the same exact search as an unindexed read.
         }
         let at = self
             .changes
-            .binary_search_by(|(changed, _, _)| changed.as_slice().cmp(key))
+            .binary_search_by(|(changed, _, _)| changed.as_ref().cmp(key))
             .ok()?;
-        Some(self.changes[at].2.as_ref())
+        let (key, _, new) = &self.changes[at];
+        Some((key, new.as_ref()))
     }
 
     fn index(&self) {
@@ -76,7 +99,7 @@ impl Pending {
                 Default::default(),
             );
             for (at, (key, _, _)) in self.changes.iter().enumerate() {
-                let hash = index.hasher().hash_one(key.as_slice());
+                let hash = index.hasher().hash_one(key.as_ref());
                 index.insert(hash, at);
             }
             index
@@ -87,11 +110,11 @@ impl Pending {
     pub fn delta(&self) -> &LtHash {
         self.delta.get_or_init(|| {
             // Amortise each 2 KiB accumulator and merge over a batch of rows.
-            let accumulate = |rows: &[RowChange]| {
+            let accumulate = |rows: &[SharedChange]| {
                 let mut delta = LtHash::new();
                 for (key, old, new) in rows {
-                    let old = old.as_ref().map(|(_, value)| value.as_slice());
-                    let new = new.as_ref().map(|(_, value)| value.as_slice());
+                    let old = old.as_deref().map(|(_, value)| value.as_slice());
+                    let new = new.as_deref().map(|(_, value)| value.as_slice());
                     if old != new {
                         delta.update(key, old, new);
                     }
@@ -127,12 +150,56 @@ pub(super) fn slot_value(row: Option<&Row>) -> [u8; 32] {
         .unwrap_or([0; 32])
 }
 
+/// Borrow resident keys and rows until the diff actually emits a change.
+/// Rows returned by a backing can be moved straight into the plan.
+pub(super) enum Prior<'a> {
+    Held(crate::Resident<'a>),
+    Base(Option<Arc<Row>>),
+}
+
+impl Prior<'_> {
+    pub(super) fn row(&self) -> Option<&Row> {
+        match self {
+            Self::Held((_, row)) => row.map(Arc::as_ref),
+            Self::Base(row) => row.as_deref(),
+        }
+    }
+
+    pub(super) fn change(self, key: &[u8], new: Option<Row>) -> SharedChange {
+        let (key, old) = match self {
+            Self::Held((stored, row)) => {
+                debug_assert_eq!(stored.as_ref(), key);
+                (stored.clone(), row.cloned())
+            }
+            Self::Base(row) => (Arc::from(key), row),
+        };
+        (key, old, new.map(Arc::new))
+    }
+}
+
 impl<'a> View<'a> {
     /// The row at physical key `key`.
     pub fn row(&self, key: &[u8]) -> Result<Option<Cow<'a, Row>>, StateReadError> {
         match self.pending.and_then(|pending| pending.get(key)) {
-            Some(row) => Ok(row.map(Cow::Borrowed)),
+            Some((_, row)) => Ok(row.map(|row| Cow::Borrowed(row.as_ref()))),
             None => self.state.row(key),
+        }
+    }
+
+    /// Snapshot a row for sealing without retaining the whole source view.
+    pub(super) fn prior(&self, key: &[u8]) -> Result<Prior<'a>, StateReadError> {
+        match self
+            .pending
+            .and_then(|pending| pending.get(key))
+            .or_else(|| self.state.rows.lookup(key))
+        {
+            Some(row) => Ok(Prior::Held(row)),
+            None => self
+                .state
+                .base
+                .as_ref()
+                .map_or(Ok(None), |base| base.get_shared(key))
+                .map(Prior::Base),
         }
     }
 
@@ -152,7 +219,8 @@ impl<'a> View<'a> {
 
     pub fn code(&self, addr: &[u8; 20]) -> Result<Vec<u8>, StateReadError> {
         Ok(self
-            .row(&flat::code_row_key(addr))?
+            .prior(&flat::code_row_key(addr))?
+            .row()
             .and_then(|row| row.1.get(9..).map(ToOwned::to_owned))
             .unwrap_or_default())
     }
@@ -166,7 +234,7 @@ impl<'a> View<'a> {
 
     pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> Result<[u8; 32], StateReadError> {
         Ok(slot_value(
-            self.row(&flat::storage_row_key(addr, slot))?.as_deref(),
+            self.prior(&flat::storage_row_key(addr, slot))?.row(),
         ))
     }
 
@@ -182,7 +250,7 @@ impl<'a> View<'a> {
     }
 
     /// The caller emits one change per physical key in strict key order.
-    pub(super) fn stage_rows(&self, changes: Vec<RowChange>) -> Pending {
+    pub(super) fn stage_rows(&self, changes: Vec<SharedChange>) -> Pending {
         debug_assert!(changes.is_sorted_by(|a, b| a.0 < b.0));
         let code = code_of(&changes);
         self.pending(changes, code)
@@ -244,7 +312,7 @@ impl<'a> View<'a> {
         &self,
         height: u64,
         stores: &[(&str, &[flat::Write])],
-    ) -> Result<Vec<RowChange>, FlatStateError> {
+    ) -> Result<Vec<SharedChange>, FlatStateError> {
         // A sorted EVM diff starts with unique storage keys. No account
         // field can map into this prefix. Fuse placement and row creation
         // for it and keep the general stable grouping for everything else.
@@ -287,7 +355,7 @@ impl<'a> View<'a> {
         &self,
         height: u64,
         stores: &[(&str, &[flat::Write])],
-    ) -> Result<Vec<RowChange>, FlatStateError> {
+    ) -> Result<Vec<SharedChange>, FlatStateError> {
         let parallel =
             stores.iter().map(|(_, writes)| writes.len()).sum::<usize>() >= PARALLEL_WRITES;
         let mut parts = if parallel {
@@ -320,19 +388,24 @@ impl<'a> View<'a> {
         }
     }
 
-    fn change(&self, height: u64, update: flat::Update<'_>) -> Result<RowChange, FlatStateError> {
-        let old = self.row(update.key())?.map(Cow::into_owned);
+    fn change(
+        &self,
+        height: u64,
+        update: flat::Update<'_>,
+    ) -> Result<SharedChange, FlatStateError> {
+        let old = self.prior(update.key())?;
         let (key, new) = update
-            .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
+            .into_change(height, old.row().map(|(_, value)| value.as_slice()))
             .map_err(FlatStateError::Internal)?;
-        Ok((key, old, new))
+        Ok(old.change(&key, new))
     }
 
-    fn pending(&self, changes: Vec<RowChange>, code: BTreeMap<[u8; 32], Bytecode>) -> Pending {
+    fn pending(&self, changes: Vec<SharedChange>, code: BTreeMap<[u8; 32], Bytecode>) -> Pending {
         Pending {
             on: self.revision(),
             revision: Revision::default(),
             changes,
+            owned: OnceLock::new(),
             code,
             delta: OnceLock::new(),
             index: OnceLock::new(),
@@ -350,7 +423,8 @@ impl<'a> View<'a> {
         addr: &[u8; 20],
     ) -> Result<Option<flat::AccountRow>, StateReadError> {
         Ok(self
-            .row(&flat::account_row_key(addr))?
+            .prior(&flat::account_row_key(addr))?
+            .row()
             .and_then(|row| flat::AccountRow::parse(&row.1)))
     }
 
@@ -371,7 +445,7 @@ impl<'a> View<'a> {
         let prefix = [&b"evm/\x03"[..], addr].concat();
         let from = pending
             .changes
-            .partition_point(|(key, _, _)| key.as_slice() < prefix.as_slice());
+            .partition_point(|(key, _, _)| key.as_ref() < prefix.as_slice());
         for (key, _, new) in pending.changes[from..]
             .iter()
             .take_while(|(key, _, _)| key.starts_with(&prefix))
@@ -390,12 +464,12 @@ impl<'a> View<'a> {
 }
 
 /// The contracts `changes` deploy, by code hash.
-fn code_of(changes: &[RowChange]) -> BTreeMap<[u8; 32], Bytecode> {
-    let first = changes.partition_point(|(key, _, _)| key.as_slice() < crate::CODE_PREFIX);
+fn code_of(changes: &[SharedChange]) -> BTreeMap<[u8; 32], Bytecode> {
+    let first = changes.partition_point(|(key, _, _)| key.as_ref() < crate::CODE_PREFIX);
     changes[first..]
         .iter()
         .take_while(|(key, _, _)| key.starts_with(crate::CODE_PREFIX))
-        .filter_map(|(key, _, new)| new.as_ref().and_then(|(_, value)| code_entry(key, value)))
+        .filter_map(|(key, _, new)| new.as_deref().and_then(|(_, value)| code_entry(key, value)))
         .collect()
 }
 
@@ -668,8 +742,8 @@ mod tests {
                     _ => (Some(old.clone()), Some(old)),
                 };
                 expected.update(&key, before.as_deref(), after.as_deref());
-                let row = |bytes| (flat::Database::Misc, bytes);
-                changes.push((key, before.map(row), after.map(row)));
+                let row = |bytes| Arc::new((flat::Database::Misc, bytes));
+                changes.push((key.into(), before.map(row), after.map(row)));
             }
             let pending = state.view().pending(changes, BTreeMap::new());
             assert_eq!(pending.delta(), &expected, "{count} rows");
@@ -679,17 +753,17 @@ mod tests {
     #[test]
     fn pending_index_checks_full_keys_even_on_collisions() {
         let state = FlatState::new();
-        let row = (flat::Database::Misc, vec![7]);
+        let row = Arc::new((flat::Database::Misc, vec![7]));
         let mut pending = state.view().pending(
             vec![
-                (vec![1], None, Some(row.clone())),
-                (vec![2], Some(row.clone()), None),
+                (Arc::from([1]), None, Some(row.clone())),
+                (Arc::from([2]), Some(row.clone()), None),
             ],
             BTreeMap::new(),
         );
         let check = |pending: &Pending| {
-            assert_eq!(pending.get(&[1]), Some(Some(&row)));
-            assert_eq!(pending.get(&[2]), Some(None));
+            assert_eq!(pending.get(&[1]).map(|(_, r)| r), Some(Some(&row)));
+            assert_eq!(pending.get(&[2]).map(|(_, r)| r), Some(None));
             assert_eq!(pending.get(&[3]), None);
         };
         check(&pending);

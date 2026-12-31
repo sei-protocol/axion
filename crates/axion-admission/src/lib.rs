@@ -24,8 +24,8 @@ use std::time::Instant;
 use alloy_primitives::{Address, B256, U256};
 use axion_engine::{Cfg, Env, InvalidTransaction};
 use axion_executor::{
-    unsupported_type, AccountInfo, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed,
-    StateReadError,
+    unsupported_type, AccountInfo, ChainSpec, DecodedTx, FlatState, Layer, Pending, Row, Rows,
+    Signed, StateReadError,
 };
 use axion_giga::autobahn::Alloc;
 use axion_giga::block::{admission_base_fee, scheduled_base_fees};
@@ -235,9 +235,9 @@ impl Accounts {
     pub fn of(pending: &Pending) -> Self {
         // Pending rows are in physical key order. Skip unrelated storage and
         // size each map from its own range. Reset still handles unsorted rows.
-        let changes = pending.changes();
+        let changes = pending.shared_changes();
         let range = |prefix: &[u8]| {
-            let start = changes.partition_point(|(key, _, _)| key.as_slice() < prefix);
+            let start = changes.partition_point(|(key, _, _)| key.as_ref() < prefix);
             let tail = &changes[start..];
             &tail[..tail.partition_point(|(key, _, _)| key.starts_with(prefix))]
         };
@@ -344,8 +344,7 @@ impl View {
         }
         Ok(self
             .base_row(&flat::account_row_key(address))?
-            .as_deref()
-            .and_then(AccountRow::parse))
+            .and_then(|row| AccountRow::parse(&row.1)))
     }
 
     /// Whether `address` has code, which makes it an account even without
@@ -356,7 +355,7 @@ impl View {
         }
         Ok(self
             .base_row(&flat::code_row_key(address))?
-            .map_or(Code::None, |row| Code::of(&row)))
+            .map_or(Code::None, |row| Code::of(&row.1)))
     }
 
     /// A storage word of the SIP-5 registry.
@@ -367,16 +366,16 @@ impl View {
             Some(word) => *word,
             None => self
                 .base_row(&flat::storage_row_key(&REGISTRY.into_array(), &slot))?
-                .map_or([0; 32], |row| word(&row)),
+                .map_or([0; 32], |row| word(&row.1)),
         };
         Ok(U256::from_be_bytes(word))
     }
 
-    fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
+    fn base_row(&self, key: &[u8]) -> Result<Option<Arc<Row>>, StateReadError> {
         let Some(base) = &self.base else {
             return Ok(None);
         };
-        Ok(base.get(key)?.map(|(_, value)| value))
+        base.get_shared(key)
     }
 
     fn nonce(&self, address: &[u8; 20]) -> Result<u64, StateReadError> {

@@ -372,6 +372,31 @@ pub(crate) fn bundle_len(symbol_len: u16, rows: usize) -> usize {
 
 type LaneReceipt = ([u8; 32], [u8; 64]);
 
+impl PubHeader {
+    fn verify_signature(&self, message: &[u8; 32]) -> Result<VerifyingKey, BundleError> {
+        let vk = VerifyingKey::from_bytes(&self.pre.sender)
+            .map_err(|_| BundleError::InvalidSenderKey)?;
+        if vk.is_weak() {
+            return Err(BundleError::InvalidSenderKey);
+        }
+        let h_sig = Signature::from_bytes(&self.header_sig);
+        vk.verify_strict(message, &h_sig)
+            .map_err(|_| BundleError::HeaderSignatureInvalid)?;
+        Ok(vk)
+    }
+}
+
+fn verify_lane(
+    vk: &VerifyingKey,
+    lane: Option<LaneReceipt>,
+) -> Result<Option<LaneReceipt>, BundleError> {
+    if let Some((digest, signature)) = &lane {
+        vk.verify_strict(digest, &Signature::from_bytes(signature))
+            .map_err(|_| BundleError::BundleSignatureInvalid)?;
+    }
+    Ok(lane)
+}
+
 /// The exact inputs of the successful strict Ed25519 checks. Only
 /// Bundle::verify_for_admission can issue a receipt. It grants no credit
 /// towards expiry, lane assignment or spending authorization.
@@ -396,7 +421,9 @@ struct Recent {
 pub struct IngressCache(Mutex<Recent>);
 
 impl IngressCache {
-    const CAPACITY: usize = 1024;
+    // Retain a few cuts of local admission receipts through finality.
+    // 1,800 singleton rounds sent to 21 of 40 lanes average 945 per lane.
+    const CAPACITY: usize = 8_192;
 
     pub fn remember(&self, verified: VerifiedBundle) {
         let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -413,10 +440,9 @@ impl IngressCache {
     }
 
     fn lookup(&self, candidate: &Candidate) -> Option<VerifyingKey> {
-        let bundle = &candidate.bundle;
-        let sig = match &bundle.auth {
-            BundleAuth::Signature(sig) => sig,
-            BundleAuth::Round(_) => &bundle.header.header_sig,
+        let sig = match &candidate.lane_check {
+            Some((_, sig)) => sig,
+            None => &candidate.header.header_sig,
         };
         let hit = self
             .0
@@ -427,14 +453,12 @@ impl IngressCache {
             .copied()?;
         // Never reuse a signature based on its bytes alone. For a round,
         // the candidate has already folded its own leaf and path.
-        (hit.key.as_bytes() == &bundle.header.pre.sender
-            && hit.tx_id == bundle.tx_id
-            && hit.header_sig == bundle.header.header_sig
-            && match (&bundle.auth, hit.bundle_sig) {
-                (BundleAuth::Signature(_), Some(_)) => {
-                    hit.digest == bundle_signing_digest(&bundle.tx_id, bundle.lane, &bundle.symbols)
-                }
-                (BundleAuth::Round(_), None) => hit.digest == candidate.message,
+        (hit.key.as_bytes() == &candidate.header.pre.sender
+            && hit.tx_id == candidate.tx_id
+            && hit.header_sig == candidate.header.header_sig
+            && match (&candidate.lane_check, hit.bundle_sig) {
+                (Some((digest, _)), Some(_)) => hit.digest == *digest,
+                (None, None) => hit.digest == candidate.message,
                 _ => false,
             })
         .then_some(hit.key)
@@ -444,7 +468,11 @@ impl IngressCache {
 /// Prepared in parallel before indexing shared signatures. Derive the
 /// message from the received rows, never from a sender-supplied root.
 pub(crate) struct Candidate {
-    pub(crate) bundle: Bundle,
+    pub(crate) tx_id: [u8; 32],
+    pub(crate) lane: LaneKey,
+    pub(crate) header: PubHeader,
+    pub(crate) symbols: Vec<(u32, Vec<u8>)>,
+    lane_check: Option<LaneReceipt>,
     message: [u8; 32],
 }
 
@@ -453,16 +481,22 @@ type HeaderInputs<'a> = (&'a [u8; 32], &'a [u8; 32], &'a [u8; 64]);
 impl Candidate {
     pub(crate) fn new(bundle: Bundle) -> Self {
         Self {
+            // Bind every path to its own rows before discarding the proof
+            // on this worker. Direct signatures still need a lane check.
             message: bundle.header_message(),
-            bundle,
+            lane_check: bundle.lane_check(),
+            tx_id: bundle.tx_id,
+            lane: bundle.lane,
+            header: bundle.header,
+            symbols: bundle.symbols,
         }
     }
 
     fn header_inputs(&self) -> HeaderInputs<'_> {
         (
-            &self.bundle.header.pre.sender,
+            &self.header.pre.sender,
             &self.message,
-            &self.bundle.header.header_sig,
+            &self.header.header_sig,
         )
     }
 }
@@ -507,7 +541,7 @@ impl<'a> RoadSignatures<'a> {
             // slot identifies the signer, derived message and signature.
             // Probe the admission cache once per round, including misses.
             for (first, key) in &mut self.headers {
-                if matches!(first.bundle.auth, BundleAuth::Round(_)) {
+                if first.lane_check.is_none() {
                     *key = cache.lookup(first);
                 }
             }
@@ -516,9 +550,9 @@ impl<'a> RoadSignatures<'a> {
                     continue;
                 };
                 let (first, key) = &mut self.headers[*slot];
-                if matches!(candidate.bundle.auth, BundleAuth::Round(_))
-                    && matches!(first.bundle.auth, BundleAuth::Round(_))
-                    && candidate.bundle.tx_id == first.bundle.tx_id
+                if candidate.lane_check.is_none()
+                    && first.lane_check.is_none()
+                    && candidate.tx_id == first.tx_id
                 {
                     *ok = key.is_some();
                 } else if let Some(hit) = cache.lookup(candidate) {
@@ -533,7 +567,7 @@ impl<'a> RoadSignatures<'a> {
         // round never block worker threads on a shared verification.
         self.headers.par_iter_mut().for_each(|(first, key)| {
             if key.is_none() {
-                *key = first.bundle.verify_header_signature(&first.message).ok();
+                *key = first.header.verify_signature(&first.message).ok();
             }
         });
         verified
@@ -546,7 +580,7 @@ impl<'a> RoadSignatures<'a> {
                         *ok = self.headers[*slot]
                             .1
                             .as_ref()
-                            .is_some_and(|key| candidate.bundle.verify_lane(key).is_ok());
+                            .is_some_and(|key| verify_lane(key, candidate.lane_check).is_ok());
                     }
                 }
             });
@@ -690,16 +724,19 @@ impl Bundle {
     }
 
     pub fn verify_signatures(&self) -> Result<(), BundleError> {
-        self.verify_lane(&self.verify_header_signature(&self.header_message())?)
-            .map(|_| ())
+        verify_lane(
+            &self.header.verify_signature(&self.header_message())?,
+            self.lane_check(),
+        )
+        .map(|_| ())
     }
 
     /// Check the full envelope and return a receipt to retain after admission.
     pub fn verify_for_admission(&self) -> Result<VerifiedBundle, BundleError> {
         self.check_id()?;
         let message = self.header_message();
-        let key = self.verify_header_signature(&message)?;
-        let lane = self.verify_lane(&key)?;
+        let key = self.header.verify_signature(&message)?;
+        let lane = verify_lane(&key, self.lane_check())?;
         Ok(VerifiedBundle {
             key,
             tx_id: self.tx_id,
@@ -716,28 +753,14 @@ impl Bundle {
         }
     }
 
-    fn verify_header_signature(&self, message: &[u8; 32]) -> Result<VerifyingKey, BundleError> {
-        let vk = VerifyingKey::from_bytes(&self.header.pre.sender)
-            .map_err(|_| BundleError::InvalidSenderKey)?;
-        if vk.is_weak() {
-            return Err(BundleError::InvalidSenderKey);
-        }
-        let h_sig = Signature::from_bytes(&self.header.header_sig);
-        vk.verify_strict(message, &h_sig)
-            .map_err(|_| BundleError::HeaderSignatureInvalid)?;
-        Ok(vk)
-    }
-
-    fn verify_lane(&self, vk: &VerifyingKey) -> Result<Option<LaneReceipt>, BundleError> {
+    fn lane_check(&self) -> Option<LaneReceipt> {
         let BundleAuth::Signature(sig) = &self.auth else {
-            // The round signature directly authenticated the derived root.
-            return Ok(None);
+            return None;
         };
-        let b_digest = bundle_signing_digest(&self.tx_id, self.lane, &self.symbols);
-        let b_sig = Signature::from_bytes(sig);
-        vk.verify_strict(&b_digest, &b_sig)
-            .map_err(|_| BundleError::BundleSignatureInvalid)?;
-        Ok(Some((b_digest, *sig)))
+        Some((
+            bundle_signing_digest(&self.tx_id, self.lane, &self.symbols),
+            *sig,
+        ))
     }
 
     /// Proportional lane gas reservation for this bundle's symbol count.
@@ -1197,13 +1220,18 @@ mod tests {
             assert!(changed.verify_for_admission().is_err());
         }
         // Exercise FIFO bookkeeping with synthetic indices, without signing
-        // a thousand messages. Real receipts have private fields.
-        for n in 0..IngressCache::CAPACITY {
+        // thousands of messages. Real receipts have private fields.
+        let remember = |n: usize| {
             let mut extra = receipt;
             extra.bundle_sig.as_mut().unwrap()[..8].copy_from_slice(&(n as u64).to_le_bytes());
             cache.remember(extra);
-        }
-        assert!(cache.lookup(&Candidate::new(original.clone())).is_none());
+        };
+        // The oldest receipt remains available through three 945-bundle cuts.
+        let candidate = Candidate::new(original);
+        (1..3 * 945).for_each(remember);
+        assert_eq!(cache.lookup(&candidate), Some(sk.verifying_key()));
+        (3 * 945..=IngressCache::CAPACITY).for_each(remember);
+        assert!(cache.lookup(&candidate).is_none());
         let recent = cache.0.lock().unwrap();
         assert_eq!(recent.order.len(), IngressCache::CAPACITY);
         assert_eq!(recent.by_signature.len(), IngressCache::CAPACITY);

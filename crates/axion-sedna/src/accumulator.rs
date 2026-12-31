@@ -208,8 +208,51 @@ pub struct PreparedRoad {
     checks: Option<bundle::RoadChecks>,
 }
 
-impl PreparedRoad {
-    pub fn new(height: u64, bundles: &[(LaneKey, &[u8])]) -> Self {
+type Wire<'a> = (LaneKey, &'a [u8]);
+
+struct DistinctBundles<'a> {
+    wires: Vec<&'a Wire<'a>>,
+    order: Vec<(usize, usize)>,
+}
+
+impl<'a> DistinctBundles<'a> {
+    fn new(bundles: &'a [Wire<'a>]) -> Self {
+        // Lane blocks normally arrive contiguously. Split only when no
+        // validator reappears later, so duplicate checks never cross runs.
+        // Fall back for small or highly fragmented roads.
+        const MIN_PARALLEL: usize = 1_024;
+        const MIN_AVERAGE_RUN: usize = 16;
+        if bundles.len() < MIN_PARALLEL {
+            return Self::index(bundles);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut lanes = Vec::new();
+        for lane in bundles.chunk_by(|a, b| a.0 == b.0) {
+            if !seen.insert(lane[0].0) || lanes.len() >= bundles.len() / MIN_AVERAGE_RUN {
+                return Self::index(bundles);
+            }
+            lanes.push(lane);
+        }
+        if lanes.len() == 1 {
+            return Self::index(bundles);
+        }
+        // Indexed collection keeps the original lane order. Offset each
+        // local index by the number of preceding distinct wires, not positions.
+        let parts: Vec<_> = lanes.into_par_iter().map(Self::index).collect();
+        let mut all = Self {
+            wires: Vec::with_capacity(parts.iter().map(|p| p.wires.len()).sum()),
+            order: Vec::with_capacity(bundles.len()),
+        };
+        for part in parts {
+            let base = all.wires.len();
+            all.order
+                .extend(part.order.into_iter().map(|(i, n)| (base + i, n)));
+            all.wires.extend(part.wires);
+        }
+        all
+    }
+
+    fn index(bundles: &'a [Wire<'a>]) -> Self {
         // Preserve every finalized position for metrics and scheduling, but
         // parse and verify an exact repeat only once. Include the actual lane
         // so a misplaced copy cannot borrow another lane's successful check.
@@ -218,7 +261,7 @@ impl PreparedRoad {
         // repairs or conflicting copies with the same prefix use full-wire
         // hashing instead of scanning a growing list of variants.
         let capacity = bundles.len().min(65_536);
-        let mut distinct: Vec<&(LaneKey, &[u8])> = Vec::with_capacity(capacity);
+        let mut distinct: Vec<&Wire> = Vec::with_capacity(capacity);
         let mut first = HashMap::with_capacity(capacity);
         let mut variants = HashMap::new();
         let mut order = Vec::with_capacity(bundles.len());
@@ -245,7 +288,19 @@ impl PreparedRoad {
             };
             order.push((index, raw.len()));
         }
-        drop((first, variants));
+        Self {
+            wires: distinct,
+            order,
+        }
+    }
+}
+
+impl PreparedRoad {
+    pub fn new(height: u64, bundles: &[(LaneKey, &[u8])]) -> Self {
+        let DistinctBundles {
+            wires: distinct,
+            order,
+        } = DistinctBundles::new(bundles);
         // Reject malformed IDs and lane metadata before either signature check.
         let candidates: Vec<_> = distinct
             .par_iter()
@@ -412,10 +467,7 @@ impl Accumulator {
                 outcome.dropped_invalid += 1;
                 continue;
             }
-            let b = &mut candidates[index]
-                .as_mut()
-                .expect("verified candidate")
-                .bundle;
+            let b = candidates[index].as_mut().expect("verified candidate");
             outcome.verified_bundles += 1;
             outcome.verified_bytes += raw_len;
             // Only the first verified copy contributes rows. Capacity cannot
@@ -749,6 +801,39 @@ mod tests {
     use super::*;
     use crate::bundle::{build_bundles, SendParams};
     use crate::codec::Variant;
+
+    #[test]
+    fn lane_dedup_preserves_distinct_wires_and_every_finalized_position() {
+        // Same prefix with different tails, short wires and exact repeats.
+        // Use the same input on different lanes and non-sorted lane keys.
+        let wires: Vec<_> = (0..40u8)
+            .map(|i| {
+                let mut raw = vec![i / 4; 33];
+                raw.extend(std::iter::repeat_n(i, usize::from(i)));
+                raw
+            })
+            .collect();
+        let mut input = Vec::new();
+        for lane in [5, 1, 8, 2] {
+            for i in 0..400 {
+                let raw = &wires[i % wires.len()];
+                let n = if i < 33 { i } else { raw.len() };
+                input.push(([lane; 32], &raw[..n]));
+            }
+        }
+        let check = |input: &[Wire<'_>]| {
+            let expected = DistinctBundles::index(input);
+            let actual = DistinctBundles::new(input);
+            assert_eq!(actual.wires, expected.wires);
+            assert_eq!(actual.order, expected.order);
+        };
+        check(&input);
+        // A later block from the first validator must share its earlier slots.
+        input.extend_from_within(..400);
+        check(&input);
+        input.rotate_left(77);
+        check(&input);
+    }
 
     #[test]
     fn decodes_across_two_heights_and_ignores_duplicates() {

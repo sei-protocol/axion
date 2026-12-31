@@ -196,11 +196,20 @@ fn cache_hits_follow_a_signed_round_or_one_direct_lane() {
     let road: Vec<_> = (0..lanes.len())
         .flat_map(|i| [wire(&first[i]), wire(&repair[i]), wire(&direct[i])])
         .collect();
-    for (seed, hits) in [(&first[2], 4), (&repair[1], 4), (&direct[3], 1)] {
-        let out = replay(seed, road.clone(), hits);
-        assert_eq!(out.verified_bundles, 12);
-        assert_eq!(out.decoded.len(), 1);
-        assert_eq!(out.decoded[0].payload, payload);
+    // Cross the parallel indexing threshold with the same distinct inputs.
+    for copies in [1, 100] {
+        for (seed, hits) in [(&first[2], 4), (&repair[1], 4), (&direct[3], 1)] {
+            let repeated = road
+                .iter()
+                .cycle()
+                .take(road.len() * copies)
+                .cloned()
+                .collect();
+            let out = replay(seed, repeated, hits);
+            assert_eq!(out.verified_bundles, road.len() * copies);
+            assert_eq!(out.decoded.len(), 1);
+            assert_eq!(out.decoded[0].payload, payload);
+        }
     }
 }
 

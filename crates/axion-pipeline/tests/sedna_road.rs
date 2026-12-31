@@ -1495,6 +1495,15 @@ mod pq_sedna {
             rayon::current_num_threads()
         );
         let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
+        // Model the local validator admitting its lane ahead of execution.
+        // The default remains a cold replay, as on a recovering node.
+        let lead = std::env::var("SEDNA_ADMISSION_LEAD")
+            .ok()
+            .filter(|_| !plain)
+            .map(|s| s.parse::<usize>().unwrap());
+        let ahead = lead.unwrap_or_default();
+        let ingress = lead.map(|_| std::sync::Arc::new(axion_sedna::IngressCache::default()));
+        println!("admission_lead={lead:?}");
         let mut network = active_network(2_000_000_000);
         if plain {
             network.sedna_height = None;
@@ -1512,10 +1521,14 @@ mod pq_sedna {
         let mut tip = Tip::default();
         let engine = axion_blockstm::BlockStm::default();
         let mut acc = Accumulator::new();
+        if let Some(cache) = &ingress {
+            acc = acc.with_ingress_cache(cache.clone());
+        }
         let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
         let gas_limit = GAS * width as u64;
         let mut cuts = Vec::new();
-        for height in 1u64..=n as u64 {
+        let mut admissions = Vec::new();
+        for height in 1u64..=n.checked_add(ahead).unwrap() as u64 {
             let raw: Vec<_> = keys
                 .par_iter()
                 .map(|(address, key)| {
@@ -1587,6 +1600,23 @@ mod pq_sedna {
                     .or_default()
                     .push(bundle.encode());
             }
+            if ingress.is_some() {
+                let local = by_lane.get(&lane_key(0)).map_or(&[][..], Vec::as_slice);
+                let verified: Vec<_> = local
+                    .par_iter()
+                    .map(|raw| {
+                        axion_sedna::Bundle::decode(raw)
+                            .unwrap()
+                            .verify_for_admission()
+                            .unwrap()
+                    })
+                    .collect();
+                admissions.push(verified);
+                // Include future admissions even for the last measured cut.
+                if height > n as u64 {
+                    continue;
+                }
+            }
             let lanes = by_lane
                 .iter()
                 .map(|(&l, b)| (lane_id_for(l), b.len()))
@@ -1595,8 +1625,17 @@ mod pq_sedna {
             cuts.push((block, lanes, hashes));
         }
         let mut elapsed = Vec::new();
+        let mut admissions = admissions.into_iter();
         for (block, mut lanes, expected) in cuts {
             let height = block.height;
+            if let Some(cache) = &ingress {
+                let incoming = if height == 1 { ahead + 1 } else { 1 };
+                for _ in 0..incoming {
+                    for receipt in admissions.next().unwrap() {
+                        cache.remember(receipt);
+                    }
+                }
+            }
             let before = axion_pq_auth::auth::verified_so_far().0;
             let start = Instant::now();
             let decoded =

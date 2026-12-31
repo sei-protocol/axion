@@ -2,15 +2,16 @@
 //! cut, even when authorization leaves transactions out.
 
 use alloy_primitives::U256;
-use axion_ordering::{order, Removed, TxMeta};
+use axion_ordering::{order_ranked_reporting, order_reporting, Removed, TxMeta};
 use rayon::prelude::*;
 
-use super::{Authorization, BlockError, DecodedTx, View};
+use super::{Authorization, BlockError, DecodedTx, NonceGap, View};
 
 pub(super) struct Cut {
     pub txs: Vec<DecodedTx>,
     pub positions: Vec<usize>,
     pub removed: Removed,
+    pub gaps: Option<Vec<NonceGap>>,
     #[cfg(feature = "pq")]
     pub prepared: Option<Candidates>,
 }
@@ -65,6 +66,7 @@ impl Cut {
             txs,
             positions: Vec::new(),
             removed: Removed::default(),
+            gaps: None,
             #[cfg(feature = "pq")]
             prepared: None,
         }
@@ -104,6 +106,26 @@ impl Cut {
         } else {
             allowed.len()
         };
+        // Capture the original position before the in-place permutation
+        // drops the gaps. Both ordering paths see only authorized candidates.
+        let mut report = self.gaps.as_mut().map(|gaps| {
+            let txs = &self.txs;
+            let positions = &self.positions;
+            move |i: usize| {
+                let at = candidate(i);
+                let tx = &txs[at];
+                if axion_evm_tx::batch_of(tx).is_none() {
+                    gaps.push(NonceGap {
+                        index: positions.get(at).copied().unwrap_or(at),
+                        sender: tx.sender,
+                        nonce: tx.nonce(),
+                        hash: tx.hash,
+                        gas_limit: tx.gas_limit(),
+                    });
+                }
+            }
+        });
+        let on_gap = report.as_mut().map(|f| f as &mut dyn FnMut(usize));
         // Only candidates() fills positions before ordering. Its priority
         // order survives the removal of unauthorized entries.
         let mut ordered = if self.positions.is_empty() {
@@ -116,13 +138,13 @@ impl Cut {
                 .map(|m| state.nonce(&m.sender))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| BlockError::Internal(e.to_string()))?;
-            order(&metas, |i| Ok::<_, BlockError>(nonces[i]))?
+            order_reporting(&metas, |i| Ok::<_, BlockError>(nonces[i]), on_gap)?
         } else {
             let ranked = (0..n).map(|i| {
                 let tx = &self.txs[candidate(i)];
                 (tx.sender, tx.nonce())
             });
-            axion_ordering::order_ranked(ranked, |sender| state.nonce(sender))
+            order_ranked_reporting(ranked, |sender| state.nonce(sender), on_gap)
                 .map_err(|e| BlockError::Internal(e.to_string()))?
         };
         for (total, count) in self.removed.iter_mut().zip(ordered.removed) {

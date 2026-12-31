@@ -269,10 +269,14 @@ fn fixture_for(network: &Network, gas_limit: u64, key: u8) -> Vec<Vec<u8>> {
 }
 
 fn sharded_fixture(tx: &[u8], gas_limit: u64) -> Vec<Vec<u8>> {
+    sharded_fixture_until(tx, gas_limit, 4)
+}
+
+fn sharded_fixture_until(tx: &[u8], gas_limit: u64, expiry: u64) -> Vec<Vec<u8>> {
     let params = SendParams {
         variant: Variant::Rateless,
         nonce: 1,
-        expiry: 4,
+        expiry,
         fee_per_byte: 0,
         gas_limit,
         bounty: 0,
@@ -288,6 +292,187 @@ fn sharded_fixture(tx: &[u8], gas_limit: u64) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|b| b.encode())
         .collect()
+}
+
+// Rebuild both the ledger and the accumulator before every road. A retry
+// must come from committed state, even on a road with no incoming bytes.
+fn restored_road(
+    network: &Network,
+    state: &mut FlatState,
+    tip: &mut Tip,
+    block: Block,
+    expected: &[(usize, &[u8])],
+) {
+    let height = block.height;
+    *state = FlatState::from_entries(state.entries());
+    let mut acc = restore_sedna(network, state, height).unwrap();
+    let mut lanes = block
+        .txs
+        .iter()
+        .map(|raw| {
+            let lane = if raw.first() == Some(&BUNDLE_TYPE_BYTE) {
+                Bundle::decode(raw).unwrap().lane
+            } else {
+                lane_key(1)
+            };
+            (lane_id_for(lane), 1)
+        })
+        .collect();
+    let decoded = decode_sedna(network, block, &mut lanes, &mut acc, state, &|_| None).unwrap();
+    let planned = plan(&Sequential, state, network, tip, decoded).unwrap();
+    let executed = commit(state, network, tip, planned).unwrap();
+    *tip = executed.tip;
+    let output = executed.output;
+    assert_eq!(
+        output.txs,
+        expected.iter().map(|&(pos, _)| pos).collect::<Vec<_>>(),
+        "road {height}"
+    );
+    assert_eq!(output.receipts.len(), expected.len(), "road {height}");
+    for (i, (receipt, &(_, raw))) in output.receipts.iter().zip(expected).enumerate() {
+        assert!(receipt.status);
+        assert_eq!(receipt.tx_index, i as u64);
+        assert_eq!(receipt.tx_hash, alloy_primitives::keccak256(raw).0);
+    }
+}
+
+#[test]
+fn reconstructed_nonce_gap_survives_restore_and_either_predecessor_route() {
+    let network = active_network(42_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let first = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
+    let early = sign_eip1559(&signer, network.evm.chain_id, 1, 10_000_000_000);
+    let bundles = sharded_fixture(&early, 21_000);
+    for predecessor in [vec![first.clone()], sharded_fixture(&first, 21_000)] {
+        let mut state = funded_senders(&network);
+        let mut tip = Tip::default();
+        let mut apply = |block, expected: &[(usize, &[u8])]| {
+            restored_road(&network, &mut state, &mut tip, block, expected)
+        };
+        apply(road(1, bundles.clone()), &[]);
+        apply(road(2, predecessor), &[(0, &first)]);
+        apply(road(3, vec![]), &[(0, &early)]);
+        apply(road(4, bundles.clone()), &[]);
+        assert_eq!(state.balance(&[0xab; 20]).unwrap(), U256::from(2));
+    }
+}
+
+#[test]
+fn ordinary_duplicate_cannot_hide_a_reconstructed_nonce_gap_or_consume_retry_gas() {
+    let network = active_network(21_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let first = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
+    let early = sign_eip1559(&signer, network.evm.chain_id, 1, 10_000_000_000);
+    let mut mixed = vec![early.clone()];
+    mixed.extend(sharded_fixture(&early, 21_000));
+    let mut state = funded_senders(&network);
+    let mut tip = Tip::default();
+    let mut apply = |block, expected: &[(usize, &[u8])]| {
+        restored_road(&network, &mut state, &mut tip, block, expected)
+    };
+    apply(road(1, mixed), &[]);
+    apply(road(2, vec![first.clone()]), &[(0, &first)]);
+    // A stale plain copy takes no gas. Leave the retry its full 21k.
+    apply(road(3, vec![first]), &[(1, &early)]);
+    apply(road(4, vec![]), &[]);
+}
+
+#[test]
+fn new_envelope_can_replace_the_same_waiting_transaction_on_its_expiry_road() {
+    let network = active_network(21_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let first = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
+    let early = sign_eip1559(&signer, network.evm.chain_id, 1, 10_000_000_000);
+    let mut state = funded_senders(&network);
+    let mut tip = Tip::default();
+    let mut apply = |block, expected: &[(usize, &[u8])]| {
+        restored_road(&network, &mut state, &mut tip, block, expected)
+    };
+    apply(road(1, sharded_fixture_until(&early, 21_000, 2)), &[]);
+    apply(road(2, sharded_fixture_until(&early, 21_000, 5)), &[]);
+    apply(road(3, vec![first.clone()]), &[(0, &first)]);
+    apply(road(4, vec![]), &[(0, &early)]);
+    apply(road(5, vec![]), &[]);
+    assert_eq!(state.balance(&[0xab; 20]).unwrap(), U256::from(2));
+}
+
+#[test]
+fn reverse_nonce_run_drains_after_fresh_solves_in_parent_nonce_order() {
+    let network = active_network(21_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let sign = |nonce| sign_eip1559(&signer, network.evm.chain_id, nonce, 10_000_000_000);
+    let (zero, one, two) = (sign(0), sign(1), sign(2));
+    let other = SecpSigningKey::from_slice(&[2; 32]).unwrap();
+    let fresh = sign_eip1559(&other, network.evm.chain_id, 0, 1_000_000_000);
+    let mut state = funded_senders(&network);
+    let mut tip = Tip::default();
+    let mut apply = |block, expected: &[(usize, &[u8])]| {
+        restored_road(&network, &mut state, &mut tip, block, expected)
+    };
+    apply(road(1, sharded_fixture_until(&two, 21_000, 6)), &[]);
+    apply(road(2, sharded_fixture_until(&one, 21_000, 6)), &[]);
+    apply(road(3, vec![zero.clone()]), &[(0, &zero)]);
+    // Fresh reconstruction consumes this road, even though the waiting bid
+    // pays a higher tip. Never let the earlier arrival of nonce 2 block 1.
+    apply(road(4, sharded_fixture(&fresh, 21_000)), &[(0, &fresh)]);
+    apply(road(5, vec![]), &[(0, &one)]);
+    apply(road(6, vec![]), &[(0, &two)]);
+    apply(road(7, vec![]), &[]);
+    assert_eq!(state.balance(&[0xab; 20]).unwrap(), U256::from(4));
+}
+
+#[test]
+fn only_the_waiting_microbatch_member_reenters_sip6() {
+    let network = active_network(42_000);
+    let transfer = |key, nonce, fee| {
+        let signer = SecpSigningKey::from_slice(&[key; 32]).unwrap();
+        sign_eip1559(&signer, network.evm.chain_id, nonce, fee)
+    };
+    let early = transfer(1, 1, 10_000_000_000);
+    let ready = transfer(2, 0, 1_000_000_000);
+    let first = transfer(1, 0, 1_000_000_000);
+    let plain = transfer(3, 0, 1_000_000_000);
+    let payload = encode_microbatch(&[(&early, 21_000), (&ready, 21_000)]).unwrap();
+    let bundles = sharded_fixture(&payload, 42_000);
+    let mut state = funded_senders(&network);
+    let mut tip = Tip::default();
+    let mut apply = |block, expected: &[(usize, &[u8])]| {
+        restored_road(&network, &mut state, &mut tip, block, expected)
+    };
+    apply(road(1, bundles.clone()), &[(1, &ready)]);
+    apply(road(2, vec![first.clone()]), &[(0, &first)]);
+    // Only 21k remains. The retry follows the plain bytes in the cut but
+    // has a higher tip and executes first.
+    apply(road(3, vec![plain.clone()]), &[(1, &early), (0, &plain)]);
+    apply(road(4, bundles), &[]);
+    assert_eq!(state.balance(&[0xab; 20]).unwrap(), U256::from(4));
+}
+
+#[test]
+fn retry_waits_for_ordinary_headroom_only_through_signed_expiry() {
+    let network = active_network(21_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let other = SecpSigningKey::from_slice(&[2; 32]).unwrap();
+    let first = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
+    let early = sign_eip1559(&signer, network.evm.chain_id, 1, 10_000_000_000);
+    let plain = sign_eip1559(&other, network.evm.chain_id, 0, 1_000_000_000);
+    let last = sign_eip1559(&other, network.evm.chain_id, 1, 1_000_000_000);
+    for full_at_expiry in [false, true] {
+        let mut state = funded_senders(&network);
+        let mut tip = Tip::default();
+        let mut apply = |block, expected: &[(usize, &[u8])]| {
+            restored_road(&network, &mut state, &mut tip, block, expected)
+        };
+        apply(road(1, sharded_fixture(&early, 21_000)), &[]);
+        apply(road(2, vec![first.clone()]), &[(0, &first)]);
+        apply(road(3, vec![plain.clone()]), &[(0, &plain)]);
+        if full_at_expiry {
+            apply(road(4, vec![last.clone()]), &[(0, &last)]);
+        } else {
+            apply(road(4, vec![]), &[(0, &early)]);
+        }
+        apply(road(5, vec![]), &[]);
+    }
 }
 
 #[test]
@@ -1188,6 +1373,82 @@ mod pq_sedna {
     }
 
     #[test]
+    fn restored_nonce_gap_rechecks_pq_authorization_against_the_current_parent() {
+        let network = active_network(30_000_000);
+        let key = Key::from_seed(ML_DSA_65, &[0x11; 32]).unwrap();
+        let sender = pq_address(ML_DSA_65, &key.public());
+        let sign = |nonce| {
+            sign_pq(
+                ML_DSA_65,
+                &key,
+                sender,
+                network.evm.chain_id,
+                nonce,
+                10,
+                PQ_GAS,
+            )
+        };
+        let first = sign(0);
+        let early = sign(1);
+        let mut state = pq_state(ML_DSA_65, &[(sender, &key)], &[sender]);
+        let mut tip = Tip::default();
+        restored_road(
+            &network,
+            &mut state,
+            &mut tip,
+            road(1, make_bundles(&early, 1, PQ_GAS, 4)),
+            &[],
+        );
+        restored_road(
+            &network,
+            &mut state,
+            &mut tip,
+            road(2, vec![first.clone()]),
+            &[(0, &first)],
+        );
+
+        // Fork the same checkpoint with the binding removed. Successful
+        // authorization at reconstruction must not authorize later execution.
+        let mut revoked = state.clone();
+        let mut revoked_tip = tip;
+        let slot = axion_pq_auth::state::slot(sender, 0);
+        revoked
+            .apply(
+                2,
+                &[Write {
+                    key: storage_key(&REGISTRY.into_array(), &slot.to_be_bytes()).to_vec(),
+                    value: None,
+                }],
+            )
+            .unwrap();
+        restored_road(
+            &network,
+            &mut revoked,
+            &mut revoked_tip,
+            road(3, vec![]),
+            &[],
+        );
+        assert_eq!(revoked.nonce(&sender.into_array()).unwrap(), 1);
+        assert_eq!(
+            revoked.balance(&sender.into_array()).unwrap(),
+            state.balance(&sender.into_array()).unwrap()
+        );
+
+        restored_road(
+            &network,
+            &mut state,
+            &mut tip,
+            road(3, vec![]),
+            &[(0, &early)],
+        );
+        assert_eq!(state.nonce(&sender.into_array()).unwrap(), 2);
+        assert_eq!(
+            state.balance(&RECIPIENT.into_array()).unwrap(),
+            U256::from(14)
+        );
+    }
+
+    #[test]
     fn unauthorized_sedna_pq_tx_is_refused_without_invalidating_road() {
         let network = active_network(30_000_000);
         let bound_key = Key::from_seed(ML_DSA_65, &[0x21; 32]).unwrap();
@@ -1551,4 +1812,72 @@ mod pq_sedna {
         assert!(executed.output.receipts[0].status);
         assert_eq!(state.balance(&RECIPIENT.0 .0).unwrap(), U256::from(7));
     }
+}
+
+#[test]
+fn pipelined_retry_reads_the_staged_nonce_and_preserves_raw_receipt_positions() {
+    use axion_giga::block::plan_next;
+
+    let network = active_network(42_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let first = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
+    let early = sign_eip1559(&signer, network.evm.chain_id, 1, 10_000_000_000);
+    let other = SecpSigningKey::from_slice(&[2; 32]).unwrap();
+    let plain = sign_eip1559(&other, network.evm.chain_id, 0, 1_000_000_000);
+    let mut state = funded_senders(&network);
+    let mut tip = Tip::default();
+    restored_road(
+        &network,
+        &mut state,
+        &mut tip,
+        road(1, sharded_fixture(&early, 21_000)),
+        &[],
+    );
+
+    let mut acc = restore_sedna(&network, &state, 2).unwrap();
+    let mut decode = |block: Block| {
+        let mut lanes = vec![(lane_id_for(lane_key(1)), block.txs.len())];
+        decode_sedna(&network, block, &mut lanes, &mut acc, &state, &|_| None).unwrap()
+    };
+    let parent = plan(
+        &Sequential,
+        &state,
+        &network,
+        &tip,
+        decode(road(2, vec![first])),
+    )
+    .unwrap();
+    // Only the pending parent has advanced the sender's nonce. The invalid
+    // ordinary input still occupies position zero in the child's raw list.
+    let child = road(3, vec![vec![2], plain.clone()]);
+    let mut retry = plan_next(
+        &Sequential,
+        &state,
+        &network,
+        &parent,
+        decode(child.clone()),
+    )
+    .unwrap();
+    let raw = retry.take_txs();
+    assert_eq!(raw, [vec![2], plain.clone(), early.clone()]);
+
+    let head = commit(&mut state, &network, &tip, parent).unwrap().tip;
+    let mut replay = state.clone();
+    let applied = commit(&mut state, &network, &head, retry).unwrap();
+    assert_eq!(applied.output.txs, [2, 1]);
+    assert_eq!(applied.output.receipts.len(), 2);
+    for (&pos, receipt) in applied.output.txs.iter().zip(&applied.output.receipts) {
+        assert!(receipt.status);
+        assert_eq!(receipt.tx_hash, alloy_primitives::keccak256(&raw[pos]).0);
+    }
+
+    let mut replay_tip = head;
+    restored_road(
+        &network,
+        &mut replay,
+        &mut replay_tip,
+        child,
+        &[(2, &early), (1, &plain)],
+    );
+    assert_eq!(replay_tip, applied.tip);
 }

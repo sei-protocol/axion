@@ -7,6 +7,103 @@ use axion_storage::history::tests::road;
 
 #[cfg(feature = "sedna")]
 #[test]
+fn sedna_receipt_releases_an_ordinary_successor_at_handoff() {
+    use axion_p2p::autobahn::{LaneId, PublicKey};
+    use axion_rpc::Chain as _;
+    use axion_sedna::{build_bundles, Accumulator, SendParams, Variant};
+
+    let v = Validators::new(2);
+    let mut chain = chain();
+    chain.epochs = v.epochs.clone();
+    chain.network.gas_limit = 30_000_000;
+    chain.network.sedna_height = Some(chain.next);
+    let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let first = transfer(&key, 0);
+    let sender = axion_executor::admit(&first, &chain.network.evm, U256::ZERO)
+        .unwrap()
+        .sender;
+    chain.state = FlatState::with_account(
+        chain.next - 1,
+        sender,
+        U256::from(10u64.pow(18)),
+        0,
+        vec![],
+        [],
+    )
+    .unwrap();
+    let keys: Vec<_> = v.seeds.iter().map(axion_p2p::ed25519::public).collect();
+    let owner = v
+        .epochs
+        .epoch(chain.next)
+        .unwrap()
+        .committee
+        .evm_shard(&sender);
+    let i = keys.iter().position(|k| *k == owner).unwrap();
+    let cfg = member_config(v.seeds[i], v.dir(i), &v.epochs, v.genesis);
+    let node = axion_validator::node::Node::open(cfg).unwrap();
+    node.executed(chain.next - 1, |_| 0);
+    chain.validator = Some(node.clone());
+    let gate = chain.admission().unwrap();
+    gate.submit(transfer(&key, 1), Instant::now()).unwrap();
+    assert_eq!(node.mempool_counts(), (0, 0));
+
+    let params = SendParams {
+        variant: Variant::Mds,
+        nonce: 0,
+        expiry: chain.next + 1,
+        fee_per_byte: 0,
+        gas_limit: 21_000,
+        bounty: 0,
+        symbol_len: 128,
+        decode_threshold: 2,
+        symbols_per_lane: 1,
+        lanes: &keys,
+        sigma: [7; 32],
+    };
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let (_, bundles) = build_bundles(&signer, &params, &first).unwrap();
+    let mut lanes = keys
+        .iter()
+        .map(|k| {
+            (
+                LaneId {
+                    validator: Some(PublicKey {
+                        ed25519: Some(k.to_vec()),
+                    }),
+                    joined: Some(0),
+                },
+                1,
+            )
+        })
+        .collect();
+    let block = Block {
+        height: chain.next,
+        timestamp: 1_700_000_000,
+        time_nanos: 1_700_000_000_000_000_000,
+        prevrandao: [0; 32],
+        hash: [9; 32],
+        txs: bundles.iter().map(|b| b.encode()).collect(),
+    };
+    let decoded = crate::decoding::decode_sedna(
+        &chain.network,
+        block,
+        &mut lanes,
+        &mut Accumulator::new(),
+        &chain.state,
+        &|_| None,
+    )
+    .unwrap();
+    let (sealed, _) = chain.hash_and_execute_next(chain.execute_road(decoded), None);
+    chain.apply_road(sealed).unwrap();
+    assert_eq!(chain.head.as_ref().unwrap().txs, [first]);
+    assert_eq!(chain.state.nonce(&sender).unwrap(), 1);
+    chain.hand_off().unwrap();
+    assert_eq!(node.mempool_counts(), (1, 1));
+    assert_eq!(gate.pending_nonce(&sender).unwrap(), 2);
+}
+
+#[cfg(feature = "sedna")]
+#[test]
 fn sedna_rpc_checks_full_transaction_gas_but_queues_only_the_lane_share() {
     check_sedna_rpc_quota(20_999, false);
     check_sedna_rpc_quota(21_000, true);

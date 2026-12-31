@@ -32,6 +32,8 @@ pub const MAX_ROAD_DECODE_OPS: u64 = 150_000_000;
 pub struct DecodedPayload {
     pub tx_id: [u8; 32],
     pub height: u64,
+    /// Inclusive deadline signed by the sender, also for nonce-gap retries.
+    pub expiry: u64,
     pub payload: Vec<u8>,
     pub gas_limit: u64,
     /// PIVOT-K pivotal prefix counts (`I*`, first `K = decode_threshold`
@@ -49,6 +51,8 @@ pub struct DecodedPayload {
 /// Summary of ingesting all Sedna bundles from one finalized road block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoadOutcome {
+    /// Room after the ordinary cut and all budgeted solves, including failed ones.
+    pub remaining_gas: Option<u64>,
     /// Payloads decoded at this height, ordered deterministically by `tx_id`.
     /// The caller expands microbatches before normal transaction processing.
     pub decoded: Vec<DecodedPayload>,
@@ -517,6 +521,7 @@ impl Accumulator {
             left = left.saturating_sub(ops);
             budgeted.push(tx_id);
         }
+        outcome.remaining_gas = Some(gas);
         for (&tx_id, bundle) in &finishing {
             self.deferred.remove(&(bundle.ready, tx_id));
         }
@@ -597,6 +602,7 @@ impl Accumulator {
                         gas_limit: pre.gas_limit,
                         tx_id,
                         height,
+                        expiry: pre.expiry,
                         payload,
                         pivotal_shares: pivot.shares,
                         pivotal_payouts: pivot.payouts,

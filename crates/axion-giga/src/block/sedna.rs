@@ -3,11 +3,16 @@
 
 use axion_state_layout::flat::Write;
 
+mod gaps;
+use gaps::Waiting;
+
 #[derive(Default)]
 pub(super) struct Road {
     pub changes: Vec<Write>,
-    #[cfg(feature = "pq")]
     pub first_tx: usize,
+    pub members: Vec<(u64, u64)>,
+    pub remaining_gas: Option<u64>,
+    waiting: Waiting,
 }
 
 #[cfg(test)]
@@ -69,7 +74,8 @@ mod tests {
             (b"sedna-height-v2".as_slice(), false),
             (b"sedna-height-v3".as_slice(), false),
             (b"sedna-height-v4".as_slice(), false),
-            (b"sedna-height-v5".as_slice(), true),
+            (b"sedna-height-v5".as_slice(), false),
+            (b"sedna-height-v6".as_slice(), true),
         ] {
             let mut state = FlatState::new();
             state

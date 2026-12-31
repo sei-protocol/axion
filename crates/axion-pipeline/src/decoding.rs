@@ -8,10 +8,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "sedna")]
 use alloy_primitives::U256;
 use axion_executor::{Dropped, Rows};
+pub use axion_giga::block::RoadGas;
 use axion_giga::block::{prevrandao, unix_nanos, Block, Decoded, Network};
-use axion_ordering::TxMeta;
 use axion_p2p::autobahn::{LaneId, LaneRange};
 use axion_p2p::follow::{Epochs, Follower, RoadBlock};
 use axion_p2p::rewards::{Evidence, MAX_LANE_BYTES, MAX_LANE_RECORDS};
@@ -623,10 +624,14 @@ fn attach_sedna(
         for tx in &mut outcome.decoded {
             match axion_sedna::decode_microbatch(&tx.payload, tx.gas_limit) {
                 Ok(None) if tx.gas_limit <= limit => {
-                    members.push((std::mem::take(&mut tx.payload), tx.gas_limit));
+                    members.push((std::mem::take(&mut tx.payload), tx.gas_limit, tx.expiry));
                 }
                 Ok(Some(items)) if items.iter().all(|(_, gas)| *gas <= limit) => {
-                    members.extend(items.into_iter().map(|(raw, gas)| (raw.to_vec(), gas)));
+                    members.extend(
+                        items
+                            .into_iter()
+                            .map(|(raw, gas)| (raw.to_vec(), gas, tx.expiry)),
+                    );
                 }
                 // A failed frame is already closed and cannot be reinterpreted
                 // as one transaction, or release a valid prefix.
@@ -640,95 +645,12 @@ fn attach_sedna(
     if live {
         METRICS.record_sedna(&outcome);
     }
-    plain.with_sedna(network, known, changes, members.into_iter())
-}
-
-/// Chapter 07 section 7.9.1 budgets the ordinary cut before SIP-5 authorization.
-/// This calculation only needs transaction metadata and applied parent nonces.
-pub struct RoadGas {
-    pub limit: u64,
-    pub base_fee: U256,
-    pub pq_active: bool,
-}
-
-impl RoadGas {
-    /// An excluded transaction cannot win a nonce conflict or fill a gap.
-    pub fn tip(&self, ty: u8, gas: u64, cap: U256, tip_cap: Option<U256>) -> Option<U256> {
-        let eligible = if self.pq_active {
-            matches!(ty, 0x70 | 0x71 | 0x72 | 0x74 | 0x76)
-        } else {
-            matches!(ty, 0 | 1 | 2 | 4)
-        };
-        if !eligible || gas > self.limit {
-            return None;
-        }
-        cap.checked_sub(self.base_fee)
-            .map(|room| room.min(tip_cap.unwrap_or(cap)))
-    }
-
-    /// Subtract only the gas limits kept by SIP-6, reading each sender once.
-    pub fn remaining(
-        &self,
-        metas: &[TxMeta],
-        gas_limit: impl Fn(usize) -> u64,
-        parent_nonce: impl Fn([u8; 20]) -> std::result::Result<u64, String>,
-    ) -> std::result::Result<u64, String> {
-        use std::collections::hash_map::Entry;
-
-        let mut nonces = std::collections::HashMap::new();
-        let cut = axion_ordering::order(metas, |i| {
-            let sender = metas[i].sender;
-            match nonces.entry(sender) {
-                Entry::Occupied(e) => Ok::<_, String>(*e.get()),
-                Entry::Vacant(e) => {
-                    let nonce = parent_nonce(sender)?;
-                    e.insert(nonce);
-                    Ok(nonce)
-                }
-            }
-        })?;
-        Ok(cut
-            .txs
-            .into_iter()
-            .fold(self.limit, |gas, i| gas.saturating_sub(gas_limit(i))))
-    }
-}
-
-/// The final cut runs again with reconstructed transactions in their real slots.
-#[cfg(feature = "sedna")]
-fn remaining_gas(
-    plain: &Decoded,
-    limit: u64,
-    base_fee: U256,
-    ledger: &impl SednaLedger,
-    pq_active: bool,
-) -> std::result::Result<u64, String> {
-    let txs = plain.txs();
-    if txs.is_empty() {
-        return Ok(limit);
-    }
-    let gas = RoadGas {
-        limit,
-        base_fee,
-        pq_active,
-    };
-    let metas: Vec<_> = txs
-        .iter()
-        .map(|tx| TxMeta {
-            hash: tx.hash,
-            sender: tx.sender,
-            nonce: tx.nonce(),
-            tip: gas.tip(tx.tx_type(), tx.gas_limit(), tx.fee_cap(), tx.tip_cap()),
-        })
-        .collect();
-    gas.remaining(
-        &metas,
-        |i| txs[i].gas_limit(),
-        |sender| {
-            ledger.read_parent(plain.block().height, |state| {
-                state.nonce(&sender).map_err(|e| e.to_string())
-            })
-        },
+    plain.with_sedna_members(
+        network,
+        known,
+        changes,
+        members.into_iter(),
+        outcome.remaining_gas,
     )
 }
 
@@ -839,7 +761,16 @@ fn finish_sedna_road(
             Ok((schedule[1], pq_active))
         })?
     };
-    let after_plain = remaining_gas(&plain, network.gas_limit, base_fee, ledger, pq_active)?;
+    let after_plain = RoadGas {
+        limit: network.gas_limit,
+        base_fee,
+        pq_active,
+    }
+    .after_plain(plain.txs(), |sender| {
+        ledger.read_parent(height, |state| {
+            state.nonce(&sender).map_err(|e| e.to_string())
+        })
+    })?;
     let mut outcome = acc.ingest_prepared_road(bundles, after_plain);
     outcome.dropped_invalid += invalid;
     if !outcome.decoded.is_empty() {

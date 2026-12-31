@@ -1,0 +1,45 @@
+{
+  "description": "Sedna V6 activation, genesis hash and state lattice.",
+  "source": "Axion vectors derived from chapters 03 and 07 at sei-protocol/specs@5e4ccab.",
+  "sip": "Giga",
+  "genesis": {
+    "name": "genesis-hash-sedna",
+    "source": "Chapter 03 genesis-hash-sedna input with only the activation prefix changed to sedna-height-v6.",
+    "v3": {
+      "genesis_hash": "78bee92fc3969ae15981924dbcfa943fb9ddc6fb55ed7fc92dc2902aa6301cde"
+    },
+    "v4": {
+      "genesis_hash": "bb1c55407d130071baa5a47ebb0b1cdab587ce337650b60b7846a2125ff1d153"
+    },
+    "v5": {
+      "genesis_hash": "96d6a5c9e7837337b6c917ae74199bf12698a4b608a91ee10b99a2037abcf37f"
+    },
+    "v6": {
+      "genesis_hash": "d61fa367bfe9badaeee2c1d80cb0edcb257704d975344d2b1fff22d78a3dad32"
+    }
+  },
+  "cases": [
+    {
+      "computes": "activation_marker",
+      "input": {
+        "sedna_height": 1
+      },
+      "name": "activation marker at road 1",
+      "output": "7365646e612d6865696768742d76360000000000000001"
+    },
+    {
+      "computes": "sedna_lattice",
+      "input": {
+        "height": 1,
+        "writes": [
+          {
+            "logical_key": "61637469766174696f6e",
+            "value": "7365646e612d6865696768742d76360000000000000001"
+          }
+        ]
+      },
+      "name": "sedna activation row lattice checksum with versioned value header",
+      "output": "e2bd0a12efe49b756b1fe6e2cf5f039bae3ccabc1a0d652d8afdaaa98c6887cc"
+    }
+  ]
+}

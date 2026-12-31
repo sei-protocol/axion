@@ -624,6 +624,27 @@ impl Node {
             .try_executed(road, nonce, pays, gas_limited)
     }
 
+    /// Also release ordinary transactions whose missing predecessors
+    /// executed outside this lane. The account reads use the applied head.
+    pub fn try_executed_with_senders<E>(
+        &self,
+        road: u64,
+        senders: impl IntoIterator<Item = [u8; 20]>,
+        account: impl Fn(&[u8; 20]) -> std::result::Result<(u64, U256), E>,
+        nonce: impl Fn(&[u8; 20]) -> std::result::Result<u64, E>,
+        pays: impl Fn(&[u8; 20], &[u8; 32]) -> std::result::Result<bool, E>,
+        gas_limited: impl Fn(&[u8; 20], u64) -> bool,
+    ) -> std::result::Result<(), E> {
+        self.lock_mempool().try_executed_with_senders(
+            road,
+            senders,
+            account,
+            nonce,
+            pays,
+            gas_limited,
+        )
+    }
+
     /// Syncs every AppQC this member has kept to disk, returning the first
     /// road from `from` on with none there: a restart counts from those
     /// AppQCs, so the roads executed from that road on need votes again

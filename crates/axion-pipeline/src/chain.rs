@@ -425,8 +425,10 @@ impl Chain {
         };
         v.app_vote(head.number, self.tip.app_hash);
         let pays = |sender: &[u8; 20], cost: &[u8; 32]| self.pays(sender, cost);
-        v.try_executed(
+        v.try_executed_with_senders(
             head.number,
+            head.receipts.iter().map(|receipt| receipt.sender),
+            |sender| self.sender_state(sender),
             |sender| self.state.nonce(sender),
             pays,
             |sender, nonce| self.head_gas_limited.contains(&(*sender, nonce)),
@@ -504,7 +506,7 @@ pub(super) type HashedRoad = ExecutedRoad<(Plan, Seal, Accounts)>;
 impl ExecutedRoad {
     /// Times `plan` executing `road`.
     fn of(
-        mut road: Decoded,
+        road: Decoded,
         plan: impl FnOnce(Decoded) -> std::result::Result<Plan, ExecuteError>,
     ) -> Self {
         let Block {
@@ -515,9 +517,12 @@ impl ExecutedRoad {
             hash,
             ..
         } = *road.block();
-        let txs = road.take_txs();
         let started = Instant::now();
-        let plan = plan(road);
+        let mut plan = plan(road);
+        let txs = plan
+            .as_mut()
+            .map(|plan| plan.take_txs())
+            .unwrap_or_default();
         ExecutedRoad {
             index: height,
             timestamp,
@@ -552,6 +557,11 @@ impl Chain {
         sender: &[u8; 20],
         cost: &[u8; 32],
     ) -> std::result::Result<bool, StateReadError> {
+        let (_, balance) = self.sender_state(sender)?;
+        Ok(balance >= U256::from_be_bytes(*cost))
+    }
+
+    fn sender_state(&self, sender: &[u8; 20]) -> std::result::Result<(u64, U256), StateReadError> {
         use axion_engine::PreState as _;
 
         let address = Address::from(*sender);
@@ -559,8 +569,7 @@ impl Chain {
             .state
             .account(address)?
             .or_else(|| absent(self.network.alloc.as_deref(), self.next, address));
-        let balance = account.map_or(U256::ZERO, |account| account.balance);
-        Ok(balance >= U256::from_be_bytes(*cost))
+        Ok(account.map_or((0, U256::ZERO), |a| (a.nonce, a.balance)))
     }
 }
 

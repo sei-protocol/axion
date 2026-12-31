@@ -421,10 +421,64 @@ pub fn plan_cut(
     decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
 ) -> Result<(Planned, axion_ordering::Removed), BlockError> {
-    let prepared = decoded.into();
+    let (plan, removed, _) = plan_cut_inner::<false>(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded.into(),
+        chain,
+    )?;
+    Ok((plan, removed))
+}
+
+/// An authorized, independently signed transaction left out by a SIP-6 nonce gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonceGap {
+    /// Original cut position, including any earlier dropped inputs.
+    pub index: usize,
+    pub sender: [u8; 20],
+    pub nonce: u64,
+    pub hash: [u8; 32],
+    pub gas_limit: u64,
+}
+
+/// As [`plan_cut`], also returning nonce gaps in original cut order.
+/// A member of a SIP-5 batch cannot be resubmitted independently.
+pub fn plan_cut_with_gaps(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: impl Into<PreparedCut>,
+    chain: &ChainSpec,
+) -> Result<(Planned, axion_ordering::Removed, Vec<NonceGap>), BlockError> {
+    plan_cut_inner::<true>(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded.into(),
+        chain,
+    )
+}
+
+fn plan_cut_inner<const REPORT: bool>(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    prepared: PreparedCut,
+    chain: &ChainSpec,
+) -> Result<(Planned, axion_ordering::Removed, Vec<NonceGap>), BlockError> {
     let decoded = prepared.decoded;
     let positions = decoded.positions();
     let mut cut = cut::Cut::new(decoded.txs);
+    cut.gaps = REPORT.then(Vec::new);
     #[cfg(feature = "pq")]
     {
         cut.prepared = prepared.candidates;
@@ -445,7 +499,16 @@ pub fn plan_cut(
             *position = positions[*position];
         }
     }
-    Ok((plan, cut.removed))
+    let mut gaps = cut.gaps.unwrap_or_default();
+    if REPORT {
+        if let Some(positions) = &positions {
+            for gap in &mut gaps {
+                gap.index = positions[gap.index];
+            }
+        }
+        gaps.sort_unstable_by_key(|gap| gap.index);
+    }
+    Ok((plan, cut.removed, gaps))
 }
 
 enum Input<'a> {

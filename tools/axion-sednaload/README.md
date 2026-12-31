@@ -1,6 +1,6 @@
 # Axion Sedna benchmark
 
-Use a fresh, disposable V5 test chain. These deterministic keys are public. Run the same revision on all validators and set an active `sedna_height` for the coded runs. For ML-DSA, build the node with `pq,sedna`, enable SIP-5 and bind each sender's public key in genesis. Give every sender enough balance for its own gas and value. No sponsor or Sedna deposit is needed. Anyone can submit shards without paying for admission or reconstruction.
+Use a fresh, disposable V6 test chain. These deterministic keys are public. Run the same revision on all validators and set an active `sedna_height` for the coded runs. For ML-DSA, build the node with `pq,sedna`, enable SIP-5 and bind each sender's public key in genesis. Give every sender enough balance for its own gas and value. No sponsor or Sedna deposit is needed. Anyone can submit shards without paying for admission or reconstruction.
 
 Supply one `--lane <64-hex-validator-key>=<http-rpc-url>` per validator or pass a JSON array of objects with `lane` (32 byte values) and `rpc_url` (string) in `--lanes-file`. Use the validator's own RPC for each lane. The first reachable endpoint observes execution and receives plain transactions. The default chain ID is 1328.
 

@@ -245,12 +245,16 @@ struct Args {
 
 impl Args {
     fn wire_budget(&self) -> Result<u8, String> {
-        if self.bounty != 0 && self.extra_wire_percent.is_some() {
+        let Some(percent) = self.extra_wire_percent else {
+            return Ok(axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT);
+        };
+        if self.mode != Mode::Sedna || !matches!(self.variant, CodecChoice::Rateless) {
+            return Err("--extra-wire-percent requires --mode sedna and --variant rateless".into());
+        }
+        if self.bounty != 0 {
             return Err("--extra-wire-percent requires --bounty 0 (flexible symbol grid)".into());
         }
-        Ok(self
-            .extra_wire_percent
-            .unwrap_or(axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT))
+        Ok(percent)
     }
 }
 
@@ -784,6 +788,17 @@ mod tests {
         for percent in ["0", "3", "6"] {
             let err = budget("1", percent).unwrap_err();
             assert!(err.contains("--extra-wire-percent") && err.contains("--bounty"));
+        }
+    }
+
+    #[test]
+    fn only_rateless_sedna_accepts_an_explicit_wire_budget() {
+        for [flag, value] in [["--mode", "plain"], ["--variant", "mds"]] {
+            let args = Args::parse_from(["bench", flag, value]);
+            assert!(args.wire_budget().is_ok());
+            let args = Args::parse_from(["bench", flag, value, "--extra-wire-percent", "6"]);
+            let err = args.wire_budget().unwrap_err();
+            assert!(err.contains("--extra-wire-percent") && err.contains(flag));
         }
     }
 

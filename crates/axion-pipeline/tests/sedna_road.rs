@@ -1425,11 +1425,20 @@ mod pq_sedna {
         use std::time::Instant;
 
         const GAS: u64 = 160_000;
-        const GROUP: usize = 32;
-        let groups: usize = std::env::var("SEDNA_GROUPS").map_or(141, |s| s.parse().unwrap());
-        let n: usize = std::env::var("SEDNA_EXEC_CUTS").map_or(8, |s| s.parse().unwrap());
+        let setting =
+            |name, default: usize| std::env::var(name).map_or(default, |s| s.parse().unwrap());
+        let width = setting("SEDNA_GROUP", 32);
+        let groups = setting("SEDNA_GROUPS", 141);
+        let expiries = setting("SEDNA_EXPIRIES", 1);
+        let n = setting("SEDNA_EXEC_CUTS", 8);
+        assert!((1..=axion_sedna::MAX_MICROBATCH).contains(&width));
+        assert!((1..=axion_sedna::MAX_EXPIRY_WINDOW as usize - 31).contains(&expiries));
         assert!(groups > 0 && n > 0);
-        let count = groups * GROUP;
+        let count = groups * width;
+        println!(
+            "group={width} groups={groups} expiries={expiries} workers={}",
+            rayon::current_num_threads()
+        );
         let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
         let mut network = active_network(2_000_000_000);
         if plain {
@@ -1449,7 +1458,7 @@ mod pq_sedna {
         let engine = axion_blockstm::BlockStm::default();
         let mut acc = Accumulator::new();
         let grid = &[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
-        let gas_limit = GAS * GROUP as u64;
+        let gas_limit = GAS * width as u64;
         let mut cuts = Vec::new();
         for height in 1u64..=n as u64 {
             let raw: Vec<_> = keys
@@ -1475,11 +1484,15 @@ mod pq_sedna {
                 continue;
             }
             let groups: Vec<_> = raw
-                .par_chunks(GROUP)
+                .par_chunks(width)
                 .enumerate()
                 .map(|(i, txs)| {
-                    let inputs: Vec<_> = txs.iter().map(|tx| (tx.as_slice(), GAS)).collect();
-                    let payload = encode_microbatch(&inputs).unwrap();
+                    let payload = if width == 1 {
+                        txs[0].clone()
+                    } else {
+                        let inputs: Vec<_> = txs.iter().map(|tx| (tx.as_slice(), GAS)).collect();
+                        encode_microbatch(&inputs).unwrap()
+                    };
                     let p = plan_rateless_first_round(40, 13, 1e-4, payload.len(), gas_limit, grid)
                         .unwrap();
                     let lanes: Vec<_> = (0..p.lanes)
@@ -1488,7 +1501,7 @@ mod pq_sedna {
                     let params = SendParams {
                         variant: Variant::Rateless,
                         nonce: height - 1,
-                        expiry: height + 32,
+                        expiry: height + 32 + (i % expiries) as u64,
                         fee_per_byte: 0,
                         gas_limit,
                         bounty: 0,
@@ -1553,7 +1566,8 @@ mod pq_sedna {
         }
         elapsed.sort_unstable();
         println!(
-            "plain={plain} txs={count} median={:?} worst={:?} over_150ms={}/{n}",
+            "plain={plain} txs={count} mean={:?} median={:?} worst={:?} over_150ms={}/{n}",
+            elapsed.iter().sum::<std::time::Duration>() / u32::try_from(n).unwrap(),
             (elapsed[(n - 1) / 2] + elapsed[n / 2]) / 2,
             elapsed[n - 1],
             elapsed

@@ -73,17 +73,19 @@ For an actual network run use `--mode sedna --round-proofs --auth mldsa65 --valu
 
 ### Matched execution replay
 
-The pipeline test includes registry reads, signature verification, ordering, Block-STM, sealing and in-memory commit. It uses eight consecutive cuts and 40 synthetic lanes, with all selected lanes delivering. It excludes sender work, RPC, networking, consensus and disk. Timings cover sequential stages without live pipelining. Each arm checks successful receipts against the input hashes and counts one ML-DSA-65 verification per transaction. Use separate processes to isolate the signature cache.
+The pipeline test includes registry reads, signature verification, ordering, Block-STM, sealing and in-memory commit. It uses consecutive cuts and 40 synthetic lanes, with all selected lanes delivering. It excludes sender work, RPC, networking, consensus and disk. Timings cover sequential stages without live pipelining. Each arm checks successful receipts against the input hashes and counts one ML-DSA-65 verification per transaction. Use separate processes to isolate the signature cache.
 
 ```sh
 for plain in 1 0; do
-  RAYON_NUM_THREADS=8 SEDNA_GROUPS=141 SEDNA_PLAIN=$plain \
+  RAYON_NUM_THREADS=9 SEDNA_GROUP=32 SEDNA_GROUPS=141 SEDNA_EXPIRIES=1 SEDNA_EXEC_CUTS=40 SEDNA_PLAIN=$plain \
     cargo test --release --locked -p axion-pipeline --features pq,sedna \
     --test sedna_road forty_lane_execution -- --ignored --nocapture
 done
 ```
 
-Each group supplies 32 independently signed, zero-value transfers without calldata. The plain arm submits them individually. The Sedna arm codes them together and uses round proofs. Use 112, 128 or 141 groups for 3,584, 4,096 or 4,512 transfers per cut respectively. Set `SEDNA_EXEC_CUTS=40` to include expiry pruning. All input cuts are held in memory before timing. Keep the group count, cut count and thread count identical across arms.
+In this example each group supplies 32 independently signed, zero-value transfers without calldata. The plain arm submits them individually. The Sedna arm codes them together and uses round proofs. Use 112, 128 or 141 groups for 3,584, 4,096 or 4,512 transfers per cut respectively. Raising `SEDNA_EXEC_CUTS` from its default of 8 to 40 includes expiry pruning. All input cuts are held in memory before timing. Keep the group size, group count, cut count and thread count identical across arms.
+
+To disable coding groups, replace those settings with `SEDNA_GROUP=1 SEDNA_GROUPS=1800 SEDNA_EXPIRIES=8 SEDNA_EXEC_CUTS=16` for 12,000 TPS offered. These are individual signed transfers with a separate Sedna ID for each one. The benchmark distributes them evenly across eight adjacent expiry heights to stay within the per-expiry row cap. A client using one common expiry may hit that cap well before reaching this load.
 
 ## Five-validator comparison
 

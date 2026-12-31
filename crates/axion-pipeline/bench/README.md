@@ -11,8 +11,9 @@ The forwarding cache holds at most 65,536 entries across 16 shards. A new
 insertion also retires old entries in its shard after 4,096 roads of local
 progress. Local admissions have their own capacity and take precedence.
 Only local admissions count for the RPC's already-known check. Both caches
-consume a hit once. Delayed acknowledgements, evictions, duplicates and
-traffic first seen on another node can all reduce reuse.
+consume a hit once. Exact copies of a small classical envelope in one
+block can share that hit. Delayed acknowledgements, evictions, repeats
+across blocks and traffic first seen on another node can reduce reuse.
 
 Use rates over the same busy interval on the same node. For example, the
 fraction of classical recovery opportunities served from either cache is
@@ -601,3 +602,125 @@ Set `native="$LOADS/transfer-hub,$LOADS/transfer-fan,$LOADS/transfer-hub-wide"`
 and reverse that list for `reverse`. Use ten passes per warm command and
 six per cold command, with fresh output directories. Keep the four
 paired passes and the separate outcome check for the stage comparison.
+
+## Signed ERC-20 decoding and ordering
+
+The comparison starts at `39fcf3b`. Commit `48c458f` adds the same
+measurement code to that executor. The candidate is `7210876`. Both
+use Block-STM, eight workers per pool and roads of 500 signed inputs
+on a shared nine-CPU host.
+
+An exact repeat of a small classical envelope needs just one decode and
+at most one sender recovery in its block. Equality covers every signed
+byte. SIP-5 and envelopes over 4096 bytes keep the ordinary decode path.
+A malformed repeat keeps its own drop index. Every valid occurrence
+still goes to ordering. Cache takes and recovery attempts therefore
+measure work done, which can be less than the number of submitted inputs.
+
+When all fee-eligible candidates have the same nonce, accepting one
+cannot unlock a successor. Sorting indices once by tip, hash and original
+position gives both the conflict resolution order and the final order.
+Only accepted bids reserve their senders. Mixed nonces keep the two sorts.
+
+### Repeating signed inputs within a road
+
+On each road keep the first `500 - floor(500 * percent / 100)` inputs,
+then fill the tail by cycling through that prefix. This is a synthetic
+repeat rate. It says nothing about the frequency of duplicates on a live
+network. Compare the builds **within** a row. At higher repeat rates
+both builds execute fewer transfers.
+
+Each change is the median of candidate time divided by baseline time
+minus one. Whole-road time covers decode through apply without overlap.
+The sender cache is empty. The plan column includes ordering and the VM.
+
+| Repeat share | Recoveries per road, old to new | Pairs | Decode | Plan | Whole road | Faster roads |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0% | 500 to 500 | 320 | +1.6% | −11.9% | −2.4% | 180 |
+| 1% | 500 to 495 | 160 | +3.4% | −9.2% | +0.9% | 77 |
+| 5% | 500 to 475 | 160 | −1.9% | −7.9% | −2.4% | 99 |
+| 10% | 500 to 450 | 320 | −6.2% | −9.4% | −6.6% | 226 |
+| 25% | 500 to 375 | 320 | −19.0% | −8.5% | −13.0% | 259 |
+| 50% | 500 to 250 | 160 | −40.4% | −11.8% | −27.0% | 149 |
+| 90% | 500 to 50 | 160 | −58.4% | −13.0% | −46.1% | 154 |
+
+The equality scan costs time on distinct inputs. At 1% repeats the
+savings were too small to cover the extra work in this run. At 5%
+median decode time fell slightly but summed decode time rose 1.3%.
+The 10% and 25% rows improved in both launch orders.
+
+### Distinct inputs with overlapping execution
+
+Each [paired follower measurement](erc20-decode-wall.csv) covers
+20,000 distinct calls from one of six schedules, for 1.92 million
+calls per build. Throughput divides the baseline time by the candidate
+time within each pair. The pooled column uses the sums of elapsed times.
+
+| Sender cache | Old seconds | New seconds | Median throughput change | Pooled change | Wins |
+|---|---:|---:|---:|---:|---:|
+| Empty | 13.505 | 13.037 | +2.1% | +3.6% | 28/48 |
+| Full | 6.360 | 6.003 | +6.6% | +5.9% | 34/48 |
+| Both | 19.866 | 19.041 | +4.1% | +4.3% | 62/96 |
+
+With full cache coverage, time in planning outside the engine fell
+14.7% at the paired median and improved in 41 of 48 pairs. Decode
+time rose 7.7%. Engine time changed by +0.2%. The stages overlap.
+Median full-cache throughput improved by 7.4% in the first set and
+6.6% in the second, though the second set's pooled gain was only 1.8%.
+The smaller cold gain was less consistent across individual pairs.
+These are local replays with controlled cache contents. They exclude
+networking, consensus and durable storage.
+
+The follower replay excludes disk read-ahead. A separate counting
+test verifies that 500 distinct senders calling one contract issue
+1,002 account and code prefetches instead of 2,000. Only the first
+destination is shared across the road. Other destinations are still
+prefetched, and execution always performs its own state reads.
+
+### Reproduce the comparisons
+
+Use the [mixed signed fixtures](../../axion-blockstm/README.md#replaying-mixed-recipients)
+and the two frontier binaries built at `48c458f` and `7210876`. The
+following commands take absolute executable paths in `OLD` and `NEW`.
+Each wrapper asserts the recovery count per road. The processes also
+log totals to standard error. The CSV column `n` counts receipts.
+
+```sh
+set -eu
+out=$(mktemp -d)
+lab=crates/axion-giga/examples/frontier
+export OLD NEW RAYON_NUM_THREADS=8 FOLLOW_PLAN=1
+unset CHECK_OUTPUT RECOVERY_ONLY
+printf '%s\n' '#!/bin/sh' 'EXPECT_RECOVERIES=raw exec "$OLD" "$@"' > "$out/base"
+printf '%s\n' '#!/bin/sh' 'EXPECT_RECOVERIES=unique exec "$NEW" "$@"' > "$out/latest"
+chmod +x "$out/base" "$out/latest"
+for series in main low; do
+    case "$series" in
+        main) up="0 10 25 50 90" down="90 50 25 10 0" ;;
+        low)  up="0 1 5 10 25" down="25 10 5 1 0" ;;
+    esac
+    for p in $up; do
+        REPEAT_PERCENT=$p python3 -B "$lab/stages.py" "$out/base" "$out/latest" \
+            "$LOADS/blend-erc20,$LOADS/multi-8" 20000 500 8 1 1 > "$out/$series-$p-fwd.csv"
+    done
+    for p in $down; do
+        REPEAT_PERCENT=$p python3 -B "$lab/stages.py" "$out/latest" "$out/base" \
+            "$LOADS/multi-8,$LOADS/blend-erc20" 20000 500 8 1 1 > "$out/$series-$p-rev.csv"
+    done
+done
+```
+
+Reverse the build labels in the reverse CSVs. Pair by series, direction,
+fixture, pass, arm and road. For the extra outcome checks set
+`CHECK_OUTPUT=1` on separate invocations. The two repeat fixtures were
+checked at 25% and 90%, plus `transfer-one` at 25%. The distinct controls
+used the six follower fixtures, `transfer`, `transfer-one`, `erc20-disjoint`,
+`erc20-shared`, `erc20-transfer`, `partial-disjoint`, `clob-shared` and
+`flow-zipf`, with both repeat variables unset. Across these 380,000
+inputs the checked outcomes matched sequential execution. The builds
+also agreed on gas, counts and five hashes.
+
+Follow the same mixed-recipient instructions for the follower with
+`PASSES=2` and `PROFILES=0,100`. Reverse fixture and binary order together.
+For the second set start with the reversed fixture list and the original
+binary order and use `PROFILES=100,0`, then reverse both again.

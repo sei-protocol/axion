@@ -2,6 +2,8 @@
 //!
 //! Native payments from independent senders can run against the parent
 //! state, including repeated credits to a recipient that never spends.
+//! Identical calls from distinct senders can use private queues if no
+//! queue writes a destination slot that another queue accesses.
 //! For other parallel work, each transaction runs against multi-version
 //! memory and records its reads. Workers validate those reads in block
 //! order and rerun transactions whose inputs changed. Fee credits
@@ -20,6 +22,7 @@ mod exact_repair;
 mod graph;
 #[cfg(feature = "exact-repair")]
 mod policy;
+mod private;
 #[cfg(feature = "exact-repair")]
 mod trace;
 #[cfg(feature = "exact-repair")]
@@ -43,7 +46,7 @@ use std::thread;
 use alloy_primitives::{Address, B256, U256};
 use axion_engine::{
     check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Evm2Sequential,
-    Natives, Outcome, PreState, Refusal, Sequential, StateReadError, TxHandler,
+    Natives, Outcome, PreState, PrefixRun, Refusal, Sequential, StateReadError, TxHandler,
 };
 use axion_evm_tx::DecodedTx;
 use revm::{
@@ -181,9 +184,29 @@ impl BlockStm {
         }
         let mut calls = contention::Calls::find(self, txs, natives);
         if let Some(plan) = &mut calls {
-            if let Some(output) = plan.try_sequential(env, txs, state, natives)? {
-                METRICS.record_sequential();
-                return Ok(Some(output));
+            match plan.run_prefix(env, txs, state, natives)? {
+                PrefixRun::Complete(output) => {
+                    METRICS.record_sequential();
+                    return Ok(Some(output));
+                }
+                PrefixRun::Stopped(prefix) => {
+                    let opening = prefix.outcomes.len();
+                    if let Some(output) =
+                        self.independent_calls(env, txs, state, natives, prefix)?
+                    {
+                        METRICS
+                            .verified_private
+                            .fetch_add((txs.len() - opening) as u64, Relaxed);
+                        METRICS.record_attempted(
+                            RoadOutcome::Parallel,
+                            0,
+                            [0; ConflictKind::ALL.len()],
+                        );
+                        return Ok(Some(output));
+                    }
+                    METRICS.discarded_prefix.fetch_add(opening as u64, Relaxed);
+                }
+                PrefixRun::Unavailable => {}
             }
         }
         self.speculate_observing(

@@ -790,6 +790,21 @@ impl Engine for Sequential {
     }
 }
 
+/// How to proceed after inspecting a transaction's write set.
+pub enum PrefixAction {
+    Continue,
+    StopAfter,
+    Discard,
+}
+
+/// The outcome of inspecting the start of a sequential run. A stopped
+/// prefix is private to the caller and never a complete block result.
+pub enum PrefixRun {
+    Complete(EngineOutput),
+    Stopped(EngineOutput),
+    Unavailable,
+}
+
 impl Sequential {
     /// Start a sequential run and inspect the first `prefix` transactions.
     /// Declining any of their write sets or rejecting a transaction in the
@@ -806,9 +821,35 @@ impl Sequential {
         prefix: usize,
         mut accept: impl FnMut(usize, &EvmState) -> bool,
     ) -> Result<Option<EngineOutput>, EngineError> {
+        let run = self.run_until(env, txs, state, natives, prefix, |index, writes| {
+            if accept(index, writes) {
+                PrefixAction::Continue
+            } else {
+                PrefixAction::Discard
+            }
+        })?;
+        Ok(match run {
+            PrefixRun::Complete(output) => Some(output),
+            _ => None,
+        })
+    }
+
+    /// Like [Self::try_prefix], but [PrefixAction::StopAfter] returns the
+    /// completed output through this call. No rejected member can occur
+    /// in a stopped prefix. A caller resuming execution must still account
+    /// for gas already used and all state changes, including miner credits.
+    pub fn run_until(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        prefix: usize,
+        mut inspect: impl FnMut(usize, &EvmState) -> PrefixAction,
+    ) -> Result<PrefixRun, EngineError> {
         // Revm stores the base fee as u64 and multiplies gas_limit * gas_price in u128.
         if prefix > txs.len() || needs_wide_engine(env, txs) {
-            return Ok(None);
+            return Ok(PrefixRun::Unavailable);
         }
         let pq_active =
             axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
@@ -820,7 +861,7 @@ impl Sequential {
         for (index, tx) in txs.iter().enumerate() {
             if let Some(reason) = interrupted.refusal(tx) {
                 if index < prefix {
-                    return Ok(None);
+                    return Ok(PrefixRun::Unavailable);
                 }
                 outcomes.push(Outcome::Rejected(reason));
                 continue;
@@ -828,7 +869,7 @@ impl Sequential {
             if tx.gas_limit() > remaining {
                 interrupted.reject(tx);
                 if index < prefix {
-                    return Ok(None);
+                    return Ok(PrefixRun::Unavailable);
                 }
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
@@ -865,7 +906,7 @@ impl Sequential {
                 if let Err(reason) = verdict {
                     interrupted.reject(tx);
                     if index < prefix {
-                        return Ok(None);
+                        return Ok(PrefixRun::Unavailable);
                     }
                     outcomes.push(Outcome::Rejected(Refusal::Unauthorized(reason)));
                     continue;
@@ -881,7 +922,7 @@ impl Sequential {
                 Err(EVMError::Transaction(error)) => {
                     interrupted.reject(tx);
                     if index < prefix {
-                        return Ok(None);
+                        return Ok(PrefixRun::Unavailable);
                     }
                     outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;
@@ -910,9 +951,12 @@ impl Sequential {
                 }),
                 base_fee_reward,
             )?;
-            if index < prefix && !accept(index, &outcome.state) {
-                return Ok(None);
-            }
+            let stop = index < prefix
+                && match inspect(index, &outcome.state) {
+                    PrefixAction::Continue => false,
+                    PrefixAction::StopAfter => true,
+                    PrefixAction::Discard => return Ok(PrefixRun::Unavailable),
+                };
             remaining = remaining.saturating_sub(gas_used);
             evm.commit(outcome.state);
             // revm pays the coinbase the tip; Giga also credits it the base fee.
@@ -929,9 +973,13 @@ impl Sequential {
                 db.insert_account_info(env.coinbase, info);
             }
             outcomes.push(Outcome::Executed(outcome.result));
+            if stop {
+                let changes = cache_changes(&evm.ctx.journaled_state.db().cache);
+                return Ok(PrefixRun::Stopped(EngineOutput { outcomes, changes }));
+            }
         }
         let changes = cache_changes(&evm.ctx.journaled_state.db().cache);
-        Ok(Some(EngineOutput { outcomes, changes }))
+        Ok(PrefixRun::Complete(EngineOutput { outcomes, changes }))
     }
 }
 

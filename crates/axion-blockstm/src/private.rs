@@ -1,35 +1,10 @@
 //! A lane owns the last value of each destination slot it accesses.
 //! Commit only when every slot written by one lane is absent from every
 //! other lane, including their read-only sets. A failed attempt leaves
-//! the prefix intact so the ordinary publisher can execute the suffix.
+//! the input state untouched for fallback.
 use super::*;
-use crate::{memory::Memory, MemoryError, SlotView};
-use axion_engine::AccountChange;
-use revm::{context::JournalTr, state::AccountInfo};
-use std::collections::{BTreeMap, HashMap};
-
-// Component plans can span contracts, direct transfers and selectors.
-// Here we only extend the single-destination proof to one ABI family.
-pub(super) fn one_selector(block: &Block<'_>) -> bool {
-    if block.txs.len() > STANDARD_WINDOW {
-        return false;
-    }
-    let Some(target) = block.txs[0].to() else {
-        return false;
-    };
-    let selector = block.txs[0].input().get(..4);
-    Address::from(target) != block.env.coinbase
-        && Address::from(target) != axion_evm_tx::PQ_REGISTRY
-        && !block.natives.addresses().contains(&Address::from(target))
-        && block.txs.iter().all(|tx| {
-            tx.to() == Some(target)
-                && tx.value().is_zero()
-                && tx.input().len() >= 36
-                && tx.input().get(..4) == selector
-                && !tx.is_registry()
-                && tx.authorization_list().is_none()
-        })
-}
+use axion_engine::{AccountChange, Overlay};
+use std::collections::{BTreeMap, HashSet};
 
 struct Cell {
     value: U256,
@@ -103,9 +78,9 @@ impl Lane {
         queue: Vec<(usize, &mut Option<Outcome>)>,
         lean: bool,
         empty_prefix: bool,
-    ) -> Option<()> {
+    ) -> Result<bool, EngineError> {
         if queue.is_empty() {
-            return Some(());
+            return Ok(true);
         }
         let mut evm = block.evm_with_slots(Slots {
             target,
@@ -120,10 +95,14 @@ impl Lane {
         for (i, outcome) in queue {
             let from = Address::from(block.txs[i].sender);
             if from == target || from == block.env.coinbase {
-                return None;
+                return Ok(false);
             }
             self.attempted += 1;
-            let (run, writes) = block.execute(&mut evm, i).ok()?;
+            let (run, writes) = match block.execute(&mut evm, i) {
+                Ok(done) => done,
+                Err(Stop::Fatal(error)) => return Err(error),
+                Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(false),
+            };
             if !matches!(run.outcome, Outcome::Executed(_))
                 || !run.reads.iter().all(|read| match read {
                     Read::Account { address, .. } => *address == from || *address == target,
@@ -133,7 +112,7 @@ impl Lane {
                     Read::UnwrittenSlot { .. } => false,
                 })
             {
-                return None;
+                return Ok(false);
             }
             let db = evm.ctx.journaled_state.db_mut();
             if lean {
@@ -147,7 +126,10 @@ impl Lane {
                         self.accounts.push((a, info));
                     }
                     (Location::Account(a), Entry::Credit(amount)) if a == block.env.coinbase => {
-                        self.fee = self.fee.checked_add(amount)?;
+                        let Some(fee) = self.fee.checked_add(amount) else {
+                            return Ok(false);
+                        };
+                        self.fee = fee;
                     }
                     (Location::Slot(a, key), Entry::Slot(value)) if a == target => {
                         slots.insert(
@@ -159,20 +141,24 @@ impl Lane {
                         );
                     }
                     // Including account deletion, creation and storage resets.
-                    _ => return None,
+                    _ => return Ok(false),
                 }
             }
             *outcome = Some(run.outcome);
         }
         self.cells = std::mem::take(&mut evm.ctx.journaled_state.db_mut().slots.cells);
-        Some(())
+        Ok(true)
     }
 }
 
 fn exclusive(mut cells: Vec<(U256, Cell)>) -> Option<BTreeMap<U256, U256>> {
     // At most one entry per (lane, key). Adjacent equal keys are distinct
     // lanes, so only a group consisting entirely of readers may repeat.
-    cells.par_sort_unstable_by_key(|(key, _)| *key);
+    if cells.len() <= 8192 {
+        cells.sort_unstable_by_key(|(key, _)| *key);
+    } else {
+        cells.par_sort_unstable_by_key(|(key, _)| *key);
+    }
     if cells
         .windows(2)
         .any(|p| p[0].0 == p[1].0 && (p[0].1.written || p[1].1.written))
@@ -187,16 +173,25 @@ fn exclusive(mut cells: Vec<(U256, Cell)>) -> Option<BTreeMap<U256, U256>> {
     )
 }
 
-pub(super) fn attempt(
+struct Certified {
+    target: Address,
+    lanes: Vec<Lane>,
+    storage: BTreeMap<U256, U256>,
+    fee: U256,
+    results: Vec<Option<Outcome>>,
+}
+
+/// Every sender in the suffix is distinct. Each worker forwards writes only
+/// within its queue. Delay publication until all cross-queue reads are checked.
+fn certify(
     block: &Block<'_>,
-    plan: &components::Plan,
+    start: usize,
+    homes: &[usize],
     workers: usize,
     mut gas: u64,
-    outcomes: &mut Vec<Outcome>,
     discarded: &mut usize,
     lean: bool,
-) -> Result<Option<BTreeMap<Address, AccountChange>>, Stop> {
-    let start = outcomes.len();
+) -> Result<Option<Certified>, EngineError> {
     let n = block.txs.len() - start;
     let Some(target) = block.txs[0].to().map(Address::from) else {
         return Ok(None);
@@ -206,18 +201,18 @@ pub(super) fn attempt(
     }
     let mut results: Vec<_> = (0..n).map(|_| None).collect();
     let mut queues: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
-    let mut homes = vec![0; n];
-    plan.route(start, &vec![true; n], workers, |j, home| homes[j] = home);
+    assert_eq!(homes.len(), n);
     for (j, out) in results.iter_mut().enumerate() {
         queues[homes[j]].push((start + j, out));
     }
     let mut lanes: Vec<_> = (0..workers).map(|_| Lane::default()).collect();
-    let ok: Option<()> = lanes
+    let ok = lanes
         .par_iter_mut()
         .zip(queues)
-        .try_for_each(|(lane, queue)| lane.run(block, target, queue, lean, lean && start == 0));
+        .map(|(lane, queue)| lane.run(block, target, queue, lean, lean && start == 0))
+        .try_reduce(|| true, |a, b| Ok(a && b));
     *discarded = lanes.iter().map(|lane| lane.attempted).sum();
-    if ok.is_none() {
+    if !ok? {
         return Ok(None);
     }
     for (tx, outcome) in block.txs[start..].iter().zip(&results) {
@@ -238,7 +233,36 @@ pub(super) fn attempt(
         };
         fee = total;
     }
-    let Some(mut updates) = exclusive(cells) else {
+    Ok(exclusive(cells).map(|storage| Certified {
+        target,
+        lanes,
+        storage,
+        fee,
+        results,
+    }))
+}
+
+/// The research publisher can have a nonempty prefix in versioned memory.
+#[cfg(feature = "exact-repair")]
+pub(super) fn attempt(
+    block: &Block<'_>,
+    homes: &[usize],
+    workers: usize,
+    gas: u64,
+    outcomes: &mut Vec<Outcome>,
+    discarded: &mut usize,
+    lean: bool,
+) -> Result<Option<BTreeMap<Address, AccountChange>>, Stop> {
+    let start = outcomes.len();
+    // As before, a failed research trial retries through the publisher.
+    let Ok(Some(Certified {
+        target,
+        lanes,
+        storage: mut updates,
+        fee,
+        results,
+    })) = certify(block, start, homes, workers, gas, discarded, lean)
+    else {
         return Ok(None);
     };
     let destination = if updates.is_empty() {
@@ -276,4 +300,117 @@ pub(super) fn attempt(
     outcomes.extend(results.into_iter().flatten());
     *discarded = 0;
     Ok(Some(changes))
+}
+
+impl BlockStm {
+    /// Resume a stopped, non-rejected prefix without changing the GASLIMIT
+    /// opcode. Every suffix account and slot read sees that exact prefix.
+    pub(super) fn independent_calls(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        mut prefix: EngineOutput,
+    ) -> Result<Option<EngineOutput>, EngineError> {
+        let first = &txs[0];
+        let Some(target) = first.to() else {
+            return Ok(None);
+        };
+        let mut seen = HashSet::<_, Fx>::with_capacity_and_hasher(txs.len(), Fx::default());
+        // The admission screen has already excluded registry transactions,
+        // authorization lists, different callees and native destinations.
+        if prefix.changes.contains_key(&axion_evm_tx::PQ_REGISTRY)
+            || !txs.iter().all(|tx| {
+                tx.input() == first.input()
+                    && tx.value().is_zero()
+                    && tx.sender != target
+                    && Address::from(tx.sender) != env.coinbase
+                    && seen.insert(tx.sender)
+            })
+        {
+            return Ok(None);
+        }
+        let suffix = &txs[prefix.outcomes.len()..];
+        let mut gas = env.gas_limit;
+        for outcome in &prefix.outcomes {
+            let Outcome::Executed(result) = outcome else {
+                return Ok(None);
+            };
+            gas = gas.saturating_sub(result.tx_gas_used());
+        }
+        let overlay = Overlay {
+            base: state,
+            changes: &prefix.changes,
+        };
+        let block = Block::new(Interpreter::Revm, env, suffix, &overlay, natives, 0)?;
+        // Keep several short queues per worker so that a slow call does not
+        // strand the other workers. The proof treats each queue separately.
+        let queues = self
+            .workers
+            .get()
+            .saturating_mul(4)
+            .min(suffix.len().div_ceil(16));
+        let width = suffix.len().div_ceil(queues);
+        let homes = (0..suffix.len()).map(|i| i / width).collect::<Vec<_>>();
+        let mut discarded = 0;
+        let result = certify(&block, 0, &homes, queues, gas, &mut discarded, true);
+        // No shared versions to free. Avoid two parallel drop passes.
+        block.defer_drop();
+        let Some(Certified {
+            target,
+            lanes,
+            mut storage,
+            fee,
+            results,
+        }) = result?
+        else {
+            METRICS
+                .discarded_private
+                .fetch_add(discarded as u64, Relaxed);
+            return Ok(None);
+        };
+        // Both opening calls changed destination storage. The destination
+        // account is already present and no suffix call changed its fields.
+        let Some(destination) = prefix.changes.get_mut(&target) else {
+            return Ok(None);
+        };
+        for (slot, value) in std::mem::take(&mut destination.storage) {
+            storage.entry(slot).or_insert(value);
+        }
+        destination.storage = storage;
+        for (address, mut info) in lanes.into_iter().flat_map(|lane| lane.accounts) {
+            if info.code.is_none() && info.code_hash != KECCAK_EMPTY {
+                info.code = Some(
+                    state
+                        .code_by_hash(info.code_hash)
+                        .map_err(EngineError::State)?,
+                );
+            }
+            prefix.changes.entry(address).or_default().info = Some(info);
+        }
+        if !fee.is_zero() {
+            let miner = match prefix.changes.entry(env.coinbase) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(AccountChange {
+                    info: state.account(env.coinbase).map_err(EngineError::State)?,
+                    ..Default::default()
+                }),
+            };
+            let info = miner.info.get_or_insert_default();
+            if info.code.is_none() && info.code_hash != KECCAK_EMPTY {
+                info.code = Some(
+                    state
+                        .code_by_hash(info.code_hash)
+                        .map_err(EngineError::State)?,
+                );
+            }
+            info.balance = info
+                .balance
+                .checked_add(fee)
+                .ok_or(EngineError::BalanceOverflow)?;
+        }
+        prefix.outcomes.extend(results.into_iter().flatten());
+        Ok(Some(prefix))
+    }
 }

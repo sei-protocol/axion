@@ -15,7 +15,7 @@ use axion_evm_tx::DecodedTx;
 use rayon::prelude::*;
 
 use crate::memory::{Entry, Fx, Location, Read};
-use crate::{Block, BlockStm, ConflictKind, Interpreter, Run, Stop, Worker};
+use crate::{private, Block, BlockStm, ConflictKind, Interpreter, Run, Stop, Worker};
 
 use crate::metrics::METRICS;
 use crate::policy::Policy;
@@ -31,8 +31,30 @@ mod components;
 mod inference;
 #[path = "lanes.rs"]
 mod lanes;
-#[path = "private.rs"]
-mod private;
+
+// Component plans can span contracts, direct transfers and selectors.
+// Here we only extend the single-destination proof to one ABI family.
+fn one_selector(block: &Block<'_>) -> bool {
+    if block.txs.len() > STANDARD_WINDOW {
+        return false;
+    }
+    let Some(target) = block.txs[0].to() else {
+        return false;
+    };
+    let selector = block.txs[0].input().get(..4);
+    Address::from(target) != block.env.coinbase
+        && Address::from(target) != axion_evm_tx::PQ_REGISTRY
+        && !block.natives.addresses().contains(&Address::from(target))
+        && block.txs.iter().all(|tx| {
+            tx.to() == Some(target)
+                && tx.value().is_zero()
+                && tx.input().len() >= 36
+                && tx.input().get(..4) == selector
+                && !tx.is_registry()
+                && tx.authorization_list().is_none()
+        })
+}
+
 enum Trial {
     Staged(Run, Vec<(Location, Entry)>),
     Installed(Run),
@@ -571,7 +593,7 @@ impl ExactRepair {
             && prefix.is_none()
             && matches!(block.interpreter, Interpreter::Revm)
             && plan.is_some_and(|p| p.chains >= 2 && p.linked == block.txs.len())
-            && private::one_selector(block);
+            && one_selector(block);
         let peel =
             skip + usize::from(skip == 0 && prefix.is_none() && !whole && block.txs.len() >= 64);
         let mut path = self.mode;
@@ -644,9 +666,11 @@ impl ExactRepair {
                 && (whole || prefix.is_some_and(inference::Prefix::mixed))
             {
                 if let Some(plan) = plan.filter(|p| p.chains > 0) {
+                    let mut homes = vec![0; window.len()];
+                    plan.route(start, &eligible, workers, |j, home| homes[j] = home);
                     if let Some(changes) = private::attempt(
                         block,
-                        plan,
+                        &homes,
                         workers,
                         remaining,
                         &mut outcomes,

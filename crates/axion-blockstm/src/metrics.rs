@@ -49,6 +49,10 @@ pub struct Metrics {
     pub roads: [AtomicU64; RoadOutcome::ALL.len()],
     /// Executed transactions discarded when a sequential prefix declines.
     pub discarded_prefix: AtomicU64,
+    /// Suffix calls verified by the independent storage check.
+    pub verified_private: AtomicU64,
+    /// Private suffix attempts discarded before ordinary STM.
+    pub discarded_private: AtomicU64,
     /// Total validation aborts (speculative transaction reruns).
     pub reruns: AtomicU64,
     /// Validation conflicts, indexed by [`ConflictKind`].
@@ -64,6 +68,8 @@ impl Metrics {
         Self {
             roads: [const { AtomicU64::new(0) }; RoadOutcome::ALL.len()],
             discarded_prefix: AtomicU64::new(0),
+            verified_private: AtomicU64::new(0),
+            discarded_private: AtomicU64::new(0),
             reruns: AtomicU64::new(0),
             conflicts: [const { AtomicU64::new(0) }; ConflictKind::ALL.len()],
             rerun_depth_buckets: [const { AtomicU64::new(0) }; RERUN_DEPTH_BOUNDS.len() + 1],

@@ -1,6 +1,7 @@
 //! Schedule repeated contract calls from observed storage changes. Calldata
 //! only proposes groups. Neither it nor the sample can validate a result.
 use super::*;
+use axion_engine::PrefixAction;
 
 const SAMPLE: usize = 4;
 const MAX_PREFIX: usize = 12;
@@ -50,6 +51,12 @@ impl Calls {
         {
             return None;
         }
+        if txs.iter().all(|tx| key(tx) == key(first)) {
+            return Some(Self {
+                target: target.into(),
+                groups: vec![(0..txs.len()).collect()],
+            });
+        }
         let mut by_input = HashMap::<&[u8], Vec<usize>>::new();
         for (i, tx) in txs.iter().enumerate() {
             by_input.entry(key(tx)).or_default().push(i);
@@ -75,36 +82,36 @@ impl Calls {
 
     /// For a dominant group, begin a real sequential run. Include intervening
     /// calls in their original order but test only the four group members.
-    pub(super) fn try_sequential(
+    pub(super) fn run_prefix(
         &mut self,
         env: &Env,
         txs: &[DecodedTx],
         state: &dyn PreState,
         natives: &dyn Natives,
-    ) -> Result<Option<EngineOutput>, EngineError> {
+    ) -> Result<PrefixRun, EngineError> {
         let group = &self.groups[0];
         let prefix = group[SAMPLE - 1] + 1;
         if group.len() * 5 < txs.len() * 3 || prefix > MAX_PREFIX {
-            return Ok(None);
+            return Ok(PrefixRun::Unavailable);
         }
         // Do not sample this group again on a miss. Identical inputs may
         // select sender-private storage. Common reads alone are insufficient.
         let group = self.groups.remove(0);
         let mut shared = Vec::new();
         let mut completed = 0;
-        let output = Sequential.try_prefix(env, txs, state, natives, prefix, |index, writes| {
+        let output = Sequential.run_until(env, txs, state, natives, prefix, |index, writes| {
             completed += 1;
             if !group[..SAMPLE].contains(&index) {
-                return true;
+                return PrefixAction::Continue;
             }
             let Some(account) = writes.get(&self.target) else {
-                return false;
+                return PrefixAction::Discard;
             };
             if !account.is_touched()
                 || account.is_selfdestructed()
                 || account.storage.len() > MAX_WRITES
             {
-                return false;
+                return PrefixAction::Discard;
             }
             if index == group[0] {
                 shared.extend(account.changed_storage_slots().map(|(key, _)| *key));
@@ -116,9 +123,20 @@ impl Calls {
                         .is_some_and(|slot| slot.is_changed())
                 });
             }
-            !shared.is_empty()
+            if !shared.is_empty() {
+                PrefixAction::Continue
+            } else if group.len() == txs.len()
+                && index == 1
+                && account.changed_storage_slots().next().is_some()
+            {
+                // Two disjoint nonempty write sets suggest private storage.
+                // Keep both calls while the suffix is checked.
+                PrefixAction::StopAfter
+            } else {
+                PrefixAction::Discard
+            }
         })?;
-        if output.is_none() {
+        if matches!(output, PrefixRun::Unavailable) {
             METRICS.discarded_prefix.fetch_add(completed, Relaxed);
         }
         Ok(output)

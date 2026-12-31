@@ -45,18 +45,22 @@ fn counters(code: &[u8], groups: usize) -> (BlockStm, Env, Vec<DecodedTx>, FlatS
 fn compare(code: &[u8], groups: usize, gas_limit: u64) -> EngineOutput {
     let (stm, mut env, txs, state) = counters(code, groups);
     env.gas_limit = gas_limit;
+    compare_calls(&stm, &env, &txs, &state)
+}
+
+fn compare_calls(stm: &BlockStm, env: &Env, txs: &[DecodedTx], state: &FlatState) -> EngineOutput {
     let run = |engine: &dyn Engine| {
-        let mut out = engine.execute(&env, &txs, &state, &NoNatives).unwrap();
-        // Storage starts empty. The sequential cache also lists unchanged reads.
+        let mut out = engine.execute(env, txs, state, &NoNatives).unwrap();
+        // The sequential cache also lists unchanged reads.
         out.changes
             .get_mut(&TARGET)
             .unwrap()
             .storage
-            .retain(|_, value| !value.is_zero());
+            .retain(|key, value| *value != PreState::storage(state, TARGET, *key).unwrap());
         out
     };
     let expected = run(&Sequential);
-    let actual = run(&stm);
+    let actual = run(stm);
     assert_eq!(actual, expected);
     actual
 }
@@ -71,13 +75,13 @@ fn sequential_prefix_requires_a_common_change_and_can_decline() {
         let attempt = |txs: &[DecodedTx]| {
             Calls::find(&stm, txs, &NoNatives)
                 .unwrap()
-                .try_sequential(&env, txs, &state, &NoNatives)
+                .run_prefix(&env, txs, &state, &NoNatives)
                 .unwrap()
         };
-        assert_eq!(attempt(&txs).is_some(), shared);
+        assert_eq!(matches!(attempt(&txs), PrefixRun::Complete(_)), shared);
         let mut invalid = txs;
         invalid[3] = invalid[1].clone();
-        assert!(attempt(&invalid).is_none());
+        assert!(!matches!(attempt(&invalid), PrefixRun::Complete(_)));
         let expected = Sequential
             .execute(&env, &invalid, &state, &NoNatives)
             .unwrap();
@@ -137,6 +141,64 @@ fn identical_calls_can_increment_shared_or_sender_specific_counters() {
 }
 
 #[test]
+fn identical_calls_detect_late_conflicts_between_chunks() {
+    // Increment storage[storage[msg.sender]]. The first calls are independent.
+    // A prefix write must be visible to all workers. A similar write
+    // from a different queue must invalidate the whole trial.
+    for (writer, redirect) in [(0, false), (0, true), (8, false), (8, true)] {
+        let (stm, env, txs, mut state) = counters(&hex!("33548054600101905500"), 1);
+        let caller = |i: usize| U256::from_be_slice(&txs[i].sender);
+        let writes: Vec<_> = (0..CALLS)
+            .map(|i| {
+                let counter = match (i == writer, redirect) {
+                    (true, true) => caller(CALLS - 1),
+                    (true, false) => U256::from(CALLS),
+                    _ => U256::from(i + 1),
+                };
+                flat::Write {
+                    key: axion_state_layout::storage_key(
+                        &TARGET.into_array(),
+                        &caller(i).to_be_bytes(),
+                    )
+                    .to_vec(),
+                    value: Some(counter.to_be_bytes::<32>().to_vec()),
+                }
+            })
+            .collect();
+        state.apply(2, &writes).unwrap();
+        let out = compare_calls(&stm, &env, &txs, &state);
+        let slots = &out.changes[&TARGET].storage;
+        if redirect {
+            assert_eq!(slots[&U256::from(CALLS + 1)], U256::from(1));
+        } else {
+            assert_eq!(slots[&U256::from(CALLS)], U256::from(2));
+        }
+    }
+}
+
+#[test]
+fn identical_calls_recheck_a_repeated_sender_within_the_last_chunk() {
+    let (stm, env, mut txs, state) = counters(&hex!("3354600101335500"), 1);
+    txs[CALLS - 1] = txs[CALLS - 2].clone();
+    let out = compare_calls(&stm, &env, &txs, &state);
+    assert!(matches!(
+        out.outcomes[CALLS - 1],
+        Outcome::Rejected(Refusal::Invalid(InvalidTransaction::NonceTooLow { .. }))
+    ));
+    assert_eq!(out.changes[&TARGET].storage.len(), CALLS - 1);
+}
+
+#[test]
+fn identical_calls_drop_private_writes_when_the_suffix_runs_out_of_gas() {
+    let out = compare(&hex!("3354600101335500"), 1, 2_500_000);
+    let accepted = out.changes[&TARGET].storage.len();
+    assert!((4..CALLS).contains(&accepted));
+    assert!(out.outcomes[accepted..]
+        .iter()
+        .all(|o| matches!(o, Outcome::Rejected(Refusal::GasLimitReached))));
+}
+
+#[test]
 fn alternating_calls_must_validate_reads_across_calldata_groups() {
     // For alternating arguments k = 0, 1, first increment storage[k].
     let independent = compare(&hex!("6004358054600101905500"), 2, FULL_GAS);
@@ -172,4 +234,55 @@ fn repeated_calls_discard_writes_past_the_block_gas_limit() {
         slots[&U256::ZERO] + slots[&U256::from(1)],
         U256::from(accepted)
     );
+}
+
+#[test]
+fn private_calls_reuse_the_prefix_and_propagate_suffix_read_errors() {
+    struct Observed {
+        state: FlatState,
+        opening: [U256; 2],
+        reads: AtomicUsize,
+        late: U256,
+        fail: AtomicBool,
+    }
+    impl PreState for Observed {
+        fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+            self.state.account(address)
+        }
+        fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+            if address == TARGET {
+                if self.opening.contains(&slot) {
+                    self.reads.fetch_add(1, Relaxed);
+                }
+                if slot == self.late && self.fail.swap(false, Relaxed) {
+                    return Err(StateReadError::new("late read failure"));
+                }
+            }
+            PreState::storage(&self.state, address, slot)
+        }
+        fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+            PreState::code_by_hash(&self.state, hash)
+        }
+    }
+
+    // Increment storage[msg.sender]. Also store the original block gas
+    // limit at a second sender-specific slot to check suffix context.
+    let (stm, env, txs, state) = counters(&hex!("3354600101335545336001015500"), 1);
+    let key = |i: usize| U256::from_be_slice(&txs[i].sender);
+    let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    let observed = Observed {
+        state,
+        opening: [key(0), key(1)],
+        reads: AtomicUsize::new(0),
+        late: key(CALLS - 1),
+        fail: AtomicBool::new(false),
+    };
+    let actual = stm.execute(&env, &txs, &observed, &NoNatives).unwrap();
+    assert_eq!(observed.reads.load(Relaxed), 2);
+    assert_eq!(actual, expected);
+    observed.fail.store(true, Relaxed);
+    assert!(matches!(
+        stm.execute(&env, &txs, &observed, &NoNatives),
+        Err(EngineError::State(_))
+    ));
 }

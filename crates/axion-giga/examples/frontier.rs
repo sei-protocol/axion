@@ -96,15 +96,27 @@ impl Engine for Probe {
                 // sequential choice from both clean STM and a late fallback.
                 let serial = METRICS.roads[2].load(Relaxed);
                 let discarded = METRICS.discarded_prefix.load(Relaxed);
+                let private = METRICS.discarded_private.load(Relaxed);
+                let verified = METRICS.verified_private.load(Relaxed);
                 let output = self.stm.execute(env, txs, state, natives)?;
                 let sequential = METRICS.roads[2].load(Relaxed) != serial;
                 let stats = RepairStats {
                     sequential,
                     action: usize::from(!sequential),
+                    verified: METRICS
+                        .verified_private
+                        .load(Relaxed)
+                        .wrapping_sub(verified) as usize,
                     discarded: METRICS
                         .discarded_prefix
                         .load(Relaxed)
-                        .wrapping_sub(discarded) as usize,
+                        .wrapping_sub(discarded)
+                        .wrapping_add(
+                            METRICS
+                                .discarded_private
+                                .load(Relaxed)
+                                .wrapping_sub(private),
+                        ) as usize,
                     ..Default::default()
                 };
                 (output, stats)

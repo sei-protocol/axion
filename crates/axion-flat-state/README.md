@@ -9,7 +9,7 @@ code and the affected slots from the same view that execution used. It
 keeps the original row for the lattice delta and BUD, and emits the
 replacement at the block height alongside the logical writes. A row
 returned by value from a backing store moves into the pending change.
-A borrowed row is copied only if it changes.
+An updated resident row now shares its previous value with the plan.
 
 ## Why the orders agree
 
@@ -306,6 +306,143 @@ before pooling. Measure the median of
 order-balanced estimate, pair the two launch orders by fixture and pass
 within each repeat. Take the geometric mean of the two ratios in each
 group, then the median over groups.
+
+## Sharing physical rows
+
+Staging used to copy the old value of every resident row it updated.
+That let the parent apply while its child was waiting to seal. The child
+now keeps references to just the key and old value it needs.
+Each replacement has a separate immutable value with its own height
+header. The old header is part of the lattice input and determines
+the previous modification height in the BUD leaf.
+
+A lookup in a pending block or the current shards borrows the key and
+row. Only emitted changes acquire references. A found key with no value
+masks older layers, including when a parent deletes a slot and its child
+recreates it. Reads through a frozen layer, a redb snapshot cache or the
+changelog can share the value. They still allocate a key when staging.
+A backing that implements only `Rows::get` moves the returned value into
+a shared handle.
+
+After the parent applies, its new row can move into a frozen layer.
+Releasing that layer leaves the child's old value intact. The child
+holds no reference to the layer. Saves, cache eviction and replacement
+of a changelog row cannot alter previously returned bytes. The redb
+cache charges three extra machine words per entry against its existing
+byte budget. Read-ahead and admission use the same shared read interface.
+
+`Pending::shared_changes` supplies the compact cursor, seal, proof and
+admission paths. The original `Pending::changes` interface materialises
+an owned copy on first use and retains it for that plan. The save format,
+row encoding and revision checks are unchanged.
+
+### Allocations and elapsed time
+
+We compared the row changes in `6b797af` with `d9496f2` using the
+[compact staging setup](#checking-and-reproducing-the-comparison).
+Both builds used `FOLLOW_PLAN=1` for the paired stage runs and
+`plan_for_follow` for the allocation probe. The candidate also reserves
+space for one account change and field mask per address in each parallel
+batch. The table shows median allocation requests and decimal kB requested
+during staging per 500 calls, over 40 roads per fixture.
+
+| Workload | Requests before | After | kB before | After |
+| --- | ---: | ---: | ---: | ---: |
+| `flow-zipf` | 7,595 | 6,012 | 990 | 559 |
+| `flow-tail` | 7,629 | 6,014 | 997 | 560 |
+| `erc20-disjoint` | 3,669 | 2,572 | 497 | 261 |
+| `clob-8` | 3,950 | 4,280 | 599 | 395 |
+| `transfer-one` | 2,761 | 2,570 | 384 | 213 |
+
+Across 100,000 calls the probe counted 857,492 requests (−15.6%) and
+79.41 MB (−42.3%), previously 1,016,212 and 137.66 MB. A fresh row has
+no prior key or value to reuse and its reference count costs an extra
+allocation. On `clob-8` the number of requests rose despite the smaller
+buffers. With receipt processing running concurrently, staging finished
+later on 157 of 200 roads, previously 177.
+
+Over 400 paired roads in opposite launch orders, median time from engine
+return through planning fell 2.0% (217 wins). Median seal time rose 4.1%
+and apply time fell 15.7% (284 wins). Both builds expanded logical writes
+at apply for inspection. Median whole-road time rose 0.5%.
+
+### Follower replay
+
+The follower consumes the shared rows without expanding writes. We
+replayed the five fixtures once in each launch order with eight passes
+per order for cached senders and four for cold recovery. Each pair covers
+20,000 calls over 40 roads. The table gives median paired changes. A
+negative number means less elapsed time.
+
+| Sender cache | Pairs | Plan outside VM | Seal | Apply | Wall | Wall wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | 80 | +4.5% | −5.3% | −11.9% | −6.3% | 46 |
+| Empty | 40 | −2.2% | +5.7% | −7.5% | +3.8% | 16 |
+
+Apply improved in both launch orders for both profiles. Wall time was
+less consistent. The median wall change for cached senders was −9.5%
+in the first order and −1.5% in the reverse order. For cold recovery
+the medians were +4.1% and +3.6%. Total cold time was 44.37 seconds
+for each build. Matching opposite orders and taking the median of the
+geometric means gave −8.8% cached and +1.3% cold. Engine time alone
+moved by −4.8% and +17.0% at the individual-pair median. The experiment
+supports lower allocation traffic and faster apply. It does not establish
+a general throughput gain.
+
+This replay uses in-memory genesis and excludes networking and durable
+storage. It measures the physical row and staging changes, without the
+subsequent read-ahead, admission base lookup and changelog changes.
+
+### Live memory after apply
+
+The shared handles also cost space. We counted live requested heap bytes
+with a temporary global allocator in a single-worker release example.
+These numbers exclude allocator metadata, fragmentation and stack space.
+They are separate measurements from the cumulative staging counts above.
+
+| 100,000 rows | Accounts before | After | Slots before | After |
+| --- | ---: | ---: | ---: | ---: |
+| In memory, no base | 18.14 MB | 19.39 MB | 20.54 MB | 21.79 MB |
+| Fresh rows over an empty base | 25.53 MB | 22.81 MB | 31.13 MB | 25.21 MB |
+| Additional pending rewrite | 21.10 MB | 12.90 MB | 22.70 MB | 12.10 MB |
+
+With no base, the smaller map entries did not fully pay for the reference
+counts. With a base, the fresh-key set now shares each key with the row map.
+Overwriting existing rows kept fewer extra bytes in both configurations.
+
+To repeat, wrap the system allocator with a counter of live layout bytes.
+Use one Rayon worker and warm it up with 100 writes. Build one logical
+balance or storage write per address in advance. Use addresses with twelve
+leading bytes of 7 and an eight-byte big-endian suffix from 1 to 100,000.
+Use a 32-byte slot filled with 1 and values filled with 8. Start with
+`FlatState::new()`, optionally rebased on empty `flat::Entries`. Measure
+the change in live bytes across `apply(1, writes)`, then the additional
+bytes while retaining `view().stage(2, ...)` with the same writes in
+store `evm`. The latter uses generic staging so the new version header
+is emitted even when the logical value is unchanged. Do not materialise
+the owned compatibility slice during this measurement.
+
+### Checking signed output and saved state
+
+The lifetime regression stages a successor across a parent overwrite,
+a deletion and an untouched slot. It applies the parent after a rebase,
+releases the frozen layer before hashing the child and compares the
+checksum and rows with serial apply. Storage tests retain a row across
+changelog replacement and snapshot supersession. The prefetch test
+fails if it requests an owned copy.
+
+With `STORE=1 KNOWN=1 ROAD=10`, run `bench::follow_bench` on
+`flow-tail` and `transfer-one` under the same pipeline features. Each
+fixture ran through 2,000 roads per build, crossing the 1,000-road save
+interval. Both builds reported the same 16 hex digits of the final app
+hash on each fixture. This is a persistence smoke test.
+
+With `CHECK_OUTPUT=1`, both compact builds matched their sequential
+references on 556,000 signed transactions across 28 schedules and
+56,000 more on mode 51. The app, legacy, state, receipt and BUD hashes
+matched across revisions on all 1,224 roads. Each build reported 97
+discarded opening calls, zero reruns and zero fallbacks. Sharing rows
+does not change which calls the VM executes.
 
 ## Reproduce
 

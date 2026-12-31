@@ -28,7 +28,7 @@ use axion_p2p::autobahn::{
 };
 use axion_p2p::follow::Epochs;
 use axion_p2p::giga::LaneVote;
-use axion_p2p::giga::{client_config, server_config};
+use axion_p2p::giga::{self, client_config, server_config};
 use axion_p2p::mux::Mux;
 use axion_p2p::secret::SecretConnection;
 use axion_p2p::serve;
@@ -47,7 +47,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 #[test]
 fn caps_concurrent_served_road_decodes() {
@@ -115,6 +115,44 @@ async fn link(a: Arc<Node>, b: Arc<Node>) -> Vec<JoinHandle<()>> {
         async move { drop(a.run_peer(client, kb).await) },
     ));
     tasks
+}
+
+/// A peer slow to read one kind of consensus message still gets the others.
+#[tokio::test]
+async fn unread_proposals_do_not_hold_back_votes() {
+    let net = Net::new();
+    let n = net.open(0);
+    let (x, y) = tokio::io::duplex(1 << 20);
+    let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+    let (x, y) = (x.unwrap(), y.unwrap());
+    let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+    let (c, s) = (client.clone(), server.clone());
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move { drop(c.run(x.reader, x.writer).await) });
+    tasks.spawn(async move { drop(s.run(y.reader, y.writer).await) });
+    let (sender, peer) = (n.clone(), ed25519::public(&net.seeds[1]));
+    tasks.spawn(async move { drop(sender.run_peer(client, peer).await) });
+
+    for t in [
+        Msg::Proposal(Default::default()),
+        Msg::CommitVote(Default::default()),
+    ] {
+        n.persister.send(ConsensusMsg { t: Some(t) }).unwrap();
+    }
+    // Reads one message from each stream and leaves the rest unread.
+    let vote = async {
+        let mut streams = Vec::new();
+        loop {
+            let s = giga::CONSENSUS.serve(&server).await.unwrap();
+            let m = s.recv_msg::<ConsensusMsg>().await.unwrap();
+            streams.push(s);
+            if matches!(m.t, Some(Msg::CommitVote(_))) {
+                break;
+            }
+        }
+    };
+    let vote = tokio::time::timeout(Duration::from_secs(10), vote).await;
+    assert!(vote.is_ok(), "the vote waits behind the proposal");
 }
 
 /// Connects a node outside the committee to `member`, returning its mux

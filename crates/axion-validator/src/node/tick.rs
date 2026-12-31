@@ -413,6 +413,13 @@ impl Node {
         }
         if !available {
             *available_since = None;
+            // A live wake consumed the queue's only permit. Restore it for
+            // the next deadline. With no available_since, the loop cannot
+            // consume it again until a periodic tick sees capacity.
+            #[cfg(feature = "sedna")]
+            if !periodic {
+                self.sedna_ready.notify_one();
+            }
             if in_committee {
                 blocked_since.get_or_insert_with(Instant::now);
                 self.stats.lane_capacity_waiting.store(1, Relaxed);

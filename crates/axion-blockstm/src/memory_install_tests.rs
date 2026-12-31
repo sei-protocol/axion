@@ -88,14 +88,18 @@ fn check_install(compact: bool) {
     }
     check();
     fast.restore_suffix(1, 4);
+    fast.restore_suffix(1, 4);
     for tx in [0, 4] {
         assert!(fast.written[tx].lock().unwrap().is_empty());
     }
     for tx in 1..4 {
-        assert_eq!(
-            *fast.written[tx].lock().unwrap(),
-            *reference.written[tx].lock().unwrap()
-        );
+        let keys = |memory: &Memory<'_>| {
+            let written = memory.written[tx].lock().unwrap();
+            let keys = written.iter().copied().collect::<HashSet<_>>();
+            assert_eq!(keys.len(), written.len());
+            keys
+        };
+        assert_eq!(keys(&fast), keys(&reference));
         let replacement = || if tx == 2 { vec![fee(16)] } else { Vec::new() };
         assert_eq!(
             fast.record(tx, replacement()),

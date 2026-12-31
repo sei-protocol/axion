@@ -158,7 +158,8 @@ pub struct Node {
     /// Consensus's current view, so that a peer's proposal for it has its
     /// signatures checked before the lock is taken.
     view: watch::Sender<Option<View>>,
-    out: broadcast::Sender<ConsensusMsg>,
+    /// Shared, as every stream to every peer receives each message.
+    out: broadcast::Sender<Arc<ConsensusMsg>>,
     /// Writes the consensus record and CommitQCs and sends consensus
     /// messages, apart from `state` so that no disk sync holds it.
     persister: Persister,

@@ -784,11 +784,11 @@ impl Node {
         let s = giga::consensus(mux).await?;
         loop {
             for m in self.persister.last().iter().filter(|m| kind(m) == k) {
-                s.send_msg(m).await?;
+                s.send_msg(m.as_ref()).await?;
             }
             loop {
                 match out.recv().await {
-                    Ok(m) if kind(&m) == k => s.send_msg(&m).await?,
+                    Ok(m) if kind(&m) == k => s.send_msg(m.as_ref()).await?,
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),

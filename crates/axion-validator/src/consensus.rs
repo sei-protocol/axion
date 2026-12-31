@@ -542,9 +542,11 @@ impl Consensus {
         else {
             return Ok(Step::default());
         };
-        if view.epoch > self.epoch.index {
+        if self.epoch.index.checked_add(1) == Some(view.epoch) {
             // Refused rather than ignored, so the node retries it on entry.
-            return Err(verify::Error::new("proposal for a later epoch"));
+            // Catching up can skip an epoch and miss a proposal dropped here,
+            // which costs at most a view timeout.
+            return Err(verify::Error::new("proposal for the next epoch"));
         }
         if !self.near(view) {
             return Ok(Step::default());
@@ -1416,11 +1418,15 @@ mod tests {
     }
 
     #[test]
-    fn a_proposal_for_a_later_epoch_is_refused_for_retry() {
+    fn only_a_proposal_for_the_next_epoch_is_refused_for_retry() {
         let mut net = Net::new();
-        let mut p = net.propose(&HashMap::new(), &[]);
-        let msg = p.proposal.as_mut().unwrap().msg.as_mut().unwrap();
-        msg.header.as_mut().unwrap().epoch_index = Some(net.nodes[0].epoch.index + 1);
-        assert!(net.nodes[0].on_proposal(p).is_err());
+        let p = net.propose(&HashMap::new(), &[]);
+        let n = &mut net.nodes[0];
+        for (ahead, refused) in [(1, true), (2, false)] {
+            let mut p = p.clone();
+            let msg = p.proposal.as_mut().unwrap().msg.as_mut().unwrap();
+            msg.header.as_mut().unwrap().epoch_index = Some(n.epoch.index + ahead);
+            assert_eq!(n.on_proposal(p).is_err(), refused, "{ahead} epochs ahead");
+        }
     }
 }

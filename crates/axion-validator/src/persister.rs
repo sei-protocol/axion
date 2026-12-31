@@ -78,7 +78,7 @@ struct Shared {
     queue: Mutex<Queue>,
     queued: Condvar,
     /// The newest message of each kind sent.
-    last: Mutex<[Option<ConsensusMsg>; 5]>,
+    last: Mutex<[Option<Arc<ConsensusMsg>>; 5]>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
     #[cfg(test)]
@@ -127,7 +127,7 @@ impl Persister {
     pub fn start(
         persisted: Persisted,
         synced: u64,
-        out: broadcast::Sender<ConsensusMsg>,
+        out: broadcast::Sender<Arc<ConsensusMsg>>,
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
@@ -188,7 +188,7 @@ impl Persister {
     }
 
     /// The newest message of each kind sent.
-    pub fn last(&self) -> Vec<ConsensusMsg> {
+    pub fn last(&self) -> Vec<Arc<ConsensusMsg>> {
         lock(&self.shared.last).iter().flatten().cloned().collect()
     }
 
@@ -267,7 +267,7 @@ fn at(_: &Shared, _: Point) -> Result<()> {
 fn run(
     shared: &Shared,
     mut persisted: Persisted,
-    out: &broadcast::Sender<ConsensusMsg>,
+    out: &broadcast::Sender<Arc<ConsensusMsg>>,
     synced: &watch::Sender<u64>,
 ) {
     let mut send = VecDeque::new();
@@ -308,6 +308,7 @@ fn run(
             if let Some(f) = lock(&shared.on_send).as_mut() {
                 f(&m);
             }
+            let m = Arc::new(m);
             lock(&shared.last)[kind(&m)] = Some(m.clone());
             let _ = out.send(m);
         }

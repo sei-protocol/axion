@@ -11,7 +11,7 @@ use axion_p2p::rewards::{Evidence, MAX_LANE_BYTES, MAX_LANE_RECORDS, MAX_RECORD_
 use axion_p2p::verify::road_header;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Result;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::broadcast;
 
 /// The binding is the native genesis hash. A source road r can be credited
@@ -327,7 +327,7 @@ impl Queue {
 }
 
 struct Published {
-    out: broadcast::Receiver<ConsensusMsg>,
+    out: broadcast::Receiver<Arc<ConsensusMsg>>,
     // A durable vote can precede finality. Keep the latest views until
     // the canonical header is known, including votes outside the local QC.
     waiting: BTreeMap<(u64, u64), SignedCommitVote>,
@@ -381,7 +381,7 @@ pub(super) struct Rewards {
 }
 
 impl Rewards {
-    pub(super) fn new(config: RewardConfig, out: broadcast::Receiver<ConsensusMsg>) -> Self {
+    pub(super) fn new(config: RewardConfig, out: broadcast::Receiver<Arc<ConsensusMsg>>) -> Self {
         Self {
             config,
             published: Mutex::new(Published {
@@ -447,7 +447,7 @@ impl Rewards {
                 Err(TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             };
-            if let Some(Msg::CommitVote(vote)) = message.t {
+            if let Some(Msg::CommitVote(vote)) = &message.t {
                 let Some(msg) = vote.msg.as_ref() else {
                     continue;
                 };
@@ -459,7 +459,7 @@ impl Rewards {
                 else {
                     continue;
                 };
-                published.waiting.insert(id, vote);
+                published.waiting.insert(id, vote.clone());
             }
         }
         let next = node.index();

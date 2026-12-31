@@ -544,6 +544,8 @@ impl Consensus {
         };
         if self.epoch.index.checked_add(1) == Some(view.epoch) {
             // Refused rather than ignored, so the node retries it on entry.
+            // Catching up can skip an epoch and miss a proposal dropped here,
+            // which costs at most a view timeout.
             return Err(verify::Error::new("proposal for the next epoch"));
         }
         if !self.near(view) {

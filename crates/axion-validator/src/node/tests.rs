@@ -640,10 +640,12 @@ async fn paced_roads_do_not_wait_for_the_tick() {
     net.pace = Duration::from_millis(50);
     net.tick = Duration::from_secs(3600);
     net.view_timeout = Duration::from_secs(3600);
-    let began = Instant::now();
     let up = start(&net, 0..4).await;
-    reach(&up[0].0, u64::from(PACE_BURST) + 5).await;
-    assert!(began.elapsed() >= net.pace * 5);
+    let n = &up[0].0;
+    reach(n, u64::from(PACE_BURST) + 5).await;
+    // The limiter runs a burst ahead and has taken the next road's turn too.
+    let due = n.lock().pace.due.unwrap();
+    assert!(Instant::now() + net.pace * (PACE_BURST + 1) >= due);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

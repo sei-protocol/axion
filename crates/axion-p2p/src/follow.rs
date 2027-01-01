@@ -397,8 +397,13 @@ impl<E: Epochs> Follower<E> {
                                     let got = if others.is_empty() {
                                         get_block(&mux, index, offset as u64, participation).await?
                                     } else {
+                                        let call_timeout = if has_ready_other {
+                                            primary_timeout.min(ASK_OTHER * 4)
+                                        } else {
+                                            primary_timeout
+                                        };
                                         match tokio::time::timeout(
-                                            primary_timeout,
+                                            call_timeout,
                                             get_block(&mux, index, offset as u64, participation),
                                         )
                                         .await

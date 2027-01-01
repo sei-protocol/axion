@@ -1588,6 +1588,212 @@ include 556,000 in mode 1 and 56,000 each in modes 51 and 52.
 The latter two use the same three flow fixtures (`flow-holdout`,
 `flow-zipf`, `flow-tail`).
 
+## Reusing two-word hashes in the interpreter
+
+The token program reads and writes two balances per transfer. To locate
+each balance it hashes the same 64 bytes twice. In `6703f71` each
+BlockSTM revm worker keeps the two most recent distinct 64-byte inputs
+and their digests on its thread. Revisiting an input keeps it across
+the next replacement. The bound is independent of the number of
+contracts and calls.
+
+Only a match on **all 64 bytes** can reuse a digest. The same bytes
+at another address or in a different call give the same digest.
+Nothing about the storage value follows from this equality. Every
+load and write still goes through the journal and the usual state
+checks. The VM runs the same code, including every KECCAK256.
+
+The worker replaces just that instruction's function pointer.
+The interpreter charges the existing static cost. For two words the
+handler then pops the offset, charges for both words, checks the
+offset and expands memory before reading the current frame. Hits
+pay the full cost. For any other length or a short stack the worker
+calls revm's handler directly. Sequential execution still uses the
+original instruction table. The other interpreter is unchanged.
+
+### Measured reuse
+
+The [opcode counts](../axion-pipeline/bench/interpreter-hashes.csv)
+come from an untimed pass over 500-transaction roads. The six token
+fixtures had 623 opening calls and 119,377 verified private calls.
+Each private call reached the handler four times. The opening calls
+ran on the sequential path and are outside the counts. The hit rate
+can change with work placement.
+
+| Fixture | Two-word hashes | Reused | Hit rate | Computed |
+| --- | ---: | ---: | ---: | ---: |
+| ERC-20 | 477,508 | 317,483 | 66.49% | 160,025 |
+| blend-erc20 | 79,572 | 46,829 | 58.85% | 32,743 |
+| multi-held | 79,460 | 44,762 | 56.33% | 34,698 |
+| multi-2 | 79,580 | 49,702 | 62.46% | 29,878 |
+| multi-8 | 79,600 | 58,152 | 73.06% | 21,448 |
+| multi-16 | 79,680 | 59,138 | 74.22% | 20,542 |
+| skew-8 | 79,616 | 58,900 | 73.98% | 20,716 |
+| transfer | 0 | 0 | n/a | 0 |
+| transfer-hub | 0 | 0 | n/a | 0 |
+| clob | 159,360 | 0 | 0.00% | 159,360 |
+| flow-zipf | 289,107 | 57,944 | 20.04% | 231,163 |
+
+### Paired execution times
+
+The [road observations](../axion-pipeline/bench/interpreter-roads.csv)
+compare `2132367` with the two-entry cache in two launches. Each
+launch includes 40 roads per fixture and three measurements in each
+build order. For each road within a launch, take the geometric mean
+of the two order-specific median time ratios. The balanced result is
+the median across those road and launch pairs. Pooled throughput
+divides total reference time by total candidate time. A win means a
+balanced ratio above one.
+
+| Fixture | Engine balanced | Engine pooled | Engine wins | Whole road balanced | Whole road pooled | Road wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ERC-20 | +10.88% | +11.51% | 434/480 | +1.73% | +1.59% | 316/480 |
+| Controls | +4.02% | +5.60% | 233/320 | +1.65% | +1.83% | 212/320 |
+| blend-erc20 | +8.49% | +6.43% | 69/80 | +1.16% | +0.76% | 44/80 |
+| multi-held | +9.25% | +15.80% | 66/80 | +1.31% | +1.37% | 51/80 |
+| multi-2 | +10.58% | +8.64% | 72/80 | +1.30% | −2.07% | 53/80 |
+| multi-8 | +12.61% | +14.18% | 75/80 | +2.74% | +4.18% | 59/80 |
+| multi-16 | +13.33% | +10.35% | 79/80 | +3.46% | +0.27% | 55/80 |
+| skew-8 | +11.69% | +13.87% | 73/80 | +1.84% | +5.49% | 54/80 |
+| transfer | +2.16% | +5.84% | 51/80 | +0.49% | +2.06% | 46/80 |
+| transfer-hub | +2.73% | −6.03% | 47/80 | +1.54% | −1.36% | 51/80 |
+| clob | +3.40% | +4.17% | 66/80 | +2.06% | +2.08% | 58/80 |
+| flow-zipf | +6.73% | +7.70% | 69/80 | +2.85% | +3.07% | 57/80 |
+
+The separate ERC-20 engine medians were +10.23% and +11.80%.
+Omitting any one token fixture gives a combined median between
++10.56% and +11.52%. Whole-road medians were +1.73% and +1.68%.
+All runs on these six fixtures had zero discarded calls, retries,
+reruns and fallbacks. The two native transfer controls do no work
+in this handler, yet their timings moved too. They illustrate the
+limits of assigning every difference between builds to this change.
+
+Two additional trials in the same CSV use the first cache build as
+their reference, with six fixtures each. Combining PUSH2 with a
+following JUMP or JUMPI and consuming the destination marker when
+present gave +0.91% in the engine and −0.09% on the road. Indexing
+32 entries by the low bytes of the two words gave −1.34% and −0.37%.
+We kept the two-entry cache and the ordinary jump instructions.
+
+### Isolating the instruction replacement
+
+A [single executable](../axion-pipeline/bench/interpreter-same-build.csv)
+ran each fixture with the original and the replacement instruction.
+Both processes used the same compiler output. They alternated on each
+road as above. Each observation measures four consecutive engine calls
+on identical decoded transactions and state, including dropping their
+outputs. These are warm repeats. The subsequent ordinary execution
+provides the outcome for the road and is outside this timer.
+
+| Fixture | Throughput balanced | Throughput pooled | Faster | CPU saved balanced | CPU saved pooled | Lower CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ERC-20 | +9.16% | +9.52% | 209/240 | +12.41% | +12.62% | 237/240 |
+| Controls | +0.96% | +1.36% | 87/160 | +1.18% | +3.09% | 98/160 |
+| blend-erc20 | +8.21% | +8.14% | 36/40 | +11.96% | +11.23% | 40/40 |
+| multi-held | +6.16% | +9.74% | 35/40 | +9.48% | +10.89% | 39/40 |
+| multi-2 | +7.91% | −1.87% | 28/40 | +10.99% | +8.19% | 38/40 |
+| multi-8 | +10.47% | +14.08% | 34/40 | +14.16% | +15.90% | 40/40 |
+| multi-16 | +10.31% | +13.16% | 38/40 | +13.97% | +15.73% | 40/40 |
+| skew-8 | +11.40% | +15.68% | 38/40 | +13.70% | +14.06% | 40/40 |
+| transfer | +1.92% | +4.37% | 24/40 | +1.48% | +3.63% | 29/40 |
+| transfer-hub | +1.06% | +5.92% | 24/40 | +1.30% | +2.66% | 24/40 |
+| clob | −1.41% | −3.33% | 17/40 | −0.12% | −1.33% | 19/40 |
+| flow-zipf | +0.89% | +3.31% | 22/40 | +2.77% | +4.93% | 26/40 |
+
+The two-entry handler used less process CPU on 237 of the 240
+token roads. The pooled result for `multi-2` was slower despite
+the CPU saving. The two native transfer rows do not call the
+handler. Their spread gives a sense of the remaining noise.
+
+The order book had no hits. To measure the cost of a miss we
+repeated just that fixture in [two additional launches](../axion-pipeline/bench/interpreter-order-book.csv).
+Over all three launches the balanced median throughput change was
++0.02% with 61 wins in 120 comparisons. Pooled throughput fell
+2.55%. Median process CPU fell 0.28% but total CPU rose 0.50%.
+There is a possible cost on workloads without reuse. The median
+alone gives little reason to introduce another runtime policy.
+
+To reproduce this diagnostic, use a temporary build of the candidate.
+Guard only the replacement in `Block::evm_with_slots` with a
+process-wide `OnceLock<bool>` set from the presence of `HASH_CACHE`.
+In the frontier engine-1 arm, before reading any counters, call
+`self.stm.execute(env, txs, state, natives)` four times and drop each
+black-boxed output. Use `Instant` and Linux `CLOCK_PROCESS_CPUTIME_ID`
+around the four calls. Run two copies of that executable with the
+variable unset and set, respectively. Follow the same paired launch
+and reversal procedure. The diagnostic switch and timing loop are
+absent from the normal worker.
+
+### Concurrent follower
+
+The [384 signed replays](../axion-pipeline/bench/interpreter-follower.csv)
+use the ordinary engine and full sender cache, with nine execution,
+eight recovery and eight sealing workers. Each comparison sums two
+processes per build for a single fixture, pass and direction. The
+table reports medians of the paired changes, except that pooled
+throughput sums times before dividing. CPU saved is one minus
+candidate CPU time divided by reference CPU time.
+
+| Launch | Engine throughput | Execution CPU saved | Process CPU saved | Follower | Follower pooled | Follower wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | +13.72% | +9.53% | +5.63% | +6.20% | +6.07% | 33/48 |
+| 2 | +6.95% | +8.05% | +4.31% | +0.44% | +1.63% | 26/48 |
+| Combined | +11.39% | +8.60% | +4.70% | +2.96% | +3.90% | 59/96 |
+
+Execution CPU fell in 81 of 96 comparisons and includes work on that
+pool outside the engine. Mean engine time per 20,000 transfers fell
+from 57.65 to 52.55 ms. Planning outside the engine averaged 54.55
+and 54.52 ms respectively. The share of engine time overlapping the
+parent seal was 17.2% in both builds.
+
+Mean wall time fell from 129.39 to 124.54 ms, giving 154,571 and
+160,598 transfers per second in this cached replay. The gain varied
+between launches. On `multi-8` follower throughput fell 0.60% at
+the median and 3.08% pooled. On `skew-8` it rose 2.68% at the
+median and fell 0.84% pooled. The CPU saving is more consistent
+than the change in follower throughput. These are local replay
+measurements and exclude networking and consensus.
+
+### Reproducing the interpreter comparison
+
+Use the [paired road setup](#reproducing-the-private-vm-measurements)
+with release frontier builds of `2132367` and `6703f71`. The first
+launch used the same two-entry policy with an explicit reborrow on
+the non-64-byte fallback. The repeat used the final handler. Run
+three passes in each direction and restore the original build labels
+after swapping executables. To count the work separately, take one
+pass. Record differences across `BlockStm::execute` for entries into
+the new handler, successful two-word memory reads, and full-key hits.
+Leave counters out of timed builds.
+
+For the concurrent run, set `BASE` and `TEST` to the corresponding
+release pipeline test binaries. Use the same signed fixtures as in
+the [opening comparison](#reproducing-the-shorter-openings-comparison).
+
+```sh
+bench=crates/axion-pipeline/bench
+out=$(mktemp -d)
+export AXION_FOLLOW_OVERLAP_TIME=1 AXION_FOLLOW_SEAL_TIME=1 AXION_FOLLOW_POOL_TIME=1
+export AXION_FOLLOW_BENCH=$(printf "$LOADS/%s," blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8)
+export AXION_FOLLOW_BENCH=${AXION_FOLLOW_BENCH%,}
+for run in 1 2; do
+  python3 -B "$bench/pool_controls.py" "$BASE" "$out/run-$run" --candidate-binary "$TEST"
+done
+```
+
+The opcode tests compare complete stack, gas tracker, memory and
+status with a stock interpreter step. They cover every byte of the
+key, eviction, unaligned reads, other lengths, short stacks, gas
+thresholds and offsets that fail conversion or memory expansion.
+
+Separate [differential checks](#differential-checks) with
+`CHECK_OUTPUT=1` covered 1,336 paired roads of 500 signed inputs.
+There were 556,000 inputs in the default engine and 56,000 each
+in modes 51 and 52. Both versions matched sequential transaction
+outcomes and agreed on counts, gas and the application, legacy,
+state, BUD and receipt hashes. All 384 follower replays matched
+the same sequential references for the six fixtures.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)

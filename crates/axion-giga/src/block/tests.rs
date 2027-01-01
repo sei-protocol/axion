@@ -2120,6 +2120,54 @@ fn signed_participation_pays_once_after_replay_and_pipelining() {
     }
 }
 
+#[test]
+fn budlets_hash_matches_bud_hash_across_the_parallel_cutoff() {
+    let stored = |height: u64, data: &[u8]| {
+        let value = [[0].as_slice(), &height.to_be_bytes(), data].concat();
+        (axion_state_layout::flat::Database::Storage, value)
+    };
+    for count in [PARALLEL_LEAVES - 1, PARALLEL_LEAVES, PARALLEL_LEAVES + 1] {
+        // Each row's key, whether it existed before, and whether it still does.
+        let rows: Vec<_> = (0..count as u32)
+            .map(|i| (i.to_be_bytes(), i % 3 != 0, i % 3 != 2))
+            .collect();
+        let changes: Vec<RowChange> = rows
+            .iter()
+            .map(|(key, old, new)| {
+                let height = u64::from(u32::from_be_bytes(*key));
+                (
+                    key.to_vec(),
+                    old.then(|| stored(height, key)),
+                    new.then(|| stored(u64::MAX, b"new")),
+                )
+            })
+            .collect();
+        let previous: Vec<_> = rows
+            .iter()
+            .map(|(key, ..)| [[0].as_slice(), key].concat())
+            .collect();
+        let budlets: Vec<_> = rows
+            .iter()
+            .zip(&previous)
+            .map(|((key, old, new), previous)| Budlet {
+                key,
+                value: if *new { b"\0new" } else { b"" },
+                previous: if *old { previous } else { b"" },
+                not_modified_since: if *old {
+                    u32::from_be_bytes(*key).into()
+                } else {
+                    0
+                },
+            })
+            .collect();
+        assert_eq!(
+            budlets_hash(&changes).unwrap(),
+            axion_bud::bud_hash(&budlets).unwrap(),
+            "{count} rows"
+        );
+    }
+}
+
 #[cfg(feature = "bud-proofs")]
 #[test]
 fn seal_with_bud_matches_seal_and_builds_verifiable_proofs() {

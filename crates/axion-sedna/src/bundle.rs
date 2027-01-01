@@ -615,6 +615,7 @@ pub(crate) type CandidateRows = smallvec::SmallVec<[(u32, bytes::Bytes); 1]>;
 pub(crate) struct ParseScratch {
     rows: RowPool,
     proofs: Option<round::ProofCache>,
+    last_id: Option<([u8; 32], PreHeader, [u8; 32])>,
 }
 
 impl ParseScratch {
@@ -622,7 +623,19 @@ impl ParseScratch {
         Self {
             rows: RowPool::new(bulk),
             proofs: bulk.then(round::ProofCache::default),
+            last_id: None,
         }
+    }
+
+    fn check_id(&mut self, wire: &WireBundle<'_>) -> Result<(), BundleError> {
+        // Clustered lanes often share the same ID. Reuse only its exact
+        // preimage and claimed value, independently of signature checks.
+        let inputs = (wire.tx_id, wire.header.pre, wire.header.commitment);
+        if self.last_id.as_ref() != Some(&inputs) {
+            wire.header.check_id(&wire.tx_id)?;
+            self.last_id = Some(inputs);
+        }
+        Ok(())
     }
 }
 
@@ -734,6 +747,9 @@ impl RoadHeaders {
         wire.header
             .pre
             .check_location(wire.lane, Some(lane), height)?;
+        // Reject unbound IDs on this worker before hashing rows or
+        // letting a direct bundle's claimed ID select a shared stripe.
+        scratch.check_id(&wire)?;
         // The entire suffix after the count is exactly the signed sequence
         // of big-endian indices and row bytes. Fold every lane independently.
         let mut hash = bundle_hasher(&wire.tx_id, wire.lane);
@@ -760,7 +776,7 @@ impl RoadHeaders {
             .index
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(i, input)?;
+            .insert(i, input);
         Ok(Candidate {
             shard,
             slot,
@@ -792,9 +808,9 @@ impl RoadHeaders {
 }
 
 impl Index {
-    fn insert(&mut self, i: usize, input: HeaderInputs) -> Result<usize, BundleError> {
+    fn insert(&mut self, i: usize, input: HeaderInputs) -> usize {
         // Hash only the message on the common path. A changed header,
-        // signature or proof must never inherit an ID or signature check.
+        // signature or proof must never inherit a signature check.
         let first = self.first.get(&input.message).copied();
         let existing = first.and_then(|slot| {
             if self.headers[slot].input == input {
@@ -806,7 +822,6 @@ impl Index {
         let slot = if let Some(slot) = existing {
             slot
         } else {
-            input.header.check_id(&input.tx_id)?;
             let slot = self.headers.len();
             if first.is_some() {
                 self.variants.insert(input.clone(), slot);
@@ -824,7 +839,7 @@ impl Index {
         } else {
             self.individual.push(i);
         }
-        Ok(slot)
+        slot
     }
 }
 
@@ -1360,6 +1375,37 @@ mod tests {
                     changed[byte] ^= 1;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn adjacent_lanes_reuse_only_an_exact_validated_id() {
+        let sk = SigningKey::from_bytes(&[11; 32]);
+        let params = SendParams {
+            lanes: &[[1; 32], [2; 32], [3; 32]],
+            ..single_symbol()
+        };
+        for builder in [build_bundles_from, build_round_bundles_from] {
+            let (_, bundles) = builder(&sk, &params, &[2; 16], 1).unwrap();
+            let headers = RoadHeaders::new(3);
+            let mut scratch = ParseScratch::new(true);
+            let mut prepare =
+                |i, b: &Bundle| headers.prepare(i, &b.encode(), b.lane, 1, &mut scratch);
+            let first = prepare(0, &bundles[0]).unwrap();
+            let mut bad = [bundles[1].clone(), bundles[1].clone(), bundles[1].clone()];
+            bad[0].tx_id[31] ^= 1;
+            bad[1].header.pre.nonce += 1;
+            bad[2].header.commitment[0] ^= 1;
+            for b in bad {
+                // A failed check must not prime the next lookup.
+                for _ in 0..2 {
+                    assert!(matches!(prepare(1, &b), Err(BundleError::TxIdMismatch)));
+                }
+            }
+            let second = prepare(2, &bundles[2]).unwrap();
+            let checks = headers.finish();
+            assert_eq!(checks.header(&first).tx_id, checks.header(&second).tx_id);
+            assert_eq!(checks.headers().map(|s| s.len()).sum::<usize>(), 1);
         }
     }
 

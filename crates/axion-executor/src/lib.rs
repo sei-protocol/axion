@@ -628,10 +628,11 @@ fn plan_cut_with<W: Send, T: Send>(
     {
         cut.prepared = prepared.candidates;
     }
+    let rows = state.account_rows(cut.txs.len());
     let (mut plan, staged) = plan_input(
         engine,
         natives,
-        state,
+        rows.view(),
         absent,
         context,
         Input::Cut(&mut cut),

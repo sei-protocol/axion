@@ -179,6 +179,51 @@ impl PreparedRows {
 pub struct View<'a> {
     state: &'a FlatState,
     pending: Option<&'a Pending>,
+    accounts: Option<&'a dyn AccountLookup>,
+}
+
+/// A bounded cache of physical account and code rows from one parent.
+/// A collision costs another read. Only an exact key can supply a prior.
+pub struct AccountRows<'a> {
+    parent: View<'a>,
+    hasher: map::DefaultHashBuilder,
+    slots: Vec<OnceLock<([u8; 25], Prior<'a>)>>,
+}
+
+impl AccountRows<'_> {
+    /// Share successful reads below all logical overlays and synthetic accounts.
+    pub fn view(&self) -> View<'_> {
+        View {
+            state: self.parent.state,
+            pending: self.parent.pending,
+            accounts: Some(self),
+        }
+    }
+}
+
+trait AccountLookup: Sync {
+    fn lookup(&self, key: &[u8; 25]) -> Result<Prior<'_>, StateReadError>;
+}
+
+impl AccountLookup for AccountRows<'_> {
+    fn lookup(&self, key: &[u8; 25]) -> Result<Prior<'_>, StateReadError> {
+        let start = self.hasher.hash_one(key) as usize;
+        for i in 0..2 {
+            let slot = &self.slots[start.wrapping_add(i) & (self.slots.len() - 1)];
+            if let Some((stored, prior)) = slot.get() {
+                if stored == key {
+                    return Ok(prior.clone());
+                }
+                continue;
+            }
+            // Never hold a lock across the backing read or retain an error.
+            // A concurrent first reader can win this slot for another key.
+            let prior = self.parent.prior(key)?;
+            let _ = slot.set((*key, prior.clone()));
+            return Ok(prior);
+        }
+        self.parent.prior(key)
+    }
 }
 
 pub(super) fn slot_value(row: Option<&Row>) -> [u8; 32] {
@@ -188,6 +233,7 @@ pub(super) fn slot_value(row: Option<&Row>) -> [u8; 32] {
 
 /// Borrow resident keys and rows until the diff actually emits a change.
 /// Rows returned by a backing can be moved straight into the plan.
+#[derive(Clone)]
 pub enum Prior<'a> {
     /// The key must match the requested bytes. A missing value masks older rows.
     Held((&'a SharedKey, Option<&'a SharedRow>)),
@@ -216,11 +262,33 @@ impl Prior<'_> {
 }
 
 impl<'a> View<'a> {
+    /// Reserve room for the two physical rows of each sender at half
+    /// occupancy. Limit the allocation even for very large cuts.
+    pub fn account_rows(&self, count: usize) -> AccountRows<'a> {
+        let capacity = count.clamp(1, 4096).next_power_of_two() * 4;
+        let mut slots = Vec::with_capacity(capacity);
+        slots.resize_with(capacity, OnceLock::new);
+        AccountRows {
+            parent: *self,
+            hasher: Default::default(),
+            slots,
+        }
+    }
+
     /// The row at physical key `key`.
     pub fn row(&self, key: &[u8]) -> Result<Option<Cow<'a, Row>>, StateReadError> {
         match self.pending.and_then(|pending| pending.get(key)) {
             Some((_, row)) => Ok(row.map(|row| Cow::Borrowed(row.as_ref()))),
             None => self.state.row(key),
+        }
+    }
+
+    /// Only typed account and code accesses use the table. Storage and
+    /// unrelated rows keep their usual read path.
+    pub(super) fn account_prior(&self, key: &[u8; 25]) -> Result<Prior<'a>, StateReadError> {
+        match self.accounts {
+            Some(accounts) => accounts.lookup(key),
+            None => self.prior(key),
         }
     }
 
@@ -256,7 +324,7 @@ impl<'a> View<'a> {
 
     pub fn code(&self, addr: &[u8; 20]) -> Result<Vec<u8>, StateReadError> {
         Ok(self
-            .prior(&flat::code_row_key(addr))?
+            .account_prior(&flat::code_row_key(addr))?
             .row()
             .and_then(|row| row.1.get(9..).map(ToOwned::to_owned))
             .unwrap_or_default())
@@ -460,7 +528,7 @@ impl<'a> View<'a> {
         addr: &[u8; 20],
     ) -> Result<Option<flat::AccountRow>, StateReadError> {
         Ok(self
-            .prior(&flat::account_row_key(addr))?
+            .account_prior(&flat::account_row_key(addr))?
             .row()
             .and_then(|row| flat::AccountRow::parse(&row.1)))
     }
@@ -664,6 +732,7 @@ impl FlatState {
         View {
             state: self,
             pending: None,
+            accounts: None,
         }
     }
 
@@ -674,6 +743,7 @@ impl FlatState {
         Ok(View {
             state: self,
             pending: Some(pending),
+            accounts: None,
         })
     }
 
@@ -780,6 +850,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn account_table_falls_back_when_both_slots_hold_other_keys() {
+        let address = [7; 20];
+        let key = flat::account_row_key(&address);
+        let mut state = FlatState::new();
+        let write = flat::Write {
+            key: axion_state_layout::nonce_key(&address).to_vec(),
+            value: Some(19u64.to_be_bytes().to_vec()),
+        };
+        state.apply(1, &[write]).unwrap();
+        let rows = state.view().account_rows(1);
+        let start = rows.hasher.hash_one(key) as usize;
+        for i in 0..2 {
+            let at = start.wrapping_add(i) & (rows.slots.len() - 1);
+            let other = flat::account_row_key(&[i as u8; 20]);
+            assert!(rows.slots[at].set((other, Prior::Base(None))).is_ok());
+        }
+        assert_eq!(rows.view().nonce(&address).unwrap(), 19);
     }
 
     #[test]

@@ -302,6 +302,102 @@ fn check_diff_staged(
 }
 
 #[test]
+fn sender_rows_reuse_successful_reads_from_ordering_through_staging() {
+    use crate::Row;
+    use axion_engine::StateReadError;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    const SENDER: [u8; 20] = [7; 20];
+    #[derive(Default)]
+    struct Counting {
+        rows: flat::Entries,
+        accounts: AtomicUsize,
+        codes: AtomicUsize,
+    }
+    impl Rows for Counting {
+        fn get(&self, key: &[u8]) -> Result<Option<Row>, StateReadError> {
+            if key == flat::account_row_key(&SENDER) {
+                self.accounts.fetch_add(1, Relaxed);
+            } else {
+                assert_eq!(key, flat::code_row_key(&SENDER));
+                if self.codes.fetch_add(1, Relaxed) == 0 {
+                    return Err(StateReadError::new("temporary code read failure"));
+                }
+            }
+            Ok(self.rows.get(key).cloned())
+        }
+
+        fn prefixed(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+            unreachable!()
+        }
+    }
+
+    let mut state = FlatState::new();
+    let nonce = flat::Write {
+        key: nonce_key(&SENDER).to_vec(),
+        value: Some(7u64.to_be_bytes().to_vec()),
+    };
+    state.apply(1, &[nonce]).unwrap();
+    let backing = Arc::new(Counting {
+        rows: state.entries(),
+        ..Default::default()
+    });
+    state.rebase(backing.clone());
+    let senders = state.view().account_rows(2);
+    let view = senders.view();
+    assert_eq!(backing.accounts.load(Relaxed), 0);
+    assert_eq!(view.nonce(&SENDER).unwrap(), 7);
+    assert_eq!(backing.codes.load(Relaxed), 0);
+    let address = Address::from(SENDER);
+    assert!(view.account_without_code(address).is_err());
+    let mut info = view.account_without_code(address).unwrap().unwrap();
+    assert_eq!(info.nonce, 7);
+    info.nonce += 1;
+    let change = AccountChange {
+        info: Some(info),
+        ..Default::default()
+    };
+    let changes = [(address, change)].into();
+    let expected = diff_writes(view, &|_| None, &changes).unwrap();
+    let (writes, staged) = crate::diff_staged(view, &|_| None, &changes, 2).unwrap();
+    let compact = crate::diff_compact(view, &|_| None, &changes, 2).unwrap();
+    assert_eq!(expected, writes);
+    assert_eq!(compact.pending().changes(), staged.changes());
+    assert_eq!(backing.accounts.load(Relaxed), 1);
+    assert_eq!(backing.codes.load(Relaxed), 2);
+    assert_eq!(state.after(&staged).unwrap().nonce(&SENDER).unwrap(), 8);
+}
+
+#[test]
+fn sender_rows_respect_pending_deletions_and_preserve_their_keys() {
+    let addr = [9; 20];
+    let nonce = |n: u64| flat::Write {
+        key: nonce_key(&addr).to_vec(),
+        value: (n != 0).then(|| n.to_be_bytes().to_vec()),
+    };
+    let mut state = FlatState::new();
+    state.apply(1, &[nonce(7)]).unwrap();
+    let parent = state.view().stage(2, &[("evm", &[nonce(0)])]).unwrap();
+    let senders = state.after(&parent).unwrap().account_rows(1);
+    let view = senders.view();
+    assert_eq!(view.nonce(&addr).unwrap(), 0);
+    assert!(view.account(addr.into()).unwrap().is_none());
+    let change = AccountChange {
+        info: Some(AccountInfo {
+            nonce: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let changes = [(Address::from(addr), change)].into();
+    let child = crate::diff_compact(view, &|_| None, &changes, 3).unwrap();
+    let (key, old, _) = &child.pending().shared_changes()[0];
+    assert!(old.is_none());
+    assert_eq!(key.as_ptr(), parent.shared_changes()[0].0.as_ptr());
+    assert_eq!(state.view().nonce(&addr).unwrap(), 7);
+}
+
+#[test]
 fn compact_writes_distinguish_implicit_balance_deletes_from_unchanged_balances() {
     let state = FlatState::new();
     let absent = |_| Some(AccountInfo::from_balance(U256::from(9)));

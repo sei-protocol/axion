@@ -195,7 +195,7 @@ impl Batch {
     ) -> Result<(), FlatStateError> {
         let addr = address.into_array();
         let key = flat::account_row_key(&addr);
-        let stored = original.prior(&key)?;
+        let stored = original.account_prior(&key)?;
         let parsed = stored.row().and_then(|row| flat::AccountRow::parse(&row.1));
         // A synthetic balance is visible to the engine, but must never leak
         // into the physical row when only a nonce or code change was emitted.
@@ -206,7 +206,7 @@ impl Batch {
         let mut row = parsed.unwrap_or_default();
         let old_nonce = u64::from_be_bytes(row.nonce);
         let code_key_raw = flat::code_row_key(&addr);
-        let code_row = original.prior(&code_key_raw)?;
+        let code_row = original.account_prior(&code_key_raw)?;
         let old_code = code_row
             .row()
             .and_then(|row| row.1.get(9..))

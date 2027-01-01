@@ -151,12 +151,18 @@ impl Lane {
             );
         }
         self.accounts.reserve(queue.len());
+        let mut single_log = false;
         for (i, outcome) in queue {
             let from = Address::from(block.txs[i].sender);
             if from == target || from == block.env.coinbase {
                 return Ok(false);
             }
             self.attempted += 1;
+            // revm moves the log buffer into each outcome. If the preceding
+            // call emitted one log, start with room for one instead of four.
+            if single_log {
+                evm.ctx.journaled_state.inner.logs.reserve_exact(1);
+            }
             // Forward directly into this lane. Nothing here is shared or
             // published if a later write, read or boundary check rejects it.
             let result = block.execute_into(&mut evm, i, |slots, key, entry| {
@@ -186,15 +192,16 @@ impl Lane {
                 Err(Stop::Fatal(error)) => return Err(error),
                 Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(false),
             };
-            if !matches!(run.outcome, Outcome::Executed(_))
-                || !run.reads.iter().all(|read| match read {
-                    Read::Account { address, .. } => *address == from || *address == target,
-                    Read::Slot { address, .. } => *address == target,
-                    // The prefix is fixed. No suffix write can touch the registry.
-                    Read::RegistryUnwritten => true,
-                    Read::UnwrittenSlot { .. } => false,
-                })
-            {
+            let Outcome::Executed(result) = &run.outcome else {
+                return Ok(false);
+            };
+            if !run.reads.iter().all(|read| match read {
+                Read::Account { address, .. } => *address == from || *address == target,
+                Read::Slot { address, .. } => *address == target,
+                // The prefix is fixed. No suffix write can touch the registry.
+                Read::RegistryUnwritten => true,
+                Read::UnwrittenSlot { .. } => false,
+            }) {
                 return Ok(false);
             }
             let db = evm.ctx.journaled_state.db_mut();
@@ -202,6 +209,7 @@ impl Lane {
                 // execute clears this buffer before its next use.
                 db.reads = run.reads;
             }
+            single_log = result.logs().len() == 1;
             *outcome = run.outcome;
         }
         self.cells = std::mem::take(&mut evm.ctx.journaled_state.db_mut().slots.cells);

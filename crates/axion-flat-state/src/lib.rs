@@ -32,7 +32,7 @@ mod writes;
 
 pub use compact::{EvmWrites, StagedEvm};
 pub use shared::{SharedKey, SharedRow};
-pub use view::{Absent, Pending, Prior, RowChange, SharedChange, View, WithAbsent};
+pub use view::{Absent, AccountRows, Pending, Prior, RowChange, SharedChange, View, WithAbsent};
 pub use writes::{diff_compact, diff_staged, diff_writes};
 
 #[cfg(test)]

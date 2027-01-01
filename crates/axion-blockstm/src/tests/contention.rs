@@ -115,6 +115,43 @@ fn check_credit_trial(
 }
 
 #[test]
+fn private_log_buffers_handle_changing_counts_and_reverts() {
+    // Emit zero, one or two logs and set storage[caller]. A second
+    // argument of three emits two logs and reverts before the write.
+    let code = hex!("6024358015601e575f5fa080600114601e575f5fa0600214601e575f5ffd5b6001335500");
+    let counts = [0, 1, 1, 0, 1, 2, 1, 3];
+    let (stm, env, txs, state) = contract_calls(&code, |i| {
+        let mut input = [0; 68];
+        input[35] = i as u8;
+        input[67] = counts[i % counts.len()];
+        Bytes::copy_from_slice(&input)
+    });
+    let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+    let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+    else {
+        panic!("missing private trial");
+    };
+    let actual = stm
+        .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual,
+        Sequential.execute(&env, &txs, &state, &NoNatives).unwrap()
+    );
+    for (outcome, count) in actual.outcomes.iter().zip(counts.into_iter().cycle()) {
+        let Outcome::Executed(result) = outcome else {
+            panic!("unexpected refusal");
+        };
+        assert_eq!(result.is_success(), count != 3);
+        assert_eq!(
+            result.logs().len(),
+            if count == 3 { 0 } else { count as usize }
+        );
+    }
+}
+
+#[test]
 fn shared_credit_checks_variable_amounts_logs_refunds_and_remaining_gas() {
     let (stm, mut env, txs, state) = credits(&[], |i| (i % 5 + 1) as u8, U256::ZERO);
     check_credit_trial(&stm, &env, &txs, &state, true);

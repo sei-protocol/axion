@@ -101,7 +101,7 @@ for plain in 1 0; do
 done
 ```
 
-Set `SEDNA_PIPELINED=1` to let the decoder work one cut ahead while the previous cut executes. Both stages share the global Rayon pool. Reads for gas accounting wait for the applied parent. This uses the replay decoder, so on retry-first cuts it can also wait before authenticating the bundles. Live validators authenticate before that wait and can use separate thread pools.
+Set `SEDNA_PIPELINED=1` to let the decoder work one cut ahead while the previous cut executes. By default both stages share the global Rayon pool. Reads for gas accounting wait for the applied parent. This uses the replay decoder, so on retry-first cuts it can also wait before authenticating the bundles. Live validators authenticate before that wait and can use separate thread pools.
 
 In this mode `interval` measures the time between completed commits. The first interval includes pipeline startup. The summary counts intervals above 150 ms, and `tps` divides all successful receipts by elapsed time from startup through the last commit. This includes any receipt checks and admission cache inserts on the critical path. Use the sequential mode to compare individual stage costs.
 
@@ -112,6 +112,22 @@ To disable coding groups, replace those settings with `SEDNA_GROUP=1 SEDNA_GROUP
 For 16,000 TPS offered use `SEDNA_GROUPS=2400 SEDNA_EXPIRIES=12` with `SEDNA_GROUP=1`. Allow for the closed IDs from earlier cuts that still count against each expiry. With round proofs and all lanes delivering, a 3,383-byte singleton in the default 9-of-21 plan has 21 bundles of 792 bytes each and costs 32,805 V9 reconstruction units. A 150,000,000-unit cut can schedule at most 4,572 of these solves, up from 3,474 under V8.
 
 To stress execution at 30,080 TPS offered, use `SEDNA_GROUP=1 SEDNA_GROUPS=4512 SEDNA_EXPIRIES=32` and 150 ms cuts. With no backlog, a busy expiry holds at most 4,512 IDs and 141 × 21 incoming rows, within the 8,192-row cap. The replay splits lane metadata at the per-block transaction and byte limits and prints the first cut's wire size, block count and gas. It bypasses proposal selection, lane production and certification.
+
+For a matched Sedna comparison, set `SEDNA_LOOKAHEAD=0` or `1` with `SEDNA_PIPELINED=1`. Both settings authenticate before waiting for the applied parent. With `0`, the decoder prepares and ingests each cut in sequence. With `1`, it can prepare the next cut while the current cut waits or ingests. The decoder can prepare at most one future cut. Gas accounting, reconstruction priority and checkpoint updates remain in cut order. The live pipeline uses one of its four fetch slots for this handoff when Sedna is configured. Leaving the variable unset preserves the original replay path.
+
+```sh
+for ahead in 0 1; do
+  RAYON_NUM_THREADS=9 SEDNA_PLAIN=0 SEDNA_GROUP=1 SEDNA_GROUPS=4512 SEDNA_EXPIRIES=32 \
+    AXION_RECOVER_THREADS=8 SEDNA_EXEC_CUTS=40 SEDNA_ADMISSION_LEAD=2 \
+    SEDNA_PIPELINED=1 SEDNA_LOOKAHEAD=$ahead SEDNA_LOOKAHEAD_WINDOW=5 \
+    cargo test --release --locked -p axion-pipeline --features pq,sedna \
+    --test sedna_road forty_lane_execution -- --ignored --nocapture
+done
+```
+
+With explicit lookahead, setting `AXION_RECOVER_THREADS` uses a separate validator recovery pool and sets both pools to bulk priority. The example runs nine execution workers and eight recovery workers on the same host. Leave that setting unset to compare on a shared pool.
+
+The five-cut windows above repeat the sequence 0, 1, 1, 0 in the first process and 1, 0, 0, 1 in the second. Each mode sees every cut height across the two processes. The per-mode summaries include the first interval of every window. Pool transaction counts and elapsed seconds across processes before dividing. Omit `SEDNA_LOOKAHEAD_WINDOW` to run a single mode throughout each process.
 
 With round proofs the rotating assignment places 94,752 bundles in 80 blocks across 40 lanes. The bundles total 75,043,584 bytes (71.6 MiB). For a live run use a PQ Sedna chain with at least two blocks per lane range, `epoch.max_gas` of at least 1,684,501,056 and `block_gas_limit` of at least 721,920,000. These are lower bounds for this traffic alone. Delivering every bundle at this rate requires about 500 MB/s per validator before framing, consensus traffic or retransmissions. Actual lane imbalance or missed cuts can increase the requirement.
 

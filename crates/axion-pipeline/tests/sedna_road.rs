@@ -1151,6 +1151,80 @@ fn sedna_rejects_wrong_or_missing_lane_metadata_without_shifting_plain_txs() {
 }
 
 #[test]
+fn preparing_the_next_cut_keeps_mixed_gas_and_checkpoint_order() {
+    use axion_pipeline::decoding::prepare_sedna;
+
+    let network = active_network(21_000);
+    let bundles = fixture(&network, 21_000);
+    let other = SecpSigningKey::from_slice(&[2; 32]).unwrap();
+    let plain = sign_eip1559(&other, network.evm.chain_id, 0, 1_000_000_000);
+    let cache = axion_sedna::IngressCache::default();
+    cache.remember(
+        Bundle::decode(&bundles[2])
+            .unwrap()
+            .verify_for_admission()
+            .unwrap(),
+    );
+    let lane = |i, n| (lane_id_for(lane_key(i)), n);
+    let inputs = [
+        (road(1, bundles[..2].to_vec()), vec![lane(1, 1), lane(2, 1)]),
+        (
+            road(
+                2,
+                vec![
+                    bundles[2].clone(),
+                    plain,
+                    vec![BUNDLE_TYPE_BYTE],
+                    bundles[2].clone(),
+                ],
+            ),
+            vec![lane(3, 4)],
+        ),
+        (road(3, vec![]), vec![]),
+    ];
+    // Prepare the completion before its earlier rows have entered the
+    // accumulator. Its gas decision must still see the applied parent.
+    let mut prepared = inputs.iter().map(|(block, lanes)| {
+        prepare_sedna(&network, block.clone(), lanes.clone(), &cache, &|_| None)
+    });
+    let mut next = prepared.next();
+    let mut state = funded_senders(&network);
+    let mut cold = state.clone();
+    let mut tip = Tip::default();
+    let mut live_acc = Accumulator::new();
+    let mut cold_acc = Accumulator::new();
+    for (block, lanes) in &inputs {
+        let current = next.take().unwrap();
+        next = prepared.next();
+        let live = current
+            .finish(&network, &mut live_acc, &state, &|_| None)
+            .unwrap();
+        let reference = decode_sedna(
+            &network,
+            block.clone(),
+            &mut lanes.clone(),
+            &mut cold_acc,
+            &cold,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(live_acc.has_deferred(), block.height == 2);
+        let plan_live = plan(&Sequential, &state, &network, &tip, live).unwrap();
+        let plan_cold = plan(&Sequential, &cold, &network, &tip, reference).unwrap();
+        let applied = commit(&mut state, &network, &tip, plan_live).unwrap();
+        let expected = commit(&mut cold, &network, &tip, plan_cold).unwrap();
+        assert_eq!(
+            applied.output.receipts.len(),
+            usize::from(block.height != 1)
+        );
+        assert_eq!(applied.output.receipts, expected.output.receipts);
+        assert_eq!(applied.tip, expected.tip);
+        assert_eq!(state.entries(), cold.entries());
+        tip = applied.tip;
+    }
+}
+
+#[test]
 fn sedna_recovery_uses_only_applied_rows_and_preserves_app_hash() {
     let network = active_network(30_000_000);
     let bundles = fixture(&network, 21_000);
@@ -1528,6 +1602,41 @@ mod pq_sedna {
         }
     }
 
+    fn on_recovery<T: Send>(pool: Option<&rayon::ThreadPool>, job: impl FnOnce() -> T + Send) -> T {
+        match pool {
+            Some(pool) => pool.install(job),
+            None => job(),
+        }
+    }
+
+    // Repeat ABBA or BAAB windows to balance changes in host load. A
+    // window spanning the whole run uses only the requested starting mode.
+    fn overlapping(first: bool, window: usize, cut: usize) -> bool {
+        first ^ matches!((cut / window) % 4, 1 | 2)
+    }
+
+    fn replay_prepared<T: Send>(
+        mut work: impl Iterator<Item = T> + Send,
+        mut finish: impl FnMut(T),
+        first: bool,
+        window: usize,
+        cuts: usize,
+    ) {
+        for start in (0..cuts).step_by(window) {
+            let section = work.by_ref().take(window);
+            if overlapping(first, window, start) {
+                // A rendezvous allows one future cut to be prepared.
+                std::thread::scope(|scope| {
+                    let (send, receive) = std::sync::mpsc::sync_channel(0);
+                    scope.spawn(move || section.for_each(|cut| send.send(cut).unwrap()));
+                    receive.into_iter().for_each(&mut finish);
+                });
+            } else {
+                section.for_each(&mut finish);
+            }
+        }
+    }
+
     /// Run in two fresh processes. SEDNA_PLAIN=1 selects the control so
     /// the process-wide signature cache cannot skew the second arm.
     /// Compare the same independently signed transfers through
@@ -1560,11 +1669,32 @@ mod pq_sedna {
         assert!((1..=axion_sedna::MAX_EXPIRY_WINDOW as usize - 31).contains(&expiries));
         assert!(groups > 0 && n > 0);
         let count = groups * width;
+        let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
+        let pipelined = std::env::var("SEDNA_PIPELINED").as_deref() == Ok("1");
+        // An explicit 0 or 1 keeps authentication before the parent wait
+        // in both arms. Unset retains the original replay decoder.
+        let lookahead = match std::env::var("SEDNA_LOOKAHEAD").as_deref() {
+            Ok("0") if pipelined && !plain => Some(false),
+            Ok("1") if pipelined && !plain => Some(true),
+            _ => None,
+        };
+        let window = setting("SEDNA_LOOKAHEAD_WINDOW", n);
+        assert!(window > 0 && (window == n || (lookahead.is_some() && n.is_multiple_of(window))));
+        let recovery = (lookahead.is_some() && std::env::var_os("AXION_RECOVER_THREADS").is_some())
+            .then(|| {
+                // Match the validator's priority on both worker pools.
+                rayon::ThreadPoolBuilder::new()
+                    .start_handler(|_| axion_pipeline::priority::bulk())
+                    .build_global()
+                    .unwrap();
+                axion_pipeline::pools::recoverer(true).unwrap()
+            });
+        let workers = recovery.as_ref().map_or(0, |p| p.current_num_threads());
+        println!("lookahead={lookahead:?} window={window} recovery_workers={workers}");
         println!(
             "group={width} groups={groups} expiries={expiries} extra_wire={wire_budget} workers={}",
             rayon::current_num_threads()
         );
-        let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
         // Model the local validator admitting its lane ahead of execution.
         // The default remains a cold replay, as on a recovering node.
         let lead = std::env::var("SEDNA_ADMISSION_LEAD")
@@ -1748,15 +1878,14 @@ mod pq_sedna {
             assert_eq!(hashes, expected);
             (planned_at, end)
         };
-        if std::env::var("SEDNA_PIPELINED").as_deref() == Ok("1") {
+        if pipelined {
             use std::sync::{mpsc, Mutex};
             let state = Mutex::new(state);
             let before = axion_pq_auth::auth::verified_so_far().0;
             let start = Instant::now();
             let mut last = start;
             std::thread::scope(|scope| {
-                // Rendezvous bounds lookahead to one cut and keeps the
-                // decoder and execution on the same global Rayon pool.
+                // The execution handoff is identical in every mode.
                 let (send, receive) = mpsc::sync_channel(0);
                 let (ack, applied) = mpsc::channel();
                 let parent = ReplayParent {
@@ -1765,18 +1894,59 @@ mod pq_sedna {
                     applied,
                 };
                 let net = &network;
-                scope.spawn(move || {
-                    for (block, mut lanes, expected) in cuts {
+                if let Some(first) = lookahead {
+                    use axion_pipeline::decoding::{PreparedSedna, SednaLedger};
+                    let mut parent = parent;
+                    let prep_pool = recovery.clone();
+                    let cache = ingress.clone().unwrap_or_default();
+                    let work = cuts.map(move |(block, lanes, expected)| {
                         let height = block.height;
-                        let started = Instant::now();
-                        let decoded =
-                            decode_sedna(net, block, &mut lanes, &mut acc, &parent, &|_| None)
-                                .unwrap();
-                        let decode = started.elapsed();
-                        assert_eq!(acc.pending_count(), 0);
-                        send.send((height, decoded, expected, decode)).unwrap();
-                    }
-                });
+                        let start = Instant::now();
+                        let prepared = on_recovery(prep_pool.as_deref(), || {
+                            axion_pipeline::decoding::prepare_sedna(
+                                net,
+                                block,
+                                lanes,
+                                &cache,
+                                &|_| None,
+                            )
+                        });
+                        (height, prepared, expected, start.elapsed())
+                    });
+                    let finish =
+                        move |(height, prepared, expected, prep): (_, PreparedSedna, _, _)| {
+                            let started = Instant::now();
+                            // These roads are shard-only. Keep the retry parent
+                            // wait outside the recovery pool, as in decode_roads.
+                            if axion_giga::block::GasTurn::at(height)
+                                == axion_giga::block::GasTurn::Retries
+                            {
+                                parent.read_parent(height, |_| Ok(())).unwrap();
+                            }
+                            let (acc_ref, reader) = (&mut acc, &mut parent);
+                            let decoded = on_recovery(recovery.as_deref(), move || {
+                                prepared.finish(net, acc_ref, reader, &|_| None)
+                            })
+                            .unwrap();
+                            let decode = prep + started.elapsed();
+                            assert_eq!(acc.pending_count(), 0);
+                            send.send((height, decoded, expected, decode)).unwrap();
+                        };
+                    scope.spawn(move || replay_prepared(work, finish, first, window, n));
+                } else {
+                    scope.spawn(move || {
+                        for (block, mut lanes, expected) in cuts {
+                            let height = block.height;
+                            let started = Instant::now();
+                            let decoded =
+                                decode_sedna(net, block, &mut lanes, &mut acc, &parent, &|_| None)
+                                    .unwrap();
+                            let decode = started.elapsed();
+                            assert_eq!(acc.pending_count(), 0);
+                            send.send((height, decoded, expected, decode)).unwrap();
+                        }
+                    });
+                }
                 for (height, decoded, expected, decode) in receive {
                     assert_eq!(height, elapsed.len() as u64 + 1);
                     let parsed = Instant::now();
@@ -1794,6 +1964,23 @@ mod pq_sedna {
                 axion_pq_auth::auth::verified_so_far().0 - before,
                 (n * count) as u64
             );
+            if let Some(first) = lookahead.filter(|_| window < n) {
+                for active in [false, true] {
+                    let mut txs = 0;
+                    let mut wall = std::time::Duration::ZERO;
+                    for (i, interval) in elapsed.iter().enumerate() {
+                        if overlapping(first, window, i) == active {
+                            txs += count;
+                            wall += *interval;
+                        }
+                    }
+                    let seconds = wall.as_secs_f64();
+                    println!(
+                        "lookahead={active} txs={txs} seconds={seconds:.4} tps={:.1}",
+                        txs as f64 / seconds
+                    );
+                }
+            }
             let seconds = (last - start).as_secs_f64();
             println!(
                 "pipelined cuts={n} txs={} seconds={seconds:.4} tps={:.1}",

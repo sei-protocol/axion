@@ -1046,13 +1046,15 @@ impl FoldedSedna {
     pub fn predecode(&mut self, network: &Network) {
         if let Waiting::Folded(rows, _) = &mut self.state {
             let plain = &mut self.prepared.plain;
-            // Ordinary priority can only charge a subset of this prefix.
-            // Skip speculative work if charging it all could crowd us out.
             let gas = match GasTurn::at(plain.block().height) {
+                // Only the applied parent tells us which retries are due.
+                // They can take the entire budget, so stop after folding.
+                GasTurn::Retries => return,
+                // Ordinary priority can charge at most this whole prefix.
                 GasTurn::Ordinary => plain.txs().iter().fold(network.gas_limit, |left, tx| {
                     left.saturating_sub(tx.gas_limit())
                 }),
-                GasTurn::Retries | GasTurn::Payloads => network.gas_limit,
+                GasTurn::Payloads => network.gas_limit,
             };
             rows.predecode(gas);
             #[cfg(feature = "pq")]
@@ -1151,6 +1153,53 @@ pub(super) fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded
             }
         })
     });
+}
+
+#[cfg(all(test, feature = "sedna"))]
+#[test]
+fn retry_priority_folds_rows_without_previewing_fresh_payloads() {
+    use axion_sedna::{build_bundles, Accumulator, PreparedRoad, SendParams, Variant};
+
+    let network = Network::giga_testnet_0(21_000);
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let params = SendParams {
+        variant: Variant::Rateless,
+        nonce: 0,
+        expiry: 9,
+        fee_per_byte: 0,
+        gas_limit: 21_000,
+        bounty: 0,
+        symbol_len: 64,
+        decode_threshold: 1,
+        symbols_per_lane: 1,
+        lanes: &[[1; 32]],
+        sigma: [7; 32],
+    };
+    let (_, bundles) = build_bundles(&signer, &params, b"fresh").unwrap();
+    let wire = bundles[0].encode();
+    for (height, previews) in [(1, 1), (4, 1), (8, 0)] {
+        let block = Block {
+            height,
+            timestamp: height,
+            time_nanos: height * 1_000_000_000,
+            prevrandao: [0; 32],
+            hash: [0; 32],
+            txs: vec![],
+        };
+        let prepared = PreparedSedna {
+            plain: axion_giga::block::decode(&network, block),
+            lanes: vec![],
+            shards: Some((PreparedRoad::new(height, &[(bundles[0].lane, &wire)]), 0)),
+        };
+        let mut folded = prepared.fold(Accumulator::new());
+        folded.predecode(&network);
+        let Waiting::Folded(rows, _) = folded.state else {
+            panic!("expected a folded road");
+        };
+        assert_eq!(rows.preview_payloads().count(), previews, "height {height}");
+        let (_, outcome) = rows.solve(network.gas_limit);
+        assert_eq!(outcome.decoded[0].payload, b"fresh");
+    }
 }
 
 #[cfg(all(test, feature = "sedna"))]

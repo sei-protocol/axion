@@ -1437,6 +1437,157 @@ mode and 56,000 in mode 51. They agreed on counts, gas and five hashes
 across all 1,224 paired roads. Additional tests cover collisions,
 read errors, pending deletions, log changes and reverts.
 
+## Private VM setup and account reads
+
+On the six signed ERC-20 fixtures, 120,000 calls still invoke the VM
+once each. The two changes reduce the number of private VM instances
+and the work each instance does to record account reads. They keep
+[planning concurrent with the parent seal](../axion-pipeline/bench/README.md#when-the-parent-seal-runs-alongside-the-vm).
+
+### What the private lane proves
+
+A lane for a predicted credit starts with the balance that the previous
+lane must prove at its end. The first opening comes from the executed
+prefix. Every closing value must match, even on an empty range.
+A disagreement sends the trial back for replay. The ordered gas check
+and the exclusivity checks for all other written slots still apply.
+
+In `cef11dd` the planner caps these ranges at twice the worker count.
+For example, a 498-call suffix on nine workers uses 18 ranges up to
+28 calls wide, down from 32 ranges up to 16 calls wide. Assignment and
+prediction use the same cuts. Independent short groups keep their own
+queues. Without a predicted credit the old cap still applies. Wider
+ranges amortise setup and check fewer boundaries, but leave less work
+to steal if individual calls have very different costs.
+
+In `f07f5a5` the private worker checks account addresses as it loads
+them. Each caller is distinct and can only update its own account.
+The target can change storage but must leave its account fields fixed.
+For those two addresses the lane can skip copying the balance, nonce
+and code hash into the validation log. The VM still loads the account
+and checks that a cached contract is visible to this transaction.
+A read of any other account remains in the log and vetoes the trial.
+Registry checks and ordinary multi-version read validation are unchanged.
+
+The new boundary test uses two workers and a suffix of 92 calls.
+Opposite adjustments at positions 6 and 26 can cancel in one range.
+Moving the second adjustment to 27 invalidates the first closing
+balance. A second test logs one account's balance in two versions of
+a contract call. Reading the current caller passes. Reading that same
+address in the next call on the same VM forces replay. Both tests
+check the final result against sequential execution.
+
+### Work per pass
+
+The [untimed counters](../axion-pipeline/bench/private-vm-work.csv)
+cover 240 roads. The 623 opening calls and 119,377 verified private
+calls are identical in both builds. Count each nonempty queue once
+at VM construction and count the predicted balances on those queues.
+The account columns count successful private address checks, one
+sender and one contract per call here. A contract with a different
+access pattern can give different counts.
+
+| Work item | Before | Both changes | Reduction |
+| --- | ---: | ---: | ---: |
+| Private VM instances | 6,364 | 4,338 | 31.84% |
+| Predicted balances on nonempty queues | 6,815 | 3,870 | 43.21% |
+| Full read records for these two accounts | 238,754 | 0 | 100% |
+
+On `multi-16` there were no predicted boundaries, so both versions
+built 640 private VMs. On `multi-2` that count fell from 1,275 to 720.
+
+### Isolated execution
+
+The [7,200 paired timings](../axion-pipeline/bench/private-vm-roads.csv)
+cover three separate comparisons. Each uses the same reference
+at `1b7349f`, nine execution workers, six ERC-20 fixtures and four
+controls. Each road has three observations per build order. The
+balanced ratio is the geometric mean of the two order-specific
+medians on each road, followed by the median across roads. Pooled
+throughput divides total reference time by total candidate time.
+Each percentage reports the change from the reference.
+
+| Change and inputs | Engine balanced | Engine pooled | Engine wins | Whole road balanced | Whole road pooled | Road wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ranges only, ERC-20 | +2.10% | +5.70% | 145/240 | +0.78% | +0.28% | 146/240 |
+| Reads only, ERC-20 | +2.79% | +6.31% | 155/240 | +0.48% | −1.79% | 130/240 |
+| Both, ERC-20 | +2.72% | +10.36% | 167/240 | +0.96% | +3.85% | 143/240 |
+| Both, controls | +2.60% | +7.41% | 91/160 | +1.50% | +3.54% | 102/160 |
+
+Each of the six fixtures had a positive balanced engine median with
+both changes, from +0.98% on `multi-8` to +5.04% on `blend-erc20`.
+Removing any one fixture gave an engine median between +2.20% and
++3.28%. The whole road lost 0.40% on `multi-8`. All three comparisons
+had zero ERC-20 discards, retries, reruns and fallbacks in both builds.
+
+The two changes do not add linearly. The controls also moved and
+a few slow observations strongly affected pooled ratios. The VM
+counts provide firmer evidence of work saved than the timing
+differences provide of its magnitude.
+
+### Concurrent follower
+
+The [range-only run](../axion-pipeline/bench/private-ranges-follower.csv)
+and [two separate launches with both changes](../axion-pipeline/bench/private-vm-follower.csv)
+keep the pools at 9/8/8, ordinary engine, full sender cache. The
+[duplicate process method](../axion-pipeline/bench/README.md#reproducing-the-account-and-sealing-comparisons)
+sums two copies per arm within each comparison. CPU savings use
+one minus candidate time divided by reference time. Execution CPU
+covers the worker pool, including work outside the VM.
+
+| Comparison | VM median | VM pooled | Execution CPU saved | Process CPU saved | Follower median | Follower pooled | Follower wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ranges only | +1.40% | +4.34% | −0.11% | −0.29% | +0.67% | −0.61% | 25/48 |
+| Both, launch 1 | +1.54% | +1.23% | +1.25% | +2.08% | +0.68% | +1.80% | 25/48 |
+| Both, launch 2 | −1.96% | +2.16% | +0.58% | +0.00% | −1.17% | +0.61% | 23/48 |
+| Both, combined | −0.23% | +1.70% | +1.12% | +1.37% | −0.17% | +1.20% | 48/96 |
+
+Across the two launches, mean wall time per 20,000 transfers fell
+from 131.24 to 129.69 ms. Pooled throughput rose from 152,391 to
+154,212 transfers per second in this cached replay. The median wall
+time gap between duplicate copies of a build was 10.73% for the
+reference and 13.62% for the candidate, measured relative to their
+mean. The sign of the follower median changed between launches.
+These results support a small CPU saving. They give no clear evidence
+of higher end-to-end throughput.
+
+All 576 replays here and 384 sealing controls matched the same
+sequential gas and hash references for each of the 240 roads.
+
+### Reproducing the private VM measurements
+
+Use the [signed road commands](#reproducing-the-shorter-openings-comparison)
+with `FOLLOW_PLAN=1`, engine 1, three passes and nine execution workers.
+Use `blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8 transfer transfer-hub clob flow-zipf`.
+Reverse both fixture and binary order for the second half. Compare
+`1b7349f` with `cef11dd` for ranges and `f07f5a5` for both. To measure
+only the account reads, apply the change from `cef11dd` to `f07f5a5`
+on top of the reference. For the work counters, take one pass over
+just the six ERC-20 inputs. Count nonempty queues and their boundaries
+in `Lane::run` and both accepted addresses separately at the two
+`MemoryDb::basic` observation sites. Disable counters for all timings.
+
+For the follower, use the [seal control environment](../axion-pipeline/bench/README.md#reproducing-the-seal-controls)
+and the pipeline test binary at `24a05f1` as `BASE`. Set `TEST` to the
+binary at `f07f5a5`. For the range-only comparison use `cef11dd` in
+place of `TEST` and a single launch. All comparisons retain nine
+execution, eight recovery and eight sealing workers.
+
+```sh
+bench=crates/axion-pipeline/bench
+for launch in 1 2; do
+  python3 -B "$bench/pool_controls.py" "$BASE" "private-vm-$launch" --candidate-binary "$TEST"
+done
+```
+
+For separate [differential checks](#differential-checks), set
+`CHECK_OUTPUT=1`. Both versions matched sequential outcomes and
+agreed on counts, gas and the application, legacy, state, BUD and
+receipt hashes across 1,336 paired roads. The 668,000 signed inputs
+include 556,000 in mode 1 and 56,000 each in modes 51 and 52.
+The latter two use the same three flow fixtures (`flow-holdout`,
+`flow-zipf`, `flow-tail`).
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)

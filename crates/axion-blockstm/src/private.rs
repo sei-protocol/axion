@@ -137,15 +137,22 @@ impl Lane {
             // queues. An empty range can only carry balances through.
             return Ok(self.boundaries.iter().all(|b| b.opening == b.closing));
         }
+        // A predicted lane already knows its shared keys. Reserve those
+        // plus one private slot per call. Any other accesses grow the
+        // map normally and undergo the same ownership checks.
+        let capacity = if !self.boundaries.is_empty() {
+            queue.len() + self.boundaries.len()
+        } else if lean {
+            queue.len() * 8
+        } else {
+            queue.len()
+        };
         let mut evm = block.evm_with_slots(Slots {
             target,
             sender: Address::ZERO,
             lean,
             empty_prefix,
-            cells: HashMap::with_capacity_and_hasher(
-                if lean { queue.len() * 8 } else { queue.len() },
-                Fx::default(),
-            ),
+            cells: HashMap::with_capacity_and_hasher(capacity, Fx::default()),
         });
         for b in &self.boundaries {
             // Seed only the lane's backing store. The VM still does every
@@ -239,24 +246,26 @@ impl Lane {
     }
 }
 
-fn exclusive(mut cells: Vec<(U256, Cell)>) -> Option<BTreeMap<U256, U256>> {
+// Borrow the lanes until certification finishes. A reader still participates
+// in the conflict check, but has no value to publish. A write of zero is Some.
+fn exclusive(mut cells: Vec<(&U256, Option<&U256>)>) -> Option<BTreeMap<U256, U256>> {
     // At most one entry per (lane, key). Adjacent equal keys are distinct
     // lanes, so only a group consisting entirely of readers may repeat.
     if cells.len() <= 8192 {
-        cells.sort_unstable_by_key(|(key, _)| *key);
+        cells.sort_unstable_by_key(|&(key, _)| key);
     } else {
-        cells.par_sort_unstable_by_key(|(key, _)| *key);
+        cells.par_sort_unstable_by_key(|&(key, _)| key);
     }
     if cells
         .windows(2)
-        .any(|p| p[0].0 == p[1].0 && (p[0].1.written || p[1].1.written))
+        .any(|p| p[0].0 == p[1].0 && (p[0].1.is_some() || p[1].1.is_some()))
     {
         return None;
     }
     Some(
         cells
             .into_iter()
-            .filter_map(|(k, c)| c.written.then_some((k, c.value)))
+            .filter_map(|(k, value)| value.map(|v| (*k, *v)))
             .collect(),
     )
 }
@@ -327,18 +336,14 @@ fn certify(
         .map_or(&[][..], |lane| lane.boundaries.as_slice());
     let mut cells =
         Vec::with_capacity(closing.len() + lanes.iter().map(|l| l.cells.len()).sum::<usize>());
-    cells.extend(closing.iter().map(|b| {
-        (
-            b.key,
-            Cell {
-                value: b.closing,
-                written: true,
-            },
-        )
-    }));
+    cells.extend(closing.iter().map(|b| (&b.key, Some(&b.closing))));
     let mut fee = U256::ZERO;
-    for lane in &mut lanes {
-        cells.extend(lane.cells.drain());
+    for lane in &lanes {
+        cells.extend(
+            lane.cells
+                .iter()
+                .map(|(key, cell)| (key, cell.written.then_some(&cell.value))),
+        );
         let Some(total) = fee.checked_add(lane.fee) else {
             return Ok(None);
         };
@@ -562,5 +567,36 @@ impl BlockStm {
                 .ok_or(EngineError::BalanceOverflow)?;
         }
         Ok(Some(prefix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certify_readers_and_zero_writes_in_both_sorts() {
+        for n in [8, 8200] {
+            let keys: Vec<_> = (0..n).rev().map(U256::from).collect();
+            let mut cells: Vec<_> = keys.iter().map(|k| (k, None)).collect();
+            // The same key can be read by many lanes. A single writer
+            // among them invalidates the trial, even for a zero write.
+            let shared = keys[n / 2];
+            let zero = U256::ZERO;
+            cells.extend([(&shared, None), (&shared, None)]);
+            let private = U256::MAX;
+            cells.push((&private, Some(&zero)));
+            assert_eq!(
+                exclusive(cells.clone()),
+                Some(BTreeMap::from([(private, zero)]))
+            );
+            let alias = shared;
+            cells.push((&alias, Some(&zero)));
+            assert!(exclusive(cells.clone()).is_none());
+            cells.pop();
+            let other = U256::MAX;
+            cells.push((&other, Some(&zero)));
+            assert!(exclusive(cells).is_none());
+        }
     }
 }

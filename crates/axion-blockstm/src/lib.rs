@@ -13,7 +13,6 @@ mod memory;
 pub mod metrics;
 mod scheduler;
 
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -578,8 +577,10 @@ impl Block<'_> {
     /// that no longer fits are re-run in order on the final prefix. `None`
     /// if the block needs the sequential engine.
     fn finish(mut self) -> Result<Option<EngineOutput>, EngineError> {
+        // All workers have joined. Moving the outcomes in order on this
+        // thread avoids another pool dispatch just to free the read sets.
         let mut runs = std::mem::take(&mut self.runs)
-            .into_par_iter()
+            .into_iter()
             .map(|run| {
                 let run = run.into_inner().unwrap_or_else(|e| e.into_inner());
                 run.map(|run| run.outcome)

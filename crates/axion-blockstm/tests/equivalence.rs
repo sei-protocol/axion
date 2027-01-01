@@ -583,6 +583,70 @@ fn block_stm_runs_code_set_earlier_in_the_block() {
 }
 
 #[test]
+fn collected_runs_preserve_gas_rerun_order_and_discard_superseded_writes() {
+    let keys = [7u8, 8, 9].map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+    let mut state = FlatState::new();
+    let writes: Vec<_> = keys
+        .iter()
+        .flat_map(|key| account_writes(address(key), U256::from(10u64.pow(18)), &[]))
+        .collect();
+    state.apply(0, &writes).expect("pre-state");
+    let first = Address::repeat_byte(0x98);
+    let shared = Address::repeat_byte(0x99);
+    let transfer = |index: usize, to: Address, gas_limit: u64, value: u64| {
+        sign(
+            &keys[index],
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 8,
+                gas_limit,
+                to: TxKind::Call(to),
+                value: U256::from(value),
+                access_list: Default::default(),
+                input: Bytes::new(),
+            },
+        )
+    };
+    // All three fit individually. The second no longer fits after the
+    // first executes, so the third must see the original shared balance.
+    // Only the last two conflict, below the sequential fallback threshold.
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 42_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xcb; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: vec![
+            transfer(0, first, 21_000, 1),
+            transfer(1, shared, 21_001, 2),
+            transfer(2, shared, 21_000, 4),
+        ],
+    };
+    let expected = engines_agree(&state, &block, "gas rerun").expect("engines");
+    assert!(matches!(
+        expected.outcomes.as_slice(),
+        [
+            Outcome::Executed(_),
+            Outcome::Rejected(Refusal::GasLimitReached),
+            Outcome::Executed(_)
+        ]
+    ));
+    let balance = |address| expected.changes[&address].info.as_ref().unwrap().balance;
+    assert_eq!(balance(first), U256::from(1));
+    assert_eq!(balance(shared), U256::from(4));
+}
+
+#[test]
 fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
     let coinbase = [0xcb; 20];
     let keys = [7u8, 8].map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));

@@ -4,6 +4,7 @@ Set AXION_FOLLOW_BENCH to signed fixtures of 20,000 distinct inputs each.
 Run on Linux with the signed_overlap test binary and a new output directory.
 By default the same build runs at 9/8/8 and 6/8/2 with a full sender cache.
 Pass --seal-only N to change just the sealing width for the second arm.
+Pass --seal-first to finish sealing before planning at fixed widths.
 """
 import argparse
 import csv

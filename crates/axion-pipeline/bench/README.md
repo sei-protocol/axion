@@ -2101,3 +2101,60 @@ fixtures in the table above. Run three passes in each direction
 and swap the two binaries and fixture order on the reverse run.
 Use `FOLLOW_PLAN=1`, nine execution workers and engine 1. Cross-check
 the sequential outputs separately with `CHECK_OUTPUT=1`.
+
+## When the parent seal runs alongside the VM
+
+Finishing the parent seal before starting the child plan made the VM
+faster but slowed the follower in both launch directions. Moving from
+eight sealers to two saved CPU but kept sealing active much further
+into the next VM call. Both experiments leave the normal pipeline
+and pool settings in place.
+
+| Paired experiment | VM time overlapping sealing | VM throughput | Process CPU saved | Follower | Pooled follower | Follower wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Eight to two sealers](follower-seal-overlap.csv) | 20.32% to 51.97% | −11.45% | +7.85% | −1.49% | +0.59% | 19/48 |
+| [Concurrent to seal first](follower-seal-first.csv) | 29.93% to 0% | +7.82% | +2.59% | −10.51% | −8.32% | 14/48 |
+
+The test records the start and end of `seal_inner` on the worker
+and intersects these intervals with calls to the engine. The share
+is the sum of the intersections divided by total engine time. It
+measures elapsed time, including preemption. It excludes time queued
+before sealing, and does not measure how many cores were busy.
+The decode and seal intervals can overlap each other.
+
+With two sealers the mean seal took 60.45 ms per 20,000 transfers,
+up from 40.62 ms. Mean overlap rose from 12.72 to 36.26 ms. Median
+sealing CPU fell 27.34%, execution CPU fell just 0.11% and execution
+workers spent 19.19% longer runnable but waiting. The VM lost 7.49%
+and 14.22% in the two directions. Faster planning outside the VM
+(+15.19%) offset much of that loss.
+
+The second experiment kept eight sealers and waited for the parent
+seal before planning the child against the same pending view. Decoding
+and admission could still run independently. The harness rejected any
+nonzero engine/seal overlap in that arm. VM throughput rose 8.11% and
+6.57% in the two directions, while the follower lost 10.51% and 10.46%.
+Time waiting **before** planning is in follower wall time. The
+`wait_seal` counter only measures sealing left over **after** planning.
+These controls use ordinary roads without weighted participation.
+
+### Reproducing the seal controls
+
+Use the [same six fixtures and paired method](#reproducing-the-account-and-sealing-comparisons)
+with the release pipeline test executable at `24a05f1`. The width run
+was built before adding the disabled seal-first switch. Each experiment
+uses one binary for both arms. Host load changed between experiments,
+so compare each setting only with its own concurrent baseline. In all
+384 replays the per-road sequential reference agreed on gas and hashes.
+
+```sh
+export AXION_FOLLOW_OVERLAP_TIME=1 AXION_FOLLOW_POOL_TIME=1 AXION_FOLLOW_SEAL_TIME=1
+lab=crates/axion-pipeline/bench
+python3 -B "$lab/pool_controls.py" "$OLD" seal-widths --seal-only 2
+python3 -B "$lab/pool_controls.py" "$OLD" seal-first --seal-first
+```
+
+Outside the pool driver, enable `AXION_FOLLOW_ENGINE_TIME=1` with
+`AXION_FOLLOW_SEAL_TIME=1`. The timers and serial switch in the
+sealer require the `axion-giga/test-support` feature, enabled by the
+pipeline's test dependency.

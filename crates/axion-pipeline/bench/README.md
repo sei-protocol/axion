@@ -1898,3 +1898,206 @@ python3 -B "$BENCH/pool_controls.py" "$BASE" prefix-copies --candidate-binary "$
 ```
 
 The second CSV is the driver's `prefix-copies/samples.csv` unchanged.
+
+## Resident account rows and follower scheduling
+
+### Where the previous replay lost time
+
+The [earlier replay](../../axion-blockstm/README.md#sender-rows-and-private-call-logs)
+took 14.93 ms longer on average per 20,000 transfers. Joining the
+[handoff counters](erc20-row-log-handoffs.csv) to the
+[original samples](erc20-row-log-follower.csv) by run, direction,
+workload, repetition and copy gives the following breakdown. All wall,
+engine, plan, seal and apply times in the original logs agreed with the
+published samples. Both columns average 192 replays.
+
+| Mean elapsed ms | Before | With sender rows and log hints | Difference |
+| --- | ---: | ---: | ---: |
+| Initial decode and later empty-queue waits | 3.53 | 3.42 | −0.11 |
+| Planning outside the engine | 121.01 | 127.53 | +6.52 |
+| Engine | 131.18 | 135.02 | +3.84 |
+| Parent seal finishing after the child plan | 6.03 | 6.56 | +0.53 |
+| Apply | 30.64 | 33.84 | +3.20 |
+| Remaining elapsed time | 7.76 | 8.71 | +0.95 |
+| Total | 300.14 | 315.07 | +14.93 |
+
+These runs have no weighted participation dependency. We subtract
+engine time from planning and count only the positive lag of the
+parent seal on overlapping roads. The remainder includes standalone
+seals, admission work after the join and publication. Adding total
+sealing or decoding time would count overlapping work twice. The
+child was already available at 7,471 of 7,488 opportunities in the
+new build. The consumer blocked for a missing road only 12 times.
+
+### Changing only the number of sealers
+
+The [sealing trial](follower-seal-width.csv) used `3734817` for both
+arms. The second arm reduced sealing workers from eight to two.
+Execution and recovery kept nine and eight workers. This leaves the
+execution engine's transaction grouping alone.
+
+| Stage | Eight workers, mean ms | Two workers, mean ms | Median throughput change | Faster with two |
+| --- | ---: | ---: | ---: | ---: |
+| Planning outside the engine | 50.71 | 41.97 | +19.65% | 46/48 |
+| Engine | 51.73 | 55.00 | −9.17% | 8/48 |
+| All planning | 102.43 | 96.97 | +2.29% | 28/48 |
+| Sealing | 31.58 | 51.63 | −39.08% | 0/48 |
+| Whole follower | 118.08 | 113.17 | +0.72% | 26/48 |
+
+Median process CPU fell 7.74%, with savings in 45 comparisons.
+Sealing CPU fell in all 48. The smaller pool took longer to seal
+and the engine ran slower in both launch directions. These results
+do not justify changing the default pool sizes.
+
+### Account lookups at the original pool sizes
+
+A separate diagnostic build timed ordering on 24 fully cached ERC-20
+replays. In a median replay, collecting parent nonces and transaction
+metadata took 22.07 ms. Ranking took 2.39 ms, rearranging transactions
+2.23 ms and building the pending parent index 2.70 ms. Those probes
+were removed before the comparisons below.
+
+The new [resident account layout](../../axion-flat-state/README.md#resident-account-lookups)
+targets the reads in ordering and the writes in apply. It also
+changes the cost of enumerating a layer during a save. The follower
+harness omits disk recording, so we measured that separately.
+
+An [initial version](follower-accounts-trial.csv) sorted references
+to all written rows within a shard on save. Over 48 comparisons it
+gave +20.37% at apply and −0.59% on the follower, with 24 follower
+wins. The [final comparison](follower-account-rows.csv) uses the
+version that sorts only account references and merges the other
+rows in key order. Both versions use the same point lookup path.
+Save traversal is outside these replays.
+
+The final build ran twice against `3734817`. The table combines the
+two launches. Planning outside the engine is plan time less engine
+time. All percentages except CPU savings are throughput changes.
+Wins count the comparisons with higher follower throughput.
+
+| Workload | Other planning | Engine | Apply | Process CPU saved | Execution CPU saved | Follower | Follower pooled | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| All | +1.23% | −2.97% | +11.26% | +1.08% | +1.69% | +1.03% | −2.77% | 49/96 |
+| blend-erc20 | +3.65% | −4.56% | +19.08% | +5.14% | +6.16% | +3.23% | +13.38% | 8/16 |
+| multi-held | −3.52% | −9.83% | +4.43% | +0.24% | +1.10% | −4.96% | −10.60% | 7/16 |
+| multi-2 | +20.20% | +12.84% | +28.77% | +2.73% | +3.96% | +21.28% | +27.74% | 11/16 |
+| multi-8 | −2.30% | −8.01% | +6.57% | −0.42% | +1.14% | −4.02% | −23.27% | 5/16 |
+| multi-16 | −0.31% | −1.74% | +9.93% | +1.22% | +2.93% | +1.63% | −9.20% | 8/16 |
+| skew-8 | +2.02% | −0.60% | +12.73% | +2.21% | +2.95% | +3.88% | −19.83% | 10/16 |
+
+Apply throughput increased in 68 of 96 comparisons. Its medians were
++19.96% and +6.98% in the two launches. Omitting each workload in turn
+gave combined medians of +9.41% to +15.47%. Engine throughput fell in
+both launches, by 1.73% and 4.91% at the median.
+
+Follower throughput was less consistent. The first launch gave +4.52%
+and the repeat −0.72%. Omitting each workload in turn gave medians
+from −0.98% to +3.69%. The pooled rate fell from 99,578 to 96,821
+transfers per second. Process CPU rose 4.52% when pooled, despite
+the small median saving. In one `skew-8` comparison the two candidate
+copies took 762 ms and 131 ms, with 3,030 ms and 561 ms of process
+CPU respectively. Both samples are included. Across the comparison,
+the median absolute wall-time difference between copies divided by
+their mean was 19.62% for the reference and 18.44% for the candidate.
+
+The strongest result is faster apply. The experiment does not
+establish an overall follower gain. All tests ran on a shared
+nine-CPU Linux host. Compare arms within a trial. Reference run
+times varied substantially between trials.
+
+### Isolated signed roads
+
+The [2,400 paired measurements](resident-account-roads.csv)
+cover 400 distinct 500-transaction roads with three passes in each
+direction. The benchmark plans each road against the applied state
+before sealing and applying it. For each road compute the median
+throughput ratio with the old build running first and the median with
+the candidate running first. Combine those two ratios by geometric
+mean. The table gives medians across roads. A road wins if its combined
+whole-road ratio exceeds one. Pooled throughput uses all elapsed times.
+
+| Workload | Before engine | Engine | After engine | Apply | Whole road | Pooled road | Road wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ERC-20 | +17.30% | +1.40% | +3.00% | +18.38% | +1.82% | +5.31% | 136/240 |
+| Controls | +13.83% | +3.99% | +4.26% | +25.26% | +2.26% | +13.88% | 96/160 |
+| blend-erc20 | +21.87% | +4.77% | +7.04% | +15.72% | +4.19% | +17.25% | 27/40 |
+| multi-held | +17.82% | +1.72% | −0.95% | +11.07% | −0.06% | −2.35% | 20/40 |
+| multi-2 | +16.15% | +0.88% | +0.06% | +16.61% | +1.66% | +4.57% | 23/40 |
+| multi-8 | +17.12% | −1.56% | −0.65% | +20.56% | +0.54% | −0.42% | 23/40 |
+| multi-16 | +14.14% | +5.85% | +7.31% | +24.05% | +2.73% | +12.10% | 25/40 |
+| skew-8 | +15.95% | −0.48% | +6.17% | +22.66% | −1.06% | +3.77% | 18/40 |
+| transfer | +16.79% | +4.73% | +2.71% | +44.15% | +2.23% | +4.02% | 26/40 |
+| transfer-hub | +11.04% | +0.37% | +2.19% | +44.65% | +0.64% | +10.65% | 22/40 |
+| clob | +14.05% | +3.99% | +6.54% | +9.68% | +5.73% | +4.96% | 26/40 |
+| flow-zipf | +12.88% | +2.61% | +6.17% | +2.75% | +1.34% | +29.78% | 22/40 |
+
+On ERC-20 the candidate was faster before entering the engine on
+212 of 240 roads and at apply on 209. On the other workloads these
+counts were 136 and 134 of 160. The improvements held across all ten
+workloads at the median for each of those two stages. The engine
+itself changed less. Before balancing launch order, median engine
+throughput across all workloads was −5.67% when the reference ran
+first and +6.75% when the candidate ran first. All paired runs
+agreed on counts and gas. Neither build discarded or retried calls.
+
+The launch effect is especially large before the VM. Across ERC-20
+roads the median of each road's three ratios was −3.12% with the
+reference first and +40.25% with the candidate first. Only 92 roads
+won in both orders. At apply the corresponding medians were +5.16%
+and +31.35%, with 129 roads winning in both. The balanced figures
+estimate a typical ratio across orders. They do not predict the
+change on every batch.
+
+### Correctness checks
+
+Separate differential runs checked 612,000 signed inputs across
+1,224 paired roads. Both builds agreed with sequential execution on
+transaction outcomes. They matched each other on counts, gas and the
+application, legacy, state, BUD and receipt hashes. This includes
+556,000 inputs on the default engine and 56,000 on mode 51. The two
+runs of the final layout, the initial trial and the sealing experiment
+also checked the same sequential references on each of their 768
+follower replays.
+
+The FlatState tests compare original and borrowed keys, prefix scans
+through a frozen layer and the order of writes within a shard. The
+storage test saves account updates and deletions alongside storage
+changes, compares the tip and shard files byte for byte between both
+writers, then reopens the store and checks the account state.
+
+### Reproducing the account and sealing comparisons
+
+Use the [signed ERC-20 fixtures and binaries](../../axion-blockstm/README.md#reproducing-the-shorter-openings-comparison).
+Build the reference at `3734817` and the candidate at `4d6f4b7`.
+The sealing comparison runs the reference binary twice per setting.
+For the layout comparison the two builds run at identical widths.
+Set `OLD` and `NEW` to the release pipeline test executables. Use
+a fresh output directory for each command.
+
+```sh
+lab=crates/axion-pipeline/bench
+export AXION_FOLLOW_OVERLAP_TIME=1 AXION_FOLLOW_POOL_TIME=1
+export AXION_FOLLOW_BENCH=$(printf "$LOADS/%s," blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8)
+export AXION_FOLLOW_BENCH=${AXION_FOLLOW_BENCH%,}
+python3 -B "$lab/pool_controls.py" "$OLD" seal-pair --seal-only 2
+for launch in 1 2; do
+  python3 -B "$lab/pool_controls.py" "$OLD" "rows-$launch" --candidate-binary "$NEW"
+done
+```
+
+All replays use a full sender cache, 40 roads of 500 transfers,
+and the regular engine. Four processes run one at a time, two per
+arm. Their positions and immediate predecessors rotate over four
+passes. Fixture and process order then reverse. Within a comparison
+sum both copies of each build for each timer. Throughput change
+uses reference time divided by candidate time minus one. CPU savings
+use one minus candidate CPU divided by reference CPU. Report the
+median of the paired values. Pooled throughput sums times before
+taking the ratio. Worker CPU and runnable delays sum across threads
+and may exceed elapsed time.
+
+For isolated timings use the same frontier commands with the ten
+fixtures in the table above. Run three passes in each direction
+and swap the two binaries and fixture order on the reverse run.
+Use `FOLLOW_PLAN=1`, nine execution workers and engine 1. Cross-check
+the sequential outputs separately with `CHECK_OUTPUT=1`.

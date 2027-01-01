@@ -442,9 +442,58 @@ struct PendingRoad {
     outcome: RoadOutcome,
     finishing: BTreeMap<[u8; 32], Finishing>,
     pooled: bool,
+    preview: Option<Preview>,
+}
+
+enum DecodeOutcome {
+    Verified(Vec<u8>, PivotK),
+    BadCommitment,
+    Underdetermined,
+    Fatal,
+}
+
+struct Preview {
+    cost: u64,
+    results: Vec<([u8; 32], DecodeOutcome)>,
 }
 
 impl FoldedRoad {
+    /// Reconstruct privately while waiting for the parent gas budget. Do
+    /// this only for an entirely fresh queue that fits one road's limits.
+    /// Even if the parent leaves no gas, no old backlog is decoded again.
+    pub fn predecode(&mut self, gas_limit: u64) {
+        let acc = &self.accumulator;
+        let pending = &mut self.pending;
+        if pending.preview.is_some()
+            || acc
+                .deferred
+                .first()
+                .is_none_or(|&((height, _, _), _)| height != pending.height)
+        {
+            return;
+        }
+        let (ids, left) = acc.select(&pending.finishing, gas_limit);
+        if ids.len() == acc.deferred.len() {
+            pending.preview = Some(Preview {
+                cost: gas_limit - left,
+                results: acc.reconstruct(&pending.finishing, &ids),
+            });
+        }
+    }
+
+    /// Verified bytes in payload ID order. A smaller parent budget can
+    /// still remove any of these before execution.
+    pub fn preview_payloads(&self) -> impl Iterator<Item = &[u8]> {
+        self.pending
+            .preview
+            .iter()
+            .flat_map(|preview| &preview.results)
+            .filter_map(|(_, outcome)| match outcome {
+                DecodeOutcome::Verified(payload, _) => Some(payload.as_slice()),
+                _ => None,
+            })
+    }
+
     /// Apply the solve budget, prune expired entries and finish the checkpoint
     /// changes for this road. Extract them before folding the next road.
     pub fn solve(self, gas: u64) -> (Accumulator, RoadOutcome) {
@@ -789,16 +838,15 @@ impl Accumulator {
             outcome,
             finishing,
             pooled: candidates.len() >= BULK_WIRES,
+            preview: None,
         }
     }
 
-    fn solve_road(&mut self, pending: PendingRoad, mut gas: u64) -> RoadOutcome {
-        let PendingRoad {
-            height,
-            mut outcome,
-            mut finishing,
-            pooled,
-        } = pending;
+    fn select(
+        &self,
+        finishing: &BTreeMap<[u8; 32], Finishing>,
+        mut gas: u64,
+    ) -> (Vec<[u8; 32]>, u64) {
         // Count actual candidates, never proposer totals, duplicates, or
         // incomplete bundles. Repairs do not reset readiness.
         let mut budgeted = Vec::new();
@@ -830,40 +878,27 @@ impl Accumulator {
             left = left.saturating_sub(ops);
             budgeted.push(tx_id);
         }
-        outcome.remaining_gas = Some(gas);
-        for (&tx_id, bundle) in &finishing {
-            self.deferred.remove(&(bundle.ready, tx_id));
-        }
-        for &tx_id in &budgeted {
-            if finishing.contains_key(&tx_id) {
-                continue;
-            }
-            let entry = self.entries.get_mut(&tx_id).expect("ready entry");
-            let since = entry.ready_since.take().expect("queued entry");
-            self.deferred.remove(&(since, tx_id));
-            self.dirty.insert(tx_id);
-        }
         // The output order remains tx_id order within the chosen set.
         budgeted.sort_unstable();
+        (budgeted, gas)
+    }
 
-        enum DecodeOutcome {
-            Verified(Vec<u8>, PivotK),
-            BadCommitment,
-            Underdetermined,
-            Fatal,
-        }
-
-        let decoded_results: Vec<([u8; 32], DecodeOutcome)> = budgeted
+    fn reconstruct(
+        &self,
+        finishing: &BTreeMap<[u8; 32], Finishing>,
+        budgeted: &[[u8; 32]],
+    ) -> Vec<([u8; 32], DecodeOutcome)> {
+        budgeted
             .par_iter()
-            .filter_map(|&tx_id| {
+            .map(|&tx_id| {
                 let EntryState::Pending {
                     pre,
                     commitment,
                     symbols,
                     ..
-                } = &self.entries.get(&tx_id)?.state
+                } = &self.entries.get(&tx_id).expect("ready entry").state
                 else {
-                    return None;
+                    unreachable!("only pending entries are queued");
                 };
                 let msg_len = SIGMA_LEN + pre.payload_len as usize;
                 let extra = finishing.get(&tx_id);
@@ -897,10 +932,49 @@ impl Accumulator {
                     Err(CodecError::Underdetermined) => DecodeOutcome::Underdetermined,
                     Err(_) => DecodeOutcome::Fatal,
                 };
-                Some((tx_id, res))
+                (tx_id, res)
             })
-            .collect();
+            .collect()
+    }
 
+    fn solve_road(&mut self, pending: PendingRoad, gas: u64) -> RoadOutcome {
+        let PendingRoad {
+            height,
+            mut outcome,
+            mut finishing,
+            pooled,
+            preview,
+        } = pending;
+        let (decoded_results, gas) = match preview {
+            Some(all) if all.cost <= gas => (all.results, gas - all.cost),
+            Some(mut all) => {
+                // A smaller budget can skip a large reservation and still
+                // admit a later one. Match the exact sorted subset by ID.
+                let (ids, left) = self.select(&finishing, gas);
+                let mut selected = ids.into_iter().peekable();
+                all.results
+                    .retain(|(id, _)| selected.next_if_eq(id).is_some());
+                debug_assert!(selected.next().is_none());
+                (all.results, left)
+            }
+            None => {
+                let (ids, left) = self.select(&finishing, gas);
+                (self.reconstruct(&finishing, &ids), left)
+            }
+        };
+        outcome.remaining_gas = Some(gas);
+        for (&tx_id, bundle) in &finishing {
+            self.deferred.remove(&(bundle.ready, tx_id));
+        }
+        for &(tx_id, _) in &decoded_results {
+            if finishing.contains_key(&tx_id) {
+                continue;
+            }
+            let entry = self.entries.get_mut(&tx_id).expect("ready entry");
+            let since = entry.ready_since.take().expect("queued entry");
+            self.deferred.remove(&(since, tx_id));
+            self.dirty.insert(tx_id);
+        }
         // Release row buffers on the pool after the serial accounting pass.
         let mut retired = Vec::with_capacity(decoded_results.len());
         for (tx_id, res) in decoded_results {
@@ -1039,6 +1113,97 @@ mod tests {
     use crate::codec::Variant;
 
     #[test]
+    fn predecode_defers_selection_and_checkpointing_until_parent_gas_is_known() {
+        let sk = SigningKey::from_bytes(&[27; 32]);
+        let make = |nonce, gas_limit| {
+            let params = SendParams {
+                variant: Variant::Mds,
+                nonce,
+                expiry: 10,
+                fee_per_byte: 0,
+                gas_limit,
+                bounty: 42,
+                symbol_len: 128,
+                decode_threshold: 2,
+                symbols_per_lane: 1,
+                lanes: &[[0; 32], [1; 32]],
+                sigma: [4; SIGMA_LEN],
+            };
+            build_bundles(&sk, &params, &[7; 128]).unwrap()
+        };
+        let (first, a) = make(1, 42_000);
+        let (second, b) = make(2, 21_000);
+        let raw: Vec<_> = a.iter().chain(&b).map(|b| (b.lane, b.encode())).collect();
+        let input: Vec<_> = raw
+            .iter()
+            .map(|(lane, raw)| (*lane, raw.as_slice()))
+            .collect();
+        let full = 2 * bundle::solve_work(2, 128, 2, 2);
+        let mut crowded =
+            Accumulator::with_decode_budget(full).fold_road(PreparedRoad::new(1, &input));
+        crowded.predecode(62_999);
+        assert!(crowded.pending.preview.is_none());
+
+        // Simulate inconsistent rows after authentication. A failed
+        // commitment consumes gas only when the parent selects that ID.
+        for gas in [21_000, 63_000] {
+            let mut folded =
+                Accumulator::with_decode_budget(full).fold_road(PreparedRoad::new(1, &input));
+            let EntryState::Pending { commitment, .. } =
+                &mut folded.accumulator.entries.get_mut(&first).unwrap().state
+            else {
+                unreachable!()
+            };
+            commitment[0] ^= 1;
+            folded.predecode(63_000);
+            assert_eq!(folded.preview_payloads().count(), 1);
+            let (acc, out) = folded.solve(gas);
+            assert_eq!(out.remaining_gas, Some(0));
+            assert_eq!(out.decoded.len(), 1);
+            assert_eq!(out.decoded[0].tx_id, second);
+            assert_eq!(acc.has_deferred(), gas == 21_000);
+        }
+        // Both IDs complete on the same lane. A smaller parent budget
+        // can skip the first and still select the cheaper second ID.
+        for (ops, gas, expected) in [
+            (full, 0, vec![]),
+            (full, 21_000, vec![second]),
+            (full, 42_000, vec![first]),
+            (full, 63_000, vec![first.min(second), first.max(second)]),
+            (full - 1, 63_000, vec![first]),
+        ] {
+            let mut reference = Accumulator::with_decode_budget(ops);
+            let mut folded =
+                Accumulator::with_decode_budget(ops).fold_road(PreparedRoad::new(1, &input));
+            folded.predecode(63_000);
+            assert_eq!(folded.pending.preview.is_some(), ops == full);
+            let (mut acc, out) = folded.solve(gas);
+            assert_eq!(out, reference.ingest_road_with_gas(1, &input, gas));
+            assert_eq!(
+                out.decoded.iter().map(|tx| tx.tx_id).collect::<Vec<_>>(),
+                expected
+            );
+            let changes = acc.take_changes();
+            assert_eq!(changes, reference.take_changes());
+
+            if acc.has_deferred() {
+                let rows: BTreeMap<_, _> = changes
+                    .into_iter()
+                    .map(|c| (c.key, c.value.unwrap()))
+                    .collect();
+                let restored = Accumulator::restore(2, |k| Ok(rows.get(k).cloned())).unwrap();
+                let mut next = restored.fold_road(PreparedRoad::new(2, &[]));
+                next.predecode(63_000);
+                assert!(next.pending.preview.is_none());
+                let (mut resumed, out) = next.solve(63_000);
+                assert_eq!(out, reference.ingest_road_with_gas(2, &[], 63_000));
+                assert_eq!(resumed.take_changes(), reference.take_changes());
+                assert!(!resumed.has_deferred());
+            }
+        }
+    }
+
+    #[test]
     fn bulk_and_per_wire_accounting_agree_on_repairs_priority_and_expiry() {
         use crate::bundle::build_round_bundles_from;
 
@@ -1113,7 +1278,9 @@ mod tests {
                 limited.expiry.entry(4).or_default().symbols = MAX_EXPIRY_ROWS;
                 assert!(!slots(&limited));
             }
-            let (next, got) = bulk.fold_road(road).solve(gas);
+            let mut folded = bulk.fold_road(road);
+            folded.predecode(IDS as u64 * GAS);
+            let (next, got) = folded.solve(gas);
             bulk = next;
             assert_eq!(got, reference.ingest_road_with_gas(h, input, gas));
             assert_eq!(

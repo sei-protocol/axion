@@ -433,11 +433,14 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
         };
         #[cfg(feature = "sedna")]
         let block = match block {
-            Ok(road) => match wait_for_sedna_parent(road, &sedna, &mut applied, &recoverer).await {
-                Ok(Some(road)) => Ok(road),
-                Ok(None) => return,
-                Err(e) => Err(e),
-            },
+            Ok(road) => {
+                match wait_for_sedna_parent(road, &sedna, &mut applied, &recoverer, &network).await
+                {
+                    Ok(Some(road)) => Ok(road),
+                    Ok(None) => return,
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         };
         let decoded = match block {
@@ -771,14 +774,16 @@ fn split_sedna_block(
 }
 
 /// The ordered consumer is the sole owner of this connection's accumulator.
-/// While a parent is outstanding, fold the authenticated rows, then release
-/// the worker and wait. Cancellation discards the entire partial road.
+/// While a parent is outstanding, fold the authenticated rows and preview
+/// eligible payloads. Release the worker before waiting for the parent.
+/// Cancellation discards the entire partial road.
 #[cfg(feature = "sedna")]
 async fn wait_for_sedna_parent(
     mut road: Incoming,
     sedna: &Mutex<axion_sedna::Accumulator>,
     applied: &mut tokio::sync::watch::Receiver<u64>,
     recoverer: &Arc<ThreadPool>,
+    network: &Network,
 ) -> Result<Option<Incoming>> {
     let DecodeInput::Prepared(prepared, elapsed) = road.input else {
         return Ok(Some(road));
@@ -796,11 +801,16 @@ async fn wait_for_sedna_parent(
     road.input = if early {
         let acc = std::mem::take(&mut *sedna.lock().unwrap_or_else(PoisonError::into_inner));
         let pool = Arc::clone(recoverer);
+        let network = network.clone();
         let span = road.span.clone();
         tokio::task::spawn_blocking(move || {
             let _span = span.entered();
             let started = Instant::now();
-            let folded = pool.install(|| prepared.fold(acc));
+            let folded = pool.install(|| {
+                let mut folded = prepared.fold(acc);
+                folded.predecode(&network);
+                folded
+            });
             DecodeInput::Folded(Box::new(folded), elapsed + started.elapsed())
         })
         .await
@@ -1031,7 +1041,26 @@ enum Waiting {
 
 #[cfg(feature = "sedna")]
 impl FoldedSedna {
-    /// Resolve gas against the applied parent before any reconstruction.
+    /// Overlap bounded reconstruction with parent execution. The results
+    /// remain private until the actual gas reservation is known.
+    pub fn predecode(&mut self, network: &Network) {
+        if let Waiting::Folded(rows, _) = &mut self.state {
+            let plain = &mut self.prepared.plain;
+            // Ordinary priority can only charge a subset of this prefix.
+            // Skip speculative work if charging it all could crowd us out.
+            let gas = match GasTurn::at(plain.block().height) {
+                GasTurn::Ordinary => plain.txs().iter().fold(network.gas_limit, |left, tx| {
+                    left.saturating_sub(tx.gas_limit())
+                }),
+                GasTurn::Retries | GasTurn::Payloads => network.gas_limit,
+            };
+            rows.predecode(gas);
+            #[cfg(feature = "pq")]
+            plain.preview_sedna(network, rows.preview_payloads());
+        }
+    }
+
+    /// Resolve gas against the applied parent before releasing any payload.
     pub fn finish(
         self,
         network: &Network,

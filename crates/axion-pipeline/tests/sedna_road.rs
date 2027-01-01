@@ -1480,16 +1480,16 @@ fn folded_completion_respects_retry_priority_after_a_failed_parent_read() {
 
     // A disconnected decoder loses its speculative completion. Reconnect
     // from the applied parent and replay the same final two rows exactly once.
-    let folded = prepare().fold(restore_sedna(&network, &state, 8).unwrap());
+    let mut folded = prepare().fold(restore_sedna(&network, &state, 8).unwrap());
+    folded.predecode(&network);
     let failed = folded.finish(&network, &NoParentRead, &|_| None);
     assert_eq!(failed.err().as_deref(), parent_error);
     let resumed = restore_sedna(&network, &state, 8).unwrap();
     assert_eq!(resumed.pending_count(), 1);
     assert!(!resumed.has_deferred());
-    let (live, resumed) = prepare()
-        .fold(resumed)
-        .finish(&network, &state, &|_| None)
-        .unwrap();
+    let mut folded = prepare().fold(resumed);
+    folded.predecode(&network);
+    let (live, resumed) = folded.finish(&network, &state, &|_| None).unwrap();
     let normal = prepare()
         .finish(&network, &mut acc, &reference, &|_| None)
         .unwrap();
@@ -1747,7 +1747,8 @@ mod pq_sedna {
         let ordinary = setting("SEDNA_ORDINARY_TXS", 0);
         let count = groups * width + ordinary;
         let fold_ahead = setting("SEDNA_FOLD_AHEAD", 1) != 0;
-        println!("ordinary={ordinary} fold_ahead={fold_ahead}");
+        let predecode = setting("SEDNA_PREDECODE", 1) != 0;
+        println!("ordinary={ordinary} fold_ahead={fold_ahead} predecode={predecode}");
         let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
         let pipelined = std::env::var("SEDNA_PIPELINED").as_deref() == Ok("1");
         // An explicit 0 or 1 keeps authentication before the parent wait
@@ -1759,6 +1760,15 @@ mod pq_sedna {
         };
         let window = setting("SEDNA_LOOKAHEAD_WINDOW", n);
         assert!(window > 0 && (window == n || (lookahead.is_some() && n.is_multiple_of(window))));
+        let preview_window = setting("SEDNA_PREDECODE_WINDOW", n);
+        assert!(
+            preview_window > 0
+                && (preview_window == n
+                    || (lookahead.is_some()
+                        && fold_ahead
+                        && window == n
+                        && n.is_multiple_of(preview_window)))
+        );
         let recovery = ((lookahead.is_some() || (pipelined && plain))
             && std::env::var_os("AXION_RECOVER_THREADS").is_some())
         .then(|| {
@@ -2019,7 +2029,11 @@ mod pq_sedna {
                             let decoded = if wait && fold_ahead {
                                 let current = std::mem::take(&mut acc);
                                 let folded = on_recovery(recovery.as_deref(), move || {
-                                    prepared.fold(current)
+                                    let mut folded = prepared.fold(current);
+                                    if overlapping(predecode, preview_window, height as usize - 1) {
+                                        folded.predecode(net);
+                                    }
+                                    folded
                                 });
                                 parent.read_parent(height, |_| Ok(())).unwrap();
                                 let reader = &mut parent;
@@ -2080,7 +2094,14 @@ mod pq_sedna {
                 axion_pq_auth::auth::verified_so_far().0 - before,
                 (n * count) as u64
             );
-            if let Some(first) = lookahead.filter(|_| window < n) {
+            let comparison = if preview_window < n {
+                Some(("predecode", predecode, preview_window))
+            } else {
+                lookahead
+                    .filter(|_| window < n)
+                    .map(|first| ("lookahead", first, window))
+            };
+            if let Some((mode, first, window)) = comparison {
                 for active in [false, true] {
                     let mut txs = 0;
                     let mut wall = std::time::Duration::ZERO;
@@ -2092,7 +2113,7 @@ mod pq_sedna {
                     }
                     let seconds = wall.as_secs_f64();
                     println!(
-                        "lookahead={active} txs={txs} seconds={seconds:.4} tps={:.1}",
+                        "{mode}={active} txs={txs} seconds={seconds:.4} tps={:.1}",
                         txs as f64 / seconds
                     );
                 }
@@ -2204,6 +2225,58 @@ mod pq_sedna {
         };
         let (_, bundles) = build_bundles(&sender, &params, payload).unwrap();
         bundles.into_iter().map(|b| b.encode()).collect()
+    }
+
+    #[test]
+    fn preview_requires_the_exact_selected_suffix_and_chain_and_rechecks_reservations() {
+        let network = active_network(30_000_000);
+        let key = Key::from_seed(ML_DSA_65, &[0x21; 32]).unwrap();
+        let sender = pq_address(ML_DSA_65, &key.public());
+        let signed = |nonce| {
+            sign_pq(
+                ML_DSA_65,
+                &key,
+                sender,
+                network.evm.chain_id,
+                nonce,
+                10,
+                PQ_GAS,
+            )
+        };
+        let a = signed(1);
+        let b = signed(2);
+        let finish = |chain: &Network, selected: Vec<(&Vec<u8>, u64)>| {
+            let mut plain = axion_giga::block::decode(&network, road(8, vec![]));
+            plain.preview_sedna(&network, [a.as_slice(), b.as_slice()].into_iter());
+            plain.with_sedna_members(
+                chain,
+                &|_| panic!("SIP-5 envelopes do not use cached senders"),
+                vec![],
+                selected
+                    .into_iter()
+                    .map(|(raw, gas)| (raw.clone(), gas, 10)),
+                Some(0),
+            )
+        };
+        let charged = finish(&network, vec![(&a, PQ_GAS - 1), (&b, PQ_GAS)]);
+        assert_eq!(charged.dropped().len(), 1);
+        assert_eq!(charged.dropped()[0].index, 0);
+        assert_eq!(charged.txs().len(), 1);
+        assert_eq!(charged.txs()[0].hash, keccak256(&b).0);
+
+        let reversed = finish(&network, vec![(&b, PQ_GAS), (&a, PQ_GAS)]);
+        assert_eq!(reversed.txs()[0].hash, keccak256(&b).0);
+        assert_eq!(reversed.txs()[1].hash, keccak256(&a).0);
+        let reduced = finish(&network, vec![(&b, PQ_GAS)]);
+        assert_eq!(reduced.txs().len(), 1);
+        assert_eq!(reduced.txs()[0].hash, keccak256(&b).0);
+        assert!(finish(&network, vec![]).txs().is_empty());
+
+        let mut other = network.clone();
+        other.evm.chain_id += 1;
+        let wrong_chain = finish(&other, vec![(&a, PQ_GAS), (&b, PQ_GAS)]);
+        assert!(wrong_chain.txs().is_empty());
+        assert_eq!(wrong_chain.dropped().len(), 2);
     }
 
     #[test]

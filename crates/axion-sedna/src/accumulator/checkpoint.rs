@@ -514,7 +514,8 @@ mod tests {
             let restored =
                 Accumulator::restore_with_capacity(height, limits, |k| Ok(saved.get(k).cloned()))
                     .unwrap();
-            let folded = restored.fold_road(PreparedRoad::new(height, &finish));
+            let mut folded = restored.fold_road(PreparedRoad::new(height, &finish));
+            folded.predecode(21_000);
             let expected = live.ingest_road_with_gas(height, &finish, gas);
             let (mut resumed, got) = folded.solve(gas);
             assert_eq!(got, expected);

@@ -26,7 +26,9 @@ use tracing::{error, info, warn};
 
 use crate::app_hash::KEEP;
 use crate::chain::Chain;
-use crate::decoding::{decode_roads, keep_proving, Aborting, Fetched, DECODED_AHEAD, STALL};
+use crate::decoding::{
+    decode_roads, keep_proving, Aborting, Fetched, DECODED_AHEAD, MIN_STALL, STALL,
+};
 use crate::epochs::Registry;
 use crate::failure::{invalid, Halt};
 use crate::metrics::{self, Lap, Metrics, Step, METRICS};
@@ -45,7 +47,13 @@ type Roads = mpsc::Receiver<Result<Fetched>>;
 
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
-async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
+async fn follow_peer(
+    rpc: &Arc<Rpc<Chain>>,
+    peer: &Peer,
+    peers: &[Peer],
+    seed: &[u8; 32],
+    stall: Duration,
+) -> Halt {
     let (chain_id, known, road) = {
         let chain = rpc.chain();
         let chain_id = chain.network.evm.chain_id;
@@ -91,7 +99,7 @@ async fn follow_peer(rpc: &Arc<Rpc<Chain>>, peer: &Peer, peers: &[Peer], seed: &
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
-        let follower = follower.with_others(others);
+        let follower = follower.with_others(others).with_stall(stall);
         let follower = match held {
             Some(held) => follower.with_held(held),
             None => follower,
@@ -940,6 +948,36 @@ pub struct Peer {
     pub tls_rpk: Option<Vec<u8>>,
 }
 
+/// Progress-based stall timeout for peer failover. Uses [`MIN_STALL`] during
+/// the first round through `peers` after progress, then doubles each full
+/// round without road progress up to [`STALL`].
+pub(super) struct Failover {
+    peers: usize,
+    stalls: usize,
+}
+
+impl Failover {
+    pub(super) fn new(peers: usize) -> Self {
+        Self { peers, stalls: 0 }
+    }
+
+    pub(super) fn timeout(&self) -> Duration {
+        if self.peers <= 1 {
+            return STALL;
+        }
+        let rounds = (self.stalls / self.peers).min(4) as u32;
+        MIN_STALL.saturating_mul(1u32 << rounds).min(STALL)
+    }
+
+    pub(super) fn note(&mut self, advanced: u64) {
+        if advanced >= 2 {
+            self.stalls = 0;
+        } else {
+            self.stalls = self.stalls.saturating_add(1);
+        }
+    }
+}
+
 /// How following each validator last ended, to tell when none of them
 /// serves the follower's next road any more.
 pub(super) struct Skips(Vec<Ended>);
@@ -1156,8 +1194,11 @@ pub async fn follow_peers(
     data: Option<&Path>,
 ) -> std::result::Result<(), String> {
     let mut skips = Skips::new(peers.len());
+    let mut failover = Failover::new(peers.len());
     for (i, peer) in peers.iter().enumerate().cycle() {
-        let halt = follow_peer(rpc, peer, peers, seed).await;
+        let before = rpc.chain().next;
+        let halt = follow_peer(rpc, peer, peers, seed, failover.timeout()).await;
+        failover.note(rpc.chain().next.saturating_sub(before));
         METRICS.peers.store(0, Relaxed);
         if let Some(road) = skips.note(i, &halt) {
             if METRICS.unserved_road.swap(road, Relaxed) != road {
@@ -1222,13 +1263,26 @@ pub fn spawn_road_buffer_streams(
         let mut next = start_road;
         let mut next_qc = start_road;
         let sources: Vec<_> = std::iter::once(mux).chain(others).collect();
-        for (i, mux) in sources.iter().enumerate() {
+        let mut failover = Failover::new(sources.len());
+        let mut stalls_at_max = 0usize;
+        for (i, mux) in sources.iter().enumerate().cycle() {
+            let stall = failover.timeout();
+            let before = next;
             let follower = Follower::new(mux.clone(), epochs.clone(), next, participation);
             let Ok(Ok(follower)) = tokio::time::timeout(DIAL_TIMEOUT, follower).await else {
+                failover.note(0);
+                if stall == STALL {
+                    stalls_at_max += 1;
+                    if stalls_at_max >= sources.len() {
+                        break;
+                    }
+                }
                 continue;
             };
             let blocks = sources[i + 1..].iter().chain(&sources[..i]);
-            let mut follower = follower.with_others(blocks.cloned().collect());
+            let mut follower = follower
+                .with_others(blocks.cloned().collect())
+                .with_stall(stall);
             let reading = read_certificates(
                 mux.clone(),
                 epochs.clone(),
@@ -1239,22 +1293,34 @@ pub fn spawn_road_buffer_streams(
             tokio::pin!(reading);
             let mut reading_qcs = true;
             loop {
-                let fetch = tokio::time::timeout(STALL, follower.next());
+                let fetch = follower.next();
                 tokio::pin!(fetch);
-                let fetched = loop {
+                let road = loop {
                     tokio::select! {
                         _ = road_tx.closed() => return,
                         _ = &mut reading, if reading_qcs => reading_qcs = false,
                         result = &mut fetch => break result,
                     }
                 };
-                let Ok(road) = fetched else { break };
+                if matches!(&road, Err(e) if e.kind() == ErrorKind::TimedOut) {
+                    break;
+                }
                 if let Ok(block) = &road {
                     next = block.road.index().saturating_add(1);
                 }
                 let failed = road.is_err();
                 if road_tx.send(road).await.is_err() || failed {
                     return;
+                }
+            }
+            let advanced = next.saturating_sub(before);
+            failover.note(advanced);
+            if advanced > 0 {
+                stalls_at_max = 0;
+            } else if stall == STALL {
+                stalls_at_max += 1;
+                if stalls_at_max >= sources.len() {
+                    break;
                 }
             }
         }

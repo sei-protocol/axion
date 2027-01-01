@@ -51,10 +51,11 @@ def first_arm(names, profiles, name, rep, profile):
     return (rep + names.index(name) + profiles.index(profile)) % 2
 
 
-def run_steps(base, candidate, directory, env, overrides, names, profiles):
+def run_workers(arms, directory, order):
+    """Release one process at a time and wait for its next ready barrier."""
     with ExitStack() as stack:
         workers = []
-        for label, binary, settings in [("base", base, env), ("candidate", candidate, {**env, **overrides})]:
+        for label, binary, settings in arms:
             log = stack.enter_context((directory / f"{label}.log").open("x", buffering=1))
             proc = stack.enter_context(subprocess.Popen(
                 [binary, "--exact", "bench::overlap::signed_overlap", "--ignored",
@@ -66,11 +67,10 @@ def run_steps(base, candidate, directory, env, overrides, names, profiles):
             workers.append(steps(proc, log))
         ready = [next(worker, None) for worker in workers]
         while any(ready):
-            if ready[0] != ready[1]:
+            if len(set(ready)) != 1:
                 raise ValueError(f"workers out of step {ready}")
             name, _, rep, profile = ready[0]
-            first = first_arm(names, profiles, name, rep, profile)
-            for i in (first, 1 - first):
+            for i in order(name, rep, profile):
                 # Stop at the next barrier (or exit) before releasing the peer.
                 ready[i] = next(workers[i], None)
 
@@ -160,7 +160,13 @@ def compare(base, candidate, directory, env, overrides, *, samples=False):
         raise ValueError("use distinct profiles")
     env = dict(env, PROFILES=",".join(profiles), PASSES=str(passes), AXION_FOLLOW_STEP="1")
     directory.mkdir(parents=True)
-    run_steps(base, candidate, directory, env, overrides, names, profiles)
+
+    def order(name, rep, profile):
+        first = first_arm(names, profiles, name, rep, profile)
+        return first, 1 - first
+
+    arms = [("base", base, env), ("candidate", candidate, {**env, **overrides})]
+    run_workers(arms, directory, order)
     expected = {(name, env.get("ENGINE", "51"), rep) for name in names for rep in range(passes)}
     sizes = {}
     time_engine = env.get("AXION_FOLLOW_ENGINE_TIME") == "1"

@@ -3,15 +3,28 @@ import csv
 import io
 import unittest
 from contextlib import redirect_stdout
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import overlap
+import pool_controls
 from paired import compare, report
 
 
 class PairedTests(unittest.TestCase):
+    def test_duplicate_pool_orders_balance_positions_and_neighbours(self):
+        for fixture in range(6):
+            orders = [pool_controls.order(rep, fixture) for rep in range(4)]
+            for sequence in [*orders, *zip(*orders)]:
+                self.assertEqual(sorted(sequence), list(range(4)))
+            adjacent = [pair for row in orders for pair in zip(row, row[1:])]
+            self.assertCountEqual(adjacent, permutations(range(4), 2))
+            for row in orders:
+                # Each setting occupies either the outer or the inner pair.
+                self.assertEqual(row[0] % 2, row[3] % 2)
+
     def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False,
                  oracle=False, time_cpu=False, samples=False):
         env = dict(AXION_FOLLOW_BENCH="loads/orders,loads/zipf", ROAD="5",

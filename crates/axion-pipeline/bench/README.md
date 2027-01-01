@@ -1349,3 +1349,34 @@ therefore gives more weight to the subset.
 | exec | 6/8/8 | Subset | 100, 0 | 2 |
 | seal | 9/8/2 | Subset | 100, 0 | 2 |
 | control | 9/8/8 | Subset | 100, 0 | 2 |
+
+### Interleaved copies under the same load
+
+The large difference between identical settings in the separate
+control series motivated a second full-cache check. Each of the
+[48 comparisons](follower-pool-controls.csv) ran four copies of the
+same binary, two at 9/8/8 and two at 6/8/2. Only one copy ran at
+a time. Each process took each position once and followed every other
+process once over four passes. We then reversed the fixture list and
+process order. We checked all 192 replays against sequential execution.
+
+For each comparison we summed the two times for each setting before
+taking ratios. Median throughput rose **10.18%** with 6/8/2, with
+32 wins in 48 comparisons. It rose 9.58% in forward order and 11.61%
+in reverse. Median CPU time fell **18.80%**, with savings in 44 of
+48 comparisons. Leaving out each workload in turn gave median gains
+of 7.05% to 14.09% in throughput and 18.44% to 19.41% in CPU savings.
+
+The signed median throughput difference between copy 1 and copy 2 was
+−1.37% on 9/8/8 and −1.21% on 6/8/2. Individual runs were much
+noisier. The median absolute difference in elapsed time divided by
+the mean of the two copies was 29.47% and 30.42% respectively.
+The CPU result was more consistent than the throughput estimate.
+
+Run [pool_controls.py](pool_controls.py) with the full fixture list
+and test binary above. It writes one row per comparison, with
+zero-based positions and timings for all four copies.
+
+```sh
+python3 -B crates/axion-pipeline/bench/pool_controls.py "$BIN" pool-check
+```

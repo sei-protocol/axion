@@ -783,8 +783,12 @@ impl Node {
         let mut out = self.out.subscribe();
         let s = giga::consensus(mux).await?;
         loop {
-            let last = self.persister.last();
-            for m in last.iter().filter(|m| ConsensusKind::of(m) == kind) {
+            for m in self
+                .persister
+                .last()
+                .iter()
+                .filter(|m| ConsensusKind::of(m) == kind)
+            {
                 s.send_msg(m.as_ref()).await?;
             }
             loop {

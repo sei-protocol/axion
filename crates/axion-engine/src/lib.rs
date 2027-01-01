@@ -746,7 +746,9 @@ pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> 
         inspector: (),
         instruction: instructions(env.spec),
         precompiles: Provider::new(env.spec, natives, env),
-        frame_stack: revm::context::FrameStack::new_prealloc(8),
+        // Keep the capacity for nested calls, but allocate interpreter stacks
+        // only for depths we visit. revm retains them across transactions.
+        frame_stack: revm::context::FrameStack::new(),
     }
 }
 
@@ -1094,6 +1096,102 @@ mod tests {
         );
     }
 
+    fn test_env() -> Env {
+        Env {
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 0,
+            time_nanos: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: U256::ZERO,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        }
+    }
+
+    #[test]
+    fn lazy_frames_match_preallocated_frames_across_transactions() {
+        let env = test_env();
+        let mut db = revm::database::InMemoryDB::default();
+        let address = |i| Address::with_last_byte(i);
+        // Ten frames exceed the initial capacity. Each caller forwards the
+        // child's first output word. The leaf reverts on nonempty calldata.
+        for i in 0x80..0x89 {
+            let mut code = hex!("60205f5f5f5f60005af15060205ff3");
+            code[7] = i + 1;
+            db.insert_account_info(
+                address(i),
+                AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
+            );
+        }
+        let leaf = Bytecode::new_legacy(hex!("36156008575f5ffd5b602a5f5260205ff3").into());
+        db.insert_account_info(address(0x89), AccountInfo::default().with_code(leaf));
+        let mut lazy = evm(&env, db.clone(), &NoNatives);
+        let mut eager = evm(&env, db, &NoNatives);
+        eager.frame_stack = revm::context::FrameStack::new_prealloc(8);
+        let deep = TxKind::Call(address(0x80));
+        for (kind, data, success) in [
+            (TxKind::Call(address(0x90)), Bytes::new(), true),
+            (deep, Bytes::new(), true),
+            (TxKind::Call(address(0x89)), Bytes::from_static(&[1]), false),
+            (TxKind::Create, hex!("602a5f5360015ff3").into(), true),
+            (deep, Bytes::new(), true),
+        ] {
+            let tx = TxEnv {
+                kind,
+                data,
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                ..TxEnv::default()
+            };
+            let got = lazy.transact(tx.clone()).unwrap();
+            assert_eq!(got, eager.transact(tx).unwrap());
+            assert_eq!(got.result.is_success(), success);
+            if kind == deep {
+                assert_eq!(
+                    got.result.output().unwrap().as_ref(),
+                    U256::from(42).to_be_bytes::<32>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ethereum_identity_has_priority_over_a_native_at_the_same_address() {
+        struct Shadow([Address; 1]);
+        impl Natives for Shadow {
+            fn addresses(&self) -> &[Address] {
+                &self.0
+            }
+            fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+                unreachable!()
+            }
+            fn run(&self, _: &NativeCall<'_>, _: &mut dyn NativeState) -> NativeOutcome {
+                unreachable!()
+            }
+        }
+
+        let env = test_env();
+        let identity = Address::with_last_byte(4);
+        let natives = Shadow([identity]);
+        let mut vm = evm(&env, revm::database::InMemoryDB::default(), &natives);
+        let input = Bytes::from_static(&[1, 2, 3]);
+        let tx = TxEnv {
+            kind: TxKind::Call(identity),
+            gas_limit: 100_000,
+            gas_price: 0,
+            data: input.clone(),
+            ..TxEnv::default()
+        };
+        let result = vm.transact(tx).unwrap().result;
+        assert!(result.is_success());
+        assert_eq!(result.output(), Some(&input));
+    }
+
     #[test]
     fn ecrecover_accepts_high_s() {
         struct Empty;
@@ -1108,20 +1206,7 @@ mod tests {
                 Ok(Bytecode::default())
             }
         }
-        let env = Env {
-            chain_id: 1,
-            spec: SpecId::AMSTERDAM,
-            number: 1,
-            timestamp: 0,
-            time_nanos: 0,
-            gas_limit: 30_000_000,
-            coinbase: Address::ZERO,
-            base_fee: U256::ZERO,
-            prevrandao: B256::ZERO,
-            parent_hash: B256::ZERO,
-            epoch: None,
-            closing_epoch: None,
-        };
+        let env = test_env();
         // Private key, signing nonce and message hash are all 1.
         let r = U256::from_be_bytes(hex!(
             "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
@@ -1171,20 +1256,7 @@ mod tests {
                 Ok(self.0.clone())
             }
         }
-        let env = Env {
-            chain_id: 1,
-            spec: SpecId::AMSTERDAM,
-            number: 1,
-            timestamp: 0,
-            time_nanos: 0,
-            gas_limit: 30_000_000,
-            coinbase: Address::ZERO,
-            base_fee: U256::ZERO,
-            prevrandao: B256::ZERO,
-            parent_hash: B256::ZERO,
-            epoch: None,
-            closing_epoch: None,
-        };
+        let env = test_env();
         // SLOTNUM; a cold EXTCODESIZE; an SSTORE that sets a cold slot.
         for (code, gas) in [
             ("4b00", None),

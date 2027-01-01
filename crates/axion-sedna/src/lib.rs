@@ -14,7 +14,7 @@ pub mod planner;
 pub mod ratchet;
 
 pub use accumulator::{
-    Accumulator, DecodedPayload, PreparedRoad, RoadOutcome, MAX_RETAINED_IDS,
+    Accumulator, DecodedPayload, FoldedRoad, PreparedRoad, RoadOutcome, MAX_RETAINED_IDS,
     MAX_RETAINED_SYMBOL_BYTES, MAX_ROAD_DECODE_OPS,
 };
 pub use bundle::{

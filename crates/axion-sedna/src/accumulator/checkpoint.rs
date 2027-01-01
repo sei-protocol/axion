@@ -274,7 +274,7 @@ impl Accumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build_bundles, LaneKey, SendParams, Variant};
+    use crate::{build_bundles, LaneKey, PreparedRoad, SendParams, Variant};
     use ed25519_dalek::SigningKey;
     use std::collections::BTreeMap;
 
@@ -493,6 +493,52 @@ mod tests {
         assert_eq!(acc.capacity.free_symbol_bytes, ROW_BYTES);
         assert_eq!(acc.prune_expired(10), 1);
         assert_eq!(acc.capacity.free_symbol_bytes, 2 * ROW_BYTES);
+    }
+
+    #[test]
+    fn folded_temporary_rows_wait_for_gas_and_never_enter_the_checkpoint() {
+        let (id, wires) = pair(1, 3);
+        let mut live = Accumulator::new();
+        live.capacity.free_symbol_bytes = ROW_BYTES;
+        let limits = live.capacity;
+        live.ingest_road(1, &[([0; 32], &wires[0])]);
+        let saved: BTreeMap<_, _> = live
+            .take_changes()
+            .into_iter()
+            .map(|c| (c.key, c.value.unwrap()))
+            .collect();
+        let finish = [([1; 32], wires[1].as_slice())];
+        // A short budget must leave exactly the original checkpoint. The
+        // same finishing bundle can then solve on the inclusive expiry road.
+        for (height, gas) in [(2, 20_999), (3, 21_000)] {
+            let restored =
+                Accumulator::restore_with_capacity(height, limits, |k| Ok(saved.get(k).cloned()))
+                    .unwrap();
+            let folded = restored.fold_road(PreparedRoad::new(height, &finish));
+            let expected = live.ingest_road_with_gas(height, &finish, gas);
+            let (mut resumed, got) = folded.solve(gas);
+            assert_eq!(got, expected);
+            assert!(!resumed.has_deferred());
+            assert_eq!(got.checkpoint_symbol_bytes, 0);
+            let changes = resumed.take_changes();
+            assert_eq!(changes, live.take_changes());
+            if height == 2 {
+                assert!(got.decoded.is_empty());
+                assert_eq!(got.remaining_gas, Some(gas));
+                assert_eq!(got.dropped_capacity, 1);
+                assert!(changes.is_empty());
+                assert_eq!(resumed.capacity.free_symbol_bytes, 0);
+            } else {
+                assert_eq!(got.decoded[0].tx_id, id);
+                assert_eq!(got.remaining_gas, Some(0));
+                assert_eq!(got.expired, 1);
+                assert_eq!(changes.len(), saved.len());
+                assert!(changes
+                    .iter()
+                    .all(|c| c.value.is_none() && saved.contains_key(&c.key)));
+                assert_eq!(resumed.capacity.free_symbol_bytes, ROW_BYTES);
+            }
+        }
     }
 
     #[test]

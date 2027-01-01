@@ -129,6 +129,21 @@ With explicit lookahead, setting `AXION_RECOVER_THREADS` uses a separate validat
 
 The five-cut windows above repeat the sequence 0, 1, 1, 0 in the first process and 1, 0, 0, 1 in the second. Each mode sees every cut height across the two processes. The per-mode summaries include the first interval of every window. Pool transaction counts and elapsed seconds across processes before dividing. Omit `SEDNA_LOOKAHEAD_WINDOW` to run a single mode throughout each process.
 
+With explicit lookahead, the replay defaults to `SEDNA_FOLD_AHEAD=1`. The ordered decoder incorporates authenticated rows into its private accumulator before waiting for a required parent. It still selects and reconstructs payloads only after reading the gas budget. Live decoding skips the extra handoff if the parent is already applied. On disconnect, the decoder discards unfinished work and restores from applied state.
+
+Set `SEDNA_ORDINARY_TXS` to add independently signed ordinary transfers per cut from distinct additional accounts. The default is zero. One ordinary transfer alongside shards exercises parent-dependent gas reservation on seven of every eight cuts, compared with one of eight for shard-only traffic. The plain control also includes the additional transfers. Compare both schedules with identical inputs and worker counts.
+
+```sh
+for fold in 0 1 1 0; do
+  RAYON_NUM_THREADS=9 AXION_RECOVER_THREADS=4 SEDNA_PLAIN=0 \
+    SEDNA_GROUP=1 SEDNA_GROUPS=4512 SEDNA_ORDINARY_TXS=1 SEDNA_EXPIRIES=32 \
+    SEDNA_PIPELINED=1 SEDNA_LOOKAHEAD=1 SEDNA_FOLD_AHEAD=$fold \
+    SEDNA_ADMISSION_LEAD=2 SEDNA_EXEC_CUTS=40 \
+    cargo test --release --locked -p axion-pipeline --features pq,sedna \
+    --test sedna_road forty_lane_execution -- --ignored --nocapture
+done
+```
+
 For an unbatched plain versus Sedna comparison, run both with the same worker counts and check that `input_hash` matches. Before timing, the benchmark sorts the signed transaction hashes within each cut and computes a digest over the cuts in height order. The plain control ignores `SEDNA_LOOKAHEAD` and `SEDNA_ADMISSION_LEAD`. Leave `SEDNA_LOOKAHEAD_WINDOW` unset for this comparison.
 
 ```sh

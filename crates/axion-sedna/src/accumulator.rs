@@ -428,6 +428,32 @@ pub struct Accumulator {
     pages: BTreeSet<(u64, usize)>,
 }
 
+/// A finalized road whose rows have been ingested in order, awaiting its gas
+/// budget. Owns the accumulator so a partial road cannot be checkpointed or
+/// followed by another road before [`Self::solve`].
+#[must_use]
+pub struct FoldedRoad {
+    accumulator: Accumulator,
+    pending: PendingRoad,
+}
+
+struct PendingRoad {
+    height: u64,
+    outcome: RoadOutcome,
+    finishing: BTreeMap<[u8; 32], Finishing>,
+    pooled: bool,
+}
+
+impl FoldedRoad {
+    /// Apply the solve budget, prune expired entries and finish the checkpoint
+    /// changes for this road. Extract them before folding the next road.
+    pub fn solve(self, gas: u64) -> (Accumulator, RoadOutcome) {
+        let mut accumulator = self.accumulator;
+        let outcome = accumulator.solve_road(self.pending, gas);
+        (accumulator, outcome)
+    }
+}
+
 /// One working entry per ID. The header index is for lookup only. All
 /// observable decisions still use the original finalized positions.
 struct RoadSlots {
@@ -555,7 +581,22 @@ impl Accumulator {
 
     /// Check each distinct lane bundle once in parallel. State changes and
     /// reconstruction priority still follow the full finalized order.
-    pub fn ingest_prepared_road(&mut self, prepared: PreparedRoad, mut gas: u64) -> RoadOutcome {
+    pub fn ingest_prepared_road(&mut self, prepared: PreparedRoad, gas: u64) -> RoadOutcome {
+        let pending = self.fold(prepared);
+        self.solve_road(pending, gas)
+    }
+
+    /// Ingest verified rows in finalized order while the parent state needed
+    /// to calculate the solve budget is still being applied.
+    pub fn fold_road(mut self, prepared: PreparedRoad) -> FoldedRoad {
+        let pending = self.fold(prepared);
+        FoldedRoad {
+            accumulator: self,
+            pending,
+        }
+    }
+
+    fn fold(&mut self, prepared: PreparedRoad) -> PendingRoad {
         let PreparedRoad {
             height,
             order,
@@ -743,6 +784,21 @@ impl Accumulator {
             }
         }
 
+        PendingRoad {
+            height,
+            outcome,
+            finishing,
+            pooled: candidates.len() >= BULK_WIRES,
+        }
+    }
+
+    fn solve_road(&mut self, pending: PendingRoad, mut gas: u64) -> RoadOutcome {
+        let PendingRoad {
+            height,
+            mut outcome,
+            mut finishing,
+            pooled,
+        } = pending;
         // Count actual candidates, never proposer totals, duplicates, or
         // incomplete bundles. Repairs do not reset readiness.
         let mut budgeted = Vec::new();
@@ -919,7 +975,7 @@ impl Accumulator {
                 }
                 let total = symbols.len() as u16;
                 if *persisted_slots < total {
-                    if candidates.len() >= BULK_WIRES {
+                    if pooled {
                         for row in &mut symbols.rows[usize::from(*persisted_slots)..] {
                             bundle::RowPool::detach(&mut row.bytes);
                         }
@@ -1057,7 +1113,8 @@ mod tests {
                 limited.expiry.entry(4).or_default().symbols = MAX_EXPIRY_ROWS;
                 assert!(!slots(&limited));
             }
-            let got = bulk.ingest_prepared_road(road, gas);
+            let (next, got) = bulk.fold_road(road).solve(gas);
+            bulk = next;
             assert_eq!(got, reference.ingest_road_with_gas(h, input, gas));
             assert_eq!(
                 bulk.capacity.free_symbol_bytes,

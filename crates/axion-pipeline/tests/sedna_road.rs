@@ -1424,19 +1424,95 @@ fn unfunded_evm_sender_cannot_spend_through_sedna() {
     assert_eq!(state.balance(&FEE_COLLECTOR).unwrap(), U256::ZERO);
 }
 
+struct NoParentRead;
+impl axion_pipeline::decoding::SednaLedger for NoParentRead {
+    fn read_parent<T>(
+        &self,
+        _: u64,
+        _: impl FnOnce(&FlatState) -> Result<T, String>,
+    ) -> Result<T, String> {
+        Err("unexpected Sedna parent read".into())
+    }
+}
+
+#[test]
+fn folded_completion_respects_retry_priority_after_a_failed_parent_read() {
+    use axion_pipeline::decoding::prepare_sedna;
+
+    let network = active_network(21_000);
+    let signer = SecpSigningKey::from_slice(&[1; 32]).unwrap();
+    let first = sign_eip1559(&signer, network.evm.chain_id, 0, 1_000_000_000);
+    let retry = sign_eip1559(&signer, network.evm.chain_id, 1, 1_000_000_000);
+    let other = SecpSigningKey::from_slice(&[2; 32]).unwrap();
+    let fresh = sign_eip1559(&other, network.evm.chain_id, 0, 5_000_000_000);
+    let shards = sharded_fixture_until(&fresh, 21_000, 9);
+    let mut state = funded_senders(&network);
+    let mut tip = Tip::default();
+    for height in 1..6 {
+        restored_road(&network, &mut state, &mut tip, road(height, vec![]), &[]);
+    }
+    // Leave a nonce gap, then make the retry due while saving four of six rows.
+    let gap = road(6, sharded_fixture_until(&retry, 21_000, 8));
+    restored_road(&network, &mut state, &mut tip, gap, &[]);
+    let parent = road(7, vec![first.clone(), shards[0].clone(), shards[1].clone()]);
+    restored_road(&network, &mut state, &mut tip, parent, &[(0, &first)]);
+
+    let cache = axion_sedna::IngressCache::default();
+    let prepare = || {
+        prepare_sedna(
+            &network,
+            road(8, vec![shards[2].clone()]),
+            vec![(lane_id_for(lane_key(3)), 1)],
+            &cache,
+            &|_| None,
+        )
+    };
+    let mut reference = state.clone();
+    let mut acc = restore_sedna(&network, &reference, 8).unwrap();
+    let parent_error = Some("unexpected Sedna parent read");
+    let pending = prepare();
+    assert!(pending.needs_parent(&acc));
+    let failed = pending.finish(&network, &mut acc, &NoParentRead, &|_| None);
+    assert_eq!(failed.err().as_deref(), parent_error);
+    assert_eq!(acc.pending_count(), 1);
+    assert!(!acc.has_deferred());
+    assert!(acc.take_changes().is_empty());
+
+    // A disconnected decoder loses its speculative completion. Reconnect
+    // from the applied parent and replay the same final two rows exactly once.
+    let folded = prepare().fold(restore_sedna(&network, &state, 8).unwrap());
+    let failed = folded.finish(&network, &NoParentRead, &|_| None);
+    assert_eq!(failed.err().as_deref(), parent_error);
+    let resumed = restore_sedna(&network, &state, 8).unwrap();
+    assert_eq!(resumed.pending_count(), 1);
+    assert!(!resumed.has_deferred());
+    let (live, resumed) = prepare()
+        .fold(resumed)
+        .finish(&network, &state, &|_| None)
+        .unwrap();
+    let normal = prepare()
+        .finish(&network, &mut acc, &reference, &|_| None)
+        .unwrap();
+    assert!(live.txs().is_empty());
+    assert!(resumed.has_deferred() && acc.has_deferred());
+    let a = plan(&Sequential, &state, &network, &tip, live).unwrap();
+    let b = plan(&Sequential, &reference, &network, &tip, normal).unwrap();
+    let applied = commit(&mut state, &network, &tip, a).unwrap();
+    let expected = commit(&mut reference, &network, &tip, b).unwrap();
+    assert_eq!(applied.output, expected.output);
+    assert_eq!(applied.tip, expected.tip);
+    assert_eq!(state.entries(), reference.entries());
+    assert_eq!(applied.output.receipts.len(), 1);
+    let receipt = &applied.output.receipts[0];
+    assert!(receipt.status);
+    assert_eq!(receipt.tx_hash, alloy_primitives::keccak256(&retry).0);
+    tip = applied.tip;
+    let following = road(9, vec![]);
+    restored_road(&network, &mut state, &mut tip, following, &[(0, &fresh)]);
+}
+
 #[test]
 fn sedna_parent_reads_require_plain_work_and_a_candidate_or_backlog() {
-    struct NoParentRead;
-    impl axion_pipeline::decoding::SednaLedger for NoParentRead {
-        fn read_parent<T>(
-            &self,
-            _: u64,
-            _: impl FnOnce(&FlatState) -> Result<T, String>,
-        ) -> Result<T, String> {
-            Err("unexpected Sedna parent read".into())
-        }
-    }
-
     let network = active_network(30_000_000);
     let mut acc = Accumulator::new();
     let junk = vec![0x7e, 0xff, 0x00];
@@ -1668,7 +1744,10 @@ mod pq_sedna {
         assert!((1..=axion_sedna::MAX_MICROBATCH).contains(&width));
         assert!((1..=axion_sedna::MAX_EXPIRY_WINDOW as usize - 31).contains(&expiries));
         assert!(groups > 0 && n > 0);
-        let count = groups * width;
+        let ordinary = setting("SEDNA_ORDINARY_TXS", 0);
+        let count = groups * width + ordinary;
+        let fold_ahead = setting("SEDNA_FOLD_AHEAD", 1) != 0;
+        println!("ordinary={ordinary} fold_ahead={fold_ahead}");
         let plain = std::env::var("SEDNA_PLAIN").as_deref() == Ok("1");
         let pipelined = std::env::var("SEDNA_PIPELINED").as_deref() == Ok("1");
         // An explicit 0 or 1 keeps authentication before the parent wait
@@ -1730,7 +1809,7 @@ mod pq_sedna {
         let mut cuts = Vec::new();
         let mut admissions = Vec::new();
         for height in 1u64..=n.checked_add(ahead).unwrap() as u64 {
-            let raw: Vec<_> = keys
+            let mut raw: Vec<_> = keys
                 .par_iter()
                 .map(|(address, key)| {
                     let mut tx = pq_transfer(
@@ -1752,6 +1831,7 @@ mod pq_sedna {
                 cuts.push((road(height, raw), Vec::new(), hashes));
                 continue;
             }
+            let ordinary_txs = raw.split_off(groups * width);
             let groups: Vec<_> = raw
                 .par_chunks(width)
                 .enumerate()
@@ -1819,6 +1899,15 @@ mod pq_sedna {
                 if height > n as u64 {
                     continue;
                 }
+            }
+            // Send these separately, using the same signed transactions in
+            // the plain control. Only coded bundles enter the ingress cache.
+            for (i, tx) in ordinary_txs.into_iter().enumerate() {
+                by_lane
+                    .entry(lane_key((i % 40) as u8))
+                    .or_default()
+                    .push(tx);
+                proposal_gas += GAS;
             }
             // lane_txs emits one range per lane block. A busy lane can
             // contribute several consecutive blocks to one road.
@@ -1924,18 +2013,32 @@ mod pq_sedna {
                     let finish =
                         move |(height, prepared, expected, prep): (_, PreparedSedna, _, _)| {
                             let started = Instant::now();
-                            // These roads are shard-only. Keep the retry parent
-                            // wait outside the recovery pool, as in decode_roads.
-                            if axion_giga::block::GasTurn::at(height)
-                                == axion_giga::block::GasTurn::Retries
-                            {
+                            // Keep mixed and retry-first parent waits off the
+                            // recovery pool. Both modes use the same parent.
+                            let wait = prepared.needs_parent(&acc);
+                            let decoded = if wait && fold_ahead {
+                                let current = std::mem::take(&mut acc);
+                                let folded = on_recovery(recovery.as_deref(), move || {
+                                    prepared.fold(current)
+                                });
                                 parent.read_parent(height, |_| Ok(())).unwrap();
-                            }
-                            let (acc_ref, reader) = (&mut acc, &mut parent);
-                            let decoded = on_recovery(recovery.as_deref(), move || {
-                                prepared.finish(net, acc_ref, reader, &|_| None)
-                            })
-                            .unwrap();
+                                let reader = &mut parent;
+                                let (decoded, next) = on_recovery(recovery.as_deref(), move || {
+                                    folded.finish(net, reader, &|_| None)
+                                })
+                                .unwrap();
+                                acc = next;
+                                decoded
+                            } else {
+                                if wait {
+                                    parent.read_parent(height, |_| Ok(())).unwrap();
+                                }
+                                let (acc_ref, reader) = (&mut acc, &mut parent);
+                                on_recovery(recovery.as_deref(), move || {
+                                    prepared.finish(net, acc_ref, reader, &|_| None)
+                                })
+                                .unwrap()
+                            };
                             let decode = prep + started.elapsed();
                             assert_eq!(acc.pending_count(), 0);
                             send.send((height, decoded, expected, decode)).unwrap();

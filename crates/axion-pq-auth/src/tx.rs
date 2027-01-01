@@ -336,9 +336,15 @@ fn payer_signature(buf: &mut &[u8], payer_alg_id: u8) -> Result<Bytes> {
 }
 
 impl PqAuthTx {
-    fn unsigned(&self) -> Vec<&dyn Encodable> {
-        let mut f = self.fees.fields().to_vec();
-        f.extend::<[&dyn Encodable; 7]>([
+    // Keep the field list for the common single-signer message on the stack.
+    fn single_fields(&self) -> [&dyn Encodable; 13] {
+        let [chain, nonce, priority, cap, gas] = self.fees.fields();
+        [
+            chain,
+            nonce,
+            priority,
+            cap,
+            gas,
             &self.to,
             &self.value,
             &self.data,
@@ -346,13 +352,21 @@ impl PqAuthTx {
             &self.authorization_list,
             &self.sender,
             &self.alg_id,
-        ]);
+            &self.hash_id,
+        ]
+    }
+
+    fn unsigned(&self) -> Vec<&dyn Encodable> {
+        // Batch and relay fields precede the hash ID.
+        let [common @ .., hash_id] = self.single_fields();
+        let mut f = Vec::with_capacity(19); // Including a relay's signature.
+        f.extend(common);
         if let Some(batch) = &self.batch {
             f.extend::<[&dyn Encodable; 2]>([&batch.first_nonce, &batch.count]);
         } else if let Some(relay) = &self.relay {
             f.extend(relay.fields());
         }
-        f.push(&self.hash_id);
+        f.push(hash_id);
         f
     }
 
@@ -367,7 +381,11 @@ impl PqAuthTx {
     /// SIP-5 `tx_message`. For a batched transaction it is the leaf of its
     /// batch's root, which no signature covers on its own.
     pub fn message(&self) -> B256 {
-        keccak256(typed(self.ty(), &self.unsigned()))
+        let ty = self.ty();
+        if ty == PQ_AUTH_TX_TYPE {
+            return keccak256(typed(ty, &self.single_fields()));
+        }
+        keccak256(typed(ty, &self.unsigned()))
     }
 
     /// Whether the transaction is the one of its batch that carries the
@@ -1516,6 +1534,29 @@ mod tests {
             let mut tx = auth(ML_DSA_87);
             tx.alg_id = unknown;
             assert!(refused(Tx::Auth(tx)));
+        }
+    }
+
+    #[test]
+    fn standalone_message_matches_wire_without_its_signature() {
+        let mut tx = auth(crate::ML_DSA_65);
+        for data_len in [0, 1, 55, 56, 256] {
+            tx.data = bytes(data_len);
+            if data_len == 256 {
+                tx.authorization_list
+                    .push(Authorization::Pq(pq_tuple(ML_DSA_87)));
+            }
+            let wire = tx.encode();
+            let fields = payload(&mut &wire[1..]).unwrap();
+            let unsigned = &fields[..fields.len() - tx.pq_signature.length()];
+            let mut expected = vec![PQ_AUTH_TX_TYPE];
+            Header {
+                list: true,
+                payload_length: unsigned.len(),
+            }
+            .encode(&mut expected);
+            expected.extend_from_slice(unsigned);
+            assert_eq!(tx.message(), keccak256(expected));
         }
     }
 

@@ -292,6 +292,9 @@ pub fn check<'a, E>(
         Err(why) => return Ok(Err(why)),
     };
     if let PqTx::Auth(auth) = pq {
+        if auth.authorization_list.is_empty() {
+            return Ok(Ok(checked));
+        }
         match member_checks(auth, params, height, &mut slot)? {
             Ok(member) => checked.tuples.extend(member.tuples),
             Err(why) => return Ok(Err(why)),

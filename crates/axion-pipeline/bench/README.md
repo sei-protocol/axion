@@ -1543,3 +1543,179 @@ labels restored in reverse order. Each timed replay covers
 20,000 distinct inputs in 40 roads. The six ERC-20 fixtures come
 first in the forward run. Controls use transfers, transfers to a
 shared recipient, a shared order book and skewed flow.
+
+## ERC-20 execution during sender recovery
+
+Three revisions separate the changes. `0daf56a` adds optional timing to
+the replay, `53553fb` uses each recipient's ordered positions to predict
+balance boundaries and `881da85` sends private VM writes directly to the
+lane. All three use nine execution workers, eight recovery workers and
+eight sealing workers here.
+
+A balance prediction used to scan the entire suffix for each tracked
+first argument. The new loop skips positions already executed by the
+prefix, then reads amounts only at that group's positions. It still
+emits an opening and closing balance for every lane. A lane can read
+the slot even when none of its calls name that recipient.
+
+A private call now forwards sender accounts, fees and target slots to
+its own speculative state. Ordinary STM still collects the writes for
+publication. Both paths use the same balance checks and write conversion.
+The private path drops the whole trial if a later write or read is
+disallowed, or if certification fails. Tests cover a final deposit that
+overflows after several empty lanes and a final outside account read
+after valid storage updates.
+
+### How much execution overlaps decoding?
+
+Set `AXION_FOLLOW_OVERLAP_TIME=1` with `AXION_FOLLOW_ENGINE_TIME=1`.
+The harness records two ordered lists of monotonic intervals and
+intersects them after the replay. The decoder interval includes parsing,
+sender recovery and waits inside the decode call. It excludes waiting
+for queue space. This measures common elapsed time. It cannot tell
+whether both threads were running on CPUs, or how much the overlap
+caused any particular delay. The inline profile must report zero.
+
+On the six ERC-20 fixtures with `53553fb`, the overlap accounted for
+83.24% of engine time with a cold sender cache and 22.59% with a full
+cache, summing durations across replays. With cold inputs, comparing
+queued and inline decoding in the same fixture, pass and direction
+gave **20.68% higher median throughput** for queued decoding. It won
+21 of 24 comparisons even though the median engine time increase was
+107.58%. The corresponding baseline results were +16.57% throughput
+and +86.68% engine time. The inline comparison measures the value of
+pipelining. Neither figure measures the gain from changing the VM.
+
+### End-to-end signed follower replays
+
+Each [follower pair](follower-engine-overlap.csv) compares two
+20,000-transaction replays. The first comparison isolates the indexed
+predictor, the second adds direct writes to the indexed build and the
+last compares both changes together against the timing baseline.
+All 448 timed replays agreed with the same sequential references on gas
+and the application, legacy, state, BUD and receipt hashes. These cover
+17,920 road executions from 320 distinct roads.
+
+The six ERC-20 fixtures contribute 24 pairs per row below. Median
+throughput uses the median of baseline wall time divided by candidate
+wall time, minus one. The pooled result divides total times. CPU and
+engine savings use the median fractional reduction in time. A positive
+value means less time. The inline profile has a cold cache.
+
+| Change | Sender cache | Median throughput | Pooled | Wins | CPU saved | Engine time saved |
+|---|---|---:|---:|---:|---:|---:|
+| Indexed | Cold | +1.56% | +1.46% | 16/24 | +1.89% | +3.34% |
+| Indexed | Inline | −0.94% | +3.79% | 11/24 | +0.48% | −1.34% |
+| Indexed | Full | −2.18% | −0.66% | 9/24 | −1.40% | +0.81% |
+| Direct writes | Cold | −0.28% | +6.04% | 12/24 | −2.36% | −0.60% |
+| Direct writes | Full | +8.50% | +6.25% | 17/24 | +4.19% | +8.35% |
+| Combined | Cold | +7.60% | +15.81% | 15/24 | −0.76% | +10.85% |
+| Combined | Full | +8.17% | +15.99% | 14/24 | −0.99% | +10.09% |
+
+The combined cold result was +10.27% forward and +4.60% in reverse.
+Dropping any one ERC-20 fixture left a median between +4.60% and +8.63%.
+However, separating pairs by which build ran first gave −2.08% when
+the baseline ran first and +10.27% when the candidate ran first.
+
+With a full cache, the combined result was +3.61% forward and +16.57%
+in reverse. Dropping `multi-8` alone changed the median to −2.34%.
+CPU time rose slightly at both cache levels. The separate comparisons
+ran at different times on a shared host. Their percentages cannot be
+added to predict the result of the combined run.
+
+The two controls also show how noisy these measurements are. Cold
+`transfer-hub` gained 72.23% at the median across just four pairs,
+even though it does not use recipient prediction or private contract
+writes. Fully cached `flow-zipf` lost 0.40% in four pairs. These runs
+establish a reduction in temporary storage and repeated scans. The
+size of any sustained throughput gain remains uncertain. Worker counts
+and node defaults are unchanged.
+
+### Work removed on the six signed ERC-20 fixtures
+
+One pass covers 240 roads of 500 calls. Both revisions certified 116,943
+private calls, with zero discarded calls or prefixes. The other 3,057
+calls ran as opening prefixes. Direct delivery removes a temporary
+write vector for each of those 116,943 private calls. Every transaction
+still runs the VM.
+
+The [road measurements](erc20-private-writes-roads.csv) include a bound
+on prediction work. For these fixtures, count the repeated first ABI
+arguments on each road. If the largest group has at most 56 members
+(the ceiling of 500 divided by nine), the executor assigns queues by
+argument and skips prediction. Otherwise the number of repeated groups
+is `predicted`. This counts one group on 64 roads, two on 40 and eight
+on 80. The remaining 56 roads skip prediction.
+
+The old loop inspected `predicted × verified` suffix transactions per
+road. The new groups are disjoint, giving an upper bound of `verified`
+visits on roads with predictions and zero elsewhere. Use the actual
+verified suffix length after canonical ordering. Across the 240 roads,
+**370,540 inspections fall to at most 89,055**, a reduction of at least
+75.96%. This counts only the transaction visits in the prediction loop.
+Grouping, position lookup, prefix search and checking every lane
+boundary still cost time.
+
+### Isolated VM timing
+
+The frontier driver alternated builds after every road. The combined
+changes won 728 of 1,440 engine comparisons. Median engine throughput
+rose 0.51% and pooled throughput rose 4.98%. Measuring all stages
+together gave −1.21% median and +0.95% pooled.
+
+Order dominated the VM measurement. Median engine throughput changed
+by −10.51% when the baseline ran first and +11.86% when the candidate
+ran first. To give each road and order equal weight, take the median
+baseline-to-candidate engine time ratio for each order on that road,
+then the geometric mean of the two ratios. The median of those 240
+ratios gives **+0.09%** with 122 wins. There is no convincing isolated
+VM speedup here.
+
+Both builds matched the sequential gas, hashes and receipt counts
+throughout. A separate `CHECK_OUTPUT=1` pass compared each individual
+outcome against sequential execution for all 120,000 inputs per build.
+
+### Reproduce the sender overlap and private write tests
+
+Build each revision on Linux with Rust 1.101.0. Copy both executables
+before changing revisions. The follower binaries are `BASE`, `INDEX` and
+`DIRECT` in the order listed above. The corresponding first and last
+frontier executables are `OLD` and `NEW`. Use the same signed fixtures as
+the fixed-width comparison.
+
+```sh
+cargo test --release --locked --lib -p axion-pipeline --features pq,exact-repair --no-run
+cargo build --release --locked -p axion-giga --features pq,exact-repair --example frontier
+
+BENCH=crates/axion-pipeline/bench
+LAB=crates/axion-giga/examples/frontier
+export ENGINE=1 ROAD=500 PASSES=2
+export AXION_FOLLOW_BULK=1 AXION_FOLLOW_ORACLE=1
+export AXION_FOLLOW_ENGINE_TIME=1 AXION_FOLLOW_CPU_TIME=1 AXION_FOLLOW_OVERLAP_TIME=1
+export RAYON_NUM_THREADS=9 AXION_RECOVER_THREADS=8 AXION_SEAL_THREADS=8
+ERC=$(printf "$LOADS/%s," blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8)
+ERC=${ERC%,}
+FIXTURES="$ERC,$LOADS/transfer-hub,$LOADS/flow-zipf"
+reverse_fixtures() {
+    python3 -c "import sys; print(','.join(reversed(sys.argv[1].split(','))))" "$1"
+}
+compare_replays() {
+    export PROFILES="$1"
+    AXION_FOLLOW_BENCH="$FIXTURES" python3 -B "$BENCH/paired.py" "$2" "$3" "$4-fwd" --samples
+    AXION_FOLLOW_BENCH="$(reverse_fixtures "$FIXTURES")" python3 -B "$BENCH/paired.py" "$3" "$2" "$4-rev" --samples
+}
+compare_replays 0,inline,100 "$BASE" "$INDEX" index
+compare_replays 0,100 "$INDEX" "$DIRECT" writes
+
+export FOLLOW_PLAN=1
+CHECK_OUTPUT=1 python3 -B "$LAB/stages.py" "$OLD" "$NEW" "$ERC" 20000 500 9 1 1 > check-roads.csv
+python3 -B "$LAB/stages.py" "$OLD" "$NEW" "$ERC" 20000 500 9 3 1 > roads-fwd.csv
+python3 -B "$LAB/stages.py" "$NEW" "$OLD" "$(reverse_fixtures "$ERC")" 20000 500 9 3 1 > roads-rev.csv
+unset FOLLOW_PLAN
+compare_replays 0,100 "$BASE" "$DIRECT" combined
+```
+
+The follower CSV combines the six `samples.csv` files. In both datasets
+`base` is the earlier revision and `test` is the later revision, including
+in reverse runs. The `first` column records which ran first. All durations
+are in nanoseconds.

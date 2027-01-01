@@ -1794,6 +1794,147 @@ outcomes and agreed on counts, gas and the application, legacy,
 state, BUD and receipt hashes. All 384 follower replays matched
 the same sequential references for the six fixtures.
 
+## Private storage journals
+
+Compared with `4e3f357`, revision `483836b` reduces the storage that
+private lanes reserve for VM accesses and the space used to check
+slot ownership. The interpreter, undo journal, gas, refunds and
+sequential reference are unchanged.
+
+A range with predicted balance slots reserves one entry per call plus
+one per predicted key. The previous reservation was eight per call.
+This estimate only sizes the allocation. A call can read or write as
+many additional slots as before. Lanes without predictions keep their
+previous reservation.
+
+After all workers finish, certification borrows the key of each slot
+and, for a writer, its final value. The lane maps stay alive and
+immutable through the sort. Ordering and equality compare all 256
+bits of the key. A read-only slot carries no value in the sort, even
+if a reverted call was its only reader. A write of zero carries a
+value. Equal keys can occur in multiple lanes only when every
+occurrence is a read. Each predicted balance still has one writer
+representing its checked closing value.
+An independent lane reading that balance invalidates the trial.
+
+### Allocation measurements
+
+One [untimed pass](../axion-pipeline/bench/storage-journal-capacity.csv)
+covered 240 token roads. The 2,646 nonempty lanes with predictions
+ran 64,564 calls and seeded 3,870 balances. Their maps held 82,913
+entries before removing those balances. The new maps grew
+during execution in 146 lanes (5.52%). The other 1,692 nonempty
+lanes had no predictions.
+
+| ERC-20 work | Before | After | Reduction |
+| --- | ---: | ---: | ---: |
+| Entries requested on predicted lanes | 516,512 | 68,434 | 86.75% |
+| Initial map capacity on those lanes | 564,760 | 122,682 | 78.28% |
+| Final map capacity on those lanes | 564,760 | 125,972 | 77.69% |
+| Bytes per sort entry on this host | 72 | 16 | 77.78% |
+| Bytes for 142,667 sort entries across all lanes | 10,272,024 | 2,282,672 | 77.78% |
+
+Map capacity is the sum of `HashMap::capacity()` over those lanes.
+Sort bytes count the elements of the temporary array. These totals
+accumulate over a pass and give no measure of peak process memory.
+The order book had no predicted lanes and 159,360 sort entries.
+The native transfers and mixed control never used this check.
+
+### Isolating the changes
+
+Each [trial](../axion-pipeline/bench/storage-journal-trials.csv)
+compared two settings of one executable on the same roads, using the
+[four-call timing loop](#isolating-the-instruction-replacement).
+Positive CPU numbers mean less process CPU time. Each ERC-20 row
+summarises 1,440 pairs over 240 roads. The trials have separate
+controls and their gains cannot be added.
+
+| ERC-20 trial | Engine balanced | Engine pooled | CPU saved balanced | CPU saved pooled |
+| --- | ---: | ---: | ---: | ---: |
+| Direct warm SSTORE on touched accounts | +0.24% | −0.19% | +0.83% | +0.49% |
+| Defer empty caller bytecode | +0.07% | +2.07% | +0.15% | +1.01% |
+| Smaller initial reservation alone | +0.84% | +3.14% | +1.10% | +1.82% |
+| Merge senders concurrently with certification | −0.88% | −1.74% | −2.05% | −2.17% |
+| Sort pointers after draining lane maps | +1.56% | −1.27% | +0.48% | −0.36% |
+| Smaller reservation and direct borrowing | +1.66% | −0.04% | +1.15% | +0.59% |
+
+Only the last row is in the worker. In the [paired observations](../axion-pipeline/bench/storage-journal-same-build.csv)
+the candidate used less CPU on 148 of 240 token roads. Control
+throughput rose 1.26% at the balanced median while CPU rose 0.01%.
+On the order book pooled throughput fell 0.09% and CPU rose 0.62%.
+The allocation reduction is clearer than the effect on speed.
+
+### Release builds
+
+Two [paired launches](../axion-pipeline/bench/storage-journal-roads.csv)
+used the same build ordering and [balanced ratios](#paired-execution-times)
+as the interpreter study. Engine throughput on ERC-20 changed by
+−1.54% in the first launch and +0.15% in the second. Both builds
+verified the same 119,377 private calls per pass, with no discards,
+fallbacks, retries or reruns on the six token fixtures.
+
+| Workload | Engine balanced | Engine pooled | Whole road balanced | Whole road pooled |
+| --- | ---: | ---: | ---: | ---: |
+| ERC-20 | −0.73% | +1.75% | +0.28% | +0.15% |
+| Order book | −0.13% | −0.21% | +0.42% | −0.95% |
+| All four controls | −0.22% | −3.46% | +0.26% | −1.32% |
+
+The ERC-20 engine was faster on 227 of 480 road and launch pairs.
+The whole road was faster on 261. The data support treating the
+whole-road result as flat. Even the mixed control, which never
+entered the ownership sort, lost 4.30% pooled on the whole road.
+
+### Concurrent replay
+
+The [concurrent follower](../axion-pipeline/bench/storage-journal-follower.csv)
+ran with a full sender cache and nine execution, eight recovery and
+eight sealing workers. Each launch has 48 comparisons. A comparison
+uses two processes per build on the same 20,000 signed transfers.
+These measurements exclude networking and consensus.
+
+| Launch | Engine median | Execution CPU saved | Process CPU saved | Follower median | Follower pooled | Follower wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | +5.03% | +1.38% | +1.19% | +1.05% | +1.13% | 26/48 |
+| 2 | −0.03% | −0.90% | −0.90% | −0.93% | +0.29% | 21/48 |
+| Combined | +1.67% | −0.19% | +0.14% | −0.20% | +0.70% | 47/96 |
+
+Mean wall time per 20,000 transfers went from 116.39 to 115.58 ms
+(171,833 to 173,041 transfers per second pooled). The mean engine
+time fell from 49.69 to 48.55 ms. Planning outside the engine rose
+from 50.76 to 51.42 ms. Execution CPU rose by 0.20% pooled.
+
+Results varied by fixture. Follower throughput rose 7.74% pooled
+on `skew-8` and fell 5.49% on `multi-held`. Omitting one fixture at
+a time gave a pooled change between −0.71% and +2.11%. Even two
+processes running the same build had a median absolute gap of 9.73%
+on the reference and 12.08% on the candidate, measured relative
+to the pair's mean wall time. We kept the change for its lower
+storage requirements. There is no clear follower speedup here.
+
+### Reproduction and checks
+
+Use the [interpreter comparison](#reproducing-the-interpreter-comparison)
+with `4e3f357` and `483836b`, keeping the two-entry digest cache
+enabled in both. For capacity counts, replay one pass of the ten
+fixtures with each reservation policy. Count requested size, capacity
+after seeding and capacity just before boundary removal on lanes with
+predictions. Count sort entries including the final closing values.
+For the same-build comparison, switch only the reservation policy and
+the sort input between the two revisions. The timing loop stays
+outside the release builds.
+
+The ownership test exercises both sides of the parallel sort threshold.
+It checks equal keys at distinct addresses, shared reads, explicit
+zero writes and both read/write and write/write conflicts. The
+existing adjacent-queue test adds 48 extra storage reads beyond the
+predicted balances.
+
+The [differential checks](#differential-checks) used `CHECK_OUTPUT=1`
+on 556,000 signed inputs in the default engine and 56,000 each in
+modes 51 and 52. Both builds matched the sequential outcomes and
+agreed on gas, counts and all five output hashes. All 384 follower
+replays matched their sequential references.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)

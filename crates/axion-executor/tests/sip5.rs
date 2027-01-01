@@ -1083,6 +1083,52 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
 }
 
 #[test]
+fn single_transfers_agree_across_the_authorization_budget_boundary() {
+    let sender = address(&classical(1));
+    let to = address(&classical(2));
+    let key = pq(ML_DSA_65, 1);
+    let txs = vec![
+        pq_transfer(sender, &key, None, 1, to),
+        pq_transfer(sender, &pq(ML_DSA_65, 9), None, 2, to),
+        pq_transfer(sender, &key, None, 0, to),
+        pq_transfer(sender, &key, None, 2, to),
+    ];
+    let total: u64 = txs
+        .iter()
+        .map(|raw| Tx::decode(raw).unwrap().auth_bytes())
+        .sum();
+    let run = |budget| {
+        let mut chain = Chain::with(&Sequential, |params| {
+            params.max_auth_bytes_per_block = budget;
+        });
+        chain.bind_genesis(sender, &key, 1);
+        chain.block(txs.clone())
+    };
+
+    // At one byte short the ordered checks must still admit the last transfer.
+    // The bad signature consumes its bytes, but the stale nonce spends none.
+    let full = run(total);
+    let tight = run(total - 1);
+    assert_eq!(
+        refused(&txs, &full),
+        [
+            None,
+            Some("signatures do not authorize the sender in its mode"),
+            Some("transaction below its sender's nonce"),
+            None,
+        ]
+    );
+    assert_eq!(full.txs, [0, 3]);
+    assert!(full.receipts.iter().all(|receipt| receipt.status));
+    // The registry stores the budget, so each chain has its own EVM lattice.
+    assert_eq!(tight.txs, full.txs);
+    assert_eq!(tight.receipts, full.receipts);
+    assert_eq!(tight.gas_used, full.gas_used);
+    assert_eq!(tight.writes, full.writes);
+    assert_eq!(tight.rejected, full.rejected);
+}
+
+#[test]
 fn live_authorization_rejects_transactions_after_rotation_in_same_block() {
     let owner = classical(1);
     let recipient = address(&classical(2));

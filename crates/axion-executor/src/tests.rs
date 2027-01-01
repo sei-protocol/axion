@@ -52,6 +52,38 @@ fn prepared_candidates_preserve_input_and_check_the_execution_fee() {
 
 #[test]
 #[cfg(feature = "pq")]
+fn candidate_ranking_keeps_first_bid_and_removals_across_parallel_threshold() {
+    use axion_ordering::Removal;
+    let bid = |nonce, cap, tip| {
+        let (raw, _) = sign(TxEip1559 {
+            chain_id: 713_715,
+            nonce,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: cap,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            ..Default::default()
+        });
+        decode(&raw).unwrap()
+    };
+    let low = bid(0, 10, 1);
+    let mut high = [bid(1, 10, 2), bid(2, 10, 2)];
+    high.sort_by_key(|tx| tx.hash);
+    for n in [8_191, 8_192, 8_193] {
+        let mut txs = vec![low.clone(); n];
+        txs[1] = high[1].clone();
+        txs[n - 2] = bid(3, 6, 1);
+        txs[n - 1] = high[0].clone();
+        let mut cut = cut::Cut::new(txs);
+        cut.candidates(U256::from(7));
+        assert_eq!(cut.positions, [n - 1, 1, 0]);
+        assert_eq!(cut.removed[Removal::InvalidFee as usize], 1);
+        assert_eq!(cut.removed[Removal::Duplicate as usize], (n - 4) as u64);
+    }
+}
+
+#[test]
+#[cfg(feature = "pq")]
 fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
     let env = Env {
         chain_id: 1,

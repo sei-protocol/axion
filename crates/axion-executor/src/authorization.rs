@@ -74,6 +74,70 @@ impl Unit<'_> {
     }
 }
 
+const STALE: &str = "transaction below its sender's nonce";
+
+fn stale(tx: &DecodedTx, state: &dyn PreState) -> Result<bool, StateReadError> {
+    if tx.pq.is_none() {
+        return Ok(false);
+    }
+    let sender = state.account_without_code(Address::from(tx.sender))?;
+    Ok(tx.nonce() < sender.map_or(0, |account| account.nonce))
+}
+
+// Reserve even the bytes of transactions that may fail a precheck. If the
+// entire block fits, no earlier refusal can affect a later debit. Batches
+// always need the ordered path to match followers and share their cost.
+fn singles_fit(txs: &[DecodedTx], mut budget: u64) -> bool {
+    txs.iter().all(|tx| {
+        axion_evm_tx::batch_member(tx).is_none()
+            && tx
+                .pq
+                .as_ref()
+                .is_some_and(|pq| axion_pq_auth::auth::debit(&mut budget, pq.auth_bytes()))
+    })
+}
+
+fn authorize_singles(
+    env: &Env,
+    txs: &[DecodedTx],
+    state: &dyn PreState,
+    params: &Params,
+) -> Result<Authorization, EngineError> {
+    let slot = |slot| state.storage(REGISTRY, slot);
+    let verdicts: Vec<_> = txs
+        .par_iter()
+        .map(|tx| {
+            if stale(tx, state)? {
+                return Ok(Ok(Some(STALE)));
+            }
+            Ok(match axion_evm_tx::check(tx, params, env.number, slot)? {
+                Ok(checked) => checked.verify(params, env.number, slot).map(Result::err),
+                Err(why) => Ok(Some(why)),
+            })
+        })
+        .collect();
+    // Preserve the ordered path's error precedence: the first state error
+    // during prechecks wins over any error reading a verification key.
+    let mut auth = Authorization::default();
+    let mut key_error = None;
+    for (i, result) in verdicts.into_iter().enumerate() {
+        match result.map_err(EngineError::State)? {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                auth.refused.resize(txs.len(), None);
+                auth.refused[i] = Some(why);
+            }
+            Err(error) => {
+                key_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = key_error {
+        return Err(EngineError::State(error));
+    }
+    Ok(auth)
+}
+
 /// Why SIP-5 refuses each of `txs` in the block at `env`, `None` for one it
 /// permits; empty when it permits all. Every signature is checked against
 /// the registry as `state` has it when the block begins, so the checks run
@@ -92,6 +156,9 @@ fn unauthorized(
 ) -> Result<Authorization, EngineError> {
     let slot = |slot| state.storage(REGISTRY, slot);
     let params = Params::read(slot).map_err(EngineError::State)?;
+    if singles_fit(txs, params.max_auth_bytes_per_block) {
+        return authorize_singles(env, txs, state, &params);
+    }
     // Each leader names its own members. A follower has no signature or
     // proof field, so its signing hash identifies its entire envelope.
     let followers =
@@ -133,11 +200,8 @@ fn unauthorized(
                 return Ok(Err(axion_evm_tx::BEFORE_BATCHES));
             }
             let first = &txs[unit.indices()[0]];
-            if first.pq.is_some() {
-                let sender = state.account_without_code(Address::from(first.sender))?;
-                if first.nonce() < sender.map_or(0, |account| account.nonce) {
-                    return Ok(Err("transaction below its sender's nonce"));
-                }
+            if stale(first, state)? {
+                return Ok(Err(STALE));
             }
             if let Unit::Batch { members, .. } = unit {
                 if axion_evm_tx::batch_len(members) == members.len() {

@@ -114,6 +114,8 @@ The queue holds at most 1,024 transactions and 8 MiB of signed bytes, with at mo
 
 Each expiry height can hold at most 8,192 transaction and symbol rows combined, plus up to 512 index pages. Closing an ID releases its symbol slots and keeps its transaction row charged until expiry. The temporary completion allowance also applies at this limit. Restore reconstructs the counts and rejects overfull checkpoints.
 
+On large roads, the accumulator can look up each ID once and combine its storage charges. It does this only if every candidate ID would fit as a new entry with its full repair allowance. Otherwise it checks capacity at each finalized position, including the temporary completion rule. In both paths the first accepted position determines expiry index order, and the position that reaches the threshold determines priority. Workers share temporary storage for short symbol rows. Only rows that remain pending get copied out of their shared pages before the road finishes.
+
 ## PIVOT-K and repair rounds
 
 The [Sedna mechanism design paper](https://arxiv.org/abs/2603.17614v1) describes the payout rule in §5 and the sender ratchet in §7. For a successful decode, count the first `K = decode_threshold` distinct symbols in finalized resolution order. Each counts once for the lane that first supplied it. Include temporary completion rows at capacity, up to the same threshold. Further repair rows do not change the prefix. The accumulator reports each lane's share count and its provisional allocation of `shares × floor(bounty / K)`. The remainder stays unallocated. A bounty below `K` yields no payout entries.

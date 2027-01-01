@@ -1330,6 +1330,7 @@ dependencies = [
 name = "axion-sedna"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "ed25519-dalek",
  "rayon",
  "sha2 0.10.9",

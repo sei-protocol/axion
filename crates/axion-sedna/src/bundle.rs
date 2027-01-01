@@ -600,18 +600,47 @@ impl<'a> WireBundle<'a> {
         })
     }
 
-    fn symbols(&self) -> impl ExactSizeIterator<Item = (u32, Vec<u8>)> + 'a {
+    fn symbols(&self) -> impl ExactSizeIterator<Item = (u32, &'a [u8])> + 'a {
         let stride = SYMBOL_META_OVERHEAD + usize::from(self.header.pre.symbol_len);
-        self.rows.chunks_exact(stride).map(|row| {
-            (
-                u32::from_be_bytes(row[..4].try_into().unwrap()),
-                row[4..].to_vec(),
-            )
-        })
+        self.rows
+            .chunks_exact(stride)
+            .map(|row| (u32::from_be_bytes(row[..4].try_into().unwrap()), &row[4..]))
     }
 }
 
-pub(crate) type CandidateRows = smallvec::SmallVec<[(u32, Vec<u8>); 1]>;
+pub(crate) type CandidateRows = smallvec::SmallVec<[(u32, bytes::Bytes); 1]>;
+
+/// Each parsing job packs short-lived rows into shared pages. A surviving row
+/// must leave its page before the next cut so one partial ID cannot pin
+/// the rest of the page outside the retained-symbol budget.
+#[derive(Default)]
+pub(crate) struct RowPool(Option<bytes::BytesMut>);
+
+impl RowPool {
+    const PAGE: usize = 32 * 1024;
+    const MAX_SHARED: usize = Self::PAGE / 4;
+
+    pub(crate) fn new(pooled: bool) -> Self {
+        Self(pooled.then(bytes::BytesMut::new))
+    }
+
+    fn copy(&mut self, data: &[u8]) -> bytes::Bytes {
+        let Some(page) = self.0.as_mut().filter(|_| data.len() <= Self::MAX_SHARED) else {
+            return bytes::Bytes::copy_from_slice(data);
+        };
+        if page.capacity() < data.len() {
+            *page = bytes::BytesMut::with_capacity(Self::PAGE);
+        }
+        page.extend_from_slice(data);
+        page.split().freeze()
+    }
+
+    pub(crate) fn detach(data: &mut bytes::Bytes) {
+        if data.len() <= Self::MAX_SHARED {
+            *data = bytes::Bytes::copy_from_slice(data);
+        }
+    }
+}
 
 /// Every distinct lane folds its own rows and proof. Only identical
 /// header inputs, including the resulting message, can share a slot.
@@ -629,6 +658,12 @@ pub(crate) struct Candidate {
     pub(crate) lane: LaneKey,
     pub(crate) symbols: CandidateRows,
     lane_check: Option<Box<LaneReceipt>>,
+}
+
+impl Candidate {
+    pub(crate) fn group(&self, offsets: &[Vec<usize>]) -> usize {
+        offsets[self.shard][self.slot]
+    }
 }
 
 struct HeaderCheck {
@@ -671,6 +706,7 @@ impl RoadHeaders {
         raw: &[u8],
         lane: LaneKey,
         height: u64,
+        rows: &mut RowPool,
     ) -> Result<Candidate, BundleError> {
         let wire = WireBundle::parse(raw)?;
         wire.header
@@ -701,7 +737,10 @@ impl RoadHeaders {
             shard,
             slot,
             lane,
-            symbols: wire.symbols().collect(),
+            symbols: wire
+                .symbols()
+                .map(|(i, data)| (i, rows.copy(data)))
+                .collect(),
             lane_check,
         })
     }
@@ -772,6 +811,14 @@ pub(crate) struct RoadSignatures {
 }
 
 impl RoadSignatures {
+    pub(crate) fn headers(
+        &self,
+    ) -> impl Iterator<Item = impl ExactSizeIterator<Item = &HeaderInputs>> {
+        self.shards
+            .iter()
+            .map(|shard| shard.iter().map(|check| &check.input))
+    }
+
     pub(crate) fn row_hint(&self, candidate: &Candidate) -> usize {
         self.shards[candidate.shard][candidate.slot].round_lanes
     }
@@ -893,7 +940,7 @@ impl Bundle {
         Ok(Self {
             tx_id: wire.tx_id,
             lane: wire.lane,
-            symbols: wire.symbols().collect(),
+            symbols: wire.symbols().map(|(i, data)| (i, data.to_vec())).collect(),
             header: wire.header,
             auth: match wire.auth {
                 WireAuth::Signature(sig) => BundleAuth::Signature(sig),
@@ -1246,14 +1293,23 @@ mod tests {
                         Ok(b)
                     });
                     let headers = RoadHeaders::new(1);
-                    match (owned, headers.prepare(0, raw, lane, height)) {
+                    match (
+                        owned,
+                        headers.prepare(0, raw, lane, height, &mut RowPool::default()),
+                    ) {
                         (Ok(a), Ok(b)) => {
                             let checks = headers.finish();
                             let input = checks.header(&b);
                             assert_eq!(a.header, input.header);
                             assert_eq!(a.tx_id, input.tx_id);
                             assert_eq!(a.lane, b.lane);
-                            assert_eq!(a.symbols, b.symbols.as_slice());
+                            assert_eq!(
+                                a.symbols,
+                                b.symbols
+                                    .iter()
+                                    .map(|(i, y)| (*i, y.to_vec()))
+                                    .collect::<Vec<_>>()
+                            );
                             assert_eq!(a.header_message(), input.message);
                             assert_eq!(a.lane_check().as_ref(), b.lane_check.as_deref());
                             assert_eq!(b.symbols.spilled(), rows > 1);
@@ -1286,7 +1342,13 @@ mod tests {
         let headers = RoadHeaders::new(bundles.size_hint().0.max(1));
         let candidates = bundles
             .enumerate()
-            .map(|(i, b)| Some(headers.prepare(i, &b.encode(), b.lane, 1).unwrap()))
+            .map(|(i, b)| {
+                Some(
+                    headers
+                        .prepare(i, &b.encode(), b.lane, 1, &mut RowPool::default())
+                        .unwrap(),
+                )
+            })
             .collect();
         (headers.finish(), candidates)
     }

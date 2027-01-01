@@ -82,7 +82,7 @@ pub struct RoadOutcome {
 struct Symbol {
     index: u32,
     lane: LaneKey,
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
 }
 
 /// Rows stay in first-arrival order for checkpoint slots and PIVOT-K.
@@ -110,7 +110,7 @@ impl Symbols {
     }
 
     // Both the wire and checkpoint decoders require nonzero, distinct indices.
-    fn push(&mut self, index: u32, lane: LaneKey, bytes: Vec<u8>) {
+    fn push(&mut self, index: u32, lane: LaneKey, bytes: bytes::Bytes) {
         debug_assert!(index > 0 && !self.contains(index));
         if index <= u64::BITS {
             self.prefix |= 1 << (index - 1);
@@ -197,6 +197,17 @@ fn compute_pivot_k(pre: &PreHeader, rows: &[Symbol], finishing: Option<&Finishin
 }
 
 impl Entry {
+    /// Keep only rows this ID can accept, in their original order.
+    /// The parser already rules out duplicate indices inside one wire.
+    fn additions(&self, incoming: &mut bundle::CandidateRows) -> Option<usize> {
+        let EntryState::Pending { pre, symbols, .. } = &self.state else {
+            return None;
+        };
+        incoming.retain(|(j, _)| !symbols.contains(*j));
+        incoming.truncate(max_rows(pre) - symbols.len());
+        (!incoming.is_empty()).then_some(symbols.len())
+    }
+
     fn retained_bytes(&self) -> usize {
         match &self.state {
             EntryState::Pending { pre, symbols, .. } => symbols.len() * row_bytes(pre),
@@ -250,6 +261,9 @@ pub struct PreparedRoad {
     checks: Option<bundle::RoadChecks>,
 }
 
+// Only large roads amortize a temporary ID table and shared row pages.
+const BULK_WIRES: usize = 1_024;
+
 type Wire<'a> = (LaneKey, &'a [u8]);
 
 struct DistinctBundles<'a> {
@@ -262,9 +276,8 @@ impl<'a> DistinctBundles<'a> {
         // Lane blocks normally arrive contiguously. Split only when no
         // validator reappears later, so duplicate checks never cross runs.
         // Fall back for small or highly fragmented roads.
-        const MIN_PARALLEL: usize = 1_024;
         const MIN_AVERAGE_RUN: usize = 16;
-        if bundles.len() < MIN_PARALLEL {
+        if bundles.len() < BULK_WIRES {
             return Self::index(bundles);
         }
         let mut seen = std::collections::HashSet::new();
@@ -345,10 +358,21 @@ impl PreparedRoad {
         } = DistinctBundles::new(bundles);
         // Reject malformed IDs and lane metadata before either signature check.
         let headers = bundle::RoadHeaders::new(distinct.len());
+        let pooled = distinct.len() >= BULK_WIRES;
+        // Bound partially filled pages even when few wires survive parsing.
+        let min_job = if pooled {
+            (distinct.len() / 64).min(256)
+        } else {
+            1
+        };
         let candidates: Vec<_> = distinct
             .par_iter()
             .enumerate()
-            .map(|(i, &&(lane, raw))| headers.prepare(i, raw, lane, height).ok())
+            .with_min_len(min_job)
+            .map_init(
+                || bundle::RowPool::new(pooled),
+                |rows, (i, &&(lane, raw))| headers.prepare(i, raw, lane, height, rows).ok(),
+            )
             .collect();
 
         Self {
@@ -404,6 +428,12 @@ pub struct Accumulator {
     pages: BTreeSet<(u64, usize)>,
 }
 
+/// One working entry per ID. The header index is for lookup only. All
+/// observable decisions still use the original finalized positions.
+struct RoadSlots {
+    index: Vec<Vec<usize>>,
+    entries: Vec<Option<([u8; 32], Entry)>>,
+}
 impl Default for Accumulator {
     fn default() -> Self {
         Self::new()
@@ -472,6 +502,57 @@ impl Accumulator {
         self.ingest_prepared_road(PreparedRoad::new(height, bundles), after_plain)
     }
 
+    // Only batch accounting if the whole cut fits even when every ID
+    // is new and retains its full repair allowance. This includes headers
+    // that later fail verification. Nothing is reserved by this check.
+    fn road_slots(&self, signatures: &bundle::RoadSignatures, n: usize) -> Option<RoadSlots> {
+        if n < BULK_WIRES {
+            return None;
+        }
+        // With few lanes per signature the extra table costs more than it saves.
+        let count = signatures.headers().map(|s| s.len()).sum::<usize>();
+        if count > n / 4 || count > self.capacity.max_ids.saturating_sub(self.entries.len()) {
+            return None;
+        }
+        // Different valid repair rounds can name the same ID. Give
+        // them one slot, independent of the order the workers ran in.
+        let mut ids = HashMap::with_capacity(count);
+        let mut expiries = BTreeMap::<u64, usize>::new();
+        let mut free = self.capacity.free_symbol_bytes;
+        let mut index = Vec::new();
+        for shard in signatures.headers() {
+            let mut offsets = Vec::with_capacity(shard.len());
+            for input in shard {
+                let next = ids.len();
+                let id = match ids.entry(input.tx_id) {
+                    hash_map::Entry::Vacant(slot) => {
+                        let pre = &input.header.pre;
+                        let rows = max_rows(pre);
+                        free = free.checked_sub(rows.checked_mul(row_bytes(pre))?)?;
+                        *expiries.entry(pre.expiry).or_default() += 1 + rows;
+                        slot.insert(next);
+                        next
+                    }
+                    hash_map::Entry::Occupied(slot) => *slot.get(),
+                };
+                offsets.push(id);
+            }
+            index.push(offsets);
+        }
+        for (expiry, extra) in expiries {
+            if self
+                .expiry
+                .get(&expiry)
+                .map_or(extra > MAX_EXPIRY_ROWS, |bucket| !bucket.fits(extra))
+            {
+                return None;
+            }
+        }
+        let mut entries = Vec::with_capacity(ids.len());
+        entries.resize_with(ids.len(), || None);
+        Some(RoadSlots { index, entries })
+    }
+
     /// Check each distinct lane bundle once in parallel. State changes and
     /// reconstruction priority still follow the full finalized order.
     pub fn ingest_prepared_road(&mut self, prepared: PreparedRoad, mut gas: u64) -> RoadOutcome {
@@ -500,6 +581,7 @@ impl Accumulator {
         // These rows never enter the checkpoint or its byte accounting.
         let mut finishing = BTreeMap::new();
         let mut scratch_left = bundle::MAX_BUNDLE_LEN;
+        let mut slots = self.road_slots(&signatures, candidates.len());
         for (position, (index, raw_len)) in order.into_iter().enumerate() {
             if !verified[index] {
                 outcome.dropped_invalid += 1;
@@ -526,58 +608,7 @@ impl Accumulator {
             let input = signatures.header(b);
             let pre = input.header.pre;
             let mut incoming = std::mem::take(&mut b.symbols);
-            let full = self.entries.len() >= self.capacity.max_ids;
-            let slot = self.entries.entry(input.tx_id);
-            let existing = match &slot {
-                hash_map::Entry::Occupied(slot) => {
-                    let EntryState::Pending { symbols, .. } = &slot.get().state else {
-                        continue;
-                    };
-                    incoming.retain(|(j, _)| !symbols.contains(*j));
-                    symbols.len()
-                }
-                hash_map::Entry::Vacant(_) if full => {
-                    outcome.dropped_capacity += 1;
-                    continue;
-                }
-                hash_map::Entry::Vacant(_) => 0,
-            };
-            incoming.truncate(max_rows(&pre) - existing);
-            if incoming.is_empty() {
-                continue;
-            }
-            if finishing.contains_key(&input.tx_id) {
-                // Keep only the first finishing bundle in finalized order.
-                outcome.dropped_capacity += 1;
-                continue;
-            }
-            let bucket = self.expiry.entry(pre.expiry).or_default();
-            let new_id = matches!(&slot, hash_map::Entry::Vacant(_));
-            if !bucket.fits(incoming.len() + usize::from(new_id))
-                || !self.capacity.charge(incoming.len() * row_bytes(&pre))
-            {
-                let can_finish = matches!(&slot, hash_map::Entry::Occupied(s)
-                    if s.get().ready_since.is_none())
-                    && existing + incoming.len() >= usize::from(pre.decode_threshold);
-                if can_finish && raw_len <= scratch_left {
-                    scratch_left -= raw_len;
-                    let ready = priority();
-                    finishing.insert(
-                        input.tx_id,
-                        Finishing {
-                            ready,
-                            lane: b.lane,
-                            rows: incoming,
-                        },
-                    );
-                    self.deferred.insert((ready, input.tx_id));
-                } else {
-                    outcome.dropped_capacity += 1;
-                }
-                continue;
-            }
-            bucket.symbols += incoming.len();
-            let entry = slot.or_insert_with(|| {
+            let mut create = |bucket: &mut ExpiryBucket| {
                 outcome.new_payloads += 1;
                 let ids = &mut bucket.ids;
                 self.pages
@@ -589,8 +620,8 @@ impl Accumulator {
                         pre,
                         commitment: input.header.commitment,
                         // Most round lanes contribute one row. This is only
-                        // an allocation hint. Capacity is charged above on
-                        // actual distinct rows and sparse survivors trim below.
+                        // an allocation hint. Charge only distinct rows and
+                        // trim sparse survivors after the solve.
                         symbols: Symbols {
                             rows: Vec::with_capacity(
                                 signatures.row_hint(b).min(max_rows(&pre)).min(32),
@@ -600,7 +631,74 @@ impl Accumulator {
                         persisted_slots: 0,
                     },
                 }
-            });
+            };
+
+            let entry = if let Some(slots) = &mut slots {
+                let index = b.group(&slots.index);
+                let (_, entry) = slots.entries[index].get_or_insert_with(|| {
+                    // Append the expiry ID on its first accepted position.
+                    let entry = self
+                        .entries
+                        .remove(&input.tx_id)
+                        .unwrap_or_else(|| create(self.expiry.entry(pre.expiry).or_default()));
+                    (input.tx_id, entry)
+                });
+                if entry.additions(&mut incoming).is_none() {
+                    continue;
+                }
+                entry
+            } else {
+                let full = self.entries.len() >= self.capacity.max_ids;
+                let slot = self.entries.entry(input.tx_id);
+                let existing = match &slot {
+                    hash_map::Entry::Occupied(slot) => {
+                        let Some(len) = slot.get().additions(&mut incoming) else {
+                            continue;
+                        };
+                        len
+                    }
+                    hash_map::Entry::Vacant(_) if full => {
+                        outcome.dropped_capacity += 1;
+                        continue;
+                    }
+                    hash_map::Entry::Vacant(_) => {
+                        incoming.truncate(max_rows(&pre));
+                        0
+                    }
+                };
+                if finishing.contains_key(&input.tx_id) {
+                    // Keep only the first finishing bundle in finalized order.
+                    outcome.dropped_capacity += 1;
+                    continue;
+                }
+                let bucket = self.expiry.entry(pre.expiry).or_default();
+                let new_id = matches!(&slot, hash_map::Entry::Vacant(_));
+                if !bucket.fits(incoming.len() + usize::from(new_id))
+                    || !self.capacity.charge(incoming.len() * row_bytes(&pre))
+                {
+                    let can_finish = matches!(&slot, hash_map::Entry::Occupied(s)
+                    if s.get().ready_since.is_none())
+                        && existing + incoming.len() >= usize::from(pre.decode_threshold);
+                    if can_finish && raw_len <= scratch_left {
+                        scratch_left -= raw_len;
+                        let ready = priority();
+                        finishing.insert(
+                            input.tx_id,
+                            Finishing {
+                                ready,
+                                lane: b.lane,
+                                rows: incoming,
+                            },
+                        );
+                        self.deferred.insert((ready, input.tx_id));
+                    } else {
+                        outcome.dropped_capacity += 1;
+                    }
+                    continue;
+                }
+                bucket.symbols += incoming.len();
+                slot.or_insert_with(|| create(bucket))
+            };
             let EntryState::Pending {
                 symbols,
                 persisted_slots,
@@ -610,7 +708,7 @@ impl Accumulator {
                 unreachable!("closed entries skipped above");
             };
             // The first append after a checkpoint marks the entire ID dirty.
-            if existing == usize::from(*persisted_slots) {
+            if symbols.len() == usize::from(*persisted_slots) {
                 self.dirty.insert(input.tx_id);
             }
             for (j, y) in incoming {
@@ -620,6 +718,28 @@ impl Accumulator {
                 let ready = priority();
                 entry.ready_since = Some(ready);
                 self.deferred.insert((ready, input.tx_id));
+            }
+        }
+
+        if let Some(slots) = slots {
+            // Previously retained rows already count against both limits.
+            // Every entry is back in the map before solving or expiring IDs.
+            for (tx_id, entry) in slots.entries.into_iter().flatten() {
+                if let EntryState::Pending {
+                    pre,
+                    symbols,
+                    persisted_slots,
+                    ..
+                } = &entry.state
+                {
+                    let added = symbols.len() - usize::from(*persisted_slots);
+                    self.capacity.free_symbol_bytes -= added * row_bytes(pre);
+                    self.expiry
+                        .get_mut(&pre.expiry)
+                        .expect("indexed ID")
+                        .symbols += added;
+                }
+                self.entries.insert(tx_id, entry);
             }
         }
 
@@ -694,10 +814,10 @@ impl Accumulator {
                 let mut pairs: Vec<(u32, &[u8])> = symbols
                     .rows
                     .iter()
-                    .map(|row| (row.index, row.bytes.as_slice()))
+                    .map(|row| (row.index, row.bytes.as_ref()))
                     .collect();
                 if let Some(extra) = extra {
-                    pairs.extend(extra.rows.iter().map(|(j, y)| (*j, y.as_slice())));
+                    pairs.extend(extra.rows.iter().map(|(j, y)| (*j, y.as_ref())));
                 }
                 pairs.sort_unstable_by_key(|&(j, _)| j);
                 let res = match codec::decode(
@@ -799,6 +919,11 @@ impl Accumulator {
                 }
                 let total = symbols.len() as u16;
                 if *persisted_slots < total {
+                    if candidates.len() >= BULK_WIRES {
+                        for row in &mut symbols.rows[usize::from(*persisted_slots)..] {
+                            bundle::RowPool::detach(&mut row.bytes);
+                        }
+                    }
                     // Distinguish waiting for more rows from waiting for a solve.
                     // Use the existing checkpoint cursor, also valid after restore.
                     if *persisted_slots == 0 && total < pre.decode_threshold {
@@ -858,13 +983,120 @@ mod tests {
     use crate::codec::Variant;
 
     #[test]
+    fn bulk_and_per_wire_accounting_agree_on_repairs_priority_and_expiry() {
+        use crate::bundle::build_round_bundles_from;
+
+        const IDS: usize = 96;
+        const GAS: u64 = 160_000;
+        let key = SigningKey::from_bytes(&[37; 32]);
+        let lanes: Vec<_> = (1..=12).map(|i| [i; 32]).collect();
+        let make = |nonce, start| {
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce,
+                expiry: 4,
+                fee_per_byte: 0,
+                gas_limit: GAS,
+                bounty: 601,
+                symbol_len: 64,
+                decode_threshold: 6,
+                symbols_per_lane: 2,
+                lanes: &lanes,
+                sigma: [7; SIGMA_LEN],
+            };
+            build_round_bundles_from(&key, &params, &[1; 320], start)
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|b| b.encode())
+                .collect::<Vec<_>>()
+        };
+        let wires: Vec<_> = (0..IDS as u64).map(|i| make(i, 1)).collect();
+        let mut bulk = Accumulator::new();
+        let mut reference = Accumulator::new();
+        // Force per-wire checks without actually rejecting any IDs.
+        reference.capacity.max_ids = IDS;
+        // Enter the large road with one closed and one partial ID.
+        let mut prefix = Vec::new();
+        for (i, &lane) in lanes[..3].iter().enumerate() {
+            prefix.push((lane, wires[0][i].as_slice()));
+            if i < 2 {
+                prefix.push((lane, wires[1][i].as_slice()));
+            }
+        }
+        let repair = make(2, 4);
+        let mut full = vec![(lanes[0], repair[0].as_slice()), (lanes[0], &[][..])];
+        for (i, &lane) in lanes.iter().enumerate() {
+            // Different crossing lanes and an exact repeat at each lane.
+            for (id, row) in wires.iter().enumerate().rev() {
+                if i != 1 || id % 2 == 0 {
+                    full.push((lane, row[i].as_slice()));
+                }
+            }
+            full.push(*full.last().unwrap());
+        }
+        let mut checkpoint = BTreeMap::new();
+        for (h, input, gas) in [
+            (1, prefix.as_slice(), GAS),
+            (2, full.as_slice(), 33 * GAS),
+            (3, &[][..], u64::MAX),
+            (4, &[][..], 0),
+        ] {
+            let road = PreparedRoad::new(h, input);
+            if h == 2 {
+                let slots = |a: &Accumulator| {
+                    a.road_slots(&road.signatures, road.candidates.len())
+                        .is_some()
+                };
+                assert!(slots(&bulk));
+                assert!(!slots(&reference));
+                let mut limited = Accumulator::new();
+                limited.capacity.free_symbol_bytes = 1;
+                assert!(!slots(&limited));
+                limited.capacity = Capacity::INITIAL;
+                limited.expiry.entry(4).or_default().symbols = MAX_EXPIRY_ROWS;
+                assert!(!slots(&limited));
+            }
+            let got = bulk.ingest_prepared_road(road, gas);
+            assert_eq!(got, reference.ingest_road_with_gas(h, input, gas));
+            assert_eq!(
+                bulk.capacity.free_symbol_bytes,
+                reference.capacity.free_symbol_bytes
+            );
+            let changes = bulk.take_changes();
+            assert_eq!(changes, reference.take_changes());
+            if h <= 2 {
+                for change in changes {
+                    if let Some(value) = change.value {
+                        checkpoint.insert(change.key, value);
+                    } else {
+                        checkpoint.remove(&change.key);
+                    }
+                }
+            }
+            if h == 2 {
+                assert_eq!(got.decoded.len(), 33);
+                assert_eq!(got.deferred_payload_roads, IDS - 34);
+                assert!(bulk.entries.values().all(|e| match &e.state {
+                    EntryState::Closed => true,
+                    EntryState::Pending { symbols, .. } =>
+                        symbols.rows.iter().all(|row| row.bytes.is_unique()),
+                }));
+                bulk = Accumulator::restore(3, |key| Ok(checkpoint.get(key).cloned())).unwrap();
+            }
+        }
+        assert!(bulk.entries.is_empty());
+        assert_eq!(bulk.capacity.free_symbol_bytes, MAX_RETAINED_SYMBOL_BYTES);
+    }
+
+    #[test]
     fn row_membership_and_maximum_match_sorted_indices() {
         let mut symbols = Symbols::default();
         let mut seen = BTreeSet::new();
         for index in [1, 64, 63, 1, 65, 64, 255, 65, 256, 2, u32::MAX, 127] {
             assert_eq!(symbols.contains(index), seen.contains(&index));
             if seen.insert(index) {
-                symbols.push(index, [0; 32], Vec::new());
+                symbols.push(index, [0; 32], bytes::Bytes::new());
             }
             assert_eq!(symbols.len(), seen.len());
             assert_eq!(symbols.last_index(), *seen.last().unwrap());

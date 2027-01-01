@@ -139,7 +139,7 @@ impl Entry {
             {
                 return Err("malformed Sedna symbol".into());
             }
-            symbols.push(index, lane, row[36..].to_vec());
+            symbols.push(index, lane, bytes::Bytes::copy_from_slice(&row[36..]));
         }
         Ok(Self {
             ready_since,

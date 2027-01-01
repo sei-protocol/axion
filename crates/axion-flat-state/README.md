@@ -549,6 +549,63 @@ delta together. Extending it with no writes keeps both and still
 issues a new revision. The tests compare sealed, unsealed and single-row
 application on resident and backed states.
 
+## Resident account lookups
+
+An account row uses a 25-byte address key with the physical nonce
+prefix. Each shard now stores those keys in a hash map. The ordered
+map holds the remaining rows, including storage, code and metadata.
+Both maps own the same kinds of shared handles as before. No key is
+stored in both maps. The hash and equality of a shared key use its
+bytes, so a borrowed slice finds the original allocation.
+
+An account deletion still follows the existing rules for fresh rows
+and base tombstones. A pending change takes precedence over either
+map. A miss in the resident layer can still read a frozen layer or
+another backing store. This change only accelerates the in-memory
+portion of that path.
+
+A storage or code prefix excludes the account map entirely. Prefixes
+that can include accounts scan its buckets, which may be expensive
+for a narrow address prefix or after substantial churn. A layer
+collects the combined rows in key order. On save we sort references
+to the accounts in one shard at a time and merge them with ordered
+rows by the full physical key. Miscellaneous keys can fall between
+two accounts. Deleted keys still follow written keys within each
+shard.
+
+### Lookup and save costs
+
+The [account benchmark](resident-accounts.csv) uses 32,768 different
+addresses with one nonce each. It reads them in the same order before
+and after freezing the state, checks the nonce sum and walks all
+shared changes. The final timer covers ordered traversal only. Disk
+writes, serialisation and syncing are outside it.
+
+| Operation, ms per 32,768 rows | Ordered tree | Split layout |
+| --- | ---: | ---: |
+| Read resident nonces | 6.63 | 3.03 |
+| Read through the frozen layer | 7.50 | 6.01 |
+| Enumerate one layer for saving | 0.18 | 2.72 |
+
+The table shows medians of six process medians per build. The median
+of paired time reductions was 54.44% for resident reads and 30.11%
+for frozen reads. The candidate had one slow frozen read run at
+29.81 ms. Ordered traversal became more expensive in every pair.
+The [concurrent follower measurements](../axion-pipeline/bench/README.md#resident-account-rows-and-follower-scheduling)
+use signed transactions and include apply. Neither experiment measures
+the total cost of keeping a persistent node up to date.
+
+For the baseline use `3734817` with the same ignored benchmark in
+`src/materialise.rs`. Alternate the two release test binaries for
+six pairs, reversing which runs first on each pair. The CSV retains
+all 12 iterations of every launch. Exclude iterations 0 and 1 before
+taking the process median.
+
+```sh
+cargo test --release --locked -p axion-flat-state --lib \
+  materialise::resident_accounts -- --exact --ignored --nocapture --test-threads=1
+```
+
 ## Reproduce
 
 From the repository root use the signed fixtures described in the

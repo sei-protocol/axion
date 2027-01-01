@@ -1380,3 +1380,166 @@ zero-based positions and timings for all four copies.
 ```sh
 python3 -B crates/axion-pipeline/bench/pool_controls.py "$BIN" pool-check
 ```
+
+## Routing and planning at fixed worker counts
+
+The [earlier pool experiment](#erc-20-follower-worker-pools) reduced
+VM parallelism and affected how Block-STM grouped transactions. Here
+both builds run at **9 execution, 8 recovery and 8 sealing workers**
+on the same shared nine-CPU Linux host. The baseline is `08f6e85` and the candidate is `d80aa34`.
+The candidate changes two parts of the follower.
+
+* Sealing records the [destination shard](../../axion-flat-state/README.md#routing-rows-during-sealing)
+  for each physical row as it computes the lattice delta. Apply uses
+  those destinations directly and batches adjacent shards to target
+  roughly 256 rows per task on average.
+* The executor gives Rayon a minimum split size of 64 for parent
+  nonce reads and for receipt construction. Larger receipt batches
+  also reuse the per-task log cache for more transactions.
+
+The VM worker count, pool defaults and 32-row lattice chunks stay
+unchanged. These comparisons measure the combined changes. Replays
+exclude networking, consensus and durable storage.
+
+### Full sender cache
+
+The [cached comparisons](follower-fixed-width.csv) use two copies
+of each build. Within each comparison we sum both copies' times
+before taking ratios. Throughput change is baseline wall time divided
+by candidate wall time, minus one. The pooled figure uses the total
+times across a group. Savings are one minus candidate time divided by
+baseline time. All columns except pooled throughput and counts report
+paired medians. Planning outside the VM is plan time less engine time.
+
+| Workload | Comparisons | Median throughput | Pooled throughput | Faster | CPU saved | Planning time saved outside VM | Apply time saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ERC-20 | 48 | +8.24% | +15.98% | 38 | +3.27% | +16.44% | +35.63% |
+| Controls | 32 | +15.43% | +12.05% | 22 | +8.65% | +16.64% | +36.74% |
+| `blend-erc20` | 8 | +20.84% | +21.40% | 6 | +3.04% | +12.91% | +25.45% |
+| `multi-held` | 8 | +5.45% | +9.64% | 6 | −1.21% | +6.42% | +41.73% |
+| `multi-2` | 8 | +38.07% | +29.54% | 7 | +3.74% | +27.87% | +42.74% |
+| `multi-8` | 8 | +5.30% | +0.28% | 6 | +8.34% | +8.57% | +36.33% |
+| `multi-16` | 8 | +7.65% | +26.59% | 7 | +11.20% | +20.53% | +40.89% |
+| `skew-8` | 8 | +1.35% | +16.55% | 6 | −2.42% | +15.15% | +33.16% |
+| `transfer` | 8 | +19.96% | +33.14% | 7 | +13.08% | +16.64% | +38.79% |
+| `transfer-hub` | 8 | +16.35% | +7.69% | 5 | +7.36% | +13.00% | +44.40% |
+| `clob-shared` | 8 | +9.18% | +12.50% | 5 | +12.29% | +16.12% | +34.40% |
+| `flow-zipf` | 8 | +12.03% | +8.18% | 5 | +0.98% | +17.65% | +39.68% |
+
+ERC-20 apply time fell in 42 of 48 comparisons. Engine time rose
+0.62% at the median and sealing time rose 9.66%. The two stages
+overlap. The sum of waits for sealing divided by total wall time was
+1.83% for each build. On the other four workloads that ratio rose
+from 0.82% to 1.38%. In particular, `flow-zipf` won five of eight
+comparisons at the original execution width.
+
+The magnitude is sensitive to scheduling. On ERC-20 the median
+throughput gain was 9.29% in forward order and 7.48% in reverse.
+Grouping by which build ran first within each comparison gave
+4.90% baseline-first and 15.08% candidate-first. Dropping each
+workload in turn gave gains from 6.05% to 9.29%.
+
+Two identical baseline processes differed by 21.66% in signed median
+throughput on ERC-20. The candidate copies differed by −0.39%. The
+median absolute wall-time difference divided by the two copies' mean
+was 33.85% and 28.80% respectively. Comparing each baseline copy
+separately with each candidate copy gave four positive median
+throughput changes, from 5.45% to 20.20%. The reduction in apply
+time was more consistent, from 27.69% to 37.47%.
+
+### Empty and partial sender cache
+
+The [lower-coverage checks](follower-fixed-width-mixed.csv) alternate
+one process per build. Each row compares the same fixture, profile
+and pass. The smaller sample and lack of duplicate processes make
+these results less precise than the full-cache comparison.
+
+| Workload | Comparisons | Median throughput | Pooled throughput | Faster | CPU saved | Planning time saved outside VM | Apply time saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ERC-20, 0% | 24 | −1.63% | +2.16% | 11 | +3.48% | +17.04% | +26.31% |
+| ERC-20, 50% | 24 | +5.49% | −3.50% | 14 | −0.65% | +8.05% | +27.07% |
+| Controls, 0% | 16 | −6.81% | +7.13% | 6 | +2.90% | +5.94% | +44.71% |
+| Controls, 50% | 16 | +15.02% | +21.30% | 11 | +8.46% | +13.06% | +47.89% |
+
+In these pairs the empty-cache medians and pooled results disagree.
+With ERC-20 and an empty cache, time inside the engine rose 22.82%
+at the median while apply time fell 26.31%. At half coverage the
+median ERC-20 throughput rose 5.49% and pooled throughput fell
+3.50%. The speedup at full coverage does not transfer reliably to
+lower coverage.
+
+### Empty-cache repeat with duplicate processes
+
+The disagreement in the empty-cache pairs prompted a second check,
+using the [four-process design](follower-fixed-width-cold.csv) from
+the full-cache comparison. It ran separately, with a different
+background load. The two empty-cache series are reported separately.
+
+| Workload | Comparisons | Median throughput | Pooled throughput | Faster | CPU saved | Planning time saved outside VM | Apply time saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ERC-20 | 48 | +7.26% | +10.08% | 36 | +2.85% | +20.36% | +26.33% |
+| Controls | 32 | +7.89% | +6.63% | 21 | +3.61% | +14.48% | +37.52% |
+| `blend-erc20` | 8 | +7.25% | +3.90% | 5 | +0.58% | +21.04% | +32.83% |
+| `multi-held` | 8 | +13.59% | +29.02% | 7 | +5.22% | +16.01% | +27.47% |
+| `multi-2` | 8 | +5.49% | +4.87% | 6 | +1.45% | +25.72% | −16.06% |
+| `multi-8` | 8 | +6.59% | +11.04% | 7 | +3.55% | +22.70% | +33.41% |
+| `multi-16` | 8 | +2.51% | −1.43% | 5 | +1.42% | +11.33% | +13.64% |
+| `skew-8` | 8 | +7.80% | +10.56% | 6 | +6.08% | +24.68% | +13.15% |
+| `transfer` | 8 | +10.82% | +25.84% | 7 | +5.17% | +23.49% | +42.96% |
+| `transfer-hub` | 8 | +1.49% | −0.37% | 4 | +1.65% | +11.81% | +29.50% |
+| `clob-shared` | 8 | +9.05% | +9.10% | 7 | +5.07% | +18.82% | +42.17% |
+| `flow-zipf` | 8 | −2.40% | −1.34% | 3 | +2.04% | +5.83% | +26.19% |
+
+The repeat favoured the new build on ERC-20 in both directions,
+by 5.56% and 11.35% at the median. Leaving out one workload at a
+time gave gains between 6.59% and 7.54%. The median absolute gap
+between copies fell to 7.67% for the baseline and 9.44% for the
+candidate. The original paired run and this repeat differ enough
+that we cannot infer a general cold-cache improvement.
+
+Planning outside the VM was faster in 44 of 48 ERC-20 comparisons,
+but engine time rose 18.42% at the median and fell in only eight.
+On cold `flow-zipf`, the candidate won three of eight comparisons and
+lost 2.40% throughput at the median. It spent 26.19% less time
+applying state and 8.67% longer in the engine. Recovery overlaps
+execution, so these elapsed times alone cannot establish what caused
+the slowdown.
+
+Across the three series, all 800 timed replays agreed with sequential
+execution on gas, application hash, legacy hash, state hash, BUD hash
+and receipt hash. This covers 32,000 road executions, including
+repetitions of the same 400 fixture roads.
+
+### Reproduce the fixed-width comparison
+
+Build the baseline and candidate separately with Rust 1.101.0 on Linux
+using the command below. Copy each executable before rebuilding in the
+same target directory. Set `BASE` and `TEST` to the paths of those copies.
+The benchmark driver comes from the candidate revision.
+
+```sh
+cargo test --release --locked --lib -p axion-pipeline --features pq,exact-repair --no-run
+BENCH=crates/axion-pipeline/bench
+export AXION_FOLLOW_BENCH=$(printf "$LOADS/%s," blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8 transfer transfer-hub clob-shared flow-zipf)
+export AXION_FOLLOW_BENCH=${AXION_FOLLOW_BENCH%,}
+FIXTURES=$AXION_FOLLOW_BENCH
+python3 -B "$BENCH/pool_controls.py" "$BASE" full --candidate-binary "$TEST"
+
+export ENGINE=1 ROAD=500 PROFILES=0,50 PASSES=2
+export AXION_FOLLOW_BULK=1 AXION_FOLLOW_ORACLE=1
+export AXION_FOLLOW_ENGINE_TIME=1 AXION_FOLLOW_CPU_TIME=1
+export RAYON_NUM_THREADS=9 AXION_RECOVER_THREADS=8 AXION_SEAL_THREADS=8
+python3 -B "$BENCH/paired.py" "$BASE" "$TEST" mixed-fwd --samples
+export AXION_FOLLOW_BENCH=$(python3 -c "import os;print(','.join(reversed(os.environ['AXION_FOLLOW_BENCH'].split(','))))")
+python3 -B "$BENCH/paired.py" "$TEST" "$BASE" mixed-rev --samples
+
+export AXION_FOLLOW_BENCH=$FIXTURES
+python3 -B "$BENCH/pool_controls.py" "$BASE" cold --candidate-binary "$TEST" --cache-pct 0
+```
+
+The two four-process CSVs are the driver outputs. For the paired runs the
+CSV combines each directory's `samples.csv` with the baseline and test
+labels restored in reverse order. Each timed replay covers
+20,000 distinct inputs in 40 roads. The six ERC-20 fixtures come
+first in the forward run. Controls use transfers, transfers to a
+shared recipient, a shared order book and skewed flow.

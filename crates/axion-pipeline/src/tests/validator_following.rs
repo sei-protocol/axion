@@ -315,13 +315,39 @@ async fn check_stalled_download(buffering: bool) {
     // A peer can see both requests before Sedna finishes restoring state
     // and the fetch timer starts. Let Tokio advance only when idle.
     tokio::time::pause();
-    tokio::time::sleep(crate::decoding::STALL).await;
+    tokio::time::sleep(
+        crate::decoding::MIN_STALL + crate::following::RECONNECT + Duration::from_millis(500),
+    )
+    .await;
     tokio::time::resume();
     assert_eq!(
         tokio::time::timeout(limit, seen.recv()).await.unwrap(),
         Some((2, 1, if buffering { 2 } else { 1 }))
     );
     following.abort();
+}
+
+#[test]
+fn failover_backs_off_without_progress_and_resets_on_progress() {
+    let single = crate::following::Failover::new(1);
+    assert_eq!(single.timeout(), crate::decoding::STALL);
+
+    let mut multi = crate::following::Failover::new(3);
+    assert_eq!(multi.timeout(), crate::decoding::MIN_STALL);
+    for _ in 0..3 {
+        multi.note(false);
+    }
+    assert_eq!(multi.timeout(), crate::decoding::MIN_STALL * 2);
+    for _ in 0..3 {
+        multi.note(false);
+    }
+    assert_eq!(multi.timeout(), crate::decoding::MIN_STALL * 4);
+    for _ in 0..30 {
+        multi.note(false);
+    }
+    assert_eq!(multi.timeout(), crate::decoding::STALL);
+    multi.note(true);
+    assert_eq!(multi.timeout(), crate::decoding::MIN_STALL);
 }
 
 #[tokio::test]

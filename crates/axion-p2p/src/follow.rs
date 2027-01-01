@@ -108,8 +108,12 @@ pub type Held =
 /// is final.
 const HELD_FIRST: usize = 5;
 
-/// The fetch of a road's lane blocks.
-type Fetch = JoinHandle<Result<Vec<Block>>>;
+/// The fetch of a road's lane blocks, paired with a counter of completed
+/// blocks so [`Follower::next`] can reset its no-progress timer on each block.
+struct Fetch {
+    handle: JoinHandle<Result<Vec<Block>>>,
+    progress: tokio::sync::watch::Receiver<usize>,
+}
 
 pub struct Follower<E> {
     mux: Mux,
@@ -140,11 +144,15 @@ pub struct Follower<E> {
     /// When the last call to [`Follower::next`] that found no road ahead
     /// received one.
     arrived: Option<std::time::Instant>,
+    /// Maximum wait without a road QC or lane-block progress before timing out.
+    stall: Option<Duration>,
 }
 
 impl<E> Drop for Follower<E> {
     fn drop(&mut self) {
-        self.ahead.iter().for_each(|(_, _, fetch)| fetch.abort());
+        self.ahead
+            .iter()
+            .for_each(|(_, _, fetch)| fetch.handle.abort());
     }
 }
 
@@ -171,7 +179,15 @@ impl<E: Epochs> Follower<E> {
             pending: None,
             failed: None,
             arrived: None,
+            stall: None,
         })
+    }
+
+    /// Fails [`Follower::next`] with [`ErrorKind::TimedOut`] if no road QC
+    /// arrives (when waiting for one) or no lane block completes for `limit`.
+    pub fn with_stall(mut self, limit: Duration) -> Self {
+        self.stall = Some(limit);
+        self
     }
 
     /// Also fetches lane blocks from `others`, for blocks the peer lacks.
@@ -201,22 +217,61 @@ impl<E: Epochs> Follower<E> {
             let fetch = self.fetch(&road);
             self.ahead.push_front((road, qc, fetch));
         }
+        let mut deadline = None;
+        if let Some((_, _, front)) = self.ahead.front_mut() {
+            front.progress.borrow_and_update();
+            deadline = self.stall.map(|d| Instant::now() + d);
+        }
         loop {
             let room = self.ahead.len() < PREFETCH && self.failed.is_none();
             let Some((_, _, front)) = self.ahead.front_mut() else {
                 if let Some(error) = self.failed.take() {
                     return Err(error);
                 }
-                let road = self.recv_road().await?;
+                let road = match self.stall {
+                    Some(limit) => tokio::time::timeout(limit, self.recv_road())
+                        .await
+                        .map_err(|_| Error::new(ErrorKind::TimedOut, "road stream stalled"))??,
+                    None => self.recv_road().await?,
+                };
                 self.arrived = Some(std::time::Instant::now());
                 self.queue(road);
+                if let Some((_, _, front)) = self.ahead.front_mut() {
+                    front.progress.borrow_and_update();
+                    deadline = self.stall.map(|d| Instant::now() + d);
+                }
                 continue;
+            };
+            let stall_sleep = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
             };
             tokio::select! {
                 biased;
-                fetched = front => {
+                fetched = &mut front.handle => {
                     let (road, qc, _) = self.ahead.pop_front().expect("front was fetched");
                     return self.finish(road, qc, fetched.map_err(Error::other).and_then(|b| b));
+                }
+                changed = front.progress.changed(), if deadline.is_some() => {
+                    if changed.is_ok() {
+                        front.progress.borrow_and_update();
+                        if let Some(limit) = self.stall {
+                            deadline = Some(Instant::now() + limit);
+                        }
+                    } else {
+                        deadline = None;
+                    }
+                }
+                () = stall_sleep => {
+                    let (road, qc, fetch) = self.ahead.pop_front().expect("front timed out");
+                    fetch.handle.abort();
+                    return self.finish(
+                        road,
+                        qc,
+                        Err(Error::new(ErrorKind::TimedOut, "lane block fetch stalled")),
+                    );
                 }
                 road = recv_road(&self.qcs, &self.epochs, self.queued, self.parent.as_ref()), if room => match road {
                     Ok(road) => self.queue(road),
@@ -273,6 +328,7 @@ impl<E: Epochs> Follower<E> {
             epoch = road.header.epoch_index,
             blocks = wants.len()
         );
+        let (progress_tx, progress) = tokio::sync::watch::channel(0usize);
         let fetch = async move {
             let mut tasks = JoinSet::new();
             for (offset, want) in wants.iter().copied().enumerate() {
@@ -285,7 +341,12 @@ impl<E: Epochs> Follower<E> {
                             verify_block(&b, &want).is_ok().then_some(b)
                         };
                         let mut looks = if patient { HELD_FIRST } else { 1 };
-                        let mut primary_timeout = ASK_OTHER;
+                        let mut primary_timeout = if others.is_empty() {
+                            ASK_OTHER * 2
+                        } else {
+                            ASK_OTHER
+                        };
+                        let mut primary_timed_out = false;
                         loop {
                             if let Some(b) = look().await {
                                 return Ok((offset, b));
@@ -312,18 +373,19 @@ impl<E: Epochs> Follower<E> {
                                     .chain(rest.map(Some))
                                     .chain(std::iter::once(None))
                                     .collect(),
+                                None if primary_timed_out => {
+                                    rest.map(Some).chain(std::iter::once(None)).collect()
+                                }
                                 None => std::iter::once(None).chain(rest.map(Some)).collect(),
                             };
                             let has_ready_other = !ready.is_empty();
                             for peer in &order {
                                 let Some(i) = *peer else {
-                                    // Bound primary GET_BLOCK while a ready
-                                    // alternate exists, starting the timeout
-                                    // after acquiring a slot so local queueing
-                                    // never cancels a fast RPC. Back off up to
-                                    // 4x ASK_OTHER across rounds so a slow
-                                    // primary still completes if alternates
-                                    // lack the block, without hanging for STALL.
+                                    // Always bound primary GET_BLOCK after acquiring a
+                                    // slot so a stalled primary cannot hold a slot
+                                    // forever even when no alternate is ready, while
+                                    // backing off up to 4x ASK_OTHER so slow transfers
+                                    // still complete.
                                     let _slot = if has_ready_other {
                                         match slots.try_acquire() {
                                             Ok(s) => s,
@@ -332,18 +394,20 @@ impl<E: Epochs> Follower<E> {
                                     } else {
                                         slots.acquire().await.map_err(Error::other)?
                                     };
-                                    let got = if has_ready_other {
-                                        match tokio::time::timeout(
-                                            primary_timeout,
-                                            get_block(&mux, index, offset as u64, participation),
-                                        )
-                                        .await
-                                        {
-                                            Ok(r) => r?,
-                                            Err(_) => None,
+                                    let got = match tokio::time::timeout(
+                                        primary_timeout,
+                                        get_block(&mux, index, offset as u64, participation),
+                                    )
+                                    .await
+                                    {
+                                        Ok(r) => {
+                                            primary_timed_out = false;
+                                            r?
                                         }
-                                    } else {
-                                        get_block(&mux, index, offset as u64, participation).await?
+                                        Err(_) => {
+                                            primary_timed_out = true;
+                                            None
+                                        }
                                     };
                                     if let Some(b) = got {
                                         verify_block(&b, &want).map_err(invalid)?;
@@ -358,9 +422,7 @@ impl<E: Epochs> Follower<E> {
                                     return Ok((offset, b));
                                 }
                             }
-                            if has_ready_other {
-                                primary_timeout = (primary_timeout * 2).min(ASK_OTHER * 4);
-                            }
+                            primary_timeout = (primary_timeout * 2).min(ASK_OTHER * 4);
                             tracing::debug!(offset, "no peer answered for a lane block");
                             tokio::time::sleep(RETRY).await;
                         }
@@ -369,13 +431,19 @@ impl<E: Epochs> Follower<E> {
                 );
             }
             let mut blocks = vec![Block::default(); wants.len()];
+            let mut done = 0usize;
             while let Some(r) = tasks.join_next().await {
                 let (offset, b) = r.map_err(Error::other)??;
                 blocks[offset] = b;
+                done += 1;
+                let _ = progress_tx.send(done);
             }
             Ok(blocks)
         };
-        tokio::spawn(fetch.instrument(span))
+        Fetch {
+            handle: tokio::spawn(fetch.instrument(span)),
+            progress,
+        }
     }
 }
 
@@ -820,6 +888,103 @@ mod tests {
         let mut follower = follower.with_others(vec![fast_other]);
         let b = tokio::time::timeout(ASK_OTHER * 3, follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+    }
+
+    #[tokio::test]
+    async fn recv_road_stall_times_out_within_stall_limit() {
+        let (server, client) = pair().await;
+        serve_qcs(server, vec![]);
+        let stall = Duration::from_millis(120);
+        let mut follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap()
+            .with_stall(stall);
+        let err = tokio::time::timeout(stall * 5, follower.next())
+            .await
+            .expect("follower should time out within stall limit")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn primary_get_block_stall_without_ready_others_times_out() {
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(GET_BLOCK.serve(&server).await.unwrap());
+            }
+        });
+        let stall = Duration::from_millis(150);
+        let mut follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap()
+            .with_stall(stall);
+        let err = tokio::time::timeout(stall * 5, follower.next())
+            .await
+            .expect("stalled GET_BLOCK without ready alternates should time out")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn primary_get_block_bounds_wait_when_no_other_is_ready() {
+        let (primary_srv, client) = pair().await;
+        serve_qc(primary_srv.clone());
+        // Primary hangs on GET_BLOCK far beyond ASK_OTHER.
+        serve_counted(primary_srv, Duration::from_secs(30));
+
+        let (fast_srv, fast_other) = pair().await;
+        serve_counted(fast_srv, Duration::ZERO);
+
+        let follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap();
+        let mut follower = follower.with_others(vec![fast_other]);
+        // Start with no ready alternate so round 1 has `has_ready_other == false`;
+        // the alternate leaves cooldown while primary is stalled.
+        *follower.others[0].stalled_until() = Some(Instant::now() + Duration::from_millis(200));
+        let b = tokio::time::timeout(ASK_OTHER * 4, follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+    }
+
+    #[tokio::test]
+    async fn slow_but_progressing_peer_is_not_abandoned() {
+        let blocks = golden().blocks;
+        assert!(
+            blocks.len() >= 3,
+            "test needs multiple lane blocks to exceed stall in total duration"
+        );
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        let step = Duration::from_millis(100);
+        let stall = Duration::from_millis(250);
+        let served = blocks.clone();
+        tokio::spawn(async move {
+            loop {
+                let stream = GET_BLOCK.serve(&server).await.unwrap();
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let req = stream.recv_msg::<GetBlockReq>().await.unwrap();
+                    let offset = req.pos.unwrap().offset.unwrap() as usize;
+                    tokio::time::sleep(step * (offset as u32 + 1)).await;
+                    let resp = GetBlockResp {
+                        block: served.get(offset).cloned(),
+                    };
+                    let _ = stream.send_msg(&resp).await;
+                });
+            }
+        });
+        let mut follower = Follower::new(client, golden().epoch, 150, false)
+            .await
+            .unwrap()
+            .with_stall(stall);
+        let b = tokio::time::timeout(step * (blocks.len() as u32 + 4), follower.next())
+            .await
+            .expect("slow but progressing peer should complete")
+            .expect("progressing blocks must reset the stall deadline");
+        assert_eq!(b.blocks, blocks);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! snapshot proofs are handed off under the chain write lock.
 
 use std::collections::VecDeque;
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, Result};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,7 +27,10 @@ use crate::metrics::{Metrics, Stage, METRICS};
 use crate::pools::decode_apart;
 use axion_admission::Senders;
 
-/// How long a peer may go without finalising a road before trying another.
+/// Initial no-progress timeout before trying another peer when alternatives exist.
+pub(super) const MIN_STALL: Duration = Duration::from_secs(8);
+
+/// Maximum wait without a road or AppQC before trying another peer.
 pub(super) const STALL: Duration = Duration::from_secs(60);
 
 /// Roads decoded ahead of the one executing.
@@ -327,46 +330,43 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     let _fetching = Aborting(tokio::spawn(async move {
         loop {
             let started = Instant::now();
-            let fetched = tokio::time::timeout(STALL, follower.next()).await;
+            let fetched = follower.next().await;
             let arrived = follower.arrived().unwrap_or(started);
             Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
             Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
-            let block = match fetched {
-                Ok(road) => road.and_then(|mut road| {
-                    let received = Instant::now();
-                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                    let index = road.road.index();
-                    let span = tracing::debug_span!(
-                        target: "axion_follow",
-                        "road",
-                        stage = "decode",
-                        road = index,
-                        epoch = road.road.header.epoch_index
-                    );
-                    let created = lane_created(&road);
-                    if let Ok(now) = now {
-                        METRICS.receive_latency.observe(&created, now);
-                    }
-                    let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
-                    let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                    // Keep the proof intact before moving records out of the cut.
-                    let evidence = committed_evidence(&mut road.blocks, score)?;
-                    let lanes = lane_txs(&road);
-                    let producers = track_production
-                        .then(|| producer_keys(&road.road.header.lane_ranges))
-                        .transpose()?;
-                    Ok(Incoming {
-                        input: DecodeInput::Raw(road_block(road)?, lanes),
-                        producers,
-                        evidence,
-                        proving,
-                        created,
-                        received,
-                        span,
-                    })
-                }),
-                Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
-            };
+            let block = fetched.and_then(|mut road| {
+                let received = Instant::now();
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let index = road.road.index();
+                let span = tracing::debug_span!(
+                    target: "axion_follow",
+                    "road",
+                    stage = "decode",
+                    road = index,
+                    epoch = road.road.header.epoch_index
+                );
+                let created = lane_created(&road);
+                if let Ok(now) = now {
+                    METRICS.receive_latency.observe(&created, now);
+                }
+                let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
+                let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
+                // Keep the proof intact before moving records out of the cut.
+                let evidence = committed_evidence(&mut road.blocks, score)?;
+                let lanes = lane_txs(&road);
+                let producers = track_production
+                    .then(|| producer_keys(&road.road.header.lane_ranges))
+                    .transpose()?;
+                Ok(Incoming {
+                    input: DecodeInput::Raw(road_block(road)?, lanes),
+                    producers,
+                    evidence,
+                    proving,
+                    created,
+                    received,
+                    span,
+                })
+            });
             let failed = block.is_err();
             if fetched_tx.send(block).await.is_err() || failed {
                 return;

@@ -584,20 +584,24 @@ pub fn bud_hash(budlets: &[Budlet<'_>]) -> Result<Hash, &'static str> {
     if budlets.windows(2).any(|w| w[0].key >= w[1].key) {
         return Err("BUD keys are not strictly increasing");
     }
-    let mut level = map_try(budlets, Budlet::leaf_hash).map_err(|e| match e {
+    let leaves = map_try(budlets, Budlet::leaf_hash).map_err(|e| match e {
         BudError::EmptyKey => "empty BUD key",
         BudError::FieldTooLarge => "BUD field longer than 2^32 - 1 bytes",
         _ => "invalid BUD input",
     })?;
-    let root = if level.is_empty() {
-        empty_tree_root()
-    } else {
-        while level.len() > 1 {
-            level = hash_next_level(&level);
-        }
-        level[0]
-    };
-    Ok(compute_bud_hash(budlets.len() as u64, root))
+    Ok(bud_hash_of_leaves(leaves))
+}
+
+/// The BUD hash over the [`Budlet::leaf_hash`]es of a block's budlets, which
+/// the caller has checked are in strictly increasing key order.
+pub fn bud_hash_of_leaves(leaves: Vec<Hash>) -> Hash {
+    let count = leaves.len() as u64;
+    let mut level = leaves;
+    while level.len() > 1 {
+        level = hash_next_level(&level);
+    }
+    let root = level.first().copied().unwrap_or_else(empty_tree_root);
+    compute_bud_hash(count, root)
 }
 
 /// Inclusion proof of one [`OwnedBudlet`] in a block's BUD Merkle tree

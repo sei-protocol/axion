@@ -3,8 +3,8 @@
 
 use alloy_primitives::U256;
 pub use axion_bud::{
-    bud_hash, bud_payload, compute_bud_hash, hash_data, AppHashData, BudError, BudProof,
-    BudStateProof, BudTree, Budlet, OwnedBudlet, APPHASH_DATA_LEN as DATA_LEN,
+    bud_hash, bud_hash_of_leaves, bud_payload, compute_bud_hash, hash_data, AppHashData, BudError,
+    BudProof, BudStateProof, BudTree, Budlet, OwnedBudlet, APPHASH_DATA_LEN as DATA_LEN,
     APPHASH_VERSION as VERSION, BUD_PROOF_VERSION, BUD_STATE_PROOF_VERSION, BUD_VERSION,
 };
 use axion_executor::Log;

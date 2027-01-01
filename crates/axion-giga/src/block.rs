@@ -14,13 +14,14 @@ use axion_p2p::rewards::Evidence;
 use axion_state_layout::flat::{physical_key, value_header, Write};
 use axion_state_layout::storage_key;
 use axion_types::BlockContext;
+use rayon::prelude::*;
 use rayon::ThreadPool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::apphash::{
-    bud_hash, bud_payload, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash,
-    Receipt,
+    bud_hash_of_leaves, bud_payload, effective_gas_price_u96, receipt_hash, AppHashData, Budlet,
+    Hash, Receipt,
 };
 #[cfg(feature = "bud-proofs")]
 use crate::apphash::{BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
@@ -1690,33 +1691,43 @@ fn seal_and_plan_inner(
     (sealed.expect("the seal ran"), next)
 }
 
+/// Changed rows from which their BUD leaves are hashed in parallel.
+const PARALLEL_LEAVES: usize = 1024;
+
 /// The BUD hash of the rows a block changes, already sorted in key order.
 fn budlets_hash(changes: &[RowChange]) -> Result<Hash, BlockError> {
-    let malformed = |key: &[u8]| {
-        BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
-    };
-    let mut payloads = Vec::with_capacity(changes.len());
-    for (key, old, new) in changes {
+    if changes.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return Err(BlockError::Internal(
+            "BUD keys are not strictly increasing".to_owned(),
+        ));
+    }
+    // Each worker frees the payloads it allocates, one row at a time.
+    let leaf = |(key, old, new): &RowChange| {
+        let malformed =
+            || BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)));
         let value = match new {
-            Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
+            Some(row) => bud_payload(&row.1).ok_or_else(malformed)?.0,
             None => Vec::new(),
         };
-        let (previous, since) = match old {
-            Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
+        let (previous, not_modified_since) = match old {
+            Some(row) => bud_payload(&row.1).ok_or_else(malformed)?,
             None => (Vec::new(), 0),
         };
-        payloads.push((key, value, previous, since));
-    }
-    let budlets: Vec<Budlet> = payloads
-        .iter()
-        .map(|(key, value, previous, since)| Budlet {
+        Budlet {
             key,
-            value,
-            previous,
-            not_modified_since: *since,
-        })
-        .collect();
-    bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))
+            value: &value,
+            previous: &previous,
+            not_modified_since,
+        }
+        .leaf_hash()
+        .map_err(|e| BlockError::Internal(e.to_string()))
+    };
+    let leaves = if changes.len() < PARALLEL_LEAVES {
+        changes.iter().map(leaf).collect::<Result<_, _>>()?
+    } else {
+        changes.par_iter().map(leaf).collect::<Result<_, _>>()?
+    };
+    Ok(bud_hash_of_leaves(leaves))
 }
 
 /// Builds the sorted owned budlets and retained BUD Merkle tree for the rows a

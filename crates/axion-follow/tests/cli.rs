@@ -776,9 +776,46 @@ fn completions_and_man_generate_output() {
     assert!(man_dir.join("axion-init.1").exists());
 }
 
+/// Reads a complete HTTP/1.1 request (headers plus `Content-Length` body).
+/// Returns `None` if the peer closes before sending a full header block.
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+    use std::io::Read as _;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let content_len: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| val.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let total = header_end + content_len;
+    while buf.len() < total {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 #[test]
 fn status_queries_metrics_and_rpc_endpoints() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
 
     let metrics_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -786,15 +823,15 @@ fn status_queries_metrics_and_rpc_endpoints() {
     let metrics_thread = std::thread::spawn(move || {
         for _ in 0..3 {
             let (mut stream, _) = metrics_listener.accept().unwrap();
-            let mut req = [0u8; 1024];
-            let n = stream.read(&mut req).unwrap();
-            let head = String::from_utf8_lossy(&req[..n]);
+            let Some(head) = read_http_request(&mut stream) else {
+                continue;
+            };
             let resp = if head.starts_with("GET /healthz ") || head.starts_with("GET /readyz ") {
-                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n".to_owned()
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n".to_owned()
             } else {
                 let body = "single_token\naxion_next_road 42\naxion_checked_road 41\naxion_roads_total 40\naxion_txs_total 99\n";
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
             };
@@ -806,8 +843,7 @@ fn status_queries_metrics_and_rpc_endpoints() {
     let rpc_addr = rpc_listener.local_addr().unwrap();
     let rpc_thread = std::thread::spawn(move || {
         let (mut stream, _) = rpc_listener.accept().unwrap();
-        let mut req = [0u8; 4096];
-        let _ = stream.read(&mut req).unwrap();
+        let _ = read_http_request(&mut stream);
         let json = r#"[
             {"jsonrpc":"2.0","id":1,"result":"0xae3f3"},
             {"jsonrpc":"2.0","id":2,"result":"0x80"},
@@ -816,7 +852,7 @@ fn status_queries_metrics_and_rpc_endpoints() {
             {"jsonrpc":"2.0","id":5,"result":"0x3b9aca00"}
         ]"#;
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
             json.len()
         );
         stream.write_all(resp.as_bytes()).unwrap();
@@ -856,7 +892,7 @@ fn status_queries_metrics_and_rpc_endpoints() {
 
 #[test]
 fn status_watch_degrades_cleanly_when_piped() {
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Write as _};
     use std::net::TcpListener;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -872,18 +908,17 @@ fn status_watch_degrades_cleanly_when_piped() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let mut req = [0u8; 1024];
-                    if let Ok(n) = stream.read(&mut req) {
-                        let head = String::from_utf8_lossy(&req[..n]);
+                    if let Some(head) = read_http_request(&mut stream) {
                         let resp = if head.starts_with("GET /healthz ")
                             || head.starts_with("GET /readyz ")
                         {
-                            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n".to_owned()
+                            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n"
+                                .to_owned()
                         } else {
                             let body =
                                 "axion_next_road 7\naxion_checked_road 7\naxion_txs_total 50\n";
                             format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             )
                         };
@@ -1348,7 +1383,7 @@ fn status_rejects_offline_with_watch() {
 
 #[test]
 fn peers_road_tx_and_committee_commands() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -1364,9 +1399,7 @@ fn peers_road_tx_and_committee_commands() {
             match m_listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let mut req = [0u8; 1024];
-                    if let Ok(n) = stream.read(&mut req) {
-                        let head = String::from_utf8_lossy(&req[..n]);
+                    if let Some(head) = read_http_request(&mut stream) {
                         let body = if head.starts_with("GET /apphash/10 ") {
                             "0xdeadbeef00000000000000000000000000000000000000000000000000000000\n"
                                 .to_owned()
@@ -1382,7 +1415,7 @@ fn peers_road_tx_and_committee_commands() {
                                 .to_owned()
                         };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = stream.write_all(resp.as_bytes());
@@ -1408,9 +1441,7 @@ fn peers_road_tx_and_committee_commands() {
             match r_listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let mut req = [0u8; 4096];
-                    if let Ok(n) = stream.read(&mut req) {
-                        let body = String::from_utf8_lossy(&req[..n]);
+                    if let Some(body) = read_http_request(&mut stream) {
                         let json = if body.contains("eth_getBlockByNumber")
                             && body.contains("eth_getBlockReceipts")
                         {
@@ -1436,7 +1467,7 @@ fn peers_road_tx_and_committee_commands() {
                             )
                         };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
                             json.len()
                         );
                         let _ = stream.write_all(resp.as_bytes());
@@ -1561,7 +1592,7 @@ fn peers_road_tx_and_committee_commands() {
 
 #[test]
 fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -1576,16 +1607,14 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut req = [0u8; 1024];
-                        if let Ok(n) = stream.read(&mut req) {
-                            let head = String::from_utf8_lossy(&req[..n]);
+                        if let Some(head) = read_http_request(&mut stream) {
                             let body = if head.starts_with("GET /metrics ") {
                                 "axion_checked_road 5\n".to_owned()
                             } else {
                                 format!("{hash}\n")
                             };
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
@@ -1777,7 +1806,7 @@ fn state_verify_live_peer_comparison_and_offline_lock_refusal() {
 
 #[test]
 fn mempool_metrics_and_debug_profile_commands() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -1795,13 +1824,11 @@ fn mempool_metrics_and_debug_profile_commands() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let mut req = [0u8; 1024];
-                    if let Ok(n) = stream.read(&mut req) {
-                        let head = String::from_utf8_lossy(&req[..n]);
+                    if let Some(head) = read_http_request(&mut stream) {
                         if head.starts_with("GET /debug/pprof/profile") {
                             let body = b"worker;execute;evm 42\n";
                             let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
                             let _ = stream.write_all(hdr.as_bytes());
@@ -1817,7 +1844,7 @@ fn mempool_metrics_and_debug_profile_commands() {
                                  axion_txs_rejected_total{{reason=\"nonce\"}} 3\n"
                             );
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());

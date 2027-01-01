@@ -85,10 +85,6 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let (validator, node) = ([1; 32], [2; 32]);
-    // Keep the reservations until launch so the OS cannot give this test
-    // the same port twice.
-    let sockets = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [listen, rpc, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap().port());
     let sender = SigningKey::from_slice(&[3; 32]).unwrap();
     let point = sender.verifying_key().to_encoded_point(false);
     let from = hex::encode(&keccak256(&point.as_bytes()[1..])[12..]);
@@ -124,11 +120,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
         fees["dao_address"] = json!(DAO);
         genesis["evm_distribution"] = fees;
     }
-    let axion_toml = format!(
-        "[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:{listen}\"\n"
-    );
     fs::write(dir.join("genesis.json"), genesis.to_string()).unwrap();
-    fs::write(dir.join("axion.toml"), axion_toml).unwrap();
     fs::write(
         dir.join("validator.pem"),
         axion_crypto::pem::encode_ed25519(&validator),
@@ -139,39 +131,79 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
         axion_crypto::pem::encode_ed25519(&node),
     )
     .unwrap();
-    let path = |file: &str| dir.join(file).display().to_string();
-    let addr = |port| format!("127.0.0.1:{port}");
-    let log = dir.join("validator.log");
-    let output = fs::File::create(&log).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_axion"));
-    command
-        .args(["--config", &path("axion.toml")])
-        .args([
-            "node",
-            "--role",
-            "validator",
-            "--genesis",
-            &path("genesis.json"),
-            "--data",
-            &path("data"),
-        ])
-        .args(["--metrics", &addr(metrics), "--rpc", &addr(rpc)])
-        .args(["--node-key", &path("node.pem")])
-        .args(["--validator-key", &path("validator.pem")])
-        .args([
-            "--validator-listen",
-            &addr(listen),
-            "--validator-addr",
-            &addr(listen),
-        ])
-        .args(["--evm-rpc", &format!("ws://{}", addr(rpc))])
-        .env_remove("RUST_LOG")
-        .stdout(output.try_clone().unwrap())
-        .stderr(output);
-    drop(sockets);
-    let mut validator = Validator {
-        child: command.spawn().unwrap(),
-        log,
+    let (mut validator, rpc, metrics) = 'launch: {
+        for attempt in 0..3 {
+            // Keep the reservations until launch so the OS cannot give this test
+            // the same port twice.
+            let sockets = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+            let [listen, rpc, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap().port());
+            let axion_toml = format!(
+                "[[p2p.peers]]\nvalidator_key = \"{val_pub}\"\nnode_key = \"{node_pub}\"\naddress = \"127.0.0.1:{listen}\"\n"
+            );
+            fs::write(dir.join("axion.toml"), axion_toml).unwrap();
+            let _ = fs::remove_dir_all(dir.join("data"));
+            let path = |file: &str| dir.join(file).display().to_string();
+            let addr = |port| format!("127.0.0.1:{port}");
+            let log = dir.join("validator.log");
+            let output = fs::File::create(&log).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_axion"));
+            command
+                .args(["--config", &path("axion.toml")])
+                .args([
+                    "node",
+                    "--role",
+                    "validator",
+                    "--genesis",
+                    &path("genesis.json"),
+                    "--data",
+                    &path("data"),
+                ])
+                .args(["--metrics", &addr(metrics), "--rpc", &addr(rpc)])
+                .args(["--node-key", &path("node.pem")])
+                .args(["--validator-key", &path("validator.pem")])
+                .args([
+                    "--validator-listen",
+                    &addr(listen),
+                    "--validator-addr",
+                    &addr(listen),
+                ])
+                .args(["--evm-rpc", &format!("ws://{}", addr(rpc))])
+                .env_remove("RUST_LOG")
+                .stdout(output.try_clone().unwrap())
+                .stderr(output);
+            drop(sockets);
+            let mut validator = Validator {
+                child: command.spawn().unwrap(),
+                log: log.clone(),
+            };
+            let ready_deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = validator.child.try_wait().unwrap() {
+                    let text = fs::read_to_string(&log).unwrap_or_default();
+                    if attempt < 2 && text.contains("Address already in use") {
+                        break;
+                    }
+                    panic!("validator exited during startup ({status}):\n{text}");
+                }
+                let probe_deadline =
+                    (Instant::now() + Duration::from_millis(200)).min(ready_deadline);
+                if http(
+                    metrics,
+                    "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                    probe_deadline,
+                )
+                .is_some()
+                {
+                    break 'launch (validator, rpc, metrics);
+                }
+                assert!(
+                    Instant::now() < ready_deadline,
+                    "validator did not become ready"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        panic!("validator failed to bind ephemeral ports after retries");
     };
 
     let count = "axion_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} ";

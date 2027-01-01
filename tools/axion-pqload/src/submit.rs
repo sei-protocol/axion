@@ -98,7 +98,7 @@ mod tests {
                 {"jsonrpc":"2.0","id":requests[2]["id"],"error":{"code":-32000,"message":"refused"}},
                 {"jsonrpc":"2.0","id":requests[0]["id"],"result":true}
             ]).to_string();
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         let mut batch = BatchRequestBuilder::new();
         for i in 0..3 {

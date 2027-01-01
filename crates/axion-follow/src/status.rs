@@ -1198,10 +1198,37 @@ axion_p2p_message_bytes_total{direction="sent",kind="vote"} 2048
             while !stop_c.load(Ordering::Relaxed) {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_nonblocking(false);
-                    let mut req = [0u8; 2048];
-                    if let Ok(n) = stream.read(&mut req) {
-                        let text = String::from_utf8_lossy(&req[..n]);
-                        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    let header_end = loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(pos + 4);
+                                }
+                            }
+                        }
+                    };
+                    if let Some(header_end) = header_end {
+                        let head = String::from_utf8_lossy(&buf[..header_end]);
+                        let content_len: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| val.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < header_end + content_len {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body = String::from_utf8_lossy(&buf[header_end..]);
                         let (status_line, resp_body) = if body.trim_start().starts_with('[') {
                             ("HTTP/1.1 400 Bad Request", r#"{"error":"no batch"}"#)
                         } else if body.contains("eth_chainId") {
@@ -1226,7 +1253,7 @@ axion_p2p_message_bytes_total{direction="sent",kind="vote"} 2048
                             )
                         };
                         let resp = format!(
-                            "{status_line}\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                            "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                             resp_body.len()
                         );
                         let _ = stream.write_all(resp.as_bytes());

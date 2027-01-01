@@ -822,6 +822,13 @@ fn vote_for(n: &Node, header: &BlockHeader) {
     n.vote(&mut st, v);
 }
 
+fn age_unsettled(n: &Node, by: Duration) {
+    let mut st = n.lock();
+    for (at, _) in &mut st.unsettled {
+        *at -= by;
+    }
+}
+
 /// A vote for a peer's lane goes to that peer alone, and to every member
 /// once a view timeout passes with no LaneQC held for the block.
 #[tokio::test]
@@ -837,7 +844,7 @@ async fn a_vote_its_lane_s_owner_leaves_unanswered_goes_to_every_member() {
     n.send_overdue(&mut n.lock());
     assert!(sent.try_recv().is_err());
 
-    tokio::time::sleep(net.view_timeout).await;
+    age_unsettled(&n, net.view_timeout);
     n.send_overdue(&mut n.lock());
     let (again, to) = sent.try_recv().unwrap();
     assert_eq!((again.lane_vote.is_some(), to), (true, None));
@@ -849,7 +856,7 @@ async fn a_vote_its_lane_s_owner_leaves_unanswered_goes_to_every_member() {
     let mut sent = owner.lane_votes.subscribe();
     vote_for(&owner, &lane_header(&owner));
     assert_eq!(sent.try_recv().unwrap().1, Some(owner.key));
-    tokio::time::sleep(net.view_timeout).await;
+    age_unsettled(&owner, net.view_timeout);
     owner.send_overdue(&mut owner.lock());
     let (again, to) = sent.try_recv().unwrap();
     assert_eq!((again.lane_vote.is_some(), to), (true, None));
@@ -882,7 +889,7 @@ async fn a_member_keeps_the_lane_qc_its_owner_sends() {
         assert!(n.lock().tally.usable().contains_key(&owner.key));
     }
     let mut sent = voter.lane_votes.subscribe();
-    tokio::time::sleep(net.view_timeout).await;
+    age_unsettled(&voter, net.view_timeout);
     voter.send_overdue(&mut voter.lock());
     assert_eq!(sent.try_recv().unwrap(), (qc.clone(), None));
     assert!(sent.try_recv().is_err());
@@ -915,7 +922,7 @@ async fn a_lane_qc_taken_after_the_vote_went_to_every_member_goes_too() {
     let qc = sent.try_recv().unwrap().0;
 
     let mut sent = late.lane_votes.subscribe();
-    tokio::time::sleep(net.view_timeout).await;
+    age_unsettled(&late, net.view_timeout);
     late.send_overdue(&mut late.lock());
     assert!(sent.try_recv().unwrap().0.lane_vote.is_some());
     for _ in 0..2 {
@@ -2767,9 +2774,9 @@ async fn a_skipped_road_keeps_its_pushed_lane_blocks_without_fetching() {
     assert!(member.lock().pruned_blocks.is_empty());
 }
 
-/// Multi-peer fill_from with injected cross-region RTT (80 ms) deduplicates
-/// block fetches across peers and fetches blocks in parallel rather than
-/// repeating every block sequentially on every peer.
+/// Multi-peer fill_from deduplicates block fetches across peers and fetches
+/// blocks in parallel rather than repeating every block sequentially on every
+/// peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() {
     use axion_p2p::autobahn::{GetBlockReq, GetBlockResp};
@@ -2785,7 +2792,11 @@ async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() 
     let member = net.open(3);
     wait_with(&member, index, &full, &want, |_| false);
 
-    let rtt = Duration::from_millis(80);
+    let parallel = want.len().min(3);
+    assert!(parallel >= 2, "expected at least 2 missing blocks");
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let barrier = Arc::new(tokio::sync::Barrier::new(parallel));
+    let parallel_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut _tasks = Vec::new();
     for _ in 0..3 {
         let (x, y) = tokio::io::duplex(1 << 20);
@@ -2800,14 +2811,26 @@ async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() 
             drop(s.run(y.reader, y.writer).await)
         }));
         let blocks = want.clone();
+        let entered = entered.clone();
+        let barrier = barrier.clone();
+        let parallel_ok = parallel_ok.clone();
         _tasks.push(tokio::spawn(async move {
             while let Ok(stream) = GET_BLOCK.serve(&server).await {
                 let blocks = blocks.clone();
+                let entered = entered.clone();
+                let barrier = barrier.clone();
+                let parallel_ok = parallel_ok.clone();
                 tokio::spawn(async move {
                     let Ok(req) = stream.recv_msg::<GetBlockReq>().await else {
                         return;
                     };
-                    tokio::time::sleep(rtt).await;
+                    if entered.fetch_add(1, Relaxed) < parallel
+                        && tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                            .await
+                            .is_ok()
+                    {
+                        parallel_ok.store(true, Relaxed);
+                    }
                     let offset = req.pos.and_then(|p| p.offset).unwrap_or(0) as usize;
                     let block = blocks.get(offset).and_then(Clone::clone);
                     let _ = stream.send_msg(&GetBlockResp { block }).await;
@@ -2820,21 +2843,17 @@ async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() 
         ));
     }
 
-    let started = Instant::now();
     until_served(&member, index, &want).await;
-    let elapsed = started.elapsed();
+
+    assert!(
+        parallel_ok.load(Relaxed),
+        "missing blocks should be fetched in parallel across peers"
+    );
 
     assert_eq!(
         member.stats.fetches.load(Relaxed),
         want.len() as u64,
         "each missing block should be fetched once across all peers"
-    );
-    // Sequential fetching would take at least `want.len() * rtt` (>= 240 ms);
-    // parallel sharded fetching completes in ~1 RTT (~80 ms).
-    assert!(
-        elapsed < rtt * (want.len() as u32),
-        "expected parallel catch-up faster than sequential ({elapsed:?} vs {:?})",
-        rtt * (want.len() as u32)
     );
 }
 

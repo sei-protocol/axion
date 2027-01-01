@@ -596,7 +596,7 @@ mod tests {
         s.recv_msg::<PingResp>().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn offers_concurrent_get_block_streams_in_parallel() {
         // Delay each chunk by 40ms from its own arrival timestamp (80ms RTT).
         // Opening 10 concurrent GET_BLOCK streams takes ~1 RTT (~80ms) with

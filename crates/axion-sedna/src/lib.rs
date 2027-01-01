@@ -6,20 +6,23 @@ pub mod accumulator;
 pub mod bundle;
 pub mod codec;
 mod microbatch;
-pub use microbatch::{decode_microbatch, encode_microbatch, MicrobatchMembers, MAX_MICROBATCH};
+pub use microbatch::{
+    decode_microbatch, encode_microbatch, has_microbatch_tag, MicrobatchMembers, MAX_MICROBATCH,
+};
 pub mod gf256;
 pub mod planner;
 pub mod ratchet;
 
 pub use accumulator::{
-    Accumulator, DecodedPayload, PreparedRoad, RoadOutcome, MAX_RETAINED_IDS,
+    Accumulator, DecodedPayload, FoldedRoad, PreparedRoad, RoadOutcome, MAX_RETAINED_IDS,
     MAX_RETAINED_SYMBOL_BYTES, MAX_ROAD_DECODE_OPS,
 };
 pub use bundle::{
-    build_bundles, build_bundles_from, commit, compute_tx_id, is_sedna_bundle, Bundle, BundleError,
-    IngressCache, LaneKey, PreHeader, PubHeader, SendParams, VerifiedBundle,
-    BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE, MAX_DECODE_OVERHEAD, MAX_EXPIRY_WINDOW,
-    MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE, MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
+    build_bundles, build_bundles_from, build_round_bundles_from, commit, compute_tx_id,
+    is_sedna_bundle, round_proof_overhead, Bundle, BundleAuth, BundleError, IngressCache, LaneKey,
+    PreHeader, PubHeader, SendParams, VerifiedBundle, BUNDLE_HEADER_OVERHEAD, BUNDLE_TYPE_BYTE,
+    MAX_DECODE_OVERHEAD, MAX_EXPIRY_WINDOW, MAX_PAYLOAD_LEN, MAX_SYMBOLS_PER_BUNDLE,
+    MIN_SYMBOL_LEN, SIGMA_LEN, SYMBOL_META_OVERHEAD,
 };
 pub use codec::{CodecError, Variant};
 pub use planner::{

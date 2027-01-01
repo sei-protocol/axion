@@ -16,6 +16,7 @@ use crate::metrics::ConflictKind;
 use crate::MemoryError;
 
 const SHARDS: usize = 64;
+const INLINE_LOCATIONS: usize = 8_192;
 
 /// FxHash: locations are addresses and slots, so a fast hash is enough.
 #[derive(Default)]
@@ -532,33 +533,46 @@ impl<'a> Memory<'a> {
     }
 
     /// The state of every written account after the last transaction.
-    pub(crate) fn changes(&self) -> Result<BTreeMap<Address, AccountChange>, EngineError> {
-        let latest = self
+    pub(crate) fn changes(&mut self) -> Result<BTreeMap<Address, AccountChange>, EngineError> {
+        // Workers have joined. For transfer-sized write sets, dispatching
+        // another wave of work can take longer than scanning the shards.
+        // Counting locations keeps storage-heavy blocks on the pool even
+        // when a single transaction produced all the writes.
+        let locations: usize = self
             .shards
-            .par_iter()
-            .map(|shard| {
-                let shard = shard.read().unwrap_or_else(|e| e.into_inner());
-                let mut latest = Latest::default();
-                for (location, versions) in shard.iter() {
-                    let Some(&(writer, ref last)) = versions.0.last() else {
-                        continue;
-                    };
-                    match (location, last) {
-                        (_, Entry::Estimate) => return None,
-                        (Location::Reset(address), _) => latest.resets.push((*address, writer)),
-                        (Location::Slot(address, slot), Entry::Slot(value)) => {
-                            latest.slots.push((*address, *slot, writer, *value));
-                        }
-                        (Location::Account(address), Entry::Account(info)) => {
-                            latest.infos.push((*address, info.clone()));
-                        }
-                        _ => return None,
+            .iter_mut()
+            .map(|shard| shard.get_mut().unwrap_or_else(|e| e.into_inner()).len())
+            .sum();
+        let read = |shard: &mut RwLock<HashMap<Location, Versions, Fx>>| {
+            let shard = shard.get_mut().unwrap_or_else(|e| e.into_inner());
+            let mut latest = Latest::default();
+            for (location, versions) in shard.iter() {
+                let Some(&(writer, ref last)) = versions.0.last() else {
+                    continue;
+                };
+                match (location, last) {
+                    (_, Entry::Estimate) => return None,
+                    (Location::Reset(address), _) => latest.resets.push((*address, writer)),
+                    (Location::Slot(address, slot), Entry::Slot(value)) => {
+                        latest.slots.push((*address, *slot, writer, *value));
                     }
+                    (Location::Account(address), Entry::Account(info)) => {
+                        latest.infos.push((*address, info.clone()));
+                    }
+                    _ => return None,
                 }
-                Some(latest)
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(EngineError::Invariant("estimate left after scheduling"))?;
+            }
+            Some(latest)
+        };
+        let latest = if locations <= INLINE_LOCATIONS {
+            self.shards.iter_mut().map(read).collect::<Option<Vec<_>>>()
+        } else {
+            self.shards
+                .par_iter_mut()
+                .map(read)
+                .collect::<Option<Vec<_>>>()
+        }
+        .ok_or(EngineError::Invariant("estimate left after scheduling"))?;
         let mut resets = HashMap::<Address, usize, Fx>::default();
         let mut infos = HashMap::<Address, Option<AccountInfo>, Fx>::default();
         let mut slots = Vec::new();
@@ -655,6 +669,41 @@ mod tests {
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.slot_value)
         }
+    }
+
+    #[test]
+    fn both_shard_scans_keep_only_writes_since_the_last_reset() {
+        let pre = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::ZERO,
+        };
+        let mut memory = Memory::new(&pre, 3, Address::ZERO);
+        let addr = Address::repeat_byte(0x11);
+        let write = |i: usize| {
+            (
+                Location::Slot(addr, U256::from(i)),
+                Entry::Slot(U256::from(i + 1)),
+            )
+        };
+        memory.record(0, vec![write(0)]);
+        let mut writes = vec![(Location::Reset(addr), Entry::Reset)];
+        writes.extend((1..INLINE_LOCATIONS - 1).map(write));
+        memory.record(1, writes);
+
+        // Exactly at the inline limit, including the reset and the old slot.
+        let inline = memory.changes().unwrap();
+        let change = &inline[&addr];
+        assert!(change.storage_reset);
+        assert_eq!(change.storage.len(), INLINE_LOCATIONS - 2);
+        assert!(!change.storage.contains_key(&U256::ZERO));
+        assert_eq!(change.storage[&U256::from(1)], U256::from(2));
+
+        // One more location before the reset changes only the scan strategy.
+        memory.record(0, vec![write(0), write(INLINE_LOCATIONS)]);
+        assert_eq!(memory.changes().unwrap(), inline);
+        memory.record(2, vec![write(0)]);
+        memory.estimate(2);
+        assert!(matches!(memory.changes(), Err(EngineError::Invariant(_))));
     }
 
     #[test]

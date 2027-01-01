@@ -29,7 +29,6 @@ use prost::Message;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Error, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -59,9 +58,8 @@ const SEGMENT_SIZE: u64 = 64 << 20;
 const KEEP_QCS: usize = 256;
 /// Published consensus messages retained for lagging subscribers.
 const OUT_CAPACITY: usize = 1024;
-/// Default transaction byte cap for a single road proposal (0 = uncapped).
-/// Under `pq`, matches the SIP-5 `MaxPQAuthBytesPerBlock` genesis budget (64 MiB)
-/// so a road proposal cannot overflow the per-block authorization byte limit.
+/// Local proposal policy for ordinary transactions and evidence. Execution
+/// separately debits SIP-5 authorization bytes after reconstruction.
 #[cfg(feature = "pq")]
 const DEFAULT_MAX_ROAD_BYTES: u64 = 64 << 20;
 #[cfg(not(feature = "pq"))]
@@ -120,7 +118,6 @@ pub struct Node {
     rewards: Option<rewards::Rewards>,
     tick: Duration,
     max_road_gas: u64,
-    max_road_bytes: AtomicU64,
     /// The tick loop and peer tasks both take this lock to make decisions.
     /// Only the persister releases outbound consensus messages after syncing.
     state: Mutex<State>,
@@ -338,6 +335,9 @@ impl Node {
         let state = State {
             epoch,
             consensus,
+            max_road_bytes: None,
+            #[cfg(all(feature = "pq", feature = "sedna"))]
+            sedna_height: None,
             commits,
             synced,
             unpruned: VecDeque::new(),
@@ -393,7 +393,6 @@ impl Node {
             rewards: rewards.map(|config| rewards::Rewards::new(config, out.subscribe())),
             tick: cfg.tick,
             max_road_gas: cfg.limits.gas_estimated,
-            max_road_bytes: AtomicU64::new(DEFAULT_MAX_ROAD_BYTES),
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
@@ -431,10 +430,17 @@ impl Node {
         Ok(node)
     }
 
-    /// Sets the maximum transaction bytes packed into a single road proposal
-    /// (`0` disables the byte cap).
+    /// Overrides the entire local proposal byte policy, including any Sedna
+    /// allowance. Zero disables both byte limits.
     pub fn set_max_road_bytes(&self, bytes: u64) {
-        self.max_road_bytes.store(bytes, Ordering::Relaxed);
+        self.lock().max_road_bytes = Some(bytes);
+    }
+
+    /// Use the network's activation height for local proposal selection.
+    /// Explicit byte overrides take precedence, regardless of setter order.
+    #[cfg(all(feature = "pq", feature = "sedna"))]
+    pub fn set_sedna_proposal_height(&self, height: u64) {
+        self.lock().sedna_height = Some(height);
     }
 
     /// The road being decided.

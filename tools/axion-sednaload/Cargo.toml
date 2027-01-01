@@ -27,6 +27,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 axion-evm-tx = { path = "../../crates/axion-evm-tx", features = ["pq"] }
+rayon.workspace = true
 
 [lints]
 workspace = true

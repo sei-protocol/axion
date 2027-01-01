@@ -330,3 +330,68 @@ fn compare_five_lane_plans() {
         }
     }
 }
+
+/// Isolate parsing and Merkle hashing from signature verification and solving.
+/// Use the same RAYON_NUM_THREADS on both revisions. The payload has the size
+/// of one ML-DSA-65 transfer. Only the Sedna round signatures are exercised.
+#[test]
+#[ignore = "round proof preparation benchmark, run in release mode"]
+fn prepare_round_proofs() {
+    use axion_sedna::{build_round_bundles_from, PreparedRoad, SenderRatchet};
+
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let payload = vec![3; 3383];
+    for (n, fanout, count, sampled) in [
+        (40, 21, 4512, false),
+        (40, 21, 4512, true),
+        (128, 83, 1200, true),
+    ] {
+        let mut lanes = lane_keys(n);
+        let mut sender = SenderRatchet::new(&lanes, [1; 32]);
+        let mut wires = Vec::with_capacity(count * fanout);
+        for nonce in 0..count as u64 {
+            let selected = if sampled {
+                sender.sample_lanes(fanout)
+            } else {
+                lanes.rotate_left(1);
+                lanes[..fanout].to_vec()
+            };
+            let params = SendParams {
+                variant: Variant::Rateless,
+                nonce,
+                expiry: 33 + nonce % 32,
+                fee_per_byte: 0,
+                gas_limit: 160_000,
+                bounty: 0,
+                symbol_len: 380,
+                decode_threshold: 9,
+                symbols_per_lane: 1,
+                lanes: &selected,
+                sigma: [71; 32],
+            };
+            let (_, bundles) = build_round_bundles_from(&key, &params, &payload, 1).unwrap();
+            wires.extend(bundles.into_iter().map(|b| (b.lane, b.encode())));
+        }
+        wires.sort_by_key(|(lane, _)| *lane);
+        let refs: Vec<_> = wires
+            .iter()
+            .map(|(lane, w)| (*lane, w.as_slice()))
+            .collect();
+        let mut samples = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            let road = PreparedRoad::new(1, &refs);
+            samples.push(start.elapsed());
+            let out = Accumulator::new().ingest_prepared_road(road, u64::MAX);
+            assert_eq!(out.verified_bundles, refs.len());
+            assert_eq!(out.decoded.len(), count);
+            assert!(out.decoded.iter().all(|tx| tx.payload == payload));
+        }
+        samples.sort_unstable();
+        println!(
+            "lanes={n} fanout={fanout} sampled={sampled} wires={} median_prepare={:?}",
+            refs.len(),
+            samples[samples.len() / 2]
+        );
+    }
+}

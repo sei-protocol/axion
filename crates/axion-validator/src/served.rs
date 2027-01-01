@@ -38,9 +38,13 @@ const PRUNE_PER_ROAD: usize = 16;
 /// (16) so prefetched QC reads do not evict the front road before its blocks
 /// are served.
 const RECENT: usize = 32;
-/// Byte budget for the decoded-road cache in [`Disk`], bounding memory when
-/// roads carry large lane blocks.
-const RECENT_BYTES: usize = 64 << 20;
+/// Leave space for a large PQ Sedna road and its protobuf framing so a
+/// follower's lane requests can share the decode of the preceding QC read.
+const RECENT_BYTES: usize = if cfg!(all(feature = "pq", feature = "sedna")) {
+    96 << 20
+} else {
+    64 << 20
+};
 const LOCK: &str = "lock";
 const APP_DIR: &str = "app";
 
@@ -69,6 +73,15 @@ struct Record {
     qc: Option<FullCommitQc>,
     #[prost(message, repeated, tag = "2")]
     blocks: Vec<Block>,
+}
+
+impl Record {
+    /// Count all retained blocks, even a headerless payload that cannot
+    /// be served. Empty placeholders have zero encoded length.
+    fn held_bytes(&self) -> usize {
+        self.qc.as_ref().map_or(0, Message::encoded_len)
+            + self.blocks.iter().map(Message::encoded_len).sum::<usize>()
+    }
 }
 
 /// A road read back from disk.
@@ -237,17 +250,28 @@ impl Disk {
     }
 }
 
-/// What a lookup among the served roads found: a copy of what is held in
-/// memory, or a road to read from disk.
+/// What a lookup among the served roads found in memory or on disk.
 pub enum Found<T> {
     Held(T),
     OnDisk(Arc<Disk>, u64),
 }
 
+/// Keeps the selected block available if its road is evicted during a read.
+pub(crate) struct BlockRef {
+    record: Arc<Record>,
+    offset: usize,
+}
+
+impl BlockRef {
+    pub(crate) fn get(&self) -> &Block {
+        &self.record.blocks[self.offset]
+    }
+}
+
 /// What the log thread writes: a road, and the AppQCs added since the last
 /// write.
 struct Write {
-    road: Option<(u64, Vec<u8>)>,
+    road: Option<(u64, Arc<Record>)>,
     app_qcs: Vec<(u64, Vec<u8>)>,
     /// The first road held in memory, whose AppQCs are kept on disk.
     first: u64,
@@ -268,8 +292,9 @@ pub struct Served {
     bytes: usize,
     /// The encoded size of the AppQCs held.
     app_bytes: usize,
-    /// By road index, ascending and without a gap.
-    roads: VecDeque<(u64, FullCommitQc, Vec<Option<Block>>, usize)>,
+    /// By road index, ascending and without a gap. Each queued write owns
+    /// another reference until the log thread finishes with that road.
+    roads: VecDeque<(u64, Arc<Record>, usize)>,
     app_qcs: BTreeMap<u64, AppQc>,
     /// The roads before it that have no AppQC here never get one.
     app_floor: u64,
@@ -398,27 +423,22 @@ impl Served {
         qc: FullCommitQc,
         blocks: Vec<Option<Block>>,
     ) -> Result<()> {
-        let record = Record {
+        let record = Arc::new(Record {
             qc: Some(qc),
             blocks: blocks.into_iter().map(Option::unwrap_or_default).collect(),
-        };
-        let encoded = record.encode_to_vec();
-        let blocks = record
-            .blocks
-            .into_iter()
-            .map(|b| b.header.is_some().then_some(b));
-        self.hold(index, record.qc.unwrap_or_default(), blocks.collect());
+        });
+        self.hold(index, record.clone());
         self.next = Some(index + 1);
-        self.write(Some((index, encoded)))
+        self.write(Some((index, record)))
     }
 
-    fn write(&mut self, road: Option<(u64, Vec<u8>)>) -> Result<()> {
+    fn write(&mut self, road: Option<(u64, Arc<Record>)>) -> Result<()> {
         self.write_then(road, None)
     }
 
     fn write_then(
         &mut self,
-        road: Option<(u64, Vec<u8>)>,
+        road: Option<(u64, Arc<Record>)>,
         done: Option<(u64, SyncSender<Option<u64>>)>,
     ) -> Result<()> {
         let write = Write {
@@ -434,14 +454,14 @@ impl Served {
     }
 
     /// Holds road `index`, dropping the roads held unless it follows them.
-    fn hold(&mut self, index: u64, qc: FullCommitQc, blocks: Vec<Option<Block>>) {
+    fn hold(&mut self, index: u64, record: Arc<Record>) {
         if self.roads.back().is_some_and(|(r, ..)| *r + 1 != index) {
             self.roads.clear();
             self.bytes = 0;
         }
-        let size = size(&qc, &blocks);
+        let size = record.held_bytes();
         self.bytes += size;
-        self.roads.push_back((index, qc, blocks, size));
+        self.roads.push_back((index, record, size));
         while self.bytes + self.app_bytes > self.max_bytes && self.roads.len() > 1 {
             if let Some((.., size)) = self.roads.pop_front() {
                 self.bytes -= size;
@@ -558,7 +578,7 @@ impl Served {
     pub fn held_full_commit_qc(&self, next: u64) -> Option<&FullCommitQc> {
         let first = self.roads.front()?.0;
         let i = usize::try_from(next.saturating_sub(first)).ok()?;
-        self.roads.get(i).map(|(_, qc, ..)| qc)
+        self.roads.get(i)?.1.qc.as_ref()
     }
 
     /// The AppQC of road `next`, or, if `next` never gets one here, of the
@@ -572,10 +592,22 @@ impl Served {
 
     /// The lane block at `offset` among road `index`'s headers, if served.
     pub fn block(&self, index: u64, offset: u64) -> Option<Found<Block>> {
+        Some(match self.block_ref(index, offset)? {
+            Found::Held(b) => Found::Held(b.get().clone()),
+            Found::OnDisk(disk, index) => Found::OnDisk(disk, index),
+        })
+    }
+
+    /// Pins an in-memory block so the caller can copy it after releasing the lock.
+    pub(crate) fn block_ref(&self, index: u64, offset: u64) -> Option<Found<BlockRef>> {
         let i = self.roads.partition_point(|(r, ..)| *r < index);
-        if let Some((_, _, blocks, _)) = self.roads.get(i).filter(|(r, ..)| *r == index) {
-            let b = blocks.get(usize::try_from(offset).ok()?)?.clone()?;
-            return Some(Found::Held(b));
+        if let Some((_, record, _)) = self.roads.get(i).filter(|(r, ..)| *r == index) {
+            let offset = usize::try_from(offset).ok()?;
+            record.blocks.get(offset)?.header.as_ref()?;
+            return Some(Found::Held(BlockRef {
+                record: record.clone(),
+                offset,
+            }));
         }
         let (first, end) = self.disk.window();
         (first..end)
@@ -661,20 +693,22 @@ impl Writer {
         }
     }
 
-    fn write_road(&mut self, index: u64, record: &[u8]) -> Result<()> {
+    fn write_road(&mut self, index: u64, record: &Record) -> Result<()> {
         let (_, next) = self.disk.window();
         // A finalised road already on disk is the same road again.
         if index < next {
             return Ok(());
         }
+        // Encode on the log thread, outside the validator and served locks.
+        let encoded = record.encode_to_vec();
         let dir = &self.disk.dir;
         let tmp = dir.join(format!("{index:020}.tmp"));
         let mut file = File::create(&tmp)?;
-        file.write_all(&check(index, record))?;
-        file.write_all(record)?;
+        file.write_all(&check(index, &encoded))?;
+        file.write_all(&encoded)?;
         drop(file);
         fs::rename(&tmp, road_path(dir, index))?;
-        let size = 8 + record.len() as u64;
+        let size = 8 + encoded.len() as u64;
         if index != next {
             self.disk.first.store(index, Ordering::Release);
             self.bytes = 0;
@@ -792,15 +826,6 @@ fn read_road(dir: &Path, index: u64) -> Result<Road> {
     })
 }
 
-fn size(qc: &FullCommitQc, blocks: &[Option<Block>]) -> usize {
-    qc.encoded_len()
-        + blocks
-            .iter()
-            .flatten()
-            .map(Message::encoded_len)
-            .sum::<usize>()
-}
-
 fn invalid(msg: String) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
 }
@@ -879,6 +904,87 @@ mod tests {
             .into_iter()
             .map(|(i, _)| i)
             .collect()
+    }
+
+    #[test]
+    fn queued_record_survives_eviction_with_the_same_disk_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lane = block(0);
+        lane.payload = Some(axion_p2p::autobahn::Payload {
+            txs: vec![vec![7; 792], vec![8; 792]],
+            ..Default::default()
+        });
+        let mut hidden = lane.clone();
+        hidden.header = None;
+        let bytes = qc(1).encoded_len() + lane.encoded_len() + hidden.encoded_len();
+        let mut s = Served::open(dir.path(), limits(bytes, 2)).unwrap();
+        // Intercept the writer queue so eviction always precedes serialization.
+        let (tx, pending) = sync_channel(WRITES_AHEAD);
+        let writer = std::mem::replace(&mut s.writes.as_mut().unwrap().0, tx);
+        let blocks = vec![None, Some(lane.clone()), Some(hidden)];
+        let expected = Record {
+            qc: Some(qc(1)),
+            blocks: blocks
+                .iter()
+                .cloned()
+                .map(Option::unwrap_or_default)
+                .collect(),
+        }
+        .encode_to_vec();
+        s.push_road(1, qc(1), blocks).unwrap();
+        let first = pending.recv().unwrap();
+        assert!(Arc::ptr_eq(&first.road.as_ref().unwrap().1, &s.roads[0].1));
+        assert_eq!(s.bytes, bytes);
+        assert_eq!(s.block_now(1, 0), None);
+        assert_eq!(s.block_now(1, 1), Some(lane.clone()));
+        assert_eq!(s.block_now(1, 2), None);
+        let Some(Found::Held(read)) = s.block_ref(1, 1) else {
+            panic!("expected the lane block in memory");
+        };
+        assert!(std::ptr::eq(read.get(), &s.roads[0].1.blocks[1]));
+
+        s.push_road(2, qc(2), Vec::new()).unwrap();
+        assert_eq!(s.bytes, qc(2).encoded_len());
+        assert_eq!(s.roads.front().unwrap().0, 2);
+        assert_eq!(read.get(), &lane);
+        writer.send(first).unwrap();
+        writer.send(pending.recv().unwrap()).unwrap();
+        s.writes.as_mut().unwrap().0 = writer;
+        written(&s);
+
+        let file = fs::read(road_path(dir.path(), 1)).unwrap();
+        assert_eq!(&file[..8], check(1, &expected));
+        assert_eq!(&file[8..], expected);
+        assert_eq!(s.full_commit_qc_now(1), Some(qc(1)));
+        assert_eq!(s.block_now(1, 0), None);
+        assert_eq!(s.block_now(1, 1), Some(lane));
+        assert_eq!(s.block_now(1, 2), None);
+    }
+
+    #[test]
+    fn decoded_cache_holds_one_full_budget_road_and_skips_larger_records() {
+        let mib = if cfg!(all(feature = "pq", feature = "sedna")) {
+            96
+        } else {
+            64
+        };
+        let limit = mib << 20;
+        let road = |bytes| {
+            Arc::new(Road {
+                qc: qc(1),
+                blocks: Vec::new(),
+                bytes,
+            })
+        };
+        let mut cache = RecentCache::default();
+        cache.insert(1, road(limit));
+        cache.insert(2, road(limit + 1));
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(1).is_some());
+        assert_eq!(cache.bytes, limit);
+        cache.insert(3, road(1));
+        assert!(cache.get(1).is_none());
+        assert_eq!(cache.bytes, 1);
     }
 
     #[test]

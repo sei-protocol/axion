@@ -81,11 +81,78 @@ pub(super) fn room(st: &State, index: u64) -> bool {
     lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
 }
 
+/// Resource counters for a local proposal. A zero limit disables that counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ProposalCost {
+    pub(super) gas: u64,
+    pub(super) bytes: u64,
+    pub(super) ordinary: u64,
+}
+
+impl ProposalCost {
+    pub(super) fn limits(st: &State, gas: u64) -> Self {
+        // The extra 16 MiB can only be used by coded traffic. The road
+        // being proposed has the same index as its execution height.
+        #[cfg(all(feature = "pq", feature = "sedna"))]
+        if st.max_road_bytes.is_none() && st.sedna_height.is_some_and(|h| st.consensus.index() >= h)
+        {
+            return Self {
+                gas,
+                bytes: 80 << 20,
+                ordinary: super::DEFAULT_MAX_ROAD_BYTES,
+            };
+        }
+        Self {
+            gas,
+            bytes: st.max_road_bytes.unwrap_or(super::DEFAULT_MAX_ROAD_BYTES),
+            ordinary: 0,
+        }
+    }
+
+    fn block(p: &autobahn::Payload, limits: Self) -> Self {
+        let mut cost = Self {
+            gas: p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0),
+            ..Self::default()
+        };
+        if limits.bytes != 0 {
+            for tx in &p.txs {
+                cost.bytes += tx.len() as u64;
+                // Match the execution partition (axion_sedna::is_sedna_bundle).
+                // No parsing or proof verification under the consensus lock.
+                if limits.ordinary != 0 && tx.first() != Some(&0x7e) {
+                    cost.ordinary += tx.len() as u64;
+                }
+            }
+            let evidence = p
+                .reward_evidence
+                .iter()
+                .map(|r| r.len() as u64)
+                .sum::<u64>();
+            cost.bytes += evidence;
+            cost.ordinary += evidence;
+        }
+        cost
+    }
+
+    fn plus(self, block: Self) -> Self {
+        Self {
+            gas: self.gas.saturating_add(block.gas),
+            bytes: self.bytes.saturating_add(block.bytes),
+            ordinary: self.ordinary.saturating_add(block.ordinary),
+        }
+    }
+
+    fn fits(self, limits: Self) -> bool {
+        (limits.gas == 0 || self.gas <= limits.gas)
+            && (limits.bytes == 0 || self.bytes <= limits.bytes)
+            && (limits.ordinary == 0 || self.ordinary <= limits.ordinary)
+    }
+}
+
 /// Trims or drops lane certificates from `qcs` (and corresponding tip-vote
 /// `cuts` in hot mode) so the locally known gas and transaction bytes of the
-/// proposed road, including evidence bytes, stay within
-/// `max_gas` and `max_bytes` (`0` disables either
-/// cap). Iterates lanes in rotating order by road index so deferred lanes
+/// proposed road, including evidence bytes, stay within the local limits.
+/// Iterates lanes in rotating order by road index so deferred lanes
 /// advance on subsequent roads without starving, keeps the longest certified
 /// prefix of each lane whose blocks are held locally, and falls back to a
 /// single certified oversized block only when no other lane fits.
@@ -93,10 +160,9 @@ pub(super) fn cap_proposal(
     st: &State,
     qcs: &mut HashMap<[u8; 32], LaneQc>,
     mut cuts: Option<&mut HashMap<[u8; 32], crate::tips::Cut>>,
-    max_gas: u64,
-    max_bytes: u64,
+    limits: ProposalCost,
 ) {
-    if (max_gas == 0 && max_bytes == 0) || qcs.is_empty() {
+    if limits == ProposalCost::default() || qcs.is_empty() {
         return;
     }
     let members = st.epoch.committee.members();
@@ -106,8 +172,7 @@ pub(super) fn cap_proposal(
     let committed = st.consensus.committed_header();
     let cap = st.epoch.committee.lane_limits().range();
     let start = (st.consensus.index() as usize) % members.len();
-    let (mut used_gas, mut used_bytes) = (0u64, 0u64);
-    let mut kept = 0usize;
+    let mut used = ProposalCost::default();
     let mut fallback: Option<([u8; 32], LaneQc, Option<Vec<autobahn::BlockHeader>>)> = None;
     for offset in 0..members.len() {
         let m = &members[(start + offset) % members.len()];
@@ -163,52 +228,33 @@ pub(super) fn cap_proposal(
                     Some((lane_qcs?.get(&n)?.clone(), None))
                 }
             };
-        let block_cost = |n: u64| -> Option<(u64, u64)> {
+        let block_cost = |n: u64| -> Option<ProposalCost> {
             let p = st
                 .lanes
                 .block(&m.key, n)
                 .and_then(|b| b.msg.as_ref())
                 .and_then(|b| b.payload.as_ref())?;
-            let g = p.total_gas_estimated.or(p.total_gas_wanted).unwrap_or(0);
-            let b = if max_bytes == 0 {
-                0
-            } else {
-                p.txs
-                    .iter()
-                    .chain(&p.reward_evidence)
-                    .map(|t| t.len() as u64)
-                    .fold(0u64, u64::saturating_add)
-            };
-            Some((g, b))
+            Some(ProposalCost::block(p, limits))
         };
-        let (mut prefix_gas, mut prefix_bytes) = (0u64, 0u64);
-        let mut best: Option<(u64, u64, u64)> = None;
+        let mut prefix = used;
+        let mut best = None;
         let mut first_oversized = false;
         for n in first..=tip {
-            let Some((g, b)) = block_cost(n) else {
+            let Some(cost) = block_cost(n) else {
                 // Defer blocks not held locally instead of under-counting them.
                 break;
             };
-            let next_gas = prefix_gas.saturating_add(g);
-            let next_bytes = prefix_bytes.saturating_add(b);
-            let gas_ok = max_gas == 0 || used_gas.saturating_add(next_gas) <= max_gas;
-            let bytes_ok = max_bytes == 0 || used_bytes.saturating_add(next_bytes) <= max_bytes;
-            if gas_ok && bytes_ok {
-                prefix_gas = next_gas;
-                prefix_bytes = next_bytes;
-                if is_certified(n) {
-                    best = Some((n, prefix_gas, prefix_bytes));
-                }
-            } else {
-                if n == first && ((max_gas > 0 && g > max_gas) || (max_bytes > 0 && b > max_bytes))
-                {
-                    first_oversized = true;
-                }
+            prefix = prefix.plus(cost);
+            if !prefix.fits(limits) {
+                first_oversized = n == first && !cost.fits(limits);
                 break;
+            }
+            if is_certified(n) {
+                best = Some((n, prefix));
             }
         }
         match best {
-            Some((best_n, bg, bb)) => {
+            Some((best_n, cost)) => {
                 if best_n < tip {
                     if let Some((trimmed, headers)) = trim_entry(best_n, qc) {
                         qcs.insert(m.key, trimmed.clone());
@@ -220,11 +266,7 @@ pub(super) fn cap_proposal(
                         }
                     }
                 }
-                used_gas = used_gas.saturating_add(bg);
-                used_bytes = used_bytes.saturating_add(bb);
-                if bg > 0 || bb > 0 {
-                    kept += 1;
-                }
+                used = cost;
             }
             None => {
                 if first_oversized && fallback.is_none() && is_certified(first) {
@@ -236,7 +278,7 @@ pub(super) fn cap_proposal(
             }
         }
     }
-    if kept == 0 {
+    if used == ProposalCost::default() {
         if let Some((key, trimmed, headers)) = fallback {
             qcs.insert(key, trimmed.clone());
             if let (Some(cuts), Some(headers)) = (cuts, headers) {
@@ -517,8 +559,7 @@ impl Node {
             st,
             &mut qcs,
             hot::enabled().then_some(&mut cuts),
-            self.max_road_gas,
-            self.max_road_bytes.load(Relaxed),
+            ProposalCost::limits(st, self.max_road_gas),
         );
         let Some(mut p) = st
             .consensus

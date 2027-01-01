@@ -144,7 +144,7 @@ fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
     let key = k256::ecdsa::SigningKey::from_slice(&[4; 32]).unwrap();
     let tx = transfer_with_gas(&key, 0, params.gas_limit);
     let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
-    let (id, bundles) = build_bundles(&signer, &params, &tx).unwrap();
+    let (id, bundles) = axion_sedna::build_round_bundles_from(&signer, &params, &tx, 1).unwrap();
     let raw = bundles[0].encode();
     // The full 63k limit must pass before reserving the 21k share.
     chain.network.gas_limit = params.gas_limit - 1;
@@ -169,7 +169,9 @@ fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
             .zip(wire.iter().map(Vec::as_slice))
             .collect();
         let out = acc.ingest_road(1, &refs);
-        assert_eq!(out.reused_checks, 1);
+        // The validator admitted one leaf. Every lane computes its own
+        // path to exactly the same signed root.
+        assert_eq!(out.reused_checks, lanes.len());
         assert_eq!(out.decoded[0].payload, tx);
 
         // Only one slot remains. Admission commits in request order, even
@@ -177,7 +179,10 @@ fn check_sedna_rpc_quota(lane_quota: u64, fits: bool) {
         params.nonce += 1;
         let (second_id, second) = build_bundles(&signer, &params, &tx).unwrap();
         let mut forged = second[0].clone();
-        forged.bundle_sig[0] ^= 1;
+        let axion_sedna::BundleAuth::Signature(sig) = &mut forged.auth else {
+            unreachable!()
+        };
+        sig[0] ^= 1;
         params.nonce += 1;
         let (_, third) = build_bundles(&signer, &params, &tx).unwrap();
         let answers = Chain::submit_sedna_batch(
@@ -321,13 +326,23 @@ async fn check_stalled_download(buffering: bool) {
 
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
-    check_decoded_roads(false, false).await;
-    check_decoded_roads(true, false).await;
+    check_decoded_roads(false, false, recoverer(false).unwrap()).await;
+    check_decoded_roads(true, false, recoverer(false).unwrap()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_reward_evidence_round_trips_through_a_live_validator() {
-    check_decoded_roads(true, true).await;
+    check_decoded_roads(true, true, recoverer(false).unwrap()).await;
+}
+
+#[cfg(feature = "sedna")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_recovery_worker_follows_across_sedna_activation() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    check_decoded_roads(true, true, Arc::new(pool)).await;
 }
 
 const GRACE: u64 = 12;
@@ -433,7 +448,7 @@ pub(super) fn chain_from_genesis(doc: &Value) -> Chain {
     }
 }
 
-async fn check_decoded_roads(idle: bool, score: bool) {
+async fn check_decoded_roads(idle: bool, score: bool, recovery: Arc<rayon::ThreadPool>) {
     use axion_gov::{
         distribution,
         solstorage::{map_u64, map_word, slot},
@@ -493,7 +508,7 @@ async fn check_decoded_roads(idle: bool, score: bool) {
         tokio::sync::watch::channel(1).1,
         Some(2),
         Arc::new(Senders::default()),
-        recoverer(false).unwrap(),
+        recovery,
         saved_rows,
         roads_tx,
     ));

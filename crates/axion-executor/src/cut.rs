@@ -114,17 +114,24 @@ pub(super) struct Candidates {
 #[cfg(feature = "pq")]
 impl Candidates {
     pub fn rank(txs: &[DecodedTx], base_fee: U256) -> Self {
-        let mut keys: Vec<_> = txs
-            .par_iter()
-            .enumerate()
-            .filter_map(|(i, tx)| {
-                let m = meta(tx, base_fee);
-                Some((std::cmp::Reverse(m.tip?), m.hash, i))
-            })
-            .collect();
+        let key = |(i, tx): (usize, &DecodedTx)| {
+            let m = meta(tx, base_fee);
+            Some((std::cmp::Reverse(m.tip?), m.hash, i))
+        };
+        // At a few thousand candidates, dispatching two short jobs competes
+        // with recovery of the next cut. Keep both passes on the caller.
+        let mut keys = if txs.len() <= 8_192 {
+            let mut keys = Vec::with_capacity(txs.len());
+            keys.extend(txs.iter().enumerate().filter_map(key));
+            keys.sort_unstable();
+            keys
+        } else {
+            let mut keys: Vec<_> = txs.par_iter().enumerate().filter_map(key).collect();
+            keys.par_sort_unstable();
+            keys
+        };
         let mut removed = Removed::default();
         removed[axion_ordering::Removal::InvalidFee as usize] = (txs.len() - keys.len()) as u64;
-        keys.par_sort_unstable();
         let before = keys.len();
         keys.dedup_by_key(|k| k.1);
         removed[axion_ordering::Removal::Duplicate as usize] = (before - keys.len()) as u64;

@@ -9,8 +9,8 @@ use crate::persister::Point;
 use crate::served::{self, Found, Served};
 use crate::stats::Signed;
 use axion_p2p::autobahn::{
-    AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc,
-    LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
+    AppQc, Block, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc, LaneBlockPos, LaneId,
+    SignedAppVote, SignedBlock,
 };
 use axion_p2p::giga::LaneVote;
 use axion_p2p::mux::Mux;
@@ -34,10 +34,26 @@ static SERVED_READS: ServedReads = ServedReads::new();
 
 /// A finalised road on its way to `served`: the lane blocks of it held here,
 /// by header position, and its FullCommitQC once every header in it is known.
-pub(super) struct Unserved {
+pub(super) struct Unserved<B = Block> {
     pub(super) index: u64,
     pub(super) full: Option<FullCommitQc>,
-    pub(super) blocks: Vec<Option<Block>>,
+    pub(super) blocks: Vec<Option<B>>,
+}
+
+impl Unserved<Arc<HeldBlock>> {
+    /// Once the lanes are pruned the road normally owns each block outright.
+    /// An in-flight proposal or a lane retained on recovery can still share it.
+    fn into_owned(self) -> Unserved {
+        Unserved {
+            index: self.index,
+            full: self.full,
+            blocks: self
+                .blocks
+                .into_iter()
+                .map(|b| b.and_then(|b| Arc::unwrap_or_clone(b).signed.msg))
+                .collect(),
+        }
+    }
 }
 
 impl Unserved {
@@ -54,7 +70,7 @@ impl Unserved {
 /// Road `qc` with the headers and lane blocks of it that `st` holds. A header
 /// comes from a held block, a lane vote or a LaneQC, each walked back from the
 /// hash its lane range ends on.
-fn served_road(st: &State, epoch: &Epoch, index: u64, qc: &CommitQc) -> Unserved {
+fn served_road(st: &State, epoch: &Epoch, index: u64, qc: &CommitQc) -> Unserved<Arc<HeldBlock>> {
     let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
     let (mut headers, mut blocks, mut known) = (Vec::new(), Vec::new(), true);
     for m in epoch.committee.members() {
@@ -65,15 +81,13 @@ fn served_road(st: &State, epoch: &Epoch, index: u64, qc: &CommitQc) -> Unserved
         let mut lane = Vec::new();
         let mut want = Some(last);
         for n in (first..next).rev() {
-            let hashed = |h: &BlockHeader| block_header_hash(h).ok() == want;
-            let block = st
-                .lanes
-                .block(&m.key, n)
-                .and_then(|b| b.msg.clone())
-                .filter(|b| b.header.as_ref().is_some_and(hashed));
-            let found = block
-                .as_ref()
-                .and_then(|b| b.header.clone())
+            let held = st.lanes.held_block(&m.key, n);
+            let matched = held
+                .and_then(|b| b.signed.msg.as_ref()?.header.as_ref())
+                .filter(|h| block_header_hash(h).ok() == want);
+            let block = matched.and(held).cloned();
+            let found = matched
+                .cloned()
                 .or_else(|| want.and_then(|w| st.tally.header(&m.key, n, &w).cloned()));
             want = found
                 .as_ref()
@@ -236,13 +250,13 @@ impl Node {
         }
     }
 
-    pub(super) fn queue_committed_road(
+    pub(super) fn queue_and_prune_committed_road(
         &self,
         st: &mut State,
         index: u64,
         qc: &CommitQc,
         missed: u64,
-    ) {
+    ) -> Result<()> {
         let missed = missed.max(index.saturating_sub(MAX_UNSERVED as u64));
         st.unserved.extend((missed..index).map(|index| Unserved {
             index,
@@ -250,6 +264,9 @@ impl Node {
             blocks: Vec::new(),
         }));
         let road = served_road(st, &st.epoch, index, qc);
+        let keep_pruned = road.full.is_none() || st.unserved.iter().any(|u| u.full.is_none());
+        let dropped = self.prune_finalised_lanes(st, index, qc, keep_pruned)?;
+        let road = road.into_owned();
         let incomplete = missed < index || !road.complete();
         if !road.complete() {
             tracing::debug!(target: "axion_validator::node", road = index, "waits for a lane block from another member");
@@ -257,9 +274,13 @@ impl Node {
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
         st.trim_pruned();
+        for (h, b) in dropped {
+            st.keep_pruned(h, b);
+        }
         if incomplete {
             self.fill_changed.send_modify(|n| *n += 1);
         }
+        Ok(())
     }
 
     /// Queues the roads of the commits log after the last one `served` holds,
@@ -279,7 +300,7 @@ impl Node {
                     if epoch.as_ref().is_none_or(|e| index >= e.next_road) {
                         epoch = self.epochs.epoch(index);
                     }
-                    served_road(st, epoch.as_ref().unwrap_or(&st.epoch), index, qc)
+                    served_road(st, epoch.as_ref().unwrap_or(&st.epoch), index, qc).into_owned()
                 }
                 None => Unserved {
                     index,
@@ -424,9 +445,9 @@ impl serve::Data for Node {
                 "lane block position without a road or offset",
             ));
         };
-        let found = self.lock_served().block(index, offset);
+        let found = self.lock_served().block_ref(index, offset);
         match found {
-            Some(Found::Held(b)) => return Ok(Some(b)),
+            Some(Found::Held(b)) => return Ok(Some(b.get().clone())),
             Some(Found::OnDisk(disk, index)) => {
                 let road = read_served(disk, index).await;
                 return Ok(road.and_then(|r| r.block(offset).cloned()));

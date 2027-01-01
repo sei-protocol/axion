@@ -51,9 +51,9 @@ pub const SEDNA_STORE: &str = "sedna";
 pub const SEDNA_ACTIVATION: &[u8] = b"activation";
 
 /// Bind genesis, local stores and imported snapshots to the same rules.
-/// V7 requires a fresh chain. Earlier activation rows are incompatible.
+/// V9 requires a fresh chain. Earlier activation rows are incompatible.
 pub fn sedna_activation_marker(height: u64) -> Vec<u8> {
-    [b"sedna-height-v7".as_slice(), &height.to_be_bytes()].concat()
+    [b"sedna-height-v9".as_slice(), &height.to_be_bytes()].concat()
 }
 
 /// What a network fixes for every block.
@@ -319,9 +319,63 @@ pub struct Decoded {
     evidence: Option<Vec<Evidence>>,
     #[cfg(feature = "sedna")]
     sedna: Option<sedna::Road>,
+    #[cfg(all(feature = "sedna", feature = "pq"))]
+    preview: Option<Box<SuffixPreview>>,
+}
+
+#[cfg(all(feature = "sedna", feature = "pq"))]
+struct SuffixPreview {
+    chain: ChainSpec,
+    raw: Vec<Vec<u8>>,
+    suffix: DecodedTxs,
 }
 
 impl Decoded {
+    /// Parse ordinary SIP-5 envelopes without touching the sender cache.
+    /// A preview has no effect on which transactions enter the suffix.
+    #[cfg(all(feature = "sedna", feature = "pq"))]
+    pub fn preview_sedna<'a>(
+        &mut self,
+        network: &Network,
+        payloads: impl Iterator<Item = &'a [u8]>,
+    ) {
+        // Bound extra wire storage and parsed envelopes on the private road.
+        // These are work limits only. Any miss uses the normal decoder.
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_ENVELOPES: usize = 8_192;
+        use rayon::prelude::*;
+
+        self.preview = None;
+        let mut eligible = Vec::new();
+        let mut left = MAX_BYTES;
+        for payload in payloads {
+            if payload.first() != Some(&0x70)
+                || payload.len() > left
+                || eligible.len() >= MAX_ENVELOPES
+            {
+                return;
+            }
+            left -= payload.len();
+            eligible.push(payload);
+        }
+        if eligible.is_empty() {
+            return;
+        }
+        // Check the whole suffix before copying. One microbatch anywhere
+        // changes its member positions when the payloads are expanded.
+        let raw: Vec<_> = eligible
+            .into_par_iter()
+            .with_min_len(64)
+            .map(<[u8]>::to_vec)
+            .collect();
+        let suffix = decode_block_with(&raw, &network.evm, Path::Follow, &|_| None);
+        self.preview = Some(Box::new(SuffixPreview {
+            chain: network.evm,
+            raw,
+            suffix,
+        }));
+    }
+
     /// Append reconstructed transactions in wire order, including each member
     /// of a microbatch. Check their individual reservations after EVM decoding
     /// so sender recovery runs once and receipt positions stay aligned.
@@ -350,10 +404,21 @@ impl Decoded {
             .sedna
             .insert(sedna::Road::new(changes, first, members, remaining_gas));
         let limits = &road.members;
+        // Drop the preview here even if the parent left no gas. Never
+        // carry a second copy into the execution queue.
+        #[cfg(feature = "pq")]
+        let preview = self.preview.take();
         if limits.is_empty() {
             return self;
         }
-        let suffix = decode_block_with(&self.block.txs[first..], &network.evm, Path::Follow, known);
+        let raw = &self.block.txs[first..];
+        let decode = || decode_block_with(raw, &network.evm, Path::Follow, known);
+        #[cfg(feature = "pq")]
+        let suffix = preview
+            .filter(|p| p.chain == network.evm && p.raw == raw)
+            .map_or_else(decode, |p| p.suffix);
+        #[cfg(not(feature = "pq"))]
+        let suffix = decode();
         // A valid suffix has one decoded transaction per limit. On shard-only
         // roads keep the decoder's allocation instead of moving the whole cut.
         if suffix.dropped.is_empty()
@@ -456,6 +521,8 @@ pub fn decode_with(
         txs,
         #[cfg(feature = "sedna")]
         sedna: None,
+        #[cfg(all(feature = "sedna", feature = "pq"))]
+        preview: None,
         producers: None,
         evidence: None,
     }

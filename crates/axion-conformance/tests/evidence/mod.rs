@@ -32,17 +32,17 @@ pub fn check(case: &Value) -> Result<(), String> {
     };
     let mut want = &case["output"];
     // Keep the pinned Chapter 03 inputs. Only the exact retired Sedna
-    // fingerprints need the V7 activation marker.
+    // fingerprints need the V9 activation marker.
     let fixtures;
     if case["computes"] == "genesis_hash" && !i["sedna_height"].is_null() {
-        fixtures = serde_json::from_str::<Value>(include_str!("../sedna/v7.json")).unwrap();
+        fixtures = serde_json::from_str::<Value>(include_str!("../sedna/v9.json")).unwrap();
         let genesis = &fixtures["genesis"];
         if case["name"] == genesis["name"]
-            && ["v3", "v4", "v5", "v6"]
+            && ["v3", "v4", "v5", "v6", "v7", "v8"]
                 .iter()
                 .any(|&v| *want == genesis[v])
         {
-            want = &genesis["v7"];
+            want = &genesis["v9"];
         }
     }
     // The binding digest is under the record's second signature.

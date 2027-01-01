@@ -5,6 +5,9 @@ use std::sync::OnceLock;
 
 use crate::codec::CodecError;
 
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 struct Tables {
     exp: [u8; 510],
     log: [u8; 256],
@@ -57,15 +60,49 @@ pub fn add_scaled_row(dst: &mut [u8], src: &[u8], factor: u8) {
     if factor == 0 {
         return;
     }
+    combine::<false>(dst, src, factor);
+}
+
+// Newton differences multiply the XOR of two rows. Encoding, elimination
+// and Newton expansion instead XOR a scaled source into the destination.
+#[inline]
+fn combine<const XOR_FIRST: bool>(dst: &mut [u8], src: &[u8], factor: u8) {
     if factor == 1 {
         for (d, &s) in dst.iter_mut().zip(src) {
             *d ^= s;
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 32 && dst.len() == src.len() && is_x86_feature_detected!("avx2") {
+        let (out, dst_tail) = dst.as_chunks_mut::<32>();
+        let (input, src_tail) = src.as_chunks::<32>();
+        #[expect(unsafe_code, reason = "runtime-checked AVX2 and GFNI dispatch")]
+        // SAFETY: Both kernels require AVX2. Only the first requires GFNI.
+        unsafe {
+            if is_x86_feature_detected!("gfni") {
+                x86::gfni::<XOR_FIRST>(out, input, factor);
+            } else {
+                x86::shuffle::<XOR_FIRST>(out, input, factor);
+            }
+        }
+        return scalar::<XOR_FIRST>(dst_tail, src_tail, factor);
+    }
+    scalar::<XOR_FIRST>(dst, src, factor);
+}
+
+#[inline]
+fn scalar<const XOR_FIRST: bool>(dst: &mut [u8], src: &[u8], factor: u8) {
+    if dst.is_empty() {
+        return;
+    }
     let products = multiples(factor);
     for (d, &s) in dst.iter_mut().zip(src) {
-        *d ^= products[usize::from(s)];
+        if XOR_FIRST {
+            *d = products[usize::from(*d ^ s)];
+        } else {
+            *d ^= products[usize::from(s)];
+        }
     }
 }
 
@@ -100,12 +137,9 @@ pub(crate) fn interpolate(points: &[(u32, &[u8])], width: usize) -> Vec<u8> {
     for order in 1..k {
         for i in (order..k).rev() {
             let divisor = (points[i].0 ^ points[i - order].0) as u8;
-            let products = multiples(inv(divisor));
             let (left, right) = rows.split_at_mut(i * width);
             let previous = &left[left.len() - width..];
-            for (d, &s) in right[..width].iter_mut().zip(previous) {
-                *d = products[usize::from(*d ^ s)];
-            }
+            combine::<true>(&mut right[..width], previous, inv(divisor));
         }
     }
 
@@ -196,6 +230,38 @@ pub fn solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_rows<const XOR_FIRST: bool>() {
+        let input: [u8; 384] = std::array::from_fn(|i| i as u8);
+        let initial: [u8; 384] = std::array::from_fn(|i| (i * 37 + 91) as u8);
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 380] {
+            // Offset both rows independently and include the guards in comparisons.
+            let src = &input[1..1 + len];
+            let range = 3..3 + len;
+            for factor in 0..=u8::MAX {
+                let mut expected = initial;
+                for (d, &s) in expected[range.clone()].iter_mut().zip(src) {
+                    *d = if XOR_FIRST {
+                        mul(factor, *d ^ s)
+                    } else {
+                        *d ^ mul(factor, s)
+                    };
+                }
+                let mut actual = initial;
+                combine::<XOR_FIRST>(&mut actual[range.clone()], src, factor);
+                assert_eq!(actual, expected);
+                actual = initial;
+                scalar::<XOR_FIRST>(&mut actual[range.clone()], src, factor);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn row_operations_match_field_products_across_block_boundaries() {
+        check_rows::<false>();
+        check_rows::<true>();
+    }
 
     #[test]
     fn scaled_rows_match_field_products_for_all_bytes() {

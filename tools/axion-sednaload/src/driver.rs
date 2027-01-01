@@ -7,6 +7,10 @@ const RELOAD_HEAD: Duration = Duration::from_millis(50);
 const RELOAD_PRICE: Duration = Duration::from_secs(1);
 const PARTIAL_WAIT: Duration = Duration::from_millis(1);
 const MAX_ADAPTIVE_WAIT: Duration = Duration::from_millis(8);
+const REQUEST_WINDOW: Duration = Duration::from_millis(32);
+// Allow up to 50% more scheduled traffic only to fit the first coding group.
+// This bounds burst size independently of the wait for unfinished signatures.
+const MAX_GROUP_WINDOW: Duration = Duration::from_millis(48);
 
 #[derive(Clone)]
 struct Signed {
@@ -17,6 +21,7 @@ struct Signed {
 /// Keep at most one prepared successor per account. Signing and the previous
 /// receipt can complete in either order. Only their conjunction releases a key.
 struct Pool {
+    value: u128,
     waiting: VecDeque<(usize, u64)>,
     jobs: JoinSet<(usize, u64, Signed)>,
     signed: Vec<Option<Signed>>,
@@ -25,11 +30,12 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(senders: &[Sender]) -> Result<Self, String> {
+    fn new(senders: &[Sender], value: u128) -> Result<Self, String> {
         if senders.iter().any(|s| s.2 == u64::MAX) {
             return Err("payload nonce overflow".into());
         }
         Ok(Self {
+            value,
             waiting: senders.iter().enumerate().map(|(i, s)| (i, s.2)).collect(),
             jobs: JoinSet::new(),
             signed: vec![None; senders.len()],
@@ -45,8 +51,9 @@ impl Pool {
             };
             let account = Arc::clone(&senders[id].0);
             let input = calldata.clone();
+            let value = self.value;
             self.jobs.spawn_blocking(move || {
-                let raw = account.sign(nonce, price, gas, Address::repeat_byte(0xab), 1, input);
+                let raw = account.sign(nonce, price, gas, Address::repeat_byte(0xab), value, input);
                 (id, nonce, Signed { price, raw })
             });
         }
@@ -277,7 +284,8 @@ impl Dispatch<'_> {
         if args.ramp.is_empty() {
             for id in ids.clone() {
                 let price = self.pool.signed[id].as_ref().unwrap().price;
-                let cost = U256::from(price) * U256::from(self.coding.gas_limit) + U256::from(1);
+                let cost = U256::from(price) * U256::from(self.coding.gas_limit)
+                    + U256::from(self.pool.value);
                 let sender = &self.senders[id].0;
                 if rpc::balance(&benchmark.observer, sender.address).await? < cost {
                     return Err(format!(
@@ -382,6 +390,25 @@ async fn wait(delay: Duration) {
     }
 }
 
+/// Rate limits are per loader. With 40 loaders at 750 tx/s, the normal
+/// window only holds 24 transfers, even when 32 signatures are ready.
+fn sedna_capacity(args: &Args, step: Option<RampStep>, width: usize) -> usize {
+    let members = usize::from(args.microbatch_size);
+    let batch = members * usize::from(args.shard_batch_size);
+    let window = step.map_or(batch, |rate| {
+        let slots = (rate.target_tps * REQUEST_WINDOW.as_secs_f64()).ceil() as usize;
+        if args.adaptive_batching
+            && width >= members
+            && members as f64 <= rate.target_tps * MAX_GROUP_WINDOW.as_secs_f64()
+        {
+            slots.max(members)
+        } else {
+            slots.max(1)
+        }
+    });
+    batch.min(window).min(width)
+}
+
 /// Align the target itself so a full request uses its own last scheduled
 /// slot without waiting for a fragment that belongs to the next request.
 fn batch_target(args: &Args, step: Option<RampStep>, capacity: usize, remaining: usize) -> usize {
@@ -398,15 +425,15 @@ fn batch_target(args: &Args, step: Option<RampStep>, capacity: usize, remaining:
     }
 }
 
-/// For dense paced traffic, allow up to two microbatches' worth of signing
-/// time. Keep a trailing fragment for the next send when complete groups
-/// can go out now. A full request or the final ready tail never waits.
+/// Keep trailing fragments for the next request even when the group's
+/// scheduled slots span more than the maximum signing wait. A full request
+/// or the final ready tail never waits for more signatures.
 fn adaptive_batch(size: usize, target: usize, members: usize, step: RampStep) -> (usize, Duration) {
     let group_secs = members as f64 / step.target_tps;
     if members <= 1
         || target < members
         || size == target
-        || group_secs > MAX_ADAPTIVE_WAIT.as_secs_f64()
+        || group_secs > MAX_GROUP_WINDOW.as_secs_f64()
     {
         return (size, PARTIAL_WAIT);
     }
@@ -454,12 +481,10 @@ impl Benchmark<'_> {
         let senders = &mut senders[..width];
         let (capacity, concurrency) = match args.mode {
             Mode::Plain => (1, width.min(128)),
-            Mode::Sedna => {
-                let batch = usize::from(args.microbatch_size) * usize::from(args.shard_batch_size);
-                let window =
-                    step.map_or(batch, |s| (s.target_tps * 0.032).ceil().max(1.0) as usize);
-                (batch.min(window).min(width), args.sedna_in_flight.get())
-            }
+            Mode::Sedna => (
+                sedna_capacity(args, step, width),
+                args.sedna_in_flight.get(),
+            ),
         };
 
         // Prime a bounded prefix. Do not wait for the full sender set, and
@@ -467,7 +492,7 @@ impl Benchmark<'_> {
         let prep = Instant::now();
         let price = gas_price_rpc(&self.observer).await?.max(2_000_000_000);
         let mut price_time = Instant::now();
-        let mut pool = Pool::new(senders)?;
+        let mut pool = Pool::new(senders, args.value)?;
         while pool.ready.len() < width.min(capacity.max(64)) {
             pool.fill(senders, calldata, gas_limit, price);
             pool.signed_one(senders).await?;
@@ -488,6 +513,7 @@ impl Benchmark<'_> {
                 gas_limit,
                 byz,
                 expiry: head.saturating_add(args.expiry_window),
+                offsets: (0..args.expiry_spread).cycle(),
             },
             receipts: rpc::Receipts::new(
                 self.observer.clone(),
@@ -669,6 +695,50 @@ mod tests {
     }
 
     #[test]
+    fn paced_loaders_can_fill_one_group_without_sending_ahead() {
+        let mut args = Args::parse_from(["bench", "--microbatch-size", "32"]);
+        let step = Some(RampStep::parse("750:100ms").unwrap());
+        assert_eq!(sedna_capacity(&args, step, 75), 24);
+        args.adaptive_batching = true;
+        let cap = sedna_capacity(&args, step, 75);
+        assert_eq!(cap, 32);
+        let mut since = None;
+        for (sent, expected) in [(0, 32), (32, 32), (64, 11)] {
+            let size = batch_target(&args, step, cap, 75 - sent);
+            assert_eq!(size, expected);
+            assert_eq!(
+                batch_deadline(
+                    step,
+                    sent,
+                    size,
+                    size,
+                    Duration::ZERO,
+                    &mut since,
+                    PARTIAL_WAIT
+                ),
+                Duration::from_secs_f64((sent + size - 1) as f64 / 750.0)
+            );
+        }
+        // A small sender pool cannot fill a group. Keep the original cap.
+        assert_eq!(sedna_capacity(&args, step, 30), 24);
+        assert_eq!(sedna_capacity(&args, step, 7), 7);
+        assert_eq!(sedna_capacity(&args, None, 2000), 1024);
+    }
+
+    #[test]
+    fn adaptive_window_only_expands_for_a_reachable_first_group() {
+        let args = Args::parse_from(["bench", "--adaptive-batching", "--microbatch-size", "32"]);
+        let cap = |rate| sedna_capacity(&args, Some(RampStep::parse(rate).unwrap()), 4096);
+        assert_eq!(cap("10:1s"), 1);
+        assert_eq!(cap("500:1s"), 16);
+        assert_eq!(cap("666:1s"), 22);
+        assert_eq!(cap("667:1s"), 32);
+        assert_eq!(cap("2000:1s"), 64);
+        assert_eq!(cap("30000:1s"), 960);
+        assert_eq!(cap("90000:1s"), 1024);
+    }
+
+    #[test]
     fn adaptive_full_requests_align_without_delaying_the_last_group() {
         let argv = ["bench", "--adaptive-batching", "--microbatch-size", "12"];
         let mut args = Args::parse_from(argv);
@@ -697,7 +767,7 @@ mod tests {
         let step = Some(RampStep::parse("2000:40ms").unwrap());
         let account = Arc::new(Account::new(1, 1328, AuthChoice::Mldsa44).unwrap());
         let senders = vec![(account, EdSigningKey::from_bytes(&[1; 32]), 0); 80];
-        let mut pool = Pool::new(&senders).unwrap();
+        let mut pool = Pool::new(&senders, 1).unwrap();
         // The first 64 have been sent. Thirteen of the last sixteen
         // signatures are ready, with three still waiting to sign.
         pool.outstanding = 64;
@@ -768,9 +838,23 @@ mod tests {
 
     #[test]
     fn adaptive_wait_tracks_group_rate_and_leaves_sparse_traffic_alone() {
-        let sparse = RampStep::parse("500:1s").unwrap();
+        let sparse = RampStep::parse("125:1s").unwrap();
+        let low = RampStep::parse("500:1s").unwrap();
+        let distributed = RampStep::parse("750:1s").unwrap();
+        let moderate = RampStep::parse("2000:1s").unwrap();
         let dense = RampStep::parse("4000:1s").unwrap();
         assert_eq!(adaptive_batch(11, 16, 8, sparse), (11, PARTIAL_WAIT));
+        assert_eq!(adaptive_batch(11, 16, 32, low), (11, PARTIAL_WAIT));
+        assert_eq!(adaptive_batch(11, 16, 8, low), (8, MAX_ADAPTIVE_WAIT));
+        assert_eq!(
+            adaptive_batch(11, 32, 32, distributed),
+            (11, MAX_ADAPTIVE_WAIT)
+        );
+        assert_eq!(
+            adaptive_batch(39, 64, 32, moderate),
+            (32, MAX_ADAPTIVE_WAIT)
+        );
+        assert_eq!(adaptive_batch(11, 16, 8, moderate), (8, MAX_ADAPTIVE_WAIT));
         assert_eq!(adaptive_batch(9, 64, 1, dense), (9, PARTIAL_WAIT));
         assert_eq!(adaptive_batch(2, 5, 8, dense), (2, PARTIAL_WAIT));
         assert_eq!(
@@ -786,7 +870,7 @@ mod tests {
             (Arc::clone(&account), EdSigningKey::from_bytes(&[1; 32]), 3),
             (account, EdSigningKey::from_bytes(&[2; 32]), 4),
         ];
-        let mut pool = Pool::new(&senders).unwrap();
+        let mut pool = Pool::new(&senders, 1).unwrap();
         pool.waiting.clear();
         pool.outstanding = 1;
         let signed = Signed {
@@ -846,7 +930,7 @@ mod tests {
     async fn stale_presigned_successor_is_replaced_at_the_confirmed_nonce() {
         let account = Account::new(1, 1328, AuthChoice::Mldsa44).unwrap();
         let mut senders = [(Arc::new(account), EdSigningKey::from_bytes(&[1; 32]), 3)];
-        let mut pool = Pool::new(&senders).unwrap();
+        let mut pool = Pool::new(&senders, 1).unwrap();
         let old = 2_000_000_000;
         let new = 3_000_000_000;
         let gas = 200_000;

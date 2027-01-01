@@ -102,7 +102,9 @@ mod tests {
             (b"sedna-height-v4".as_slice(), false),
             (b"sedna-height-v5".as_slice(), false),
             (b"sedna-height-v6".as_slice(), false),
-            (b"sedna-height-v7".as_slice(), true),
+            (b"sedna-height-v7".as_slice(), false),
+            (b"sedna-height-v8".as_slice(), false),
+            (b"sedna-height-v9".as_slice(), true),
         ] {
             let mut state = FlatState::new();
             state

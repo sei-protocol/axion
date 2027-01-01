@@ -17,6 +17,7 @@ const START_NONCE: u64 = 7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Normal,
+    GasOnlyBalance,
     DistinctNonces,
     RejectOnePayload,
     ShortReply,
@@ -148,7 +149,11 @@ impl Mock {
             }
             "eth_getBalance" => {
                 assert!(self.senders.contains(&first().parse::<Address>().unwrap()));
-                json!("0xffffffffffffffffffff")
+                if case == Case::GasOnlyBalance {
+                    json!(format!("{:#x}", 160_000 * 2_000_000_000u64))
+                } else {
+                    json!("0xffffffffffffffffffff")
+                }
             }
             "eth_sendRawTransaction" => {
                 let wire = raw(param);
@@ -367,6 +372,7 @@ fn run(args: &[&str], case: Case) -> (Mock, Value) {
         matches!(
             case,
             Case::Normal
+                | Case::GasOnlyBalance
                 | Case::DistinctNonces
                 | Case::LaggingHash
                 | Case::LaggingBlock
@@ -434,6 +440,76 @@ fn single_shard_rpc_preserves_unframed_transactions() {
 }
 
 #[test]
+fn expiry_spread_rotates_across_requests_and_keeps_each_payload_together() {
+    let (mock, stats) = run(
+        &[
+            "--seed",
+            "1,2,3,4,5,6,7,8",
+            "--count",
+            "8",
+            "--microbatch-size",
+            "1",
+            "--shard-batch-size",
+            "2",
+            "--expiry-spread",
+            "3",
+            "--round-proofs",
+        ],
+        Case::Normal,
+    );
+    assert_eq!(stats["txs_executed"], 8);
+    let mut ids = BTreeMap::<u64, BTreeSet<_>>::new();
+    for (_, raw) in &mock.bundles {
+        let b = Bundle::decode(raw).unwrap();
+        ids.entry(b.header.pre.expiry).or_default().insert(b.tx_id);
+    }
+    let counts: Vec<_> = ids.iter().map(|(h, group)| (*h, group.len())).collect();
+    assert_eq!(counts, [(48, 3), (49, 3), (50, 2)]);
+    assert_eq!(mock.reconstruct().len(), 8);
+    mock.assert_receipts(&mock.transactions());
+}
+
+#[test]
+fn zero_value_transfers_only_need_gas_in_both_modes() {
+    for mode in ["plain", "sedna"] {
+        let (mock, stats) = run(
+            &[
+                "--mode",
+                mode,
+                "--round-proofs",
+                "--auth",
+                "mldsa65",
+                "--value",
+                "0",
+                "--payload-bytes",
+                "0",
+                "--gas-limit",
+                "160000",
+                "--seed",
+                "1,2",
+                "--count",
+                "3",
+            ],
+            Case::GasOnlyBalance,
+        );
+        assert_eq!(stats["txs_executed"], 3);
+        if mode == "sedna" {
+            assert!(!mock.bundles.is_empty());
+            for (_, wire) in &mock.bundles {
+                let b = Bundle::decode(wire).unwrap();
+                assert!(matches!(b.auth, axion_sedna::BundleAuth::Round(_)));
+                b.verify_for_admission().unwrap();
+            }
+        }
+        let txs = mock.transactions();
+        mock.assert_receipts(&txs);
+        assert!(txs
+            .iter()
+            .all(|tx| tx.value().is_zero() && tx.input().is_empty()));
+    }
+}
+
+#[test]
 fn batched_shards_keep_transactions_and_receipts_independent() {
     for (auth, alg) in [
         ("mldsa65", axion_pq_auth::ML_DSA_65),
@@ -474,6 +550,7 @@ fn batched_shards_keep_transactions_and_receipts_independent() {
                 panic!("expected an independently signed PQ transaction");
             };
             assert_eq!(pq.alg_id, alg);
+            assert_eq!(pq.value, alloy_primitives::U256::ONE);
             assert!(!pq.pq_signature.is_empty());
         }
     }

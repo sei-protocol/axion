@@ -339,7 +339,9 @@ struct SednaPending {
 
 #[cfg(feature = "sedna")]
 impl SednaPending {
-    const MAX_BUNDLES: usize = 1_024;
+    // Include sealed and finalised bundles while execution trails admission.
+    // Small single-row bundles can fill several cuts under the byte limit.
+    const MAX_BUNDLES: usize = 8_192;
     const MAX_BYTES: usize = 8 << 20;
 
     fn reserve(&mut self, wire: &SednaWire) {
@@ -1820,6 +1822,37 @@ mod tests {
             pool.insert_sedna(vec![2], 2, 5, 1).unwrap();
             assert_eq!(pool.len(), 4);
             assert_eq!(pool.seal_ready(false, 1).unwrap().txs, [vec![0], vec![0]]);
+        }
+
+        #[test]
+        fn singleton_rounds_can_wait_for_execution_across_multiple_cuts() {
+            // 1,800 payloads per cut addressed to 21 of 40 lanes.
+            const PER_CUT: usize = 945;
+            const WIRE: usize = 792;
+            let mut pool = Mempool::new(
+                Limits {
+                    txs: 2_000,
+                    gas_wanted: 50_000_000,
+                    gas_estimated: 100_000_000,
+                },
+                10_000,
+            );
+            for cut in 1..=3u64 {
+                for id in 0..PER_CUT {
+                    let mut raw = vec![0; WIRE];
+                    raw[..8].copy_from_slice(&cut.to_be_bytes());
+                    raw[8..16].copy_from_slice(&(id as u64).to_be_bytes());
+                    pool.insert_sedna(raw, 1, 32, 17_778).unwrap();
+                }
+                assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), PER_CUT);
+                pool.finalise(cut);
+            }
+            assert_eq!(pool.sedna_pending.bytes, 3 * PER_CUT * WIRE);
+            for cut in 1..=3u64 {
+                pool.executed(cut, |_| unreachable!());
+                assert_eq!(pool.sedna_pending.raws.len(), (3 - cut as usize) * PER_CUT);
+            }
+            assert_eq!(pool.sedna_pending.bytes, 0);
         }
 
         #[test]

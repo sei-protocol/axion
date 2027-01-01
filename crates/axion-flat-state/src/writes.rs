@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use axion_engine::{AccountChange, StateReadError};
-use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
+use axion_state_layout::{
+    balance_key, code_hash_key, code_key, flat, nonce_key, storage_key, BALANCE_PREFIX,
+    NONCE_PREFIX,
+};
 use rayon::prelude::*;
 
 use crate::{Absent, FlatStateError, View, PARALLEL_WRITES};
@@ -15,24 +18,49 @@ pub fn diff_writes(
     absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,
 ) -> Result<Vec<flat::Write>, FlatStateError> {
-    let per_account = |(address, change): (&Address, &AccountChange)| {
-        let mut writes = Vec::new();
-        account_writes(original, absent, address, change, &mut writes).map(|()| writes)
-    };
-    let mut writes = if changes.len() < PARALLEL_WRITES {
-        changes
-            .iter()
-            .map(per_account)
-            .collect::<Result<Vec<_>, _>>()?
+    let mut writes = Vec::new();
+    if changes.len() < PARALLEL_WRITES {
+        for (address, change) in changes {
+            account_writes(original, absent, address, change, &mut writes)?;
+        }
     } else {
-        changes
-            .par_iter()
-            .map(per_account)
-            .collect::<Result<Vec<_>, _>>()?
+        // Keep the map's address order across workers and reuse one buffer
+        // per chunk for all its accounts.
+        let accounts: Vec<_> = changes.iter().collect();
+        let width = (accounts.len() / rayon::current_num_threads()).clamp(1, PARALLEL_WRITES);
+        let chunks: Vec<_> = accounts
+            .par_chunks(width)
+            .map(|chunk| {
+                let mut out = Vec::with_capacity(2 * chunk.len());
+                for &(address, change) in chunk {
+                    account_writes(original, absent, address, change, &mut out)?;
+                }
+                Ok(out)
+            })
+            .collect::<Result<_, FlatStateError>>()?;
+
+        // With only nonce and balance writes, each prefix is already in
+        // key order. Contracts can also write code and storage, so keep
+        // the general sort for those blocks.
+        writes.reserve(chunks.iter().map(Vec::len).sum());
+        if chunks
+            .iter()
+            .flatten()
+            .all(|w| matches!(w.key[0], NONCE_PREFIX | BALANCE_PREFIX))
+        {
+            let mut balances = Vec::with_capacity(changes.len());
+            for write in chunks.into_iter().flatten() {
+                if write.key[0] == NONCE_PREFIX {
+                    writes.push(write);
+                } else {
+                    balances.push(write);
+                }
+            }
+            writes.extend(balances);
+            return Ok(writes);
+        }
+        writes.extend(chunks.into_iter().flatten());
     }
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
     if writes.len() < PARALLEL_WRITES {
         writes.sort_by(|left, right| left.key.cmp(&right.key));
     } else {
@@ -146,4 +174,69 @@ fn account_writes(
         writes.extend(more);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FlatState;
+    use revm::state::AccountInfo;
+
+    #[test]
+    fn chunked_account_writes_match_sorted_serial_writes() {
+        let address = |i: usize| Address::from([i as u8; 20]);
+        let state =
+            FlatState::with_account(1, address(1).into_array(), U256::from(8), 1, vec![], [])
+                .unwrap();
+        let check = |state: &FlatState, changes: &BTreeMap<Address, AccountChange>| {
+            let mut expected = Vec::new();
+            for (address, change) in changes {
+                account_writes(state.view(), &|_| None, address, change, &mut expected).unwrap();
+            }
+            expected.sort_by(|a, b| a.key.cmp(&b.key));
+            assert_eq!(
+                diff_writes(state.view(), &|_| None, changes).unwrap(),
+                expected
+            );
+        };
+        let mut changes = BTreeMap::new();
+        let counts = [
+            PARALLEL_WRITES - 1,
+            PARALLEL_WRITES,
+            2 * PARALLEL_WRITES + 1,
+        ];
+        for i in 1..=counts[2] {
+            let info = AccountInfo {
+                balance: U256::from(i % 3),
+                nonce: (i % 5) as u64,
+                ..Default::default()
+            };
+            changes.insert(
+                address(i),
+                AccountChange {
+                    info: (i != 1).then_some(info),
+                    ..Default::default()
+                },
+            );
+            if counts.contains(&i) {
+                check(&state, &changes);
+            }
+        }
+
+        // Include removal of existing code and storage, plus a new slot.
+        let contract = address(PARALLEL_WRITES);
+        let state = FlatState::with_account(
+            1,
+            contract.into_array(),
+            U256::ZERO,
+            0,
+            vec![0x60, 0, 0],
+            [([1; 32], [2; 32])],
+        )
+        .unwrap();
+        let change = changes.get_mut(&contract).unwrap();
+        change.storage_reset = true;
+        change.storage.insert(U256::from(5), U256::from(7));
+        check(&state, &changes);
+    }
 }

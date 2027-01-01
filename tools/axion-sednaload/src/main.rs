@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod costs;
 mod driver;
+#[cfg(test)]
+mod road_costs;
 mod rpc;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -146,11 +148,15 @@ struct Args {
     #[arg(long, value_enum, default_value_t = CodecChoice::Rateless)]
     variant: CodecChoice,
 
+    /// Sign a Merkle root per round in place of separate lane signatures (V8).
+    #[arg(long)]
+    round_proofs: bool,
+
     /// Compare against the original rateless planner with fixed symbol widths.
     #[arg(long)]
     fixed_symbol_grid: bool,
 
-    /// Extra wire bytes allowed for lower decode work (default 3%, flexible rateless only).
+    /// Extra wire bytes allowed for lower decode work (0 to 16%, default 3%, flexible rateless only).
     /// An explicit allowance requires a zero bounty.
     #[arg(long,
         value_parser = clap::value_parser!(u8).range(0..=i64::from(axion_sedna::MAX_EXTRA_WIRE_PERCENT)),
@@ -189,6 +195,10 @@ struct Args {
     /// Extra calldata bytes per EIP-1559 transaction (controls payload size for A/B sweeps).
     #[arg(long, default_value_t = 1024)]
     payload_bytes: usize,
+
+    /// Wei sent per transaction in both plain and Sedna mode.
+    #[arg(long, default_value_t = 1)]
+    value: u128,
 
     /// Assumed Byzantine lane count `f` for the Sedna planner (defaults to `(n - 1) / 3`).
     #[arg(long)]
@@ -234,6 +244,10 @@ struct Args {
     #[arg(long, default_value_t = 32)]
     expiry_window: u64,
 
+    /// Cycle payloads across adjacent expiry heights starting at --expiry-window.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=MAX_EXPIRY_WINDOW))]
+    expiry_spread: u64,
+
     /// Optionally exclude lanes after this many consecutive RPC failures.
     #[arg(long)]
     max_misses: Option<u32>,
@@ -248,6 +262,25 @@ struct Args {
 }
 
 impl Args {
+    fn check_expiry(&self) -> Result<(), String> {
+        if self.mode == Mode::Plain {
+            return if self.expiry_spread == 1 {
+                Ok(())
+            } else {
+                Err("--expiry-spread requires --mode sedna".into())
+            };
+        }
+        if !(1..=MAX_EXPIRY_WINDOW).contains(&self.expiry_window) {
+            return Err(format!(
+                "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}"
+            ));
+        }
+        if self.expiry_spread > MAX_EXPIRY_WINDOW - self.expiry_window + 1 {
+            return Err(format!("--expiry-window plus --expiry-spread minus one must be at most {MAX_EXPIRY_WINDOW}"));
+        }
+        Ok(())
+    }
+
     fn wire_budget(&self) -> Result<u8, String> {
         let Some(percent) = self.extra_wire_percent else {
             return Ok(axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT);
@@ -484,13 +517,14 @@ struct Coding {
     gas_limit: u64,
     byz: usize,
     expiry: u64,
+    offsets: std::iter::Cycle<std::ops::Range<u64>>,
 }
 
 impl Coding {
     /// Keep a member's exact signed bytes and transaction hash. The first
     /// sender supplies the outer dissemination key for the group.
     fn code(
-        &self,
+        &mut self,
         client: &mut SednaClient,
         senders: &[&Sender],
         raws: &[&[u8]],
@@ -532,8 +566,15 @@ impl Coding {
                 };
                 let (_, sk, nonce) = senders[i];
                 let sigma = derive_sigma(sk, *nonce, bytes);
+                // Advance once per payload, across request boundaries and
+                // head refreshes. All lanes receive the same signed expiry.
+                let offset = self.offsets.next().expect("nonempty expiry spread");
+                let expiry = self
+                    .expiry
+                    .checked_add(offset)
+                    .ok_or("expiry height overflow")?;
                 let round =
-                    client.prepare_round(sk, bytes, *nonce, self.expiry, sigma, &plan, 1, gas)?;
+                    client.prepare_round(sk, bytes, *nonce, expiry, sigma, &plan, 1, gas)?;
                 break Coded {
                     round,
                     hashes: items.iter().map(keccak256).collect(),
@@ -619,13 +660,7 @@ impl Benchmark<'_> {
                 "--gas-limit must be at least {floor} for this auth and calldata"
             ));
         }
-        if matches!(args.mode, Mode::Sedna)
-            && !(1..=MAX_EXPIRY_WINDOW).contains(&args.expiry_window)
-        {
-            return Err(format!(
-                "--expiry-window must be in 1..={MAX_EXPIRY_WINDOW}"
-            ));
-        }
+        args.check_expiry()?;
         let byz = args.byzantine.unwrap_or((endpoints.len() - 1) / 3);
         for ep in &endpoints {
             match rpc::number(&self.lanes[&ep.lane], "eth_chainId").await {
@@ -646,6 +681,7 @@ impl Benchmark<'_> {
         // outstanding nonce per sender, including in the plain control.
         let mut senders = prepare_senders(args, &self.observer).await?;
         let cfg = SednaPlanConfig {
+            round_proofs: args.round_proofs,
             variant: match args.variant {
                 CodecChoice::Rateless => Variant::Rateless,
                 CodecChoice::Mds => Variant::Mds,
@@ -793,15 +829,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spread_stays_within_the_expiry_horizon() {
+        let args = |spread| {
+            Args::parse_from(["bench", "--expiry-window", "993", "--expiry-spread", spread])
+        };
+        assert!(args("8").check_expiry().is_ok());
+        assert!(args("9").check_expiry().is_err());
+        assert!(Args::try_parse_from(["bench", "--expiry-spread", "0"]).is_err());
+        assert!(
+            Args::parse_from(["bench", "--mode", "plain", "--expiry-spread", "2"])
+                .check_expiry()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn wire_budget_distinguishes_an_explicit_default_from_an_omitted_flag() {
         let bounty = Args::parse_from(["bench", "--bounty", "1"]);
-        assert!(bounty.wire_budget().is_ok());
+        assert_eq!(bounty.wire_budget().unwrap(), 3);
         let budget = |bounty: &str, percent: &str| {
             let argv = ["bench", "--bounty", bounty, "--extra-wire-percent", percent];
             Args::parse_from(argv).wire_budget()
         };
-        assert_eq!(budget("0", "6").unwrap(), 6);
-        for percent in ["0", "3", "6"] {
+        assert_eq!(budget("0", "16").unwrap(), 16);
+        assert!(Args::try_parse_from(["bench", "--extra-wire-percent", "17"]).is_err());
+        for percent in ["0", "3", "6", "16"] {
             let err = budget("1", percent).unwrap_err();
             assert!(err.contains("--extra-wire-percent") && err.contains("--bounty"));
         }

@@ -2,7 +2,7 @@
 
 This describes the feature-gated implementation of [Sedna](https://arxiv.org/abs/2512.17045v2). An absent `sedna_height` keeps it off. Build with `--features sedna` when `sedna_height` is set. If the SIP-5 registry is active, every validator also needs `pq`, so build with `--features pq,sedna`.
 
-V7 rotates gas priority between ordinary transactions, ready payloads and nonce retries. Use a fresh V7 test chain with the same build on all validators. The signed bundle layout and symbol codec are unchanged. The activation marker changes genesis and local store fingerprints only on networks with a configured Sedna activation height. Earlier experimental checkpoints are incompatible. The activation fixtures under `crates/axion-conformance/tests/sedna/` cover the version boundary.
+V9 reduces the minimum width used to schedule prefix reconstruction from 1,024 to 768 bytes. This changes which payloads can execute together. Use a fresh V9 test chain with the same build on all validators. The activation marker changes genesis and local store fingerprints only on networks with a configured Sedna activation height. Earlier experimental checkpoints are incompatible. The V8 round signatures, direct signatures, transaction IDs and symbol codec keep their previous formats. The activation and wire fixtures are in `crates/axion-conformance/tests/sedna/`.
 
 The intended privacy benefit is probabilistic. Whether a validator sees enough symbols to reconstruct early depends on which full lane blocks it receives and when. The f+1 availability threshold is a minimum voting weight. It places no upper bound on how many validators receive a block. Axion subscribes to connected peers’ lanes, so broad connectivity can greatly reduce this benefit.
 
@@ -22,26 +22,28 @@ The microbatch starts with `0x7d53444e01`, then a one-byte count. Each member ha
 
 One microbatch has one Sedna ID, one commitment and one set of PIVOT-K shares. Members retain their own transaction hashes, signatures and nonces. They enter ordinary processing individually, so a failed member does not roll back its neighbors. This framing is independent of SIP-5 signature batching.
 
+On x86-64, encoding and reconstruction select a row operation at runtime. CPUs with AVX2 and GFNI multiply 32 bytes at once. AVX2 alone uses two lookup tables per factor. Other CPUs and any trailing bytes use the scalar implementation. All paths use the same field, symbol format and reconstruction work charges.
+
 ### First-round planning and measurement
 
 The loader uses `plan_rateless_first_round` for flexible widths without a bounty. It trims padding on a single row per lane while keeping the source count and inclusion threshold unchanged. If a smaller wire cannot carry the gas reservation or fails the decode bound, the original width stays in place. Fixed-grid, explicit-overhead and MDS plans keep their own rules.
 
-The sender then compares one-row plans within the certified first round. It ranks them by reconstruction work with all contacted lanes present, then by lane count, wire bytes and summed lane reservation. It charges at most `K + 16` rows just as the accumulator does. A candidate may use at most 3% more raw bytes and 11% more aggregate proposal gas than the trimmed plan. Neither fan-out, inclusion failure probability nor early reconstruction probability may increase. These are sender defaults. They leave the execution charge, consensus limits and codec unchanged.
+The sender then compares one-row plans within the certified first round. It ranks them by reconstruction work with all contacted lanes present, then by lane count, wire bytes and summed lane reservation. It charges at most `K + 16` rows just as the accumulator does. By default a candidate may use up to 3% more raw bytes than the trimmed plan. Aggregate proposal gas breaks ties and has no percentage cap in the planner. Every bundle must still satisfy the proportional gas reservation and decode bounds. Neither fan-out, inclusion failure probability nor early reconstruction probability may increase. These are sender defaults. They leave the execution charge and codec unchanged. The wire allowance compares direct-signature plans. Round proofs add the bytes described below after this comparison.
 
-For example, with 40 eligible lanes, 13 withholding lanes, a 35,374-byte payload and 2,000,000 gas, the sender selects 19 of 32 instead of 25 of 38. The new plan fits 128 such solves within the road work budget. This estimate assumes enough remaining gas and timely lane publication.
+For example, with 40 eligible lanes, 13 withholding lanes, a 35,374-byte payload and 2,000,000 gas, the sender selects 19 of 32 instead of 25 of 38. With all 32 lanes present each such solve costs 348,004 units, so the work budget alone allows 431 groups per road. This estimate assumes enough remaining gas and timely lane publication.
 
-Use `plan_rateless_first_round_with_wire_budget` or the loader's `--extra-wire-percent` to choose a wire allowance from 0 to 6%. The planner chooses the recovery threshold and number of contacted lanes from the current eligible committee, omission bound, payload and reservation. A larger allowance must preserve both probability bounds achieved by the default plan. Wire and gas limits always use the original trimmed plan.
+Use `plan_rateless_first_round_with_wire_budget` or the loader's `--extra-wire-percent` to choose a wire allowance from 0 to 16%. The planner chooses the recovery threshold and number of contacted lanes from the current eligible committee, omission bound, payload and reservation. A larger allowance must preserve both probability bounds achieved by the default plan. The byte allowance always uses the original trimmed plan. Lower thresholds can make earlier reconstruction possible for observers who see more lanes than the model assumes.
 
 For a 35,374-byte payload, 2,000,000 gas, an omission bound of `floor((n - 1) / 3)` and failure target `0.0001`, the planner selects the following recovery thresholds and fan-outs.
 
-| Eligible lanes | 3% extra wire | 6% extra wire |
-| --- | --- | --- |
-| 5 | 4 of 5 | 3 of 4 |
-| 6 | 5 of 6 | 4 of 5 |
-| 7 | 5 of 7 | 5 of 7 |
-| 8 | 6 of 8 | 5 of 7 |
-| 10 | 7 of 10 | 6 of 9 |
-| 40 | 19 of 32 | 19 of 32 |
+| Eligible lanes | 3% extra wire | 6% extra wire | 16% extra wire |
+| --- | --- | --- | --- |
+| 5 | 4 of 5 | 3 of 4 | 3 of 4 |
+| 6 | 5 of 6 | 4 of 5 | 3 of 4 |
+| 7 | 5 of 7 | 5 of 7 | 4 of 6 |
+| 8 | 6 of 8 | 5 of 7 | 4 of 6 |
+| 10 | 7 of 10 | 6 of 9 | 5 of 8 |
+| 40 | 19 of 32 | 17 of 30 | 14 of 27 |
 
 With five eligible lanes, total bundle size rises from 45,820 to 48,456 bytes and aggregate lane reservations rise from 2,500,000 to 2,666,668 gas. The sender still pays ordinary execution fees. Different groups can sample different lanes, so a batched request can still contact all five validators.
 
@@ -53,9 +55,30 @@ When an empty Sedna queue receives its first shard, the validator can seal a par
 
 Send each bundle to its addressed validator with `sedna_sendBundle` or group several for the same validator with `sedna_sendBundles`. The latter takes one positional array of 1 to 64 hex wires, at most 1 MiB in aggregate after hex decoding. Each wire may contain up to 128 KiB. Bad request shape, count or aggregate size fails the whole request before submission. Otherwise the response contains one pair per input in order, either `[id, null]` or `[null, error]`. A malformed wire or a refused bundle does not prevent admission of the others. The ID is the coded payload ID. Admission does not guarantee inclusion or execution.
 
-Both RPCs check the lane, expiry and gas limits. The validator verifies an Ed25519 signature on the ID binding the signed pre-header and hidden payload commitment, and another on the ID, full 32-byte lane key, symbol indices and symbol bytes. Strict verification rejects weak sender keys. These checks authenticate the bundle sender. They cannot establish spending authority or the consistency of all coded rows. Reconstruction checks the commitment before the inner transactions reach authorization.
+Both RPCs check the lane, expiry, transaction ID and gas limits. Strict Ed25519 verification rejects weak sender keys. Shard authentication establishes the dissemination sender and the rows it signed. Reconstruction checks the payload commitment and ordinary transaction verification checks spending authority.
 
-The live decoder can prepare lane mapping, deduplication and wire checks while the previous road applies. On shard-only roads, only retry-first reconstruction waits for the applied parent. It reads the retry index and the current nonce of each waiting sender so it can reserve gas before decoding fresh payloads. Each distinct pair of lane and wire bytes needs verification once per road. Identical sender keys, transaction IDs and header signatures share a header check. Distinct lane bundles still need their own signature checks. A validator can reuse its last 1,024 successful local admission checks on an exact match of verifying key, signed ID, signed lane digest and both signatures. Lane, expiry, reservation and ID binding checks still apply. Replay with an empty cache produces identical payloads and checkpoint rows.
+### Two authentication formats
+
+`build_bundles_from` signs the ID and each lane digest separately. `build_round_bundles_from` signs a single root for 3 to 65,535 lanes. Use a fresh tree for each repair round. Direct signatures and proofs can supply rows for the same ID across multiple roads. Every validator can verify its own bundle without receiving any other lane's rows.
+
+1. Compute the existing ID from the canonical pre-header and payload commitment. Each leaf in caller-supplied lane order is the existing `bundle_signing_digest` over the ID, full lane key and ordered index/row pairs.
+2. Repeat the last leaf to the next power of two. Each parent is `SHA256("sedna/v8/node" || left || right)`. Sign `SHA256("sedna/v8/round" || txID || count || root)` with the dissemination key. Counts and indices in this format are unsigned big-endian 16-bit integers.
+3. Set bit 7 of the wire variant byte. Clear this bit before decoding the pre-header and computing the ID. Put the round signature in the header signature slot. Replace the 64-byte lane signature with the leaf count, the zero-based leaf index and exactly `ceil(log2(count))` sibling hashes, starting at the leaf. The symbol count and rows follow as before. An index at or beyond the count is invalid. With 32 lanes the path format adds 100 bytes per bundle. The entire wire must still fit 128 KiB.
+4. Recompute the leaf from the received lane and rows. Fold the path from the low bit of the index upwards, placing the sibling on the left for a set bit. Derive the signed message independently for every received bundle, including cache hits. Only identical sender keys, derived messages and signatures can share a round signature check. A damaged path cannot use the result for a different root.
+
+The live decoder can prepare lane mapping, deduplication and wire checks while the previous road applies. On shard-only roads, only retry-first reconstruction waits for the applied parent. It reads the retry index and the current nonce of each waiting sender so it can reserve gas before decoding fresh payloads. Exact repeats on the same lane share one check. For direct signatures, distinct lane bundles still require distinct lane signature checks. A validator caches up to 8,192 successful admission receipts. The cache stores fixed-size verification inputs separately from the pending bundle queue. Workers fold each proof directly from the wire and avoid allocating a separate list for a single row. They index checks by the derived message and compare all signature inputs before sharing verification. Each cache hit requires the same sender and the same signed messages and signatures. Lane, expiry, reservation and ID binding checks still apply. Replay with an empty cache produces identical payloads and checkpoint rows.
+
+For large roads, workers can group proofs by a prefix of the transaction ID during parsing. The prefix only determines which proofs are processed together. Each worker checks the ID before hashing rows or entering the shared signature index. It can reuse its last successful ID check only when the full ID, pre-header and commitment match.
+
+For round proofs, each worker hashes every distinct lane leaf and walks its full path. In the top six levels it can reuse a node hash when both child hashes match in order. Reusing the final message digest requires the same full ID, lane count and root. For direct signatures, workers defer row hashing until the header verifies or an admission receipt matches the sender, ID and both signatures. Reusing that receipt also requires the exact lane digest. The accumulator consumes the results in finalized order, including repeated positions.
+
+Run `RAYON_NUM_THREADS=4 cargo test --release -p axion-sedna --test bench_compare prepare_round_proofs -- --ignored --nocapture` to time preparation separately. This measures lane indexing, parsing and proof hashing on transfer-sized payloads. Signature verification and reconstruction run outside the timer.
+
+### Proposal selection
+
+A validator built with both `pq` and `sedna` allows 80 MiB of transaction and evidence bytes per proposal from the configured Sedna activation height. Ordinary transactions and all evidence together stay within 64 MiB. Only envelopes starting with `0x7e` qualify for the extra space. The selector checks this tag while holding the consensus lock and leaves validation to the existing bundle checks. Before activation, or with Sedna disabled, PQ proposals keep the 64 MiB limit. `Node::set_max_road_bytes` replaces both limits with a single total, and zero disables byte limits. The existing single-block fallback still applies when no certified prefix fits.
+
+These limits govern local proposal selection. Execution still applies the SIP-5 authorization budget after reconstruction. Gas limits, per-lane block limits and voting rules are unchanged. The log writer serializes the shared road record after the validator queues it. The bounded queue still applies backpressure if the writer falls behind. Builds with both features allow up to 96 MiB of encoded records in the decoded disk cache so a large road can serve multiple block requests.
 
 ## Gas reservation and execution order
 
@@ -63,7 +86,7 @@ RPC admission caps the signed outer `gas_limit` at the road gas limit. For a bun
 
 When both queues have work, the producer alternates priority and initially limits Sedna to a quarter of the lane's gas, bytes and slots. This first plan still decides when to seal. At sealing, if the entire ordinary queue fits, the producer packs additional bundles in FIFO order until the next bundle would exceed a lane limit. A waiting ordinary batch prevents this extra fill.
 
-V7 uses the absolute road height to decide who gets first claim on gas. Each class can use capacity left by earlier classes. A whole road can fit a single large microbatch or retry.
+V9 uses the absolute road height to decide who gets first claim on gas. Each class can use capacity left by earlier classes. A whole road can fit a single large microbatch or retry.
 
 | Height modulo 8 | First | Second | Last |
 | --- | --- | --- | --- |
@@ -83,19 +106,21 @@ On a Sedna-first road, retain SIP-6 order if the winners fit. Otherwise walk bac
 
 An ordinary transaction held by a validator becomes eligible when the applied sender nonce advances through either submission path. On receipt handoff the validator rechecks held successors against the new nonce and balance. This part is local to the validator.
 
-After reconstruction, SIP-6 can identify a gap even for a correctly signed transaction. V7 retains the exact signed bytes of each such independent member in committed state, in fresh payload and member order. On a protected turn, a fresh member can also wait if a necessary ordinary predecessor uses up the gas it needs to run. A matching ordinary copy in the same cut does not suppress retention. A Sedna microbatch can leave just one member waiting. Members covered by a single SIP-5 batch signature cannot be retried individually.
+After reconstruction, SIP-6 can identify a gap even for a correctly signed transaction. V9 retains the exact signed bytes of each such independent member in committed state, in fresh payload and member order. On a protected turn, a fresh member can also wait if a necessary ordinary predecessor uses up the gas it needs to run. A matching ordinary copy in the same cut does not suppress retention. A Sedna microbatch can leave just one member waiting. Members covered by a single SIP-5 batch signature cannot be retried individually.
 
 The queue holds at most 1,024 transactions and 8 MiB of signed bytes, with at most 64 per sender and at most 64 nonces ahead of the parent. Excess entries are skipped. A transaction hash occupies at most one slot. Stale entries are removed. On each subsequent road, consider entries at the parent nonce in insertion order, including on empty roads. Reserve their individual gas limits according to the rotation above. If there is insufficient room, the transaction can wait through its signed expiry road. Each selected retry gets one attempt under the current authorization, fee, ordering and execution rules. Retries follow newly reconstructed bytes in the cut. The original ID stays closed, so no new symbols or PIVOT-K shares are needed.
 
 ## Ordering and deviations from the paper
 
 1. Autobahn voting remains stateless. Execution drops invalid bundles after finality, which differs from the validity assumption of Lemma 1. The first verified symbol for each index wins in finalized order.
-2. For source count `k`, width `w` and retained row count `n`, a solve costs `k × n × (k + w)` field operations. The wire checks bound a solve including all 16 repair rows to 18,750,000 operations and each row to 256 operations per byte including its four-byte index. The road budget is 150,000,000. Each bundle’s proportional gas reservation is capped at the larger of 21,000 and 128 times its wire length. These accounting units bound work. Actual runtime depends on the implementation and hardware.
+2. For source count `k`, width `w` and row count `n`, the generic charge is `G = k × n × (k + w)`. Admission still limits a solve including all 16 repair rows to 18,750,000 generic units, and each row to 256 generic units per byte including its four-byte index. A bundle reserves at most the larger of 21,000 gas and 128 times its wire length. Scheduling has 150,000,000 weighted work units per road. When `k ≤ 255` and **every** retained and temporary index is in 1 through 255, charge `min(G, n × k² + ceil(k × max(k, 8) × max(w, 768) / 2))`. The interpolator uses only the first `k` rows of data. The charge retains the matrix allowance on all rows, with floors for small solves. All other solves, including a single surplus index above 255, cost `G`. Charges apply even on commitment failure. The charge is independent of CPU features. It stays at or above 75% of the V8 charge and still bounds interpolation byte operations by twice the road budget.
 3. Older ready roads have priority. Within one road, rank by zero-based completion number within the completing lane, then by position in the flattened bundle input. Thus every lane's first candidate precedes every second candidate. An additional repair preserves readiness. The first candidate exceeding the remaining compute budget waits. A candidate that cannot fit the remaining gas is skipped for this road. Reserve ordinary gas as described above. Copies, stale nonces, gaps and losing bids add no gas. Selected reconstructions consume their full signed `gas_limit` from the road budget even if the resulting envelope is dropped. Proposer estimates and incomplete bundles consume no road gas. Selected outputs are sorted by ID before normal SIP-6 ordering.
 4. A rank-deficient solve waits for additional distinct rows, with at most 16 rows beyond the signed threshold. Unlike the retry rule in Definition 2, a failed commitment or fatal decode closes the ID permanently through expiry. A successful decode also closes it, even if EVM admission later fails.
 5. Expiry is an Axion extension. Admissible expiry ranges from the current road through 1,000 roads ahead. Prune after processing the expiry road. Closed IDs count towards 262,144 retained IDs. Each retained row counts its symbol bytes, four index bytes and 32 lane bytes towards 256 MiB. When full, at most 128 KiB of already verified bundle input per road can temporarily finish existing entries. Temporary rows participate in normal scheduling, never persist and are discarded if the solve cannot run or lacks rank.
 
 Each expiry height can hold at most 8,192 transaction and symbol rows combined, plus up to 512 index pages. Closing an ID releases its symbol slots and keeps its transaction row charged until expiry. The temporary completion allowance also applies at this limit. Restore reconstructs the counts and rejects overfull checkpoints.
+
+On large roads, the accumulator can look up each ID once and combine its storage charges. It does this only if every candidate ID would fit as a new entry with its full repair allowance. Otherwise it checks capacity at each finalized position, including the temporary completion rule. In both paths the first accepted position determines expiry index order, and the position that reaches the threshold determines priority. Workers share temporary storage for short symbol rows. Only rows that remain pending get copied out of their shared pages before the road finishes.
 
 ## PIVOT-K and repair rounds
 
@@ -111,7 +136,7 @@ Keys below are logical keys under the `sedna/` store. Slashes shown between fiel
 
 | Key components | Value |
 | --- | --- |
-| `activation` | ASCII `sedna-height-v7` followed by the first active road, u64. Genesis and local store fingerprints use the same marker. Restore rejects height-only, v2, v3, v4, v5 and v6 markers. |
+| `activation` | ASCII `sedna-height-v9` followed by the first active road, u64. Genesis and local store fingerprints use the same marker. Restore rejects height-only, v2, v3, v4, v5, v6, v7 and v8 markers. |
 | `gaps` | Concatenated 80-byte records in insertion order. Each record holds sender (20 bytes), nonce u64, expiry u64, gas reservation u64, byte length u32 and transaction hash (32 bytes). Absent when empty. |
 | `gap/` + transaction hash | Exact signed bytes of one waiting member. |
 | `index/` + expiry u64 + page u64 | Up to 16 concatenated 32-byte IDs in insertion order. Pages start at zero. |

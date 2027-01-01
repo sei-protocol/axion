@@ -10,6 +10,7 @@ pub use axion_bud::{
 use axion_executor::Log;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 
 pub type Hash = [u8; 32];
 
@@ -17,6 +18,9 @@ pub const RECEIPT_VERSION: u8 = 2;
 
 /// Leaves from which a tree is hashed in parallel.
 const PARALLEL_LEAVES: usize = 1024;
+
+/// Every transfer without logs commits to the same empty tree.
+static EMPTY_ROOT: LazyLock<Hash> = LazyLock::new(|| Sha256::digest([]).into());
 
 /// The RFC 6962 Merkle Tree Hash; an odd node is carried up unhashed.
 pub fn merkle_root<T: AsRef<[u8]> + Sync>(leaves: &[T]) -> Hash {
@@ -34,11 +38,10 @@ fn leaf_hash(leaf: &[u8]) -> Hash {
 /// The Merkle root over leaf hashes `level`.
 fn root_of(mut level: Vec<Hash>) -> Hash {
     if level.is_empty() {
-        return Sha256::digest([]).into();
+        return *EMPTY_ROOT;
     }
     while level.len() > 1 {
-        let pairs: Vec<&[Hash]> = level.chunks(2).collect();
-        level = map(&pairs, |pair| match pair {
+        let parent = |pair: &[Hash]| match pair {
             [l, r] => Sha256::new()
                 .chain_update([1])
                 .chain_update(l)
@@ -47,7 +50,12 @@ fn root_of(mut level: Vec<Hash>) -> Hash {
                 .into(),
             [one] => *one,
             _ => unreachable!(),
-        });
+        };
+        level = if level.len().div_ceil(2) < PARALLEL_LEAVES {
+            level.chunks(2).map(parent).collect()
+        } else {
+            level.par_chunks(2).map(parent).collect()
+        };
     }
     level[0]
 }
@@ -61,12 +69,16 @@ fn map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync + Send) -> Vec<
     }
 }
 
-fn varint(out: &mut Vec<u8>, mut x: u64) {
+fn varint(out: &mut Sha256, mut x: u64) {
+    let mut bytes = [0; 10];
+    let mut i = 0;
     while x >= 0x80 {
-        out.push(x as u8 | 0x80);
+        bytes[i] = x as u8 | 0x80;
+        i += 1;
         x >>= 7;
     }
-    out.push(x as u8);
+    bytes[i] = x as u8;
+    out.update(&bytes[..=i]);
 }
 
 /// Encodes an effective gas price as a 12-byte big-endian unsigned 96-bit
@@ -79,13 +91,10 @@ pub fn effective_gas_price_u96(price: U256) -> Result<[u8; 12], &'static str> {
     Ok(bytes[20..32].try_into().expect("12 bytes"))
 }
 
-fn opt_address(out: &mut Vec<u8>, address: Option<[u8; 20]>) {
-    match address {
-        Some(addr) => {
-            out.push(1);
-            out.extend_from_slice(&addr);
-        }
-        None => out.push(0),
+fn opt_address(out: &mut Sha256, address: Option<[u8; 20]>) {
+    out.update([u8::from(address.is_some())]);
+    if let Some(addr) = address {
+        out.update(addr);
     }
 }
 
@@ -104,43 +113,44 @@ pub struct Receipt<'a> {
 }
 
 impl Receipt<'_> {
-    fn preimage(&self) -> Vec<u8> {
-        let logs = root_of(
-            self.logs
-                .iter()
-                .map(|log| leaf_hash(&log_leaf(log)))
-                .collect(),
-        );
-        let mut out = Vec::with_capacity(145);
-        out.push(self.success as u8);
-        out.extend_from_slice(&self.tx_hash);
+    /// Stream the RFC 6962 leaf prefix and receipt fields in wire order.
+    fn leaf_hash(&self) -> Hash {
+        let logs = match self.logs {
+            [] => *EMPTY_ROOT,
+            [log] => log_hash(log),
+            logs => root_of(logs.iter().map(log_hash).collect()),
+        };
+        let mut out = Sha256::new();
+        out.update([0, self.success as u8]);
+        out.update(self.tx_hash);
         varint(&mut out, self.gas_used);
         varint(&mut out, self.logs.len() as u64);
-        out.push(self.tx_type);
-        out.extend_from_slice(&self.from);
+        out.update([self.tx_type]);
+        out.update(self.from);
         opt_address(&mut out, self.to);
         opt_address(&mut out, self.contract_address);
-        out.extend_from_slice(&self.effective_gas_price);
-        out.extend_from_slice(&logs);
-        out
+        out.update(self.effective_gas_price);
+        out.update(logs);
+        out.finalize().into()
     }
 }
 
 /// EVM logs carry at most four topics, so the padding below is exact.
-fn log_leaf(log: &Log) -> Vec<u8> {
-    let mut out = Vec::with_capacity(149 + log.data.len());
-    out.extend_from_slice(&log.address);
-    out.push(log.topics.len() as u8);
+fn log_hash(log: &Log) -> Hash {
+    let mut out = Sha256::new();
+    out.update([0]);
+    out.update(log.address);
+    out.update([log.topics.len() as u8]);
     for i in 0..4 {
-        out.extend_from_slice(log.topics.get(i).unwrap_or(&[0; 32]));
+        out.update(log.topics.get(i).unwrap_or(&[0; 32]));
     }
-    out.extend_from_slice(&log.data);
-    out
+    out.update(&log.data);
+    out.finalize().into()
 }
 
 /// The receipt hash of a block's receipts, in block order (chapter 02 §2.6.2).
 pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
-    let root = merkle_root(&map(receipts, Receipt::preimage));
+    let root = root_of(map(receipts, Receipt::leaf_hash));
     Sha256::new()
         .chain_update(b"sei-receipts")
         .chain_update([RECEIPT_VERSION])
@@ -250,6 +260,88 @@ mod tests {
         let stored = [[0].as_slice(), &9u64.to_be_bytes(), &[0xaa, 0xbb]].concat();
         assert_eq!(bud_payload(&stored), Some((vec![0, 0xaa, 0xbb], 9)));
         assert_eq!(bud_payload(&stored[..8]), None);
+    }
+
+    // Independent byte encoders for checking the streamed leaf hashes.
+    fn log_leaf(log: &Log) -> Vec<u8> {
+        let mut out = log.address.to_vec();
+        out.push(log.topics.len() as u8);
+        for topic in &log.topics {
+            out.extend_from_slice(topic);
+        }
+        out.resize(149, 0);
+        out.extend_from_slice(&log.data);
+        out
+    }
+
+    fn receipt_leaf(r: &Receipt<'_>) -> Vec<u8> {
+        let mut out = vec![r.success as u8];
+        out.extend_from_slice(&r.tx_hash);
+        for mut n in [r.gas_used, r.logs.len() as u64] {
+            while n >= 128 {
+                out.push(n as u8 | 128);
+                n >>= 7;
+            }
+            out.push(n as u8);
+        }
+        out.push(r.tx_type);
+        out.extend_from_slice(&r.from);
+        for address in [r.to, r.contract_address] {
+            match address {
+                None => out.push(0),
+                Some(addr) => {
+                    out.push(1);
+                    out.extend_from_slice(&addr);
+                }
+            }
+        }
+        out.extend_from_slice(&r.effective_gas_price);
+        out.extend_from_slice(&merkle_root(
+            &r.logs.iter().map(log_leaf).collect::<Vec<_>>(),
+        ));
+        out
+    }
+
+    #[test]
+    fn streamed_receipts_match_encoded_leaves() {
+        let logs: Vec<_> = (0..128)
+            .map(|i| Log {
+                address: [i as u8; 20],
+                topics: vec![[42; 32]; i % 5],
+                data: vec![i as u8; i],
+            })
+            .collect();
+        let receipts: Vec<_> = (0..=PARALLEL_LEAVES)
+            .map(|i| Receipt {
+                success: i.is_multiple_of(2),
+                tx_hash: [i as u8; 32],
+                gas_used: [0, 127, 128, 16_383, 16_384, u64::MAX][i % 6],
+                tx_type: 0x70,
+                from: [2; 20],
+                to: (i & 1 != 0).then_some([3; 20]),
+                contract_address: (i & 2 != 0).then_some([4; 20]),
+                effective_gas_price: [0xff; 12],
+                logs: &logs[..if i == 0 { 128 } else { i % 6 }],
+            })
+            .collect();
+        let leaves: Vec<_> = receipts.iter().map(receipt_leaf).collect();
+        for n in [
+            0,
+            1,
+            3,
+            PARALLEL_LEAVES - 1,
+            PARALLEL_LEAVES,
+            PARALLEL_LEAVES + 1,
+        ] {
+            let expected: Hash = Sha256::new()
+                .chain_update(b"sei-receipts")
+                .chain_update([RECEIPT_VERSION])
+                .chain_update((n as u64).to_be_bytes())
+                .chain_update(merkle_root(&leaves[..n]))
+                .finalize()
+                .into();
+            assert_eq!(receipt_hash(&receipts[..n]), expected, "{n} receipts");
+        }
     }
 
     #[test]

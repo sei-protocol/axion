@@ -313,6 +313,8 @@ fn read_native_config(cfg: &crate::config::ResolvedConfig) -> std::result::Resul
         params,
         lane_votes_to_owner: false,
         production_window: network.production_window(),
+        #[cfg(all(feature = "pq", feature = "sedna"))]
+        sedna_height: network.sedna_height,
         rewards: network
             .reward_domain
             .zip(network.participation())

@@ -8,7 +8,7 @@ use crate::persisted::Inner;
 use crate::persister::Point;
 use crate::stats::{ProposalStage, Stats};
 use axion_p2p::autobahn::{
-    CommitQc, Consensus as Msg, ConsensusMsg, Hash, LaneQc, RoadBlockHeader,
+    Block, CommitQc, Consensus as Msg, ConsensusMsg, Hash, LaneQc, RoadBlockHeader,
 };
 use axion_p2p::hot;
 use axion_p2p::verify::{block_header_hash, lane_range, last_lane_qc};
@@ -133,8 +133,7 @@ impl Node {
             st.held = Some(st.pace.reserve(now)).filter(|&at| at > now);
         }
         let (missed, synced) = self.append_commit(st, index, &qc)?;
-        self.queue_committed_road(st, index, &qc, missed);
-        self.prune_finalised_lanes(st, index, &qc)?;
+        self.queue_and_prune_committed_road(st, index, &qc, missed)?;
         self.synced(st, synced)?;
         let now = Instant::now();
         let view_num = qc
@@ -197,9 +196,15 @@ impl Node {
     }
 
     /// Forget votes now, but leave the disk prunes queued until the CommitQC is durable.
-    fn prune_finalised_lanes(&self, st: &mut State, index: u64, qc: &CommitQc) -> Result<()> {
+    /// Return blocks needed for catch-up to charge after accounting for the new road.
+    pub(super) fn prune_finalised_lanes(
+        &self,
+        st: &mut State,
+        index: u64,
+        qc: &CommitQc,
+        keep_pruned: bool,
+    ) -> Result<Vec<(Hash, Block)>> {
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
-        let keep_pruned = st.unserved.iter().any(|u| u.full.is_none());
         let mut dropped = Vec::new();
         let mut prunes = Vec::with_capacity(st.epoch.committee.members().len());
         for m in st.epoch.committee.members() {
@@ -231,11 +236,8 @@ impl Node {
             st.overdue.retain(|(lane, n)| *lane != m.key || *n >= next);
             st.sent_qcs.retain(|(lane, n)| *lane != m.key || *n >= next);
         }
-        for (h, b) in dropped {
-            st.keep_pruned(h, b);
-        }
         st.unpruned.push_back((index, prunes));
-        Ok(())
+        Ok(dropped)
     }
 
     /// Serves the roads, and drops the lane blocks, of the CommitQCs before

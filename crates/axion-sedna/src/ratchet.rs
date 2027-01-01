@@ -310,7 +310,10 @@ mod tests {
 
         let stale = previous[0].encode();
         let mut corrupt = issued[0].clone();
-        corrupt.bundle_sig[0] ^= 1;
+        let crate::BundleAuth::Signature(sig) = &mut corrupt.auth else {
+            unreachable!()
+        };
+        sig[0] ^= 1;
         let invalid = corrupt.encode();
         let current = issued[0].encode();
         let finalized = [

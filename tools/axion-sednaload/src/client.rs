@@ -27,6 +27,8 @@ pub struct LaneEndpoint {
 #[derive(Debug, Clone)]
 pub struct SednaPlanConfig {
     pub variant: Variant,
+    /// Use one signed root per round with an authentication path on each lane.
+    pub round_proofs: bool,
     /// Additional wire bytes allowed for less first-round reconstruction work
     /// on flexible, zero-bounty rateless sends, as a percentage of the trimmed seed.
     pub extra_wire_percent: u8,
@@ -48,6 +50,7 @@ impl Default for SednaPlanConfig {
     fn default() -> Self {
         Self {
             variant: Variant::Rateless,
+            round_proofs: false,
             extra_wire_percent: axion_sedna::DEFAULT_EXTRA_WIRE_PERCENT,
             epsilon: 1e-4,
             gas_limit: 21_000,
@@ -289,7 +292,7 @@ impl SednaClient {
         if let Some((_, plan)) = cached.filter(|(k, _)| *k == key) {
             return Some(plan);
         }
-        let plan = match self.config.variant {
+        let mut plan = match self.config.variant {
             Variant::Rateless => {
                 let p = if self.fixed_symbol_grid {
                     plan_rateless_with_gas(
@@ -339,6 +342,13 @@ impl SednaClient {
                 }
             }
         };
+        if self.config.round_proofs && plan.lanes >= 3 {
+            let extra = axion_sedna::round_proof_overhead(plan.lanes)?;
+            plan.total_bytes += plan.lanes * extra;
+            if plan.total_bytes / plan.lanes > axion_sedna::bundle::MAX_BUNDLE_LEN {
+                return None;
+            }
+        }
         *self
             .last_plan
             .lock()
@@ -404,7 +414,12 @@ impl SednaClient {
             lanes: &lanes,
             sigma,
         };
-        let (tx_id, bundles) = build_bundles_from(sk, &params, payload, first_symbol_index)
+        let build = if self.config.round_proofs && lanes.len() >= 3 {
+            axion_sedna::build_round_bundles_from
+        } else {
+            build_bundles_from
+        };
+        let (tx_id, bundles) = build(sk, &params, payload, first_symbol_index)
             .map_err(|e| format!("build_bundles_from failed: {e}"))?;
 
         Ok(PreparedRound { tx_id, bundles })

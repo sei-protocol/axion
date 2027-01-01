@@ -7,7 +7,7 @@ use super::commits::road_of;
 use super::epoch::{held_lanes, restored_lanes};
 use super::peers::{Checked, BAD_SIGNATURES};
 use super::serving::{ServedReads, Unserved, MAX_UNSERVED};
-use super::tick::{room, MAX_ROAD_BLOCKS, PACE_BURST};
+use super::tick::{room, ProposalCost, MAX_ROAD_BLOCKS, PACE_BURST};
 use super::votes::vote_header;
 use super::*;
 use crate::app::{self, AppVotes};
@@ -987,11 +987,31 @@ async fn a_lane_vote_message_holds_one_vote_or_one_valid_lane_qc() {
 async fn a_committee_with_nothing_to_do_finalises_empty_roads() {
     let _one = COMMITTEE.lock().await;
     let net = Net::new();
-    let up = start(&net, 0..4).await;
-    reach(&up[0].0, 0).await;
-    let stats = up[0].0.stats();
+    // A quorum can time out an unconnected leader immediately. Connect
+    // everyone before starting the view timers, including the last leader.
+    let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
+    let mut tasks = Vec::new();
+    for n in &nodes {
+        for peer in nodes.iter().filter(|p| p.key != n.key) {
+            tasks.extend(link(n.clone(), peer.clone()).await);
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for n in &nodes {
+            while n.heard().iter().filter(|(_, h)| h.connections > 0).count() < nodes.len() - 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .expect("all committee members connected");
+    for n in &nodes {
+        tasks.extend(join(n, &[]).await);
+    }
+    reach(&nodes[0], 0).await;
+    let stats = nodes[0].stats();
     let timed_out = stats.views_timed_out.load(Relaxed);
-    tokio::time::timeout(Duration::from_secs(30), reach(&up[0].0, 5))
+    tokio::time::timeout(Duration::from_secs(30), reach(&nodes[0], 5))
         .await
         .expect("empty roads finalise");
     assert_eq!(stats.lane_blocks.load(Relaxed), 0);
@@ -1242,6 +1262,44 @@ fn rank_one_leader(window: u64) -> (Net, Arc<Node>) {
     net.epochs = Arc::new(Every(6, Committee::new(713715, members).unwrap()));
     let node = Node::open_with_production_window(net.config(i), Some(window)).unwrap();
     (net, node)
+}
+
+#[tokio::test]
+async fn committed_road_moves_lane_payload_unless_a_sender_shares_it() {
+    for shared in [false, true] {
+        let (_net, node) = rank_one_leader(3);
+        let tx = Tx {
+            raw: vec![7; 1024],
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+            ..Default::default()
+        };
+        node.submit(tx, 0, U256::ZERO, node.index(), false).unwrap();
+        let payload = tick_lane(&node).await.unwrap();
+        let tx_ptr = |b: &Block| b.payload.as_ref().unwrap().txs[0].as_ptr();
+        let (original, sending) = {
+            let st = node.lock();
+            let held = st.lanes.held_block(&node.key, 0).unwrap();
+            (
+                tx_ptr(held.signed.msg.as_ref().unwrap()),
+                shared.then(|| held.clone()),
+            )
+        };
+        commit_lane_road(&node, true);
+
+        // This node has no sync task running, so the first road is still queued.
+        let st = node.lock();
+        assert!(st.lanes.block(&node.key, 0).is_none());
+        let road = st.unserved.front().unwrap();
+        assert!(road.complete());
+        assert_eq!(st.unserved_bytes, road.bytes());
+        let block = road.blocks[0].as_ref().unwrap();
+        assert_eq!(block.payload.as_ref(), Some(&payload));
+        assert_eq!(tx_ptr(block) == original, !shared);
+        if let Some(sending) = sending {
+            assert_eq!(sending.signed.msg.as_ref(), Some(block));
+        }
+    }
 }
 
 #[tokio::test]
@@ -2640,9 +2698,13 @@ async fn a_skipped_road_keeps_its_pushed_lane_blocks_without_fetching() {
     let _one = COMMITTEE.lock().await;
     let net = Net::new();
     let up = start(&net, 0..3).await;
-    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
     let peer = up[0].0.clone();
+    // A fresh commit log has no next index. Finalise an empty predecessor
+    // before feeding blocks so the road we skip cannot be road zero.
+    reach(&peer, 0).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
     let (index, _full, want) = served_road_of(&peer, 2).await;
+    assert!(index > 0);
     let next_full = serve::Data::full_commit_qc(&*peer, index + 1)
         .await
         .unwrap();
@@ -2659,12 +2721,13 @@ async fn a_skipped_road_keeps_its_pushed_lane_blocks_without_fetching() {
     // skipped road (`full: None`) and `prune_finalised_lanes` prunes `index`'s blocks.
     let member = net.open(3);
     // Advance commits next to `index` so `append_commit(index + 1)` marks `index` missed.
-    if index > 0 {
+    {
         let prev = serve::Data::full_commit_qc(&*peer, index - 1)
             .await
             .unwrap();
         let mut st = member.lock();
         member.committed(&mut st, prev.qc.unwrap()).unwrap();
+        assert_eq!(st.commits.next(), Some(index));
         st.unserved.clear();
         st.unserved_bytes = 0;
     }
@@ -3644,11 +3707,11 @@ async fn routes_by_the_committee_of_the_epoch_entered() {
             ..net.config(i)
         };
         let n = Node::open(cfg).unwrap();
+        // Once linked, a quorum can finalise empty roads and change epochs
+        // before the last member has joined.
+        assert_eq!(n.evm_shard(&sender), route(&old, &n));
         tasks.extend(join(&n, &nodes).await);
         nodes.push(n);
-    }
-    for n in &nodes {
-        assert_eq!(n.evm_shard(&sender), route(&old, n));
     }
     let _feeds: Vec<_> = nodes.iter().map(|n| feed(n.clone())).collect();
     for n in &nodes {
@@ -4115,39 +4178,53 @@ async fn road_proposal_caps_lane_bytes_to_road_limit() {
     }
 }
 
-/// A single lane with multiple certified pending blocks is trimmed to the
-/// longest prefix that fits the road budget instead of keeping its whole
-/// backlog, and a lane whose blocks are not held locally is deferred.
+#[cfg(all(feature = "pq", feature = "sedna"))]
 #[test]
-fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
-    use axion_p2p::autobahn::{LaneId, LaneQc, LaneVote, Payload, PublicKey};
+fn sedna_proposal_allowance_starts_at_activation_unless_overridden() {
+    let (_net, node) = rank_one_leader(3);
+    let limits = || ProposalCost::limits(&node.lock(), 2_000_000_000);
+    let plain = ProposalCost {
+        gas: 2_000_000_000,
+        bytes: 64 << 20,
+        ordinary: 0,
+    };
+    assert_eq!(limits(), plain);
+    node.set_sedna_proposal_height(1);
+    assert_eq!(limits(), plain);
+    commit_lane_road(&node, false);
+    assert_eq!(node.index(), 1);
+    assert_eq!(
+        limits(),
+        ProposalCost {
+            bytes: 80 << 20,
+            ordinary: 64 << 20,
+            ..plain
+        }
+    );
+    // Even an override equal to the old default replaces the allowance.
+    for bytes in [64 << 20, 1_000, 0] {
+        node.set_max_road_bytes(bytes);
+        assert_eq!(limits(), ProposalCost { bytes, ..plain });
+    }
+}
 
-    let net = Net::new();
-    let node = Node::open(net.config(0)).unwrap();
-    let mut st = node.lock();
-    let lane0 = ed25519::public(&net.seeds[0]);
-    let lane1 = ed25519::public(&net.seeds[1]);
-    let seed0 = &net.seeds[0];
-
-    let mut qcs = HashMap::new();
-    // Lane 0 has two certified blocks of 60k gas each (120k > 100k limit).
+/// Hold signed lane blocks and inject their certified tips for selector tests.
+fn hold_proposal_lane(
+    st: &mut State,
+    qcs: &mut HashMap<[u8; 32], LaneQc>,
+    seed: &[u8; 32],
+    payloads: impl IntoIterator<Item = axion_p2p::autobahn::Payload>,
+) {
+    use axion_p2p::autobahn::{LaneId, LaneVote};
+    let key = ed25519::public(seed);
     let mut prev_hash = vec![0u8; 32];
-    for n in 0..2u64 {
-        let payload = Payload {
-            txs: vec![vec![1u8; 600]],
-            reward_evidence: Vec::new(),
-            created_at: Some(Timestamp {
-                seconds: Some(1),
-                nanos: Some(0),
-            }),
-            total_gas_estimated: Some(60_000),
-            total_gas_wanted: Some(60_000),
-        };
+    for (n, payload) in payloads.into_iter().enumerate() {
+        let n = n as u64;
         let header = BlockHeader {
             chain_id: Some(713715),
             lane_id: Some(LaneId {
                 validator: Some(PublicKey {
-                    ed25519: Some(lane0.to_vec()),
+                    ed25519: Some(key.to_vec()),
                 }),
                 joined: Some(0),
             }),
@@ -4160,13 +4237,14 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
             payload: Some(payload),
         };
         prev_hash = block_header_hash(&header).unwrap().to_vec();
+        let sig = crate::signature(
+            0,
+            seed,
+            &axion_p2p::autobahn::lane_proposal_hash(&block, None),
+        );
         let signed = SignedBlock {
-            msg: Some(block.clone()),
-            sig: crate::signature(
-                0,
-                seed0,
-                &axion_p2p::autobahn::lane_proposal_hash(&block, None),
-            ),
+            msg: Some(block),
+            sig,
             epoch_index: None,
         };
         assert_eq!(st.lanes.push(signed).unwrap(), crate::lanes::Pushed::Added);
@@ -4177,9 +4255,140 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
             }),
             sigs: Vec::new(),
         };
-        st.tally.take(lane0, n, &qc);
-        qcs.insert(lane0, qc);
+        st.tally.take(key, n, &qc);
+        qcs.insert(key, qc);
     }
+}
+
+/// Match the rotating 9-of-21 singleton replay with representative lengths,
+/// tags and gas. Give the first member enough weight to lead and certify
+/// the road locally while retaining all forty independently signed lanes.
+#[cfg(all(feature = "pq", feature = "sedna"))]
+fn commit_forty_lane_sedna_road() -> (Net, CommitQc) {
+    use axion_p2p::autobahn::Payload;
+    use axion_p2p::verify::{MAX_TXS, MAX_TXS_BYTES};
+
+    let mut net = Net::new();
+    net.seeds = (1..=40).map(|i| [i; 32]).collect();
+    let members = net
+        .seeds
+        .iter()
+        .map(|seed| Member {
+            key: ed25519::public(seed),
+            joined: 0,
+            weight: if seed == &net.seeds[0] { 80 } else { 1 },
+        })
+        .collect();
+    net.epochs = Arc::new(Every(100, Committee::new(713715, members).unwrap()));
+    let node = Node::open(net.config(0)).unwrap();
+    let mut st = node.lock();
+    let mut counts = [0usize; 40];
+    for group in 0..4512 {
+        for lane in 0..21 {
+            counts[(group + lane) % 40] += 1;
+        }
+    }
+    let mut qcs = HashMap::new();
+    for (seed, count) in net.seeds.iter().zip(counts) {
+        let blocks = (0..count).step_by(MAX_TXS).map(|start| {
+            let n = (count - start).min(MAX_TXS);
+            assert!(n * 792 <= MAX_TXS_BYTES);
+            Payload {
+                txs: vec![vec![0x7e; 792]; n],
+                reward_evidence: Vec::new(),
+                created_at: Some(Timestamp {
+                    seconds: Some(1),
+                    nanos: Some(0),
+                }),
+                total_gas_estimated: Some(n as u64 * 17_778),
+                total_gas_wanted: Some(n as u64 * 17_778),
+            }
+        });
+        hold_proposal_lane(&mut st, &mut qcs, seed, blocks);
+    }
+    assert_eq!(qcs.len(), 40);
+    assert!(qcs
+        .values()
+        .all(|qc| qc.header().unwrap().block_number == Some(1)));
+    let fits = |st: &State, gas| {
+        let mut selected = qcs.clone();
+        super::tick::cap_proposal(st, &mut selected, None, ProposalCost::limits(st, gas));
+        selected == qcs
+    };
+    let gas = 4512 * 21 * 17_778;
+    assert!(!fits(&st, gas));
+    st.sedna_height = Some(st.consensus.index());
+    assert!(fits(&st, gas));
+    assert!(!fits(&st, gas - 1));
+
+    // Replace the selector's injected tips with actual signed lane votes.
+    st.tally.clear();
+    drop(st);
+    for qc in qcs.values() {
+        vote_for(&node, qc.header().unwrap());
+    }
+    commit_lane_road(&node, true);
+    let qc = node.lock().qcs.back().unwrap().clone();
+    (net, qc)
+}
+
+#[cfg(all(feature = "pq", feature = "sedna"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "persists and fetches a full 75 MB road with 80 signed lane blocks"]
+async fn forty_lane_sedna_proposal_fits_after_activation() {
+    // Dropping the original node drains both the commit and served writers.
+    // A follower of the reopened member must read the road from disk.
+    let (net, committed) = commit_forty_lane_sedna_road();
+    let reopened = net.open(0);
+    assert!(matches!(
+        reopened.lock_served().full_commit_qc(0),
+        Some(crate::served::Found::OnDisk(_, 0))
+    ));
+    let (mux, _tasks) = outsider(reopened).await;
+    let mut follower = axion_p2p::follow::Follower::new(mux, (*net.epochs).clone(), 0, false)
+        .await
+        .unwrap();
+    let fetched = tokio::time::timeout(Duration::from_secs(60), follower.next())
+        .await
+        .expect("large Sedna road is served")
+        .unwrap();
+    assert_eq!(fetched.qc.qc, Some(committed));
+    assert_eq!(fetched.blocks.len(), 80);
+    let bytes: usize = fetched
+        .blocks
+        .iter()
+        .flat_map(|b| &b.payload.as_ref().unwrap().txs)
+        .map(Vec::len)
+        .sum();
+    assert_eq!(bytes, 75_043_584);
+}
+
+/// A single lane with multiple certified pending blocks is trimmed to the
+/// longest prefix that fits the road budget instead of keeping its whole
+/// backlog, and a lane whose blocks are not held locally is deferred.
+#[test]
+fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
+    use axion_p2p::autobahn::{LaneId, LaneQc, LaneVote, Payload, PublicKey};
+
+    let net = Net::new();
+    let node = Node::open(net.config(0)).unwrap();
+    let mut st = node.lock();
+    let lane0 = ed25519::public(&net.seeds[0]);
+    let lane1 = ed25519::public(&net.seeds[1]);
+
+    let mut qcs = HashMap::new();
+    // Lane 0 has two certified blocks of 60k gas each (120k > 100k limit).
+    let payload = Payload {
+        txs: vec![vec![1u8; 450], vec![0x7e; 100]],
+        reward_evidence: vec![vec![0x7e; 50]],
+        created_at: Some(Timestamp {
+            seconds: Some(1),
+            nanos: Some(0),
+        }),
+        total_gas_estimated: Some(60_000),
+        total_gas_wanted: Some(60_000),
+    };
+    hold_proposal_lane(&mut st, &mut qcs, &net.seeds[0], [payload.clone(), payload]);
 
     // Lane 1 has a QC at block 0, but its block is not held locally.
     let missing_qc = LaneQc {
@@ -4202,7 +4411,26 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
     st.tally.take(lane1, 0, &missing_qc);
     qcs.insert(lane1, missing_qc);
 
-    super::tick::cap_proposal(&st, &mut qcs, None, 100_000, 1_000);
+    let limits = ProposalCost {
+        gas: 100_000,
+        bytes: 1_000,
+        ordinary: 0,
+    };
+    // Each certified block has 500 ordinary bytes including the evidence
+    // (even though it starts with the shard tag), plus 100 shard bytes.
+    for (bytes, ordinary, tip) in [(1_200, 1_000, 1), (1_199, 1_000, 0), (1_200, 999, 0)] {
+        let mut mixed = qcs.clone();
+        let budget = ProposalCost {
+            gas: 120_000,
+            bytes,
+            ordinary,
+        };
+        super::tick::cap_proposal(&st, &mut mixed, None, budget);
+        assert_eq!(mixed[&lane0].header().unwrap().block_number, Some(tip));
+        assert!(!mixed.contains_key(&lane1));
+    }
+
+    super::tick::cap_proposal(&st, &mut qcs, None, limits);
     // Lane 0 is trimmed back from block 1 to block 0 (60k gas, 600 bytes).
     assert_eq!(
         qcs.get(&lane0)
@@ -4245,7 +4473,7 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
             headers: Vec::new(),
         },
     )]);
-    super::tick::cap_proposal(&st, &mut hot_qcs, Some(&mut cuts), 100_000, 1_000);
+    super::tick::cap_proposal(&st, &mut hot_qcs, Some(&mut cuts), limits);
     assert_eq!(
         hot_qcs
             .get(&lane0)
@@ -4267,7 +4495,7 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
     // Classical path where only the tip (block 1) is certified and two blocks
     // overflow: fallback must NOT keep the 2-block backlog.
     let mut uncertified_qcs = HashMap::from([(lane0, tip_qc.clone())]);
-    super::tick::cap_proposal(&st, &mut uncertified_qcs, None, 100_000, 1_000);
+    super::tick::cap_proposal(&st, &mut uncertified_qcs, None, limits);
     assert!(
         !uncertified_qcs.contains_key(&lane0),
         "fallback must not keep a multi-block uncertified backlog"
@@ -4287,8 +4515,11 @@ fn cap_proposal_trims_multi_block_lane_prefix_and_defers_missing_blocks() {
         &st,
         &mut oversized_qcs,
         Some(&mut oversized_cuts),
-        50_000,
-        500,
+        ProposalCost {
+            gas: 50_000,
+            bytes: 500,
+            ordinary: 0,
+        },
     );
     assert_eq!(
         oversized_qcs

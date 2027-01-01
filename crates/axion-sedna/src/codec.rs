@@ -240,8 +240,12 @@ mod tests {
         for (k, width) in [
             (1, 8),
             (2, 1),
+            (3, 33),
             (3, 1195),
             (4, 1166),
+            (9, 380),
+            (14, 7763),
+            (19, 5720),
             (20, 128),
             (54, 64),
             (70, 64),
@@ -257,11 +261,13 @@ mod tests {
                 })
                 .collect();
             let mut symbols: Vec<_> = rows.iter().map(|(i, v)| (*i, v.as_slice())).collect();
-            for variant in [Variant::Mds, Variant::Rateless] {
-                assert_eq!(
-                    decode(variant, len, width, &symbols),
-                    decode_linear(variant, len, width, &symbols, k)
-                );
+            for _ in 0..2 {
+                for variant in [Variant::Mds, Variant::Rateless] {
+                    assert_eq!(
+                        decode(variant, len, width, &symbols),
+                        decode_linear(variant, len, width, &symbols, k)
+                    );
+                }
                 symbols.reverse();
             }
         }
@@ -300,6 +306,9 @@ mod tests {
             (4440, 1166, 5),
             (3414, 64, 73),
             (4440, 64, 89),
+            (3415, 380, 21),
+            (108_678, 7763, 27),
+            (108_678, 5720, 32),
         ] {
             let variant = Variant::Rateless;
             let k = source_blocks(variant, len, width).unwrap();

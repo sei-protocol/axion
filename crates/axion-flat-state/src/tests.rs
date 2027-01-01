@@ -273,12 +273,21 @@ fn pending_rows_read_and_apply_as_applied_ones() {
 fn stages_onto_as_in_one_go() {
     let addr = [7; 20];
     let state = FlatState::with_account(1, addr, U256::from(5), 1, vec![0x60], []).expect("state");
-    let evm = (1..=PARALLEL_WRITES as u8 * 2)
+    // The single-store pass merges ordered account fields. Staging
+    // both stores together goes through the general physical key sort.
+    let fields = 1..=PARALLEL_WRITES as u8 * 2;
+    let nonces = fields
+        .clone()
+        .filter(|i| i % 2 != 0)
         .map(|seed| flat::Write {
-            key: balance_key(&[seed; 20]).to_vec(),
-            value: Some(vec![seed; 32]),
-        })
-        .collect::<Vec<_>>();
+            key: axion_state_layout::nonce_key(&[seed; 20]).to_vec(),
+            value: (seed != 7).then(|| vec![seed; 8]),
+        });
+    let balances = fields.filter(|i| i % 3 != 0).map(|seed| flat::Write {
+        key: balance_key(&[seed; 20]).to_vec(),
+        value: Some(vec![seed; 32]),
+    });
+    let evm: Vec<_> = nonces.chain(balances).collect();
     let misc = vec![flat::Write {
         key: b"cursor".to_vec(),
         value: Some(vec![1; 8]),

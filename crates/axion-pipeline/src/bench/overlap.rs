@@ -6,6 +6,8 @@
 //! all threads during the same interval as wall time.
 //! AXION_FOLLOW_OVERLAP_TIME=1 measures the common wall time of engine
 //! execution and decoding. Requires AXION_FOLLOW_ENGINE_TIME=1.
+//! AXION_FOLLOW_POOL_TIME=1 adds Linux worker CPU time and runnable
+//! wait time for each of the execution, recovery and sealing pools.
 use super::{bench_chain, decode_apart, genesis, txs, Block, Chain, Network, Tip, DECODED_AHEAD};
 use crate::metrics::{Metrics, METRICS};
 use alloy_primitives::keccak256;
@@ -104,6 +106,45 @@ fn process_cpu() -> Duration {
     }
     #[cfg(not(target_os = "linux"))]
     panic!("AXION_FOLLOW_CPU_TIME=1 requires Linux")
+}
+
+// Discover the actual persistent workers once per chain, before the
+// ready barrier. Sampling their counters must not enqueue timed jobs.
+struct PoolWorkers([Vec<std::path::PathBuf>; 3]);
+
+impl PoolWorkers {
+    fn new(chain: &Chain) -> Self {
+        fn task(_: rayon::BroadcastContext<'_>) -> std::path::PathBuf {
+            fs::canonicalize("/proc/thread-self")
+                .expect("AXION_FOLLOW_POOL_TIME=1 requires Linux procfs")
+                .join("schedstat")
+        }
+        Self([
+            rayon::broadcast(task),
+            chain.recoverer.broadcast(task),
+            chain.sealer.broadcast(task),
+        ])
+    }
+
+    fn sample(&self) -> [u64; 6] {
+        let mut totals = [0; 6];
+        for (pool, counters) in self.0.iter().zip(totals.chunks_exact_mut(2)) {
+            for path in pool {
+                // schedstat starts with time on CPU, then time runnable
+                // but waiting to run, in nanoseconds. Both are cumulative.
+                let stat = fs::read_to_string(path).expect("worker schedstat");
+                let mut fields = stat.split_whitespace();
+                for total in &mut *counters {
+                    *total += fields
+                        .next()
+                        .expect("schedstat field")
+                        .parse::<u64>()
+                        .unwrap();
+                }
+            }
+        }
+        totals
+    }
 }
 
 fn block(i: usize, txs: &[Vec<u8>]) -> Block {
@@ -279,6 +320,7 @@ fn signed_overlap() {
     let emit_oracle = env::var("AXION_FOLLOW_ORACLE").is_ok_and(|v| v == "1");
     let time_engine = env::var("AXION_FOLLOW_ENGINE_TIME").is_ok_and(|v| v == "1");
     let time_cpu = env::var("AXION_FOLLOW_CPU_TIME").is_ok_and(|v| v == "1");
+    let time_pools = env::var("AXION_FOLLOW_POOL_TIME").is_ok_and(|v| v == "1");
     let time_overlap = env::var("AXION_FOLLOW_OVERLAP_TIME").is_ok_and(|v| v == "1");
     assert!(
         !time_overlap || time_engine,
@@ -327,6 +369,7 @@ fn signed_overlap() {
                 };
                 assert!(known <= 100);
                 let mut chain = bench_chain(genesis(&text), None);
+                let pools = time_pools.then(|| PoolWorkers::new(&chain));
                 if mode == 51 {
                     chain.engine = Box::new(ExactRepair::with_mode(BlockStm::default(), mode));
                 }
@@ -371,6 +414,7 @@ fn signed_overlap() {
                     io::stdin().read_line(&mut line).unwrap();
                     assert_eq!(line.trim(), "go");
                 }
+                let previous = pools.as_ref().map(PoolWorkers::sample);
                 let before = stages();
                 let times = replay(
                     &mut chain,
@@ -381,6 +425,18 @@ fn signed_overlap() {
                     time_overlap,
                 );
                 let mut elapsed = stages();
+                if let (Some(pools), Some(previous)) = (pools, previous) {
+                    let mut delta = pools.sample();
+                    for (nanos, start) in delta.iter_mut().zip(previous) {
+                        *nanos = nanos
+                            .checked_sub(start)
+                            .expect("worker counters went backwards");
+                    }
+                    let [ec, ew, rc, rw, sc, sw] = delta;
+                    println!(
+                        "pool_time,{name},{mode},{pass},{profile},{ec},{ew},{rc},{rw},{sc},{sw}"
+                    );
+                }
                 for (value, start) in elapsed.iter_mut().zip(before) {
                     *value -= start;
                 }

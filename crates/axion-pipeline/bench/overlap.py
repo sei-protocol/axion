@@ -7,15 +7,17 @@ from statistics import median
 
 
 TIMERS = "wall first empty decode full plan seal apply wait_seal wait_plan".split()
-RECORD = re.compile(r"(?:^|\s)(cpu_time|engine_time|engine_decode_ns|overlap),")
+POOL_TIMERS = ("exec_cpu", "exec_wait", "recover_cpu", "recover_wait", "seal_cpu", "seal_wait")
+RECORD = re.compile(r"(?:^|\s)(cpu_time|engine_time|engine_decode_ns|pool_time|overlap),")
 
 
-def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None):
+def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None, time_pool=None):
     """Auto-detect optional timers, or require a setting on every replay."""
     groups = defaultdict(dict)
     engines = {}
     cpu = {}
     intersections = {}
+    pools = {}
     fields = "roads hits misses ready stalls".split() + TIMERS
     with open(path) as stream:
         text = stream.read()
@@ -26,6 +28,15 @@ def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None):
         if not match:
             continue
         marker, payload = match[1], line[match.end():]
+        if marker == "pool_time":
+            name, mode, rep, profile, *values = payload.split(",")
+            sample = profile, (name, mode, int(rep))
+            # Both CPU and run-queue delay sum over workers and can exceed wall time.
+            if (sample in pools or len(values) != len(POOL_TIMERS)
+                    or not all(v.isdecimal() for v in values)):
+                raise ValueError(f"duplicate or invalid pool timing {line}")
+            pools[sample] = dict(zip(POOL_TIMERS, map(int, values)))
+            continue
         if marker == "engine_decode_ns":
             name, mode, rep, profile, nanos = payload.split(",")
             sample = profile, (name, mode, int(rep))
@@ -89,6 +100,13 @@ def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None):
             if not 0 <= nanos <= min(row["engine"], row["decode"]) or (profile == "inline" and nanos):
                 raise ValueError(f"invalid engine/decode overlap for {key} profile {profile}")
             row["engine_decode"] = nanos
+    if time_pool is not None and bool(pools) != time_pool:
+        raise ValueError(f"pool timing does not match AXION_FOLLOW_POOL_TIME in {path}")
+    if pools:
+        if pools.keys() != samples:
+            raise ValueError(f"unmatched pool times in {path}")
+        for (profile, key), counters in pools.items():
+            groups[profile][key].update(counters)
     return groups
 
 
@@ -104,12 +122,13 @@ def combine(paths):
 
 def report(groups):
     timers = TIMERS.copy()
-    for timer, label in (("cpu", "CPU"), ("engine_decode", "engine/decode overlap")):
-        settings = {timer in row for data in groups.values() for row in data.values()}
+    for fields, label in ((("cpu",), "CPU"), (("engine_decode",), "engine/decode overlap"),
+                          (POOL_TIMERS, "pool")):
+        settings = {fields[0] in row for data in groups.values() for row in data.values()}
         if len(settings) > 1:
             raise ValueError(f"cannot combine replays with and without {label} timing")
         if True in settings:
-            timers.append(timer)
+            timers.extend(fields)
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow("profile roads hits recovered ready eligible stalls".split()
                  + [f"{timer}_s" for timer in timers]

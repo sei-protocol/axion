@@ -9,7 +9,7 @@ import csv
 import os
 from pathlib import Path
 
-from overlap import read_log
+from overlap import POOL_TIMERS, read_log
 from paired import read_oracles, run_workers
 
 
@@ -23,9 +23,12 @@ def order(rep, fixture):
 def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100):
     profile = str(cache_pct)
     time_overlap = env.get("AXION_FOLLOW_OVERLAP_TIME") == "1"
+    time_pool = env.get("AXION_FOLLOW_POOL_TIME") == "1"
     timers = ("wall", "cpu", "engine", "plan", "seal", "apply")
     if time_overlap:
         timers += ("decode", "engine_decode")
+    if time_pool:
+        timers += POOL_TIMERS
     fixtures = env["AXION_FOLLOW_BENCH"].split(",")
     labels = ["base1", "test1", "base2", "test2"]
     if reverse:
@@ -59,7 +62,8 @@ def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100
         if oracle is not None and actual != oracle:
             raise ValueError(f"different sequential references in {path}")
         oracle = actual
-        groups = read_log(path, time_engine=True, time_cpu=True, time_overlap=time_overlap)
+        groups = read_log(path, time_engine=True, time_cpu=True,
+                          time_overlap=time_overlap, time_pool=time_pool)
         if groups.keys() != {profile} or groups[profile].keys() != samples:
             raise ValueError(f"unmatched samples in {path}")
         data[label] = groups[profile]

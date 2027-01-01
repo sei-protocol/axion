@@ -13,10 +13,10 @@ from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
-from overlap import TIMERS, read_log
+from overlap import POOL_TIMERS, TIMERS, read_log
 
 
-TIME_FIELDS = {*TIMERS, "cpu", "engine", "plan_minus_engine", "engine_decode"}
+TIME_FIELDS = {*TIMERS, *POOL_TIMERS, "cpu", "engine", "plan_minus_engine", "engine_decode"}
 
 
 def pool_size(arg):
@@ -163,6 +163,7 @@ def compare(base, candidate, directory, env, overrides, *, samples=False):
     time_engine = env.get("AXION_FOLLOW_ENGINE_TIME") == "1"
     time_cpu = env.get("AXION_FOLLOW_CPU_TIME") == "1"
     time_overlap = env.get("AXION_FOLLOW_OVERLAP_TIME") == "1"
+    time_pool = env.get("AXION_FOLLOW_POOL_TIME") == "1"
     if time_overlap and not time_engine:
         raise ValueError("AXION_FOLLOW_OVERLAP_TIME=1 requires AXION_FOLLOW_ENGINE_TIME=1")
     env = dict(env, PROFILES=",".join(profiles), PASSES=str(passes), AXION_FOLLOW_STEP="1")
@@ -177,7 +178,8 @@ def compare(base, candidate, directory, env, overrides, *, samples=False):
     expected = {(name, env.get("ENGINE", "51"), rep) for name in names for rep in range(passes)}
     sizes = {}
     paths = [directory / name for name in ("base.log", "candidate.log")]
-    groups = [read_log(path, time_engine=time_engine, time_cpu=time_cpu, time_overlap=time_overlap)
+    groups = [read_log(path, time_engine=time_engine, time_cpu=time_cpu,
+                       time_overlap=time_overlap, time_pool=time_pool)
               for path in paths]
     a, b = [totals_by_pass(path, data, profiles, expected, road, sizes)
             for path, data in zip(paths, groups)]

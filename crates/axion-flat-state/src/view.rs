@@ -238,6 +238,13 @@ impl<'a> View<'a> {
         height: u64,
         stores: &[(&str, &[flat::Write])],
     ) -> Result<Vec<RowChange>, FlatStateError> {
+        let accounts = match stores {
+            [("evm", writes)] if writes.len() >= PARALLEL_WRITES => flat::account_updates(writes),
+            _ => None,
+        };
+        if let Some(updates) = accounts {
+            return self.row_changes(height, updates, true);
+        }
         let writes = stores
             .iter()
             .flat_map(|(store, writes)| writes.iter().map(move |write| (*store, write)))
@@ -253,7 +260,15 @@ impl<'a> View<'a> {
         }
         .map_err(FlatStateError::Internal)?;
         parts.par_sort_by(|left, right| left.key().cmp(right.key()));
-        let updates = flat::group(parts);
+        self.row_changes(height, flat::group(parts), parallel)
+    }
+
+    fn row_changes(
+        &self,
+        height: u64,
+        updates: Vec<flat::Update<'_>>,
+        parallel: bool,
+    ) -> Result<Vec<RowChange>, FlatStateError> {
         let change = |update: flat::Update| -> Result<RowChange, FlatStateError> {
             let old = self.row(update.key())?.map(Cow::into_owned);
             let (key, new) = update

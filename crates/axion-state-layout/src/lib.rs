@@ -413,6 +413,46 @@ pub mod flat {
         }
     }
 
+    /// Merge the two sorted runs produced by a transfer-only EVM diff.
+    /// Each address gets one physical key. Unsorted, repeated and other
+    /// logical keys must use the general stable grouping path.
+    pub fn account_updates(writes: &[Write]) -> Option<Vec<Update<'_>>> {
+        const _: () = assert!(NONCE_PREFIX < BALANCE_PREFIX);
+        if !writes
+            .iter()
+            .all(|w| matches!(kind(&w.key), Kind::Nonce | Kind::Balance))
+            || !writes.is_sorted_by(|a, b| a.key < b.key)
+        {
+            return None;
+        }
+        let split = writes.partition_point(|w| w.key[0] == NONCE_PREFIX);
+        let (mut nonces, mut balances) = writes.split_at(split);
+        let mut updates = Vec::with_capacity(nonces.len().max(balances.len()));
+        while let Some(next) = nonces
+            .first()
+            .into_iter()
+            .chain(balances.first())
+            .map(|w| &w.key[1..])
+            .min()
+        {
+            let addr: [u8; 20] = next.try_into().expect("checked account key");
+            let mut fields = [None; ACCOUNT_FIELDS];
+            if let Some((w, rest)) = nonces.split_first().filter(|(w, _)| w.key[1..] == addr) {
+                fields[FIELD_NONCE] = Some(w.value.as_deref().unwrap_or(&ZERO[..8]));
+                nonces = rest;
+            }
+            if let Some((w, rest)) = balances.split_first().filter(|(w, _)| w.key[1..] == addr) {
+                fields[FIELD_BALANCE] = Some(w.value.as_deref().unwrap_or(&ZERO));
+                balances = rest;
+            }
+            updates.push(Update {
+                key: account_row_key(&addr).to_vec(),
+                target: Target::Account { addr, fields },
+            });
+        }
+        Some(updates)
+    }
+
     /// Groups `parts`, sorted by key with equal keys in write order, into
     /// one update per physical key, in key order.
     pub fn group(parts: Vec<Part<'_>>) -> Vec<Update<'_>> {
@@ -616,6 +656,48 @@ mod tests {
                 key: key.to_vec(),
                 value: None,
             }
+        }
+
+        #[test]
+        fn account_runs_match_stable_physical_grouping() {
+            let old = AccountRow {
+                nonce: [1; 8],
+                balance: [2; 32],
+                code_hash: [3; 32],
+            }
+            .encode(7)
+            .unwrap();
+            let writes = [
+                delete(&nonce_key(&[1; 20])),
+                write(&nonce_key(&[3; 20]), &[9; 8]),
+                write(&nonce_key(&[4; 20]), &[9; 7]),
+                write(&balance_key(&[0; 20]), &[7; 32]),
+                delete(&balance_key(&[1; 20])),
+                write(&balance_key(&[3; 20]), &[5; 32]),
+                delete(&balance_key(&[5; 20])),
+            ];
+            for i in 0..=writes.len() {
+                for j in i..=writes.len() {
+                    let slice = &writes[i..j];
+                    let mut parts: Vec<_> = slice.iter().map(|w| part("evm", w).unwrap()).collect();
+                    parts.sort_by(|a, b| a.key().cmp(b.key()));
+                    let merged = account_updates(slice).unwrap();
+                    let reference = group(parts);
+                    assert_eq!(merged.len(), reference.len());
+                    for (actual, expected) in merged.into_iter().zip(reference) {
+                        assert_eq!(actual.key(), expected.key());
+                        assert_eq!(
+                            actual.into_change(8, Some(&old)),
+                            expected.into_change(8, Some(&old))
+                        );
+                    }
+                }
+            }
+            let nonce = || delete(&nonce_key(&ADDR));
+            assert!(account_updates(&[nonce(), nonce()]).is_none());
+            assert!(account_updates(&[delete(&balance_key(&ADDR)), nonce()]).is_none());
+            assert!(account_updates(&[delete(&code_hash_key(&ADDR))]).is_none());
+            assert!(account_updates(&[delete(&[])]).is_none());
         }
 
         #[test]

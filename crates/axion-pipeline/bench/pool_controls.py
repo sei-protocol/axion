@@ -3,6 +3,7 @@
 Set AXION_FOLLOW_BENCH to signed fixtures of 20,000 distinct inputs each.
 Run on Linux with the signed_overlap test binary and a new output directory.
 By default the same build runs at 9/8/8 and 6/8/2 with a full sender cache.
+Pass --seal-only N to change just the sealing width for the second arm.
 """
 import argparse
 import csv
@@ -20,11 +21,15 @@ def order(rep, fixture):
     return [(start + shift) % 4 for shift in (0, 1, 3, 2)]
 
 
-def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100):
+def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100,
+        seal_only=None):
+    if seal_only is not None and (seal_only < 1 or candidate_binary is not None):
+        raise ValueError("seal-only needs a positive width and one binary")
     profile = str(cache_pct)
     time_overlap = env.get("AXION_FOLLOW_OVERLAP_TIME") == "1"
     time_pool = env.get("AXION_FOLLOW_POOL_TIME") == "1"
-    timers = ("wall", "cpu", "engine", "plan", "seal", "apply")
+    timers = ("wall", "cpu", "engine", "plan", "seal", "apply",
+              "wait_seal", "wait_plan", "first", "empty", "full")
     if time_overlap:
         timers += ("decode", "engine_decode")
     if time_pool:
@@ -46,6 +51,8 @@ def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100
     for label in labels:
         if label.startswith("base"):
             arms.append((label, binary, settings))
+        elif seal_only is not None:
+            arms.append((label, binary, dict(settings, AXION_SEAL_THREADS=str(seal_only))))
         elif candidate_binary is not None:
             arms.append((label, candidate_binary, settings))
         else:
@@ -87,17 +94,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--candidate-binary", type=Path, help="compare two builds at 9/8/8")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--seal-only", type=int, metavar="N",
+                            help="compare 9/8/8 and 9/8/N on the same build")
+    comparison.add_argument("--candidate-binary", type=Path, help="compare two builds at 9/8/8")
     parser.add_argument("--cache-pct", type=int, choices=range(101), default=100, metavar="PERCENT",
                         help="sender cache coverage from 0 to 100 (default 100)")
     args = parser.parse_args()
+    if args.seal_only is not None and args.seal_only < 1:
+        parser.error("--seal-only must be positive")
     candidate = args.candidate_binary.resolve() if args.candidate_binary else None
     args.directory.mkdir(parents=True)
     rows = []
     for reverse in (False, True):
         dest = args.directory / ("rev" if reverse else "fwd")
         rows.extend(run(args.binary.resolve(), dest, os.environ, reverse,
-                        candidate_binary=candidate, cache_pct=args.cache_pct))
+                        candidate_binary=candidate, cache_pct=args.cache_pct, seal_only=args.seal_only))
     with (args.directory / "samples.csv").open("x", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()

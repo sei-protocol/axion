@@ -67,6 +67,20 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(list(before[0]), list(after[0]))
         self.assertEqual(after[0]["direction"], "reverse")
 
+    def test_seal_only_keeps_execution_width_and_exports_waits(self):
+        for reverse in (False, True):
+            launches, rows = self.run_controls(reverse=reverse, seal_only=3)
+            for label, config in launches.items():
+                width = "8" if label.startswith("base") else "3"
+                self.assertEqual(config, ("a", "9", "8", width, "100"))
+                for row in rows:
+                    self.assertEqual([row[f"{label}_{t}_ns"] for t in
+                                      ("wait_seal", "wait_plan", "first", "empty", "full")],
+                                     [8, 9, 1, 0, 4])
+        for bad in (dict(seal_only=0), dict(seal_only=2, candidate_binary="b")):
+            with self.assertRaisesRegex(ValueError, "seal-only"):
+                self.run_controls(reverse=False, **bad)
+
     def test_pool_controls_report_optional_decode_overlap(self):
         launches, rows = self.run_controls(reverse=False, time_overlap=True, time_pool=True)
         for row in rows:

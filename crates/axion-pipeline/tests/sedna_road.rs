@@ -1605,6 +1605,7 @@ mod pq_sedna {
     use axion_pq_auth::tx::{Fees, PqAuthTx, KECCAK_256};
     use axion_pq_auth::{pq_address, ML_DSA_44, ML_DSA_65, REGISTRY, SOLO};
     use axion_state_layout::storage_key;
+    use std::time::Instant;
 
     const PQ_GAS: u64 = 200_000;
     const RECIPIENT: Address = Address::repeat_byte(0xcd);
@@ -1652,6 +1653,34 @@ mod pq_sedna {
             hash_id: KECCAK_256,
             leaves: Bytes::new(),
             relay: None,
+        }
+    }
+
+    // Measure the engine boundary without adding timers to validator code.
+    #[derive(Default)]
+    struct ReplayEngine {
+        inner: axion_blockstm::BlockStm,
+        execution: std::sync::Mutex<Option<(Instant, Instant)>>,
+    }
+
+    impl axion_engine::Engine for ReplayEngine {
+        fn execute(
+            &self,
+            env: &axion_engine::Env,
+            txs: &[axion_evm_tx::DecodedTx],
+            state: &dyn axion_engine::PreState,
+            natives: &dyn axion_engine::Natives,
+        ) -> Result<axion_engine::EngineOutput, axion_engine::EngineError> {
+            let start = Instant::now();
+            let result = self.inner.execute(env, txs, state, natives);
+            let end = Instant::now();
+            assert!(self
+                .execution
+                .lock()
+                .unwrap()
+                .replace((start, end))
+                .is_none());
+            result
         }
     }
 
@@ -1719,6 +1748,8 @@ mod pq_sedna {
     /// registry lookup, authorization, EVM, seal and in-memory apply.
     /// No validator network, consensus or persistent storage. Set
     /// SEDNA_PIPELINED=1 to overlap decoding with the previous execution.
+    /// SEDNA_PHASES=1 splits plan time around the engine call. Signature
+    /// time sums overlapping worker intervals and is not wall time per cut.
     #[test]
     #[ignore = "release benchmark, set RAYON_NUM_THREADS explicitly"]
     fn forty_lane_execution() {
@@ -1727,7 +1758,6 @@ mod pq_sedna {
             DEFAULT_EXTRA_WIRE_PERCENT,
         };
         use rayon::prelude::*;
-        use std::time::Instant;
 
         const GAS: u64 = 160_000;
         let setting =
@@ -1809,7 +1839,8 @@ mod pq_sedna {
         let funded: Vec<_> = keys.iter().map(|(a, _)| *a).collect();
         let mut state = pq_state(ML_DSA_65, &bindings, &funded);
         let mut tip = Tip::default();
-        let engine = axion_blockstm::BlockStm::default();
+        let engine = ReplayEngine::default();
+        let mut phases = (setting("SEDNA_PHASES", 0) != 0).then(|| Vec::with_capacity(n));
         let mut acc = Accumulator::new();
         if let Some(cache) = &ingress {
             acc = acc.with_ingress_cache(cache.clone());
@@ -1973,10 +2004,39 @@ mod pq_sedna {
                          decoded: axion_giga::block::Decoded,
                          expected: Vec<[u8; 32]>| {
             assert_eq!(decoded.txs().len(), count);
-            let planned = plan(&engine, state, &network, &tip, decoded).unwrap();
+            use axion_blockstm::metrics::{RoadOutcome, METRICS};
+            use std::sync::atomic::Ordering::Relaxed;
+            let counters = || {
+                let (checks, nanos) = axion_pq_auth::auth::verified_so_far();
+                let reruns = METRICS.reruns.load(Relaxed);
+                let fallbacks = METRICS.roads[RoadOutcome::Fallback as usize].load(Relaxed);
+                (checks, nanos, reruns, fallbacks)
+            };
+            let before = phases.as_ref().map(|_| (counters(), Instant::now()));
+            let executor: &dyn axion_engine::Engine = if before.is_some() {
+                &engine
+            } else {
+                &engine.inner
+            };
+            let planned = plan(executor, state, &network, &tip, decoded).unwrap();
             let planned_at = Instant::now();
             let result = commit(state, &network, &tip, planned).unwrap();
             let end = Instant::now();
+            if let (Some(rows), Some(((checks, nanos, reruns, fallbacks), start))) =
+                (&mut phases, before)
+            {
+                let (enter, leave) = engine.execution.lock().unwrap().take().unwrap();
+                let (verified, spent, aborted, fell_back) = counters();
+                assert_eq!(verified - checks, count as u64);
+                rows.push((
+                    enter - start,
+                    leave - enter,
+                    planned_at - leave,
+                    spent - nanos,
+                    aborted - reruns,
+                    fell_back - fallbacks,
+                ));
+            }
             tip = result.tip;
             let receipts = result.output.receipts;
             assert!(receipts.iter().all(|r| r.status));
@@ -2146,6 +2206,12 @@ mod pq_sedna {
                     end - planned_at,
                     end - start
                 );
+            }
+        }
+        if let Some(rows) = phases {
+            for (i, (pre, engine, post, verify, reruns, fallbacks)) in rows.into_iter().enumerate()
+            {
+                println!("phases cut={} pre_engine={pre:?} engine={engine:?} post_engine={post:?} verify_worker_ns={verify} reruns={reruns} fallbacks={fallbacks}", i + 1);
             }
         }
         elapsed.sort_unstable();

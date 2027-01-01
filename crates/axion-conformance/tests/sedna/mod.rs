@@ -13,12 +13,11 @@ use serde_json::{json, Value};
 
 use crate::{decimals, json_u64, u64_of};
 
-pub fn check(case: &Value) -> Result<(), String> {
-    // Chapter 07 at the CI pin uses V3. Its exact activation bytes must
-    // fail restoration under V9, just like V4 through V8.
-    check_legacy(case, b"sedna-height-v3")
-}
+#[cfg(feature = "sedna")]
+mod roads;
 
+/// Checks a fixture of a retired version, whose activation marker must fail
+/// restoration.
 fn check_legacy(case: &Value, prefix: &[u8]) -> Result<(), String> {
     if case["computes"] == "activation_marker" && case["name"] == "activation marker at road 1" {
         let height = u64_of(&case["input"]["sedna_height"])?;
@@ -27,10 +26,10 @@ fn check_legacy(case: &Value, prefix: &[u8]) -> Result<(), String> {
             return reject_legacy_checkpoint(height, marker);
         }
     }
-    check_current(case)
+    check(case)
 }
 
-fn check_current(case: &Value) -> Result<(), String> {
+pub fn check(case: &Value) -> Result<(), String> {
     let i = &case["input"];
     let bytes = |name: &str| hex_value(&i[name]);
     let got = match case["computes"].as_str() {
@@ -139,6 +138,16 @@ fn check_current(case: &Value) -> Result<(), String> {
             .hash()
         )),
         Some("road_gas_reservation") => json!(road_gas_reservation(i)?),
+        Some("ready_budget") => {
+            let raw = bundles(&i["bundles"])?;
+            let bundles: Vec<_> = raw.iter().map(|(lane, raw)| (*lane, &raw[..])).collect();
+            let out = Accumulator::with_decode_budget(json_u64(&i["decode_ops_budget"])?)
+                .ingest_road_with_gas(1, &bundles, json_u64(&i["gas_budget"])?);
+            let decoded: Vec<_> = out.decoded.iter().map(|d| hex::encode(d.tx_id)).collect();
+            json!({ "decoded": decoded, "gas": out.remaining_gas })
+        }
+        #[cfg(feature = "sedna")]
+        Some("sedna_roads") => roads::replay(i)?,
         Some("accumulator_trace") => legacy_trace(i)?,
         Some("microbatch") => {
             let txs = list(&i["members"])?
@@ -285,14 +294,6 @@ fn sedna_v8_vectors() {
     }
 }
 
-#[test]
-fn sedna_v9_vectors() {
-    let doc: Value = serde_json::from_str(include_str!("v9.json")).unwrap();
-    for case in doc["cases"].as_array().unwrap() {
-        check_current(case).unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
-    }
-}
-
 fn size(v: &Value) -> Result<usize, String> {
     Ok(json_u64(v)?.try_into().unwrap())
 }
@@ -304,6 +305,13 @@ fn variant(i: &Value) -> Result<Variant, String> {
 
 fn list(v: &Value) -> Result<&Vec<Value>, String> {
     v.as_array().ok_or_else(|| "array missing".into())
+}
+
+fn bundles(v: &Value) -> Result<Vec<(LaneKey, Vec<u8>)>, String> {
+    list(v)?
+        .iter()
+        .map(|b| Ok((fixed_hex(&b["lane"], "lane")?, hex_value(&b["raw"])?)))
+        .collect()
 }
 
 fn symbols(i: &Value) -> Result<Vec<(u32, Vec<u8>)>, String> {
@@ -362,9 +370,10 @@ fn header_signature(i: &Value) -> Result<bool, String> {
     ))
 }
 
-// V3/V4 fixtures include per-bundle deposits. Keep that historical rule
-// confined to these tests so the pinned traces still cover the exact rows,
-// priorities, deferrals and payloads produced by the live accumulator.
+// Section 7.5 of chapter 07 still charges per-bundle deposits, which Axion
+// dropped, and marks that difference OPEN. Keep the charge confined to these
+// tests so the traces still cover the exact rows, priorities, deferrals and
+// payloads produced by the live accumulator.
 fn legacy_address(chain_id: u64, tx_id: &[u8; 32]) -> [u8; 20] {
     let bytes = [
         b"axion/sedna/fees/v1".as_slice(),
@@ -396,10 +405,7 @@ fn legacy_trace(i: &Value) -> Result<Value, String> {
     let mut accumulator = Accumulator::new();
     let mut roads = Vec::new();
     for road in list(&i["roads"])? {
-        let raw = list(&road["bundles"])?
-            .iter()
-            .map(|b| Ok((fixed_hex(&b["lane"], "lane")?, hex_value(&b["raw"])?)))
-            .collect::<Result<Vec<(LaneKey, Vec<u8>)>, String>>()?;
+        let raw = bundles(&road["bundles"])?;
         let height = json_u64(&road["height"])?;
         let mut bundles: Vec<_> = raw.iter().map(|(lane, raw)| (*lane, &raw[..])).collect();
         let mut charged = HashMap::<[u8; 20], u128>::new();

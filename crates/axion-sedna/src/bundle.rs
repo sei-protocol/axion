@@ -1352,6 +1352,35 @@ mod tests {
         }
     }
 
+    /// The solve work vectors of chapter 07 of the specs, read from `SPECS_DIR`.
+    /// Without it, the test needs no checkout of the specs.
+    #[test]
+    fn solve_work_vectors_match_specs() {
+        let dir = std::env::var_os("SPECS_DIR").map(std::path::PathBuf::from);
+        let required = dir.is_some();
+        let path = dir
+            .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../../specs").into())
+            .join("vectors/07-sedna-bundles.json");
+        if !required && !path.exists() {
+            eprintln!("skipped: no {}", path.display());
+            return;
+        }
+        let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let mut cases = 0;
+        for case in doc["cases"].as_array().unwrap() {
+            if case["computes"] != "solve_work" {
+                continue;
+            }
+            cases += 1;
+            let [k, width, rows, last] = ["k_src", "symbol_len", "rows", "last_index"]
+                .map(|name| case["input"][name].as_u64().unwrap());
+            let got = solve_work(k, width, rows as usize, last as u32);
+            assert_eq!(Some(got), case["output"].as_u64(), "{}", case["name"]);
+        }
+        assert!(cases > 0, "no solve work vectors in {}", path.display());
+    }
+
     #[test]
     fn candidate_matches_owned_checks_for_direct_and_round_wires() {
         let sk = SigningKey::from_bytes(&[11; 32]);

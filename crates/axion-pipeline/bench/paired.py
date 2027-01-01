@@ -47,6 +47,10 @@ def steps(proc, log):
         raise ValueError(f"missing final result for {pending}")
 
 
+def first_arm(names, profiles, name, rep, profile):
+    return (rep + names.index(name) + profiles.index(profile)) % 2
+
+
 def run_steps(base, candidate, directory, env, overrides, names, profiles):
     with ExitStack() as stack:
         workers = []
@@ -65,15 +69,14 @@ def run_steps(base, candidate, directory, env, overrides, names, profiles):
             if ready[0] != ready[1]:
                 raise ValueError(f"workers out of step {ready}")
             name, _, rep, profile = ready[0]
-            first = (rep + names.index(name) + profiles.index(profile)) % 2
+            first = first_arm(names, profiles, name, rep, profile)
             for i in (first, 1 - first):
                 # Stop at the next barrier (or exit) before releasing the peer.
                 ready[i] = next(workers[i], None)
 
 
-def read_totals(path, profiles, expected, road, sizes, time_engine=None):
+def totals_by_pass(path, groups, profiles, expected, road, sizes):
     """Pool fixtures by pass after checking all inputs against the first observed size."""
-    groups = read_log(path, time_engine=time_engine)
     if groups.keys() != set(profiles):
         raise ValueError(f"unmatched profiles in {path}")
     totals = {}
@@ -90,6 +93,24 @@ def read_totals(path, profiles, expected, road, sizes, time_engine=None):
             row["eligible"] = 0 if profile == "inline" else row["roads"] - 1
             totals[profile].setdefault(rep, Counter()).update(row)
     return totals
+
+
+def write_samples(out, names, profiles, base, candidate):
+    """Keep the original pairing and launch order for per-fixture analysis."""
+    writer = csv.writer(out, lineterminator="\n")
+    fields = list(next(iter(base[profiles[0]].values())))
+    timers = {*TIMERS, "cpu", "engine", "plan_minus_engine"}
+    writer.writerow(["fixture", "mode", "pass", "profile", "first"] + [
+        f"{label}_{key}" + ("_ns" if key in timers else "")
+        for key in fields for label in ("base", "candidate")
+    ])
+    for profile in profiles:
+        for sample, a in base[profile].items():
+            name, mode, rep = sample
+            b = candidate[profile][sample]
+            first = first_arm(names, profiles, name, rep, profile)
+            writer.writerow([name, mode, rep, profile, ("base", "candidate")[first]]
+                            + [row[key] for key in fields for row in (a, b)])
 
 
 def read_oracles(path, expected):
@@ -126,7 +147,7 @@ def check_oracles(directory, sizes, road):
             raise ValueError(f"sequential gas or hash mismatch for {key}")
 
 
-def compare(base, candidate, directory, env, overrides):
+def compare(base, candidate, directory, env, overrides, *, samples=False):
     fixtures = env.get("AXION_FOLLOW_BENCH", "").split(",")
     names = [p.rsplit("/", 1)[-1] for p in fixtures]
     profiles = env.get("PROFILES", "0").split(",")
@@ -143,10 +164,16 @@ def compare(base, candidate, directory, env, overrides):
     expected = {(name, env.get("ENGINE", "51"), rep) for name in names for rep in range(passes)}
     sizes = {}
     time_engine = env.get("AXION_FOLLOW_ENGINE_TIME") == "1"
-    a = read_totals(directory / "base.log", profiles, expected, road, sizes, time_engine)
-    b = read_totals(directory / "candidate.log", profiles, expected, road, sizes, time_engine)
+    time_cpu = env.get("AXION_FOLLOW_CPU_TIME") == "1"
+    paths = [directory / name for name in ("base.log", "candidate.log")]
+    groups = [read_log(path, time_engine=time_engine, time_cpu=time_cpu) for path in paths]
+    a, b = [totals_by_pass(path, data, profiles, expected, road, sizes)
+            for path, data in zip(paths, groups)]
     if env.get("AXION_FOLLOW_ORACLE") == "1":
         check_oracles(directory, sizes, road)
+    if samples:
+        with (directory / "samples.csv").open("x", newline="") as out:
+            write_samples(out, names, profiles, *groups)
     return {p: [(a[p][rep], b[p][rep]) for rep in range(passes)] for p in profiles}
 
 
@@ -159,7 +186,7 @@ def report(runs, out):
         for key in rows[0][0]:
             pairs = [(a[key], b[key]) for a, b in rows]
             old, new = map(sum, zip(*pairs))
-            if key not in TIMERS and key not in ("engine", "plan_minus_engine"):
+            if key not in TIMERS and key not in ("engine", "plan_minus_engine", "cpu"):
                 writer.writerow([profile, key, old, new, "", "", len(rows), "", ""])
                 continue
             # A zero baseline is common for input stalls. Keep the times and omit undefined ratios.
@@ -177,6 +204,7 @@ if __name__ == "__main__":
     parser.add_argument("candidate", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--candidate-env", type=pool_size, action="append", default=[], metavar="POOL=SIZE")
+    parser.add_argument("--samples", action="store_true", help="write each checked pair to directory/samples.csv")
     args = parser.parse_args()
     report(compare(args.base.resolve(), args.candidate.resolve(), args.directory,
-                   os.environ, dict(args.candidate_env)), sys.stdout)
+                   os.environ, dict(args.candidate_env), samples=args.samples), sys.stdout)

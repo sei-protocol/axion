@@ -104,6 +104,34 @@ and `wait_plan_s` measures the reverse. Avoid summing concurrent intervals.
 The last three columns summarise that ratio for individual passes, each
 pooled across the same fixtures.
 
+### CPU time across worker pools
+
+On Linux, set `AXION_FOLLOW_CPU_TIME=1` to measure the process CPU
+time consumed by all threads during each replay. The clock brackets
+the wall timer inside `replay`, after cloning the input. It excludes
+genesis, filling the sender cache, building the sequential reference
+and waiting for the driver's start signal. Run the test alone.
+
+Each `cpu_time` row records the fixture, engine, pass, profile and
+process CPU nanoseconds. Both Python reports show seconds as `cpu_s`.
+Divide CPU seconds by wall seconds to estimate average cores in use,
+or divide by input count for CPU cost per input. The CPU clock can
+exceed wall time and includes concurrent work such as deferred drops.
+It cannot attribute that work to individual pools.
+
+Enable the timer on both sides of `paired.py`. The two drivers reject
+partial timing data. Existing logs without this timer keep their
+original output columns.
+
+Pass `--samples` to `paired.py` to save `samples.csv` in the new log
+directory after validation. Each row contains both builds' measurements
+for one fixture, engine mode, pass and cache profile. The `first` column
+identifies which build ran first. Times ending in `_ns` are nanoseconds.
+The usual summary on stdout still pools fixtures by pass. Its time
+changes use candidate divided by baseline. To measure a throughput
+change on equal inputs, divide baseline wall time by candidate wall
+time and subtract one.
+
 ### Time inside the engine
 
 Set `AXION_FOLLOW_BULK=1` on both builds to start the global Rayon pool

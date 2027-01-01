@@ -2,6 +2,8 @@
 //! No networking, AppQCs, disk recording or external arrival delays.
 //! AXION_FOLLOW_ENGINE_TIME=1 adds one row per replay with the configured
 //! engine's invocation count and total elapsed nanoseconds inside planning.
+//! AXION_FOLLOW_CPU_TIME=1 reports Linux process CPU nanoseconds across
+//! all threads during the same interval as wall time.
 use super::{bench_chain, decode_apart, genesis, txs, Block, Chain, Network, Tip, DECODED_AHEAD};
 use crate::metrics::{Metrics, METRICS};
 use alloy_primitives::keccak256;
@@ -52,6 +54,17 @@ struct Times {
     full: Duration,
     decode: Duration,
     wall: Duration,
+    cpu: Option<Duration>,
+}
+
+fn process_cpu() -> Duration {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::time::{clock_gettime, ClockId};
+        Duration::try_from(clock_gettime(ClockId::ProcessCPUTime)).unwrap()
+    }
+    #[cfg(not(target_os = "linux"))]
+    panic!("AXION_FOLLOW_CPU_TIME=1 requires Linux")
 }
 
 fn block(i: usize, txs: &[Vec<u8>]) -> Block {
@@ -97,6 +110,7 @@ fn replay(
     blocks: Vec<Block>,
     inline: bool,
     expected: &[(Tip, Computed, u64)],
+    time_cpu: bool,
 ) -> Times {
     let recoverer = chain.recoverer.clone();
     let network = chain.network.clone();
@@ -107,6 +121,7 @@ fn replay(
     let (send, receive) = sync_channel(DECODED_AHEAD);
     let mut input = blocks.into_iter();
     let mut ahead = None;
+    let cpu_start = time_cpu.then(process_cpu);
     let start = Instant::now();
     let producer = if inline {
         None
@@ -190,6 +205,7 @@ fn replay(
         (times.decode, times.full) = thread.join().unwrap();
     }
     times.wall = start.elapsed();
+    times.cpu = cpu_start.map(|before| process_cpu() - before);
     times
 }
 
@@ -211,6 +227,7 @@ fn signed_overlap() {
     let step = env::var("AXION_FOLLOW_STEP").is_ok_and(|v| v == "1");
     let emit_oracle = env::var("AXION_FOLLOW_ORACLE").is_ok_and(|v| v == "1");
     let time_engine = env::var("AXION_FOLLOW_ENGINE_TIME").is_ok_and(|v| v == "1");
+    let time_cpu = env::var("AXION_FOLLOW_CPU_TIME").is_ok_and(|v| v == "1");
     assert!(matches!(mode, 1 | 51) && passes > 0 && road > 0);
     let profiles = env::var("PROFILES").unwrap_or_else(|_| "inline,0,50,100".into());
     let profiles: Vec<_> = profiles.split(',').collect();
@@ -294,7 +311,7 @@ fn signed_overlap() {
                     assert_eq!(line.trim(), "go");
                 }
                 let before = stages();
-                let times = replay(&mut chain, blocks.clone(), inline, &expected);
+                let times = replay(&mut chain, blocks.clone(), inline, &expected, time_cpu);
                 let mut elapsed = stages();
                 for (value, start) in elapsed.iter_mut().zip(before) {
                     *value -= start;
@@ -308,6 +325,9 @@ fn signed_overlap() {
                     signed.len() * known / 100,
                     "expected distinct classical transactions fitting the forwarding cache"
                 );
+                if let Some(cpu) = times.cpu {
+                    println!("cpu_time,{name},{mode},{pass},{profile},{}", cpu.as_nanos());
+                }
                 if let Some(times) = engine_times {
                     println!(
                         "engine_time,{name},{mode},{pass},{profile},{},{}",

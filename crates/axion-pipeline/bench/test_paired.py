@@ -2,19 +2,24 @@
 import csv
 import io
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
+import overlap
 from paired import compare, report
 
 
 class PairedTests(unittest.TestCase):
-    def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False, oracle=False):
+    def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False,
+                 oracle=False, time_cpu=False, samples=False):
         env = dict(AXION_FOLLOW_BENCH="loads/orders,loads/zipf", ROAD="5",
                    AXION_SEAL_THREADS="8", PROFILES=profiles, PASSES=str(passes))
         if time_engine:
             env["AXION_FOLLOW_ENGINE_TIME"] = "1"
+        if time_cpu:
+            env["AXION_FOLLOW_CPU_TIME"] = "1"
         if oracle:
             env["AXION_FOLLOW_ORACLE"] = "1"
         launches, order, waiting = [], {}, set()
@@ -58,6 +63,16 @@ class PairedTests(unittest.TestCase):
                         n = 9 if arm == "b" and fault == "changed" else 10
                         hits = int(profile) * n // 100
                         wall = {"a": [10, 20], "b": [9, 22]}[arm][rep]
+                        if time_cpu or fault == "unexpected CPU":
+                            nanos = (40 if arm == "a" else 30) * 10**9
+                            if fault == "zero CPU":
+                                nanos = 0
+                            timing = f"cpu_time,{key},{nanos}\n"
+                            if fault == "duplicate CPU":
+                                yield timing
+                            if not ((fault == "partial CPU" and rep == 0)
+                                    or (fault == "one CPU arm" and arm == "a")):
+                                yield timing
                         if time_engine and fault != "no timing":
                             calls = 1 if fault == "wrong calls" else 2
                             engine = 3 if arm == "a" else 2
@@ -87,8 +102,25 @@ class PairedTests(unittest.TestCase):
 
         with TemporaryDirectory() as work, patch("paired.subprocess.Popen", fake_process):
             logs = Path(work) / "logs"
-            runs = compare("a", "b", logs, env, {"AXION_SEAL_THREADS": "4"})
+            try:
+                runs = compare("a", "b", logs, env, {"AXION_SEAL_THREADS": "4"}, samples=samples)
+            except ValueError:
+                self.assertFalse((logs / "samples.csv").exists())
+                raise
             self.assertEqual(len(list(logs.glob("*.log"))), 2)
+            self.assertEqual((logs / "samples.csv").exists(), samples)
+            if samples:
+                with (logs / "samples.csv").open() as out:
+                    pairs = list(csv.DictReader(out))
+                self.assertEqual(len(pairs), len(order))
+                for pair in pairs:
+                    key = pair["fixture"], pair["profile"], int(pair["pass"])
+                    label = {"a": "base", "b": "candidate"}[order[key][0]]
+                    self.assertEqual(pair["first"], label)
+                    self.assertEqual(pair["base_wall_ns"], str((10, 20)[key[2]] * 10**9))
+                    self.assertEqual(pair["candidate_wall_ns"], str((9, 22)[key[2]] * 10**9))
+                    self.assertEqual(pair.get("base_cpu_ns"), str(40 * 10**9) if time_cpu else None)
+                    self.assertEqual(pair.get("candidate_engine_ns"), str(2 * 10**9) if time_engine else None)
         self.assertEqual(launches, [("a", "8"), ("b", "4")])
         for name in ("orders", "zipf"):
             for profile in profiles.split(","):
@@ -105,6 +137,41 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(rows["100", "hits"]["candidate"], "40")
         self.assertEqual(rows["0", "empty_s"]["change_pct"], "")
         self.assertNotIn(("0", "engine_s"), rows)
+        self.assertNotIn(("0", "cpu_s"), rows)
+
+    def test_cpu_time_can_exceed_wall_time(self):
+        for engine in (False, True):
+            rows = self.run_logs(time_cpu=True, time_engine=engine)
+            cpu = rows["100", "cpu_s"]
+            self.assertEqual((cpu["base"], cpu["candidate"]), ("160.000000", "120.000000"))
+            self.assertEqual((cpu["change_pct"], cpu["lower_pairs"]), ("-25.00", "2"))
+
+    def test_sample_file_preserves_pairs_and_requires_successful_checks(self):
+        self.run_logs(samples=True)
+        self.run_logs("100,0", time_engine=True, time_cpu=True, samples=True, oracle=True)
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            self.run_logs(samples=True, oracle=True, fault="different receipt")
+
+    def test_reject_incomplete_or_invalid_cpu_times(self):
+        for fault in ("duplicate CPU", "zero CPU", "partial CPU", "one CPU arm", "unexpected CPU"):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "CPU"):
+                self.run_logs(fault=fault, time_cpu=fault != "unexpected CPU")
+
+    def test_overlap_auto_detects_cpu_and_rejects_mixed_coverage(self):
+        with TemporaryDirectory() as work:
+            old, new = (Path(work) / name for name in ("old.log", "new.log"))
+            # A fixture named after a timer is still an ordinary fixture.
+            raw = ("overlap,cpu_time,1,0,0,2,0,10,1,0,100,1,0,3,4,50,6,7,8,9\n"
+                   "test result: ok. 1 passed\n")
+            old.write_text(raw)
+            new.write_text("test ... cpu_time,cpu_time,1,0,0,2000000000\n" + raw)
+            for path in (old, new):
+                with redirect_stdout(io.StringIO()) as output:
+                    overlap.report(overlap.combine([path]))
+                row = next(csv.DictReader(output.getvalue().splitlines()))
+                self.assertEqual(row.get("cpu_s"), "2.0000" if path == new else None)
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                overlap.report(overlap.combine([old, new]))
 
     def test_engine_times(self):
         rows = self.run_logs(time_engine=True)

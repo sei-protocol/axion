@@ -318,6 +318,7 @@ impl<E: Epochs> Follower<E> {
         let wants = road.header_hashes.clone();
         let held = self.held.clone();
         let participation = self.participation;
+        let stall = self.stall;
         // A full window of roads ahead is a follower catching up, on roads
         // consensus is not about to bring it.
         let patient = held.is_some() && self.ahead.len() + 1 < PREFETCH;
@@ -341,11 +342,7 @@ impl<E: Epochs> Follower<E> {
                             verify_block(&b, &want).is_ok().then_some(b)
                         };
                         let mut looks = if patient { HELD_FIRST } else { 1 };
-                        let mut primary_timeout = if others.is_empty() {
-                            ASK_OTHER * 2
-                        } else {
-                            ASK_OTHER
-                        };
+                        let mut primary_timeout = ASK_OTHER;
                         let mut primary_timed_out = false;
                         loop {
                             if let Some(b) = look().await {
@@ -381,11 +378,6 @@ impl<E: Epochs> Follower<E> {
                             let has_ready_other = !ready.is_empty();
                             for peer in &order {
                                 let Some(i) = *peer else {
-                                    // Always bound primary GET_BLOCK after acquiring a
-                                    // slot so a stalled primary cannot hold a slot
-                                    // forever even when no alternate is ready, while
-                                    // backing off up to 4x ASK_OTHER so slow transfers
-                                    // still complete.
                                     let _slot = if has_ready_other {
                                         match slots.try_acquire() {
                                             Ok(s) => s,
@@ -394,19 +386,31 @@ impl<E: Epochs> Follower<E> {
                                     } else {
                                         slots.acquire().await.map_err(Error::other)?
                                     };
-                                    let got = match tokio::time::timeout(
-                                        primary_timeout,
-                                        get_block(&mux, index, offset as u64, participation),
-                                    )
-                                    .await
-                                    {
-                                        Ok(r) => {
-                                            primary_timed_out = false;
-                                            r?
-                                        }
-                                        Err(_) => {
-                                            primary_timed_out = true;
-                                            None
+                                    // When there are no alternate peers, let the
+                                    // outer stall timer bound the transfer so a
+                                    // slow single source is never cancelled mid-
+                                    // transfer by a shorter per-call cap. When
+                                    // alternates exist, bound each attempt so a
+                                    // stalled primary yields to alternates leaving
+                                    // cooldown, while growing up to the stall
+                                    // budget if no alternate is ready.
+                                    let got = if others.is_empty() {
+                                        get_block(&mux, index, offset as u64, participation).await?
+                                    } else {
+                                        match tokio::time::timeout(
+                                            primary_timeout,
+                                            get_block(&mux, index, offset as u64, participation),
+                                        )
+                                        .await
+                                        {
+                                            Ok(r) => {
+                                                primary_timed_out = false;
+                                                r?
+                                            }
+                                            Err(_) => {
+                                                primary_timed_out = true;
+                                                None
+                                            }
                                         }
                                     };
                                     if let Some(b) = got {
@@ -422,7 +426,12 @@ impl<E: Epochs> Follower<E> {
                                     return Ok((offset, b));
                                 }
                             }
-                            primary_timeout = (primary_timeout * 2).min(ASK_OTHER * 4);
+                            let max_primary = if has_ready_other {
+                                ASK_OTHER * 4
+                            } else {
+                                stall.unwrap_or(ASK_OTHER * 4).max(ASK_OTHER * 4)
+                            };
+                            primary_timeout = primary_timeout.saturating_mul(2).min(max_primary);
                             tracing::debug!(offset, "no peer answered for a lane block");
                             tokio::time::sleep(RETRY).await;
                         }

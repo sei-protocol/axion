@@ -334,19 +334,22 @@ fn failover_backs_off_without_progress_and_resets_on_progress() {
 
     let mut multi = crate::following::Failover::new(3);
     assert_eq!(multi.timeout(), crate::decoding::MIN_STALL);
+    // Single-road progress before stalling does not reset backoff, avoiding
+    // churn when road cadence temporarily exceeds MIN_STALL.
     for _ in 0..3 {
-        multi.note(false);
+        multi.note(1);
     }
     assert_eq!(multi.timeout(), crate::decoding::MIN_STALL * 2);
     for _ in 0..3 {
-        multi.note(false);
+        multi.note(0);
     }
     assert_eq!(multi.timeout(), crate::decoding::MIN_STALL * 4);
     for _ in 0..30 {
-        multi.note(false);
+        multi.note(0);
     }
     assert_eq!(multi.timeout(), crate::decoding::STALL);
-    multi.note(true);
+    // Sustained progress resets back to MIN_STALL.
+    multi.note(2);
     assert_eq!(multi.timeout(), crate::decoding::MIN_STALL);
 }
 

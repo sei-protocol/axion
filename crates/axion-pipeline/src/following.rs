@@ -969,8 +969,8 @@ impl Failover {
         MIN_STALL.saturating_mul(1u32 << rounds).min(STALL)
     }
 
-    pub(super) fn note(&mut self, progressed: bool) {
-        if progressed {
+    pub(super) fn note(&mut self, advanced: u64) {
+        if advanced >= 2 {
             self.stalls = 0;
         } else {
             self.stalls = self.stalls.saturating_add(1);
@@ -1198,7 +1198,7 @@ pub async fn follow_peers(
     for (i, peer) in peers.iter().enumerate().cycle() {
         let before = rpc.chain().next;
         let halt = follow_peer(rpc, peer, peers, seed, failover.timeout()).await;
-        failover.note(rpc.chain().next > before);
+        failover.note(rpc.chain().next.saturating_sub(before));
         METRICS.peers.store(0, Relaxed);
         if let Some(road) = skips.note(i, &halt) {
             if METRICS.unserved_road.swap(road, Relaxed) != road {
@@ -1263,10 +1263,20 @@ pub fn spawn_road_buffer_streams(
         let mut next = start_road;
         let mut next_qc = start_road;
         let sources: Vec<_> = std::iter::once(mux).chain(others).collect();
-        let stall = if sources.len() > 1 { MIN_STALL } else { STALL };
-        for (i, mux) in sources.iter().enumerate() {
+        let mut failover = Failover::new(sources.len());
+        let mut stalls_at_max = 0usize;
+        for (i, mux) in sources.iter().enumerate().cycle() {
+            let stall = failover.timeout();
+            let before = next;
             let follower = Follower::new(mux.clone(), epochs.clone(), next, participation);
             let Ok(Ok(follower)) = tokio::time::timeout(DIAL_TIMEOUT, follower).await else {
+                failover.note(0);
+                if stall == STALL {
+                    stalls_at_max += 1;
+                    if stalls_at_max >= sources.len() {
+                        break;
+                    }
+                }
                 continue;
             };
             let blocks = sources[i + 1..].iter().chain(&sources[..i]);
@@ -1301,6 +1311,16 @@ pub fn spawn_road_buffer_streams(
                 let failed = road.is_err();
                 if road_tx.send(road).await.is_err() || failed {
                     return;
+                }
+            }
+            let advanced = next.saturating_sub(before);
+            failover.note(advanced);
+            if advanced > 0 {
+                stalls_at_max = 0;
+            } else if stall == STALL {
+                stalls_at_max += 1;
+                if stalls_at_max >= sources.len() {
+                    break;
                 }
             }
         }

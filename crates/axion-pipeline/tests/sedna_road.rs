@@ -1680,15 +1680,16 @@ mod pq_sedna {
         };
         let window = setting("SEDNA_LOOKAHEAD_WINDOW", n);
         assert!(window > 0 && (window == n || (lookahead.is_some() && n.is_multiple_of(window))));
-        let recovery = (lookahead.is_some() && std::env::var_os("AXION_RECOVER_THREADS").is_some())
-            .then(|| {
-                // Match the validator's priority on both worker pools.
-                rayon::ThreadPoolBuilder::new()
-                    .start_handler(|_| axion_pipeline::priority::bulk())
-                    .build_global()
-                    .unwrap();
-                axion_pipeline::pools::recoverer(true).unwrap()
-            });
+        let recovery = ((lookahead.is_some() || (pipelined && plain))
+            && std::env::var_os("AXION_RECOVER_THREADS").is_some())
+        .then(|| {
+            // Match the validator's priority on both worker pools.
+            rayon::ThreadPoolBuilder::new()
+                .start_handler(|_| axion_pipeline::priority::bulk())
+                .build_global()
+                .unwrap();
+            axion_pipeline::pools::recoverer(true).unwrap()
+        });
         let workers = recovery.as_ref().map_or(0, |p| p.current_num_threads());
         println!("lookahead={lookahead:?} window={window} recovery_workers={workers}");
         println!(
@@ -1848,6 +1849,13 @@ mod pq_sedna {
             let block = road(height, by_lane.into_values().flatten().collect());
             cuts.push((block, lanes, hashes));
         }
+        // Confirm that separate processes timed the same signed transactions
+        // at every height, irrespective of how Sedna grouped or ordered them.
+        let mut inputs = alloy_primitives::Keccak256::new();
+        for (_, _, hashes) in &cuts {
+            inputs.update(hashes.as_flattened());
+        }
+        println!("input_hash={}", inputs.finalize());
         let mut elapsed = Vec::new();
         let mut admissions = admissions.into_iter();
         let cuts = cuts.into_iter().map(|(block, lanes, expected)| {
@@ -1938,9 +1946,14 @@ mod pq_sedna {
                         for (block, mut lanes, expected) in cuts {
                             let height = block.height;
                             let started = Instant::now();
-                            let decoded =
+                            let decoded = if plain {
+                                on_recovery(recovery.as_deref(), || {
+                                    axion_giga::block::decode_with(net, block, &|_| None)
+                                })
+                            } else {
                                 decode_sedna(net, block, &mut lanes, &mut acc, &parent, &|_| None)
-                                    .unwrap();
+                                    .unwrap()
+                            };
                             let decode = started.elapsed();
                             assert_eq!(acc.pending_count(), 0);
                             send.send((height, decoded, expected, decode)).unwrap();

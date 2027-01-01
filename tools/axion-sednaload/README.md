@@ -125,9 +125,21 @@ for ahead in 0 1; do
 done
 ```
 
-With explicit lookahead, setting `AXION_RECOVER_THREADS` uses a separate validator recovery pool and sets both pools to bulk priority. The example runs nine execution workers and eight recovery workers on the same host. Leave that setting unset to compare on a shared pool.
+With explicit lookahead, setting `AXION_RECOVER_THREADS` uses a separate validator recovery pool and sets both pools to bulk priority. The pipelined plain control also uses that pool when configured, with no shard preparation or retry wait. Leave the thread setting unset to compare on a shared pool.
 
 The five-cut windows above repeat the sequence 0, 1, 1, 0 in the first process and 1, 0, 0, 1 in the second. Each mode sees every cut height across the two processes. The per-mode summaries include the first interval of every window. Pool transaction counts and elapsed seconds across processes before dividing. Omit `SEDNA_LOOKAHEAD_WINDOW` to run a single mode throughout each process.
+
+For an unbatched plain versus Sedna comparison, run both with the same worker counts and check that `input_hash` matches. Before timing, the benchmark sorts the signed transaction hashes within each cut and computes a digest over the cuts in height order. The plain control ignores `SEDNA_LOOKAHEAD` and `SEDNA_ADMISSION_LEAD`. Leave `SEDNA_LOOKAHEAD_WINDOW` unset for this comparison.
+
+```sh
+for plain in 1 0 0 1; do
+  RAYON_NUM_THREADS=9 AXION_RECOVER_THREADS=8 SEDNA_PLAIN=$plain \
+    SEDNA_GROUP=1 SEDNA_GROUPS=4512 SEDNA_EXPIRIES=32 SEDNA_EXEC_CUTS=40 \
+    SEDNA_PIPELINED=1 SEDNA_LOOKAHEAD=1 SEDNA_ADMISSION_LEAD=2 \
+    cargo test --release --locked -p axion-pipeline --features pq,sedna \
+    --test sedna_road forty_lane_execution -- --ignored --nocapture
+done
+```
 
 With round proofs the rotating assignment places 94,752 bundles in 80 blocks across 40 lanes. The bundles total 75,043,584 bytes (71.6 MiB). For a live run use a PQ Sedna chain with at least two blocks per lane range, `epoch.max_gas` of at least 1,684,501,056 and `block_gas_limit` of at least 721,920,000. These are lower bounds for this traffic alone. Delivering every bundle at this rate requires about 500 MB/s per validator before framing, consensus traffic or retransmissions. Actual lane imbalance or missed cuts can increase the requirement.
 

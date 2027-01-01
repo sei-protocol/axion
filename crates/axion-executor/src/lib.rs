@@ -319,6 +319,31 @@ pub fn decode_block_with(
                 .into_iter()
                 .map(|r| r.expect("every occurrence decoded")),
         );
+    } else if path == Path::Follow && (64..=1024).contains(&txs.len()) {
+        // A cache hit needs no recovery. Keep a run of hits on the
+        // current worker, then share the tail after the first miss.
+        // Bound both the serial work and the cost of one initial miss
+        // relative to the road. Cache lookups consume their entries.
+        let mut results = Vec::with_capacity(txs.len());
+        for (i, raw) in txs.iter().enumerate() {
+            if !small_classical(raw) {
+                break;
+            }
+            let hit = std::cell::Cell::new(false);
+            results.push(decode_tx(i, raw, chain, path, &|hash| {
+                let sender = known(hash);
+                hit.set(sender.is_some());
+                sender
+            }));
+            if !hit.get() {
+                break;
+            }
+        }
+        let start = results.len();
+        if start < txs.len() {
+            results.par_extend(txs.par_iter().enumerate().skip(start).map(decode_one));
+        }
+        results
     } else {
         txs.par_iter().enumerate().map(decode_one).collect()
     };
@@ -341,12 +366,15 @@ fn compact_decoded(decoded: impl Iterator<Item = Result<DecodedTx, Dropped>>) ->
     DecodedTxs { txs, dropped }
 }
 
+fn small_classical(raw: &[u8]) -> bool {
+    raw.len() <= 4096 && matches!(raw.first(), Some(1 | 2 | 4 | 0xc0..))
+}
+
 /// Index only small classical envelopes. The last two bytes usually
 /// spread signed inputs across slots, but never establish identity:
 /// compare the entire slice before sharing any work. A short probe
 /// limit and an ordered overflow map also bound work on equal suffixes.
 fn repeated_envelopes(txs: &[Vec<u8>]) -> Vec<usize> {
-    const LIMIT: usize = 4096;
     let mut copies = Vec::new();
     if txs.len() < 2 {
         return copies;
@@ -354,7 +382,7 @@ fn repeated_envelopes(txs: &[Vec<u8>]) -> Vec<usize> {
     let mut slots = Vec::new();
     let mut overflow = std::collections::BTreeMap::<&[u8], usize>::new();
     for (i, raw) in txs.iter().enumerate() {
-        if raw.len() > LIMIT || !matches!(raw.first(), Some(1 | 2 | 4 | 0xc0..)) {
+        if !small_classical(raw) {
             continue;
         }
         if slots.is_empty() {

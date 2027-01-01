@@ -591,6 +591,46 @@ fn matching_suffixes_require_full_equality_even_after_overflow() {
 }
 
 #[test]
+fn forwarded_prefix_and_parallel_tail_consume_each_sender_once() {
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    let mut raw = (0..96).map(|i| transfer_at(i).0).collect::<Vec<_>>();
+    for malformed in [false, true] {
+        if malformed {
+            // A malformed classical item ends the cached prefix. A large
+            // input in the tail must retain its original drop position.
+            raw.insert(17, vec![2, 0xff]);
+            raw.insert(72, vec![1; 4097]);
+        }
+        let expected = decode_block(&raw, &CHAIN);
+        for miss in [None, Some(0), Some(7), Some(95)] {
+            let remaining = Mutex::new(
+                expected
+                    .txs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tx)| (tx.hash, (miss != Some(i)).then_some(tx.sender)))
+                    .collect::<BTreeMap<_, _>>(),
+            );
+            let actual = decode_block_with(&raw, &CHAIN, Path::Follow, &|hash| {
+                remaining
+                    .lock()
+                    .unwrap()
+                    .remove(hash)
+                    .expect("exactly one lookup")
+            });
+            assert!(remaining.into_inner().unwrap().is_empty());
+            assert_eq!(actual.dropped, expected.dropped);
+            assert_eq!(actual.positions(), expected.positions());
+            assert_eq!(actual.txs.len(), expected.txs.len());
+            for (a, b) in actual.txs.iter().zip(&expected.txs) {
+                assert_eq!((a.hash, a.sender, &a.tx), (b.hash, b.sender, &b.tx));
+            }
+        }
+    }
+}
+
+#[test]
 fn repeated_envelopes_share_one_lookup_but_keep_their_positions() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let (a, sender) = transfer_at(0);

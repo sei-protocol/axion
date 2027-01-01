@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::{error::Error, fmt, io};
 
-use alloy_primitives::{address, hex, Address, Bytes, TxKind, B256, U256};
+use alloy_primitives::{address, hex, Address, TxKind, B256, U256};
 use axion_evm_tx::DecodedTx;
 use revm::{
     bytecode::opcode::SLOTNUM,
@@ -504,6 +504,8 @@ pub fn effective_gas_price(tx: &DecodedTx, base_fee: U256) -> U256 {
 }
 
 fn unsigned_env(tx: &DecodedTx) -> TxEnv {
+    use alloy_consensus::Transaction;
+
     let mut env = TxEnv {
         tx_type: tx.evm_type(),
         caller: Address::from(tx.sender),
@@ -515,7 +517,8 @@ fn unsigned_env(tx: &DecodedTx) -> TxEnv {
             .map(TxKind::Call)
             .unwrap_or(TxKind::Create),
         value: tx.value(),
-        data: Bytes::copy_from_slice(tx.input()),
+        // Both the transaction and revm keep immutable calldata.
+        data: tx.tx.input().clone(),
         nonce: tx.nonce(),
         chain_id: tx.chain_id(),
         access_list: tx.access_list().cloned().unwrap_or_default(),
@@ -1042,6 +1045,7 @@ impl DatabaseRef for StateDb<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::Bytes;
 
     #[test]
     fn a_refusal_gives_its_reason_and_error() {

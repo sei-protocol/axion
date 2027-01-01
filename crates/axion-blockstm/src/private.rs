@@ -121,7 +121,7 @@ impl Lane {
         &mut self,
         block: &Block<'_>,
         target: Address,
-        queue: Vec<(usize, &mut Option<Outcome>)>,
+        queue: Vec<(usize, &mut Outcome)>,
         lean: bool,
         empty_prefix: bool,
     ) -> Result<bool, EngineError> {
@@ -200,7 +200,7 @@ impl Lane {
                 // execute clears this buffer before its next use.
                 db.reads = run.reads;
             }
-            *outcome = Some(run.outcome);
+            *outcome = run.outcome;
         }
         self.cells = std::mem::take(&mut evm.ctx.journaled_state.db_mut().slots.cells);
         for b in &self.boundaries {
@@ -247,30 +247,36 @@ struct Certified {
     lanes: Vec<Lane>,
     storage: BTreeMap<U256, U256>,
     fee: U256,
-    results: Vec<Option<Outcome>>,
+}
+
+// A private trial only accepts executed calls. Every position must be
+// overwritten before it can pass the ordered gas check below.
+fn append_slots(outcomes: &mut Vec<Outcome>, n: usize) -> &mut [Outcome] {
+    let start = outcomes.len();
+    outcomes.resize_with(start + n, || Outcome::Rejected(Refusal::GasLimitReached));
+    &mut outcomes[start..]
 }
 
 /// Every sender in the suffix is distinct. Each worker forwards writes only
 /// within its queue. Delay publication until all cross-queue reads are checked.
 fn certify(
     block: &Block<'_>,
-    start: usize,
+    results: &mut [Outcome],
     homes: &[usize],
     mut lanes: Vec<Lane>,
     mut gas: u64,
     discarded: &mut usize,
     lean: bool,
 ) -> Result<Option<Certified>, EngineError> {
-    let n = block.txs.len() - start;
+    let start = block.txs.len() - results.len();
     let Some(target) = block.txs[0].to().map(Address::from) else {
         return Ok(None);
     };
     if target == block.env.coinbase || target == axion_evm_tx::PQ_REGISTRY {
         return Ok(None);
     }
-    let mut results: Vec<_> = (0..n).map(|_| None).collect();
     let mut queues: Vec<Vec<_>> = (0..lanes.len()).map(|_| Vec::new()).collect();
-    assert_eq!(homes.len(), n);
+    assert_eq!(homes.len(), results.len());
     for (j, out) in results.iter_mut().enumerate() {
         queues[homes[j]].push((start + j, out));
     }
@@ -283,8 +289,8 @@ fn certify(
     if !ok? {
         return Ok(None);
     }
-    for (tx, outcome) in block.txs[start..].iter().zip(&results) {
-        let Some(Outcome::Executed(result)) = outcome else {
+    for (tx, outcome) in block.txs[start..].iter().zip(results) {
+        let Outcome::Executed(result) = outcome else {
             return Ok(None);
         };
         if tx.gas_limit() > gas {
@@ -306,7 +312,6 @@ fn certify(
         lanes,
         storage,
         fee,
-        results,
     }))
 }
 
@@ -322,16 +327,17 @@ pub(super) fn attempt(
     lean: bool,
 ) -> Result<Option<BTreeMap<Address, AccountChange>>, Stop> {
     let start = outcomes.len();
-    // As before, a failed research trial retries through the publisher.
+    // A failed research trial retries through the publisher, which
+    // must keep its own prefix unchanged throughout the attempt.
+    let mut results = Vec::new();
     let Ok(Some(Certified {
         target,
         lanes,
         storage: mut updates,
         fee,
-        results,
     })) = certify(
         block,
-        start,
+        append_slots(&mut results, block.txs.len() - start),
         homes,
         Lane::empty(workers),
         gas,
@@ -373,7 +379,7 @@ pub(super) fn attempt(
             .storage
             .append(&mut updates);
     }
-    outcomes.extend(results.into_iter().flatten());
+    outcomes.extend(results);
     *discarded = 0;
     Ok(Some(changes))
 }
@@ -453,7 +459,11 @@ impl BlockStm {
         };
         let block = Block::private(env, suffix, &overlay, natives)?;
         let mut discarded = 0;
-        let result = certify(&block, 0, &homes, lanes, gas, &mut discarded, true);
+        // The sequential prefix reserved room for the entire road.
+        // Each queue owns disjoint positions. Failure drops the whole
+        // tentative prefix, including any partially filled suffix.
+        let results = append_slots(&mut prefix.outcomes, suffix.len());
+        let result = certify(&block, results, &homes, lanes, gas, &mut discarded, true);
         drop(block);
         // A bad opening or two recipients sharing one slot can lead the
         // VM down a path the serial execution never visits. Confirm any
@@ -467,7 +477,6 @@ impl BlockStm {
             lanes,
             mut storage,
             fee,
-            results,
         }) = result
         else {
             METRICS
@@ -516,7 +525,6 @@ impl BlockStm {
                 .checked_add(fee)
                 .ok_or(EngineError::BalanceOverflow)?;
         }
-        prefix.outcomes.extend(results.into_iter().flatten());
         Ok(Some(prefix))
     }
 }

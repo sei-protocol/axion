@@ -16,6 +16,9 @@ from pathlib import Path
 from overlap import TIMERS, read_log
 
 
+TIME_FIELDS = {*TIMERS, "cpu", "engine", "plan_minus_engine", "engine_decode"}
+
+
 def pool_size(arg):
     key, _, value = arg.partition("=")
     pools = ("AXION_SEAL_THREADS", "AXION_RECOVER_THREADS", "RAYON_NUM_THREADS")
@@ -99,9 +102,8 @@ def write_samples(out, names, profiles, base, candidate):
     """Keep the original pairing and launch order for per-fixture analysis."""
     writer = csv.writer(out, lineterminator="\n")
     fields = list(next(iter(base[profiles[0]].values())))
-    timers = {*TIMERS, "cpu", "engine", "plan_minus_engine"}
     writer.writerow(["fixture", "mode", "pass", "profile", "first"] + [
-        f"{label}_{key}" + ("_ns" if key in timers else "")
+        f"{label}_{key}" + ("_ns" if key in TIME_FIELDS else "")
         for key in fields for label in ("base", "candidate")
     ])
     for profile in profiles:
@@ -158,6 +160,11 @@ def compare(base, candidate, directory, env, overrides, *, samples=False):
         raise ValueError("set AXION_FOLLOW_BENCH to fixture paths with distinct final names")
     if not all(profiles) or len(set(profiles)) != len(profiles):
         raise ValueError("use distinct profiles")
+    time_engine = env.get("AXION_FOLLOW_ENGINE_TIME") == "1"
+    time_cpu = env.get("AXION_FOLLOW_CPU_TIME") == "1"
+    time_overlap = env.get("AXION_FOLLOW_OVERLAP_TIME") == "1"
+    if time_overlap and not time_engine:
+        raise ValueError("AXION_FOLLOW_OVERLAP_TIME=1 requires AXION_FOLLOW_ENGINE_TIME=1")
     env = dict(env, PROFILES=",".join(profiles), PASSES=str(passes), AXION_FOLLOW_STEP="1")
     directory.mkdir(parents=True)
 
@@ -169,10 +176,9 @@ def compare(base, candidate, directory, env, overrides, *, samples=False):
     run_workers(arms, directory, order)
     expected = {(name, env.get("ENGINE", "51"), rep) for name in names for rep in range(passes)}
     sizes = {}
-    time_engine = env.get("AXION_FOLLOW_ENGINE_TIME") == "1"
-    time_cpu = env.get("AXION_FOLLOW_CPU_TIME") == "1"
     paths = [directory / name for name in ("base.log", "candidate.log")]
-    groups = [read_log(path, time_engine=time_engine, time_cpu=time_cpu) for path in paths]
+    groups = [read_log(path, time_engine=time_engine, time_cpu=time_cpu, time_overlap=time_overlap)
+              for path in paths]
     a, b = [totals_by_pass(path, data, profiles, expected, road, sizes)
             for path, data in zip(paths, groups)]
     if env.get("AXION_FOLLOW_ORACLE") == "1":
@@ -192,7 +198,7 @@ def report(runs, out):
         for key in rows[0][0]:
             pairs = [(a[key], b[key]) for a, b in rows]
             old, new = map(sum, zip(*pairs))
-            if key not in TIMERS and key not in ("engine", "plan_minus_engine", "cpu"):
+            if key not in TIME_FIELDS:
                 writer.writerow([profile, key, old, new, "", "", len(rows), "", ""])
                 continue
             # A zero baseline is common for input stalls. Keep the times and omit undefined ratios.

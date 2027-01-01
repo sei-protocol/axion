@@ -25,8 +25,10 @@ class PairedTests(unittest.TestCase):
                 # Each setting occupies either the outer or the inner pair.
                 self.assertEqual(row[0] % 2, row[3] % 2)
 
-    def run_controls(self, count=20000, **options):
+    def run_controls(self, count=20000, time_overlap=False, **options):
         env = dict(AXION_FOLLOW_BENCH="loads/zipf")
+        if time_overlap:
+            env["AXION_FOLLOW_OVERLAP_TIME"] = "1"
         launches = {}
 
         def replay(arms, directory, order):
@@ -39,6 +41,8 @@ class PairedTests(unittest.TestCase):
                     for rep in range(4):
                         key = f"zipf,1,{rep},{profile}"
                         log.write(f"cpu_time,{key},200\nengine_time,{key},40,40\n")
+                        if config.get("AXION_FOLLOW_OVERLAP_TIME") == "1":
+                            log.write(f"engine_decode_ns,{key},2\n")
                         log.write(f"overlap,{key},40,{hits},{count-hits},39,0,100,1,0,3,4,50,6,7,8,9\n")
                     log.write("test result: ok. 1 passed\n")
 
@@ -59,19 +63,28 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(list(before[0]), list(after[0]))
         self.assertEqual(after[0]["direction"], "reverse")
 
+    def test_pool_controls_report_optional_decode_overlap(self):
+        launches, rows = self.run_controls(reverse=False, time_overlap=True)
+        for row in rows:
+            for label in launches:
+                self.assertEqual(row[label + "_engine_decode_ns"], 2)
+                self.assertEqual(row[label + "_decode_ns"], 3)
+
     def test_pool_controls_validate_input_count_even_on_cache_misses(self):
         for pct in (0, 37, 100):
             with self.subTest(pct=pct), self.assertRaisesRegex(ValueError, "20,000"):
                 self.run_controls(reverse=False, cache_pct=pct, count=19999)
 
     def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False,
-                 oracle=False, time_cpu=False, samples=False):
+                 oracle=False, time_cpu=False, samples=False, time_overlap=False):
         env = dict(AXION_FOLLOW_BENCH="loads/orders,loads/zipf", ROAD="5",
                    AXION_SEAL_THREADS="8", PROFILES=profiles, PASSES=str(passes))
         if time_engine:
             env["AXION_FOLLOW_ENGINE_TIME"] = "1"
         if time_cpu:
             env["AXION_FOLLOW_CPU_TIME"] = "1"
+        if time_overlap:
+            env["AXION_FOLLOW_OVERLAP_TIME"] = "1"
         if oracle:
             env["AXION_FOLLOW_ORACLE"] = "1"
         launches, order, waiting = [], {}, set()
@@ -113,7 +126,7 @@ class PairedTests(unittest.TestCase):
                         if arm == "b" and fault == "missing":
                             continue
                         n = 9 if arm == "b" and fault == "changed" else 10
-                        hits = int(profile) * n // 100
+                        hits = 0 if profile == "inline" else int(profile) * n // 100
                         wall = {"a": [10, 20], "b": [9, 22]}[arm][rep]
                         if time_cpu or fault == "unexpected CPU":
                             nanos = (40 if arm == "a" else 30) * 10**9
@@ -136,8 +149,16 @@ class PairedTests(unittest.TestCase):
                             skip = (fault == "partial" and rep == 0) or (fault == "one arm" and arm == "b")
                             if not skip:
                                 yield timing
+                        if time_overlap or fault == "unexpected overlap":
+                            nanos = 0 if profile == "inline" else 10**9
+                            timing = f"engine_decode_ns,{key},{nanos}\n"
+                            if fault == "duplicate overlap":
+                                yield timing
+                            if not ((fault == "partial overlap" and rep == 0)
+                                    or (fault == "one overlap arm" and arm == "a")):
+                                yield timing
                         yield (f"overlap,{key},2,{hits},{n-hits},1,0,{wall * 10**9},"
-                               f"1,0,3,4,{5 * 10**9},6,7,8,9\n")
+                               f"1,0,{3 * 10**9},4,{5 * 10**9},6,7,8,9\n")
             waiting.add(arm)  # Exited workers are idle too.
             if fault != "incomplete":
                 yield "test result: ok. 1 passed\n"
@@ -173,6 +194,8 @@ class PairedTests(unittest.TestCase):
                     self.assertEqual(pair["candidate_wall_ns"], str((9, 22)[key[2]] * 10**9))
                     self.assertEqual(pair.get("base_cpu_ns"), str(40 * 10**9) if time_cpu else None)
                     self.assertEqual(pair.get("candidate_engine_ns"), str(2 * 10**9) if time_engine else None)
+                    expected = "0" if pair["profile"] == "inline" else str(10**9)
+                    self.assertEqual(pair.get("base_engine_decode_ns"), expected if time_overlap else None)
         self.assertEqual(launches, [("a", "8"), ("b", "4")])
         for name in ("orders", "zipf"):
             for profile in profiles.split(","):
@@ -236,6 +259,39 @@ class PairedTests(unittest.TestCase):
         for fault in ("no timing", "partial", "one arm", "duplicate", "wrong calls", "over plan"):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 self.run_logs(fault=fault, time_engine=True)
+
+    def test_paired_engine_decode_overlap(self):
+        rows = self.run_logs("0,inline", time_engine=True, time_cpu=True, time_overlap=True, samples=True)
+        self.assertEqual(rows["0", "engine_decode_s"]["candidate"], "4.000000")
+        self.assertEqual(rows["inline", "engine_decode_s"]["base"], "0.000000")
+        with self.assertRaisesRegex(ValueError, "requires AXION_FOLLOW_ENGINE_TIME"):
+            self.run_logs(time_overlap=True)
+        for fault in ("duplicate overlap", "partial overlap", "one overlap arm", "unexpected overlap"):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "overlap"):
+                self.run_logs(time_engine=True, time_overlap=fault != "unexpected overlap", fault=fault)
+
+    def test_standalone_overlap_checks_both_intervals_and_profile(self):
+        with TemporaryDirectory() as work:
+            old, new = (Path(work) / name for name in ("old.log", "new.log"))
+            key = "a,1,0,0"
+            sample = (f"overlap,{key},2,0,10,1,0,5000000000,1,0,2000000000,4,3000000000,6,7,8,9\n"
+                      "test result: ok. 1 passed\n")
+            engine = f"engine_time,{key},2,1000000000\n"
+            timing = f"test ... engine_decode_ns,{key},1000000000\n"
+            old.write_text(engine + sample)
+            new.write_text(timing + engine + sample)
+            with redirect_stdout(io.StringIO()) as output:
+                overlap.report(overlap.combine([new]))
+            self.assertEqual(next(csv.DictReader(output.getvalue().splitlines()))["engine_decode_s"], "1.0000")
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                overlap.report(overlap.combine([old, new]))
+            for invalid in (timing + sample, timing + engine + sample.replace("2000000000", "1"),
+                            timing + engine.replace("1000000000", "1") + sample,
+                            timing.replace("1000000000", "-1") + engine + sample,
+                            (timing + engine + sample).replace(key, "a,1,0,inline")):
+                new.write_text(invalid)
+                with self.assertRaisesRegex(ValueError, "overlap"):
+                    overlap.read_log(new)
 
     def test_warm_only(self):
         self.assertEqual(self.run_logs("100")["100", "misses"]["base"], "0")

@@ -7,14 +7,15 @@ from statistics import median
 
 
 TIMERS = "wall first empty decode full plan seal apply wait_seal wait_plan".split()
-RECORD = re.compile(r"(?:^|\s)(cpu_time|engine_time|overlap),")
+RECORD = re.compile(r"(?:^|\s)(cpu_time|engine_time|engine_decode_ns|overlap),")
 
 
-def read_log(path, *, time_engine=None, time_cpu=None):
+def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None):
     """Auto-detect optional timers, or require a setting on every replay."""
     groups = defaultdict(dict)
     engines = {}
     cpu = {}
+    intersections = {}
     fields = "roads hits misses ready stalls".split() + TIMERS
     with open(path) as stream:
         text = stream.read()
@@ -25,6 +26,13 @@ def read_log(path, *, time_engine=None, time_cpu=None):
         if not match:
             continue
         marker, payload = match[1], line[match.end():]
+        if marker == "engine_decode_ns":
+            name, mode, rep, profile, nanos = payload.split(",")
+            sample = profile, (name, mode, int(rep))
+            if sample in intersections:
+                raise ValueError(f"duplicate engine/decode overlap {line}")
+            intersections[sample] = int(nanos)
+            continue
         if marker == "cpu_time":
             name, mode, rep, profile, nanos = payload.split(",")
             sample = profile, (name, mode, int(rep))
@@ -71,6 +79,16 @@ def read_log(path, *, time_engine=None, time_cpu=None):
             if calls <= 0 or calls != row["roads"] or not 0 < nanos <= row["plan"] <= row["wall"]:
                 raise ValueError(f"invalid engine calls or timing for {key} profile {profile}")
             row.update(engine_calls=calls, engine=nanos, plan_minus_engine=row["plan"] - nanos)
+    if time_overlap is not None and bool(intersections) != time_overlap:
+        raise ValueError(f"overlap timing does not match AXION_FOLLOW_OVERLAP_TIME in {path}")
+    if intersections:
+        if not engines or intersections.keys() != samples:
+            raise ValueError(f"unmatched engine/decode overlap in {path}")
+        for (profile, key), nanos in intersections.items():
+            row = groups[profile][key]
+            if not 0 <= nanos <= min(row["engine"], row["decode"]) or (profile == "inline" and nanos):
+                raise ValueError(f"invalid engine/decode overlap for {key} profile {profile}")
+            row["engine_decode"] = nanos
     return groups
 
 
@@ -85,10 +103,13 @@ def combine(paths):
 
 
 def report(groups):
-    cpu_settings = {"cpu" in row for data in groups.values() for row in data.values()}
-    if len(cpu_settings) > 1:
-        raise ValueError("cannot combine replays with and without CPU timing")
-    timers = TIMERS + (["cpu"] if True in cpu_settings else [])
+    timers = TIMERS.copy()
+    for timer, label in (("cpu", "CPU"), ("engine_decode", "engine/decode overlap")):
+        settings = {timer in row for data in groups.values() for row in data.values()}
+        if len(settings) > 1:
+            raise ValueError(f"cannot combine replays with and without {label} timing")
+        if True in settings:
+            timers.append(timer)
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow("profile roads hits recovered ready eligible stalls".split()
                  + [f"{timer}_s" for timer in timers]

@@ -887,6 +887,207 @@ are included above. On the sixteen-recipient fixture the median gain
 was 8.1% but pooled throughput fell 2.5%. These are local follower
 replays with the same nine-CPU setup as the single-balance comparison.
 
+## Shorter openings on mixed ERC-20 calls
+
+The comparison from `7fb6124` to `7dcbe74` keeps nine execution
+workers on both sides. The earlier executor could run dozens of
+calls in sequence to discover balances before starting parallel work. On one
+500-call road with eight skewed recipients, the last recipient
+appeared at call 90. One long queue accounted for most transfers.
+
+### Choosing how much to execute in order
+
+Count repeated first arguments after canonical ordering. A short
+group fits within one worker's share of the road, rounded up. The
+existing admission checks still apply, including the 16-group limit.
+
+* When a short group would extend discovery by at least 12 calls
+  after the last long group first appears, the executor discovers
+  only the long groups. It keeps at least two opening calls. Each
+  short group gets an independent queue for its remaining calls.
+  Other calls stay in their original ranges. The 12-call threshold
+  is a scheduling choice.
+* When all repeated groups are long, cover every call and fit one
+  per worker, the executor estimates whether discovery pays. Let
+  `p` be the opening length needed for prediction, `n` the call
+  count, `w` the worker count and `m` the largest group size. The
+  executor keeps the queues intact if `2 + m <= p + ceil((n - p) / w)`.
+  The left side bounds the longest queue plus two initial calls.
+  The right side assumes perfect load balancing after discovery.
+  The estimate assumes equal call cost. It can choose poorly.
+
+### Why independent queues cannot observe a stale balance
+
+Each ordered range starts with predicted balances and must finish at
+the checked closing values. Keeping positions fixed preserves the
+order of accesses between ranges. An empty range must leave every
+balance unchanged. For the cross-queue check, the executor represents
+the entire sequence of verified ranges by one write per predicted
+balance, using its final closing value. Any independent queue touching
+that slot therefore invalidates the trial, even if it only reads the
+balance to produce a log. The ordinary ownership check covers every
+other slot. A failed mixed trial restarts in order.
+
+The VM also shares immutable calldata with the decoded transaction.
+On the default private path, workers place each outcome in its final
+position in the opening's preallocated buffer. The gas check requires
+an executed outcome in every position and a failed trial drops the
+entire buffer. The research publisher still keeps its suffix separate
+because it can retry from the same opening.
+
+### Measured work and execution time
+
+The [paired road data](../axion-pipeline/bench/erc20-queue-opening.csv)
+cover 240 distinct roads of 500 signed calls each. We alternated
+binaries after each road, ran three passes, then reversed both fixture
+and binary order for another three passes. Both builds used mimalloc
+and default Block-STM on a shared nine-CPU Linux host.
+
+Opening counts are totals for a single pass. All 120,000 calls ran
+in the VM. Of those, 119,377 ran in certified queues, up from 116,943.
+Neither build retried a call, discarded an opening or fell back on
+these roads.
+
+The road table uses throughput ratios, computed as earlier elapsed
+time divided by new elapsed time, minus one. The paired median uses
+all 1,440 comparisons. Pooled throughput uses the ratio of summed times.
+To balance launch order for each road, take the median ratio when each
+build runs first, then the geometric mean of those two medians. The
+balanced columns give the median of those ratios across distinct
+roads and count wins at that level. Road time includes decoding,
+planning, sealing and applying state in sequence.
+
+| Workload | Old serial calls | New serial calls | Engine median | Engine pooled | Engine balanced | Wins | Road median | Road pooled | Road balanced | Wins |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| All | 3057 | 623 | +3.44% | +0.82% | +1.98% | 129/240 | +0.94% | −2.58% | +0.40% | 126/240 |
+| blend-erc20 | 107 | 107 | −1.32% | −28.07% | −3.37% | 13/40 | +0.41% | −8.26% | −1.99% | 17/40 |
+| multi-held | 135 | 135 | −1.01% | −11.01% | −0.35% | 20/40 | −0.06% | −0.82% | +0.65% | 21/40 |
+| multi-2 | 105 | 105 | +1.05% | +24.75% | +1.16% | 21/40 | +0.18% | +6.98% | +0.48% | 23/40 |
+| multi-8 | 925 | 100 | +9.74% | +8.30% | +15.29% | 29/40 | −0.15% | −5.28% | −0.28% | 19/40 |
+| multi-16 | 80 | 80 | +1.33% | +6.58% | +1.93% | 21/40 | +2.77% | −0.89% | +1.55% | 24/40 |
+| skew-8 | 1705 | 96 | +11.99% | +13.81% | +7.06% | 25/40 | +2.65% | −3.44% | +2.69% | 22/40 |
+| Eight recipients | 2630 | 196 | +11.06% | +11.37% | +10.89% | 54/80 | +1.21% | −4.36% | +0.24% | 41/80 |
+| Other four | 427 | 427 | −0.18% | −5.39% | −0.87% | 75/160 | +0.51% | −1.53% | +0.40% | 85/160 |
+
+The schedule shortened the opening on 37 of 40 balanced eight-recipient
+roads and 39 of 40 skewed ones. For those two fixtures together, the
+paired median engine gain was 9.65% forward and 13.70% in reverse.
+The median saving per 500 calls was about 212 microseconds on each
+fixture. One pass over all six fixtures moved 2,434 of 3,057
+opening calls into certified parallel queues, a 79.62% reduction in
+serial work by count.
+
+The other four workloads kept their opening lengths. Their engine
+throughput fell 0.87% after balancing run order. This comparison measures all changes
+together and provides little evidence of a general VM speedup from
+sharing buffers alone. Across all six workloads, the paired median
+engine result was −6.81% with the old binary first and +13.39% with
+the new one first. Whole-road pooled throughput declined 2.58%.
+
+### Full-cache follower replay
+
+The [follower repeat](../axion-pipeline/bench/erc20-queue-opening-follower.csv)
+uses two copies of each build. Each process takes each position once
+over four passes, then the fixture and process order reverse. A
+comparison covers a fresh 20,000-transaction replay per copy, with
+nine execution, eight recovery and eight sealing workers. For each
+build, sum the times of both copies before taking ratios. All
+observations are included. The table gives paired medians except for
+pooled throughput and wins. CPU saved is one minus candidate CPU time
+divided by baseline CPU time. Execution workers also run planning tasks.
+Timings exclude forwarding, networking, consensus and durable storage.
+
+| Workload | Engine throughput | Execution CPU saved | Process CPU saved | Follower throughput | Follower pooled | Follower wins |
+|---|---:|---:|---:|---:|---:|---:|
+| All ERC-20 | +2.68% | +0.16% | −0.54% | +1.28% | +6.23% | 25/48 |
+| blend-erc20 | +2.27% | +0.07% | −0.30% | −1.41% | −2.11% | 4/8 |
+| multi-held | −15.67% | −0.47% | −2.65% | −9.57% | −16.63% | 2/8 |
+| multi-2 | +1.55% | +4.68% | +3.68% | +7.36% | +10.68% | 5/8 |
+| multi-8 | +22.90% | +5.31% | +5.68% | +13.17% | +30.05% | 5/8 |
+| multi-16 | +14.04% | +2.81% | +0.32% | +12.15% | +26.53% | 5/8 |
+| skew-8 | +3.01% | −11.06% | −6.73% | −1.58% | −2.80% | 4/8 |
+| Eight recipients | +6.89% | −3.32% | −0.58% | +1.99% | +14.36% | 9/16 |
+| Other four | −0.36% | +1.25% | −0.54% | +1.06% | +2.47% | 16/32 |
+
+Across the six fixtures the new follower won 25 of 48 comparisons.
+Its median throughput change was −0.98% forward and +5.83% in reverse.
+The median absolute wall-time difference between two copies of the
+same binary, divided by their mean, was 13.48% for the baseline and
+23.49% for the candidate. The +1.28% overall median lies well within
+this variation.
+
+On `multi-8` the shorter opening helped in both the isolated engine
+and the concurrent follower comparison. On `skew-8` the engine's
+isolated gain came with 11.06% more execution-worker CPU time in the
+follower and a median throughput loss of 1.58%. The held-out blend
+also lost 9.57% with unchanged opening lengths. These results support
+a reduction in serial work and faster isolated execution on the two
+eight-recipient schedules. They leave the overall follower throughput
+effect unresolved. All 192 follower replays matched the sequential
+reference for every road, including the same gas and five hashes
+across the eight processes.
+
+### Reproducing the shorter openings comparison
+
+Build the two commits with Rust 1.101.0 on Linux. Keep a copy of
+the frontier executable and pipeline test binary for each build.
+Use `OLD` and `NEW` for frontier and `BASE` and `TEST` for the
+corresponding pipeline binaries. Use the same signed fixtures as in
+[replaying mixed recipients](#replaying-mixed-recipients).
+
+```sh
+cargo build --release --locked -p axion-giga --features pq,exact-repair --example frontier
+cargo test --release --locked --lib -p axion-pipeline --features pq,exact-repair --no-run
+
+lab=crates/axion-giga/examples/frontier
+bench=crates/axion-pipeline/bench
+out=$(mktemp -d)
+export RAYON_NUM_THREADS=9 FOLLOW_PLAN=1
+unset RECOVERY_ONLY CHECK_OUTPUT
+cases="blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8"
+forward=
+reverse=
+for name in $cases; do
+    forward="${forward:+$forward,}$LOADS/$name"
+    reverse="$LOADS/$name${reverse:+,$reverse}"
+done
+python3 -B "$lab/stages.py" "$OLD" "$NEW" "$forward" 20000 500 9 3 1 > "$out/fwd.csv"
+python3 -B "$lab/stages.py" "$NEW" "$OLD" "$reverse" 20000 500 9 3 1 > "$out/rev.csv"
+
+unset FOLLOW_PLAN
+export AXION_FOLLOW_OVERLAP_TIME=1 AXION_FOLLOW_POOL_TIME=1
+AXION_FOLLOW_BENCH="$forward" python3 -B "$bench/pool_controls.py" "$BASE" "$out/copies" --candidate-binary "$TEST" --cache-pct 100
+```
+
+The road CSV restores the original build labels for the reverse run.
+`first` denotes which binary ran first. For these six fixtures both
+builds finished every private trial. Subtract the `verified` counter from
+500 to recover the number of opening calls. The follower CSV is the
+driver's `copies/samples.csv` unchanged.
+
+### Differential checks
+
+With `CHECK_OUTPUT=1`, one pass per fixture and nine workers, each
+build matched the sequential outcomes for 556,000 signed inputs on
+default Block-STM and 56,000 on research mode 51. The two builds
+also agreed on gas, receipt counts and five hashes on all 1,224
+paired roads. No trial discarded calls on these fixtures. Separate
+unit tests require rejection of aliases and cross-queue reads and
+check the result against sequential execution after fallback.
+
+```sh
+export CHECK_OUTPUT=1 FOLLOW_PLAN=1
+check_roads() {
+    arm=$1
+    shift
+    inputs=$(printf "$LOADS/%s," "$@")
+    python3 -B "$lab/stages.py" "$OLD" "$NEW" "${inputs%,}" 20000 500 9 1 "$arm"
+}
+check_roads 1 blend-erc20 multi-held multi-quarter multi-burst multi-late multi-2 multi-8 multi-16 skew-2 skew-8 erc20-shared partial-shared erc20-disjoint partial-disjoint erc20-transfer erc20-switch mix-erc20 > "$out/tokens.csv"
+check_roads 1 transfer transfer-tight transfer-one transfer-fan transfer-hub transfer-hub-wide clob clob-shared flow-zipf flow-holdout flow-tail > "$out/controls.csv"
+check_roads 51 flow-holdout flow-zipf flow-tail > "$out/research.csv"
+```
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)

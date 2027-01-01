@@ -935,6 +935,12 @@ type WorkerEvm<'a, S = ()> = axion_engine::NativeEvm<'a, MemoryDb<'a, S>>;
 /// The normal worker always uses shared multi-version storage. A private
 /// worker can substitute its own slot view without changing VM semantics.
 trait SlotView {
+    // A private lane can validate an account address at load time. Other
+    // workers need the full observation for MVCC validation.
+    fn accepts_account(&self, _address: Address) -> bool {
+        false
+    }
+
     // The usual worker must log every slot. A private implementation
     // may already have an exact record of a read in its ownership map.
     fn tracks(&self, _address: Address) -> bool {
@@ -980,22 +986,23 @@ impl<S: SlotView> Database for MemoryDb<'_, S> {
     type Error = MemoryError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
-        if let Some((key, info)) = &self.cached_parent {
-            if *key == address && self.memory.reads_parent(address, self.tx)? {
+        let mut observe = |info: &Option<AccountInfo>, from_pre| {
+            if !self.slots.accepts_account(address) {
                 self.reads.push(Read::Account {
                     address,
                     seen: seen(info),
-                    from_pre: true,
+                    from_pre,
                 });
+            }
+        };
+        if let Some((key, info)) = &self.cached_parent {
+            if *key == address && self.memory.reads_parent(address, self.tx)? {
+                observe(info, true);
                 return Ok(info.clone());
             }
         }
         let (mut info, from_pre) = self.memory.account(address, self.tx)?;
-        self.reads.push(Read::Account {
-            address,
-            seen: seen(&info),
-            from_pre,
-        });
+        observe(&info, from_pre);
         if let Some(info) = info.as_mut().filter(|info| info.code_hash != KECCAK_EMPTY) {
             let (memory, hash, code) = (self.memory, info.code_hash, info.code.take());
             info.code = Some(

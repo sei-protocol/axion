@@ -15,10 +15,17 @@ struct Slots {
     lean: bool,
     empty_prefix: bool,
     target: Address,
+    sender: Address,
     cells: HashMap<U256, Cell, Fx>,
 }
 
 impl SlotView for Slots {
+    fn accepts_account(&self, address: Address) -> bool {
+        // Distinct senders may only change themselves. The target's
+        // account fields must stay fixed. All other reads must veto.
+        self.lean && (address == self.target || address == self.sender)
+    }
+
     fn tracks(&self, address: Address) -> bool {
         // Every load has a cell, including reverted and read-only accesses.
         // Other contracts must remain in the rejection check.
@@ -132,6 +139,7 @@ impl Lane {
         }
         let mut evm = block.evm_with_slots(Slots {
             target,
+            sender: Address::ZERO,
             lean,
             empty_prefix,
             cells: HashMap::with_capacity_and_hasher(
@@ -157,6 +165,7 @@ impl Lane {
             if from == target || from == block.env.coinbase {
                 return Ok(false);
             }
+            evm.ctx.journaled_state.db_mut().slots.sender = from;
             self.attempted += 1;
             // revm moves the log buffer into each outcome. If the preceding
             // call emitted one log, start with room for one instead of four.

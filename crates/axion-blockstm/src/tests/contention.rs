@@ -1029,3 +1029,20 @@ fn shared_credit_discards_lane_writes_on_a_late_outside_account_read() {
         );
     }
 }
+
+#[test]
+fn private_account_reads_follow_the_current_caller() {
+    // Log the fifth caller's balance on the one call with amount four.
+    // The first two calls after the prefix share a VM. Reading the
+    // previous caller must veto the lane even though its writes pass.
+    let (_, _, senders, _) = credits(&[], |_| 1, U256::ZERO);
+    let mut fragment = hex!("806004141560315773").to_vec();
+    fragment.extend_from_slice(&senders[4].sender);
+    fragment.extend_from_slice(&hex!("315f5260205fa05b"));
+    for i in [4, 5] {
+        let (stm, env, txs, state) =
+            credits(&fragment, |n| if n == i { 4 } else { 1 }, U256::from(71));
+        assert_eq!(txs[4].sender, senders[4].sender);
+        check_credit_trial(&stm, &env, &txs, &state, i == 4);
+    }
+}

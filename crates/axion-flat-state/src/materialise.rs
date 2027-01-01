@@ -133,3 +133,63 @@ fn materialisation_reuses_the_original_backing_rows() {
     assert_eq!(writes, other);
     assert_eq!(split.changes(), fused.changes());
 }
+
+/// Time point reads and the traversal supplied to a layer save separately.
+/// The signed follower replay exercises reads but has no disk recording.
+#[test]
+#[ignore = "resident and frozen account lookups and ordered save traversal"]
+fn resident_accounts() {
+    use axion_state_layout::flat::{self, AccountRow, Database};
+    use std::hint::black_box;
+
+    const N: usize = 32768;
+    let addresses: Vec<[u8; 20]> = (0..N)
+        .map(|i| {
+            alloy_primitives::keccak256(i.to_be_bytes())[..20]
+                .try_into()
+                .unwrap()
+        })
+        .collect();
+    let entries = addresses
+        .iter()
+        .enumerate()
+        .map(|(i, addr)| {
+            let row = AccountRow {
+                nonce: (i as u64 + 1).to_be_bytes(),
+                ..Default::default()
+            };
+            (
+                flat::account_row_key(addr).to_vec(),
+                (Database::Account, row.encode(1).unwrap()),
+            )
+        })
+        .collect();
+    let mut state = FlatState::from_entries(entries);
+    let read = |state: &FlatState| {
+        let start = Instant::now();
+        let sum: u64 = addresses
+            .iter()
+            .map(|addr| state.nonce(addr).unwrap())
+            .sum();
+        let nanos = start.elapsed().as_nanos();
+        assert_eq!(sum, (N as u64 + 1) * N as u64 / 2);
+        nanos
+    };
+    let mut samples = Vec::new();
+    for _ in 0..12 {
+        samples.push(read(&state));
+    }
+    let layer = state.freeze();
+    for (i, resident) in samples.into_iter().enumerate() {
+        let frozen = read(&state);
+        let start = Instant::now();
+        let mut count = 0;
+        for row in layer.shared_changes() {
+            black_box(row);
+            count += 1;
+        }
+        let save = start.elapsed().as_nanos();
+        assert_eq!(count, N);
+        println!("accounts,{i},{resident},{frozen},{save}");
+    }
+}

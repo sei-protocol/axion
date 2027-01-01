@@ -14,7 +14,7 @@ use std::ops::Bound::{Included, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use alloy_primitives::{keccak256, Bytes, U256};
+use alloy_primitives::{keccak256, map::HashMap, Bytes, U256};
 use axion_engine::StateReadError;
 use axion_lthash::LtHash;
 use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
@@ -41,6 +41,12 @@ use view::MissingCode;
 // Below this size, lattice hashing and write diffing stay on the calling
 // thread, where they cost less than waking the thread pool.
 const PARALLEL_WRITES: usize = 32;
+
+const ACCOUNT_PREFIX: [u8; 5] = [b'e', b'v', b'm', b'/', axion_state_layout::NONCE_PREFIX];
+
+fn is_account(key: &[u8]) -> bool {
+    key.len() == 25 && key.starts_with(&ACCOUNT_PREFIX)
+}
 
 const CODE_PREFIX: &[u8] = b"evm/\x07";
 
@@ -226,7 +232,10 @@ pub(crate) struct Shards(Vec<Shard>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Shard {
-    entries: BTreeMap<SharedKey, SharedRow>,
+    // Account reads use the entire physical key. Keep range scans on the
+    // ordered map for storage, code and metadata. Each row has one owner.
+    accounts: HashMap<SharedKey, SharedRow>,
+    ordered: BTreeMap<SharedKey, SharedRow>,
     /// Rows of the base deleted since.
     deleted: BTreeSet<SharedKey>,
     /// Rows written since that the base does not hold, so deleting one
@@ -244,9 +253,7 @@ impl From<flat::Entries> for Shards {
     fn from(entries: flat::Entries) -> Self {
         let mut shards = Self::default();
         for (key, row) in entries {
-            shards.0[shard(&key)]
-                .entries
-                .insert(key.as_slice().into(), SharedRow::new(row));
+            shards.0[shard(&key)].set(key.as_slice().into(), Some(SharedRow::new(row)));
         }
         shards
     }
@@ -262,7 +269,12 @@ impl Shards {
     /// A miss falls through to the base. A found key with no value is a tombstone.
     fn lookup(&self, key: &[u8]) -> Option<Resident<'_>> {
         let shard = self.shard(key);
-        if let Some((key, row)) = shard.entries.get_key_value(key) {
+        let entry = if is_account(key) {
+            shard.accounts.get_key_value(key)
+        } else {
+            shard.ordered.get_key_value(key)
+        };
+        if let Some((key, row)) = entry {
             return Some((key, Some(row)));
         }
         shard.deleted.get(key).map(|key| (key, None))
@@ -274,7 +286,7 @@ impl Shards {
 
     /// The rows, in key order.
     fn entries(&self) -> flat::Entries {
-        let rows = self.0.iter().flat_map(|shard| shard.entries.iter());
+        let rows = self.0.iter().flat_map(Shard::entries);
         rows.map(|(key, row)| (key.to_vec(), row.as_ref().clone()))
             .collect()
     }
@@ -287,19 +299,26 @@ impl Shards {
 
     fn shared_changes(&self) -> impl Iterator<Item = (&[u8], Option<&SharedRow>)> {
         self.0.iter().flat_map(|shard| {
-            let written = shard.entries.iter();
-            let written = written.map(|(key, row)| (key.as_ref(), Some(row)));
+            let written = shard.writes().map(|(key, row)| (key.as_ref(), Some(row)));
             written.chain(shard.deleted.iter().map(|key| (key.as_ref(), None)))
         })
     }
 
     /// The rows whose keys start with `prefix`, a shard at a time.
     fn prefixed<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = (&'a [u8], &'a Row)> {
+        let accounts = prefix.len() <= 25
+            && (prefix.starts_with(&ACCOUNT_PREFIX) || ACCOUNT_PREFIX.starts_with(prefix));
         self.0.iter().flat_map(move |shard| {
             let rows = shard
-                .entries
-                .range::<[u8], _>((Included(prefix), Unbounded));
-            rows.take_while(move |(key, _)| key.starts_with(prefix))
+                .ordered
+                .range::<[u8], _>((Included(prefix), Unbounded))
+                .take_while(move |(key, _)| key.starts_with(prefix));
+            let matching = accounts
+                .then_some(&shard.accounts)
+                .into_iter()
+                .flatten()
+                .filter(move |(key, _)| key.starts_with(prefix));
+            rows.chain(matching)
                 .map(|(key, row)| (key.as_ref(), row.as_ref()))
         })
     }
@@ -333,6 +352,33 @@ impl Shards {
 }
 
 impl Shard {
+    fn entries(&self) -> impl Iterator<Item = (&SharedKey, &SharedRow)> {
+        self.ordered.iter().chain(&self.accounts)
+    }
+
+    /// Saving a layer visits written keys in order within each shard.
+    /// Sort only references to accounts and stream the other rows in place.
+    fn writes(&self) -> impl Iterator<Item = (&SharedKey, &SharedRow)> {
+        let mut accounts: Vec<_> = self.accounts.iter().collect();
+        accounts.sort_unstable_by_key(|&(key, _)| key);
+        let mut accounts = accounts.into_iter().peekable();
+        let mut ordered = self.ordered.iter().peekable();
+        std::iter::from_fn(move || match (accounts.peek(), ordered.peek()) {
+            (Some((a, _)), Some((b, _))) if a < b => accounts.next(),
+            (_, Some(_)) => ordered.next(),
+            _ => accounts.next(),
+        })
+    }
+
+    fn set(&mut self, key: SharedKey, new: Option<SharedRow>) {
+        match (is_account(&key), new) {
+            (true, Some(row)) => self.accounts.insert(key, row),
+            (true, None) => self.accounts.remove(&key),
+            (false, Some(row)) => self.ordered.insert(key, row),
+            (false, None) => self.ordered.remove(&key),
+        };
+    }
+
     fn apply(&mut self, changes: Vec<SharedChange>, based: bool) {
         for (key, old, new) in changes {
             if old.is_none() && new.is_none() {
@@ -347,10 +393,7 @@ impl Shard {
                     self.fresh.insert(key.clone());
                 }
             }
-            match new {
-                Some(row) => self.entries.insert(key, row),
-                None => self.entries.remove(&key),
-            };
+            self.set(key, new);
         }
     }
 }
@@ -474,14 +517,20 @@ impl FlatState {
 
     /// Whether no rows are held in memory.
     pub fn is_empty(&self) -> bool {
-        self.rows.0.iter().all(|shard| shard.entries.is_empty())
+        self.rows
+            .0
+            .iter()
+            .all(|shard| shard.ordered.is_empty() && shard.accounts.is_empty())
     }
 
     /// How many rows are held in memory, and how many base rows are deleted.
     pub fn held(&self) -> (usize, usize) {
         let shards = self.rows.0.iter();
         shards.fold((0, 0), |(rows, deleted), shard| {
-            (rows + shard.entries.len(), deleted + shard.deleted.len())
+            (
+                rows + shard.ordered.len() + shard.accounts.len(),
+                deleted + shard.deleted.len(),
+            )
         })
     }
 

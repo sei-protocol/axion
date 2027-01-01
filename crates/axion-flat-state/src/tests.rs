@@ -10,6 +10,68 @@ use crate::{
 };
 
 #[test]
+fn account_point_reads_and_layer_scans_match_the_ordered_rows() {
+    // Include keys on both sides of the physical account range, including
+    // short and extended keys which have the same prefix as an account.
+    let mut state = FlatState::new();
+    let mut writes = Vec::new();
+    let address = |i: u8| {
+        let mut addr = [0; 20];
+        addr[19] = i;
+        addr
+    };
+    for i in 0..=255 {
+        let address = address(i);
+        writes.push(flat::Write {
+            key: nonce_key(&address).to_vec(),
+            value: Some((u64::from(i) + 1).to_be_bytes().to_vec()),
+        });
+        writes.push(flat::Write {
+            key: storage_key(&address, &[i; 32]).to_vec(),
+            value: Some(vec![i; 32]),
+        });
+    }
+    state.apply(1, &writes).unwrap();
+    let mut rows = state.entries();
+    let key = flat::account_row_key(&address(32));
+    let extended = [key.as_slice(), &[40]].concat();
+    // With 64 shards this longer key shares a shard with accounts 0 and
+    // 64, so it must also interleave with them when saving.
+    for extra in [key[..24].to_vec(), extended.clone(), b"misc/key".to_vec()] {
+        rows.insert(extra, (flat::Database::Misc, vec![1]));
+    }
+    let mut state = FlatState::from_entries(rows.clone());
+    assert_eq!(state.entries(), rows);
+    assert_eq!(state.held(), (rows.len(), 0));
+    assert!(!state.is_empty());
+    let layer = state.freeze();
+    assert!(state.is_empty());
+    for (key, value) in &rows {
+        assert_eq!(layer.get(key).unwrap().as_ref(), Some(value));
+    }
+    for n in 0..=key.len() {
+        let prefix = &key[..n];
+        assert_eq!(
+            layer.prefixed(prefix).unwrap(),
+            rows.prefixed(prefix).unwrap()
+        );
+    }
+    for prefix in [b"evm/\x03".as_slice(), b"evm/\x07", &extended] {
+        assert_eq!(
+            layer.prefixed(prefix).unwrap(),
+            rows.prefixed(prefix).unwrap()
+        );
+    }
+    let mut expected: Vec<_> = rows
+        .iter()
+        .map(|(key, row)| (key.as_slice(), Some(row)))
+        .collect();
+    expected.sort_by_key(|(key, _)| crate::shard(key));
+    assert_eq!(layer.changes().collect::<Vec<_>>(), expected);
+    assert_eq!(state.nonce(&address(32)).unwrap(), 33);
+}
+
+#[test]
 fn applying_rows_one_at_a_time_matches_a_batch() {
     // Rewrite and delete base rows, insert new ones, then reverse the
     // changes. Compare cached, freshly computed and direct shard routing.

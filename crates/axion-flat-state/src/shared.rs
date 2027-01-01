@@ -4,6 +4,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
 use triomphe::ThinArc;
@@ -15,7 +16,7 @@ pub type SharedRow = triomphe::Arc<Row>;
 
 /// The length is stored with the key bytes, leaving one word in each map,
 /// fresh-key set, pending change and shard batch.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 pub struct SharedKey(ThinArc<(), u8>);
 
 impl From<&[u8]> for SharedKey {
@@ -41,6 +42,19 @@ impl AsRef<[u8]> for SharedKey {
 impl Borrow<[u8]> for SharedKey {
     fn borrow(&self) -> &[u8] {
         self
+    }
+}
+
+impl PartialEq for SharedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+// A borrowed slice must probe the same bucket as its owned key.
+impl Hash for SharedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self[..].hash(state);
     }
 }
 

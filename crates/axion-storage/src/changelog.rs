@@ -809,13 +809,17 @@ mod tests {
     #[test]
     fn saving_a_layer_retains_values_without_pinning_the_layer() {
         use crate::storage::Store;
-        use axion_state_layout::{flat, storage_key};
+        use axion_state_layout::{flat, nonce_key, storage_key};
 
         let dir = dir("shared-save");
         let key = |n| flat::storage_row_key(&[n; 20], &[4; 32]);
         let write = |n, byte| flat::Write {
             key: storage_key(&[n; 20], &[4; 32]).to_vec(),
             value: (byte != 0).then(|| vec![byte; 32]),
+        };
+        let nonce = |n, value: u64| flat::Write {
+            key: nonce_key(&[n; 20]).to_vec(),
+            value: (value != 0).then(|| value.to_be_bytes().to_vec()),
         };
         let mut state = FlatState::new();
         let store = open(&dir, Retention::ALL).unwrap();
@@ -846,9 +850,13 @@ mod tests {
             assert!(weak.upgrade().is_none());
             held
         };
-        state.apply(1, &[write(1, 5), write(2, 6)]).unwrap();
+        state
+            .apply(1, &[write(1, 5), write(2, 6), nonce(1, 8), nonce(2, 9)])
+            .unwrap();
         let old = save(&mut state, 1);
-        state.apply(2, &[write(1, 7), write(2, 0)]).unwrap();
+        state
+            .apply(2, &[write(1, 7), write(2, 0), nonce(1, 10), nonce(2, 0)])
+            .unwrap();
         let new = save(&mut state, 2);
         assert_eq!(&old.1[9..], &[5; 32]);
         assert_eq!(&new.1[9..], &[7; 32]);
@@ -868,6 +876,11 @@ mod tests {
         assert_eq!(loaded.checksum(), checksum);
         assert_eq!(loaded.row(&key(1)).unwrap().unwrap().as_ref(), new.as_ref());
         assert!(loaded.row(&key(2)).unwrap().is_none());
+        assert_eq!(loaded.nonce(&[1; 20]).unwrap(), 10);
+        assert!(loaded
+            .row(&flat::account_row_key(&[2; 20]))
+            .unwrap()
+            .is_none());
         drop(loaded);
         drop(store);
         fs::remove_dir_all(&dir).unwrap();

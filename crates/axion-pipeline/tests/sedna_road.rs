@@ -2294,6 +2294,66 @@ mod pq_sedna {
     }
 
     #[test]
+    fn folded_mixed_road_matches_synchronous_execution_at_the_gas_boundary() {
+        use axion_pipeline::decoding::prepare_sedna;
+
+        let key = Key::from_seed(ML_DSA_65, &[0x35; 32]).unwrap();
+        let sender = pq_address(ML_DSA_65, &key.public());
+        for slots in [1, 2] {
+            let network = active_network(slots * PQ_GAS);
+            let sign = |nonce| {
+                sign_pq(
+                    ML_DSA_65,
+                    &key,
+                    sender,
+                    network.evm.chain_id,
+                    nonce,
+                    10,
+                    PQ_GAS,
+                )
+            };
+            // Both shards precede the ordinary predecessor in the finalized
+            // lane data. Only the larger budget admits both nonces on road one.
+            let mut raw = make_bundles(&sign(1), 1, PQ_GAS, 10);
+            raw.push(sign(0));
+            let block = road(1, raw);
+            let mut lanes = vec![(lane_id_for(lane_key(1)), 1), (lane_id_for(lane_key(2)), 2)];
+            let prepared = prepare_sedna(
+                &network,
+                block.clone(),
+                lanes.clone(),
+                &axion_sedna::IngressCache::default(),
+                &|_| None,
+            );
+            let fresh = Accumulator::new();
+            assert!(prepared.needs_parent(&fresh));
+            let mut folded = prepared.fold(fresh);
+            folded.predecode(&network);
+            let mut state = pq_state(ML_DSA_65, &[(sender, &key)], &[sender]);
+            let mut cold = state.clone();
+            let (live, acc) = folded.finish(&network, &state, &|_| None).unwrap();
+            let mut reference = Accumulator::new();
+            let normal = decode_sedna(&network, block, &mut lanes, &mut reference, &cold, &|_| {
+                None
+            })
+            .unwrap();
+            assert_eq!(acc.has_deferred(), slots == 1);
+            assert_eq!(acc.has_deferred(), reference.has_deferred());
+            let tip = Tip::default();
+            let a = plan(&Sequential, &state, &network, &tip, live).unwrap();
+            let b = plan(&Sequential, &cold, &network, &tip, normal).unwrap();
+            let applied = commit(&mut state, &network, &tip, a).unwrap();
+            let expected = commit(&mut cold, &network, &tip, b).unwrap();
+            assert_eq!(applied.output, expected.output);
+            assert_eq!(applied.tip, expected.tip);
+            assert_eq!(state.entries(), cold.entries());
+            assert_eq!(state.nonce(&sender.into_array()).unwrap(), slots);
+            assert_eq!(applied.output.receipts.len(), slots as usize);
+            assert!(applied.output.receipts.iter().all(|receipt| receipt.status));
+        }
+    }
+
+    #[test]
     fn preview_requires_the_exact_selected_suffix_and_chain_and_rechecks_reservations() {
         let network = active_network(30_000_000);
         let key = Key::from_seed(ML_DSA_65, &[0x21; 32]).unwrap();

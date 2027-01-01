@@ -341,7 +341,14 @@ pub fn decode_block_with(
         }
         let start = results.len();
         if start < txs.len() {
-            results.par_extend(txs.par_iter().enumerate().skip(start).map(decode_one));
+            // Slice before splitting. Rayon's skip also schedules the
+            // skipped range for any side effects in the iterator.
+            results.par_extend(
+                txs[start..]
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, raw)| decode_one((start + i, raw))),
+            );
         }
         results
     } else {

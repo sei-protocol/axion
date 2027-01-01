@@ -612,7 +612,11 @@ fn forwarded_prefix_and_parallel_tail_consume_each_sender_once() {
                     .map(|(i, tx)| (tx.hash, (miss != Some(i)).then_some(tx.sender)))
                     .collect::<BTreeMap<_, _>>(),
             );
+            let caller = std::thread::current().id();
             let actual = decode_block_with(&raw, &CHAIN, Path::Follow, &|hash| {
+                if !malformed && miss.is_none() {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
                 remaining
                     .lock()
                     .unwrap()

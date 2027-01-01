@@ -128,7 +128,7 @@ impl PoolWorkers {
 
     fn sample(&self) -> [u64; 6] {
         let mut totals = [0; 6];
-        for (pool, counters) in self.0.iter().zip(totals.chunks_exact_mut(2)) {
+        for (pool, counters) in self.0.iter().zip(totals.as_chunks_mut::<2>().0) {
             for path in pool {
                 // schedstat starts with time on CPU, then time runnable
                 // but waiting to run, in nanoseconds. Both are cumulative.

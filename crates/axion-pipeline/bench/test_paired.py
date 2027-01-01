@@ -25,6 +25,45 @@ class PairedTests(unittest.TestCase):
                 # Each setting occupies either the outer or the inner pair.
                 self.assertEqual(row[0] % 2, row[3] % 2)
 
+    def run_controls(self, count=20000, **options):
+        env = dict(AXION_FOLLOW_BENCH="loads/zipf")
+        launches = {}
+
+        def replay(arms, directory, order):
+            for label, binary, config in arms:
+                profile = config["PROFILES"]
+                launches[label] = (binary, config["RAYON_NUM_THREADS"], config["AXION_RECOVER_THREADS"],
+                                   config["AXION_SEAL_THREADS"], profile)
+                hits = count * int(profile) // 100
+                with (directory / (label + ".log")).open("w") as log:
+                    for rep in range(4):
+                        key = f"zipf,1,{rep},{profile}"
+                        log.write(f"cpu_time,{key},200\nengine_time,{key},40,40\n")
+                        log.write(f"overlap,{key},40,{hits},{count-hits},39,0,100,1,0,3,4,50,6,7,8,9\n")
+                    log.write("test result: ok. 1 passed\n")
+
+        with TemporaryDirectory() as work, patch("pool_controls.run_workers", replay), \
+                patch("pool_controls.read_oracles", return_value={}):
+            rows = list(pool_controls.run("a", Path(work) / "logs", env, **options))
+        return launches, rows
+
+    def test_pool_controls_compare_builds_at_fixed_width(self):
+        default, before = self.run_controls(reverse=False)
+        builds, after = self.run_controls(reverse=True, candidate_binary="b", cache_pct=37)
+        self.assertEqual(list(builds), list(reversed(default)))
+        for label in default:
+            base = label.startswith("base")
+            self.assertEqual(default[label], ("a", "9" if base else "6", "8", "8" if base else "2", "100"))
+            self.assertEqual(builds[label], ("a" if base else "b", "9", "8", "8", "37"))
+        self.assertEqual(len(after), 4)
+        self.assertEqual(list(before[0]), list(after[0]))
+        self.assertEqual(after[0]["direction"], "reverse")
+
+    def test_pool_controls_validate_input_count_even_on_cache_misses(self):
+        for pct in (0, 37, 100):
+            with self.subTest(pct=pct), self.assertRaisesRegex(ValueError, "20,000"):
+                self.run_controls(reverse=False, cache_pct=pct, count=19999)
+
     def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False,
                  oracle=False, time_cpu=False, samples=False):
         env = dict(AXION_FOLLOW_BENCH="loads/orders,loads/zipf", ROAD="5",

@@ -1,7 +1,8 @@
-"""Repeat the 9/8/8 vs 6/8/2 cached follower check with duplicate processes.
+"""Compare follower pools or builds with duplicate processes.
 
 Set AXION_FOLLOW_BENCH to signed fixtures of 20,000 distinct inputs each.
 Run on Linux with the signed_overlap test binary and a new output directory.
+By default the same build runs at 9/8/8 and 6/8/2 with a full sender cache.
 """
 import argparse
 import csv
@@ -19,7 +20,8 @@ def order(rep, fixture):
     return [(start + shift) % 4 for shift in (0, 1, 3, 2)]
 
 
-def run(binary, directory, env, reverse):
+def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100):
+    profile = str(cache_pct)
     fixtures = env["AXION_FOLLOW_BENCH"].split(",")
     labels = ["base1", "test1", "base2", "test2"]
     if reverse:
@@ -31,13 +33,16 @@ def run(binary, directory, env, reverse):
     settings = dict(env, AXION_FOLLOW_BENCH=",".join(fixtures), ENGINE="1", ROAD="500",
                     AXION_FOLLOW_ORACLE="1", AXION_FOLLOW_ENGINE_TIME="1",
                     AXION_FOLLOW_STEP="1", AXION_FOLLOW_CPU_TIME="1", AXION_FOLLOW_BULK="1",
-                    PROFILES="100", PASSES="4", AXION_RECOVER_THREADS="8")
+                    PROFILES=profile, PASSES="4", AXION_RECOVER_THREADS="8",
+                    RAYON_NUM_THREADS="9", AXION_SEAL_THREADS="8")
     arms = []
     for label in labels:
-        base = label.startswith("base")
-        config = dict(settings, RAYON_NUM_THREADS="9" if base else "6",
-                      AXION_SEAL_THREADS="8" if base else "2")
-        arms.append((label, binary, config))
+        if label.startswith("base"):
+            arms.append((label, binary, settings))
+        elif candidate_binary is not None:
+            arms.append((label, candidate_binary, settings))
+        else:
+            arms.append((label, binary, dict(settings, RAYON_NUM_THREADS="6", AXION_SEAL_THREADS="2")))
     directory.mkdir()
     run_workers(arms, directory, lambda name, rep, _: order(rep, names.index(name)))
 
@@ -51,18 +56,19 @@ def run(binary, directory, env, reverse):
             raise ValueError(f"different sequential references in {path}")
         oracle = actual
         groups = read_log(path, time_engine=True, time_cpu=True)
-        if groups.keys() != {"100"} or groups["100"].keys() != samples:
+        if groups.keys() != {profile} or groups[profile].keys() != samples:
             raise ValueError(f"unmatched samples in {path}")
-        data[label] = groups["100"]
+        data[label] = groups[profile]
 
+    hits = 20000 * cache_pct // 100
     for i, name in enumerate(names):
         for rep in range(4):
             sequence = order(rep, i)
             row = dict(direction="reverse" if reverse else "forward", workload=name, rep=rep)
             for label in sorted(labels):
                 sample = data[label][name, "1", rep]
-                if sample["hits"] != 20000 or sample["roads"] != 40:
-                    raise ValueError("expected 20,000 cached inputs")
+                if (sample["hits"], sample["misses"], sample["roads"]) != (hits, 20000 - hits, 40):
+                    raise ValueError(f"expected 20,000 inputs at {profile}% coverage over 40 roads")
                 row[label + "_position"] = sequence.index(labels.index(label))
                 for key in ("wall", "cpu", "engine", "plan", "seal", "apply"):
                     row[f"{label}_{key}_ns"] = sample[key]
@@ -73,12 +79,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--candidate-binary", type=Path, help="compare two builds at 9/8/8")
+    parser.add_argument("--cache-pct", type=int, choices=range(101), default=100, metavar="PERCENT",
+                        help="sender cache coverage from 0 to 100 (default 100)")
     args = parser.parse_args()
+    candidate = args.candidate_binary.resolve() if args.candidate_binary else None
     args.directory.mkdir(parents=True)
     rows = []
     for reverse in (False, True):
         dest = args.directory / ("rev" if reverse else "fwd")
-        rows.extend(run(args.binary.resolve(), dest, os.environ, reverse))
+        rows.extend(run(args.binary.resolve(), dest, os.environ, reverse,
+                        candidate_binary=candidate, cache_pct=args.cache_pct))
     with (args.directory / "samples.csv").open("x", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()

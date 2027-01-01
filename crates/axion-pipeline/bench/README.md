@@ -1719,3 +1719,182 @@ The follower CSV combines the six `samples.csv` files. In both datasets
 `base` is the earlier revision and `test` is the later revision, including
 in reverse runs. The `first` column records which ran first. All durations
 are in nanoseconds.
+
+
+## Cached sender prefixes and worker contention
+
+The follower used to distribute each road of distinct transactions
+across recovery workers, even when every sender was already known.
+Here eight recovery workers share nine logical CPUs with nine
+execution workers and eight sealing workers.
+
+The [new decoder](../../axion-executor/src/lib.rs) starts a road of
+64 to 1,024 inputs on the current recovery worker. It continues in
+order while the cache supplies a sender for each small classical
+envelope. A miss runs the usual checked recovery for that transaction,
+then Rayon decodes the remaining slice. Large inputs (over 4,096 bytes)
+and other envelope types go directly into the parallel tail. A malformed
+input that never reaches a sender lookup also ends the serial run.
+The size limits are scheduling choices for this experiment.
+
+Each lookup still consumes its entry exactly once. Results go into the
+same preallocated buffer, with drop positions relative to the original
+road. The existing duplicate path takes precedence. The change leaves
+worker counts, verification, ordering and VM execution rules intact.
+
+### Separating worker time from elapsed time
+
+`AXION_FOLLOW_POOL_TIME=1` adds six Linux counters per replay. Before
+the ready barrier the harness identifies each persistent worker by
+broadcasting once to each Rayon pool. It reads the workers' procfs
+`schedstat` counters before and after the replay, outside the wall timer.
+The columns `exec_cpu_ns`, `recover_cpu_ns` and `seal_cpu_ns` sum time
+running on a CPU. Their `_wait_ns` counterparts sum time runnable but
+waiting for a CPU. Sleeping on an empty queue is excluded. Worker
+times can exceed elapsed time. The process CPU timer also includes
+the driver, decoder thread and other work outside those pools.
+
+These counters include time spent stealing work. They cannot identify
+which other worker caused a delay. Kernel scheduling statistics must
+be available to interpret the waiting counters. The timing option is
+off by default.
+
+### Signed follower results
+
+The [paired measurements](follower-cached-prefix.csv) compare the
+instrumented baseline `c6d3fc0` with `efab1da`. Each replay processes
+20,000 distinct signed inputs in 40 roads. The 50% profile alternates
+misses and hits beginning with a miss. It tests the immediate handover
+to parallel recovery. The unit test also covers later misses, malformed
+inputs and the all-hit path.
+
+The six ERC-20 fixtures contribute 24 pairs per cache level. Controls
+are `transfer-hub` and `flow-zipf`, eight pairs together per level.
+Throughput uses the median of baseline wall time divided by candidate
+wall time, minus one. The pooled column uses the sums instead. Savings
+use the median of one minus candidate time divided by baseline time.
+Negative savings mean the candidate used more time.
+
+| Workload | Cache | Throughput | Pooled | Wins | Process CPU saved | Decode elapsed saved | Recovery CPU saved | Recovery wait saved |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ERC-20 | 0% | +4.92% | +27.38% | 14/24 | +3.03% | +4.37% | +2.00% | +4.22% |
+| ERC-20 | 50% | −2.28% | +7.51% | 11/24 | −0.71% | −3.55% | −0.76% | −2.56% |
+| ERC-20 | 100% | +2.92% | −17.59% | 12/24 | +2.33% | +27.32% | +36.36% | +76.53% |
+| Controls | 0% | +4.84% | +13.52% | 5/8 | +2.68% | +5.66% | +0.76% | +15.64% |
+| Controls | 50% | +8.23% | −6.29% | 5/8 | −5.56% | +4.40% | −2.35% | +5.65% |
+| Controls | 100% | +16.46% | +0.74% | 5/8 | +10.13% | +39.10% | +33.44% | +60.25% |
+
+For fully cached ERC-20, recovery CPU fell in 22 of 24 pairs. Runnable
+wait also fell in 22. Omitting each fixture in turn gave median CPU
+savings of 31.93% to 38.49% in the recovery pool. The share of measured
+engine time that overlapped decoding fell from 37.22% to 26.13%, using
+total intersection time divided by total engine time for each build.
+
+Throughput varied much more. At full coverage the forward median was
++7.90% and the reverse median was −4.15%. On the second reverse
+`multi-8` pass the new decoder's replay took 616 ms against 147 ms,
+with execution workers spending 3,521 ms runnable against 255 ms. All
+observations are included. The waiting counters alone cannot explain
+why this happened.
+
+The cold ERC-20 median was +25.31% forward and +0.90% in reverse.
+At half coverage both directions lost throughput at the median
+(−2.28% and −2.04%). The decoder pays for the first recovery before
+splitting the rest of the road. Cache coverage alone cannot predict
+the amount of serial work, since the position of the first miss matters.
+
+### Where the CPU time goes
+
+The table uses the new build's 24 ERC-20 replays per cache level
+from the paired run. Divide each pool's total CPU time by total
+process CPU time. The remainder includes work on other threads and
+differences in sampling boundaries.
+
+| Cache | Execution workers | Recovery workers | Sealing workers | Remainder |
+|---|---:|---:|---:|---:|
+| 0% | 22.12% | 66.93% | 6.95% | 4.00% |
+| 50% | 32.34% | 52.85% | 9.86% | 4.95% |
+| 100% | 62.02% | 7.04% | 19.25% | 11.69% |
+
+Recovery dominates with a cold or half-full cache. At full coverage
+the execution pool accounts for the largest share. That pool also
+does work outside the VM. These shares describe CPU use, and the
+stages overlap in wall time.
+
+### Four-process repeat with all senders cached
+
+The [repeat](follower-cached-prefix-copies.csv) uses two processes per
+build. Each process runs once in each position over four passes. We then
+reverse fixture and process order and repeat. Each row sums the two
+copies' times for each build before taking ratios. Eight comparisons
+per fixture give 48 comparisons in total.
+
+| Workload | Throughput | Pooled | Wins | Process CPU saved | Decode elapsed saved | Recovery CPU saved | Recovery wait saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| All ERC-20 | +2.03% | +8.54% | 25/48 | +3.48% | +37.52% | +37.62% | +68.44% |
+| blend-erc20 | +6.50% | +9.43% | 6/8 | +6.30% | +22.19% | +42.11% | +75.10% |
+| multi-held | −6.66% | +6.44% | 3/8 | +3.80% | +0.40% | +43.73% | +73.56% |
+| multi-2 | −3.84% | +0.61% | 3/8 | −0.03% | +43.03% | +36.44% | +48.55% |
+| multi-8 | +7.63% | +33.31% | 5/8 | +1.55% | +43.42% | +37.86% | +59.08% |
+| multi-16 | +35.49% | +44.01% | 6/8 | +10.39% | +58.47% | +36.73% | +45.46% |
+| skew-8 | −29.23% | −23.50% | 2/8 | −7.42% | +40.19% | +13.51% | +13.51% |
+
+Recovery CPU fell in 45 comparisons and decode time fell in 40.
+Comparing each baseline copy separately with each candidate copy
+gave four median recovery CPU savings between 37.37% and 39.69%.
+The share of engine time spent overlapping decoding fell from 37.91%
+to 15.95%. Process CPU savings were much smaller, at 3.48% overall.
+
+Throughput won 25 of 48 comparisons. It rose 5.54% forward and fell
+3.27% in reverse. The median absolute wall-time difference between
+copies divided by their mean was 46.52% for the baseline and 31.14%
+for the new decoder. The `skew-8` loss warrants attention, with six
+losses in eight comparisons and a fall in pooled throughput too.
+These shared-host results support lower CPU cost on fully cached
+roads. They leave the end-to-end throughput effect unresolved.
+
+Across both experiments, all 384 signed follower replays matched
+sequential execution on every road. The builds agreed on gas and
+the application, legacy, state, bud and receipt hashes for all 320
+distinct roads. The 7.68 million timed transaction executions include
+repeated inputs across runs. Follower timings exclude forwarding,
+networking, consensus and durable storage.
+
+### Reproduce the cached prefix comparison
+
+Use Linux with Rust 1.101.0 and the signed fixtures from the
+[fixed worker comparison](#routing-and-planning-at-fixed-worker-counts).
+Build each revision and copy the pipeline test executable to a separate
+path before switching revisions. Set `BASE` and `TEST` to those paths
+in the order above and `LOADS` to the fixture directory.
+
+```sh
+cargo test --release --locked --lib -p axion-pipeline --features pq,exact-repair --no-run
+
+BENCH=crates/axion-pipeline/bench
+export ENGINE=1 ROAD=500 PROFILES=0,50,100 PASSES=2
+export AXION_FOLLOW_BULK=1 AXION_FOLLOW_ORACLE=1
+export AXION_FOLLOW_ENGINE_TIME=1 AXION_FOLLOW_CPU_TIME=1 AXION_FOLLOW_OVERLAP_TIME=1 AXION_FOLLOW_POOL_TIME=1
+export RAYON_NUM_THREADS=9 AXION_RECOVER_THREADS=8 AXION_SEAL_THREADS=8
+export AXION_FOLLOW_BENCH=$(printf "$LOADS/%s," blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8 transfer-hub flow-zipf)
+export AXION_FOLLOW_BENCH=${AXION_FOLLOW_BENCH%,}
+python3 -B "$BENCH/paired.py" "$BASE" "$TEST" prefix-fwd --samples
+export AXION_FOLLOW_BENCH=$(python3 -c "import os;print(','.join(reversed(os.environ['AXION_FOLLOW_BENCH'].split(','))))")
+python3 -B "$BENCH/paired.py" "$TEST" "$BASE" prefix-rev --samples
+```
+
+Combine the two `samples.csv` files, swapping the binary labels back
+for reverse runs. In the published CSV, `base` always denotes the
+instrumented baseline, `test` the new decoder and `first` the binary
+that ran first. All durations are in nanoseconds.
+
+For the repeat, keep the same timer settings and run the four-process
+driver on the six token workloads.
+
+```sh
+export AXION_FOLLOW_BENCH=$(printf "$LOADS/%s," blend-erc20 multi-held multi-2 multi-8 multi-16 skew-8)
+export AXION_FOLLOW_BENCH=${AXION_FOLLOW_BENCH%,}
+python3 -B "$BENCH/pool_controls.py" "$BASE" prefix-copies --candidate-binary "$TEST" --cache-pct 100
+```
+
+The second CSV is the driver's `prefix-copies/samples.csv` unchanged.

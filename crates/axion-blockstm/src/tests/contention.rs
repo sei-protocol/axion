@@ -123,9 +123,9 @@ fn shared_credit_checks_variable_amounts_logs_refunds_and_remaining_gas() {
 }
 
 #[test]
-fn adjacent_output_slices_certify_separately_after_slot_map_growth() {
+fn adjacent_queues_certify_separately_with_extra_storage_reads() {
     // One Rayon worker runs consecutive lanes, including the short tail.
-    // Read enough distinct extra slots to outgrow the two-balance estimate.
+    // The certificate must include read-only slots beyond the two balances.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()

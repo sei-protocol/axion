@@ -1118,3 +1118,92 @@ sequential references for the common workloads. The timing spread and
 the reversal by launch order leave end-to-end throughput unresolved.
 Cached ERC-20 lost at the median in both harnesses. A useful next test
 is to isolate the two changes on reserved cores with a full cache.
+
+## Private VM queues on ERC-20
+
+The branch keeps the original queue policy. Two experimental builds
+changed how Block-STM assigned work after a sequential prefix. Both
+kept the lane boundaries from `c56f00e` and gave consecutive lanes
+disjoint slices of the ordered outcome array. For a 498-call
+consecutive suffix on eight workers, this eliminated 498 lane indices
+and 32 vectors of output references. Grouped arguments and schedules
+supplied by the research publisher kept their indexed queues. Both
+builds reduced the initial slot allocation from eight cells per call
+to two, with space for all predicted balances and room to grow. The
+read, write, balance and gas checks stayed the same.
+
+* **Paired** (`b9d3c98`) sets a minimum of two consecutive lanes per
+  Rayon job when there are at least twice as many lanes as workers.
+  For 32 consecutive lanes this cuts VM construction from 32 to at
+  most 16. A job reuses its VM only after the previous lane has
+  removed its slot map from the VM and passed its boundary checks.
+* **Slices** (`6c34366`) restores independent scheduling and a fresh VM
+  per lane. It keeps direct output placement and the smaller initial
+  slot allocation.
+
+The [follower samples](erc20-private-queues.csv) pair 20,000 signed
+inputs per build and replay. Both variants were compared directly
+with `c56f00e` in separate runs. A positive percentage means higher
+throughput. The median uses the per-pair ratio of baseline time to
+candidate time. The pooled result divides the sums of elapsed times.
+All cached combines the full-cache rows of the two series for that
+variant. Neither metric excludes slow replays.
+
+| Queue policy | Series | Sender cache | Median engine | Pooled engine | Engine wins | Median follower | Pooled follower | Follower wins |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Paired | Mixed | Empty | +1.35% | −4.83% | 26/48 | +0.59% | −4.78% | 25/48 |
+| Paired | Mixed | Full | +2.42% | +1.20% | 25/48 | −3.20% | −7.17% | 19/48 |
+| Paired | Full only | Full | −1.36% | −3.14% | 69/144 | −3.41% | −5.61% | 66/144 |
+| Paired | All cached | Full | −0.99% | −2.20% | 94/192 | −3.41% | −5.94% | 85/192 |
+| Slices | Mixed | Empty | +2.03% | −4.86% | 13/24 | −1.71% | −4.28% | 11/24 |
+| Slices | Mixed | Full | +0.78% | −2.79% | 12/24 | +1.53% | +1.49% | 12/24 |
+| Slices | Full only | Full | −2.28% | −9.03% | 44/96 | −2.99% | −9.48% | 42/96 |
+| Slices | All cached | Full | −1.79% | −8.10% | 56/120 | −2.82% | −8.13% | 54/120 |
+
+Neither variant improved cached follower throughput reliably. For
+Paired, the median fell 4.14% in forward order and 2.14% in reverse
+order. For Slices, it fell 5.01% and 2.40%. The machine was shared.
+In the full-only Slices runs, baseline median wall time went from
+427 ms to 138 ms across the two orders. The large spread means the
+observed losses are poor estimates of a production penalty. The
+results give no reason to replace the original scheduler.
+
+### Why dropping the VM count was insufficient
+
+In a separate staged comparison of **Paired** against `c56f00e`,
+the median engine throughput rose 1.53% across 1,920 pairs of
+500-input roads. The pooled change was +0.92%. Timing all stages
+together gave +0.11% at the median and −2.62% pooled. Order mattered.
+The engine median was −4.48% when the baseline ran first and +10.02%
+when the candidate ran first, with 960 pairs each way.
+
+For these fixtures, a repeated recipient with more than 63 of 500
+calls triggers consecutive lanes. Otherwise the groups fit one
+worker's share. Counting each road individually gave +3.38% median
+engine throughput on consecutive lanes (630/1,152 wins) and +0.26%
+on indexed queues (386/768). Eight of the forty roads in each of
+`blend-erc20` and `multi-held` used indexed queues. Both builds
+certified the same 942,304 calls out of 960,000 inputs. Neither
+build discarded any prefix work or private calls.
+
+### Reproduce the private queue comparison
+
+Use Rust 1.101.0 and the unmodified release test binaries with
+`pq,exact-repair` as in the [standard follower check](#standard-follower-check).
+Run `paired.py` with `ENGINE=1`, `ROAD=500`, `AXION_FOLLOW_ORACLE=1`,
+`AXION_FOLLOW_ENGINE_TIME=1`, `AXION_FOLLOW_BULK=1` and eight threads
+in each of the execution, recovery and sealing pools. Use the forwarded
+sender cache and the default test allocator. Set `AXION_FOLLOW_BENCH`
+to the comma-separated paths for `blend-erc20`, `multi-held`, `multi-2`,
+`multi-8`, `multi-16` and `skew-8` in that order. Run each series twice,
+reversing both fixture and binary order on the second invocation.
+The mixed series uses `PROFILES=100,0`, with four passes for Paired
+and two for Slices. The full series uses `PROFILES=100`, with twelve
+passes for Paired and eight for Slices. Set `PASSES` on each invocation.
+
+Use [stages.py](../../axion-giga/examples/frontier/stages.py) with
+`FOLLOW_PLAN=1`, the same two build orders and fixture lists, and
+`20000 500 8 4 1` for the Paired staged comparison. For correctness, run
+`CHECK_OUTPUT=1` separately with one pass to compare each outcome
+against sequential execution. Both drivers also check gas and five
+hashes per road. The staged driver checks receipt counts.

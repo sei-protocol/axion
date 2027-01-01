@@ -114,26 +114,23 @@ impl Lane {
         Some(value)
     }
 
-    fn run<'a>(
+    fn run(
         &mut self,
         block: &Block<'_>,
         target: Address,
-        queue: impl ExactSizeIterator<Item = (usize, &'a mut Option<Outcome>)>,
+        queue: Vec<(usize, &mut Option<Outcome>)>,
         lean: bool,
         empty_prefix: bool,
     ) -> Result<bool, EngineError> {
-        if queue.len() == 0 {
+        if queue.is_empty() {
             return Ok(self.boundaries.is_empty());
         }
-        // A transfer usually touches two balances. This is only an allocation
-        // hint. Read-only and additional slots still enter certification.
-        let capacity = if lean { queue.len() * 2 } else { queue.len() };
         let mut evm = block.evm_with_slots(Slots {
             target,
             lean,
             empty_prefix,
             cells: HashMap::with_capacity_and_hasher(
-                capacity.max(self.boundaries.len()),
+                if lean { queue.len() * 8 } else { queue.len() },
                 Fx::default(),
             ),
         });
@@ -251,17 +248,12 @@ struct Certified {
     results: Vec<Option<Outcome>>,
 }
 
-enum Queues<'a> {
-    Consecutive { width: usize },
-    Indexed(&'a [usize]),
-}
-
 /// Every sender in the suffix is distinct. Each worker forwards writes only
 /// within its queue. Delay publication until all cross-queue reads are checked.
 fn certify(
     block: &Block<'_>,
     start: usize,
-    queues: Queues<'_>,
+    homes: &[usize],
     mut lanes: Vec<Lane>,
     mut gas: u64,
     discarded: &mut usize,
@@ -275,36 +267,16 @@ fn certify(
         return Ok(None);
     }
     let mut results: Vec<_> = (0..n).map(|_| None).collect();
-    let empty_prefix = lean && start == 0;
-    let ok = match queues {
-        // Use the same width as the opening predictions. Each lane owns its
-        // slice of the output, including a possibly shorter final slice.
-        Queues::Consecutive { width } => lanes
-            .par_iter_mut()
-            .zip_eq(results.par_chunks_mut(width))
-            .enumerate()
-            .map(|(index, (lane, outputs))| {
-                let first = start + index * width;
-                let jobs = outputs
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(i, out)| (first + i, out));
-                lane.run(block, target, jobs, lean, empty_prefix)
-            })
-            .try_reduce(|| true, |a, b| Ok(a && b)),
-        Queues::Indexed(homes) => {
-            assert_eq!(homes.len(), n);
-            let mut queues: Vec<Vec<_>> = (0..lanes.len()).map(|_| Vec::new()).collect();
-            for (j, out) in results.iter_mut().enumerate() {
-                queues[homes[j]].push((start + j, out));
-            }
-            lanes
-                .par_iter_mut()
-                .zip_eq(queues)
-                .map(|(lane, queue)| lane.run(block, target, queue.into_iter(), lean, empty_prefix))
-                .try_reduce(|| true, |a, b| Ok(a && b))
-        }
-    };
+    let mut queues: Vec<Vec<_>> = (0..lanes.len()).map(|_| Vec::new()).collect();
+    assert_eq!(homes.len(), n);
+    for (j, out) in results.iter_mut().enumerate() {
+        queues[homes[j]].push((start + j, out));
+    }
+    let ok = lanes
+        .par_iter_mut()
+        .zip(queues)
+        .map(|(lane, queue)| lane.run(block, target, queue, lean, lean && start == 0))
+        .try_reduce(|| true, |a, b| Ok(a && b));
     *discarded = lanes.iter().map(|lane| lane.attempted).sum();
     if !ok? {
         return Ok(None);
@@ -358,7 +330,7 @@ pub(super) fn attempt(
     })) = certify(
         block,
         start,
-        Queues::Indexed(homes),
+        homes,
         Lane::empty(workers),
         gas,
         discarded,
@@ -478,11 +450,7 @@ impl BlockStm {
         };
         let block = Block::private(env, suffix, &overlay, natives)?;
         let mut discarded = 0;
-        let queues = match homes.as_deref() {
-            Some(homes) => Queues::Indexed(homes),
-            None => Queues::Consecutive { width },
-        };
-        let result = certify(&block, 0, queues, lanes, gas, &mut discarded, true);
+        let result = certify(&block, 0, &homes, lanes, gas, &mut discarded, true);
         drop(block);
         // A bad opening or two recipients sharing one slot can lead the
         // VM down a path the serial execution never visits. Confirm any

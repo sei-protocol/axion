@@ -34,7 +34,7 @@ x25519-dalek = { version = "=3.0.0", features = ["getrandom"] }
 [dev-dependencies]
 hex.workspace = true
 serde_json.workspace = true
-tokio = { version = "=1.53.3", features = ["io-util", "net", "rt-multi-thread", "sync", "macros", "time"] }
+tokio = { version = "=1.53.3", features = ["io-util", "net", "rt-multi-thread", "sync", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true

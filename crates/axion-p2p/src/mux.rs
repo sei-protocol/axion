@@ -1146,9 +1146,20 @@ mod tests {
         drop(s);
         c.send(b"late").await.unwrap();
         c.close();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let inner = server.lock();
-        assert!(inner.streams.is_empty() && inner.draining.is_empty());
+        let cleared = async {
+            loop {
+                {
+                    let inner = server.lock();
+                    if inner.streams.is_empty() && inner.draining.is_empty() {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), cleared)
+            .await
+            .expect("dropped stream clears");
     }
 
     #[tokio::test]
@@ -1160,7 +1171,14 @@ mod tests {
         c.send(b"two").await.unwrap();
         c.close();
         s.close();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let drained = async {
+            while !server.lock().draining.contains_key(&s.id) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), drained)
+            .await
+            .expect("stream drains");
         assert_eq!(s.recv().await.unwrap(), b"one");
         assert_eq!(s.recv().await.unwrap(), b"two");
         assert!(s.recv().await.is_err());

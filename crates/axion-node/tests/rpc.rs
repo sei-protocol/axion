@@ -808,8 +808,19 @@ async fn routes_transactions_to_their_owner() {
         }
         let hash = keccak256(hex::decode(&pay(0)[2..]).expect("hex"));
         assert_eq!(sent.expect(scheme), json!(hash.to_string()), "{scheme}");
-        // Once the dial has had time to finish, the next goes the same way.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Wait until the owner has received the first routed transaction before
+        // sending the next one.
+        if !scheme.ends_with("unreachable") {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while pending_nonce(&owner, alice_hex.clone()).await != json!("0x1") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{scheme}: owner did not receive first routed tx"));
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         assert!(send(pay(1)).await.is_ok(), "{scheme}");
         assert!(send("0x02".into()).await.is_err(), "{scheme}");
         let held = if scheme.ends_with("unreachable") {

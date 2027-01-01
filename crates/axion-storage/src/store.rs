@@ -1940,7 +1940,7 @@ mod tests {
             }
             std::process::abort();
         }
-        let dir = env::temp_dir().join(format!("axion-index-crash-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("axion-index-resume-crash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let status = std::process::Command::new(env::current_exe().unwrap())
@@ -2154,7 +2154,7 @@ mod tests {
             history.sync().unwrap();
             std::process::abort();
         }
-        let dir = env::temp_dir().join(format!("axion-index-crash-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("axion-index-catchup-crash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let status = std::process::Command::new(env::current_exe().unwrap())

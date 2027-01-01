@@ -878,6 +878,9 @@ mod tests {
                     let Ok(n) = stream.read(&mut buf).await else {
                         return;
                     };
+                    if n == 0 {
+                        return;
+                    }
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let path = req
                         .lines()

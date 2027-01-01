@@ -458,12 +458,13 @@ async fn check_decoded_roads(idle: bool, score: bool, recovery: Arc<rayon::Threa
     let key = axion_p2p::ed25519::public(&v.seeds[0]);
     let mut chain = production_chain(key, score);
     v.epochs = chain.epochs.clone();
+    let mut start_scored_node = None;
     if score {
         // The normal fixture votes for a fixed test hash. This member must
         // vote only for the hash produced by the chain below.
         use axion_validator::node::{Node, RewardConfig};
         let mut cfg = member_config(v.seeds[0], v.dir(0), &v.epochs, v.genesis);
-        cfg.road_interval = Duration::from_millis(50);
+        cfg.road_interval = Duration::from_millis(150);
         let config = RewardConfig {
             domain: chain.network.reward_domain.unwrap(),
             grace: GRACE,
@@ -471,8 +472,7 @@ async fn check_decoded_roads(idle: bool, score: bool, recovery: Arc<rayon::Threa
         let node = Node::open_with_rewards(cfg, Some(1), Some(config)).unwrap();
         chain.validator = Some(node.clone());
         v.nodes.push(node.clone());
-        v.tasks
-            .push(tokio::spawn(async move { drop(node.run().await) }));
+        start_scored_node = Some(node);
     } else {
         v.start_member_nodes(0, Some(1), !idle).await;
     }
@@ -512,6 +512,13 @@ async fn check_decoded_roads(idle: bool, score: bool, recovery: Arc<rayon::Threa
         saved_rows,
         roads_tx,
     ));
+    if let Some(node) = start_scored_node {
+        // Start producing roads only after the follower and decoder are wired
+        // up so the validator cannot burn through the evidence grace window
+        // before the first hand_off vote is sent.
+        v.tasks
+            .push(tokio::spawn(async move { drop(node.run().await) }));
+    }
     let mut ordinary_advance = false;
     let mut credits = 0;
     let mut last = 0;

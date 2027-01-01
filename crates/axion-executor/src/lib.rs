@@ -788,8 +788,9 @@ fn plan_input<W: Send, T: Send>(
                 executed
                     .into_par_iter()
                     .enumerate()
-                    // Reuse a cache across several adjacent receipts.
-                    .with_min_len(16)
+                    // Amortise scheduling and each fresh log cache over
+                    // a run of adjacent receipts.
+                    .with_min_len(64)
                     .map_init(BloomInputs::default, to_receipt)
                     .collect()
             };

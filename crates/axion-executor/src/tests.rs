@@ -1603,10 +1603,10 @@ fn receipt_indices_skip_rejections_but_input_positions_do_not() {
 fn receipt_order_survives_parallel_chunks_and_interleaved_rejections() {
     let (_, sender) = signed_transfer();
     let mut state =
-        FlatState::with_account(0, sender, U256::from(20_000_000u64), 0, Vec::new(), []).unwrap();
+        FlatState::with_account(0, sender, U256::from(40_000_000u64), 0, Vec::new(), []).unwrap();
     // The second submission of each nonce is rejected. Keep an odd
     // number of receipts so the parallel chunks have uneven lengths.
-    let txs = (0..65)
+    let txs = (0..129)
         .flat_map(|nonce| {
             let (raw, _) = transfer_at(nonce);
             [raw.clone(), raw]
@@ -1619,8 +1619,8 @@ fn receipt_order_survives_parallel_chunks_and_interleaved_rejections() {
         h_batch: Some(0),
     };
     let output = execute_block(&mut state, &input, &chain).unwrap();
-    assert_eq!(output.receipts.len(), 65);
-    assert_eq!(output.rejected.len(), 65);
+    assert_eq!(output.receipts.len(), 129);
+    assert_eq!(output.rejected.len(), 129);
     let mut cumulative = 0;
     for (i, receipt) in output.receipts.iter().enumerate() {
         cumulative += receipt.gas_used;

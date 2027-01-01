@@ -113,6 +113,9 @@ impl Cut {
             let failure = std::sync::OnceLock::new();
             (0..n)
                 .into_par_iter()
+                // A nonce lookup is small. Split ranges of candidates so
+                // the scheduler does not have to distribute individual reads.
+                .with_min_len(64)
                 .map(|i| {
                     let m = meta(&self.txs[candidate(i)], base_fee);
                     let nonce = state.nonce(&m.sender).unwrap_or_else(|e| {

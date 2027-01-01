@@ -123,7 +123,7 @@ fn shared_credit_checks_variable_amounts_logs_refunds_and_remaining_gas() {
 }
 
 #[test]
-fn adjacent_credit_lanes_reuse_the_vm_but_certify_separately() {
+fn adjacent_output_slices_certify_separately_after_slot_map_growth() {
     // One Rayon worker runs consecutive lanes, including the short tail.
     // Read enough distinct extra slots to outgrow the two-balance estimate.
     let pool = rayon::ThreadPoolBuilder::new()

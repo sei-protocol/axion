@@ -117,21 +117,30 @@ impl Lane {
     fn run<'a>(
         &mut self,
         block: &Block<'_>,
-        evm: &mut WorkerEvm<'_, Slots>,
+        target: Address,
         queue: impl ExactSizeIterator<Item = (usize, &'a mut Option<Outcome>)>,
+        lean: bool,
+        empty_prefix: bool,
     ) -> Result<bool, EngineError> {
-        let slots = &mut evm.ctx.journaled_state.db_mut().slots;
-        let (target, lean) = (slots.target, slots.lean);
-        // Only the VM is reusable. The preceding lane took its entire map.
-        debug_assert!(slots.cells.is_empty());
+        if queue.len() == 0 {
+            return Ok(self.boundaries.is_empty());
+        }
         // A transfer usually touches two balances. This is only an allocation
         // hint. Read-only and additional slots still enter certification.
         let capacity = if lean { queue.len() * 2 } else { queue.len() };
-        slots.cells.reserve(capacity.max(self.boundaries.len()));
+        let mut evm = block.evm_with_slots(Slots {
+            target,
+            lean,
+            empty_prefix,
+            cells: HashMap::with_capacity_and_hasher(
+                capacity.max(self.boundaries.len()),
+                Fx::default(),
+            ),
+        });
         for b in &self.boundaries {
             // Seed only the lane's backing store. The VM still does every
             // load, gas charge, refund, branch and write in transaction order.
-            slots.cells.insert(
+            evm.ctx.journaled_state.db_mut().slots.cells.insert(
                 b.key,
                 Cell {
                     value: b.opening,
@@ -146,7 +155,7 @@ impl Lane {
                 return Ok(false);
             }
             self.attempted += 1;
-            let (run, writes) = match block.execute(evm, i) {
+            let (run, writes) = match block.execute(&mut evm, i) {
                 Ok(done) => done,
                 Err(Stop::Fatal(error)) => return Err(error),
                 Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(false),
@@ -266,46 +275,23 @@ fn certify(
         return Ok(None);
     }
     let mut results: Vec<_> = (0..n).map(|_| None).collect();
-    let make_vm = || {
-        block.evm_with_slots(Slots {
-            target,
-            lean,
-            empty_prefix: lean && start == 0,
-            cells: HashMap::default(),
-        })
-    };
+    let empty_prefix = lean && start == 0;
     let ok = match queues {
-        Queues::Consecutive { width } => {
-            // Pair lanes only when there is enough work to fill the pool.
-            // Keep each lane's openings, writes and checks separate.
-            let min_len = if lanes.len() >= 2 * rayon::current_num_threads() {
-                2
-            } else {
-                1
-            };
-            lanes
-                .par_iter_mut()
-                .zip_eq(results.par_chunks_mut(width))
-                .enumerate()
-                .with_min_len(min_len)
-                .map_init(
-                    || None,
-                    |cached, (index, (lane, outputs))| {
-                        let first = start + index * width;
-                        let jobs = outputs
-                            .iter_mut()
-                            .enumerate()
-                            .map(|(i, out)| (first + i, out));
-                        let ok = lane.run(block, cached.get_or_insert_with(make_vm), jobs)?;
-                        if !ok {
-                            // Early rejection may have left unverified cells behind.
-                            *cached = None;
-                        }
-                        Ok::<_, EngineError>(ok)
-                    },
-                )
-                .try_reduce(|| true, |a, b| Ok(a && b))
-        }
+        // Use the same width as the opening predictions. Each lane owns its
+        // slice of the output, including a possibly shorter final slice.
+        Queues::Consecutive { width } => lanes
+            .par_iter_mut()
+            .zip_eq(results.par_chunks_mut(width))
+            .enumerate()
+            .map(|(index, (lane, outputs))| {
+                let first = start + index * width;
+                let jobs = outputs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, out)| (first + i, out));
+                lane.run(block, target, jobs, lean, empty_prefix)
+            })
+            .try_reduce(|| true, |a, b| Ok(a && b)),
         Queues::Indexed(homes) => {
             assert_eq!(homes.len(), n);
             let mut queues: Vec<Vec<_>> = (0..lanes.len()).map(|_| Vec::new()).collect();
@@ -315,12 +301,7 @@ fn certify(
             lanes
                 .par_iter_mut()
                 .zip_eq(queues)
-                .map(|(lane, queue)| {
-                    if queue.is_empty() {
-                        return Ok(lane.boundaries.is_empty());
-                    }
-                    lane.run(block, &mut make_vm(), queue.into_iter())
-                })
+                .map(|(lane, queue)| lane.run(block, target, queue.into_iter(), lean, empty_prefix))
                 .try_reduce(|| true, |a, b| Ok(a && b))
         }
     };

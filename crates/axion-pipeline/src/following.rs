@@ -1146,7 +1146,7 @@ pub async fn connect_tls(
     .map_err(timed_out)??;
     let run = tokio::spawn(async move {
         let _ = run
-            .run_three_planes(
+            .run_planes(
                 (conn.reader, conn.writer),
                 (bulk.reader, bulk.writer),
                 (sync.reader, sync.writer),

@@ -2,7 +2,7 @@
 //! Under the state lock, it queues writes before sends and prunes only after sync.
 use super::state::State;
 use super::votes::vote_header;
-use super::{kind, lane_of, other, Node, KEEP_QCS};
+use super::{lane_of, other, ConsensusKind, Node, KEEP_QCS};
 use crate::consensus::{Consensus, Out, Step};
 use crate::persisted::Inner;
 use crate::persister::Point;
@@ -37,7 +37,7 @@ pub(super) fn road_of(qc: &CommitQc) -> Option<u64> {
 /// any message of the same kind it sent before.
 fn keep_waiting(st: &mut State, from: [u8; 32], m: ConsensusMsg) {
     st.waiting
-        .retain(|(f, w)| *f != from || kind(w) != kind(&m));
+        .retain(|(f, w)| *f != from || ConsensusKind::of(w) != ConsensusKind::of(&m));
     st.waiting.push_back((from, m));
 }
 

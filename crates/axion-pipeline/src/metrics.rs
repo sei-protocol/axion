@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axion_blockstm::metrics::{ConflictKind, RoadOutcome, METRICS as BLOCKSTM, RERUN_DEPTH_BOUNDS};
 use axion_executor::{Path, Rejected, Rejection, RECOVERED};
 use axion_ordering::{Removal, Removed};
-use axion_validator::node::{Heard, Node};
+use axion_validator::node::{ConsensusKind, Heard, Node};
 use axion_validator::stats::{
     Actor, DurationHistogram, LockTimes, ProposalStage, Signed, Stats, IN_FLIGHT_STAGES,
     LATENCY_BOUNDS,
@@ -1671,13 +1671,6 @@ fn bad_signature_rows(s: &Stats) -> String {
 /// What the member has heard from each peer, as `axion_validator_peer_*`
 /// series labelled by the peer's key.
 fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
-    const KINDS: [&str; 5] = [
-        "proposal",
-        "prepare_vote",
-        "commit_vote",
-        "timeout_vote",
-        "timeout_qc",
-    ];
     let mut messages = String::from(
         "# HELP axion_validator_peer_messages_total Consensus messages received from a peer, by kind.\n\
          # TYPE axion_validator_peer_messages_total counter\n",
@@ -1692,7 +1685,7 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
     );
     for (key, h) in heard {
         let peer = hex::encode(key);
-        for (kind, n) in KINDS.iter().zip(h.messages) {
+        for (kind, n) in ConsensusKind::NAMES.iter().zip(h.messages) {
             messages += &format!(
                 "axion_validator_peer_messages_total{{peer=\"{peer}\",kind=\"{kind}\"}} {n}\n"
             );

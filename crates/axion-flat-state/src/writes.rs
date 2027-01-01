@@ -50,7 +50,9 @@ pub fn diff_writes(
             && NONCE_PREFIX < BALANCE_PREFIX
     );
     let mut writes = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
-    let mut runs: [Vec<flat::Write>; 4] = Default::default();
+    // Each account writes at most one nonce and one balance.
+    let accounts = || Vec::with_capacity(changes.len());
+    let mut runs = [Vec::new(), Vec::new(), accounts(), accounts()];
     for write in chunks.into_iter().flatten() {
         match write.key[0] {
             STORAGE_PREFIX => writes.push(write),

@@ -987,11 +987,31 @@ async fn a_lane_vote_message_holds_one_vote_or_one_valid_lane_qc() {
 async fn a_committee_with_nothing_to_do_finalises_empty_roads() {
     let _one = COMMITTEE.lock().await;
     let net = Net::new();
-    let up = start(&net, 0..4).await;
-    reach(&up[0].0, 0).await;
-    let stats = up[0].0.stats();
+    // A quorum can time out an unconnected leader immediately. Connect
+    // everyone before starting the view timers, including the last leader.
+    let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
+    let mut tasks = Vec::new();
+    for n in &nodes {
+        for peer in nodes.iter().filter(|p| p.key != n.key) {
+            tasks.extend(link(n.clone(), peer.clone()).await);
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for n in &nodes {
+            while n.heard().iter().filter(|(_, h)| h.connections > 0).count() < nodes.len() - 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .expect("all committee members connected");
+    for n in &nodes {
+        tasks.extend(join(n, &[]).await);
+    }
+    reach(&nodes[0], 0).await;
+    let stats = nodes[0].stats();
     let timed_out = stats.views_timed_out.load(Relaxed);
-    tokio::time::timeout(Duration::from_secs(30), reach(&up[0].0, 5))
+    tokio::time::timeout(Duration::from_secs(30), reach(&nodes[0], 5))
         .await
         .expect("empty roads finalise");
     assert_eq!(stats.lane_blocks.load(Relaxed), 0);
@@ -2678,9 +2698,13 @@ async fn a_skipped_road_keeps_its_pushed_lane_blocks_without_fetching() {
     let _one = COMMITTEE.lock().await;
     let net = Net::new();
     let up = start(&net, 0..3).await;
-    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
     let peer = up[0].0.clone();
+    // A fresh commit log has no next index. Finalise an empty predecessor
+    // before feeding blocks so the road we skip cannot be road zero.
+    reach(&peer, 0).await;
+    let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
     let (index, _full, want) = served_road_of(&peer, 2).await;
+    assert!(index > 0);
     let next_full = serve::Data::full_commit_qc(&*peer, index + 1)
         .await
         .unwrap();
@@ -2697,12 +2721,13 @@ async fn a_skipped_road_keeps_its_pushed_lane_blocks_without_fetching() {
     // skipped road (`full: None`) and `prune_finalised_lanes` prunes `index`'s blocks.
     let member = net.open(3);
     // Advance commits next to `index` so `append_commit(index + 1)` marks `index` missed.
-    if index > 0 {
+    {
         let prev = serve::Data::full_commit_qc(&*peer, index - 1)
             .await
             .unwrap();
         let mut st = member.lock();
         member.committed(&mut st, prev.qc.unwrap()).unwrap();
+        assert_eq!(st.commits.next(), Some(index));
         st.unserved.clear();
         st.unserved_bytes = 0;
     }
@@ -3682,11 +3707,11 @@ async fn routes_by_the_committee_of_the_epoch_entered() {
             ..net.config(i)
         };
         let n = Node::open(cfg).unwrap();
+        // Once linked, a quorum can finalise empty roads and change epochs
+        // before the last member has joined.
+        assert_eq!(n.evm_shard(&sender), route(&old, &n));
         tasks.extend(join(&n, &nodes).await);
         nodes.push(n);
-    }
-    for n in &nodes {
-        assert_eq!(n.evm_shard(&sender), route(&old, n));
     }
     let _feeds: Vec<_> = nodes.iter().map(|n| feed(n.clone())).collect();
     for n in &nodes {

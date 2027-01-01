@@ -307,6 +307,51 @@ impl<'a> DistinctBundles<'a> {
         all
     }
 
+    /// Bring related round proofs into the same parsing job. A stable
+    /// counting pass on two untrusted ID bytes only changes work placement.
+    /// Keep every original lane position (including repeats) in `order`.
+    fn cluster_rounds(&mut self) {
+        let n = self.wires.len();
+        if n < BULK_WIRES
+            || !self
+                .wires
+                .iter()
+                .take(64)
+                .any(|wire| bundle::has_round_flag(wire.1))
+        {
+            return;
+        }
+        let bins = n.min(1 << 16).next_power_of_two();
+        let mut offsets = vec![0usize; bins];
+        let mut positions = Vec::with_capacity(n);
+        for (_, wire) in &self.wires {
+            let prefix = match wire {
+                [_, a, b, ..] => u16::from_be_bytes([*a, *b]),
+                _ => 0,
+            };
+            let bin = usize::from(prefix) & (bins - 1);
+            offsets[bin] += 1;
+            positions.push(bin);
+        }
+        let mut next = 0;
+        for offset in &mut offsets {
+            let count = *offset;
+            *offset = next;
+            next += count;
+        }
+        let mut sorted = vec![self.wires[0]; n];
+        for (position, &wire) in positions.iter_mut().zip(&self.wires) {
+            let offset = &mut offsets[*position];
+            *position = *offset;
+            sorted[*offset] = wire;
+            *offset += 1;
+        }
+        self.wires = sorted;
+        for (index, _) in &mut self.order {
+            *index = positions[*index];
+        }
+    }
+
     fn index(bundles: &'a [Wire<'a>]) -> Self {
         // Preserve every finalized position for metrics and scheduling, but
         // parse and verify an exact repeat only once. Include the actual lane
@@ -352,13 +397,19 @@ impl<'a> DistinctBundles<'a> {
 
 impl PreparedRoad {
     pub fn new(height: u64, bundles: &[(LaneKey, &[u8])]) -> Self {
+        let mut indexed = DistinctBundles::new(bundles);
+        indexed.cluster_rounds();
+        let bulk = indexed.wires.len() >= BULK_WIRES;
+        Self::parse(height, indexed, bulk)
+    }
+
+    fn parse(height: u64, indexed: DistinctBundles<'_>, pooled: bool) -> Self {
         let DistinctBundles {
             wires: distinct,
             order,
-        } = DistinctBundles::new(bundles);
+        } = indexed;
         // Reject malformed IDs and lane metadata before either signature check.
         let headers = bundle::RoadHeaders::new(distinct.len());
-        let pooled = distinct.len() >= BULK_WIRES;
         // Bound partially filled pages even when few wires survive parsing.
         let min_job = if pooled {
             (distinct.len() / 64).min(256)
@@ -370,8 +421,8 @@ impl PreparedRoad {
             .enumerate()
             .with_min_len(min_job)
             .map_init(
-                || bundle::RowPool::new(pooled),
-                |rows, (i, &&(lane, raw))| headers.prepare(i, raw, lane, height, rows).ok(),
+                || bundle::ParseScratch::new(pooled),
+                |scratch, (i, &&(lane, raw))| headers.prepare(i, raw, lane, height, scratch).ok(),
             )
             .collect();
 
@@ -1282,7 +1333,10 @@ mod tests {
             folded.predecode(IDS as u64 * GAS);
             let (next, got) = folded.solve(gas);
             bulk = next;
-            assert_eq!(got, reference.ingest_road_with_gas(h, input, gas));
+            // The reference parses in lane order with neither shared pages
+            // nor proof cache, even when the optimized road is large.
+            let unclustered = PreparedRoad::parse(h, DistinctBundles::index(input), false);
+            assert_eq!(got, reference.ingest_prepared_road(unclustered, gas));
             assert_eq!(
                 bulk.capacity.free_symbol_bytes,
                 reference.capacity.free_symbol_bytes
@@ -1324,6 +1378,34 @@ mod tests {
             }
             assert_eq!(symbols.len(), seen.len());
             assert_eq!(symbols.last_index(), *seen.last().unwrap());
+        }
+    }
+
+    #[test]
+    fn clustered_proofs_preserve_positions_across_collisions_and_invalid_wires() {
+        let mut wires = Vec::new();
+        for i in 0..BULK_WIRES {
+            let mut raw = vec![0; bundle::BUNDLE_HEADER_OVERHEAD];
+            raw[0] = bundle::BUNDLE_TYPE_BYTE;
+            // Deliberately put many distinct IDs in each bin.
+            raw[2] = 15 - (i % 16) as u8;
+            raw[3..11].copy_from_slice(&(i as u64).to_be_bytes());
+            raw[1 + 32 + 32] = 0x80;
+            wires.push(raw);
+        }
+        let mut input: Vec<_> = wires.iter().map(|w| ([1; 32], w.as_slice())).collect();
+        input.extend_from_within(0..32);
+        input.push(([2; 32], wires[0].as_slice()));
+        input.push(([3; 32], &[]));
+        input.push(([3; 32], &[1]));
+        let mut indexed = DistinctBundles::new(&input);
+        let before = indexed.wires.clone();
+        indexed.cluster_rounds();
+        assert_ne!(indexed.wires, before);
+        assert_eq!(indexed.order.len(), input.len());
+        for (expected, (index, len)) in input.iter().zip(indexed.order) {
+            assert_eq!(indexed.wires[index], expected);
+            assert_eq!(len, expected.1.len());
         }
     }
 

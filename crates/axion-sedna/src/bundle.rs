@@ -610,6 +610,28 @@ impl<'a> WireBundle<'a> {
 
 pub(crate) type CandidateRows = smallvec::SmallVec<[(u32, bytes::Bytes); 1]>;
 
+/// Temporary storage private to one parallel parsing job.
+#[derive(Default)]
+pub(crate) struct ParseScratch {
+    rows: RowPool,
+    proofs: Option<round::ProofCache>,
+}
+
+impl ParseScratch {
+    pub(crate) fn new(bulk: bool) -> Self {
+        Self {
+            rows: RowPool::new(bulk),
+            proofs: bulk.then(round::ProofCache::default),
+        }
+    }
+}
+
+/// A scheduling hint only. Parsing below always validates the entire wire.
+pub(crate) fn has_round_flag(raw: &[u8]) -> bool {
+    raw.get(1 + 32 + LANE_KEY_LEN)
+        .is_some_and(|b| b & round::ROUND_FLAG != 0)
+}
+
 /// Each parsing job packs short-lived rows into shared pages. A surviving row
 /// must leave its page before the next cut so one partial ID cannot pin
 /// the rest of the page outside the retained-symbol budget.
@@ -706,7 +728,7 @@ impl RoadHeaders {
         raw: &[u8],
         lane: LaneKey,
         height: u64,
-        rows: &mut RowPool,
+        scratch: &mut ParseScratch,
     ) -> Result<Candidate, BundleError> {
         let wire = WireBundle::parse(raw)?;
         wire.header
@@ -719,7 +741,13 @@ impl RoadHeaders {
         let leaf = hash.finalize().into();
         let (message, lane_check) = match &wire.auth {
             WireAuth::Signature(sig) => (wire.tx_id, Some(Box::new((leaf, *sig)))),
-            WireAuth::Round(path) => (path.message(&wire.tx_id, leaf), None),
+            WireAuth::Round(path) => {
+                let digest = match &mut scratch.proofs {
+                    Some(cache) => cache.message(path, &wire.tx_id, leaf),
+                    None => path.message(&wire.tx_id, leaf),
+                };
+                (digest, None)
+            }
         };
         let shard = usize::from(message[0]) % self.stripes.len();
         let input = HeaderInputs {
@@ -739,7 +767,7 @@ impl RoadHeaders {
             lane,
             symbols: wire
                 .symbols()
-                .map(|(i, data)| (i, rows.copy(data)))
+                .map(|(i, data)| (i, scratch.rows.copy(data)))
                 .collect(),
             lane_check,
         })
@@ -1295,7 +1323,7 @@ mod tests {
                     let headers = RoadHeaders::new(1);
                     match (
                         owned,
-                        headers.prepare(0, raw, lane, height, &mut RowPool::default()),
+                        headers.prepare(0, raw, lane, height, &mut ParseScratch::default()),
                     ) {
                         (Ok(a), Ok(b)) => {
                             let checks = headers.finish();
@@ -1345,7 +1373,7 @@ mod tests {
             .map(|(i, b)| {
                 Some(
                     headers
-                        .prepare(i, &b.encode(), b.lane, 1, &mut RowPool::default())
+                        .prepare(i, &b.encode(), b.lane, 1, &mut ParseScratch::default())
                         .unwrap(),
                 )
             })

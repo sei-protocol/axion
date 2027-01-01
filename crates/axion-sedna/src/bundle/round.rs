@@ -1,6 +1,7 @@
 //! V8 authenticates one round of addressed bundles with a single signature.
-//! Only the signed message can be shared. Always derive it independently
-//! from this lane, its exact rows and its authentication path.
+//! Derive every lane's message from its own rows and authentication path.
+//! Shared work is limited to hashes with identical inputs and the final
+//! signature check on an identical header and message.
 use super::*;
 
 pub(super) const ROUND_FLAG: u8 = 0x80;
@@ -111,17 +112,81 @@ impl<'a> ProofRef<'a> {
         }
     }
 
-    pub(super) fn message(&self, tx_id: &[u8; 32], mut hash: [u8; 32]) -> [u8; 32] {
-        let mut index = self.index;
+    pub(super) fn message(&self, tx_id: &Hash, leaf: Hash) -> Hash {
+        message(
+            tx_id,
+            self.count,
+            &self.root(leaf, |_, left, right| node(left, right)),
+        )
+    }
+
+    fn root(&self, mut hash: Hash, mut parent: impl FnMut(usize, &Hash, &Hash) -> Hash) -> Hash {
+        // Use the same one-based heap positions as the signer.
+        let mut pos = (1usize << self.siblings.len()) + usize::from(self.index);
         for sibling in self.siblings {
-            hash = if index & 1 == 0 {
-                node(&hash, sibling)
+            hash = if pos & 1 == 0 {
+                parent(pos / 2, &hash, sibling)
             } else {
-                node(sibling, &hash)
+                parent(pos / 2, sibling, &hash)
             };
-            index >>= 1;
+            pos >>= 1;
         }
-        message(tx_id, self.count, &hash)
+        hash
+    }
+}
+
+type Hash = [u8; 32];
+
+#[derive(Clone, Copy)]
+struct Branch {
+    left: Hash,
+    right: Hash,
+    hash: Hash,
+}
+
+// Each parsing job keeps a bounded set of hashes. Position only selects
+// a slot. Even an adjacent lane with the same ID must supply both exact,
+// ordered inputs at each level, starting with its independently hashed leaf.
+// Cache the top six levels (one-based slots 1..=63), regardless of
+// the number of lanes. Deeper nodes are hashed directly.
+const CACHE_SLOTS: usize = 1 << 6;
+
+#[derive(Default)]
+pub(super) struct ProofCache {
+    nodes: Vec<Option<Branch>>,
+    last: Option<(Hash, u16, Hash, Hash)>,
+}
+
+impl ProofCache {
+    pub(super) fn message(&mut self, proof: &ProofRef<'_>, tx_id: &Hash, leaf: Hash) -> Hash {
+        if self.nodes.is_empty() {
+            self.nodes.resize(CACHE_SLOTS, None);
+        }
+        let root = proof.root(leaf, |pos, left, right| {
+            let Some(slot) = self.nodes.get_mut(pos) else {
+                return node(left, right);
+            };
+            if let Some(b) = slot {
+                if b.left == *left && b.right == *right {
+                    return b.hash;
+                }
+            }
+            let hash = node(left, right);
+            *slot = Some(Branch {
+                left: *left,
+                right: *right,
+                hash,
+            });
+            hash
+        });
+        if let Some((id, count, previous, digest)) = &self.last {
+            if id == tx_id && *count == proof.count && *previous == root {
+                return *digest;
+            }
+        }
+        let digest = message(tx_id, proof.count, &root);
+        self.last = Some((*tx_id, proof.count, root, digest));
+        digest
     }
 }
 
@@ -153,5 +218,51 @@ pub(super) fn sign(sk: &SigningKey, tx_id: &[u8; 32], bundles: &mut [Bundle]) {
             index: i as u16,
             siblings,
         });
+    }
+}
+
+#[test]
+fn cached_messages_match_independent_folds_after_every_input_change() {
+    // Keep an independent reference using the original zero-based path.
+    let mut cache = ProofCache::default();
+    let mut check = |count, index, siblings: &[Hash], id: Hash, leaf: Hash| {
+        let mut hash = leaf;
+        let mut position = index;
+        for sibling in siblings {
+            hash = if position & 1 == 0 {
+                node(&hash, sibling)
+            } else {
+                node(sibling, &hash)
+            };
+            position >>= 1;
+        }
+        let proof = ProofRef {
+            count,
+            index,
+            siblings,
+        };
+        assert_eq!(cache.message(&proof, &id, leaf), message(&id, count, &hash));
+    };
+
+    // Identical path, then its sibling lane with the same parent and root.
+    let path = [[2; 32], [3; 32]];
+    check(4, 0, &path, [9; 32], [1; 32]);
+    check(4, 0, &path, [9; 32], [1; 32]);
+    check(4, 1, &[[1; 32], [3; 32]], [9; 32], [2; 32]);
+    for count in [3, 5, 21, 32, 33, 64, 65, u16::MAX] {
+        let mut path: Vec<Hash> = (0..depth(count)).map(|level| [level as u8; 32]).collect();
+        for index in [0, 1, count - 1] {
+            check(count, index, &path, [1; 32], [2; 32]);
+            check(count, index, &path, [3; 32], [2; 32]);
+            check(count, index, &path, [3; 32], [4; 32]);
+            for i in 0..path.len() {
+                path[i][31] ^= 1;
+                check(count, index, &path, [3; 32], [4; 32]);
+            }
+        }
+        if depth(count) == depth(count - 1) && count > 3 {
+            check(count, 0, &path, [3; 32], [4; 32]);
+            check(count - 1, 0, &path, [3; 32], [4; 32]);
+        }
     }
 }

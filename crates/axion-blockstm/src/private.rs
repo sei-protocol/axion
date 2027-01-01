@@ -449,12 +449,14 @@ impl BlockStm {
             };
             gas = gas.saturating_sub(result.tx_gas_used());
         }
-        // Keep several short queues per worker so that a slow call does not
-        // strand the other workers. The proof treats each queue separately.
+        // A predicted range builds its own VM and must prove a closing
+        // balance for each shared recipient. Keep two ranges per worker
+        // for load balancing. Leave independent queues at their usual width.
+        let per_worker = if plan.credits.is_empty() { 4 } else { 2 };
         let queues = self
             .workers
             .get()
-            .saturating_mul(4)
+            .saturating_mul(per_worker)
             .min(suffix.len().div_ceil(16));
         let width = suffix.len().div_ceil(queues);
         let (homes, count) = plan.homes(prefix.outcomes.len(), suffix.len(), width);

@@ -188,6 +188,27 @@ fn adjacent_queues_certify_separately_with_extra_storage_reads() {
 }
 
 #[test]
+fn predicted_ranges_check_the_boundary_between_two_worker_shares() {
+    // With two workers and four opening calls, the 92-call suffix
+    // splits into four ranges of 23. Opposite adjustments inside the
+    // first range cancel. A correction at 27 crosses the boundary.
+    let adjust = hex!("8060041481600514900301");
+    for (second, accept) in [(26, true), (27, false)] {
+        let (mut stm, env, txs, state) = credits(
+            &adjust,
+            |i| match i {
+                6 => 4,
+                n if n == second => 5,
+                _ => 1,
+            },
+            U256::from(71),
+        );
+        stm.workers = NonZeroUsize::new(2).unwrap();
+        check_credit_trial(&stm, &env, &txs, &state, accept);
+    }
+}
+
+#[test]
 fn shared_credit_checks_each_boundary_even_when_the_final_sum_matches() {
     // Amount 4 credits 5 and amount 5 credits 4. In a single queue the
     // real intermediate balance must be visible to the log and return.

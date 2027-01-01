@@ -2796,7 +2796,6 @@ async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() 
     assert!(parallel >= 2, "expected at least 2 missing blocks");
     let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let barrier = Arc::new(tokio::sync::Barrier::new(parallel));
-    let parallel_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut _tasks = Vec::new();
     for _ in 0..3 {
         let (x, y) = tokio::io::duplex(1 << 20);
@@ -2813,23 +2812,17 @@ async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() 
         let blocks = want.clone();
         let entered = entered.clone();
         let barrier = barrier.clone();
-        let parallel_ok = parallel_ok.clone();
         _tasks.push(tokio::spawn(async move {
             while let Ok(stream) = GET_BLOCK.serve(&server).await {
                 let blocks = blocks.clone();
                 let entered = entered.clone();
                 let barrier = barrier.clone();
-                let parallel_ok = parallel_ok.clone();
                 tokio::spawn(async move {
                     let Ok(req) = stream.recv_msg::<GetBlockReq>().await else {
                         return;
                     };
-                    if entered.fetch_add(1, Relaxed) < parallel
-                        && tokio::time::timeout(Duration::from_secs(5), barrier.wait())
-                            .await
-                            .is_ok()
-                    {
-                        parallel_ok.store(true, Relaxed);
+                    if entered.fetch_add(1, Relaxed) < parallel {
+                        barrier.wait().await;
                     }
                     let offset = req.pos.and_then(|p| p.offset).unwrap_or(0) as usize;
                     let block = blocks.get(offset).and_then(Clone::clone);
@@ -2843,12 +2836,9 @@ async fn fill_from_deduplicates_and_parallelises_fetches_across_delayed_peers() 
         ));
     }
 
-    until_served(&member, index, &want).await;
-
-    assert!(
-        parallel_ok.load(Relaxed),
-        "missing blocks should be fetched in parallel across peers"
-    );
+    tokio::time::timeout(Duration::from_secs(10), until_served(&member, index, &want))
+        .await
+        .expect("missing blocks should be fetched in parallel across peers");
 
     assert_eq!(
         member.stats.fetches.load(Relaxed),

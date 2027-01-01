@@ -192,7 +192,8 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
                     "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
                     probe_deadline,
                 )
-                .is_some()
+                .is_some_and(|body| body.contains("axion_"))
+                    && validator.child.try_wait().unwrap().is_none()
                 {
                     break 'launch (validator, rpc, metrics);
                 }

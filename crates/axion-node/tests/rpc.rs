@@ -818,6 +818,8 @@ async fn routes_transactions_to_their_owner() {
             })
             .await
             .unwrap_or_else(|_| panic!("{scheme}: owner did not receive first routed tx"));
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert!(send(pay(1)).await.is_ok(), "{scheme}");
         assert!(send("0x02".into()).await.is_err(), "{scheme}");
@@ -1077,7 +1079,7 @@ async fn simulations_leave_the_chain_unlocked() {
     let ran = started.elapsed();
     assert!(call.await.expect("join").is_err(), "it runs out of gas");
     assert!(
-        longest * 2 < ran,
+        longest * 10 < ran,
         "waited {longest:?} for the lock during a {ran:?} simulation"
     );
 }

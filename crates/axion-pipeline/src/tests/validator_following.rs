@@ -326,13 +326,23 @@ async fn check_stalled_download(buffering: bool) {
 
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
-    check_decoded_roads(false, false).await;
-    check_decoded_roads(true, false).await;
+    check_decoded_roads(false, false, recoverer(false).unwrap()).await;
+    check_decoded_roads(true, false, recoverer(false).unwrap()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_reward_evidence_round_trips_through_a_live_validator() {
-    check_decoded_roads(true, true).await;
+    check_decoded_roads(true, true, recoverer(false).unwrap()).await;
+}
+
+#[cfg(feature = "sedna")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_recovery_worker_follows_across_sedna_activation() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    check_decoded_roads(true, true, Arc::new(pool)).await;
 }
 
 const GRACE: u64 = 12;
@@ -438,7 +448,7 @@ pub(super) fn chain_from_genesis(doc: &Value) -> Chain {
     }
 }
 
-async fn check_decoded_roads(idle: bool, score: bool) {
+async fn check_decoded_roads(idle: bool, score: bool, recovery: Arc<rayon::ThreadPool>) {
     use axion_gov::{
         distribution,
         solstorage::{map_u64, map_word, slot},
@@ -498,7 +508,7 @@ async fn check_decoded_roads(idle: bool, score: bool) {
         tokio::sync::watch::channel(1).1,
         Some(2),
         Arc::new(Senders::default()),
-        recoverer(false).unwrap(),
+        recovery,
         saved_rows,
         roads_tx,
     ));

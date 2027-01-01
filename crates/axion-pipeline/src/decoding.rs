@@ -311,10 +311,12 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     saved_rows: SavedRows,
     roads: mpsc::Sender<Result<Fetched>>,
 ) {
-    // Give the preparation stage one of the existing fetched slots.
-    // Inactive chains retain the original fetch and decode path.
+    // With only one recovery worker, preparing the next cut can only
+    // delay ingestion on a busy pool. Keep all four fetch slots then.
     #[cfg(feature = "sedna")]
-    let fetch_slots = FETCHED_AHEAD - usize::from(network.sedna_height.is_some());
+    let overlap = network.sedna_height.is_some() && recoverer.current_num_threads() > 1;
+    #[cfg(feature = "sedna")]
+    let fetch_slots = FETCHED_AHEAD - usize::from(overlap);
     #[cfg(not(feature = "sedna"))]
     let fetch_slots = FETCHED_AHEAD;
     let (fetched_tx, mut fetched_rx) = mpsc::channel(fetch_slots);
@@ -376,15 +378,13 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
         accumulator.with_ingress_cache(Arc::clone(&ingress)),
     ));
     #[cfg(feature = "sedna")]
-    let _preparing = network.sedna_height.map(|_| {
-        let (tx, rx) = mpsc::channel(1);
-        let raw = std::mem::replace(&mut fetched_rx, rx);
+    let mut inline = network.sedna_height.map(|_| {
         let network = network.clone();
         let senders = Arc::clone(&senders);
         let recoverer = Arc::clone(&recoverer);
         // Keep only stateless work here. The consumer still owns every
         // parent read, budget decision and accumulator update in road order.
-        Aborting(tokio::spawn(prepare_ahead(raw, tx, move |mut road| {
+        move |mut road: Incoming| {
             let network = network.clone();
             let ingress = Arc::clone(&ingress);
             let senders = Arc::clone(&senders);
@@ -411,9 +411,24 @@ pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                 }
                 Ok(road)
             }
-        })))
+        }
     });
+    #[cfg(feature = "sedna")]
+    let _preparing = if overlap {
+        inline.take().map(|prepare| {
+            let (tx, rx) = mpsc::channel(1);
+            let raw = std::mem::replace(&mut fetched_rx, rx);
+            Aborting(tokio::spawn(prepare_ahead(raw, tx, prepare)))
+        })
+    } else {
+        None
+    };
     while let Some(block) = fetched_rx.recv().await {
+        #[cfg(feature = "sedna")]
+        let block = match (&inline, block) {
+            (Some(prepare), Ok(road)) => prepare(road).await,
+            (_, block) => block,
+        };
         let decoded = match block {
             Ok(Incoming {
                 input,

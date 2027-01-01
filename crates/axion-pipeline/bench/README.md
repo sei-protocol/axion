@@ -1235,3 +1235,117 @@ Use [stages.py](../../axion-giga/examples/frontier/stages.py) with
 `CHECK_OUTPUT=1` separately with one pass to compare each outcome
 against sequential execution. Both drivers also check gas and five
 hashes per road. The staged driver checks receipt counts.
+
+## ERC-20 follower worker pools
+
+On a shared host with nine logical CPUs, six execution workers, eight
+recovery workers and two sealing workers improved the median replay
+throughput on cached ERC-20 calls. Other workloads lost throughput.
+The branch keeps the existing node defaults.
+
+The baseline was **9/8/8**, the follower defaults at this CPU budget.
+The three counts are execution, sender recovery and sealing, in that
+order. We set them explicitly for both arms. To test **6/8/2** on a
+follower, set these variables before starting the process.
+
+```sh
+export RAYON_NUM_THREADS=6 AXION_RECOVER_THREADS=8 AXION_SEAL_THREADS=2
+```
+
+### Signed ERC-20 replays
+
+Each [recorded pair](follower-worker-pools.csv) compares the same
+release test binary in two processes on 20,000 signed inputs.
+Positive throughput changes mean faster replays. The median uses
+baseline wall time divided by test wall time, minus one, for each
+pair. The pooled result uses the sums of those times. CPU saving is
+one minus test CPU time divided by baseline CPU time. All 404 pairs
+are included in the CSV.
+
+| Pools | Sender cache | Pairs | Median throughput | Pooled throughput | Faster runs | Median CPU saving | Lower CPU runs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 6/8/2 | 0% | 72 | +2.87% | +0.48% | 44 | +5.80% | 54 |
+| 6/8/2 | 50% | 48 | +7.65% | +17.28% | 33 | +10.37% | 45 |
+| 6/8/2 | 100% | 72 | +11.97% | +10.67% | 47 | +19.37% | 64 |
+| 6/2/2 | 0% | 12 | −42.58% | −38.39% | 0 | +19.16% | 11 |
+| 6/2/2 | 50% | 12 | −28.80% | −26.28% | 2 | +17.30% | 9 |
+| 6/2/2 | 75% | 12 | −1.45% | +6.25% | 6 | +19.00% | 12 |
+| 6/2/2 | 90% | 12 | +12.00% | +13.61% | 9 | +21.48% | 12 |
+| 6/2/2 | 100% | 60 | +14.00% | +21.32% | 48 | +26.17% | 57 |
+
+With a full cache, 6/8/2 gained 9.66% at the median in forward
+order and 12.81% in reverse. Median planning time outside the engine
+fell 20.76% and apply time fell 22.89%. Engine time increased 1.97%
+and sealing took 45.37% longer, but the median wait for sealing was
+zero under both settings. Sealing overlaps the next plan. These
+intervals cannot be added. With an empty cache, the pooled gain was
+only 0.48% and the reverse order lost 0.71%.
+
+With two recovery workers, the consumer stalled 418 times in 468
+opportunities on empty-cache replays, 214 times at 75% coverage and
+once at 90%. The baseline had no stalls in those runs. Saving CPU
+can cost throughput if recovery cannot feed the executor.
+
+### Limits and controls
+
+The four additional workloads together lost 19.65% median throughput
+with a full cache and 5.03% with an empty cache on 6/8/2. There were
+16 pairs per profile. On `flow-zipf` the candidate lost all four
+full-cache comparisons. A smaller execution pool also changes the
+Block-STM worker count and the threshold for grouping repeated
+recipients. The measurements do not separate that change from CPU
+competition. These are offline follower replays, with no network,
+consensus, disk or live admission load.
+
+On the three-workload subset, reducing only the execution pool gave
++21.89% at the median with a full cache and −12.30% with an empty
+one. Reducing only the sealing pool gave −6.18% and +11.66%
+respectively. These comparisons have just 12 pairs per profile.
+Running identical 9/8/8 settings on both sides also produced large
+median differences, −15.05% with a full cache and −11.33% with an
+empty one. The smaller trials alone cannot establish the contribution
+of each pool.
+
+### Reproduce the worker pool comparison
+
+Use the Linux release test executable from `2639b03`, built with
+`cargo test --release --locked --lib -p axion-pipeline --features pq,exact-repair --no-run`.
+Both sides use engine 1, the system test allocator, the forwarded
+sender cache and bulk worker priority. For example, with `BIN` set
+to the executable and `LOADS` to the signed fixtures, run the
+forward half of the `steady` series as follows.
+
+```sh
+export ENGINE=1 ROAD=500 PROFILES=0,50,100 PASSES=4
+export AXION_FOLLOW_BULK=1 AXION_FOLLOW_ORACLE=1
+export AXION_FOLLOW_ENGINE_TIME=1 AXION_FOLLOW_CPU_TIME=1
+export RAYON_NUM_THREADS=9 AXION_RECOVER_THREADS=8 AXION_SEAL_THREADS=8
+export AXION_FOLLOW_BENCH="$LOADS/blend-erc20,$LOADS/multi-held,$LOADS/multi-2,$LOADS/multi-8,$LOADS/multi-16,$LOADS/skew-8"
+python3 -B crates/axion-pipeline/bench/paired.py "$BIN" "$BIN" steady-fwd \
+    --candidate-env RAYON_NUM_THREADS=6 --candidate-env AXION_RECOVER_THREADS=8 \
+    --candidate-env AXION_SEAL_THREADS=2 --samples
+```
+
+For the reverse half, reverse the fixture list, swap baseline and
+candidate settings and use a new directory. The driver alternates which
+process runs first. The CSV always labels 9/8/8 as `base` after restoring the
+orientation of the reverse runs. Pool codes omit the separators.
+The sequential gas reference and five hashes matched on every road.
+
+The six workloads above form the full set. The subset includes
+`blend-erc20`, `multi-8` and `skew-8` in that order. The additional
+workloads are `transfer`, `transfer-hub`, `clob-shared` and `flow-zipf`.
+Each series ran in both directions. The table above combines `wide`
+with `steady` and `compact` with `mix`. At full coverage the latter
+therefore gives more weight to the subset.
+
+| Series | Test pools | Fixtures | Profiles in order | Passes per direction |
+|---|---|---|---|---:|
+| compact | 6/2/2 | Full | 100 | 4 |
+| wide | 6/8/2 | Full | 100, 0 | 2 |
+| mix | 6/2/2 | Subset | 0, 50, 75, 90, 100 | 2 |
+| steady | 6/8/2 | Full | 0, 50, 100 | 4 |
+| hold | 6/8/2 | Additional | 100, 0 | 2 |
+| exec | 6/8/8 | Subset | 100, 0 | 2 |
+| seal | 9/8/2 | Subset | 100, 0 | 2 |
+| control | 9/8/8 | Subset | 100, 0 | 2 |

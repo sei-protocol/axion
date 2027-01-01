@@ -38,6 +38,7 @@ fn credit_slot(account: &revm::state::Account, tx: &DecodedTx) -> Option<U256> {
 }
 
 pub(super) struct Calls {
+    workers: usize,
     target: Address,
     long: Vec<Vec<usize>>,
     short: Vec<Vec<usize>>,
@@ -71,6 +72,7 @@ impl Calls {
             return None;
         }
         let whole = |distinct_keys| Self {
+            workers: stm.workers.get(),
             target: target.into(),
             long: vec![(0..txs.len()).collect()],
             short: Vec::new(),
@@ -116,6 +118,7 @@ impl Calls {
             .partition(|g| g.len() <= share);
         groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.len()), g[0]));
         Some(Self {
+            workers: stm.workers.get(),
             target: target.into(),
             long: groups,
             short,
@@ -151,9 +154,31 @@ impl Calls {
         if self.by_argument() {
             return Some(Vec::new());
         }
-        let mut heads: Vec<_> = groups.map(|g| g[0]).collect();
+        // Waiting for the last small group can serialize most of a
+        // skewed road. Once all long groups are known, keep short groups
+        // separate if discovery would take another probe window.
+        let mut heads: Vec<_> = self.long.iter().map(|g| g[0]).collect();
+        let last_long = *heads.iter().max()?;
+        if self.short.iter().all(|g| g[0] < last_long + MAX_PREFIX) {
+            heads.extend(self.short.iter().map(|g| g[0]));
+        }
         heads.sort_unstable();
-        (*heads.last()? < MAX_CREDIT_PREFIX.min(txs.len() / 4)).then_some(heads)
+        let prefix = *heads.last()? + 1;
+        if prefix > MAX_CREDIT_PREFIX.min(txs.len() / 4) {
+            return None;
+        }
+        // When each group can have its own worker, compare the cost
+        // of the largest queue (plus two opening calls) with the best
+        // possible split after discovery. This assumes equal call cost.
+        // Exclude singletons that would need additional queues.
+        if self.short.is_empty()
+            && self.long.len() <= self.workers
+            && self.long[0].len() + 2 <= prefix + (txs.len() - prefix).div_ceil(self.workers)
+            && self.long.iter().map(Vec::len).sum::<usize>() == txs.len()
+        {
+            heads.clear();
+        }
+        Some(heads)
     }
 
     fn mixed_prefix(
@@ -196,6 +221,11 @@ impl Calls {
             }
         })?;
         if matches!(run, PrefixRun::Stopped(_)) {
+            if heads.is_empty() {
+                // Commit to per-argument queues only after the trial
+                // starts. A declined probe can still use the STM groups.
+                self.short.append(&mut self.long);
+            }
             self.credits = credits;
         } else {
             METRICS
@@ -319,20 +349,32 @@ impl Calls {
         self.by_argument() || !self.credits.is_empty()
     }
 
-    /// Repeated arguments get separate queues. Pack the remaining
-    /// singletons in order. Never use these non-contiguous assignments
-    /// with predicted balances, which require consecutive ranges.
+    /// Predicted calls retain their original range, even if some
+    /// positions move to independent queues. Only whole short groups
+    /// without predicted balances can leave those ranges.
     pub(super) fn homes(&self, start: usize, n: usize, width: usize) -> (Vec<usize>, usize) {
-        if !self.by_argument() {
-            return ((0..n).map(|i| i / width).collect(), n.div_ceil(width));
-        }
-        let mut homes = vec![usize::MAX; n];
+        let (mut homes, ranges) = if self.by_argument() {
+            (vec![usize::MAX; n], 0)
+        } else {
+            let homes = (0..n).map(|i| i / width).collect();
+            let ranges = n.div_ceil(width);
+            // The mixed prefix predicted either all repeated arguments
+            // or just the long ones. In the latter case the short ones
+            // still need their own queues after the ordered ranges.
+            if self.credits.is_empty() || self.credits.len() != self.long.len() {
+                return (homes, ranges);
+            }
+            (homes, ranges)
+        };
         for (lane, group) in self.short.iter().enumerate() {
             for &i in group {
                 if i >= start {
-                    homes[i - start] = lane;
+                    homes[i - start] = ranges + lane;
                 }
             }
+        }
+        if ranges != 0 {
+            return (homes, ranges + self.short.len());
         }
         let mut singles = 0usize;
         for lane in &mut homes {

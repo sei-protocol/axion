@@ -94,7 +94,7 @@ impl Lane {
         positions: &[usize],
         key: U256,
         mut value: U256,
-    ) -> Option<U256> {
+    ) -> Option<()> {
         assert_eq!(lanes.len(), (txs.len() - start).div_ceil(width));
         // The opening already includes all matches before the suffix.
         // Visit just this argument's positions, but emit every boundary,
@@ -114,7 +114,7 @@ impl Lane {
                 closing: value,
             });
         }
-        Some(value)
+        Some(())
     }
 
     fn run(
@@ -126,7 +126,9 @@ impl Lane {
         empty_prefix: bool,
     ) -> Result<bool, EngineError> {
         if queue.is_empty() {
-            return Ok(self.boundaries.is_empty());
+            // All calls in this range may have moved to independent
+            // queues. An empty range can only carry balances through.
+            return Ok(self.boundaries.iter().all(|b| b.opening == b.closing));
         }
         let mut evm = block.evm_with_slots(Slots {
             target,
@@ -251,7 +253,7 @@ struct Certified {
 
 // A private trial only accepts executed calls. Every position must be
 // overwritten before it can pass the ordered gas check below.
-fn append_slots(outcomes: &mut Vec<Outcome>, n: usize) -> &mut [Outcome] {
+fn append_outcomes(outcomes: &mut Vec<Outcome>, n: usize) -> &mut [Outcome] {
     let start = outcomes.len();
     outcomes.resize_with(start + n, || Outcome::Rejected(Refusal::GasLimitReached));
     &mut outcomes[start..]
@@ -298,7 +300,25 @@ fn certify(
         }
         gas = gas.saturating_sub(result.tx_gas_used());
     }
-    let mut cells = Vec::with_capacity(lanes.iter().map(|l| l.cells.len()).sum());
+    // The ordered ranges proved every intermediate boundary and
+    // removed the corresponding cells. Represent them as one writer
+    // per balance so even a read in an independent queue rejects the
+    // trial. Its observed balance could have been out of order.
+    let closing = lanes
+        .iter()
+        .rfind(|l| !l.boundaries.is_empty())
+        .map_or(&[][..], |lane| lane.boundaries.as_slice());
+    let mut cells =
+        Vec::with_capacity(closing.len() + lanes.iter().map(|l| l.cells.len()).sum::<usize>());
+    cells.extend(closing.iter().map(|b| {
+        (
+            b.key,
+            Cell {
+                value: b.closing,
+                written: true,
+            },
+        )
+    }));
     let mut fee = U256::ZERO;
     for lane in &mut lanes {
         cells.extend(lane.cells.drain());
@@ -337,7 +357,7 @@ pub(super) fn attempt(
         fee,
     })) = certify(
         block,
-        append_slots(&mut results, block.txs.len() - start),
+        append_outcomes(&mut results, block.txs.len() - start),
         homes,
         Lane::empty(workers),
         gas,
@@ -431,15 +451,14 @@ impl BlockStm {
         let width = suffix.len().div_ceil(queues);
         let (homes, count) = plan.homes(prefix.outcomes.len(), suffix.len(), width);
         let mut lanes = Lane::empty(count);
-        let mut closing = Vec::with_capacity(plan.credits.len());
         for &(head, key) in &plan.credits {
-            let Some(value) = prefix
+            let Some(()) = prefix
                 .changes
                 .get(&target)
                 .and_then(|a| a.storage.get(&key))
                 .and_then(|&v| {
                     Lane::predict(
-                        &mut lanes,
+                        lanes.get_mut(..suffix.len().div_ceil(width))?,
                         txs,
                         prefix.outcomes.len(),
                         width,
@@ -451,7 +470,6 @@ impl BlockStm {
             else {
                 return Ok(None);
             };
-            closing.push((key, value));
         }
         let overlay = Overlay {
             base: state,
@@ -462,7 +480,7 @@ impl BlockStm {
         // The sequential prefix reserved room for the entire road.
         // Each queue owns disjoint positions. Failure drops the whole
         // tentative prefix, including any partially filled suffix.
-        let results = append_slots(&mut prefix.outcomes, suffix.len());
+        let results = append_outcomes(&mut prefix.outcomes, suffix.len());
         let result = certify(&block, results, &homes, lanes, gas, &mut discarded, true);
         drop(block);
         // A bad opening or two recipients sharing one slot can lead the
@@ -484,7 +502,6 @@ impl BlockStm {
                 .fetch_add(discarded as u64, Relaxed);
             return Ok(None);
         };
-        storage.extend(closing);
         // The opening calls touched the destination. Its account is
         // already present and no suffix call changed its fields.
         let Some(destination) = prefix.changes.get_mut(&target) else {

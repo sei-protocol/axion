@@ -374,6 +374,108 @@ fn short_credit_groups_keep_order_and_require_exclusive_slots() {
 }
 
 #[test]
+fn short_queues_must_not_read_or_write_a_predicted_balance() {
+    // All calls log and return slot 130. When recipient 2 is hot, a
+    // short queue could see a stale value without ever writing it.
+    // Recipient 129 instead aliases recipient 1 through the mask.
+    for (hot, late, accept) in [(1, 4, true), (2, 4, false), (1, 2, false), (1, 129, false)] {
+        let (stm, env, txs, state) = mixed_credits(&hex!("607f16"), |i| {
+            let key = match i {
+                // Leave both an interior range and the last range empty.
+                18..=33 | 57 => late,
+                44 | 82..=95 => 3,
+                _ => hot,
+            };
+            (key, (i % 5 + 1) as u8)
+        });
+        let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+        let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+        else {
+            panic!("missing mixed trial");
+        };
+        assert_eq!(prefix.outcomes.len(), 2);
+        assert_eq!(plan.credits, vec![(0, U256::from(128 + hot))]);
+        let trial = stm
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+            .unwrap();
+        let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        assert_eq!(trial.as_ref(), accept.then_some(&expected));
+        assert_eq!(
+            stm.execute(&env, &txs, &state, &NoNatives).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn short_group_can_span_a_prefix_with_two_predicted_balances() {
+    // Recipients 1 and 3 need predictions. Recipient 4 is first in the
+    // opening and its remaining calls must see that original credit.
+    let code = hex!("60243533540333556004356080018054602435018091555f5260205ff3");
+    let (stm, env, txs, state) = funded_credits(
+        &code,
+        |i| {
+            let key = match i {
+                0 | 30 | 59 | 90 => 4,
+                33 | 77 => 5,
+                _ if i % 2 == 0 => 1,
+                _ => 3,
+            };
+            (key, (i % 5 + 1) as u8)
+        },
+        U256::ZERO,
+    );
+    let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+    let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+    else {
+        panic!("missing mixed trial");
+    };
+    assert_eq!(prefix.outcomes.len(), 3);
+    assert_eq!(
+        plan.credits,
+        vec![(1, U256::from(131)), (2, U256::from(129))]
+    );
+    let trial = stm
+        .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+        .unwrap();
+    let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+    assert_eq!(trial.as_ref(), Some(&expected));
+}
+
+#[test]
+fn discovery_cost_can_favour_intact_queues() {
+    // Three 32-call groups on four workers. The last group's first
+    // occurrence controls how much work prediction would serialize.
+    let code = hex!("60243533540333556004356080018054602435018091555f5260205ff3");
+    for first in [2, 16] {
+        let (stm, env, txs, state) = funded_credits(
+            &code,
+            |i| {
+                let key = if (first..first + 32).contains(&i) {
+                    3
+                } else {
+                    1 + (i % 2) as u8
+                };
+                (key, (i % 5 + 1) as u8)
+            },
+            U256::ZERO,
+        );
+        let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+        let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+        else {
+            panic!("missing balanced trial");
+        };
+        assert_eq!(prefix.outcomes.len(), if first == 2 { 3 } else { 2 });
+        assert_eq!(plan.credits.is_empty(), first == 16);
+        let trial = stm
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+            .unwrap();
+        let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        assert_eq!(trial.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
 fn mixed_credits_use_the_exact_prefix_at_the_discovery_limit() {
     // The second repeated recipient appears at the last affordable
     // position. Earlier unrelated calls and deposits must all be retained.

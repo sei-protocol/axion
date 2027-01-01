@@ -8,15 +8,16 @@ from statistics import median
 
 TIMERS = "wall first empty decode full plan seal apply wait_seal wait_plan".split()
 POOL_TIMERS = ("exec_cpu", "exec_wait", "recover_cpu", "recover_wait", "seal_cpu", "seal_wait")
-RECORD = re.compile(r"(?:^|\s)(cpu_time|engine_time|engine_decode_ns|pool_time|overlap),")
+RECORD = re.compile(r"(?:^|\s)(cpu_time|engine_time|engine_decode_ns|engine_seal_ns|pool_time|overlap),")
 
 
-def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None, time_pool=None):
+def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None, time_pool=None,
+             time_seal=None):
     """Auto-detect optional timers, or require a setting on every replay."""
     groups = defaultdict(dict)
     engines = {}
     cpu = {}
-    intersections = {}
+    intersections = {"engine_decode_ns": {}, "engine_seal_ns": {}}
     pools = {}
     fields = "roads hits misses ready stalls".split() + TIMERS
     with open(path) as stream:
@@ -37,12 +38,12 @@ def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None, time_p
                 raise ValueError(f"duplicate or invalid pool timing {line}")
             pools[sample] = dict(zip(POOL_TIMERS, map(int, values)))
             continue
-        if marker == "engine_decode_ns":
+        if marker in intersections:
             name, mode, rep, profile, nanos = payload.split(",")
             sample = profile, (name, mode, int(rep))
-            if sample in intersections:
-                raise ValueError(f"duplicate engine/decode overlap {line}")
-            intersections[sample] = int(nanos)
+            if sample in intersections[marker] or not nanos.isdecimal():
+                raise ValueError(f"duplicate or invalid overlap {line}")
+            intersections[marker][sample] = int(nanos)
             continue
         if marker == "cpu_time":
             name, mode, rep, profile, nanos = payload.split(",")
@@ -90,16 +91,19 @@ def read_log(path, *, time_engine=None, time_cpu=None, time_overlap=None, time_p
             if calls <= 0 or calls != row["roads"] or not 0 < nanos <= row["plan"] <= row["wall"]:
                 raise ValueError(f"invalid engine calls or timing for {key} profile {profile}")
             row.update(engine_calls=calls, engine=nanos, plan_minus_engine=row["plan"] - nanos)
-    if time_overlap is not None and bool(intersections) != time_overlap:
-        raise ValueError(f"overlap timing does not match AXION_FOLLOW_OVERLAP_TIME in {path}")
-    if intersections:
-        if not engines or intersections.keys() != samples:
-            raise ValueError(f"unmatched engine/decode overlap in {path}")
-        for (profile, key), nanos in intersections.items():
+    for stage, required, flag in (("decode", time_overlap, "AXION_FOLLOW_OVERLAP_TIME"),
+                                  ("seal", time_seal, "AXION_FOLLOW_SEAL_TIME")):
+        times = intersections[f"engine_{stage}_ns"]
+        if required is not None and bool(times) != required:
+            raise ValueError(f"engine/{stage} overlap timing does not match {flag} in {path}")
+        if times and (not engines or times.keys() != samples):
+            raise ValueError(f"unmatched engine/{stage} overlap in {path}")
+        for (profile, key), nanos in times.items():
             row = groups[profile][key]
-            if not 0 <= nanos <= min(row["engine"], row["decode"]) or (profile == "inline" and nanos):
-                raise ValueError(f"invalid engine/decode overlap for {key} profile {profile}")
-            row["engine_decode"] = nanos
+            inline_decode = stage == "decode" and profile == "inline"
+            if not 0 <= nanos <= min(row["engine"], row[stage]) or (inline_decode and nanos):
+                raise ValueError(f"invalid engine/{stage} overlap for {key} profile {profile}")
+            row[f"engine_{stage}"] = nanos
     if time_pool is not None and bool(pools) != time_pool:
         raise ValueError(f"pool timing does not match AXION_FOLLOW_POOL_TIME in {path}")
     if pools:
@@ -123,7 +127,7 @@ def combine(paths):
 def report(groups):
     timers = TIMERS.copy()
     for fields, label in ((("cpu",), "CPU"), (("engine_decode",), "engine/decode overlap"),
-                          (POOL_TIMERS, "pool")):
+                          (("engine_seal",), "engine/seal overlap"), (POOL_TIMERS, "pool")):
         settings = {fields[0] in row for data in groups.values() for row in data.values()}
         if len(settings) > 1:
             raise ValueError(f"cannot combine replays with and without {label} timing")

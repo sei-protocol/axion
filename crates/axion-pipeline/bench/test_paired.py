@@ -25,10 +25,13 @@ class PairedTests(unittest.TestCase):
                 # Each setting occupies either the outer or the inner pair.
                 self.assertEqual(row[0] % 2, row[3] % 2)
 
-    def run_controls(self, count=20000, time_overlap=False, time_pool=False, **options):
+    def run_controls(self, count=20000, time_overlap=False, time_pool=False, time_seal=False,
+                     ignore_seal_first=False, **options):
         env = dict(AXION_FOLLOW_BENCH="loads/zipf")
         if time_overlap:
             env["AXION_FOLLOW_OVERLAP_TIME"] = "1"
+        if time_seal:
+            env["AXION_FOLLOW_SEAL_TIME"] = "1"
         if time_pool:
             env["AXION_FOLLOW_POOL_TIME"] = "1"
         launches = {}
@@ -45,6 +48,9 @@ class PairedTests(unittest.TestCase):
                         log.write(f"cpu_time,{key},200\nengine_time,{key},40,40\n")
                         if config.get("AXION_FOLLOW_OVERLAP_TIME") == "1":
                             log.write(f"engine_decode_ns,{key},2\n")
+                        if config.get("AXION_FOLLOW_SEAL_TIME") == "1":
+                            serial = config["AXION_FOLLOW_SEAL_FIRST"] == "1" and not ignore_seal_first
+                            log.write(f"engine_seal_ns,{key},{0 if serial else 6}\n")
                         if config.get("AXION_FOLLOW_POOL_TIME") == "1":
                             log.write(f"pool_time,{key},100,200,30,40,0,60\n")
                         log.write(f"overlap,{key},40,{hits},{count-hits},39,0,100,1,0,3,4,50,6,7,8,9\n")
@@ -90,13 +96,33 @@ class PairedTests(unittest.TestCase):
                 self.assertEqual([row[f"{label}_{t}_ns"] for t in overlap.POOL_TIMERS],
                                  [100, 200, 30, 40, 0, 60])
 
+    def test_pool_controls_export_seal_overlap_independently(self):
+        for decode in (False, True):
+            launches, rows = self.run_controls(reverse=False, time_seal=True, time_overlap=decode)
+            for row in rows:
+                for label in launches:
+                    self.assertEqual(row[label + "_engine_seal_ns"], 6)
+                    self.assertEqual(label + "_engine_decode_ns" in row, decode)
+
+    def test_seal_first_checks_disjoint_execution_at_fixed_width(self):
+        launches, rows = self.run_controls(reverse=True, seal_first=True)
+        for label, config in launches.items():
+            self.assertEqual(config, ("a", "9", "8", "8", "100"))
+            for row in rows:
+                self.assertEqual(row[label + "_engine_seal_ns"], 6 if label.startswith("base") else 0)
+        with self.assertRaisesRegex(ValueError, "still overlaps"):
+            self.run_controls(reverse=False, seal_first=True, ignore_seal_first=True)
+        with self.assertRaisesRegex(ValueError, "fixed width"):
+            self.run_controls(reverse=False, seal_first=True, seal_only=2)
+
     def test_pool_controls_validate_input_count_even_on_cache_misses(self):
         for pct in (0, 37, 100):
             with self.subTest(pct=pct), self.assertRaisesRegex(ValueError, "20,000"):
                 self.run_controls(reverse=False, cache_pct=pct, count=19999)
 
     def run_logs(self, profiles="0,100", fault=None, passes=2, time_engine=False,
-                 oracle=False, time_cpu=False, samples=False, time_overlap=False, time_pool=False):
+                 oracle=False, time_cpu=False, samples=False, time_overlap=False, time_pool=False,
+                 time_seal=False):
         env = dict(AXION_FOLLOW_BENCH="loads/orders,loads/zipf", ROAD="5",
                    AXION_SEAL_THREADS="8", PROFILES=profiles, PASSES=str(passes))
         if time_engine:
@@ -105,6 +131,8 @@ class PairedTests(unittest.TestCase):
             env["AXION_FOLLOW_CPU_TIME"] = "1"
         if time_overlap:
             env["AXION_FOLLOW_OVERLAP_TIME"] = "1"
+        if time_seal:
+            env["AXION_FOLLOW_SEAL_TIME"] = "1"
         if time_pool:
             env["AXION_FOLLOW_POOL_TIME"] = "1"
         if oracle:
@@ -186,8 +214,15 @@ class PairedTests(unittest.TestCase):
                             if not ((fault == "partial overlap" and rep == 0)
                                     or (fault == "one overlap arm" and arm == "a")):
                                 yield timing
+                        if time_seal or fault == "unexpected seal":
+                            timing = f"engine_seal_ns,{key},{2 * 10**9}\n"
+                            if fault == "duplicate seal":
+                                yield timing
+                            if not ((fault == "partial seal" and rep == 0)
+                                    or (fault == "one seal arm" and arm == "a")):
+                                yield timing
                         yield (f"overlap,{key},2,{hits},{n-hits},1,0,{wall * 10**9},"
-                               f"1,0,{3 * 10**9},4,{5 * 10**9},6,7,8,9\n")
+                               f"1,0,{3 * 10**9},4,{5 * 10**9},{2 * 10**9},7,8,9\n")
             waiting.add(arm)  # Exited workers are idle too.
             if fault != "incomplete":
                 yield "test result: ok. 1 passed\n"
@@ -226,6 +261,7 @@ class PairedTests(unittest.TestCase):
                     expected = "0" if pair["profile"] == "inline" else str(10**9)
                     self.assertEqual(pair.get("base_engine_decode_ns"), expected if time_overlap else None)
                     for arm in ("base", "candidate"):
+                        self.assertEqual(pair.get(arm + "_engine_seal_ns"), "2000000000" if time_seal else None)
                         self.assertEqual(pair.get(arm + "_recover_cpu_ns"), "40000000000" if time_pool else None)
         self.assertEqual(launches, [("a", "8"), ("b", "4")])
         for name in ("orders", "zipf"):
@@ -328,6 +364,39 @@ class PairedTests(unittest.TestCase):
         for fault in ("duplicate overlap", "partial overlap", "one overlap arm", "unexpected overlap"):
             with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "overlap"):
                 self.run_logs(time_engine=True, time_overlap=fault != "unexpected overlap", fault=fault)
+
+    def test_paired_engine_seal_overlap(self):
+        for decode in (False, True):
+            rows = self.run_logs("0,inline", time_engine=True, time_seal=True, time_overlap=decode, samples=True)
+            self.assertEqual(rows["inline", "engine_seal_s"]["candidate"], "8.000000")
+            self.assertEqual(("0", "engine_decode_s") in rows, decode)
+        with self.assertRaisesRegex(ValueError, "AXION_FOLLOW_SEAL_TIME=1 requires AXION_FOLLOW_ENGINE_TIME"):
+            self.run_logs(time_seal=True)
+        for fault in ("duplicate seal", "partial seal", "one seal arm", "unexpected seal"):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "overlap"):
+                self.run_logs(time_engine=True, time_seal=fault != "unexpected seal", fault=fault, samples=True)
+
+    def test_standalone_seal_checks_both_intervals_and_mixed_logs(self):
+        with TemporaryDirectory() as work:
+            old, new = (Path(work) / name for name in ("old.log", "new.log"))
+            key = "engine_seal_ns,1,0,0"
+            sample = (f"overlap,{key},2,0,10,1,0,5000000000,1,0,3,4,3000000000,2000000000,7,8,9\n"
+                      "test result: ok. 1 passed\n")
+            engine = f"engine_time,{key},2,1000000000\n"
+            timing = f"test ... engine_seal_ns,{key},1000000000\n"
+            old.write_text(engine + sample)
+            new.write_text(timing + engine + sample)
+            with redirect_stdout(io.StringIO()) as output:
+                overlap.report(overlap.combine([new]))
+            self.assertEqual(next(csv.DictReader(output.getvalue().splitlines()))["engine_seal_s"], "1.0000")
+            with self.assertRaisesRegex(ValueError, "engine/seal"):
+                overlap.report(overlap.combine([old, new]))
+            for invalid in (timing + sample, timing + engine + sample.replace("2000000000", "1"),
+                            timing + engine.replace("1000000000", "1") + sample,
+                            timing.replace("1000000000", "-1") + engine + sample):
+                new.write_text(invalid)
+                with self.assertRaisesRegex(ValueError, "overlap"):
+                    overlap.read_log(new)
 
     def test_standalone_overlap_checks_both_intervals_and_profile(self):
         with TemporaryDirectory() as work:

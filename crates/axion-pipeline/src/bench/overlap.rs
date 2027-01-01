@@ -6,6 +6,8 @@
 //! all threads during the same interval as wall time.
 //! AXION_FOLLOW_OVERLAP_TIME=1 measures the common wall time of engine
 //! execution and decoding. Requires AXION_FOLLOW_ENGINE_TIME=1.
+//! AXION_FOLLOW_SEAL_TIME=1 measures the common wall time of engine
+//! execution and parent sealing. Requires AXION_FOLLOW_ENGINE_TIME=1.
 //! AXION_FOLLOW_POOL_TIME=1 adds Linux worker CPU time and runnable
 //! wait time for each of the execution, recovery and sealing pools.
 use super::{bench_chain, decode_apart, genesis, txs, Block, Chain, Network, Tip, DECODED_AHEAD};
@@ -96,6 +98,7 @@ struct Times {
     wall: Duration,
     cpu: Option<Duration>,
     decodes: Vec<Span>,
+    seals: Vec<Span>,
 }
 
 fn process_cpu() -> Duration {
@@ -192,6 +195,7 @@ fn replay(
     expected: &[(Tip, Computed, u64)],
     time_cpu: bool,
     time_overlap: bool,
+    time_seal: bool,
 ) -> Times {
     let recoverer = chain.recoverer.clone();
     let network = chain.network.clone();
@@ -203,6 +207,9 @@ fn replay(
     let mut input = blocks.into_iter();
     let mut ahead = None;
     let mut decodes = Vec::with_capacity(if time_overlap { n } else { 0 });
+    if time_seal {
+        times.seals.reserve(n);
+    }
     let cpu_start = time_cpu.then(process_cpu);
     let start = Instant::now();
     let producer = if inline {
@@ -282,6 +289,9 @@ fn replay(
             next
         };
         let (sealed, next) = chain.hash_and_execute_next(planned, next);
+        if time_seal {
+            times.seals.push(sealed.plan.as_ref().unwrap().1.seal_span);
+        }
         ahead = next;
         chain.apply_road(sealed).map_err(|_| "apply").unwrap();
         chain.settle().map_err(|_| "settle").unwrap();
@@ -321,9 +331,10 @@ fn signed_overlap() {
     let time_engine = env::var("AXION_FOLLOW_ENGINE_TIME").is_ok_and(|v| v == "1");
     let time_cpu = env::var("AXION_FOLLOW_CPU_TIME").is_ok_and(|v| v == "1");
     let time_pools = env::var("AXION_FOLLOW_POOL_TIME").is_ok_and(|v| v == "1");
+    let time_seal = env::var("AXION_FOLLOW_SEAL_TIME").is_ok_and(|v| v == "1");
     let time_overlap = env::var("AXION_FOLLOW_OVERLAP_TIME").is_ok_and(|v| v == "1");
     assert!(
-        !time_overlap || time_engine,
+        !(time_overlap || time_seal) || time_engine,
         "overlap timing requires engine timing"
     );
     assert!(matches!(mode, 1 | 51) && passes > 0 && road > 0);
@@ -375,7 +386,8 @@ fn signed_overlap() {
                 }
                 let engine_times = time_engine.then(|| {
                     Arc::new(EngineTimes {
-                        spans: time_overlap.then(|| Mutex::new(Vec::with_capacity(blocks.len()))),
+                        spans: (time_overlap || time_seal)
+                            .then(|| Mutex::new(Vec::with_capacity(blocks.len()))),
                         ..EngineTimes::default()
                     })
                 });
@@ -423,6 +435,7 @@ fn signed_overlap() {
                     &expected,
                     time_cpu,
                     time_overlap,
+                    time_seal,
                 );
                 let mut elapsed = stages();
                 if let (Some(pools), Some(previous)) = (pools, previous) {
@@ -456,15 +469,21 @@ fn signed_overlap() {
                     if let Some(spans) = &engine.spans {
                         let spans = spans.lock().unwrap();
                         assert_eq!(spans.len(), blocks.len());
-                        assert_eq!(times.decodes.len(), blocks.len());
-                        let overlap = intersection(&spans, &times.decodes);
-                        assert!(overlap <= times.decode);
-                        assert!(overlap.as_nanos() <= u128::from(engine.nanos.load(Relaxed)));
-                        assert!(!inline || overlap.is_zero());
-                        println!(
-                            "engine_decode_ns,{name},{mode},{pass},{profile},{}",
-                            overlap.as_nanos()
-                        );
+                        let report = |stage: &str, intervals: &[Span], limit: u128| {
+                            assert_eq!(intervals.len(), blocks.len());
+                            let overlap = intersection(&spans, intervals).as_nanos();
+                            assert!(overlap <= limit);
+                            assert!(overlap <= u128::from(engine.nanos.load(Relaxed)));
+                            println!("engine_{stage}_ns,{name},{mode},{pass},{profile},{overlap}");
+                            overlap
+                        };
+                        if time_overlap {
+                            let common = report("decode", &times.decodes, times.decode.as_nanos());
+                            assert!(!inline || common == 0);
+                        }
+                        if time_seal {
+                            report("seal", &times.seals, u128::from(seal));
+                        }
                     }
                     println!(
                         "engine_time,{name},{mode},{pass},{profile},{},{}",

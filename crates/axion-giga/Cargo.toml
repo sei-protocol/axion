@@ -8,6 +8,7 @@ version.workspace = true
 [features]
 exact-repair = ["axion-blockstm/exact-repair"]
 bud-proofs = []
+test-support = []
 sedna = []
 pq = ["axion-executor/pq", "axion-p2p/pq", "dep:axion-pq"]
 zero-downtime-upgrades = ["axion-gov/zero-downtime-upgrades"]

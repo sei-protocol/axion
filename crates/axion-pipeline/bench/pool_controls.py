@@ -22,16 +22,21 @@ def order(rep, fixture):
 
 
 def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100,
-        seal_only=None):
+        seal_only=None, seal_first=False):
+    if seal_first and (seal_only is not None or candidate_binary is not None):
+        raise ValueError("seal-first needs one build at fixed width")
     if seal_only is not None and (seal_only < 1 or candidate_binary is not None):
         raise ValueError("seal-only needs a positive width and one binary")
     profile = str(cache_pct)
     time_overlap = env.get("AXION_FOLLOW_OVERLAP_TIME") == "1"
+    time_seal = seal_first or env.get("AXION_FOLLOW_SEAL_TIME") == "1"
     time_pool = env.get("AXION_FOLLOW_POOL_TIME") == "1"
     timers = ("wall", "cpu", "engine", "plan", "seal", "apply",
               "wait_seal", "wait_plan", "first", "empty", "full")
     if time_overlap:
         timers += ("decode", "engine_decode")
+    if time_seal:
+        timers += ("engine_seal",)
     if time_pool:
         timers += POOL_TIMERS
     fixtures = env["AXION_FOLLOW_BENCH"].split(",")
@@ -45,12 +50,15 @@ def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100
     settings = dict(env, AXION_FOLLOW_BENCH=",".join(fixtures), ENGINE="1", ROAD="500",
                     AXION_FOLLOW_ORACLE="1", AXION_FOLLOW_ENGINE_TIME="1",
                     AXION_FOLLOW_STEP="1", AXION_FOLLOW_CPU_TIME="1", AXION_FOLLOW_BULK="1",
+                    AXION_FOLLOW_SEAL_TIME=str(int(time_seal)), AXION_FOLLOW_SEAL_FIRST="0",
                     PROFILES=profile, PASSES="4", AXION_RECOVER_THREADS="8",
                     RAYON_NUM_THREADS="9", AXION_SEAL_THREADS="8")
     arms = []
     for label in labels:
         if label.startswith("base"):
             arms.append((label, binary, settings))
+        elif seal_first:
+            arms.append((label, binary, dict(settings, AXION_FOLLOW_SEAL_FIRST="1")))
         elif seal_only is not None:
             arms.append((label, binary, dict(settings, AXION_SEAL_THREADS=str(seal_only))))
         elif candidate_binary is not None:
@@ -70,7 +78,7 @@ def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100
             raise ValueError(f"different sequential references in {path}")
         oracle = actual
         groups = read_log(path, time_engine=True, time_cpu=True,
-                          time_overlap=time_overlap, time_pool=time_pool)
+                          time_overlap=time_overlap, time_pool=time_pool, time_seal=time_seal)
         if groups.keys() != {profile} or groups[profile].keys() != samples:
             raise ValueError(f"unmatched samples in {path}")
         data[label] = groups[profile]
@@ -84,6 +92,8 @@ def run(binary, directory, env, reverse, *, candidate_binary=None, cache_pct=100
                 sample = data[label][name, "1", rep]
                 if (sample["hits"], sample["misses"], sample["roads"]) != (hits, 20000 - hits, 40):
                     raise ValueError(f"expected 20,000 inputs at {profile}% coverage over 40 roads")
+                if seal_first and label.startswith("test") and sample["engine_seal"]:
+                    raise ValueError(f"seal-first still overlaps the engine in {label}")
                 row[label + "_position"] = sequence.index(labels.index(label))
                 for key in timers:
                     row[f"{label}_{key}_ns"] = sample[key]
@@ -95,6 +105,8 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("directory", type=Path)
     comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--seal-first", action="store_true",
+                            help="finish sealing before planning in the second arm at 9/8/8")
     comparison.add_argument("--seal-only", type=int, metavar="N",
                             help="compare 9/8/8 and 9/8/N on the same build")
     comparison.add_argument("--candidate-binary", type=Path, help="compare two builds at 9/8/8")
@@ -109,7 +121,8 @@ if __name__ == "__main__":
     for reverse in (False, True):
         dest = args.directory / ("rev" if reverse else "fwd")
         rows.extend(run(args.binary.resolve(), dest, os.environ, reverse,
-                        candidate_binary=candidate, cache_pct=args.cache_pct, seal_only=args.seal_only))
+                        candidate_binary=candidate, cache_pct=args.cache_pct,
+                        seal_only=args.seal_only, seal_first=args.seal_first))
     with (args.directory / "samples.csv").open("x", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()

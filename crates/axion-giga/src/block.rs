@@ -490,6 +490,9 @@ impl Plan {
 /// The hashes of a [`Plan`] on the state it was made on, for [`apply`].
 #[derive(Debug)]
 pub struct Seal {
+    /// Local time spent inside the seal, excluding dispatch and admission work.
+    #[cfg(feature = "test-support")]
+    pub seal_span: (Instant, Instant),
     evm_lattice: Hash,
     state_hash: Hash,
     bud_hash: Hash,
@@ -1338,6 +1341,8 @@ fn seal_inner(
     plan: &Plan,
     #[cfg_attr(not(feature = "bud-proofs"), allow(unused_variables))] retain_bud: bool,
 ) -> Result<Seal, ExecuteError> {
+    #[cfg(feature = "test-support")]
+    let started = Instant::now();
     state
         .check_staged(plan.pending())
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
@@ -1474,6 +1479,8 @@ fn seal_inner(
         })
     });
     Ok(Seal {
+        #[cfg(feature = "test-support")]
+        seal_span: (started, Instant::now()),
         evm_lattice,
         state_hash,
         bud_hash,
@@ -1674,6 +1681,24 @@ fn seal_and_plan_inner(
             sealed,
             (following, preparation + started.elapsed(), began.elapsed()),
         );
+    }
+    // Diagnostic control for the signed follower replay. Keep the pending
+    // parent view and worker pools identical, but wait for the seal before
+    // starting ordinary planning. The weighted path above is unchanged.
+    #[cfg(feature = "test-support")]
+    {
+        static SEAL_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SEAL_FIRST
+            .get_or_init(|| std::env::var("AXION_FOLLOW_SEAL_FIRST").is_ok_and(|v| v == "1"))
+        {
+            sealer.install(seal);
+            let started = Instant::now();
+            let next = plan_next(engine, state, network, plan, next);
+            return (
+                sealed.expect("the seal ran"),
+                (next, started.elapsed(), began.elapsed()),
+            );
+        }
     }
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| seal());

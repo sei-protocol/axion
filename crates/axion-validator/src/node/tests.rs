@@ -4260,12 +4260,11 @@ fn hold_proposal_lane(
     }
 }
 
-/// Match the rotating 9-of-21 singleton replay without paying for another
-/// transaction generator. The selector only reads lengths, tags and gas.
+/// Match the rotating 9-of-21 singleton replay with representative lengths,
+/// tags and gas. Give the first member enough weight to lead and certify
+/// the road locally while retaining all forty independently signed lanes.
 #[cfg(all(feature = "pq", feature = "sedna"))]
-#[test]
-#[ignore = "allocates a full 75 MB road with 80 signed lane blocks"]
-fn forty_lane_sedna_proposal_fits_after_activation() {
+fn commit_forty_lane_sedna_road() -> (Net, CommitQc) {
     use axion_p2p::autobahn::Payload;
     use axion_p2p::verify::{MAX_TXS, MAX_TXS_BYTES};
 
@@ -4277,7 +4276,7 @@ fn forty_lane_sedna_proposal_fits_after_activation() {
         .map(|seed| Member {
             key: ed25519::public(seed),
             joined: 0,
-            weight: 1,
+            weight: if seed == &net.seeds[0] { 80 } else { 1 },
         })
         .collect();
     net.epochs = Arc::new(Every(100, Committee::new(713715, members).unwrap()));
@@ -4321,6 +4320,47 @@ fn forty_lane_sedna_proposal_fits_after_activation() {
     st.sedna_height = Some(st.consensus.index());
     assert!(fits(&st, gas));
     assert!(!fits(&st, gas - 1));
+
+    // Replace the selector's injected tips with actual signed lane votes.
+    st.tally.clear();
+    drop(st);
+    for qc in qcs.values() {
+        vote_for(&node, qc.header().unwrap());
+    }
+    commit_lane_road(&node, true);
+    let qc = node.lock().qcs.back().unwrap().clone();
+    (net, qc)
+}
+
+#[cfg(all(feature = "pq", feature = "sedna"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "persists and fetches a full 75 MB road with 80 signed lane blocks"]
+async fn forty_lane_sedna_proposal_fits_after_activation() {
+    // Dropping the original node drains both the commit and served writers.
+    // A follower of the reopened member must read the road from disk.
+    let (net, committed) = commit_forty_lane_sedna_road();
+    let reopened = net.open(0);
+    assert!(matches!(
+        reopened.lock_served().full_commit_qc(0),
+        Some(crate::served::Found::OnDisk(_, 0))
+    ));
+    let (mux, _tasks) = outsider(reopened).await;
+    let mut follower = axion_p2p::follow::Follower::new(mux, (*net.epochs).clone(), 0, false)
+        .await
+        .unwrap();
+    let fetched = tokio::time::timeout(Duration::from_secs(60), follower.next())
+        .await
+        .expect("large Sedna road is served")
+        .unwrap();
+    assert_eq!(fetched.qc.qc, Some(committed));
+    assert_eq!(fetched.blocks.len(), 80);
+    let bytes: usize = fetched
+        .blocks
+        .iter()
+        .flat_map(|b| &b.payload.as_ref().unwrap().txs)
+        .map(Vec::len)
+        .sum();
+    assert_eq!(bytes, 75_043_584);
 }
 
 /// A single lane with multiple certified pending blocks is trimmed to the

@@ -251,12 +251,19 @@ impl<'a> View<'a> {
         height: u64,
         stores: &[(&str, &[flat::Write])],
     ) -> Result<Vec<RowChange>, FlatStateError> {
-        let accounts = match stores {
-            [("evm", writes)] if writes.len() >= PARALLEL_WRITES => flat::account_updates(writes),
+        let sorted = match stores {
+            [("evm", writes)] if writes.len() >= PARALLEL_WRITES => flat::sorted_updates(writes),
             _ => None,
         };
-        if let Some(updates) = accounts {
-            return self.row_changes(height, updates, true);
+        if let Some((rows, accounts)) = sorted {
+            let rows = rows.par_iter().map(|write| {
+                let part = flat::part("evm", write).map_err(FlatStateError::Internal)?;
+                self.row_change(height, part.into())
+            });
+            let accounts = accounts
+                .into_par_iter()
+                .map(|update| self.row_change(height, update));
+            return rows.chain(accounts).collect();
         }
         let writes = stores
             .iter()
@@ -282,18 +289,24 @@ impl<'a> View<'a> {
         updates: Vec<flat::Update<'_>>,
         parallel: bool,
     ) -> Result<Vec<RowChange>, FlatStateError> {
-        let change = |update: flat::Update| -> Result<RowChange, FlatStateError> {
-            let old = self.row(update.key())?.map(Cow::into_owned);
-            let (key, new) = update
-                .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
-                .map_err(FlatStateError::Internal)?;
-            Ok((key, old, new))
-        };
+        let change = |update| self.row_change(height, update);
         if parallel {
             updates.into_par_iter().map(change).collect()
         } else {
             updates.into_iter().map(change).collect()
         }
+    }
+
+    fn row_change(
+        &self,
+        height: u64,
+        update: flat::Update<'_>,
+    ) -> Result<RowChange, FlatStateError> {
+        let old = self.row(update.key())?.map(Cow::into_owned);
+        let (key, new) = update
+            .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
+            .map_err(FlatStateError::Internal)?;
+        Ok((key, old, new))
     }
 
     fn pending(&self, changes: Vec<RowChange>, code: BTreeMap<[u8; 32], Bytecode>) -> Pending {

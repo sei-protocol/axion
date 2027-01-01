@@ -7,7 +7,7 @@ use alloy_primitives::{keccak256, Address, B256, U256};
 use axion_engine::{AccountChange, StateReadError};
 use axion_state_layout::{
     balance_key, code_hash_key, code_key, flat, nonce_key, storage_key, BALANCE_PREFIX,
-    NONCE_PREFIX,
+    CODE_HASH_PREFIX, CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX,
 };
 use rayon::prelude::*;
 
@@ -18,17 +18,18 @@ pub fn diff_writes(
     absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,
 ) -> Result<Vec<flat::Write>, FlatStateError> {
-    let mut writes = Vec::new();
-    if changes.len() < PARALLEL_WRITES {
+    let chunks = if changes.len() < PARALLEL_WRITES {
+        let mut out = Vec::new();
         for (address, change) in changes {
-            account_writes(original, absent, address, change, &mut writes)?;
+            account_writes(original, absent, address, change, &mut out)?;
         }
+        vec![out]
     } else {
         // Keep the map's address order across workers and reuse one buffer
         // per chunk for all its accounts.
         let accounts: Vec<_> = changes.iter().collect();
         let width = (accounts.len() / rayon::current_num_threads()).clamp(1, PARALLEL_WRITES);
-        let chunks: Vec<_> = accounts
+        accounts
             .par_chunks(width)
             .map(|chunk| {
                 let mut out = Vec::with_capacity(2 * chunk.len());
@@ -37,35 +38,29 @@ pub fn diff_writes(
                 }
                 Ok(out)
             })
-            .collect::<Result<_, FlatStateError>>()?;
+            .collect::<Result<Vec<_>, FlatStateError>>()?
+    };
 
-        // With only nonce and balance writes, each prefix is already in
-        // key order. Contracts can also write code and storage, so keep
-        // the general sort for those blocks.
-        writes.reserve(chunks.iter().map(Vec::len).sum());
-        if chunks
-            .iter()
-            .flatten()
-            .all(|w| matches!(w.key[0], NONCE_PREFIX | BALANCE_PREFIX))
-        {
-            let mut balances = Vec::with_capacity(changes.len());
-            for write in chunks.into_iter().flatten() {
-                if write.key[0] == NONCE_PREFIX {
-                    writes.push(write);
-                } else {
-                    balances.push(write);
-                }
-            }
-            writes.extend(balances);
-            return Ok(writes);
+    // Accounts are in address order and each account's slots in slot order,
+    // so the writes under each prefix are already in key order.
+    const _: () = assert!(
+        STORAGE_PREFIX < CODE_PREFIX
+            && CODE_PREFIX < CODE_HASH_PREFIX
+            && CODE_HASH_PREFIX < NONCE_PREFIX
+            && NONCE_PREFIX < BALANCE_PREFIX
+    );
+    let mut writes = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+    let mut runs: [Vec<flat::Write>; 4] = Default::default();
+    for write in chunks.into_iter().flatten() {
+        match write.key[0] {
+            STORAGE_PREFIX => writes.push(write),
+            CODE_PREFIX => runs[0].push(write),
+            CODE_HASH_PREFIX => runs[1].push(write),
+            NONCE_PREFIX => runs[2].push(write),
+            _ => runs[3].push(write),
         }
-        writes.extend(chunks.into_iter().flatten());
     }
-    if writes.len() < PARALLEL_WRITES {
-        writes.sort_by(|left, right| left.key.cmp(&right.key));
-    } else {
-        writes.par_sort_by(|left, right| left.key.cmp(&right.key));
-    }
+    writes.extend(runs.into_iter().flatten());
     Ok(writes)
 }
 
@@ -180,7 +175,7 @@ fn account_writes(
 mod tests {
     use super::*;
     use crate::FlatState;
-    use revm::state::AccountInfo;
+    use revm::state::{AccountInfo, Bytecode};
 
     #[test]
     fn chunked_account_writes_match_sorted_serial_writes() {
@@ -237,6 +232,27 @@ mod tests {
         let change = changes.get_mut(&contract).unwrap();
         change.storage_reset = true;
         change.storage.insert(U256::from(5), U256::from(7));
+        check(&state, &changes);
+
+        // Mix every kind of write across accounts, on both paths.
+        for (i, change) in changes.values_mut().enumerate() {
+            let code = Bytecode::new_raw(vec![0x60, i as u8].into());
+            change.info = Some(AccountInfo {
+                balance: U256::from(i + 1),
+                nonce: 9,
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                ..Default::default()
+            });
+            let slots = if i % 7 == 0 { 2 * PARALLEL_WRITES } else { 3 };
+            for slot in 0..slots {
+                change
+                    .storage
+                    .insert(U256::from(slot * 257), U256::from(slot % 4));
+            }
+        }
+        check(&state, &changes);
+        changes.retain(|a, _| *a < address(PARALLEL_WRITES - 1));
         check(&state, &changes);
     }
 }

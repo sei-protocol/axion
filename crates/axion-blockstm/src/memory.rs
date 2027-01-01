@@ -575,7 +575,8 @@ impl<'a> Memory<'a> {
         .ok_or(EngineError::Invariant("estimate left after scheduling"))?;
         let mut resets = HashMap::<Address, usize, Fx>::default();
         let mut infos = HashMap::<Address, Option<AccountInfo>, Fx>::default();
-        let mut slots = Vec::new();
+        infos.reserve(latest.iter().map(|latest| latest.infos.len()).sum());
+        let mut slots = Vec::with_capacity(latest.iter().map(|latest| latest.slots.len()).sum());
         for latest in latest {
             resets.extend(latest.resets);
             infos.extend(latest.infos);

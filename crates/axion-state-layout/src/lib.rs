@@ -334,6 +334,15 @@ pub mod flat {
         }
     }
 
+    impl<'a> From<Part<'a>> for Update<'a> {
+        fn from(Part { key, piece }: Part<'a>) -> Self {
+            Update {
+                key,
+                target: piece.into_target(),
+            }
+        }
+    }
+
     /// Places one logical write of `store` at its physical key. A deleted
     /// account field becomes a zero field. A storage value must be 32 bytes.
     pub fn part<'a>(store: &str, write: &'a Write) -> Result<Part<'a>, String> {
@@ -413,20 +422,33 @@ pub mod flat {
         }
     }
 
-    /// Merge the two sorted runs produced by a transfer-only EVM diff.
-    /// Each address gets one physical key. Unsorted, repeated and other
-    /// logical keys must use the general stable grouping path.
-    pub fn account_updates(writes: &[Write]) -> Option<Vec<Update<'_>>> {
-        const _: () = assert!(NONCE_PREFIX < BALANCE_PREFIX);
-        if !writes
+    /// Splits the sorted `evm` writes of a block that deploys no code into
+    /// its storage and code writes, which each change one physical key, and
+    /// one update per account. Every physical key of the first comes before
+    /// those of the second, and both are in key order. Unsorted, repeated and
+    /// other logical keys must use the general stable grouping path.
+    pub fn sorted_updates(writes: &[Write]) -> Option<(&[Write], Vec<Update<'_>>)> {
+        const _: () = assert!(
+            STORAGE_PREFIX < CODE_PREFIX
+                && CODE_PREFIX < NONCE_PREFIX
+                && NONCE_PREFIX < BALANCE_PREFIX
+        );
+        if !writes.is_sorted_by(|a, b| a.key < b.key) {
+            return None;
+        }
+        let split = writes.partition_point(|w| w.key.first() < Some(&NONCE_PREFIX));
+        let (rows, accounts) = writes.split_at(split);
+        if !rows
             .iter()
-            .all(|w| matches!(kind(&w.key), Kind::Nonce | Kind::Balance))
-            || !writes.is_sorted_by(|a, b| a.key < b.key)
+            .all(|w| matches!(kind(&w.key), Kind::Storage | Kind::Code))
+            || !accounts
+                .iter()
+                .all(|w| matches!(kind(&w.key), Kind::Nonce | Kind::Balance))
         {
             return None;
         }
-        let split = writes.partition_point(|w| w.key[0] == NONCE_PREFIX);
-        let (mut nonces, mut balances) = writes.split_at(split);
+        let split = accounts.partition_point(|w| w.key[0] == NONCE_PREFIX);
+        let (mut nonces, mut balances) = accounts.split_at(split);
         let mut updates = Vec::with_capacity(nonces.len().max(balances.len()));
         while let Some(next) = nonces
             .first()
@@ -450,7 +472,7 @@ pub mod flat {
                 target: Target::Account { addr, fields },
             });
         }
-        Some(updates)
+        Some((rows, updates))
     }
 
     /// Groups `parts`, sorted by key with equal keys in write order, into
@@ -659,7 +681,7 @@ mod tests {
         }
 
         #[test]
-        fn account_runs_match_stable_physical_grouping() {
+        fn sorted_runs_match_stable_physical_grouping() {
             let old = AccountRow {
                 nonce: [1; 8],
                 balance: [2; 32],
@@ -668,6 +690,11 @@ mod tests {
             .encode(7)
             .unwrap();
             let writes = [
+                write(&storage_key(&[2; 20], &[1; 32]), &[6; 32]),
+                delete(&storage_key(&[2; 20], &[2; 32])),
+                write(&storage_key(&[3; 20], &[0; 32]), &[0; 32]),
+                write(&code_key(&[1; 20]), &[0x60, 0]),
+                delete(&code_key(&[4; 20])),
                 delete(&nonce_key(&[1; 20])),
                 write(&nonce_key(&[3; 20]), &[9; 8]),
                 write(&nonce_key(&[4; 20]), &[9; 7]),
@@ -681,7 +708,12 @@ mod tests {
                     let slice = &writes[i..j];
                     let mut parts: Vec<_> = slice.iter().map(|w| part("evm", w).unwrap()).collect();
                     parts.sort_by(|a, b| a.key().cmp(b.key()));
-                    let merged = account_updates(slice).unwrap();
+                    let (rows, accounts) = sorted_updates(slice).unwrap();
+                    let merged: Vec<Update> = rows
+                        .iter()
+                        .map(|w| part("evm", w).unwrap().into())
+                        .chain(accounts)
+                        .collect();
                     let reference = group(parts);
                     assert_eq!(merged.len(), reference.len());
                     for (actual, expected) in merged.into_iter().zip(reference) {
@@ -694,10 +726,11 @@ mod tests {
                 }
             }
             let nonce = || delete(&nonce_key(&ADDR));
-            assert!(account_updates(&[nonce(), nonce()]).is_none());
-            assert!(account_updates(&[delete(&balance_key(&ADDR)), nonce()]).is_none());
-            assert!(account_updates(&[delete(&code_hash_key(&ADDR))]).is_none());
-            assert!(account_updates(&[delete(&[])]).is_none());
+            assert!(sorted_updates(&[nonce(), nonce()]).is_none());
+            assert!(sorted_updates(&[delete(&balance_key(&ADDR)), nonce()]).is_none());
+            assert!(sorted_updates(&[nonce(), delete(&code_key(&ADDR))]).is_none());
+            assert!(sorted_updates(&[delete(&code_hash_key(&ADDR))]).is_none());
+            assert!(sorted_updates(&[delete(&[])]).is_none());
         }
 
         #[test]

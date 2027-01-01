@@ -525,6 +525,30 @@ old bytes and reopens the store. A separate redb smoke test with
 save interval. Each build ran 2,000 roads per fixture and returned the
 same displayed 16 hex digits of the final app hash.
 
+## Routing rows during sealing
+
+A pending plan keeps its changes in physical key order so the next
+road can read them and the sealer can hash them. Computing the lattice
+delta now also records each key's destination among the 64 state
+shards. This costs one byte per row until apply. The previous
+implementation allocated the same buffer during apply and ran a
+separate parallel pass to fill it. Empty plans and one-row cursor
+updates need no buffer.
+
+Every changed key gets a destination, including rows whose values
+compare equal. Applying the plan counts each shard's rows, allocates
+each bucket once and moves the original row handles into it in key
+order. It groups adjacent shards into tasks targeting about 256 rows
+on average. Uneven shard occupancy can change the work per task.
+The shard function, backing-store tombstones and revision rules are
+unchanged.
+
+If the caller skips sealing, apply computes the same data on demand.
+Extending a plan with more rows discards the cached destinations and
+delta together. Extending it with no writes keeps both and still
+issues a new revision. The tests compare sealed, unsealed and single-row
+application on resident and backed states.
+
 ## Reproduce
 
 From the repository root use the signed fixtures described in the

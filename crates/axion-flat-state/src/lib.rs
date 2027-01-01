@@ -305,29 +305,29 @@ impl Shards {
     }
 
     /// Applies `changes`, keeping the deleted keys of base rows if `based`.
-    fn apply(&mut self, changes: Vec<SharedChange>, based: bool) {
+    /// Batches of two or more rows carry a shard number for each change.
+    fn apply(&mut self, changes: Vec<SharedChange>, at: &[u8], based: bool) {
         // A cursor update changes just one row. Skip partitioning and scheduling all shards.
         match changes.as_slice() {
             [] => return,
             [(key, _, _)] => return self.0[shard(key)].apply(changes, based),
             _ => {}
         }
-        // A byte per row is sufficient to route the batch. Count each
-        // bucket first so growing it never recopies the row descriptors.
-        const { assert!(SHARDS <= u8::MAX as usize + 1) };
-        let at: Vec<u8> = changes
-            .par_iter()
-            .map(|(key, _, _)| shard(key) as u8)
-            .collect();
+        assert_eq!(at.len(), changes.len());
+        // Count each bucket first so growing it never recopies the row descriptors.
         let mut counts = [0; SHARDS];
-        for &bucket in &at {
+        for &bucket in at {
             counts[usize::from(bucket)] += 1;
         }
         let mut parts = counts.map(Vec::with_capacity);
-        for (change, bucket) in changes.into_iter().zip(at) {
+        for (change, &bucket) in changes.into_iter().zip(at) {
             parts[usize::from(bucket)].push(change);
         }
-        let shards = self.0.par_iter_mut().zip(parts);
+        // Avoid waking a full pool for a handful of inserts per shard.
+        // Leave large commits free to split down to individual shards.
+        const TARGET_ROWS_PER_TASK: usize = 256;
+        let min_shards = (SHARDS * TARGET_ROWS_PER_TASK / at.len()).clamp(1, SHARDS);
+        let shards = self.0.par_iter_mut().zip(parts).with_min_len(min_shards);
         shards.for_each(|(shard, changes)| shard.apply(changes, based));
     }
 }

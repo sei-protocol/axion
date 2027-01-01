@@ -41,7 +41,7 @@ pub struct Pending {
     changes: Vec<SharedChange>,
     owned: OnceLock<Vec<RowChange>>,
     code: BTreeMap<[u8; 32], Bytecode>,
-    delta: OnceLock<LtHash>,
+    prepared: OnceLock<PreparedRows>,
     /// A candidate row per key hash. The full keys stay in `changes`.
     index: OnceLock<map::HashMap<u64, usize>>,
 }
@@ -111,32 +111,65 @@ impl Pending {
 
     /// What applying these changes adds to the lattice, computed once.
     pub fn delta(&self) -> &LtHash {
-        self.delta.get_or_init(|| {
-            // Amortise each 2 KiB accumulator and merge over a batch of rows.
-            let accumulate = |rows: &[SharedChange]| {
-                let mut delta = LtHash::new();
-                for (key, old, new) in rows {
-                    let old = old.as_deref().map(|(_, value)| value.as_slice());
-                    let new = new.as_deref().map(|(_, value)| value.as_slice());
-                    if old != new {
-                        delta.update(key, old, new);
-                    }
-                }
-                delta
-            };
-            if self.changes.len() <= PARALLEL_WRITES {
-                accumulate(&self.changes)
-            } else {
-                self.changes
-                    .par_chunks(PARALLEL_WRITES)
-                    .map(accumulate)
-                    .reduce_with(|mut left, right| {
-                        left.merge(&right);
-                        left
-                    })
-                    .unwrap_or_default()
+        &self
+            .prepared
+            .get_or_init(|| PreparedRows::new(&self.changes))
+            .delta
+    }
+}
+
+/// Compute shard destinations alongside the lattice delta while each key
+/// is hot. The follower normally does this while sealing the road.
+#[derive(Debug)]
+struct PreparedRows {
+    delta: LtHash,
+    shards: Vec<u8>,
+}
+
+impl PreparedRows {
+    fn new(changes: &[SharedChange]) -> Self {
+        const { assert!(crate::SHARDS <= u8::MAX as usize + 1) };
+        let update = |delta: &mut LtHash, (key, old, new): &SharedChange| {
+            let old = old.as_deref().map(|(_, value)| value.as_slice());
+            let new = new.as_deref().map(|(_, value)| value.as_slice());
+            if old != new {
+                delta.update(key, old, new);
             }
-        })
+        };
+        // The cursor is a single row. Keep its direct apply allocation-free.
+        if changes.len() <= 1 {
+            let mut delta = LtHash::new();
+            for row in changes {
+                update(&mut delta, row);
+            }
+            return Self {
+                delta,
+                shards: Vec::new(),
+            };
+        }
+        let mut shards = vec![0; changes.len()];
+        let accumulate = |(rows, ids): (&[SharedChange], &mut [u8])| {
+            let mut delta = LtHash::new();
+            for (row, id) in rows.iter().zip(ids) {
+                *id = crate::shard(&row.0) as u8;
+                update(&mut delta, row);
+            }
+            delta
+        };
+        let delta = if changes.len() <= PARALLEL_WRITES {
+            accumulate((changes, &mut shards))
+        } else {
+            changes
+                .par_chunks(PARALLEL_WRITES)
+                .zip(shards.par_chunks_mut(PARALLEL_WRITES))
+                .map(accumulate)
+                .reduce_with(|mut left, right| {
+                    left.merge(&right);
+                    left
+                })
+                .unwrap_or_default()
+        };
+        Self { delta, shards }
     }
 }
 
@@ -411,7 +444,7 @@ impl<'a> View<'a> {
             changes,
             owned: OnceLock::new(),
             code,
-            delta: OnceLock::new(),
+            prepared: OnceLock::new(),
             index: OnceLock::new(),
         }
     }
@@ -657,25 +690,30 @@ impl FlatState {
     /// unchanged.
     pub fn apply_pending(&mut self, pending: Pending) -> Result<(), String> {
         self.check_staged(&pending)?;
-        self.lattice.merge(pending.delta());
+        let revision = pending.revision;
+        self.apply_rows(pending);
+        self.revision = revision;
+        Ok(())
+    }
+
+    fn apply_rows(&mut self, pending: Pending) {
         let Pending {
-            revision,
             changes,
+            prepared,
             code,
             index,
             ..
         } = pending;
-        let based = self.base.is_some();
         drop(index);
-        self.rows.apply(changes, based);
+        let rows = prepared.get_or_init(|| PreparedRows::new(&changes));
+        self.lattice.merge(&rows.delta);
+        self.rows.apply(changes, &rows.shards, self.base.is_some());
         if !code.is_empty() {
             let index = Arc::make_mut(&mut self.code_by_hash);
             for (hash, code) in code {
                 index.entry(hash).or_insert(code);
             }
         }
-        self.revision = revision;
-        Ok(())
     }
 
     /// Applies `pending` together with a disjoint `extra` staged on the same
@@ -695,30 +733,9 @@ impl FlatState {
                 return Err("a row is staged twice".to_owned());
             }
         }
-        self.lattice.merge(pending.delta());
-        self.lattice.merge(extra.delta());
-        let Pending {
-            revision,
-            changes,
-            code,
-            index,
-            ..
-        } = pending;
-        let Pending {
-            changes: extra_changes,
-            code: extra_code,
-            ..
-        } = extra;
-        let based = self.base.is_some();
-        drop(index);
-        self.rows.apply(changes, based);
-        self.rows.apply(extra_changes, based);
-        if !code.is_empty() || !extra_code.is_empty() {
-            let index = Arc::make_mut(&mut self.code_by_hash);
-            for (hash, code) in code.into_iter().chain(extra_code) {
-                index.entry(hash).or_insert(code);
-            }
-        }
+        let revision = pending.revision;
+        self.apply_rows(pending);
+        self.apply_rows(extra);
         self.revision = revision;
         Ok(())
     }
@@ -732,7 +749,7 @@ mod tests {
     fn pending_delta_matches_serial_updates_across_chunk_boundaries() {
         let state = FlatState::new();
         let n = PARALLEL_WRITES;
-        for count in [0, 1, n - 1, n, n + 1, 2 * n, 3 * n + 7] {
+        for count in [0, 1, n - 1, n, n + 1, 2 * n, 3 * n + 7, 1025] {
             let mut expected = LtHash::new();
             let mut changes = Vec::new();
             for i in 0..count {
@@ -751,6 +768,17 @@ mod tests {
             }
             let pending = state.view().pending(changes, BTreeMap::new());
             assert_eq!(pending.delta(), &expected, "{count} rows");
+            // Even unchanged rows have a destination. Singleton cursors
+            // take the direct path and need no routing buffer.
+            let shards = &pending.prepared.get().unwrap().shards;
+            if count <= 1 {
+                assert!(shards.is_empty());
+            } else {
+                assert_eq!(shards.len(), count);
+                for (id, (key, _, _)) in shards.iter().zip(pending.shared_changes()) {
+                    assert_eq!(usize::from(*id), crate::shard(key));
+                }
+            }
         }
     }
 

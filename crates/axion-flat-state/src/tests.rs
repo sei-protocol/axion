@@ -6,32 +6,45 @@ use axion_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, 
 use revm::state::AccountInfo;
 
 use crate::{
-    diff_writes, FlatState, Layer, MissingCode, Rows, Shards, SharedKey, SharedRow, PARALLEL_WRITES,
+    diff_writes, FlatState, Layer, MissingCode, Rows, SharedKey, SharedRow, PARALLEL_WRITES,
 };
 
 #[test]
 fn applying_rows_one_at_a_time_matches_a_batch() {
-    let row = || Some(SharedRow::new((flat::Database::Misc, vec![1])));
+    // Rewrite and delete base rows, insert new ones, then reverse the
+    // changes. Compare cached, freshly computed and direct shard routing.
+    let writes = |offset: usize| {
+        (0..1025_usize)
+            .map(|i| flat::Write {
+                key: i.to_be_bytes().to_vec(),
+                value: (!(i + offset).is_multiple_of(3)).then(|| vec![offset as u8; 8]),
+            })
+            .collect::<Vec<_>>()
+    };
     for based in [false, true] {
-        let mut single = Shards::default();
-        let mut batch = Shards::default();
-        let base_row = if based { row() } else { None };
-        for changes in [
-            vec![
-                (SharedKey::from([1].as_slice()), None, row()),
-                (SharedKey::from([2].as_slice()), base_row, None),
-            ],
-            vec![
-                (SharedKey::from([1].as_slice()), row(), None),
-                (SharedKey::from([2].as_slice()), None, row()),
-            ],
-        ] {
-            batch.apply(changes.clone(), based);
-            for change in changes {
-                single.apply(vec![change], based);
+        let mut batch = FlatState::new();
+        batch.apply_store("misc", 1, &writes(0)).unwrap();
+        if based {
+            batch.rebase(Arc::new(batch.entries()));
+        }
+        let mut single = batch.clone();
+        let mut unsealed = batch.clone();
+        for (height, offset) in [(2, 1), (3, 2), (4, 0)] {
+            let writes = writes(offset);
+            let pending = batch.view().stage(height, &[("misc", &writes)]).unwrap();
+            pending.delta();
+            batch.apply_pending(pending).unwrap();
+            unsealed.apply_store("misc", height, &writes).unwrap();
+            for write in &writes {
+                single
+                    .apply_store("misc", height, std::slice::from_ref(write))
+                    .unwrap();
             }
-            single.apply(vec![], based);
-            assert_eq!(single, batch);
+            single.apply_store("misc", height, &[]).unwrap();
+            for other in [&batch, &unsealed] {
+                assert_eq!(single.rows, other.rows);
+                assert_eq!(single.checksum(), other.checksum());
+            }
         }
     }
 }
@@ -660,6 +673,7 @@ fn stages_onto_as_in_one_go() {
     let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
     // A materialised compatibility view must not hide appended rows.
     assert_eq!(staged.changes().len(), evm.len());
+    staged.delta(); // Extending the plan must also refresh its shard destinations.
     let onto = view
         .stage_onto(staged, 2, &[("misc", &misc)])
         .expect("onto");

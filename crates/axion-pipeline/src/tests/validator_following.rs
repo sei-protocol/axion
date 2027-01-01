@@ -522,11 +522,8 @@ async fn check_decoded_roads(idle: bool, score: bool, recovery: Arc<rayon::Threa
     let mut ordinary_advance = false;
     let mut credits = 0;
     let mut last = 0;
-    let min_roads = if score { GRACE + 8 } else { 4 };
-    let max_roads = if score { GRACE + 40 } else { 4 };
-    let mut done = 0;
-    let mut scored = (0, 0, 0, 0);
-    for want in 1..=max_roads {
+    let roads = if score { GRACE + 8 } else { 4 };
+    for want in 1..=roads {
         let (decoded, proof, created, _) =
             tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
                 .await
@@ -580,24 +577,21 @@ async fn check_decoded_roads(idle: bool, score: bool, recovery: Arc<rayon::Threa
             stored(map_word(source, key.into())),
             U256::from_limbs([credits, last, 1, 0])
         );
-        done = want;
-        if score && want >= min_roads {
-            let source = map_u64(slot(28), 0);
-            let member = map_word(source, key.into());
-            let packed = stored(member);
-            let [power, commits, apps, index] = *packed.as_limbs();
-            scored = (power, commits, apps, index);
-            if commits > 0 && apps > 0 {
-                break;
-            }
-        }
     }
     assert!(ordinary_advance);
     if score {
-        let (power, commits, apps, index) = scored;
+        let source = map_u64(slot(28), 0);
+        let member = map_word(source, key.into());
+        let packed = U256::from_be_bytes(
+            chain
+                .state
+                .storage(&distribution::ADDRESS.into_array(), &member.to_be_bytes())
+                .unwrap(),
+        );
+        let [power, commits, apps, index] = *packed.as_limbs();
         assert_eq!((power, index), (1, 0));
-        assert!((1..=done - GRACE).contains(&commits), "commits {commits}");
-        assert!((1..=done - GRACE).contains(&apps), "apps {apps}");
+        assert!((1..=roads - GRACE).contains(&commits), "commits {commits}");
+        assert!((1..=roads - GRACE).contains(&apps), "apps {apps}");
     }
     drop(roads_rx);
     tokio::time::timeout(Duration::from_secs(5), decoder)

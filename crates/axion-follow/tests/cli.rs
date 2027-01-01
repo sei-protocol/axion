@@ -806,7 +806,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
     while buf.len() < total {
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
-            break;
+            return None;
         }
         buf.extend_from_slice(&chunk[..n]);
     }

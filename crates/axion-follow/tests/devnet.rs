@@ -178,28 +178,19 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
             };
             let ready_deadline = Instant::now() + Duration::from_secs(30);
             loop {
+                let text = fs::read_to_string(&log).unwrap_or_default();
                 if let Some(status) = validator.child.try_wait().unwrap() {
-                    let text = fs::read_to_string(&log).unwrap_or_default();
                     if attempt < 2 && text.contains("Address already in use") {
                         break;
                     }
                     panic!("validator exited during startup ({status}):\n{text}");
                 }
-                let probe_deadline =
-                    (Instant::now() + Duration::from_millis(200)).min(ready_deadline);
-                if http(
-                    metrics,
-                    "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
-                    probe_deadline,
-                )
-                .is_some_and(|body| body.contains("axion_"))
-                    && validator.child.try_wait().unwrap().is_none()
-                {
+                if text.contains("serving rpc over http and ws") {
                     break 'launch (validator, rpc, metrics);
                 }
                 assert!(
                     Instant::now() < ready_deadline,
-                    "validator did not become ready"
+                    "validator did not become ready:\n{text}"
                 );
                 std::thread::sleep(Duration::from_millis(50));
             }

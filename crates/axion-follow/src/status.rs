@@ -1222,11 +1222,18 @@ axion_p2p_message_bytes_total{direction="sent",kind="vote"} 2048
                                     .flatten()
                             })
                             .unwrap_or(0);
+                        let mut complete = true;
                         while buf.len() < header_end + content_len {
                             match stream.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
+                                Ok(0) | Err(_) => {
+                                    complete = false;
+                                    break;
+                                }
                                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                             }
+                        }
+                        if !complete {
+                            continue;
                         }
                         let body = String::from_utf8_lossy(&buf[header_end..]);
                         let (status_line, resp_body) = if body.trim_start().starts_with('[') {

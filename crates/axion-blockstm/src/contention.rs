@@ -12,7 +12,7 @@ const MAX_CREDIT_PREFIX: usize = 128;
 
 /// Different methods can address the same object. Use the first ABI word
 /// when present and the complete input for shorter calls.
-pub(super) fn key(tx: &DecodedTx) -> &[u8] {
+fn key(tx: &DecodedTx) -> &[u8] {
     tx.input().get(4..36).unwrap_or(tx.input())
 }
 
@@ -224,9 +224,6 @@ impl Calls {
         if group.len() * 5 < txs.len() * 3 || prefix > MAX_PREFIX {
             return Ok(PrefixRun::Unavailable);
         }
-        // Do not sample this group again on a miss. Identical inputs may
-        // select sender-private storage. Common reads alone are insufficient.
-        let group = self.long.remove(0);
         let mut shared = Vec::new();
         let mut credit = None;
         let mut completed = 0;
@@ -293,10 +290,25 @@ impl Calls {
                 PrefixAction::Discard
             }
         })?;
+        // Keep the ordered positions for a shared balance. On a miss
+        // remove this group so that STM will not sample it again.
+        if self.credits.is_empty() {
+            self.long.remove(0);
+        }
         if matches!(output, PrefixRun::Unavailable) {
             METRICS.discarded_prefix.fetch_add(completed, Relaxed);
         }
         Ok(output)
+    }
+
+    /// Each repeated argument has one unique first position. Its group
+    /// already lists every matching transaction in block order.
+    pub(super) fn credit_positions(&self, head: usize) -> Option<&[usize]> {
+        self.long
+            .iter()
+            .chain(&self.short)
+            .find(|group| group[0] == head)
+            .map(Vec::as_slice)
     }
 
     fn by_argument(&self) -> bool {

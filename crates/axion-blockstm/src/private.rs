@@ -88,21 +88,24 @@ impl Lane {
     /// amounts vary. The last lane also has to prove its final value.
     fn predict(
         lanes: &mut [Self],
-        suffix: &[DecodedTx],
+        txs: &[DecodedTx],
+        start: usize,
         width: usize,
-        word: &[u8],
+        positions: &[usize],
         key: U256,
         mut value: U256,
     ) -> Option<U256> {
-        let chunks = suffix.chunks(width);
-        assert_eq!(lanes.len(), chunks.len());
-        for (lane, chunk) in lanes.iter_mut().zip(chunks) {
+        assert_eq!(lanes.len(), (txs.len() - start).div_ceil(width));
+        // The opening already includes all matches before the suffix.
+        // Visit just this argument's positions, but emit every boundary,
+        // even across lanes that only read the balance.
+        let first = positions.partition_point(|&i| i < start);
+        let mut pending = positions[first..].iter().copied().peekable();
+        for (index, lane) in lanes.iter_mut().enumerate() {
             let opening = value;
-            for tx in chunk {
-                if contention::key(tx) != word {
-                    continue;
-                }
-                let amount = tx.input().get(36..)?.try_into().ok()?;
+            let end = start + (index + 1) * width;
+            while let Some(i) = pending.next_if(|&i| i < end) {
+                let amount = txs[i].input().get(36..)?.try_into().ok()?;
                 value = value.checked_add(U256::from_be_bytes::<32>(amount))?;
             }
             lane.boundaries.push(Boundary {
@@ -432,9 +435,10 @@ impl BlockStm {
                 .and_then(|&v| {
                     Lane::predict(
                         &mut lanes,
-                        suffix,
+                        txs,
+                        prefix.outcomes.len(),
                         width,
-                        contention::key(&txs[head]),
+                        plan.credit_positions(head)?,
                         key,
                         v,
                     )

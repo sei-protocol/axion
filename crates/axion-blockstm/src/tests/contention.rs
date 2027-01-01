@@ -248,6 +248,52 @@ fn check_mixed(fragment: &[u8], args: impl Fn(usize) -> (u8, u8), accept: bool) 
 }
 
 #[test]
+fn mixed_credits_use_sparse_positions_across_lane_boundaries() {
+    // The four-call prefix contains the entire first group. The second
+    // group straddles the 19/20 lane boundary, then skips to the short
+    // final lane. Every call logs the second group's balance.
+    let (stm, env, txs, mut state) = mixed_credits(&[], |i| {
+        let recipient = match i {
+            0 | 1 => 3,
+            2 | 19 | 20 | 95 => 2,
+            _ => 1,
+        };
+        (recipient, (i % 5 + 1) as u8)
+    });
+    // The sparse deposits total 3 + 5 + 1 + 1. Only the final
+    // addition overflows when there is room for nine.
+    for room in [10, 9] {
+        let balance = U256::MAX - U256::from(room);
+        let write = flat::Write {
+            key: axion_state_layout::storage_key(
+                &TARGET.into_array(),
+                &U256::from(130).to_be_bytes(),
+            )
+            .to_vec(),
+            value: Some(balance.to_be_bytes::<32>().to_vec()),
+        };
+        state.apply(3, &[write]).unwrap();
+        let mut plan = Calls::find(&stm, &txs, &NoNatives).unwrap();
+        let PrefixRun::Stopped(prefix) = plan.run_prefix(&env, &txs, &state, &NoNatives).unwrap()
+        else {
+            panic!("missing mixed balance trial");
+        };
+        assert_eq!(prefix.outcomes.len(), 4);
+        assert_eq!(plan.credit_positions(0).unwrap(), &[0, 1]);
+        assert_eq!(plan.credit_positions(2).unwrap(), &[2, 19, 20, 95]);
+        let trial = stm
+            .independent_calls(&env, &txs, &state, &NoNatives, prefix, &plan)
+            .unwrap();
+        let expected = Sequential.execute(&env, &txs, &state, &NoNatives).unwrap();
+        assert_eq!(trial.as_ref(), (room == 10).then_some(&expected));
+        assert_eq!(
+            stm.execute(&env, &txs, &state, &NoNatives).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn mixed_credits_check_read_only_boundaries_and_unpredicted_writes() {
     for alias in [false, true] {
         // Masking the high bit can redirect a singleton to the second

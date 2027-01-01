@@ -616,22 +616,35 @@ impl<'a> Block<'a> {
         evm: &mut WorkerEvm<'_, S>,
         tx: usize,
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
+        let mut writes = Vec::new();
+        let run = self.execute_into(evm, tx, |_, key, entry| {
+            writes.push((key, entry));
+            Ok(())
+        })?;
+        Ok((run, writes))
+    }
+
+    /// The sink must be speculative. A later write or the caller's read
+    /// validation can still invalidate the whole transaction.
+    fn execute_into<S: SlotView>(
+        &self,
+        evm: &mut WorkerEvm<'_, S>,
+        tx: usize,
+        mut emit: impl FnMut(&mut S, Location, Entry) -> Result<(), Stop>,
+    ) -> Result<Run, Stop> {
         let decoded = &self.txs[tx];
         if decoded.gas_limit() > self.env.gas_limit {
-            return Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()));
+            return Ok(Run::rejected(Refusal::GasLimitReached));
         }
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
         db.reads.clear();
         if let Err(reason) = self.check_live_authorization(tx, &mut db.reads)? {
             let reads = std::mem::take(&mut db.reads);
-            return Ok((
-                Run {
-                    outcome: Outcome::Rejected(Refusal::Unauthorized(reason)),
-                    reads,
-                },
-                Vec::new(),
-            ));
+            return Ok(Run {
+                outcome: Outcome::Rejected(Refusal::Unauthorized(reason)),
+                reads,
+            });
         }
         evm.precompiles.begin_tx(decoded);
         evm.ctx.set_tx(tx_env(decoded));
@@ -673,25 +686,22 @@ impl<'a> Block<'a> {
                 {
                     return Err(Stop::Sequential);
                 }
-                let writes = self.writes(state, fee)?;
-                let run = Run {
+                let slots = &mut evm.ctx.journaled_state.db_mut().slots;
+                self.writes(state, fee, |key, entry| emit(slots, key, entry))?;
+                Ok(Run {
                     outcome: Outcome::Executed(result),
                     reads,
-                };
-                Ok((run, writes))
+                })
             }
             Err(EVMError::Database(MemoryError::Blocked(blocking))) => Err(Stop::Blocked(blocking)),
             Err(EVMError::Database(MemoryError::State(error))) => {
                 Err(Stop::Fatal(EngineError::State(error)))
             }
             Err(EVMError::Database(MemoryError::BalanceOverflow)) => Err(Stop::Sequential),
-            Err(EVMError::Transaction(error)) => {
-                let run = Run {
-                    outcome: Outcome::Rejected(Refusal::Invalid(error)),
-                    reads,
-                };
-                Ok((run, Vec::new()))
-            }
+            Err(EVMError::Transaction(error)) => Ok(Run {
+                outcome: Outcome::Rejected(Refusal::Invalid(error)),
+                reads,
+            }),
             Err(EVMError::Header(error)) => Err(Stop::Fatal(EVMError::Header(error).into())),
             Err(EVMError::Custom(error)) => {
                 let error: EngineError = EVMError::Custom(error).into();
@@ -706,9 +716,13 @@ impl<'a> Block<'a> {
     }
 
     /// The writes of one transaction, with its `fee` credited to the coinbase.
-    fn writes(&self, state: EvmState, fee: U256) -> Result<Vec<(Location, Entry)>, Stop> {
+    fn writes(
+        &self,
+        state: EvmState,
+        fee: U256,
+        mut emit: impl FnMut(Location, Entry) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
         let coinbase = self.env.coinbase;
-        let mut writes = Vec::new();
         let mut credited = fee.is_zero();
         for (address, account) in state {
             if !account.is_touched() {
@@ -720,13 +734,13 @@ impl<'a> Block<'a> {
                     // account before it is cleared; let it decide.
                     return Err(Stop::Sequential);
                 }
-                writes.push((Location::Account(address), Entry::Account(None)));
-                writes.push((Location::Reset(address), Entry::Reset));
+                emit(Location::Account(address), Entry::Account(None))?;
+                emit(Location::Reset(address), Entry::Reset)?;
                 continue;
             }
             let created = account.is_created();
             if created {
-                writes.push((Location::Reset(address), Entry::Reset));
+                emit(Location::Reset(address), Entry::Reset)?;
             }
             let original = account.original_info();
             let mut info = account.info;
@@ -740,21 +754,21 @@ impl<'a> Block<'a> {
             if created || address == coinbase || account_fields(&info) != account_fields(&original)
             {
                 let info = (!info.is_empty()).then_some(info);
-                writes.push((Location::Account(address), Entry::Account(info)));
+                emit(Location::Account(address), Entry::Account(info))?;
             }
             for (slot, value) in account.storage {
                 if created || value.is_changed() {
-                    writes.push((
+                    emit(
                         Location::Slot(address, slot),
                         Entry::Slot(value.present_value()),
-                    ));
+                    )?;
                 }
             }
         }
         if !credited {
-            writes.push((Location::Account(coinbase), Entry::Credit(fee)));
+            emit(Location::Account(coinbase), Entry::Credit(fee))?;
         }
-        Ok(writes)
+        Ok(())
     }
 
     /// Applies the block gas pool in order. Transactions from the first one

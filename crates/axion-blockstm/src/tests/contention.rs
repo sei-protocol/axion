@@ -849,3 +849,23 @@ fn private_calls_reuse_the_prefix_and_propagate_suffix_read_errors() {
         Err(EngineError::State(_))
     ));
 }
+
+#[test]
+fn shared_credit_discards_lane_writes_on_a_late_outside_account_read() {
+    // After debiting the caller, log BALANCE(caller XOR (amount == 4)).
+    // Only the last call can read a third account. Both slot writes and
+    // every predicted closing balance are still correct in either run.
+    let log_balance = hex!("338160041418315f5260205fa0");
+    for outside in [false, true] {
+        let (stm, env, txs, state) = credits(
+            &log_balance,
+            |i| if outside && i == CALLS - 1 { 4 } else { 1 },
+            U256::from(71),
+        );
+        check_credit_trial(&stm, &env, &txs, &state, !outside);
+        assert_eq!(
+            PreState::storage(&state, TARGET, U256::ZERO).unwrap(),
+            U256::from(71)
+        );
+    }
+}

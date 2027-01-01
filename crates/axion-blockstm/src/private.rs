@@ -155,7 +155,31 @@ impl Lane {
                 return Ok(false);
             }
             self.attempted += 1;
-            let (run, writes) = match block.execute(&mut evm, i) {
+            // Forward directly into this lane. Nothing here is shared or
+            // published if a later write, read or boundary check rejects it.
+            let result = block.execute_into(&mut evm, i, |slots, key, entry| {
+                match (key, entry) {
+                    (Location::Account(a), Entry::Account(Some(info))) if a == from => {
+                        self.accounts.push((a, info));
+                    }
+                    (Location::Account(a), Entry::Credit(amount)) if a == block.env.coinbase => {
+                        self.fee = self.fee.checked_add(amount).ok_or(Stop::Sequential)?;
+                    }
+                    (Location::Slot(a, key), Entry::Slot(value)) if a == target => {
+                        slots.cells.insert(
+                            key,
+                            Cell {
+                                value,
+                                written: true,
+                            },
+                        );
+                    }
+                    // Including account deletion, creation and storage resets.
+                    _ => return Err(Stop::Sequential),
+                }
+                Ok(())
+            });
+            let run = match result {
                 Ok(done) => done,
                 Err(Stop::Fatal(error)) => return Err(error),
                 Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(false),
@@ -175,31 +199,6 @@ impl Lane {
             if lean {
                 // execute clears this buffer before its next use.
                 db.reads = run.reads;
-            }
-            let slots = &mut db.slots.cells;
-            for (key, entry) in writes {
-                match (key, entry) {
-                    (Location::Account(a), Entry::Account(Some(info))) if a == from => {
-                        self.accounts.push((a, info));
-                    }
-                    (Location::Account(a), Entry::Credit(amount)) if a == block.env.coinbase => {
-                        let Some(fee) = self.fee.checked_add(amount) else {
-                            return Ok(false);
-                        };
-                        self.fee = fee;
-                    }
-                    (Location::Slot(a, key), Entry::Slot(value)) if a == target => {
-                        slots.insert(
-                            key,
-                            Cell {
-                                value,
-                                written: true,
-                            },
-                        );
-                    }
-                    // Including account deletion, creation and storage resets.
-                    _ => return Ok(false),
-                }
             }
             *outcome = Some(run.outcome);
         }

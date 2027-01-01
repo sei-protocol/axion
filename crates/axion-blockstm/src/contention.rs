@@ -310,9 +310,15 @@ impl Calls {
     /// Repeated arguments get separate queues. Pack the remaining
     /// singletons in order. Never use these non-contiguous assignments
     /// with predicted balances, which require consecutive ranges.
-    pub(super) fn homes(&self, start: usize, n: usize, width: usize) -> (Vec<usize>, usize) {
+    /// Consecutive lanes need only a width, with no per-call assignment.
+    pub(super) fn homes(
+        &self,
+        start: usize,
+        n: usize,
+        width: usize,
+    ) -> (Option<Vec<usize>>, usize) {
         if !self.by_argument() {
-            return ((0..n).map(|i| i / width).collect(), n.div_ceil(width));
+            return (None, n.div_ceil(width));
         }
         let mut homes = vec![usize::MAX; n];
         for (lane, group) in self.short.iter().enumerate() {
@@ -329,7 +335,7 @@ impl Calls {
                 singles += 1;
             }
         }
-        (homes, self.short.len() + singles.div_ceil(width))
+        (Some(homes), self.short.len() + singles.div_ceil(width))
     }
 
     /// Only called before workers start, with distinct senders and no edges.

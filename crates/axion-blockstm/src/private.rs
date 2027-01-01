@@ -114,30 +114,24 @@ impl Lane {
         Some(value)
     }
 
-    fn run(
+    fn run<'a>(
         &mut self,
         block: &Block<'_>,
-        target: Address,
-        queue: Vec<(usize, &mut Option<Outcome>)>,
-        lean: bool,
-        empty_prefix: bool,
+        evm: &mut WorkerEvm<'_, Slots>,
+        queue: impl ExactSizeIterator<Item = (usize, &'a mut Option<Outcome>)>,
     ) -> Result<bool, EngineError> {
-        if queue.is_empty() {
-            return Ok(self.boundaries.is_empty());
-        }
-        let mut evm = block.evm_with_slots(Slots {
-            target,
-            lean,
-            empty_prefix,
-            cells: HashMap::with_capacity_and_hasher(
-                if lean { queue.len() * 8 } else { queue.len() },
-                Fx::default(),
-            ),
-        });
+        let slots = &mut evm.ctx.journaled_state.db_mut().slots;
+        let (target, lean) = (slots.target, slots.lean);
+        // Only the VM is reusable. The preceding lane took its entire map.
+        debug_assert!(slots.cells.is_empty());
+        // A transfer usually touches two balances. This is only an allocation
+        // hint. Read-only and additional slots still enter certification.
+        let capacity = if lean { queue.len() * 2 } else { queue.len() };
+        slots.cells.reserve(capacity.max(self.boundaries.len()));
         for b in &self.boundaries {
             // Seed only the lane's backing store. The VM still does every
             // load, gas charge, refund, branch and write in transaction order.
-            evm.ctx.journaled_state.db_mut().slots.cells.insert(
+            slots.cells.insert(
                 b.key,
                 Cell {
                     value: b.opening,
@@ -152,7 +146,7 @@ impl Lane {
                 return Ok(false);
             }
             self.attempted += 1;
-            let (run, writes) = match block.execute(&mut evm, i) {
+            let (run, writes) = match block.execute(evm, i) {
                 Ok(done) => done,
                 Err(Stop::Fatal(error)) => return Err(error),
                 Err(Stop::Sequential | Stop::Blocked(_)) => return Ok(false),
@@ -248,12 +242,17 @@ struct Certified {
     results: Vec<Option<Outcome>>,
 }
 
+enum Queues<'a> {
+    Consecutive { width: usize },
+    Indexed(&'a [usize]),
+}
+
 /// Every sender in the suffix is distinct. Each worker forwards writes only
 /// within its queue. Delay publication until all cross-queue reads are checked.
 fn certify(
     block: &Block<'_>,
     start: usize,
-    homes: &[usize],
+    queues: Queues<'_>,
     mut lanes: Vec<Lane>,
     mut gas: u64,
     discarded: &mut usize,
@@ -267,16 +266,64 @@ fn certify(
         return Ok(None);
     }
     let mut results: Vec<_> = (0..n).map(|_| None).collect();
-    let mut queues: Vec<Vec<_>> = (0..lanes.len()).map(|_| Vec::new()).collect();
-    assert_eq!(homes.len(), n);
-    for (j, out) in results.iter_mut().enumerate() {
-        queues[homes[j]].push((start + j, out));
-    }
-    let ok = lanes
-        .par_iter_mut()
-        .zip(queues)
-        .map(|(lane, queue)| lane.run(block, target, queue, lean, lean && start == 0))
-        .try_reduce(|| true, |a, b| Ok(a && b));
+    let make_vm = || {
+        block.evm_with_slots(Slots {
+            target,
+            lean,
+            empty_prefix: lean && start == 0,
+            cells: HashMap::default(),
+        })
+    };
+    let ok = match queues {
+        Queues::Consecutive { width } => {
+            // Pair lanes only when there is enough work to fill the pool.
+            // Keep each lane's openings, writes and checks separate.
+            let min_len = if lanes.len() >= 2 * rayon::current_num_threads() {
+                2
+            } else {
+                1
+            };
+            lanes
+                .par_iter_mut()
+                .zip_eq(results.par_chunks_mut(width))
+                .enumerate()
+                .with_min_len(min_len)
+                .map_init(
+                    || None,
+                    |cached, (index, (lane, outputs))| {
+                        let first = start + index * width;
+                        let jobs = outputs
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(i, out)| (first + i, out));
+                        let ok = lane.run(block, cached.get_or_insert_with(make_vm), jobs)?;
+                        if !ok {
+                            // Early rejection may have left unverified cells behind.
+                            *cached = None;
+                        }
+                        Ok::<_, EngineError>(ok)
+                    },
+                )
+                .try_reduce(|| true, |a, b| Ok(a && b))
+        }
+        Queues::Indexed(homes) => {
+            assert_eq!(homes.len(), n);
+            let mut queues: Vec<Vec<_>> = (0..lanes.len()).map(|_| Vec::new()).collect();
+            for (j, out) in results.iter_mut().enumerate() {
+                queues[homes[j]].push((start + j, out));
+            }
+            lanes
+                .par_iter_mut()
+                .zip_eq(queues)
+                .map(|(lane, queue)| {
+                    if queue.is_empty() {
+                        return Ok(lane.boundaries.is_empty());
+                    }
+                    lane.run(block, &mut make_vm(), queue.into_iter())
+                })
+                .try_reduce(|| true, |a, b| Ok(a && b))
+        }
+    };
     *discarded = lanes.iter().map(|lane| lane.attempted).sum();
     if !ok? {
         return Ok(None);
@@ -330,7 +377,7 @@ pub(super) fn attempt(
     })) = certify(
         block,
         start,
-        homes,
+        Queues::Indexed(homes),
         Lane::empty(workers),
         gas,
         discarded,
@@ -450,7 +497,11 @@ impl BlockStm {
         };
         let block = Block::private(env, suffix, &overlay, natives)?;
         let mut discarded = 0;
-        let result = certify(&block, 0, &homes, lanes, gas, &mut discarded, true);
+        let queues = match homes.as_deref() {
+            Some(homes) => Queues::Indexed(homes),
+            None => Queues::Consecutive { width },
+        };
+        let result = certify(&block, 0, queues, lanes, gas, &mut discarded, true);
         drop(block);
         // A bad opening or two recipients sharing one slot can lead the
         // VM down a path the serial execution never visits. Confirm any

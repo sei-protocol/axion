@@ -123,6 +123,34 @@ fn shared_credit_checks_variable_amounts_logs_refunds_and_remaining_gas() {
 }
 
 #[test]
+fn adjacent_credit_lanes_reuse_the_vm_but_certify_separately() {
+    // One Rayon worker runs consecutive lanes, including the short tail.
+    // Read enough distinct extra slots to outgrow the two-balance estimate.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let mut fragment: Vec<u8> = (1..=48).flat_map(|k| [0x60, k, 0x54, 0x50]).collect();
+    // Increase amount 4 by one and decrease amount 5 by one. The adjustments
+    // cancel only if both calls belong to the same certified lane.
+    fragment.extend_from_slice(&hex!("8060041481600514900301"));
+    pool.install(|| {
+        for (first, accept) in [(18, true), (19, false)] {
+            let (stm, env, txs, state) = credits(
+                &fragment,
+                |i| match i {
+                    n if n == first => 4,
+                    n if n == first + 1 => 5,
+                    _ => 1,
+                },
+                U256::from(71),
+            );
+            check_credit_trial(&stm, &env, &txs, &state, accept);
+        }
+    });
+}
+
+#[test]
 fn shared_credit_checks_each_boundary_even_when_the_final_sum_matches() {
     // Amount 4 credits 5 and amount 5 credits 4. In a single queue the
     // real intermediate balance must be visible to the log and return.
@@ -265,11 +293,13 @@ fn short_credit_groups_keep_order_and_require_exclusive_slots() {
     // Credit (recipient & 127) + 128, returning the new balance.
     // With aliasing, recipient 129 also writes the cell for recipient 1.
     let code = hex!("6024353354033355600435607f166080018054602435018091555f5260205ff3");
-    for alias in [false, true] {
+    for (alias, prefix_only) in [(false, false), (true, false), (false, true)] {
         let (stm, env, txs, state) = funded_credits(
             &code,
             |i| {
                 let key = match i % 8 {
+                    // This entire group runs in the prefix, leaving an empty queue.
+                    _ if prefix_only && i < 2 => 9,
                     7 if alias => 129,
                     6 => 10 + i as u8,
                     k => k as u8,

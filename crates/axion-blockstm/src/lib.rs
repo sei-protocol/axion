@@ -20,6 +20,7 @@ mod evm2_vm;
 mod exact_repair;
 #[cfg(feature = "exact-repair")]
 mod graph;
+mod hashes;
 #[cfg(feature = "exact-repair")]
 mod policy;
 mod private;
@@ -556,7 +557,10 @@ impl<'a> Block<'a> {
             codes: Codes::default(),
             cached_parent: None,
         };
-        axion_engine::evm(self.env, db, self.natives)
+        let mut vm = axion_engine::evm(self.env, db, self.natives);
+        vm.instruction.instruction_table_mut()[revm::bytecode::opcode::KECCAK256 as usize] =
+            revm::interpreter::Instruction::new(hashes::keccak);
+        vm
     }
 
     pub(crate) fn check_live_authorization(

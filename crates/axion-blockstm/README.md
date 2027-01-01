@@ -1241,6 +1241,202 @@ record their changes across `self.stm.execute`. Use a single forward
 pass with the same nine workers, keeping the process alive between
 fixtures. Worker assignment can change the number of initial scans.
 
+## Sender rows and private call logs
+
+The comparison from `6738394` to `2727011` changes the cost of a
+successful call and the work around it. The scheduler, VM instructions,
+gas accounting and certification rules stay the same.
+
+### Sharing physical reads within a cut
+
+Ordering reads a sender's nonce. The VM loads its account and may
+check for code. Staging needs the old physical rows again to compute
+the state change. On an ordinary funded sender this can mean three
+lookups of one account and two of its code row.
+
+One table lives for the duration of planning on a specific parent
+view. Each lookup checks at most two slots. A hit requires equality
+of the full 25-byte physical key. Two occupied slots with other
+keys cause an ordinary read. The table starts empty, so registering
+a cut does not force any account or code reads. It has four slots per
+input rounded up to a power of two, with a ceiling of 16,384 slots.
+
+A miss still checks pending changes, resident rows and the backing
+store in order. A successful read can retain absence, a deletion
+with its original key, or the prior row. Errors propagate and never
+initialise a slot. Two readers can race to fill the same slot. Each
+returns the value it actually read, even when the other key wins.
+Only account and code accesses take this path. Synthetic balances,
+block hooks and speculative versions still apply over these rows.
+
+### Sizing the VM log buffer
+
+revm already reuses its undo journal. It moves the log vector into
+each execution result. On these transfers the first log normally
+grows the vector to four entries. After a private call emits exactly
+one log, the same lane reserves space for one on its next call.
+Additional logs can grow the vector normally. The hint changes
+capacity only. A test exercises zero, one and two logs, then a
+revert after two emissions, within the same private trial.
+
+### Measured work
+
+The [counter pass](../axion-pipeline/bench/erc20-row-log-counts.csv)
+covered 240 roads of 500 signed ERC-20 calls each. Counters were
+absent from the timing builds. The uncached column counts requests
+reaching the ordinary prior lookup, including in-memory hits.
+The counters do not measure disk traffic.
+
+| Work in one pass | Uncached | With both changes | Reduction |
+| --- | ---: | ---: | ---: |
+| Account row lookups | 361,428 | 126,961 | 64.87% |
+| Code row lookups | 241,188 | 138,903 | 42.41% |
+| Total lookups | 602,616 | 265,864 | 55.88% |
+| Log entries reserved in private results | 477,508 | 138,469 | 71.00% |
+
+Both builds retained 119,377 actual logs in private results. With
+80 bytes per log descriptor, their combined vector capacity fell
+from 38,200,640 to 11,077,520 bytes. The mean reduction was 110.36 KiB
+per road. The table itself took 112 KiB per road on this build,
+with 2,048 slots of 56 bytes each. The new table takes one allocation
+and the buffers are spread across hundreds of outcomes with different
+lifetimes. These figures do not establish lower peak memory use.
+
+### Where the time moved
+
+The [exploratory comparisons](../axion-pipeline/bench/erc20-row-log-trials.csv)
+used two passes in each direction per variant. Each cell below gives
+the median throughput change over 960 matched observations. The first
+trial built an address map for all candidates before ordering. Its cost
+was visible before the engine ran. The second filled a bounded table
+lazily on 25-byte prior lookups. The third changed only log capacity.
+
+| Trial | Before VM | Engine | After VM | Planning | Whole road |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `s1` address map | −15.71% | −0.15% | +4.49% | −2.98% | −0.60% |
+| `s2` bounded table | −3.24% | +4.79% | +5.21% | +3.41% | +1.71% |
+| `l1` log reservation | +3.67% | +1.75% | +0.23% | +0.45% | +1.67% |
+
+The [combined build](../axion-pipeline/bench/erc20-row-log.csv)
+restricts the table to typed account and code accesses and includes
+log reservation. It ran three passes in each direction, giving 1,440
+comparisons. With 120,000 inputs per pass both builds ran 623 opening
+calls and 119,377 private calls. Every trial completed without discarded
+calls or retries. The exploratory and final timings come from separate
+processes. Their gains cannot be added.
+
+Each change is the reference time divided by the new time, minus one.
+For each of 240 roads we take the median ratio in each launch order
+and combine the two by geometric mean. The first five columns report
+the median across roads. The pooled columns use summed times. Planning
+is the sum of the three intervals before, inside and after the engine.
+The last of those includes receipt construction and state staging.
+Whole-road time adds decoding, sealing and applying the result.
+
+| Workload | Before VM | Engine | After VM | Planning | Whole road | Engine pooled | Road pooled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| All | −4.69% | +2.08% | +4.81% | +0.91% | +0.08% | +6.26% | −0.10% |
+| blend-erc20 | −1.64% | +6.98% | −0.26% | +1.92% | +3.17% | −2.81% | +0.76% |
+| multi-held | +0.58% | −1.87% | +3.02% | −2.87% | −3.25% | +9.96% | −3.70% |
+| multi-2 | −5.07% | −3.37% | +2.45% | −2.18% | −3.14% | −6.09% | −9.66% |
+| multi-8 | −5.47% | +3.58% | +10.74% | +4.09% | −1.01% | +26.39% | +5.56% |
+| multi-16 | −7.01% | +3.88% | +7.05% | +1.34% | +2.74% | +12.52% | +8.66% |
+| skew-8 | −3.81% | +2.45% | +4.55% | +1.65% | +1.67% | +5.26% | +1.44% |
+
+The engine won 136 of 240 roads after balancing launch order.
+It processed 211,192 and 224,412 calls per second respectively
+when pooling elapsed time. The corresponding whole-road rates were
+39,048 and 39,010. The median engine change before balancing was
+−7.99% with the old build first and +11.32% with the new one first.
+These are local replay timings on a shared nine-CPU Linux host.
+
+### Concurrent follower
+
+The [full-cache replay](../axion-pipeline/bench/erc20-row-log-follower.csv)
+covers 384 runs in two launches. Each comparison sums elapsed times from two copies
+of each build, with 20,000 transfers per copy. Pool sizes are nine
+for execution and eight each for recovery and sealing. All runs
+matched the sequential reference, with every sender cached. CPU saved
+is one minus candidate CPU divided by reference CPU. The execution
+pool includes planning. The table shows paired medians, pooled follower
+throughput and the number of follower wins.
+
+| Workload | Engine throughput | Execution CPU saved | Process CPU saved | Follower throughput | Follower pooled | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All ERC-20 | −2.36% | +2.93% | +1.96% | −2.45% | −4.74% | 42/96 |
+| blend-erc20 | −9.81% | +2.68% | +1.79% | −9.10% | −29.62% | 6/16 |
+| multi-held | −4.01% | +2.39% | +0.70% | −13.55% | −4.27% | 6/16 |
+| multi-2 | −6.40% | +2.94% | +1.07% | −2.43% | −2.54% | 7/16 |
+| multi-8 | +13.19% | +7.27% | +5.10% | +12.52% | +18.12% | 9/16 |
+| multi-16 | +6.64% | +6.30% | +4.74% | +3.78% | +10.33% | 10/16 |
+| skew-8 | −5.20% | +1.35% | +1.44% | −4.47% | −17.42% | 4/16 |
+
+Median execution CPU savings were 3.50% and 2.93% in the two launches.
+Median follower throughput fell 3.37% and 1.83% respectively. Pooled
+throughput fell from 66,636 to 63,477 transfers per second. Wall
+timings varied widely even between copies of the same binary. The
+median absolute difference divided by the two copies' mean was 34.87%
+for the reference and 24.59% for the candidate. The apparent gain on
+`multi-8` also changed sign between launches.
+
+The average replay took 300.14 ms before and 315.07 ms after the
+changes. Splitting elapsed time into disjoint intervals puts 3.70 ms
+of the increase in the engine alone, 2.37 ms in decoding alone,
+0.14 ms in their overlap and 8.72 ms outside both. That last interval
+includes other work and waiting. We cannot assign it to any one
+stage. Execution workers saved 21.19 ms of CPU per replay on average.
+These results support keeping the experiment for further study.
+They give no evidence of an overall follower speedup.
+
+### Controls
+
+The [additional controls](../axion-pipeline/bench/row-log-controls.csv)
+use the same order balancing with four observations per road. Wins
+refer to the engine.
+
+| Control | Engine balanced | Engine pooled | Wins | Road balanced | Road pooled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All | +13.87% | +8.90% | 104/160 | +2.07% | −1.73% |
+| transfer | +10.83% | +16.23% | 25/40 | −1.54% | −0.48% |
+| transfer-hub | +11.14% | −9.04% | 25/40 | −0.52% | −2.98% |
+| clob | +3.49% | −0.81% | 21/40 | −1.39% | −8.38% |
+| flow-zipf | +33.32% | +16.25% | 33/40 | +13.88% | +4.45% |
+
+The strongest control was `flow-zipf`, which used the ordinary
+Block-STM worker for all 80,000 calls across the timed passes.
+That path does not use the private log reservation. The median over
+all 160 engine ratios for this fixture was +8.88%, with +8.72%
+forward and +8.88% in reverse. The order-balanced estimate is much
+higher. Each order has only two observations per road, so its
+median averages both and can move sharply with a single slow sample.
+Across all four controls the paired median was +1.29% in the engine
+and −3.38% over the whole road. Larger runs are needed to pin down
+the size of the gain on the mixed traffic.
+
+### Reproducing the row and log comparison
+
+Use the [paired road and follower commands](#reproducing-the-shorter-openings-comparison)
+with the revisions above. Run three passes in each direction for
+the six ERC-20 fixtures and two four-process follower experiments
+including both directions. Use two passes in each direction for
+`transfer transfer-hub clob flow-zipf`, rebuilding both fixture lists.
+All timed runs use ordinary release binaries.
+
+For a separate untimed run, count calls to `View::account_prior` by
+row kind, then count full-key hits in `AccountRows::lookup`. In
+`Lane::run` sum the length and capacity of successful log vectors
+before storing each outcome. Record counter differences across
+`plan_for_follow` in the paired frontier harness. Run one forward
+pass with both changes disabled and enabled in the instrumented build.
+To disable them, leave the view's table unset and skip the reservation.
+Hash placement and simultaneous reads can vary the number of hits.
+
+With the [differential checks](#differential-checks), both builds
+matched sequential outcomes for 556,000 signed inputs in default
+mode and 56,000 in mode 51. They agreed on counts, gas and five hashes
+across all 1,224 paired roads. Additional tests cover collisions,
+read errors, pending deletions, log changes and reverts.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)

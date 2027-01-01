@@ -1088,6 +1088,159 @@ check_roads 1 transfer transfer-tight transfer-one transfer-fan transfer-hub tra
 check_roads 51 flow-holdout flow-zipf flow-tail > "$out/research.csv"
 ```
 
+## VM setup for repeated calls
+
+The comparison from `94e3270` to `33d1699` keeps the transaction
+order, serial opening and lane assignment unchanged. Three changes
+reduce work inside the engine.
+
+* Each VM reserves space for eight frame records. It initialises an
+  interpreter when execution first reaches that depth and reuses it
+  on subsequent calls. A single-frame call avoids seven unused
+  32 KiB stacks and eight temporary 4 KiB memory buffers. That saves
+  256 KiB of allocation requests per VM. Resident memory depends on
+  the allocator and the pages the VM touches.
+* Each thread can retain one private legacy program across lanes.
+  A new lane still loads the program from its current state. After
+  the usual copy budget check, it can reuse the previous analysis
+  only for identical original bytes. The bytecode and jump table
+  must fit in 32 KiB. Delegations take a separate path. The retained
+  program carries no account or storage state, gas or transaction
+  results.
+* The Ethereum precompile provider returns the result or reports a
+  miss in one lookup. A miss leads to the native address check.
+  Ethereum keeps priority when the two providers share an address.
+
+### Work removed
+
+A separate [counter run](../axion-pipeline/bench/erc20-vm-counts.csv)
+covered the same six fixtures in one process. Their signed inputs
+all call the same 2,012-byte token program. Across 240 roads the
+engine built 6,604 VMs. Of 6,364 requests for lane-local legacy
+copies that would each have required a scan, nine ran the analyser,
+one per worker. The other 6,355 reused a matching program. This
+99.86% reduction applies to the worker copies alone. A workload
+that rotates through different programs can miss on every request.
+
+The `skew-8` fixture built 1,584 VMs across 40 roads. The frame
+change alone avoids about 9.9 MiB of allocation requests per road
+at depth one. On `multi-8` the same estimate is 2.68 MiB, because
+the scheduler needed only 429 VMs for those 40 roads.
+
+### Single execution on signed roads
+
+The [2,880 paired observations](../axion-pipeline/bench/erc20-vm-setup.csv)
+come from two separate launches of the six-fixture comparison.
+Each launch replays the same 240 roads three times per direction.
+A road contains 500 calls. Both versions ran 623 opening calls and
+119,377 private calls per pass, with no discards, retries or fallbacks.
+
+Each throughput change uses baseline time divided by candidate time,
+minus one. To balance run order on each road, take the geometric mean
+of the median ratios with each build first. Report the median across
+roads. Each combined column recomputes this statistic using all twelve
+observations per road. Wins count roads with a combined engine ratio
+above one. Pooled throughput uses the ratio of summed times. Road time
+also includes decoding, planning, sealing and applying the result.
+
+| Workload | Engine run 1 | Engine run 2 | Engine combined | Engine pooled | Wins | Road combined | Road pooled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| All | +1.51% | +2.29% | +2.37% | −2.83% | 138/240 | +1.30% | −0.77% |
+| blend-erc20 | +7.28% | −3.89% | +1.32% | +6.50% | 22/40 | +2.05% | +7.34% |
+| multi-held | −3.25% | +3.10% | +1.17% | −2.26% | 22/40 | +1.30% | +0.67% |
+| multi-2 | +2.93% | +5.37% | +2.71% | −17.38% | 24/40 | +0.91% | −8.56% |
+| multi-8 | −7.55% | +4.71% | −1.95% | −10.13% | 18/40 | +2.00% | −3.28% |
+| multi-16 | +1.61% | −0.03% | +4.01% | +0.07% | 24/40 | +1.53% | −0.16% |
+| skew-8 | +6.16% | +4.11% | +4.04% | +9.55% | 28/40 | +0.25% | +1.31% |
+
+Only `skew-8` gained in both engine runs and on pooled engine
+throughput. Across all six schedules total engine time grew from
+7.103 to 7.310 seconds. One observation of `multi-2` road 2 accounted
+for 161.37 ms of the 206.86 ms difference. It took 163.67 ms against
+2.31 ms. The candidate's other eleven measurements on that road took
+1.14 to 3.60 ms. The cause is unresolved. All samples remain in the
+table. Both launches had lower pooled engine throughput, down 3.45%
+and 2.19% respectively.
+
+### Other workloads
+
+The [control run](../axion-pipeline/bench/vm-setup-controls.csv)
+used two passes in each direction and 40 roads per fixture. Engine
+throughput rose on 83 of 160 roads after balancing launch order.
+The pooled figures show a loss across these controls. The data give
+little evidence of a general speedup.
+
+| Control | Engine balanced | Engine pooled | Wins | Road balanced | Road pooled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All | +1.68% | −7.49% | 83/160 | +0.13% | −3.97% |
+| transfer | +3.65% | −12.74% | 22/40 | −0.76% | −3.01% |
+| transfer-hub | −0.33% | +6.27% | 18/40 | −3.26% | −4.05% |
+| clob | +4.46% | −4.45% | 22/40 | +2.69% | −4.94% |
+| flow-zipf | +1.19% | −10.20% | 21/40 | +2.69% | −3.55% |
+
+### Concurrent follower with cached senders
+
+The [follower samples](../axion-pipeline/bench/erc20-vm-follower.csv)
+cover two launches of the same four-process comparison, for a total
+of 384 signed replays. Each comparison sums two copies of each build
+over 20,000 calls per copy. The pools use nine execution workers,
+eight recovery workers and eight sealing workers. The table shows
+medians over matched comparisons, except for pooled throughput and
+the number of follower wins. CPU saved is one minus the ratio of
+candidate to reference CPU time. The execution pool also handles
+planning. The replay excludes live networking, consensus and durable
+writes.
+
+| Workload | Engine throughput | Execution CPU saved | Process CPU saved | Follower throughput | Follower pooled | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All ERC-20 | −1.18% | +1.02% | +0.60% | −5.10% | −1.15% | 41/96 |
+| blend-erc20 | −7.48% | −0.62% | −0.19% | −7.91% | −15.86% | 5/16 |
+| multi-held | +8.77% | +2.25% | +4.41% | +7.21% | +18.46% | 9/16 |
+| multi-2 | −2.79% | +1.55% | +0.18% | −7.91% | −10.44% | 7/16 |
+| multi-8 | +6.73% | +1.70% | +2.20% | −3.98% | +3.94% | 7/16 |
+| multi-16 | −14.46% | +0.43% | +1.05% | −13.11% | −4.27% | 4/16 |
+| skew-8 | +5.99% | +5.65% | +3.44% | +8.08% | +5.35% | 9/16 |
+
+The median follower change was negative in both launches, down
+4.15% and 6.28%. Across both launches pooled throughput fell
+from 63,532 to 62,801 transactions per second. The execution pool used 1.02% less
+CPU time at the paired median but 2.31% more in total.
+
+On `skew-8`, median throughput rose 2.68% in the first launch and
+21.88% in the second. Execution CPU savings were 0.02% and 9.00%
+respectively. The combined result favours this workload. It does
+not establish that the earlier CPU regression has been recovered.
+
+There is considerable timing noise. For each comparison, divide the
+absolute difference in elapsed time between copies of the same build
+by their mean. The median difference was 25.47% for the old build and
+29.56% for the new build. The change across all six schedules was
+−6.39% in forward order and +3.02% in reverse order. All 384 replays
+matched the sequential reference. Keep this as a research result.
+The reduction in repeated work has not demonstrated a general
+follower throughput gain.
+
+### Reproducing the VM comparison
+
+Repeat the [paired road and follower commands](#reproducing-the-shorter-openings-comparison)
+using the revisions above. Run the six-fixture commands twice with
+fresh processes and output directories. For the controls, use
+`cases="transfer transfer-hub clob flow-zipf"`, rebuild both fixture
+lists, then run only the two stage commands with two passes instead
+of three. Use the unmodified binaries for timings.
+
+The separate [differential checks](#differential-checks)
+cover 556,000 signed inputs in default mode and 56,000 in mode 51.
+Both builds matched their sequential outcomes and agreed on receipt
+counts, gas and five hashes on all 1,224 paired roads.
+
+For the counter run only, increment relaxed atomic counters on entry
+to `axion_engine::evm`, on a legacy program after the copy budget
+check in `Codes::get` and on entry to `legacy_copy`. In frontier arm 1,
+record their changes across `self.stm.execute`. Use a single forward
+pass with the same nine workers, keeping the process alive between
+fixtures. Worker assignment can change the number of initial scans.
+
 ## Reproduction
 
 Use the [signed fixture generator](../axion-giga/examples/frontier/README.md#reproduction)

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -388,10 +388,14 @@ pub fn bundle_signing_digest(
     lane: LaneKey,
     symbols: &[(u32, Vec<u8>)],
 ) -> [u8; 32] {
+    row_digest(tx_id, lane, symbols)
+}
+
+fn row_digest(tx_id: &[u8; 32], lane: LaneKey, symbols: &[(u32, impl AsRef<[u8]>)]) -> [u8; 32] {
     let mut h = bundle_hasher(tx_id, lane);
     for (j, y) in symbols {
         h.update(j.to_be_bytes());
-        h.update(y);
+        h.update(y.as_ref());
     }
     h.finalize().into()
 }
@@ -479,13 +483,11 @@ impl IngressCache {
     fn lookup(
         &self,
         input: &HeaderInputs,
-        lane_check: Option<&LaneReceipt>,
+        lane_sig: Option<&[u8; 64]>,
+        digest: impl FnOnce() -> [u8; 32],
     ) -> Option<VerifyingKey> {
-        debug_assert_eq!(input.round, lane_check.is_none());
-        let sig = match lane_check {
-            Some((_, sig)) => sig,
-            None => &input.header.header_sig,
-        };
+        debug_assert_eq!(input.round, lane_sig.is_none());
+        let sig = lane_sig.unwrap_or(&input.header.header_sig);
         let hit = self
             .0
             .lock()
@@ -493,16 +495,13 @@ impl IngressCache {
             .by_signature
             .get(sig)
             .copied()?;
-        // Never reuse a signature based on its bytes alone. For a round,
-        // the candidate has already folded its own leaf and path.
+        // Check the fixed inputs before hashing direct rows. The cache
+        // lock is already released, even when the receipt matches.
         (hit.key.as_bytes() == &input.header.pre.sender
             && hit.tx_id == input.tx_id
             && hit.header_sig == input.header.header_sig
-            && match (lane_check, hit.bundle_sig) {
-                (Some((digest, _)), Some(_)) => hit.digest == *digest,
-                (None, None) => hit.digest == input.message,
-                _ => false,
-            })
+            && hit.bundle_sig.as_ref() == lane_sig
+            && hit.digest == digest())
         .then_some(hit.key)
     }
 }
@@ -692,12 +691,33 @@ pub(crate) struct Candidate {
     slot: usize,
     pub(crate) lane: LaneKey,
     pub(crate) symbols: CandidateRows,
-    lane_check: Option<Box<LaneReceipt>>,
+    direct: Option<Box<DirectLane>>,
+}
+
+struct DirectLane {
+    signature: [u8; 64],
+    // A matching signature can accompany different rows. Reuse the
+    // candidate digest on fallback to strict verification.
+    digest: OnceLock<[u8; 32]>,
+}
+
+impl DirectLane {
+    fn digest(&self, input: &HeaderInputs, candidate: &Candidate) -> [u8; 32] {
+        *self
+            .digest
+            .get_or_init(|| row_digest(&input.tx_id, candidate.lane, &candidate.symbols))
+    }
 }
 
 impl Candidate {
     pub(crate) fn group(&self, offsets: &[Vec<usize>]) -> usize {
         offsets[self.shard][self.slot]
+    }
+
+    fn lane_check(&self, input: &HeaderInputs) -> Option<LaneReceipt> {
+        self.direct
+            .as_ref()
+            .map(|lane| (lane.digest(input, self), lane.signature))
     }
 }
 
@@ -750,14 +770,19 @@ impl RoadHeaders {
         // Reject unbound IDs on this worker before hashing rows or
         // letting a direct bundle's claimed ID select a shared stripe.
         scratch.check_id(&wire)?;
-        // The entire suffix after the count is exactly the signed sequence
-        // of big-endian indices and row bytes. Fold every lane independently.
-        let mut hash = bundle_hasher(&wire.tx_id, wire.lane);
-        hash.update(wire.rows);
-        let leaf = hash.finalize().into();
-        let (message, lane_check) = match &wire.auth {
-            WireAuth::Signature(sig) => (wire.tx_id, Some(Box::new((leaf, *sig)))),
+        let (message, direct) = match &wire.auth {
+            WireAuth::Signature(sig) => (
+                wire.tx_id,
+                Some(Box::new(DirectLane {
+                    signature: *sig,
+                    digest: OnceLock::new(),
+                })),
+            ),
             WireAuth::Round(path) => {
+                // Only a round needs the lane leaf to derive its signed message.
+                let mut hash = bundle_hasher(&wire.tx_id, wire.lane);
+                hash.update(wire.rows);
+                let leaf = hash.finalize().into();
                 let digest = match &mut scratch.proofs {
                     Some(cache) => cache.message(path, &wire.tx_id, leaf),
                     None => path.message(&wire.tx_id, leaf),
@@ -770,7 +795,7 @@ impl RoadHeaders {
             tx_id: wire.tx_id,
             header: wire.header.clone(),
             message,
-            round: lane_check.is_none(),
+            round: direct.is_none(),
         };
         let slot = self.stripes[shard]
             .index
@@ -785,7 +810,7 @@ impl RoadHeaders {
                 .symbols()
                 .map(|(i, data)| (i, scratch.rows.copy(data)))
                 .collect(),
-            lane_check,
+            direct,
         })
     }
 
@@ -888,22 +913,32 @@ impl RoadSignatures {
             for (shard, keys) in self.shards.iter().zip(&mut keys) {
                 for (check, key) in shard.iter().zip(keys) {
                     if check.round_lanes > 0 {
-                        *key = cache.lookup(&check.input, None);
+                        *key = cache.lookup(&check.input, None, || check.input.message);
                         if key.is_some() {
                             reused_checks += check.round_lanes;
                         }
                     }
                 }
             }
-            for &i in &self.individual {
+            // Direct hits need the full row digest. Keep that work parallel.
+            let hits: Vec<_> = self
+                .individual
+                .par_iter()
+                .filter_map(|&i| {
+                    let candidate = candidates[i].as_ref().expect("indexed candidate");
+                    let input = self.header(candidate);
+                    let lane = candidate.direct.as_ref().expect("direct lane");
+                    let key = cache.lookup(input, Some(&lane.signature), || {
+                        lane.digest(input, candidate)
+                    })?;
+                    Some((i, key))
+                })
+                .collect();
+            for (i, key) in hits {
                 let candidate = candidates[i].as_ref().expect("indexed candidate");
-                if let Some(hit) =
-                    cache.lookup(self.header(candidate), candidate.lane_check.as_deref())
-                {
-                    keys[candidate.shard][candidate.slot] = Some(hit);
-                    verified[i] = true;
-                    reused_checks += 1;
-                }
+                keys[candidate.shard][candidate.slot] = Some(key);
+                verified[i] = true;
+                reused_checks += 1;
             }
         }
         // Parallelize over independent signatures, so lanes of the same
@@ -929,7 +964,8 @@ impl RoadSignatures {
                         *ok = keys[candidate.shard][candidate.slot]
                             .as_ref()
                             .is_some_and(|key| {
-                                verify_lane(key, candidate.lane_check.as_deref().copied()).is_ok()
+                                verify_lane(key, candidate.lane_check(self.header(candidate)))
+                                    .is_ok()
                             });
                     }
                 }
@@ -1354,7 +1390,7 @@ mod tests {
                                     .collect::<Vec<_>>()
                             );
                             assert_eq!(a.header_message(), input.message);
-                            assert_eq!(a.lane_check().as_ref(), b.lane_check.as_deref());
+                            assert_eq!(a.lane_check(), b.lane_check(input));
                             assert_eq!(b.symbols.spilled(), rows > 1);
                         }
                         (Err(a), Err(b)) => assert_eq!(a, b),
@@ -1622,7 +1658,8 @@ mod tests {
                 message: b.header_message(),
                 round: b.lane_check().is_none(),
             };
-            cache.lookup(&input, b.lane_check().as_ref())
+            let (digest, sig) = b.lane_check().unwrap();
+            cache.lookup(&input, Some(&sig), || digest)
         };
         assert_eq!(lookup(&original), Some(sk.verifying_key()));
         let mut changes = vec![original.clone(); 7];
@@ -1655,6 +1692,38 @@ mod tests {
         let recent = cache.0.lock().unwrap();
         assert_eq!(recent.order.len(), IngressCache::CAPACITY);
         assert_eq!(recent.by_signature.len(), IngressCache::CAPACITY);
+    }
+
+    #[test]
+    fn direct_rows_wait_for_a_valid_header_even_with_a_cached_lane_signature() {
+        let sk = SigningKey::from_bytes(&[13; 32]);
+        let params = SendParams {
+            symbols_per_lane: 3,
+            ..single_symbol()
+        };
+        let (_, bundles) = build_bundles(&sk, &params, b"direct").unwrap();
+        let valid = &bundles[0];
+        let mut bad_header = valid.clone();
+        bad_header.header.header_sig[0] ^= 1;
+        let mut bad_rows = valid.clone();
+        bad_rows.symbols[2].1[0] ^= 1;
+        let empty = IngressCache::default();
+        let warm = IngressCache::default();
+        warm.remember(valid.verify_for_admission().unwrap());
+        for (cache, hits) in [(None, 0), (Some(&empty), 0), (Some(&warm), 1)] {
+            let (checks, candidates) = prepare_road([&bad_header, valid, &bad_rows]);
+            let hashed = || {
+                std::array::from_fn(|i| {
+                    let lane = candidates[i].as_ref().unwrap().direct.as_ref().unwrap();
+                    lane.digest.get().is_some()
+                })
+            };
+            assert_eq!(hashed(), [false; 3]);
+            let result = checks.verify(&candidates, cache);
+            assert_eq!(result.verified, [false, true, false]);
+            assert_eq!(hashed(), [false, true, true]);
+            assert_eq!(result.reused_checks, hits);
+        }
     }
 
     #[test]

@@ -70,7 +70,7 @@ The live decoder can prepare lane mapping, deduplication and wire checks while t
 
 For large roads, workers can group proofs by a prefix of the transaction ID during parsing. The prefix only determines which proofs are processed together. Each worker checks the ID before hashing rows or entering the shared signature index. It can reuse its last successful ID check only when the full ID, pre-header and commitment match.
 
-Each worker hashes every distinct lane leaf and walks its full path. In the top six levels it can reuse a node hash when both child hashes match in order. Reusing the final message digest requires the same full ID, lane count and root. The accumulator consumes the results in finalized order, including repeated positions.
+For round proofs, each worker hashes every distinct lane leaf and walks its full path. In the top six levels it can reuse a node hash when both child hashes match in order. Reusing the final message digest requires the same full ID, lane count and root. For direct signatures, workers defer row hashing until the header verifies or an admission receipt matches the sender, ID and both signatures. Reusing that receipt also requires the exact lane digest. The accumulator consumes the results in finalized order, including repeated positions.
 
 Run `RAYON_NUM_THREADS=4 cargo test --release -p axion-sedna --test bench_compare prepare_round_proofs -- --ignored --nocapture` to time preparation separately. This measures lane indexing, parsing and proof hashing on transfer-sized payloads. Signature verification and reconstruction run outside the timer.
 

@@ -2840,7 +2840,7 @@ fn vectors() {
                 continue;
             }
             // axion-sedna's own tests check these.
-            if case["computes"] == "solve_work" {
+            if stem == "07-sedna-bundles" && case["computes"] == "solve_work" {
                 continue;
             }
             if !cfg!(feature = "sedna") && stem == "07-sedna-roads" {

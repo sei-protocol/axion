@@ -24,8 +24,8 @@ use std::time::Instant;
 use alloy_primitives::{Address, B256, U256};
 use axion_engine::{Cfg, Env, InvalidTransaction};
 use axion_executor::{
-    unsupported_type, AccountInfo, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed,
-    StateReadError,
+    unsupported_type, AccountInfo, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows,
+    SharedRow, Signed, StateReadError,
 };
 use axion_giga::autobahn::Alloc;
 use axion_giga::block::{admission_base_fee, scheduled_base_fees};
@@ -198,9 +198,34 @@ pub struct Accounts {
 impl Accounts {
     /// The account and code rows `pending` changes.
     pub fn of(pending: &Pending) -> Self {
-        let mut accounts = Self::default();
-        for (key, _, row) in pending.changes() {
-            accounts.add(key, row.as_ref().map(|row| &row.1[..]));
+        // Pending rows are in physical key order. Skip unrelated storage and
+        // size each map from its own range. Reset still handles unsorted rows.
+        let changes = pending.shared_changes();
+        let range = |prefix: &[u8]| {
+            let start = changes.partition_point(|(key, _, _)| key.as_ref() < prefix);
+            let tail = &changes[start..];
+            &tail[..tail.partition_point(|(key, _, _)| key.starts_with(prefix))]
+        };
+        let rows = range(&ACCOUNT);
+        let code = range(&CODE);
+        #[cfg(feature = "pq")]
+        let registry = range(&REGISTRY_SLOT);
+        let mut accounts = Self {
+            rows: HashMap::with_capacity(rows.len()),
+            code: HashMap::with_capacity(code.len()),
+            #[cfg(feature = "pq")]
+            registry: HashMap::with_capacity(registry.len()),
+        };
+        for group in [
+            rows,
+            code,
+            #[cfg(feature = "pq")]
+            registry,
+        ] {
+            for (key, _, row) in group {
+                // Keys with a matching prefix but the wrong length are misc.
+                accounts.add(key, row.as_ref().map(SharedRow::value));
+            }
         }
         accounts
     }
@@ -284,8 +309,7 @@ impl View {
         }
         Ok(self
             .base_row(&flat::account_row_key(address))?
-            .as_deref()
-            .and_then(AccountRow::parse))
+            .and_then(|row| AccountRow::parse(row.value())))
     }
 
     /// Whether `address` has code, which makes it an account even without
@@ -296,7 +320,7 @@ impl View {
         }
         Ok(self
             .base_row(&flat::code_row_key(address))?
-            .map_or(Code::None, |row| Code::of(&row)))
+            .map_or(Code::None, |row| Code::of(row.value())))
     }
 
     /// A storage word of the SIP-5 registry.
@@ -307,16 +331,16 @@ impl View {
             Some(word) => *word,
             None => self
                 .base_row(&flat::storage_row_key(&REGISTRY.into_array(), &slot))?
-                .map_or([0; 32], |row| word(&row)),
+                .map_or([0; 32], |row| word(row.value())),
         };
         Ok(U256::from_be_bytes(word))
     }
 
-    fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
+    fn base_row(&self, key: &[u8]) -> Result<Option<SharedRow>, StateReadError> {
         let Some(base) = &self.base else {
             return Ok(None);
         };
-        Ok(base.get(key)?.map(|(_, value)| value))
+        base.get_shared(key)
     }
 
     fn nonce(&self, address: &[u8; 20]) -> Result<u64, StateReadError> {
@@ -396,8 +420,8 @@ impl Published {
             scheduled_base_fees(state.view()).map_or(U256::MAX, |fees| admission_base_fee(&fees));
         self.set_base_fee(base_fee);
         let mut accounts = Accounts::default();
-        for (key, row) in state.changes() {
-            accounts.add(key, row.map(|row| &row.1[..]));
+        for (key, row) in state.shared_changes() {
+            accounts.add(key, row.map(SharedRow::value));
         }
         *self.write() = Arc::new(View {
             next,
@@ -1058,6 +1082,59 @@ mod tests {
         };
         state.apply(1, &[write]).unwrap();
         state
+    }
+
+    #[test]
+    fn pending_admission_ranges_match_a_full_scan() {
+        use axion_state_layout::{code_key, registry, storage_key};
+
+        let state = with_nonce(1);
+        let registry = registry::REGISTRY.into_array();
+        let write = |key, value| Write { key, value };
+        let writes = [
+            write(nonce_key(&[1; 20]).to_vec(), None),
+            write(
+                nonce_key(&[2; 20]).to_vec(),
+                Some(7u64.to_be_bytes().to_vec()),
+            ),
+            write(code_key(&[1; 20]).to_vec(), None),
+            write(code_key(&[2; 20]).to_vec(), Some(vec![0x60])),
+            write(storage_key(&[0; 20], &[0; 32]).to_vec(), Some(vec![1; 32])),
+            write(storage_key(&registry, &[0; 32]).to_vec(), Some(vec![2; 32])),
+            write(storage_key(&registry, &[255; 32]).to_vec(), None),
+            write(
+                storage_key(&[255; 20], &[0; 32]).to_vec(),
+                Some(vec![3; 32]),
+            ),
+            // Misc keys inside each selected range must still be ignored.
+            write(vec![NONCE_PREFIX], None),
+            write(vec![CODE_PREFIX; 22], None),
+            write(storage_key(&registry, &[0; 32])[..52].to_vec(), None),
+        ];
+        let pending = state.view().stage(2, &[("evm", &writes)]).unwrap();
+        let mut full = Accounts::default();
+        for (key, _, row) in pending.changes() {
+            full.add(key, row.as_ref().map(|row| &row.1[..]));
+        }
+        let selected = Accounts::of(&pending);
+        assert_eq!(selected.rows, full.rows);
+        assert_eq!(selected.code, full.code);
+        assert_eq!(
+            selected.rows,
+            HashMap::from([([1; 20], None), ([2; 20], row(7))])
+        );
+        assert_eq!(
+            selected.code,
+            HashMap::from([([1; 20], Code::None), ([2; 20], Code::Contract)])
+        );
+        #[cfg(feature = "pq")]
+        {
+            assert_eq!(selected.registry, full.registry);
+            assert_eq!(
+                selected.registry,
+                HashMap::from([([0; 32], [2; 32]), ([255; 32], [0; 32])])
+            );
+        }
     }
 
     #[test]

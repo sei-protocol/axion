@@ -601,6 +601,127 @@ fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
     transfer_at(0)
 }
 
+#[test]
+fn matching_suffixes_require_full_equality_even_after_overflow() {
+    // All four probes wrap at the end of the table. Include short
+    // malformed inputs, a shared prefix, and several overflow entries.
+    let mut txs: Vec<_> = (0..32_u8).map(|i| vec![2, i, 0xff, 0xff]).collect();
+    txs.extend([vec![1], vec![2], vec![0xc0], vec![2, 0xff, 0xff]]);
+    assert!(repeated_envelopes(&txs).is_empty());
+    let n = txs.len();
+    txs.extend_from_within(..);
+    txs.extend_from_within(..n);
+    let first = repeated_envelopes(&txs);
+    assert_eq!(first, (0..n).cycle().take(txs.len()).collect::<Vec<_>>());
+    let decoded = decode_block(&txs, &CHAIN);
+    assert!(decoded.txs.is_empty());
+    assert_eq!(decoded.dropped.len(), txs.len());
+    for (i, error) in decoded.dropped.iter().enumerate() {
+        assert_eq!(error.index, i);
+        assert_eq!(error.reason, decoded.dropped[i % n].reason);
+    }
+}
+
+#[test]
+fn forwarded_prefix_and_parallel_tail_consume_each_sender_once() {
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    let mut raw = (0..96).map(|i| transfer_at(i).0).collect::<Vec<_>>();
+    for malformed in [false, true] {
+        if malformed {
+            // A malformed classical item ends the cached prefix. A large
+            // input in the tail must retain its original drop position.
+            raw.insert(17, vec![2, 0xff]);
+            raw.insert(72, vec![1; 4097]);
+        }
+        let expected = decode_block(&raw, &CHAIN);
+        for miss in [None, Some(0), Some(7), Some(95)] {
+            let remaining = Mutex::new(
+                expected
+                    .txs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tx)| (tx.hash, (miss != Some(i)).then_some(tx.sender)))
+                    .collect::<BTreeMap<_, _>>(),
+            );
+            let caller = std::thread::current().id();
+            let actual = decode_block_with(&raw, &CHAIN, Path::Follow, &|hash| {
+                if !malformed && miss.is_none() {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                remaining
+                    .lock()
+                    .unwrap()
+                    .remove(hash)
+                    .expect("exactly one lookup")
+            });
+            assert!(remaining.into_inner().unwrap().is_empty());
+            assert_eq!(actual.dropped, expected.dropped);
+            assert_eq!(actual.positions(), expected.positions());
+            assert_eq!(actual.txs.len(), expected.txs.len());
+            for (a, b) in actual.txs.iter().zip(&expected.txs) {
+                assert_eq!((a.hash, a.sender, &a.tx), (b.hash, b.sender, &b.tx));
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_envelopes_share_one_lookup_but_keep_their_positions() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (a, sender) = transfer_at(0);
+    let (b, _) = transfer_at(1);
+    let mut malformed = a.clone();
+    malformed.push(0);
+    let raw = vec![
+        a.clone(),
+        malformed.clone(),
+        b.clone(),
+        a.clone(),
+        malformed,
+        b,
+        a.clone(),
+    ];
+    let hash = keccak256(&a).0;
+    for cached in [false, true] {
+        let calls = AtomicUsize::new(0);
+        let decoded = decode_block_with(&raw, &CHAIN, Path::Follow, &|h| {
+            calls.fetch_add(1, Relaxed);
+            (cached && *h == hash).then_some(sender)
+        });
+        assert_eq!(calls.load(Relaxed), 2);
+        let expected = [0, 2, 3, 5, 6];
+        assert_eq!(decoded.positions().unwrap(), expected);
+        for (&i, tx) in expected.iter().zip(&decoded.txs) {
+            assert_eq!(tx.hash, keccak256(&raw[i]).0);
+            assert_eq!(tx.sender, sender);
+        }
+        let dropped =
+            [1, 4].map(|i| decode_tx(i, &raw[i], &CHAIN, Path::Follow, &|_| None).unwrap_err());
+        assert_eq!(decoded.dropped, dropped);
+    }
+}
+
+#[test]
+fn repeated_envelopes_do_not_cross_block_or_authorization_boundaries() {
+    let (raw, _) = signed_transfer();
+    let wrong = ChainSpec {
+        chain_id: 1,
+        ..CHAIN
+    };
+    let inputs = [raw.clone(), raw.clone()];
+    let rejected = decode_block(&inputs, &wrong);
+    assert!(rejected.txs.is_empty());
+    assert_eq!(
+        rejected.dropped,
+        [0, 1].map(|i| decode_tx(i, &raw, &wrong, Path::Block, &|_| None).unwrap_err())
+    );
+    assert_eq!(decode_block(&inputs, &CHAIN).txs.len(), 2);
+    for item in [vec![0x70, 0x01], vec![0x74; 90], vec![2; 4097]] {
+        assert!(repeated_envelopes(&[item.clone(), item]).is_empty());
+    }
+}
+
 fn transfer_at(nonce: u64) -> (Vec<u8>, [u8; 20]) {
     sign(TxEip1559 {
         chain_id: 713_715,
@@ -1514,6 +1635,81 @@ fn a_stale_transaction_over_the_block_gas_is_refused_for_gas() {
 }
 
 #[test]
+fn receipt_reuses_logs_without_carrying_over_bloom_bits() {
+    use revm::context::result::{ExecutionResult, HaltReason, Output, ResultGas, SuccessReason};
+
+    let tx = decode(&signed_transfer().0).unwrap();
+    let mut cache = BloomInputs::default();
+    let gas = ResultGas::new_with_state_gas(21_000, 0, 0, 0);
+    // The topics below all map to the same entry, even though their
+    // contents and Bloom contributions differ.
+    let a = B256::repeat_byte(3);
+    let b = B256::repeat_byte(7);
+    let log = |emitter, topics| {
+        alloy_primitives::Log::new(
+            Address::repeat_byte(emitter),
+            topics,
+            Bytes::from_static(&[5, 6]),
+        )
+        .unwrap()
+    };
+    let logs = vec![
+        log(1, vec![]),
+        log(1, vec![a, a, b, B256::ZERO]),
+        log(2, vec![b]),
+    ];
+    let mut results = [
+        ExecutionResult::Success {
+            reason: SuccessReason::Stop,
+            gas,
+            logs,
+            output: Output::Call(Bytes::new()),
+        },
+        ExecutionResult::Revert {
+            gas,
+            logs: vec![log(2, vec![b, a])],
+            output: Bytes::new(),
+        },
+        ExecutionResult::Halt {
+            reason: HaltReason::OpcodeNotFound,
+            gas,
+            logs: vec![log(1, vec![a])],
+        },
+        ExecutionResult::Success {
+            reason: SuccessReason::Stop,
+            gas,
+            logs: vec![],
+            output: Output::Call(Bytes::new()),
+        },
+    ];
+    for (i, result) in results.iter_mut().enumerate() {
+        let mut bloom = Bloom::ZERO;
+        bloom.accrue_logs(result.logs());
+        let expected = result.logs().to_vec();
+        let receipt = receipt(
+            &tx,
+            i as u64,
+            21_000 * (i as u64 + 1),
+            U256::ONE,
+            result,
+            &mut cache,
+        );
+        assert_eq!(receipt.status, result.is_success());
+        assert_eq!(receipt.bloom, *bloom.0);
+        assert_eq!(receipt.logs.len(), expected.len());
+        for (got, original) in receipt.logs.iter().zip(expected) {
+            assert_eq!(got.address, original.address.into_array());
+            assert!(got
+                .topics
+                .iter()
+                .copied()
+                .eq(original.topics().iter().map(|t| t.0)));
+            assert_eq!(got.data.as_slice(), original.data.data.as_ref());
+        }
+    }
+}
+
+#[test]
 fn receipt_indices_skip_rejections_but_input_positions_do_not() {
     let (first, sender) = transfer_at(0);
     let (second, _) = transfer_at(1);
@@ -1538,6 +1734,41 @@ fn receipt_indices_skip_rejections_but_input_positions_do_not() {
     assert_eq!(a.cumulative_gas_used, a.gas_used);
     assert_eq!(b.cumulative_gas_used, a.gas_used + b.gas_used);
     assert_eq!(output.gas_used, b.cumulative_gas_used);
+}
+
+#[test]
+fn receipt_order_survives_parallel_chunks_and_interleaved_rejections() {
+    let (_, sender) = signed_transfer();
+    let mut state =
+        FlatState::with_account(0, sender, U256::from(40_000_000u64), 0, Vec::new(), []).unwrap();
+    // The second submission of each nonce is rejected. Keep an odd
+    // number of receipts so the parallel chunks have uneven lengths.
+    let txs = (0..129)
+        .flat_map(|nonce| {
+            let (raw, _) = transfer_at(nonce);
+            [raw.clone(), raw]
+        })
+        .collect();
+    let input = block(txs);
+    let chain = ChainSpec {
+        chain_id: 713_715,
+        forks: ForkSchedule::AMSTERDAM_AT_GENESIS,
+        h_batch: Some(0),
+    };
+    let output = execute_block(&mut state, &input, &chain).unwrap();
+    assert_eq!(output.receipts.len(), 129);
+    assert_eq!(output.rejected.len(), 129);
+    let mut cumulative = 0;
+    for (i, receipt) in output.receipts.iter().enumerate() {
+        cumulative += receipt.gas_used;
+        assert_eq!(output.txs[i], i * 2);
+        assert_eq!(receipt.tx_index, i as u64);
+        assert_eq!(receipt.tx_hash, keccak256(&input.txs[i * 2]).0);
+        assert_eq!(receipt.cumulative_gas_used, cumulative);
+        assert_eq!(output.rejected[i].nonce, i as u64);
+        assert_eq!(output.rejected[i].hash, receipt.tx_hash);
+    }
+    assert_eq!(output.gas_used, cumulative);
 }
 
 #[test]

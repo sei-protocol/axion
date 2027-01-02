@@ -15,6 +15,7 @@ pub(super) struct Cut {
     pub removed: Removed,
     pub gaps: Option<Vec<NonceGap>>,
     pub gas_priority: Option<GasPriority>,
+    pub local_nonces: bool,
     #[cfg(feature = "pq")]
     pub prepared: Option<Candidates>,
 }
@@ -151,6 +152,7 @@ impl Cut {
             removed: Removed::default(),
             gaps: None,
             gas_priority: None,
+            local_nonces: false,
             #[cfg(feature = "pq")]
             prepared: None,
         }
@@ -213,15 +215,33 @@ impl Cut {
         // Only candidates() fills positions before ordering. Its priority
         // order survives the removal of unauthorized entries.
         let mut ordered = if self.positions.is_empty() {
-            let metas: Vec<_> = (0..n)
+            // Fill both indexed arrays in one parallel pass. Even a bid
+            // that ordering will discard must surface a parent read error.
+            let (mut metas, mut nonces) = (Vec::new(), Vec::new());
+            let failure = std::sync::OnceLock::new();
+            // While another pool seals the parent, keep a small resident
+            // scan on this worker. Larger cuts still share the work.
+            const LOCAL_LIMIT: usize = 512;
+            let min_len = if self.local_nonces && n <= LOCAL_LIMIT {
+                LOCAL_LIMIT
+            } else {
+                64
+            };
+            (0..n)
                 .into_par_iter()
-                .map(|i| meta(&self.txs[candidate(i)], base_fee))
-                .collect();
-            let nonces = metas
-                .par_iter()
-                .map(|m| state.nonce(&m.sender))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| BlockError::Internal(e.to_string()))?;
+                .with_min_len(min_len)
+                .map(|i| {
+                    let m = meta(&self.txs[candidate(i)], base_fee);
+                    let nonce = state.nonce(&m.sender).unwrap_or_else(|e| {
+                        let _ = failure.set(e);
+                        0 // Never observed. A failed read aborts the entire cut.
+                    });
+                    (m, nonce)
+                })
+                .unzip_into_vecs(&mut metas, &mut nonces);
+            if let Some(e) = failure.into_inner() {
+                return Err(BlockError::Internal(e.to_string()));
+            }
             order_reporting(&metas, |i| Ok::<_, BlockError>(nonces[i]), on_gap)?
         } else {
             let ranked = (0..n).map(|i| {
@@ -290,4 +310,39 @@ fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
         }
     }
     txs.truncate(order.len());
+}
+
+#[test]
+fn a_bid_below_base_fee_still_propagates_a_parent_read_error() {
+    use crate::{FlatState, Row, Rows, StateReadError};
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_primitives::Signature;
+    use std::sync::Arc;
+
+    struct Unavailable;
+    impl Rows for Unavailable {
+        fn get(&self, _: &[u8]) -> Result<Option<Row>, StateReadError> {
+            Err(StateReadError::new("missing parent"))
+        }
+
+        fn prefixed(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+            unreachable!()
+        }
+    }
+
+    let signed = TxEip1559::default().into_signed(Signature::new(U256::ONE, U256::ONE, false));
+    let tx = DecodedTx::classical([1; 32], [2; 20], TxEnvelope::Eip1559(signed));
+    let mut state = FlatState::new();
+    let mut cut = Cut::new(vec![tx.clone()]);
+    cut.order(state.view(), U256::ONE, &mut Authorization::default())
+        .unwrap();
+    assert!(cut.txs.is_empty());
+
+    state.rebase(Arc::new(Unavailable));
+    let mut cut = Cut::new(vec![tx]);
+    let error = cut
+        .order(state.view(), U256::ONE, &mut Authorization::default())
+        .unwrap_err();
+    assert!(matches!(error, BlockError::Internal(message) if message == "missing parent"));
+    assert_eq!(cut.txs.len(), 1);
 }

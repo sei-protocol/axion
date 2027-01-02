@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use alloy_primitives::{Address, Bloom, B256, U256};
+use alloy_primitives::{keccak256, Address, Bloom, B256, U256};
 use axion_engine::{
     effective_gas_price, BlockFees, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState,
     Sequential,
@@ -23,14 +23,15 @@ mod cut;
 #[cfg(feature = "pq")]
 pub mod pq;
 
-use axion_flat_state::{diff_writes, FlatStateError, WithAbsent};
+use axion_flat_state::{diff_compact, diff_staged, diff_writes, FlatStateError, WithAbsent};
 
 pub use axion_engine::{
     ForkSchedule, Log, NoNatives, Receipt, Refusal, Rejection, SpecId, StateReadError,
 };
 pub use axion_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 pub use axion_flat_state::{
-    Absent, FlatState, Layer, Pending, Row, RowChange, Rows, View, Visit, VisitError,
+    Absent, EvmWrites, FlatState, Layer, Pending, Prior, Row, RowChange, Rows, SharedChange,
+    SharedKey, SharedRow, StagedEvm, View, Visit, VisitError,
 };
 pub use revm::state::AccountInfo;
 
@@ -56,19 +57,19 @@ impl ChainSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockOutput {
+pub struct BlockOutput<W = Vec<flat::Write>> {
     /// The receipts of the executed transactions, in block order.
     pub receipts: Vec<Receipt>,
     /// The position in the block of the transaction of each receipt.
     pub txs: Vec<usize>,
     pub gas_used: u64,
-    pub writes: Vec<flat::Write>,
+    pub writes: W,
     pub evm_lattice: [u8; 32],
     /// The transactions the block rejected without running them, in order.
     pub rejected: Vec<Rejected>,
 }
 
-impl BlockOutput {
+impl<W> BlockOutput<W> {
     /// Takes the executed transactions out of the block's `txs`, in receipt order.
     pub fn take_executed<T: Default>(&self, txs: &mut [T]) -> Vec<T> {
         self.txs
@@ -228,12 +229,12 @@ pub fn execute_block_over(
 
 /// A block's receipts and `evm` store writes, not yet applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Planned {
+pub struct Planned<W = Vec<flat::Write>> {
     pub receipts: Vec<Receipt>,
     /// The position in the block of the transaction of each receipt.
     pub txs: Vec<usize>,
     pub gas_used: u64,
-    pub writes: Vec<flat::Write>,
+    pub writes: W,
     /// The transactions the block rejected without running them, in order.
     pub rejected: Vec<Rejected>,
 }
@@ -258,7 +259,7 @@ pub fn plan_block(
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
     let decoded = decode_block(&block.txs, chain);
-    let mut plan = plan_input(
+    let (mut plan, ()) = plan_input(
         engine,
         natives,
         state.view(),
@@ -267,6 +268,7 @@ pub fn plan_block(
         Input::Ordered(&decoded.txs),
         &decoded.dropped,
         chain,
+        writes_only,
     )?;
     if let Some(positions) = decoded.positions() {
         for position in &mut plan.txs {
@@ -284,8 +286,9 @@ pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> DecodedTxs {
     decode_block_with(txs, chain, Path::Block, &|_| None)
 }
 
-/// [`decode_block`], taking each sender `known` has for a transaction's hash
-/// instead of recovering it.
+/// [`decode_block`], taking a cached sender when available. Identical
+/// classical envelopes in this block may share one lookup and recovery.
+/// Every occurrence is still passed to ordering or recorded as dropped.
 pub fn decode_block_with(
     txs: &[Vec<u8>],
     chain: &ChainSpec,
@@ -293,22 +296,128 @@ pub fn decode_block_with(
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> DecodedTxs {
     let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain, path, known);
+    let copies = repeated_envelopes(txs);
     let decoded: Vec<_> = if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
+    } else if !copies.is_empty() {
+        let mut results: Vec<_> = txs
+            .par_iter()
+            .enumerate()
+            .map(|(i, raw)| (copies[i] == i).then(|| decode_one((i, raw))))
+            .collect();
+        for (i, &first) in copies.iter().enumerate() {
+            if first != i {
+                let mut copy = results[first].clone().expect("first occurrence decoded");
+                if let Err(error) = &mut copy {
+                    error.index = i;
+                }
+                results[i] = Some(copy);
+            }
+        }
+        return compact_decoded(
+            results
+                .into_iter()
+                .map(|r| r.expect("every occurrence decoded")),
+        );
+    } else if path == Path::Follow && (64..=1024).contains(&txs.len()) {
+        // A cache hit needs no recovery. Keep a run of hits on the
+        // current worker, then share the tail after the first miss.
+        // Bound both the serial work and the cost of one initial miss
+        // relative to the road. Cache lookups consume their entries.
+        let mut results = Vec::with_capacity(txs.len());
+        for (i, raw) in txs.iter().enumerate() {
+            if !small_classical(raw) {
+                break;
+            }
+            let hit = std::cell::Cell::new(false);
+            results.push(decode_tx(i, raw, chain, path, &|hash| {
+                let sender = known(hash);
+                hit.set(sender.is_some());
+                sender
+            }));
+            if !hit.get() {
+                break;
+            }
+        }
+        let start = results.len();
+        if start < txs.len() {
+            // Slice before splitting. Rayon's skip also schedules the
+            // skipped range for any side effects in the iterator.
+            results.par_extend(
+                txs[start..]
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, raw)| decode_one((start + i, raw))),
+            );
+        }
+        results
     } else {
         txs.par_iter().enumerate().map(decode_one).collect()
     };
-    let mut out = DecodedTxs {
-        txs: Vec::with_capacity(txs.len()),
-        dropped: Vec::new(),
-    };
-    for tx in decoded {
-        match tx {
-            Ok(tx) => out.txs.push(tx),
-            Err(dropped) => out.dropped.push(dropped),
+    compact_decoded(decoded.into_iter())
+}
+
+fn compact_decoded(decoded: impl Iterator<Item = Result<DecodedTx, Dropped>>) -> DecodedTxs {
+    // Consuming the ordered results lets Vec compact successes in place
+    // when the layouts allow it. Each failure keeps its original index.
+    let mut dropped = Vec::new();
+    let txs = decoded
+        .filter_map(|result| match result {
+            Ok(tx) => Some(tx),
+            Err(error) => {
+                dropped.push(error);
+                None
+            }
+        })
+        .collect();
+    DecodedTxs { txs, dropped }
+}
+
+fn small_classical(raw: &[u8]) -> bool {
+    raw.len() <= 4096 && matches!(raw.first(), Some(1 | 2 | 4 | 0xc0..))
+}
+
+/// Index only small classical envelopes. The last two bytes usually
+/// spread signed inputs across slots, but never establish identity:
+/// compare the entire slice before sharing any work. A short probe
+/// limit and an ordered overflow map also bound work on equal suffixes.
+fn repeated_envelopes(txs: &[Vec<u8>]) -> Vec<usize> {
+    let mut copies = Vec::new();
+    if txs.len() < 2 {
+        return copies;
+    }
+    let mut slots = Vec::new();
+    let mut overflow = std::collections::BTreeMap::<&[u8], usize>::new();
+    for (i, raw) in txs.iter().enumerate() {
+        if !small_classical(raw) {
+            continue;
+        }
+        if slots.is_empty() {
+            // At most one slot per possible suffix. Zero means vacant.
+            slots = vec![0; 4 * txs.len().min(1 << 14).next_power_of_two()];
+        }
+        let mask = slots.len() - 1;
+        let hint = raw
+            .last_chunk()
+            .map_or(0, |tail| u16::from_be_bytes(*tail) as usize);
+        let first = (0..4)
+            .find_map(|offset| {
+                let slot = &mut slots[(hint + offset) & mask];
+                if *slot == 0 {
+                    *slot = i + 1;
+                    return Some(i);
+                }
+                (&txs[*slot - 1] == raw).then_some(*slot - 1)
+            })
+            .unwrap_or_else(|| *overflow.entry(raw).or_insert(i));
+        if first != i {
+            if copies.is_empty() {
+                copies.extend(0..txs.len());
+            }
+            copies[i] = first;
         }
     }
-    out
+    copies
 }
 
 /// Decodes a transaction offered for blocks at up to `base_fee`, refusing
@@ -360,7 +469,9 @@ pub fn plan_decoded(
         Input::Ordered(decoded),
         &[],
         chain,
+        writes_only,
     )
+    .map(|(plan, ())| plan)
 }
 
 /// A cut and its optional SIP-5 permutation. Owning the input keeps the
@@ -368,6 +479,7 @@ pub fn plan_decoded(
 pub struct PreparedCut {
     decoded: DecodedTxs,
     gas_priority: Option<cut::GasPriority>,
+    local_nonces: bool,
     #[cfg(feature = "pq")]
     candidates: Option<cut::Candidates>,
 }
@@ -377,6 +489,7 @@ impl From<DecodedTxs> for PreparedCut {
         Self {
             decoded,
             gas_priority: None,
+            local_nonces: false,
             #[cfg(feature = "pq")]
             candidates: None,
         }
@@ -384,6 +497,12 @@ impl From<DecodedTxs> for PreparedCut {
 }
 
 impl PreparedCut {
+    /// Prefer the current worker for small nonce scans when other
+    /// workers are busy sealing the parent. Does not read state early.
+    pub fn prefer_local_nonce_reads(&mut self) {
+        self.local_nonces = true;
+    }
+
     /// Rank only well-formed PQ cuts. Activation, budget checks and
     /// authorization still run after begin-block on the original input.
     pub fn rank(&mut self, base_fee: U256) {
@@ -432,16 +551,17 @@ pub fn plan_cut(
     decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
 ) -> Result<(Planned, axion_ordering::Removed), BlockError> {
-    let (plan, removed, _) = plan_cut_inner::<false>(
+    plan_cut_with::<false, _, _>(
         engine,
         natives,
         state,
         absent,
         context,
-        decoded.into(),
+        decoded,
         chain,
-    )?;
-    Ok((plan, removed))
+        writes_only,
+    )
+    .map(|(plan, removed, (), _)| (plan, removed))
 }
 
 /// An independently signed candidate waiting for a predecessor or road gas.
@@ -467,44 +587,120 @@ pub fn plan_cut_with_gaps(
     decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
 ) -> Result<(Planned, axion_ordering::Removed, Vec<NonceGap>), BlockError> {
-    plan_cut_inner::<true>(
+    plan_cut_with::<true, _, _>(
         engine,
         natives,
         state,
         absent,
         context,
-        decoded.into(),
+        decoded,
         chain,
+        writes_only,
     )
+    .map(|(plan, removed, (), gaps)| (plan, removed, gaps))
 }
 
-fn plan_cut_inner<const REPORT: bool>(
+/// Like [`plan_cut`], also prepare the physical EVM rows from the same
+/// pre-state reads. Restage if the caller changes any logical writes.
+pub fn plan_cut_staged(
     engine: &dyn Engine,
     natives: &dyn Natives,
     state: View<'_>,
     absent: &Absent,
     context: &BlockContext,
-    prepared: PreparedCut,
+    decoded: impl Into<PreparedCut>,
     chain: &ChainSpec,
-) -> Result<(Planned, axion_ordering::Removed, Vec<NonceGap>), BlockError> {
-    let decoded = prepared.decoded;
-    let positions = decoded.positions();
-    let mut cut = cut::Cut::new(decoded.txs);
-    cut.gaps = REPORT.then(Vec::new);
-    cut.gas_priority = prepared.gas_priority;
-    #[cfg(feature = "pq")]
-    {
-        cut.prepared = prepared.candidates;
-    }
-    let mut plan = plan_input(
+) -> Result<(Planned, axion_ordering::Removed, Pending), BlockError> {
+    plan_cut_with::<false, _, _>(
         engine,
         natives,
         state,
         absent,
         context,
+        decoded,
+        chain,
+        diff_staged,
+    )
+    .map(|(plan, removed, staged, _)| (plan, removed, staged))
+}
+
+/// Execute a cut for a follower. The logical writes are available through
+/// the staged rows until the caller applies them.
+pub fn plan_cut_compact(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: impl Into<PreparedCut>,
+    chain: &ChainSpec,
+) -> Result<(Planned<()>, axion_ordering::Removed, StagedEvm), BlockError> {
+    plan_cut_with::<false, _, _>(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        decoded,
+        chain,
+        |state, absent, changes, height| Ok(((), diff_compact(state, absent, changes, height)?)),
+    )
+    .map(|(plan, removed, staged, _)| (plan, removed, staged))
+}
+
+// The normal executor only needs logical writes. The pipelined executor
+// also needs a pending view on which to plan the following road.
+type Materialise<W, T> = fn(
+    View<'_>,
+    &Absent,
+    &std::collections::BTreeMap<Address, axion_engine::AccountChange>,
+    u64,
+) -> Result<(W, T), FlatStateError>;
+
+fn writes_only(
+    state: View<'_>,
+    absent: &Absent,
+    changes: &std::collections::BTreeMap<Address, axion_engine::AccountChange>,
+    _height: u64,
+) -> Result<(Vec<flat::Write>, ()), FlatStateError> {
+    Ok((diff_writes(state, absent, changes)?, ()))
+}
+
+type CutResult<W, T> = (Planned<W>, axion_ordering::Removed, T, Vec<NonceGap>);
+
+#[allow(clippy::too_many_arguments)]
+fn plan_cut_with<const REPORT: bool, W: Send, T: Send>(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: impl Into<PreparedCut>,
+    chain: &ChainSpec,
+    materialise: Materialise<W, T>,
+) -> Result<CutResult<W, T>, BlockError> {
+    let prepared = decoded.into();
+    let decoded = prepared.decoded;
+    let positions = decoded.positions();
+    let mut cut = cut::Cut::new(decoded.txs);
+    cut.gaps = REPORT.then(Vec::new);
+    cut.gas_priority = prepared.gas_priority;
+    cut.local_nonces = prepared.local_nonces;
+    #[cfg(feature = "pq")]
+    {
+        cut.prepared = prepared.candidates;
+    }
+    let rows = state.account_rows(cut.txs.len());
+    let (mut plan, staged) = plan_input(
+        engine,
+        natives,
+        rows.view(),
+        absent,
+        context,
         Input::Cut(&mut cut),
         &decoded.dropped,
         chain,
+        materialise,
     )?;
     for position in &mut plan.txs {
         *position = cut.positions[*position];
@@ -550,7 +746,7 @@ fn plan_cut_inner<const REPORT: bool>(
         }
         gaps.sort_unstable_by_key(|gap| gap.index);
     }
-    Ok((plan, cut.removed, gaps))
+    Ok((plan, cut.removed, staged, gaps))
 }
 
 enum Input<'a> {
@@ -610,7 +806,7 @@ pub fn require_classical_state(state: View<'_>) -> Result<(), BlockError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_input(
+fn plan_input<W: Send, T: Send>(
     engine: &dyn Engine,
     natives: &dyn Natives,
     state: View<'_>,
@@ -619,7 +815,8 @@ fn plan_input(
     mut input: Input<'_>,
     #[cfg_attr(not(feature = "pq"), allow(unused_variables))] dropped: &[Dropped],
     chain: &ChainSpec,
-) -> Result<Planned, BlockError> {
+    materialise: Materialise<W, T>,
+) -> Result<(Planned<W>, T), BlockError> {
     let env = environment(context, chain)?;
     let pre = WithAbsent { state, absent };
     #[cfg(not(feature = "pq"))]
@@ -658,9 +855,21 @@ fn plan_input(
     let mut prices = natives
         .needs_tip_total()
         .then(|| Vec::with_capacity(decoded.len()));
-    for (position, outcome) in output.outcomes.iter().enumerate() {
-        let Outcome::Executed(result) = outcome else {
-            continue;
+    let mut rejected = Vec::new();
+    for (position, outcome) in output.outcomes.iter_mut().enumerate() {
+        let result = match outcome {
+            Outcome::Executed(result) => result,
+            Outcome::Rejected(refusal) => {
+                let tx = &decoded[position];
+                rejected.push(Rejected {
+                    hash: tx.hash,
+                    sender: tx.sender,
+                    nonce: tx.nonce(),
+                    gas_limit: tx.gas_limit(),
+                    refusal: refusal.clone(),
+                });
+                continue;
+            }
         };
         let gas = result.tx_gas_used();
         gas_used = gas_used
@@ -687,40 +896,56 @@ fn plan_input(
         axion_engine::end_block(&env, &over, natives, &[], fees).map_err(BlockError::Engine)?;
     output.changes = axion_engine::merge(changes, ended);
 
-    let ((receipts, txs, mut rejected), writes) = rayon::join(
+    // Begin building the larger state diff on this worker. Other workers
+    // can start on receipts as the diff fans out.
+    let (writes, (receipts, txs)) = rayon::join(
+        || materialise(state, absent, &output.changes, context.number),
         || {
-            let to_receipt =
-                |(index, &(position, result, cumulative)): (usize, &(usize, _, u64))| {
-                    let tx = &decoded[position];
-                    // Without tip accounting, pricing stays in the parallel receipt
-                    // pass. Otherwise reuse the exact price used in the block sum.
-                    let effective = match &prices {
-                        Some(prices) => prices[index],
-                        None => effective_gas_price(tx, env.base_fee),
-                    };
-                    receipt(tx, index as u64, cumulative, effective, result)
+            let txs = executed.iter().map(|(position, _, _)| *position).collect();
+            let to_receipt = |cache: &mut BloomInputs, (index, item): (usize, (usize, _, u64))| {
+                let (position, result, cumulative) = item;
+                let tx = &decoded[position];
+                // Without tip accounting, pricing stays in the parallel receipt
+                // pass. Otherwise reuse the exact price used in the block sum.
+                let effective = match &prices {
+                    Some(prices) => prices[index],
+                    None => effective_gas_price(tx, env.base_fee),
                 };
-            let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
-                executed.iter().enumerate().map(to_receipt).collect()
-            } else {
-                executed.par_iter().enumerate().map(to_receipt).collect()
+                receipt(tx, index as u64, cumulative, effective, result, cache)
             };
-            let txs = executed.iter().map(|&(position, _, _)| position).collect();
-            let rejected = rejected(decoded, &output.outcomes);
-            (receipts, txs, rejected)
+            let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
+                let mut cache = BloomInputs::default();
+                executed
+                    .into_iter()
+                    .enumerate()
+                    .map(|item| to_receipt(&mut cache, item))
+                    .collect()
+            } else {
+                executed
+                    .into_par_iter()
+                    .enumerate()
+                    // Amortise scheduling and each fresh log cache over
+                    // a run of adjacent receipts.
+                    .with_min_len(64)
+                    .map_init(BloomInputs::default, to_receipt)
+                    .collect()
+            };
+            (receipts, txs)
         },
-        || diff_writes(state, absent, &output.changes),
     );
-    let writes = writes?;
+    let (writes, staged) = writes?;
     rejected.append(&mut denied);
     rayon::spawn(move || drop(output));
-    Ok(Planned {
-        receipts,
-        txs,
-        gas_used,
-        writes,
-        rejected,
-    })
+    Ok((
+        Planned {
+            receipts,
+            txs,
+            gas_used,
+            writes,
+            rejected,
+        },
+        staged,
+    ))
 }
 
 fn environment(context: &BlockContext, chain: &ChainSpec) -> Result<Env, BlockError> {
@@ -853,22 +1078,32 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> Dropped {
     }
 }
 
-/// The transactions of `decoded` that `outcomes` rejected.
-fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
-    decoded
-        .iter()
-        .zip(outcomes)
-        .filter_map(|(tx, outcome)| match outcome {
-            Outcome::Rejected(refusal) => Some(Rejected {
-                hash: tx.hash,
-                sender: tx.sender,
-                nonce: tx.nonce(),
-                gas_limit: tx.gas_limit(),
-                refusal: refusal.clone(),
-            }),
-            Outcome::Executed(_) => None,
-        })
-        .collect()
+/// Receipts in a batch often share an emitter and event signatures.
+/// Each parallel chunk keeps a bounded cache of their hashes. A hit
+/// requires exact equality. Colliding topics replace the previous entry.
+#[derive(Default)]
+struct BloomInputs {
+    emitter: Option<(Address, B256)>,
+    topics: [Option<(B256, B256)>; 16],
+}
+
+impl BloomInputs {
+    fn accrue(&mut self, bloom: &mut Bloom, address: Address, topics: &[B256]) {
+        let hash = match self.emitter {
+            Some((key, hash)) if key == address => hash,
+            _ => self.emitter.insert((address, keccak256(address))).1,
+        };
+        bloom.m3_2048_hashed(&hash);
+        for &topic in topics {
+            let at = usize::from(topic[0] ^ topic[31]) % self.topics.len();
+            let entry = &mut self.topics[at];
+            let hash = match *entry {
+                Some((key, hash)) if key == topic => hash,
+                _ => entry.insert((topic, keccak256(topic))).1,
+            };
+            bloom.m3_2048_hashed(&hash);
+        }
+    }
 }
 
 fn receipt(
@@ -876,20 +1111,30 @@ fn receipt(
     index: u64,
     cumulative: u64,
     effective: U256,
-    result: &revm::context::result::ExecutionResult,
+    result: &mut revm::context::result::ExecutionResult,
+    cache: &mut BloomInputs,
 ) -> Receipt {
-    let logs = result
-        .logs()
-        .iter()
-        .map(|log| Log {
-            address: log.address.into_array(),
-            topics: log.topics().iter().map(|topic| topic.0).collect(),
-            data: log.data.data.to_vec(),
-        })
-        .collect::<Vec<_>>();
+    use revm::context::result::ExecutionResult;
+
     let mut bloom = Bloom::ZERO;
-    for log in result.logs() {
-        bloom.accrue_log(log);
+    // The engine output is dropped after this pass. Let the receipt
+    // take ownership of topic and payload buffers where possible.
+    let events = match result {
+        ExecutionResult::Success { logs, .. }
+        | ExecutionResult::Revert { logs, .. }
+        | ExecutionResult::Halt { logs, .. } => std::mem::take(logs),
+    };
+    // Size the outer buffer explicitly. Collecting from the owned vector
+    // can retain four event slots for each single-log receipt.
+    let mut logs = Vec::with_capacity(events.len());
+    for event in events {
+        let (topics, data) = event.data.split();
+        cache.accrue(&mut bloom, event.address, &topics);
+        logs.push(Log {
+            address: event.address.into_array(),
+            topics: topics.into_iter().map(|topic| topic.0).collect(),
+            data: data.into(),
+        });
     }
     Receipt {
         tx_type: tx.tx_type(),

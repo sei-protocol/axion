@@ -1479,6 +1479,37 @@ fn blockstm_rows() -> String {
         let count = BLOCKSTM.conflicts[kind as usize].load(Relaxed);
         out += &format!("axion_blockstm_conflicts_total{{kind=\"{label}\"}} {count}\n");
     }
+    for (suffix, help, counter) in [
+        (
+            "prefix_discarded",
+            "Calls discarded after probing the prefix.",
+            &BLOCKSTM.discarded_prefix,
+        ),
+        (
+            "private_verified",
+            "Calls committed from verified private queues.",
+            &BLOCKSTM.verified_private,
+        ),
+        (
+            "private_discarded",
+            "Private queue attempts dropped before a restart.",
+            &BLOCKSTM.discarded_private,
+        ),
+        (
+            "speculative_executions",
+            "Completed STM runs including invalidated ones.",
+            &BLOCKSTM.stm_executions,
+        ),
+        (
+            "speculative_blocked",
+            "STM runs interrupted for an earlier write.",
+            &BLOCKSTM.stm_blocked,
+        ),
+    ] {
+        let name = format!("axion_blockstm_{suffix}_total");
+        let value = counter.load(Relaxed);
+        out += &format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n");
+    }
     let name = "axion_blockstm_rerun_depth";
     out += &format!(
         "# HELP {name} Validation aborts (reruns) per Block-STM attempted road.\n\
@@ -2415,6 +2446,11 @@ mod tests {
             "axion_blockstm_roads_total{outcome=\"fallback\"} ",
             "axion_blockstm_roads_total{outcome=\"sequential\"} ",
             "axion_blockstm_reruns_total ",
+            "axion_blockstm_prefix_discarded_total ",
+            "axion_blockstm_private_verified_total ",
+            "axion_blockstm_private_discarded_total ",
+            "axion_blockstm_speculative_executions_total ",
+            "axion_blockstm_speculative_blocked_total ",
             "axion_blockstm_conflicts_total{kind=\"account\"} ",
             "axion_blockstm_conflicts_total{kind=\"slot\"} ",
             "axion_blockstm_rerun_depth_bucket{le=\"0\"} ",

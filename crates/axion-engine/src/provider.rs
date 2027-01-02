@@ -72,10 +72,6 @@ impl<'a> Provider<'a> {
             }
         }
     }
-
-    fn native(&self, address: &Address) -> bool {
-        !self.eth.contains(address) && self.natives.addresses().binary_search(address).is_ok()
-    }
 }
 
 impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
@@ -97,8 +93,13 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
         // The outermost call of a transaction is the first one it makes.
         let registry_tx = std::mem::take(&mut self.registry_tx);
         let address = inputs.bytecode_address;
-        if !self.native(&address) {
-            return self.eth.run(context, inputs);
+        // Ethereum takes precedence. Its provider already returns None
+        // on a miss, so do not probe the same table twice per call.
+        if let Some(result) = self.eth.run(context, inputs)? {
+            return Ok(Some(result));
+        }
+        if self.natives.addresses().binary_search(&address).is_err() {
+            return Ok(None);
         }
         let input = inputs.input.bytes(context);
         let mut gas = Gas::new(inputs.gas_limit);

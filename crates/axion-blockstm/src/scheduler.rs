@@ -71,6 +71,8 @@ pub(crate) struct Scheduler {
     done: AtomicBool,
     status: Vec<Mutex<(usize, Status)>>,
     dependents: Vec<Mutex<Dependents>>,
+    /// First-execution successors on paths longer than the fair share.
+    priority: Vec<bool>,
 }
 
 impl Scheduler {
@@ -100,6 +102,7 @@ impl Scheduler {
             done: AtomicBool::new(len == 0),
             status: (0..len).map(|_| Mutex::new((0, Status::Ready))).collect(),
             dependents: (0..len).map(|_| Mutex::default()).collect(),
+            priority: Vec::new(),
         }
     }
 
@@ -115,6 +118,53 @@ impl Scheduler {
         debug_assert_eq!(status.1, Status::Ready);
         status.1 = Status::Parked;
         *self.ready_exec[tx / 64].get_mut() &= !(1u64 << (tx % 64));
+    }
+
+    /// Claim an ordinary first execution before starting any workers.
+    /// The caller supplies an unlinked, ready job with no sender edges.
+    pub(crate) fn claim_sample(&mut self, tx: usize) {
+        let status = self.status[tx].get_mut().unwrap();
+        debug_assert_eq!(*status, (0, Status::Ready));
+        debug_assert!(self.dependents[tx].get_mut().unwrap().sender_next.is_none());
+        *self.ready_exec[tx / 64].get_mut() &= !(1u64 << (tx % 64));
+        status.1 = Status::Executing;
+        self.num_active.fetch_add(1, SeqCst);
+    }
+
+    /// Only run before starting workers. Walk the disjoint chains from
+    /// ready heads so that completed samples do not increase priority.
+    pub(crate) fn prioritize_paths(&mut self, workers: usize) -> usize {
+        if workers < 2 {
+            return 0;
+        }
+        let limit = self.len.div_ceil(workers);
+        let mut count = 0;
+        for head in 0..self.len {
+            if self.status[head].get_mut().unwrap().1 != Status::Ready {
+                continue;
+            }
+            let mut last = head;
+            let mut len = 1;
+            while let Some(next) = self.dependents[last].get_mut().unwrap().sender_next {
+                last = next.get();
+                len += 1;
+            }
+            if len > limit {
+                self.priority.resize(self.len, false);
+                let mut i = head;
+                while i != last {
+                    i = self.dependents[i]
+                        .get_mut()
+                        .unwrap()
+                        .sender_next
+                        .unwrap()
+                        .get();
+                    self.priority[i] = true;
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -299,6 +349,12 @@ impl Scheduler {
         let tx = next.get();
         if blocked.is_some_and(|earlier| earlier < tx) {
             return blocked;
+        }
+        // An overfull path can set the makespan. Let this worker
+        // continue it across lower ready indices. A dynamic waiter
+        // conserves the original priority, as does immediate validation.
+        if blocked.is_none() && self.priority.get(tx) == Some(&true) {
+            return Some(tx);
         }
         let word = tx / 64;
         let first = self.min_exec_word.load(SeqCst);
@@ -521,6 +577,36 @@ mod tests {
         }
         assert_eq!(scheduler.next_task(), None);
         assert!(scheduler.done());
+    }
+
+    #[test]
+    fn only_long_paths_skip_ready_indices() {
+        let mut s = Scheduler::new(9);
+        s.park_sender(0, 4);
+        s.park_sender(4, 8);
+        s.park_sender(1, 7);
+        assert_eq!(s.prioritize_paths(5), 2);
+        assert_eq!(s.next_task(), Some(Task::Execute(0, 0)));
+        assert_eq!(s.finish_execution(0, 0, true), Some(Task::Execute(4, 0)));
+        assert_eq!(s.finish_execution(4, 0, true), Some(Task::Execute(8, 0)));
+        assert_eq!(s.finish_execution(8, 0, true), None);
+        let mut validated = Vec::new();
+        for _ in 0..32 {
+            if s.done() {
+                break;
+            }
+            match s.next_task() {
+                Some(Task::Execute(i, 0)) => assert_eq!(s.finish_execution(i, 0, true), None),
+                Some(Task::Validate(i, 0)) => {
+                    validated.push(i);
+                    assert_eq!(s.finish_validation(i, false), None);
+                }
+                None => (),
+                _ => panic!("unexpected retry"),
+            }
+        }
+        assert!(s.done());
+        assert_eq!(validated, (0..9).collect::<Vec<_>>());
     }
 
     #[test]

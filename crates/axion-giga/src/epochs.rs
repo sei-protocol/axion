@@ -608,13 +608,17 @@ fn read_staking_weights(
 pub fn read(view: View<'_>) -> Result<Option<Registry>, EpochError> {
     let key = flat::physical_key(EPOCH_STORE, EPOCH_KEY).1;
     let row = view
-        .row(&key)
+        .shared_row(&key)
         .map_err(|e| error(format!("read epoch registry: {e}")))?;
-    row.map(|row| decode_row(&row)).transpose()
+    row.map(|row| decode_value(row.value())).transpose()
 }
 
 /// The registry in a stored FlatKV row.
 pub fn decode_row((_, value): &Row) -> Result<Registry, EpochError> {
+    decode_value(value)
+}
+
+fn decode_value(value: &[u8]) -> Result<Registry, EpochError> {
     let row = value
         .get(flat::value_header(0).len()..)
         .ok_or(error("truncated epoch registry row"))?;

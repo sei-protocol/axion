@@ -172,13 +172,8 @@ impl Chain {
             }
             let unchecked = unchecked.iter().filter(|(road, _)| *road > checked);
             let mut unchecked = unchecked.map(|(road, c)| (road, c));
-            let mut changes = frozen.changes();
-            let base = store.save(
-                (next, checked, &tip),
-                &mut unchecked,
-                &mut changes,
-                &lattice,
-            )?;
+            let base =
+                store.save_layer((next, checked, &tip), &mut unchecked, &frozen, &lattice)?;
             Ok((base, checked))
         });
         self.saves.running = Some(Saving {

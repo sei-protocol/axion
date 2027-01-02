@@ -40,11 +40,12 @@ pub fn check_alloc_resume(
 ) -> std::result::Result<(), String> {
     let key = flat::physical_key(EVMONLY_STORE, GENESIS_ALLOC_KEY).1;
     let row = state
-        .row(&key)
+        .view()
+        .shared_row(&key)
         .map_err(|e| format!("read the genesis alloc row: {e}"))?;
     let stored = row
-        .as_deref()
-        .map(|(_, value)| value.get(flat::value_header(0).len()..));
+        .as_ref()
+        .map(|row| row.value().get(flat::value_header(0).len()..));
     match (stored, next > alloc.height) {
         (Some(Some(digest)), true) if digest == alloc.digest().as_slice() => return Ok(()),
         (None, false) => return Ok(()),

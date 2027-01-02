@@ -4,7 +4,60 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{address, hex, Address, Signature, TxKind};
 use axion_blockstm::{BlockStm, Interpreter};
 use axion_engine::{Engine, Sequential};
+use axion_executor::{SharedKey, SharedRow};
 use k256::ecdsa::SigningKey;
+
+#[test]
+fn shared_rows_match_the_retained_bud_tree_across_parallel_boundaries() {
+    use axion_bud::{bud_payload, BudTree, OwnedBudlet};
+    use axion_state_layout::flat::Database;
+
+    let row = |index: u32| {
+        let make = |height, byte| {
+            let mut stored = value_header(height).to_vec();
+            stored[0] = 3;
+            stored.resize(if index.is_multiple_of(97) { 4099 } else { 41 }, byte);
+            SharedRow::new((Database::Misc, stored))
+        };
+        let old = (!index.is_multiple_of(3)).then(|| make(8, 1));
+        let new = (!index.is_multiple_of(5)).then(|| make(9, 2));
+        (SharedKey::from(index.to_be_bytes().as_slice()), old, new)
+    };
+    for count in [0, 1, 2, 3, 64, 255, 256, 257, 258, 1024, 1025, 2049] {
+        let rows: Vec<_> = (0..count).map(row).collect();
+        let owned: Vec<_> = rows
+            .iter()
+            .map(|(key, old, new)| {
+                let (previous, not_modified_since) = old
+                    .as_ref()
+                    .map(|r| bud_payload(r.value()).unwrap())
+                    .unwrap_or_default();
+                let value = new
+                    .as_ref()
+                    .map(|r| bud_payload(r.value()).unwrap().0)
+                    .unwrap_or_default();
+                OwnedBudlet {
+                    key: key.to_vec(),
+                    value,
+                    previous,
+                    not_modified_since,
+                }
+            })
+            .collect();
+        let expected = BudTree::from_owned(&owned).unwrap().bud_hash();
+
+        assert_eq!(budlets_hash(&rows).unwrap(), expected, "{count} rows");
+    }
+    assert!(budlets_hash(&[row(1), row(1)]).is_err());
+    assert!(budlets_hash(&[row(2), row(1)]).is_err());
+    assert!(budlets_hash(&[(SharedKey::from([].as_slice()), None, None)]).is_err());
+    let mut broken: Vec<_> = (0..512).map(row).collect();
+    for at in [1, 401] {
+        broken[at].2 = Some(SharedRow::from_slice(Database::Misc, &[]));
+    }
+    assert!(matches!(budlets_hash(&broken),
+        Err(BlockError::Internal(s)) if s == "malformed stored value at 00000001"));
+}
 
 const GAS_LIMIT: u64 = 30_000_000;
 
@@ -587,6 +640,26 @@ fn pipelined_roads_commit_as_sequential_ones() {
             pipelined.iter().map(hashes).collect::<Vec<_>>(),
             sequential.iter().map(hashes).collect::<Vec<_>>()
         );
+        assert_eq!(piped.entries(), state.entries());
+
+        // A successor planned against pending rows should stay compact,
+        // including after an empty road. Compare with the owned reference.
+        let (mut piped, mut tip) = (FlatState::new(), Tip::default());
+        let mut roads = decoded();
+        let mut ahead =
+            plan_for_follow(engine, &piped, &network, &tip, roads.next().unwrap()).unwrap();
+        for (next, expected) in roads.zip(&sequential) {
+            let ((sealed, ..), (child, ..)) =
+                seal_and_plan(engine, &sealer, &piped, &network, &tip, &ahead, next);
+            let out = apply_for_follow(&mut piped, ahead, sealed.unwrap()).unwrap();
+            assert_eq!(out.tip, expected.tip);
+            assert_eq!(out.output.receipts, expected.output.receipts);
+            tip = out.tip;
+            ahead = child.unwrap();
+            assert!(matches!(ahead.changes, Changes::Compact(_)));
+        }
+        let last = commit(&mut piped, &network, &tip, ahead).unwrap();
+        assert_eq!(last.output, sequential.last().unwrap().output);
         assert_eq!(piped.entries(), state.entries());
     }
 }
@@ -1454,7 +1527,14 @@ fn zero_downtime_v1_to_v2_end_to_end() {
             hash: [height as u8; 32],
             txs,
         };
+        let follow = plan_for_follow(&Sequential, st, net, t, decode(net, blk.clone()))?;
+        let sealed = seal(st, net, t, &follow)?;
+        let mut replica = st.clone();
+        let compact = apply_for_follow(&mut replica, follow, sealed)?;
         let out = execute(&Sequential, st, net, t, blk)?;
+        assert_eq!(compact.tip, out.tip);
+        assert_eq!(compact.app_data, out.app_data);
+        assert_eq!(replica.entries(), st.entries());
         for (i, r) in out.output.receipts.iter().enumerate() {
             assert!(
                 r.status,
@@ -2201,5 +2281,126 @@ fn seal_with_bud_matches_seal_and_builds_verifiable_proofs() {
         if !budlet.previous.is_empty() {
             assert_eq!(sp.value_at(1), Some(budlet.previous.as_slice()));
         }
+    }
+}
+
+#[cfg(feature = "zero-downtime-upgrades")]
+#[test]
+fn upgrade_clear_wins_over_a_same_road_write() {
+    let addr = axion_gov::upgrade::ADDRESS.into_array();
+    let slot = U256::from(axion_gov::upgrade::SLOT_PENDING_VERSION).to_be_bytes();
+    let write = |value| Write {
+        key: storage_key(&addr, &slot).to_vec(),
+        value,
+    };
+    let mut state = FlatState::new();
+    state.apply(1, &[write(Some(vec![1; 32]))]).unwrap();
+    let mut writes = vec![write(Some(vec![2; 32]))];
+    let view = state.view();
+    let staged = view.stage(2, &[("evm", &writes)]).unwrap();
+    let staged = stage_upgrade_clears(view, 2, staged, &mut writes, vec![write(None)]).unwrap();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(staged.changes().len(), 1);
+    let (_, old, new) = &staged.changes()[0];
+    assert_eq!(&old.as_ref().unwrap().1[9..], &[1; 32]);
+    assert!(new.is_none());
+    let mut reference = state.clone();
+    reference.apply(2, &writes).unwrap();
+    state.apply_pending(staged).unwrap();
+    assert_eq!(state.entries(), reference.entries());
+    assert_eq!(state.checksum(), reference.checksum());
+}
+
+#[test]
+fn follower_and_owned_plans_agree_on_writes_and_seals() {
+    let network = Network::giga_testnet_0(GAS_LIMIT);
+    let mut state = FlatState::new();
+    let mut tip = Tip::default();
+    for (i, txs) in [
+        vec![legacy_transfer(1), legacy_transfer(0)],
+        vec![legacy(
+            2,
+            TxKind::Create,
+            200_000,
+            0,
+            "600160005560aa60006000a160fe60005360016000f3",
+        )],
+        vec![legacy_transfer(2)],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let block = test_block(i as u64 + 1, txs);
+        let full = plan(
+            &Sequential,
+            &state,
+            &network,
+            &tip,
+            decode(&network, block.clone()),
+        )
+        .unwrap();
+        let follow =
+            plan_for_follow(&Sequential, &state, &network, &tip, decode(&network, block)).unwrap();
+        assert_eq!(follow.pending().changes(), full.pending().changes());
+        let (Changes::Compact(evm), Changes::Owned(_, writes)) = (&follow.changes, &full.changes)
+        else {
+            panic!("expected compact and owned staging");
+        };
+        assert_eq!(&evm.writes().to_vec(), writes);
+        let sealed = seal(&state, &network, &tip, &follow).unwrap();
+        let mut reference = state.clone();
+        let expected = commit(&mut reference, &network, &tip, full).unwrap();
+        let actual = apply_for_follow(&mut state, follow, sealed).unwrap();
+        assert_eq!(actual.tip, expected.tip);
+        assert_eq!(actual.app_data, expected.app_data);
+        assert_eq!(actual.output.receipts, expected.output.receipts);
+        assert_eq!(actual.output.rejected, expected.output.rejected);
+        assert_eq!(actual.output.evm_lattice, expected.output.evm_lattice);
+        assert_eq!(state.entries(), reference.entries());
+        tip = actual.tip;
+    }
+}
+
+#[cfg(feature = "sedna")]
+#[test]
+fn compact_follower_resumes_after_tracking_a_sedna_nonce_gap() {
+    let mut network = Network::giga_testnet_0(GAS_LIMIT);
+    network.sedna_height = Some(1);
+    let next = |height| {
+        let ordinary = if height == 2 {
+            vec![legacy_transfer(0)]
+        } else {
+            vec![]
+        };
+        let member = (height == 1).then(|| (legacy_transfer(1), 21_000, 5));
+        decode(&network, test_block(height, ordinary)).with_sedna_members(
+            &network,
+            &|_| None,
+            vec![],
+            member.into_iter(),
+            Some(GAS_LIMIT - 21_000),
+        )
+    };
+    let mut state = FlatState::new();
+    let mut tip = Tip::default();
+    let mut plan = plan_for_follow(&Sequential, &state, &network, &tip, next(1)).unwrap();
+    // The first road queues nonce 1. The next one executes nonce 0.
+    // The third reads that pending nonce before the second is applied.
+    for height in 1..=3 {
+        assert_eq!(matches!(plan.changes, Changes::Owned(..)), height == 1);
+        let raw = plan.take_txs();
+        assert_eq!(raw, vec![legacy_transfer(u64::from(height != 2))]);
+        let child = (height < 3)
+            .then(|| plan_next(&Sequential, &state, &network, &plan, next(height + 1)).unwrap());
+        let sealed = seal(&state, &network, &tip, &plan).unwrap();
+        let applied = apply_for_follow(&mut state, plan, sealed).unwrap();
+        assert_eq!(
+            applied.output.txs,
+            if height == 1 { vec![] } else { vec![0] }
+        );
+        tip = applied.tip;
+        let Some(child) = child else { break };
+        plan = child;
     }
 }

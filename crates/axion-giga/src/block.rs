@@ -4,26 +4,25 @@
 use alloy_primitives::{hex, keccak256, U256};
 use axion_engine::{Engine, Natives, NoNatives};
 use axion_executor::{
-    decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned, RowChange, View,
+    decode_block_with, plan_cut_compact, plan_cut_staged, AccountInfo, BlockError, BlockOutput,
+    ChainSpec, DecodedTx, DecodedTxs, Dropped, FlatState, ForkSchedule, Path, Pending, Planned,
+    SharedChange, StagedEvm, View,
 };
 use axion_gov::distribution::{Participation, ParticipationRoad};
 use axion_gov::Governance;
 use axion_ordering::Removed;
 use axion_p2p::rewards::Evidence;
 use axion_state_layout::flat::{physical_key, value_header, Write};
+#[cfg(feature = "zero-downtime-upgrades")]
 use axion_state_layout::storage_key;
 use axion_types::BlockContext;
 use rayon::ThreadPool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::apphash::{
-    bud_hash, bud_payload, effective_gas_price_u96, receipt_hash, AppHashData, Budlet, Hash,
-    Receipt,
-};
 #[cfg(feature = "bud-proofs")]
-use crate::apphash::{BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
+use crate::apphash::{bud_payload, BudError, BudProof, BudStateProof, BudTree, OwnedBudlet};
+use crate::apphash::{compute_bud_hash, executed_receipt_hash, AppHashData, Budlet, Hash};
 use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::block_info::{
@@ -104,12 +103,12 @@ impl Network {
     /// taken since activation must carry this network's activation row.
     pub fn check_sedna_state(&self, state: &FlatState, next: u64) -> Result<(), String> {
         let key = physical_key(SEDNA_STORE, SEDNA_ACTIVATION).1;
-        let row = state.row(&key).map_err(|e| e.to_string())?;
+        let row = state.view().shared_row(&key).map_err(|e| e.to_string())?;
         let expected = self.sedna_height.filter(|&first| first < next);
         match (expected, row) {
             (None, None) => {}
             (Some(first), Some(row))
-                if row.1.get(value_header(0).len()..)
+                if row.value().get(value_header(0).len()..)
                     == Some(sedna_activation_marker(first).as_slice()) => {}
             _ => return Err("Sedna activation mismatch in restored state".into()),
         }
@@ -272,8 +271,8 @@ impl BudBlock {
 }
 
 #[derive(Debug, Clone)]
-pub struct Executed {
-    pub output: BlockOutput,
+pub struct Executed<W = Vec<Write>> {
+    pub output: BlockOutput<W>,
     pub state_hash: Hash,
     pub bud_hash: Hash,
     pub receipt_hash: Hash,
@@ -534,11 +533,39 @@ pub struct Plan {
     raw: Vec<Vec<u8>>,
     height: u64,
     hash: Hash,
-    planned: Planned,
+    planned: Planned<()>,
     base_fees: Vec<U256>,
-    pending: Pending,
+    changes: Changes,
+    for_follow: bool,
     removed: Removed,
     epoch_written: bool,
+}
+
+// Followers need only physical rows. Retain the ordered logical writes
+// for ordinary plans, tracked Sedna cuts and protocol upgrade clears.
+#[derive(Debug)]
+enum Changes {
+    Compact(StagedEvm),
+    Owned(Pending, Vec<Write>),
+}
+
+impl Changes {
+    fn pending(&self) -> &Pending {
+        match self {
+            Self::Compact(evm) => evm.pending(),
+            Self::Owned(pending, _) => pending,
+        }
+    }
+
+    fn into_owned(self) -> (Pending, Vec<Write>) {
+        match self {
+            Self::Compact(evm) => {
+                let writes = evm.writes().to_vec();
+                (evm.into_pending(), writes)
+            }
+            Self::Owned(pending, writes) => (pending, writes),
+        }
+    }
 }
 
 impl Plan {
@@ -550,7 +577,7 @@ impl Plan {
 
     /// The rows the plan changes.
     pub fn pending(&self) -> &Pending {
-        &self.pending
+        self.changes.pending()
     }
 }
 
@@ -589,7 +616,20 @@ pub fn plan(
     mut decoded: Decoded,
 ) -> Result<Plan, ExecuteError> {
     let child = prepare_on(state.view(), network, &tip.block_hash, None, &mut decoded)?;
-    finish_plan(engine, network, child, Some(tip.app_hash))
+    finish_plan(engine, network, child, Some(tip.app_hash), false)
+}
+
+/// Like [`plan`], but leave logical writes borrowed from staged rows for
+/// [`apply_for_follow`]. Pipelined successors inherit this choice.
+pub fn plan_for_follow(
+    engine: &dyn Engine,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    mut decoded: Decoded,
+) -> Result<Plan, ExecuteError> {
+    let child = prepare_on(state.view(), network, &tip.block_hash, None, &mut decoded)?;
+    finish_plan(engine, network, child, Some(tip.app_hash), true)
 }
 
 /// Everything derived from the post-parent view and the verified cut.
@@ -726,6 +766,7 @@ fn finish_plan(
     network: &Network,
     child: Prepared<'_>,
     parent_app_hash: Option<Hash>,
+    for_follow: bool,
 ) -> Result<Plan, ExecuteError> {
     let Prepared {
         state,
@@ -812,15 +853,21 @@ fn finish_plan(
         txs.reserve_suffix_gas(sedna.first_tx, context.gas_limit);
     }
     // The cut still contains nonce conflicts. Authorization must precede ordering.
+    let absent = move |_| absent.clone();
+    #[cfg(feature = "sedna")]
+    let track = !sedna.members.is_empty();
+    #[cfg(not(feature = "sedna"))]
+    let track = false;
     #[allow(unused_mut)]
-    let (mut planned, removed, mut gaps) = {
-        let absent = move |_| absent.clone();
-        #[cfg(feature = "sedna")]
-        let track = !sedna.members.is_empty();
-        #[cfg(not(feature = "sedna"))]
-        let track = false;
-        if track {
-            axion_executor::plan_cut_with_gaps(
+    let (mut planned, removed, changes, mut gaps) = if for_follow && !track {
+        let (plan, removed, staged) =
+            plan_cut_compact(engine, natives, state, &absent, &context, txs, &network.evm)
+                .map_err(ExecuteError::Invalid)?;
+        (plan, removed, Changes::Compact(staged), Vec::new())
+    } else {
+        let (plan, removed, pending, gaps) = if track {
+            // The gap tracker needs positions in the original signed input.
+            let (plan, removed, gaps) = axion_executor::plan_cut_with_gaps(
                 engine,
                 natives,
                 state,
@@ -829,12 +876,30 @@ fn finish_plan(
                 txs,
                 &network.evm,
             )
+            .map_err(ExecuteError::Invalid)?;
+            let pending = state
+                .stage(block.height, &[("evm", &plan.writes)])
+                .map_err(|error| ExecuteError::Apply(error.into()))?;
+            (plan, removed, pending, gaps)
         } else {
-            plan_cut(engine, natives, state, &absent, &context, txs, &network.evm)
-                .map(|(plan, removed)| (plan, removed, Vec::new()))
-        }
-    }
-    .map_err(ExecuteError::Invalid)?;
+            let (plan, removed, pending) =
+                plan_cut_staged(engine, natives, state, &absent, &context, txs, &network.evm)
+                    .map_err(ExecuteError::Invalid)?;
+            (plan, removed, pending, Vec::new())
+        };
+        (
+            Planned {
+                receipts: plan.receipts,
+                txs: plan.txs,
+                gas_used: plan.gas_used,
+                writes: (),
+                rejected: plan.rejected,
+            },
+            removed,
+            Changes::Owned(pending, plan.writes),
+            gaps,
+        )
+    };
     #[cfg(all(feature = "pq", feature = "sedna"))]
     if let Some(remap) = sedna_remap {
         for position in &mut planned.txs {
@@ -855,56 +920,49 @@ fn finish_plan(
         network.gas_limit,
         &base_fees[1..],
     );
-    // Stage writes for the next road to read while this one is being hashed.
-    #[cfg(not(feature = "zero-downtime-upgrades"))]
-    let (epochs, staged) = {
-        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
-        let epochs = epoch_writes(
-            network,
-            state,
-            epoch_registry,
-            block.height,
-            &planned.writes,
-        )?;
-        (epochs, staged)
-    };
+    let epochs = epoch_writes(
+        network,
+        state,
+        epoch_registry,
+        block.height,
+        changes.pending(),
+    )?;
     #[cfg(feature = "zero-downtime-upgrades")]
-    let (epochs, staged) = {
-        let (epochs, upgrade_clears) = epoch_writes(
-            network,
-            state,
-            epoch_registry,
-            block.height,
-            &planned.writes,
-        )?;
-        planned.writes.extend(upgrade_clears);
-        let staged = state.stage(block.height, &[("evm", &planned.writes)]);
-        (epochs, staged)
-    };
+    let (epochs, clears) = epochs;
     let epoch_written = !epochs.is_empty();
     let misc = misc_writes(network, block);
-    let pending = staged
-        .and_then(|staged| {
-            state.stage_onto(
-                staged,
-                block.height,
-                &[
-                    (EVMONLY_STORE, &misc),
-                    (BLOCK_INFO_STORE, &block_info),
-                    (EPOCH_STORE, &epochs),
-                    #[cfg(feature = "sedna")]
-                    (SEDNA_STORE, &sedna.changes),
-                ],
-            )
-        })
-        .map_err(|error| ExecuteError::Apply(error.into()))?;
+    let stores: &[(&str, &[Write])] = &[
+        (EVMONLY_STORE, &misc),
+        (BLOCK_INFO_STORE, &block_info),
+        (EPOCH_STORE, &epochs),
+        #[cfg(feature = "sedna")]
+        (SEDNA_STORE, &sedna.changes),
+    ];
+    #[cfg(feature = "zero-downtime-upgrades")]
+    let changes = if clears.is_empty() {
+        changes
+    } else {
+        let (pending, mut writes) = changes.into_owned();
+        let pending = stage_upgrade_clears(state, block.height, pending, &mut writes, clears)?;
+        Changes::Owned(pending, writes)
+    };
+    let changes = match changes {
+        Changes::Compact(evm) => evm
+            .stage_onto(state, block.height, stores)
+            .map(Changes::Compact),
+        Changes::Owned(pending, writes) => state
+            .stage_onto(pending, block.height, stores)
+            .map(|pending| Changes::Owned(pending, writes)),
+    }
+    .map_err(|error| ExecuteError::Apply(error.into()))?;
     Ok(Plan {
         raw: std::mem::take(&mut block.txs),
         height: block.height,
         hash: block.hash,
         planned,
         base_fees,
-        pending,
+        changes,
+        for_follow,
         removed,
         epoch_written,
     })
@@ -1155,6 +1213,26 @@ fn misc_writes(network: &Network, block: &Block) -> Vec<Write> {
     misc
 }
 
+/// A closing road may clear an upgrade slot written earlier in the same
+/// road. Replay in write order against the original view in that case.
+#[cfg(feature = "zero-downtime-upgrades")]
+fn stage_upgrade_clears(
+    state: View<'_>,
+    height: u64,
+    staged: Pending,
+    writes: &mut Vec<Write>,
+    clears: Vec<Write>,
+) -> Result<Pending, ExecuteError> {
+    if clears.is_empty() {
+        return Ok(staged);
+    }
+    drop(staged);
+    writes.extend(clears);
+    state
+        .stage(height, &[("evm", writes)])
+        .map_err(|error| ExecuteError::Apply(error.into()))
+}
+
 /// The new committee and epoch params depend on staking and governance changes
 /// made by this very block.
 #[cfg(not(feature = "zero-downtime-upgrades"))]
@@ -1163,7 +1241,7 @@ fn epoch_writes(
     state: View<'_>,
     before: Option<Registry>,
     height: u64,
-    writes: &[Write],
+    writes: &Pending,
 ) -> Result<Vec<Write>, ExecuteError> {
     Ok(match &network.epochs {
         Some(params) => params
@@ -1206,7 +1284,7 @@ fn epoch_writes(
     state: View<'_>,
     before: Option<Registry>,
     height: u64,
-    writes: &[Write],
+    writes: &Pending,
 ) -> Result<(Vec<Write>, Vec<Write>), ExecuteError> {
     let Some(params) = &network.epochs else {
         return Ok((Vec::new(), Vec::new()));
@@ -1324,18 +1402,13 @@ fn epoch_writes(
 /// executed on `state`.
 fn storage_after(
     state: View<'_>,
-    writes: &[Write],
+    writes: &Pending,
     address: [u8; 20],
     slot: U256,
 ) -> Result<[u8; 32], EpochError> {
     let slot = slot.to_be_bytes::<32>();
-    let key = storage_key(&address, &slot);
-    match writes.iter().rev().find(|w| w.key[..] == key[..]) {
-        Some(write) => Ok(write.value.as_deref().map_or([0; 32], |v| {
-            let mut word = [0; 32];
-            word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
-            word
-        })),
+    match writes.storage_change(&address, &slot) {
+        Some(value) => Ok(value),
         None => state
             .storage(&address, &slot)
             .map_err(|e| EpochError::from(e.to_string())),
@@ -1354,19 +1427,22 @@ pub fn scheduled_base_fees(state: View<'_>) -> Result<Vec<U256>, ExecuteError> {
     let base_fee_key = physical_key(BLOCK_INFO_STORE, BASE_FEE_KEY).1;
     let sched_key = physical_key(BLOCK_INFO_STORE, SCHEDULED_BASE_FEES_KEY).1;
     let base_fee_row = state
-        .row(&base_fee_key)
+        .shared_row(&base_fee_key)
         .map_err(|e| internal(e.to_string()))?;
-    let sched_row = state.row(&sched_key).map_err(|e| internal(e.to_string()))?;
+    let sched_row = state
+        .shared_row(&sched_key)
+        .map_err(|e| internal(e.to_string()))?;
     match (base_fee_row, sched_row) {
         (None, None) => Ok(Rules::genesis_schedule()),
         (Some(bf), Some(sched)) => {
             let hdr = value_header(0).len();
-            let base_fee =
-                bf.1.get(hdr..)
-                    .and_then(decode_base_fee)
-                    .ok_or_else(|| internal("malformed block_info/base_fee row".to_owned()))?;
+            let base_fee = bf
+                .value()
+                .get(hdr..)
+                .and_then(decode_base_fee)
+                .ok_or_else(|| internal("malformed block_info/base_fee row".to_owned()))?;
             let scheduled = sched
-                .1
+                .value()
                 .get(hdr..)
                 .and_then(decode_scheduled_base_fees)
                 .ok_or_else(|| {
@@ -1415,79 +1491,84 @@ fn seal_inner(
     plan: &Plan,
     #[cfg_attr(not(feature = "bud-proofs"), allow(unused_variables))] retain_bud: bool,
 ) -> Result<Seal, ExecuteError> {
+    let pending = plan.pending();
     state
-        .check_staged(&plan.pending)
+        .check_staged(pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-    let receipts: Vec<Receipt> = plan
-        .planned
-        .receipts
-        .iter()
-        .map(|r| {
-            Ok(Receipt {
-                success: r.status,
-                tx_hash: r.tx_hash,
-                gas_used: r.gas_used,
-                tx_type: r.tx_type,
-                from: r.sender,
-                to: r.to,
-                contract_address: r.contract_address,
-                effective_gas_price: effective_gas_price_u96(r.effective_gas_price)
-                    .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))?,
-                logs: &r.logs,
-            })
-        })
-        .collect::<Result<_, ExecuteError>>()?;
-    let receipt_hash = receipt_hash(&receipts);
-    // Split the current road's Sedna rows before filling the full delta
-    // cache. The parent lattice is the starting point for both hashes.
-    #[cfg(feature = "sedna")]
-    let without_sedna = if network.sedna_active(plan.height) {
-        plan.pending.delta_without_prefix(b"sedna/")
-    } else {
-        None
+    let changes = pending.shared_changes();
+    let receipts = || {
+        executed_receipt_hash(&plan.planned.receipts)
+            .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_owned())))
     };
-    let mut lattice = state.lattice().clone();
-    lattice.merge(plan.pending.delta());
-    let state_hash = lattice.checksum();
-    // The EVM lattice is the state's without the misc rows.
-    #[cfg(feature = "sedna")]
-    if let Some(delta) = without_sedna {
-        lattice.clone_from(state.lattice());
-        lattice.merge(&delta);
-    }
-    let changes = plan.pending.changes();
-    let misc = [CHAIN_ID_KEY, GENESIS_ALLOC_KEY]
-        .map(|key| (EVMONLY_STORE, key))
-        .into_iter()
-        .chain(
-            [
-                BASE_FEE_KEY,
-                GAS_USED_KEY,
-                GAS_LIMIT_KEY,
-                SCHEDULED_BASE_FEES_KEY,
-            ]
-            .map(|key| (BLOCK_INFO_STORE, key)),
-        )
-        .chain([(EPOCH_STORE, EPOCH_KEY)]);
-    for (store, key) in misc {
-        let key = physical_key(store, key).1;
-        if let Ok(at) = changes.binary_search_by(|(k, _, _)| k.as_slice().cmp(&key)) {
-            let (_, old, new) = &changes[at];
-            let new = new.as_ref().map(|(_, value)| value.as_slice());
-            let old = old.as_ref().map(|(_, value)| value.as_slice());
-            lattice.update(&key, new, old);
+    let bud = || {
+        #[cfg(feature = "bud-proofs")]
+        if retain_bud {
+            let (budlets, tree) = budlets_tree(changes).map_err(ExecuteError::Apply)?;
+            return Ok((tree.bud_hash(), Some((budlets, tree))));
         }
-    }
-    let evm_lattice = lattice.checksum();
-    #[cfg(feature = "bud-proofs")]
-    let (bud_hash, bud_tree) = if retain_bud {
-        let (budlets, tree) = budlets_tree(changes).map_err(ExecuteError::Apply)?;
-        (tree.bud_hash(), Some((budlets, tree)))
-    } else {
-        (budlets_hash(changes).map_err(ExecuteError::Apply)?, None)
+        let hash = budlets_hash(changes).map_err(ExecuteError::Apply)?;
+        Ok::<_, ExecuteError>((
+            hash,
+            #[cfg(feature = "bud-proofs")]
+            None,
+        ))
     };
+    let lattices = || {
+        // Split the current road's Sedna rows before filling the full delta
+        // cache. The parent lattice is the starting point for both hashes.
+        #[cfg(feature = "sedna")]
+        let without_sedna = if network.sedna_active(plan.height) {
+            pending.delta_without_prefix(b"sedna/")
+        } else {
+            None
+        };
+        let mut lattice = state.lattice().clone();
+        lattice.merge(pending.delta());
+        let state_hash = lattice.checksum();
+        // The EVM lattice is the state's without the misc rows.
+        #[cfg(feature = "sedna")]
+        if let Some(delta) = without_sedna {
+            lattice.clone_from(state.lattice());
+            lattice.merge(&delta);
+        }
+        let misc = [CHAIN_ID_KEY, GENESIS_ALLOC_KEY]
+            .map(|key| (EVMONLY_STORE, key))
+            .into_iter()
+            .chain(
+                [
+                    BASE_FEE_KEY,
+                    GAS_USED_KEY,
+                    GAS_LIMIT_KEY,
+                    SCHEDULED_BASE_FEES_KEY,
+                ]
+                .map(|key| (BLOCK_INFO_STORE, key)),
+            )
+            .chain([(EPOCH_STORE, EPOCH_KEY)]);
+        for (store, key) in misc {
+            let key = physical_key(store, key).1;
+            if let Ok(at) = changes.binary_search_by(|(k, _, _)| k.as_ref().cmp(&key)) {
+                let (_, old, new) = &changes[at];
+                let new = new.as_ref().map(|row| row.value());
+                let old = old.as_ref().map(|row| row.value());
+                lattice.update(&key, new, old);
+            }
+        }
+        let evm_lattice = lattice.checksum();
+
+        (state_hash, evm_lattice)
+    };
+    // These commitments read the same immutable plan. Check the results in
+    // canonical order even when their computation overlaps.
+    let (bud, (receipts, (state_hash, evm_lattice))) = if changes.len() >= 256 {
+        rayon::join(bud, || rayon::join(receipts, lattices))
+    } else {
+        (bud(), (receipts(), lattices()))
+    };
+    let receipt_hash = receipts?;
+    #[cfg(feature = "bud-proofs")]
+    let (bud_hash, bud_tree) = bud?;
     #[cfg(not(feature = "bud-proofs"))]
-    let bud_hash = budlets_hash(changes).map_err(ExecuteError::Apply)?;
+    let (bud_hash,) = bud?;
     let app_data = AppHashData {
         chain_id: network.evm.chain_id,
         height: plan.height,
@@ -1523,11 +1604,33 @@ fn seal_inner(
 
 /// Applies a [`plan`] made on `state` with its [`seal`].
 pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, ExecuteError> {
+    apply_inner(state, plan, seal, Changes::into_owned)
+}
+
+/// Like [`apply`], omitting the owned logical writes that the follower
+/// does not retain. The seal already commits to them.
+pub fn apply_for_follow(
+    state: &mut FlatState,
+    plan: Plan,
+    seal: Seal,
+) -> Result<Executed<()>, ExecuteError> {
+    apply_inner(state, plan, seal, |changes| match changes {
+        Changes::Compact(evm) => (evm.into_pending(), ()),
+        Changes::Owned(pending, _) => (pending, ()),
+    })
+}
+
+fn apply_inner<W>(
+    state: &mut FlatState,
+    plan: Plan,
+    seal: Seal,
+    unpack: impl FnOnce(Changes) -> (Pending, W),
+) -> Result<Executed<W>, ExecuteError> {
     let Plan {
         hash,
         planned,
         base_fees,
-        pending,
+        changes,
         removed,
         epoch_written,
         ..
@@ -1537,6 +1640,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
             "seal of another block".to_owned(),
         )));
     }
+    let (pending, writes) = unpack(changes);
     state
         .apply_pending(pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
@@ -1546,7 +1650,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
             txs: planned.txs,
             gas_used: planned.gas_used,
             evm_lattice: seal.evm_lattice,
-            writes: planned.writes,
+            writes,
             rejected: planned.rejected,
         },
         state_hash: seal.state_hash,
@@ -1581,10 +1685,25 @@ pub fn plan_next(
     state: &FlatState,
     network: &Network,
     plan: &Plan,
-    mut next: Decoded,
+    next: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let child = prepare_after(state, network, plan, &mut next)?;
-    finish_plan(engine, network, child, None)
+    plan_next_inner(engine, state, network, plan, next, false)
+}
+
+fn plan_next_inner(
+    engine: &dyn Engine,
+    state: &FlatState,
+    network: &Network,
+    plan: &Plan,
+    mut next: Decoded,
+    sealing: bool,
+) -> Result<Plan, ExecuteError> {
+    let mut child = prepare_after(state, network, plan, &mut next)?;
+    // Parallel reads still pay when workers are idle or lookups may do I/O.
+    if sealing && plan.for_follow && state.base().is_none() {
+        child.txs.prefer_local_nonce_reads();
+    }
+    finish_plan(engine, network, child, None, plan.for_follow)
 }
 
 fn prepare_after<'a>(
@@ -1594,7 +1713,7 @@ fn prepare_after<'a>(
     next: &'a mut Decoded,
 ) -> Result<Prepared<'a>, ExecuteError> {
     let after = state
-        .after(&plan.pending)
+        .after(plan.pending())
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     prepare_on(after, network, &plan.hash, Some(&plan.base_fees), next)
 }
@@ -1673,7 +1792,9 @@ fn seal_and_plan_inner(
         let sealed = sealed.expect("the seal ran");
         let started = Instant::now();
         let following = match &sealed.0 {
-            Ok(s) => child.and_then(|c| finish_plan(engine, network, c, Some(s.tip.app_hash))),
+            Ok(s) => child.and_then(|c| {
+                finish_plan(engine, network, c, Some(s.tip.app_hash), plan.for_follow)
+            }),
             Err(_) => Err(internal("parent seal failed".into())),
         };
         return (
@@ -1684,60 +1805,97 @@ fn seal_and_plan_inner(
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| seal());
         let started = Instant::now();
-        let next = plan_next(engine, state, network, plan, next);
+        let next = plan_next_inner(engine, state, network, plan, next, true);
         (next, started.elapsed(), began.elapsed())
     });
     (sealed.expect("the seal ran"), next)
 }
 
-/// The BUD hash of the rows a block changes, already sorted in key order.
-fn budlets_hash(changes: &[RowChange]) -> Result<Hash, BlockError> {
-    let malformed = |key: &[u8]| {
-        BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
-    };
-    let mut payloads = Vec::with_capacity(changes.len());
-    for (key, old, new) in changes {
-        let value = match new {
-            Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
-            None => Vec::new(),
-        };
-        let (previous, since) = match old {
-            Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
-            None => (Vec::new(), 0),
-        };
-        payloads.push((key, value, previous, since));
+/// Hash-only sealing keeps just one digest per row. The proof path still
+/// retains the owned budlets and every level of their tree.
+fn budlets_hash(rows: &[SharedChange]) -> Result<Hash, BlockError> {
+    use rayon::prelude::*;
+
+    if !rows.is_sorted_by(|a, b| a.0 < b.0) {
+        return Err(BlockError::Internal(
+            "BUD keys are not strictly increasing".into(),
+        ));
     }
-    let budlets: Vec<Budlet> = payloads
-        .iter()
-        .map(|(key, value, previous, since)| Budlet {
-            key,
-            value,
-            previous,
-            not_modified_since: *since,
-        })
-        .collect();
-    bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))
+    let mut hashes = Vec::with_capacity(rows.len());
+    if rows.len() < 256 {
+        let mut buf = Vec::new();
+        for row in rows {
+            hashes.push(row_leaf(row, &mut buf)?);
+        }
+    } else {
+        // Keep scratch local to a run of rows. Return the first bad
+        // header in key order, regardless of worker completion order.
+        hashes.resize(rows.len(), [0; 32]);
+        let error = rows
+            .par_chunks(64)
+            .zip(hashes.par_chunks_mut(64))
+            .find_map_first(|(rows, hashes)| {
+                let mut buf = Vec::new();
+                for (row, hash) in rows.iter().zip(hashes) {
+                    match row_leaf(row, &mut buf) {
+                        Ok(value) => *hash = value,
+                        Err(e) => return Some(e),
+                    }
+                }
+                None
+            });
+        if let Some(e) = error {
+            return Err(e);
+        }
+    }
+    Ok(compute_bud_hash(
+        hashes.len() as u64,
+        crate::apphash::root_of(hashes),
+    ))
+}
+
+fn row_leaf((key, old, new): &SharedChange, buf: &mut Vec<u8>) -> Result<Hash, BlockError> {
+    let malformed =
+        || BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)));
+    buf.clear();
+    if let Some(stored) = new {
+        axion_bud::append_bud_payload(stored.value(), buf).ok_or_else(malformed)?;
+    }
+    let split = buf.len();
+    let since = match old {
+        Some(stored) => axion_bud::append_bud_payload(stored.value(), buf).ok_or_else(malformed)?,
+        None => 0,
+    };
+    let (value, previous) = buf.split_at(split);
+    Budlet {
+        key,
+        value,
+        previous,
+        not_modified_since: since,
+    }
+    .leaf_hash()
+    .map_err(|e| BlockError::Internal(e.to_string()))
 }
 
 /// Builds the sorted owned budlets and retained BUD Merkle tree for the rows a
 /// block changes, already sorted in key order.
 #[cfg(feature = "bud-proofs")]
-fn budlets_tree(changes: &[RowChange]) -> Result<(Vec<OwnedBudlet>, BudTree), BlockError> {
+fn budlets_tree(changes: &[SharedChange]) -> Result<(Vec<OwnedBudlet>, BudTree), BlockError> {
     let malformed = |key: &[u8]| {
         BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
     };
     let mut budlets = Vec::with_capacity(changes.len());
     for (key, old, new) in changes {
         let value = match new {
-            Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
+            Some(row) => bud_payload(row.value()).ok_or_else(|| malformed(key))?.0,
             None => Vec::new(),
         };
         let (previous, since) = match old {
-            Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
+            Some(stored) => bud_payload(stored.value()).ok_or_else(|| malformed(key))?,
             None => (Vec::new(), 0),
         };
         budlets.push(OwnedBudlet {
-            key: key.clone(),
+            key: key.to_vec(),
             value,
             previous,
             not_modified_since: since,

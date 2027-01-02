@@ -44,6 +44,8 @@ use batches::Batches;
 pub use batches::DecodedBatch;
 #[cfg(feature = "bud-proofs")]
 pub use bud::{BudRpcError, MAX_BUD_KEY_BYTES};
+#[cfg(feature = "sedna")]
+pub use calls::sedna_busy;
 use calls::Counted;
 pub use calls::{Calls, Count, CALLS};
 #[cfg(feature = "fuzzing")]

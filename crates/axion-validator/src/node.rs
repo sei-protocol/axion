@@ -492,6 +492,12 @@ impl Node {
         self.lock_mempool().depths()
     }
 
+    /// The mempool's [`Mempool::sedna_stats`].
+    #[cfg(feature = "sedna")]
+    pub fn sedna_mempool_stats(&self) -> crate::mempool::SednaMempoolStats {
+        self.lock_mempool().sedna_stats()
+    }
+
     /// The first road without an AppQC, and whether there is room to
     /// finalise another road before more AppQCs form.
     pub fn app_progress(&self) -> (u64, bool) {

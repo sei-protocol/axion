@@ -4,12 +4,15 @@
 use axion_state_layout::flat::Write;
 
 mod gaps;
-pub use gaps::gas_after_retries;
 use gaps::Waiting;
+pub use gaps::{
+    gas_after_retries, RetryDropReason, RetryStats, MAX_BYTES as MAX_RETRY_BYTES,
+    MAX_WAITING as MAX_RETRY_WAITING,
+};
 
 /// First claim on execution gas. Rotate whole roads so that even a
 /// road-sized reservation can make progress. Unused capacity is shared.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GasTurn {
     Ordinary,
     Payloads,
@@ -17,6 +20,8 @@ pub enum GasTurn {
 }
 
 impl GasTurn {
+    pub const ALL: [Self; 3] = [Self::Ordinary, Self::Payloads, Self::Retries];
+
     pub fn at(height: u64) -> Self {
         match height % 8 {
             0 => Self::Retries,
@@ -24,6 +29,27 @@ impl GasTurn {
             _ => Self::Ordinary,
         }
     }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::Payloads => "payloads",
+            Self::Retries => "retries",
+        }
+    }
+}
+
+/// Per-road Sedna execution and retry-queue accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoadStats {
+    pub executed_txs: u64,
+    pub executed_gas: u64,
+    pub gas_turn: GasTurn,
+    pub retry: RetryStats,
 }
 
 #[derive(Default)]
@@ -33,6 +59,12 @@ pub(super) struct Road {
     pub members: Vec<(u64, u64)>,
     pub remaining_gas: Option<u64>,
     waiting: Waiting,
+}
+
+impl Road {
+    pub(super) fn retry_stats(&self) -> RetryStats {
+        self.waiting.stats
+    }
 }
 
 #[cfg(test)]

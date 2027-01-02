@@ -615,7 +615,10 @@ pub(crate) fn register<C: Chain>(
         // blocking worker even if the caller disconnects during verification.
         let permit = Arc::clone(&rpc.sedna_verifiers)
             .try_acquire_owned()
-            .map_err(|_| failed("Sedna verification busy"))?;
+            .map_err(|_| {
+                crate::calls::record_sedna_busy();
+                failed("Sedna verification busy")
+            })?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let SednaWires(wires) = params.one()?;
@@ -649,7 +652,10 @@ pub(crate) fn register<C: Chain>(
         }
         let permit = Arc::clone(&rpc.sedna_verifiers)
             .try_acquire_owned()
-            .map_err(|_| failed("Sedna verification busy"))?;
+            .map_err(|_| {
+                crate::calls::record_sedna_busy();
+                failed("Sedna verification busy")
+            })?;
         let raw = bytes(raw)?;
         let tx_id = tokio::task::spawn_blocking(move || {
             // Cancellation of the RPC must not free a running worker's slot.

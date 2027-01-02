@@ -77,6 +77,14 @@ pub struct RoadOutcome {
     pub checkpoint_symbol_bytes: usize,
     /// Pending and closed IDs pruned at the end of their expiry road.
     pub expired: usize,
+    /// Payloads whose reconstruction failed commitment check or codec invariants.
+    pub decode_failed: usize,
+    /// Ready payloads whose reconstruction was rank-deficient (underdetermined).
+    pub decode_underdetermined: usize,
+    /// Retained payload IDs (pending + closed) in the accumulator at road end.
+    pub retained_ids: usize,
+    /// Retained symbol bytes in the accumulator at road end.
+    pub retained_symbol_bytes: usize,
 }
 
 struct Symbol {
@@ -221,12 +229,14 @@ impl Entry {
 struct Capacity {
     max_ids: usize,
     free_symbol_bytes: usize,
+    used_symbol_bytes: usize,
 }
 
 impl Capacity {
     const INITIAL: Self = Self {
         max_ids: MAX_RETAINED_IDS,
         free_symbol_bytes: MAX_RETAINED_SYMBOL_BYTES,
+        used_symbol_bytes: 0,
     };
 
     fn charge(&mut self, bytes: usize) -> bool {
@@ -234,7 +244,13 @@ impl Capacity {
             return false;
         };
         self.free_symbol_bytes = remaining;
+        self.used_symbol_bytes += bytes;
         true
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.free_symbol_bytes += bytes;
+        self.used_symbol_bytes -= bytes;
     }
 }
 
@@ -597,6 +613,14 @@ impl Accumulator {
         !self.deferred.is_empty()
     }
 
+    pub fn retained_ids(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn retained_symbol_bytes(&self) -> usize {
+        self.capacity.used_symbol_bytes
+    }
+
     pub fn pending_count(&self) -> usize {
         self.entries
             .values()
@@ -874,7 +898,9 @@ impl Accumulator {
                 } = &entry.state
                 {
                     let added = symbols.len() - usize::from(*persisted_slots);
-                    self.capacity.free_symbol_bytes -= added * row_bytes(pre);
+                    let bytes = added * row_bytes(pre);
+                    self.capacity.free_symbol_bytes -= bytes;
+                    self.capacity.used_symbol_bytes += bytes;
                     self.expiry
                         .get_mut(&pre.expiry)
                         .expect("indexed ID")
@@ -1047,14 +1073,19 @@ impl Accumulator {
                         pivotal_payouts: pivot.payouts,
                     });
                 }
-                DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {}
+                DecodeOutcome::BadCommitment | DecodeOutcome::Fatal => {
+                    outcome.decode_failed += 1;
+                }
                 // Keep existing rows charged until the ID closes or expires.
-                DecodeOutcome::Underdetermined => continue,
+                DecodeOutcome::Underdetermined => {
+                    outcome.decode_underdetermined += 1;
+                    continue;
+                }
             }
             if finishing.remove(&tx_id).is_some() {
                 self.dirty.insert(tx_id);
             }
-            self.capacity.free_symbol_bytes += entry.retained_bytes();
+            self.capacity.release(entry.retained_bytes());
             if let EntryState::Pending {
                 pre,
                 symbols,
@@ -1079,6 +1110,8 @@ impl Accumulator {
         // Prune expired entries at the end of `height`.
         outcome.expired = self.prune_expired(height);
         outcome.deferred_payload_roads = self.deferred.len();
+        outcome.retained_ids = self.retained_ids();
+        outcome.retained_symbol_bytes = self.retained_symbol_bytes();
 
         // Emit only newly appended symbol rows for entries that remain pending.
         for &id in &self.dirty {
@@ -1135,7 +1168,7 @@ impl Accumulator {
             expired += ids.len();
             for id in ids {
                 let entry = self.entries.remove(&id).expect("indexed live entry");
-                self.capacity.free_symbol_bytes += entry.retained_bytes();
+                self.capacity.release(entry.retained_bytes());
                 if let EntryState::Pending {
                     persisted_slots, ..
                 } = entry.state

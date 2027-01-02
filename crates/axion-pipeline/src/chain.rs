@@ -318,6 +318,10 @@ impl Chain {
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
         METRICS.rejected(&executed.output.rejected);
         METRICS.removed(&executed.removed);
+        #[cfg(feature = "sedna")]
+        if let Some(stats) = &executed.sedna_stats {
+            METRICS.record_sedna_road(stats);
+        }
         self.head_gas_limited.clear();
         self.head_epoch_written = executed.epoch_written;
         self.head_gas_limited.extend(

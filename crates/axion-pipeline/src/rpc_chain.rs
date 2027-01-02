@@ -246,9 +246,13 @@ impl axion_rpc::Chain for Chain {
         let decoded: Vec<_> = wires
             .into_iter()
             .map(|wire| {
-                let raw = wire?;
-                let bundle = axion_sedna::Bundle::decode(&raw)
-                    .map_err(|e| format!("invalid bundle: {e}"))?;
+                let raw = wire.map_err(|e| (crate::metrics::SednaRpcOutcome::InvalidWire, e))?;
+                let bundle = axion_sedna::Bundle::decode(&raw).map_err(|e| {
+                    (
+                        crate::metrics::SednaRpcOutcome::InvalidWire,
+                        format!("invalid bundle: {e}"),
+                    )
+                })?;
                 Ok((SednaWire::from(raw), bundle))
             })
             .collect();
@@ -259,19 +263,26 @@ impl axion_rpc::Chain for Chain {
             let chain = rpc.chain();
             let mut lane = chain.sedna_lane();
             for (index, item) in decoded.into_iter().enumerate() {
-                let result = item.and_then(|(raw, bundle)| {
-                    let lane = lane.as_mut().map_err(|e| e.clone())?;
-                    chain.sedna_candidate(&bundle, lane.key)?;
-                    let pre = bundle.header.pre;
-                    let known = lane
-                        .check(&raw, chain.next, pre.expiry, bundle.gas_reservation())
-                        .map_err(sedna_refusal)?;
-                    let id = bundle.tx_id;
-                    if !known {
-                        pending.push((index, raw, bundle));
-                    }
-                    Ok(id)
-                });
+                let result = item
+                    .and_then(|(raw, bundle)| {
+                        let lane = lane.as_mut().map_err(|e| e.clone())?;
+                        chain.sedna_candidate(&bundle, lane.key)?;
+                        let pre = bundle.header.pre;
+                        let known = lane
+                            .check(&raw, chain.next, pre.expiry, bundle.gas_reservation())
+                            .map_err(sedna_refusal)?;
+                        let id = bundle.tx_id;
+                        if known {
+                            METRICS.record_sedna_rpc(crate::metrics::SednaRpcOutcome::Known);
+                        } else {
+                            pending.push((index, raw, bundle));
+                        }
+                        Ok(id)
+                    })
+                    .map_err(|(outcome, msg)| {
+                        METRICS.record_sedna_rpc(outcome);
+                        msg
+                    });
                 replies.push(result);
             }
         }
@@ -281,14 +292,21 @@ impl axion_rpc::Chain for Chain {
 
         // Signature work can finish out of order. Queue mutations cannot:
         // the first verified wires in request order take the free slots.
+        let verify_started = std::time::Instant::now();
         let checks = verify_sedna(&pending);
+        METRICS.observe_sedna_rpc_verify(verify_started.elapsed());
         let mut accepted = Vec::with_capacity(pending.len());
         let cache = {
             let chain = rpc.chain();
             let mut lane = chain.sedna_lane();
             for ((index, raw, bundle), check) in pending.into_iter().zip(checks) {
                 replies[index] = check
-                    .map_err(|e| format!("invalid bundle signature: {e}"))
+                    .map_err(|e| {
+                        (
+                            crate::metrics::SednaRpcOutcome::BadSignature,
+                            format!("invalid bundle signature: {e}"),
+                        )
+                    })
                     .and_then(|verified| {
                         // Membership, expiry, lane limits and capacity may
                         // have changed while verification ran.
@@ -302,7 +320,12 @@ impl axion_rpc::Chain for Chain {
                         )
                         .map_err(sedna_refusal)?;
                         accepted.push(verified);
+                        METRICS.record_sedna_rpc(crate::metrics::SednaRpcOutcome::Accepted);
                         Ok(bundle.tx_id)
+                    })
+                    .map_err(|(outcome, msg)| {
+                        METRICS.record_sedna_rpc(outcome);
+                        msg
                     });
             }
             Arc::clone(&chain.sedna_ingress)
@@ -383,8 +406,21 @@ fn load_bud_block(
 }
 
 #[cfg(feature = "sedna")]
-fn sedna_refusal(e: axion_validator::mempool::Refused) -> String {
-    format!("mempool refused bundle: {e:?}")
+fn sedna_refusal(
+    e: axion_validator::mempool::Refused,
+) -> (crate::metrics::SednaRpcOutcome, String) {
+    use crate::metrics::SednaRpcOutcome;
+    use axion_validator::mempool::Refused;
+    let outcome = match e {
+        Refused::Full => SednaRpcOutcome::MempoolFull,
+        Refused::Expired => SednaRpcOutcome::Expired,
+        Refused::Stale => SednaRpcOutcome::Stale,
+        Refused::TooLarge => SednaRpcOutcome::TooLarge,
+        Refused::NotMember => SednaRpcOutcome::NotMember,
+        Refused::Known => SednaRpcOutcome::Known,
+        _ => SednaRpcOutcome::BadAccounting,
+    };
+    (outcome, format!("mempool refused bundle: {e:?}"))
 }
 
 /// One bounded verifier pool across all RPC requests. Keep admission work
@@ -426,24 +462,45 @@ fn verify_sedna(
 
 impl Chain {
     #[cfg(feature = "sedna")]
-    fn sedna_lane(&self) -> Result<axion_validator::node::SednaLane<'_>, String> {
+    fn sedna_lane(
+        &self,
+    ) -> Result<axion_validator::node::SednaLane<'_>, (crate::metrics::SednaRpcOutcome, String)>
+    {
         if !self.network.sedna_active(self.next) {
-            return Err("Sedna is inactive on this road".into());
+            return Err((
+                crate::metrics::SednaRpcOutcome::Inactive,
+                "Sedna is inactive on this road".into(),
+            ));
         }
-        let validator = self.validator.as_ref().ok_or("not a committee member")?;
+        let validator = self.validator.as_ref().ok_or_else(|| {
+            (
+                crate::metrics::SednaRpcOutcome::NotMember,
+                "not a committee member".into(),
+            )
+        })?;
         validator.sedna_lane().map_err(sedna_refusal)
     }
 
     #[cfg(feature = "sedna")]
-    fn sedna_candidate(&self, bundle: &axion_sedna::Bundle, lane: [u8; 32]) -> Result<(), String> {
+    fn sedna_candidate(
+        &self,
+        bundle: &axion_sedna::Bundle,
+        lane: [u8; 32],
+    ) -> Result<(), (crate::metrics::SednaRpcOutcome, String)> {
         // The signed envelope reserves the total gas of its members. Each
         // lane still enforces the proportional share in both mempool passes.
         if bundle.header.pre.gas_limit > self.network.gas_limit {
-            return Err("Sedna gas reservation exceeds road limit".into());
+            return Err((
+                crate::metrics::SednaRpcOutcome::TooLarge,
+                "Sedna gas reservation exceeds road limit".into(),
+            ));
         }
-        bundle
-            .check_accounting(Some(lane), self.next)
-            .map_err(|e| format!("bundle rejected: {e}"))
+        bundle.check_accounting(Some(lane), self.next).map_err(|e| {
+            (
+                crate::metrics::SednaRpcOutcome::BadAccounting,
+                format!("bundle rejected: {e}"),
+            )
+        })
     }
 
     /// A road up to the head still waiting to be recorded.

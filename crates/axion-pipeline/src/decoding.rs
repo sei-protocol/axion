@@ -871,6 +871,8 @@ fn finish_sedna_road(
         let outcome = axion_sedna::RoadOutcome {
             dropped_invalid: invalid,
             expired: acc.prune_expired(height),
+            retained_ids: acc.retained_ids(),
+            retained_symbol_bytes: acc.retained_symbol_bytes(),
             ..Default::default()
         };
         return Ok((plain, outcome));
@@ -982,9 +984,9 @@ impl PreparedSedna {
     pub fn fold(mut self, accumulator: axion_sedna::Accumulator) -> FoldedSedna {
         let state = if self.has_bundles() {
             let (bundles, invalid) = self.shards.take().expect("nonempty shard list");
-            Waiting::Folded(accumulator.fold_road(bundles), invalid)
+            Waiting::Folded(Box::new(accumulator.fold_road(bundles)), invalid)
         } else {
-            Waiting::Unchanged(accumulator)
+            Waiting::Unchanged(Box::new(accumulator))
         };
         FoldedSedna {
             prepared: self,
@@ -1021,9 +1023,13 @@ impl PreparedSedna {
         let Some((bundles, invalid)) = shards else {
             return Ok((plain, lanes));
         };
+        let started = Instant::now();
         let (plain, outcome) =
             finish_sedna_road(network, plain, &mut lanes, bundles, invalid, acc, ledger)?;
         let decoded = attach_sedna(network, plain, &mut lanes, acc, outcome, known, live);
+        if live {
+            METRICS.observe_sedna_decode(started.elapsed());
+        }
         Ok((decoded, lanes))
     }
 }
@@ -1038,8 +1044,8 @@ pub struct FoldedSedna {
 
 #[cfg(feature = "sedna")]
 enum Waiting {
-    Folded(axion_sedna::FoldedRoad, usize),
-    Unchanged(axion_sedna::Accumulator),
+    Folded(Box<axion_sedna::FoldedRoad>, usize),
+    Unchanged(Box<axion_sedna::Accumulator>),
 }
 
 #[cfg(feature = "sedna")]
@@ -1088,17 +1094,21 @@ impl FoldedSedna {
                 let (decoded, lanes) = self
                     .prepared
                     .finish_inner(network, &mut acc, ledger, known, live)?;
-                Ok((decoded, lanes, acc))
+                Ok((decoded, lanes, *acc))
             }
             Waiting::Folded(rows, invalid) => {
                 let PreparedSedna {
                     plain, mut lanes, ..
                 } = self.prepared;
+                let started = Instant::now();
                 let budget = sedna_budget(network, &plain, ledger)?;
                 let (mut acc, mut outcome) = rows.solve(budget);
                 record_suffix(&mut lanes, &mut outcome, invalid);
                 let decoded =
                     attach_sedna(network, plain, &mut lanes, &mut acc, outcome, known, live);
+                if live {
+                    METRICS.observe_sedna_decode(started.elapsed());
+                }
                 Ok((decoded, lanes, acc))
             }
         }

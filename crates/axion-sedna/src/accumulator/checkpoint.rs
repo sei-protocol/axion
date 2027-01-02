@@ -557,6 +557,7 @@ mod tests {
         let limits = Capacity {
             max_ids: 2,
             free_symbol_bytes: 2 * ROW_BYTES,
+            used_symbol_bytes: 0,
         };
         let mut live = Accumulator::with_decode_budget(1);
         live.capacity = limits;
@@ -682,6 +683,7 @@ mod tests {
                 Capacity {
                     max_ids,
                     free_symbol_bytes,
+                    used_symbol_bytes: 0,
                 },
                 |k| Ok(rows.get(k).cloned()),
             )
@@ -698,6 +700,7 @@ mod tests {
         live.capacity = Capacity {
             max_ids: 4,
             free_symbol_bytes: 0,
+            used_symbol_bytes: live.capacity.used_symbol_bytes,
         };
         resumed.decode_ops_budget = 1;
         let next: &[(LaneKey, &[u8])] = &[([0; 32], &d[0]), ([0; 32], &c[0])];

@@ -12,12 +12,63 @@ use crate::block::{
 };
 
 const INDEX: &[u8] = b"gaps";
-const MAX_WAITING: usize = 1024;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_WAITING: usize = 1024;
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PER_SENDER: usize = 64;
 const MAX_AHEAD: u64 = 64;
 const ENTRY_SIZE: usize = 20 + 8 + 8 + 8 + 4 + 32;
 type Sender = [u8; 20];
+
+/// Why a fresh Sedna nonce-gap transaction was not retained for retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryDropReason {
+    QueueFull,
+    BytesFull,
+    Expired,
+    GasLimit,
+    Duplicate,
+    SenderLimit,
+    NonceAhead,
+}
+
+impl RetryDropReason {
+    pub const ALL: [Self; 7] = [
+        Self::QueueFull,
+        Self::BytesFull,
+        Self::Expired,
+        Self::GasLimit,
+        Self::Duplicate,
+        Self::SenderLimit,
+        Self::NonceAhead,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::BytesFull => "bytes_full",
+            Self::Expired => "expired",
+            Self::GasLimit => "gas_limit",
+            Self::Duplicate => "duplicate",
+            Self::SenderLimit => "sender_limit",
+            Self::NonceAhead => "nonce_ahead",
+        }
+    }
+}
+
+/// Per-road Sedna nonce-gap retry queue accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetryStats {
+    pub queue_txs: usize,
+    pub queue_bytes: usize,
+    pub enqueued: u64,
+    pub released: u64,
+    pub expired: u64,
+    pub dropped: [u64; RetryDropReason::ALL.len()],
+}
 
 struct Entry {
     sender: Sender,
@@ -60,6 +111,7 @@ pub(super) struct Waiting {
     // A new envelope can contain the same transaction on the expiry road.
     // Emit each storage key just once, including in the BUD.
     updates: BTreeMap<[u8; 32], Option<Vec<u8>>>,
+    pub(super) stats: RetryStats,
 }
 
 fn read(state: View<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, ExecuteError> {
@@ -206,7 +258,10 @@ impl Road {
                 } else {
                     self.waiting.updates.insert(entry.hash, None);
                     if matches!(action, Action::Release) {
+                        self.waiting.stats.released += 1;
                         due.push(entry);
+                    } else {
+                        self.waiting.stats.expired += 1;
                     }
                 }
             },
@@ -275,25 +330,38 @@ impl Road {
                 .get(self.first_tx..self.first_tx + self.members.len())
                 .ok_or_else(|| internal("missing signed Sedna members".into()))?;
             for (raw, &(gas, expiry)) in fresh.iter().zip(&self.members) {
-                if queue.entries.len() >= MAX_WAITING {
-                    break;
-                }
                 let Some(gap) = by_raw.get(raw.as_slice()) else {
                     continue;
                 };
-                if expiry <= block.height
-                    || gap.gas_limit < 21_000
-                    || gap.gas_limit > gas
-                    || raw.len() + bytes > MAX_BYTES
-                    || seen.contains(&gap.hash)
-                    || counts.get(&gap.sender).copied().unwrap_or(0) >= MAX_PER_SENDER
-                {
+                if queue.entries.len() >= MAX_WAITING {
+                    queue.stats.dropped[RetryDropReason::QueueFull.index()] += 1;
+                    continue;
+                }
+                if expiry <= block.height {
+                    queue.stats.dropped[RetryDropReason::Expired.index()] += 1;
+                    continue;
+                }
+                if gap.gas_limit < 21_000 || gap.gas_limit > gas {
+                    queue.stats.dropped[RetryDropReason::GasLimit.index()] += 1;
+                    continue;
+                }
+                if raw.len() + bytes > MAX_BYTES {
+                    queue.stats.dropped[RetryDropReason::BytesFull.index()] += 1;
+                    continue;
+                }
+                if seen.contains(&gap.hash) {
+                    queue.stats.dropped[RetryDropReason::Duplicate.index()] += 1;
+                    continue;
+                }
+                if counts.get(&gap.sender).copied().unwrap_or(0) >= MAX_PER_SENDER {
+                    queue.stats.dropped[RetryDropReason::SenderLimit.index()] += 1;
                     continue;
                 }
                 let parent = state
                     .nonce(&gap.sender)
                     .map_err(|e| internal(e.to_string()))?;
                 if gap.nonce <= parent || gap.nonce - parent > MAX_AHEAD {
+                    queue.stats.dropped[RetryDropReason::NonceAhead.index()] += 1;
                     continue;
                 }
                 let entry = Entry {
@@ -309,8 +377,11 @@ impl Road {
                 *counts.entry(entry.sender).or_insert(0) += 1;
                 bytes += raw.len();
                 queue.entries.push(entry);
+                queue.stats.enqueued += 1;
             }
         }
+        self.waiting.stats.queue_txs = self.waiting.entries.len();
+        self.waiting.stats.queue_bytes = self.waiting.entries.iter().map(|e| e.len as usize).sum();
         if !self.waiting.updates.is_empty() {
             for (hash, value) in std::mem::take(&mut self.waiting.updates) {
                 self.changes.push(Write {

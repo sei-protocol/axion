@@ -1001,8 +1001,10 @@ dependencies = [
  "axion-engine",
  "axion-lthash",
  "axion-state-layout",
+ "once_cell",
  "rayon",
  "revm",
+ "triomphe",
 ]
 
 [[package]]

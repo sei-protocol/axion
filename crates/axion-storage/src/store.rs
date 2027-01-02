@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use axion_engine::StateReadError;
-use axion_flat_state::{FlatState, Row, Rows, Visit, VisitError};
+use axion_flat_state::{FlatState, Layer, Row, Rows, SharedRow, Visit, VisitError};
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
 use axion_lthash::LtHash;
@@ -33,7 +33,7 @@ use redb::{
 use crate::history::{self, Road};
 use crate::metrics::METRICS;
 use crate::storage::{
-    crash, valid_row_length, History, Result, Retention, Saved, Split, State, OLD_TIP,
+    crash, valid_row_length, History, Result, Retention, SaveValue, Saved, Split, State, OLD_TIP,
     OTHER_NETWORK,
 };
 use crate::Computed;
@@ -492,9 +492,31 @@ impl State for RedbState {
 
     fn write<'a>(
         &self,
-        (next, checked, tip): (u64, u64, &Tip),
+        at: (u64, u64, &Tip),
         unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
         changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.write_rows(at, unchecked, changes, lattice)
+    }
+
+    fn write_layer<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        layer: &'a Layer,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.write_rows(at, unchecked, layer.shared_changes(), lattice)
+    }
+}
+
+impl RedbState {
+    fn write_rows<'a, V: SaveValue + 'a>(
+        &self,
+        (next, checked, tip): (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        changes: impl Iterator<Item = (&'a [u8], Option<&'a V>)>,
         lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>> {
         let txn = begin_write(&self.0)?;
@@ -503,9 +525,10 @@ impl State for RedbState {
             let mut row = Vec::new();
             for (key, stored) in changes {
                 match stored {
-                    Some((database, value)) => {
+                    Some(stored) => {
+                        let (database, value) = stored.parts();
                         row.clear();
-                        row.push(database_byte(*database));
+                        row.push(database_byte(database));
                         row.extend_from_slice(value);
                         rows.insert(key, row.as_slice())?;
                     }
@@ -1396,13 +1419,14 @@ struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 /// shards.
 const CACHED_BYTES: usize = 256 << 20;
 const CACHE_SHARDS: usize = 256;
-/// Bytes a kept row costs beyond its key and value.
-const KEPT_ROW_OVERHEAD: usize = 64;
+/// Bytes a kept row costs beyond its key and value, including the shared
+/// pointer and its strong count.
+const KEPT_ROW_OVERHEAD: usize = 64 + 2 * size_of::<usize>();
 
 /// Rows of a snapshot, or their absence, by key.
 #[derive(Default)]
 struct Shard {
-    rows: HashMap<Box<[u8]>, Option<Row>>,
+    rows: HashMap<Box<[u8]>, Option<SharedRow>>,
     bytes: usize,
 }
 
@@ -1443,8 +1467,12 @@ impl Cached {
 
 impl Rows for Cached {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        Ok(self.get_shared(key)?.map(SharedRow::unwrap_or_clone))
+    }
+
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<SharedRow>, StateReadError> {
         if self.superseded.load(Relaxed) {
-            return self.rows.get(key);
+            return self.rows.get_shared(key);
         }
         let shard = &self.shards[self.hasher.hash_one(key) as usize % CACHE_SHARDS];
         if let Some(row) = shard
@@ -1455,9 +1483,8 @@ impl Rows for Cached {
         {
             return Ok(row.clone());
         }
-        let row = self.rows.get(key)?;
-        let bytes =
-            key.len() + row.as_ref().map_or(0, |(_, value)| value.len()) + KEPT_ROW_OVERHEAD;
+        let row = self.rows.get_shared(key)?;
+        let bytes = key.len() + row.as_ref().map_or(0, |row| row.value().len()) + KEPT_ROW_OVERHEAD;
         if bytes > self.per_shard {
             return Ok(row);
         }
@@ -1466,12 +1493,15 @@ impl Rows for Cached {
         if self.superseded.load(Relaxed) {
             return Ok(row);
         }
+        // Another reader may have filled the same slot while we read redb.
+        if let Some(kept_row) = kept.rows.get(key) {
+            return Ok(kept_row.clone());
+        }
         if kept.bytes + bytes > self.per_shard {
             *kept = Shard::default();
         }
-        if kept.rows.insert(key.into(), row.clone()).is_none() {
-            kept.bytes += bytes;
-        }
+        kept.rows.insert(key.into(), row.clone());
+        kept.bytes += bytes;
         Ok(row)
     }
 
@@ -1490,6 +1520,18 @@ impl Rows for Snapshot {
             .get(key)
             .map_err(StateReadError::new)?
             .map(|row| decode(key, row.value()).map_err(StateReadError::new))
+            .transpose()
+    }
+
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<SharedRow>, StateReadError> {
+        self.0
+            .get(key)
+            .map_err(StateReadError::new)?
+            .map(|row| {
+                let (database, value) =
+                    decode_ref(key, row.value()).map_err(StateReadError::new)?;
+                Ok(SharedRow::from_slice(database, value))
+            })
             .transpose()
     }
 
@@ -1521,6 +1563,11 @@ impl Rows for Snapshot {
 }
 
 fn decode(key: &[u8], row: &[u8]) -> std::result::Result<Row, Error> {
+    let (database, value) = decode_ref(key, row)?;
+    Ok((database, value.to_vec()))
+}
+
+fn decode_ref<'a>(key: &[u8], row: &'a [u8]) -> std::result::Result<(Database, &'a [u8]), Error> {
     let (&database, value) = row
         .split_first()
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "empty row"))?;
@@ -1531,7 +1578,7 @@ fn decode(key: &[u8], row: &[u8]) -> std::result::Result<Row, Error> {
     {
         return Err(Error::new(ErrorKind::InvalidData, "malformed stored row"));
     }
-    Ok((database, value.to_vec()))
+    Ok((database, value))
 }
 
 pub(crate) fn database_of(byte: u8) -> std::result::Result<Database, Error> {
@@ -1596,6 +1643,47 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn redb_layer_retains_stored_bytes_across_deletion() {
+        use axion_state_layout::{flat, storage_key};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(dir.path().join("state.redb")).unwrap();
+        let store = RedbState::new(db);
+        let mut state = FlatState::new();
+        let (addr, slot) = ([2; 20], [3; 32]);
+        let key = flat::storage_row_key(&addr, &slot);
+        let mut save = |height, value| {
+            let write = flat::Write {
+                key: storage_key(&addr, &slot).to_vec(),
+                value,
+            };
+            state.apply(height, &[write]).unwrap();
+            let layer = state.freeze();
+            let base = store
+                .write_layer(
+                    (height + 1, height, &Tip::default()),
+                    &mut std::iter::empty(),
+                    &layer,
+                    state.lattice(),
+                )
+                .unwrap();
+            state.unfreeze(&layer, base.clone());
+            base
+        };
+        let first = save(1, Some(vec![9; 32]));
+        let held = first.get_shared(&key).unwrap().unwrap();
+        let second = save(2, None);
+        assert!(second.get_shared(&key).unwrap().is_none());
+        let expected = flat::storage_value(1, &[9; 32]).unwrap();
+        assert_eq!(held.database(), Database::Storage);
+        assert_eq!(held.value(), expected.as_slice());
+        assert_eq!(
+            first.get(&key).unwrap(),
+            Some((Database::Storage, expected))
+        );
+    }
+
     /// A cached snapshot reads what its rows hold, also once its shards have
     /// started over or a later snapshot has superseded it. More keys than
     /// shards make some shard start over.
@@ -1642,13 +1730,40 @@ mod tests {
         assert!(kept(&cached) < keys.len());
 
         let before = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
+        let saved = before.get_shared(&keys[0]).unwrap().unwrap();
         reads(&before);
+        assert!(SharedRow::ptr_eq(
+            &saved,
+            &before.get_shared(&keys[0]).unwrap().unwrap()
+        ));
+        assert!(before.get_shared(&keys[1]).unwrap().is_none());
+        let mut owned = before.get(&keys[0]).unwrap().unwrap();
+        assert_eq!(&owned, saved.as_ref());
+        owned.1.clear();
+        assert_ne!(&owned, saved.as_ref());
         assert_eq!(kept(&before), keys.len());
         let latest = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
         assert_eq!(kept(&before), 0);
+        assert_eq!(rows.get(&keys[0]).unwrap().as_ref(), Some(saved.as_ref()));
+        assert_eq!(
+            before.get_shared(&keys[0]).unwrap().as_deref(),
+            Some(saved.as_ref())
+        );
         reads(&before);
         reads(&latest);
         assert_eq!((kept(&before), kept(&latest)), (0, keys.len()));
+
+        let uncached = Cached::new(Snapshot(read.open_table(ROWS).unwrap()), 0);
+        assert_eq!(
+            uncached.get_shared(&keys[0]).unwrap().as_deref(),
+            Some(saved.as_ref())
+        );
+        assert_eq!(
+            uncached.get(&keys[0]).unwrap().as_ref(),
+            Some(saved.as_ref())
+        );
+        assert_eq!(kept(&uncached), 0);
+        drop(uncached);
 
         drop((cached, before, latest, rows, read, state));
         fs::remove_dir_all(&dir).unwrap();

@@ -2,7 +2,7 @@
 //! They cover row prefetch and verify that bulk pools can work apart from execution.
 
 use super::*;
-use axion_executor::Row;
+use axion_executor::{Row, SharedRow};
 use axion_giga::block::decode;
 
 #[test]
@@ -253,7 +253,11 @@ fn roads_executed_ahead_extend_as_sequential_ones() {
 struct ReadKeys(Mutex<Vec<Vec<u8>>>);
 
 impl Rows for ReadKeys {
-    fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+    fn get(&self, _: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        panic!("prefetch requested an owned copy");
+    }
+
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<SharedRow>, StateReadError> {
         self.0.lock().unwrap().push(key.to_vec());
         Ok(None)
     }
@@ -263,26 +267,28 @@ impl Rows for ReadKeys {
     }
 }
 
-#[test]
-fn reads_ahead_the_rows_of_senders_and_recipients() {
-    let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+fn check_read_ahead(txs: Vec<Vec<u8>>, destinations: &[[u8; 20]]) {
+    let count = txs.len();
     let block = Block {
         height: 1,
         timestamp: 1_700_000_000,
         time_nanos: 1_700_000_000_000_000_000,
         prevrandao: [0; 32],
         hash: [9; 32],
-        txs: vec![transfer(&key, 0)],
+        txs,
     };
     let road = decode(&Network::giga_testnet_0(1), block);
+    assert_eq!(road.txs().len(), count);
     let rows = ReadKeys::default();
     read_ahead(&recoverer(false).unwrap(), &rows, &road);
 
     let mut read = rows.0.into_inner().unwrap();
     read.sort();
-    let sender = road.txs()[0].sender;
-    let mut want = [sender, [0; 20]]
+    let mut want = road
+        .txs()
         .iter()
+        .map(|tx| &tx.sender)
+        .chain(destinations)
         .flat_map(|a| {
             [
                 flat::account_row_key(a).to_vec(),
@@ -292,6 +298,57 @@ fn reads_ahead_the_rows_of_senders_and_recipients() {
         .collect::<Vec<_>>();
     want.sort();
     assert_eq!(read, want);
+}
+
+#[test]
+fn reads_ahead_the_rows_of_senders_and_recipients() {
+    let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    check_read_ahead(vec![transfer(&key, 0)], &[[0; 20]]);
+    check_read_ahead(Vec::new(), &[]);
+}
+
+#[test]
+fn prefetches_a_shared_contract_once_across_workers() {
+    let txs = (1..=500u64)
+        .map(|i| {
+            let key =
+                k256::ecdsa::SigningKey::from_slice(&U256::from(i).to_be_bytes::<32>()).unwrap();
+            transfer(&key, 0)
+        })
+        .collect();
+    check_read_ahead(txs, &[[0; 20]]);
+}
+
+#[test]
+fn prefetches_intervening_destinations_and_skips_self_calls() {
+    use alloy_primitives::TxKind;
+    let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let first = transfer(&key, 0);
+    let sender = axion_evm_tx::decode(&first).unwrap().sender;
+    let call = |nonce, to| {
+        sign_eip1559(
+            &key,
+            alloy_consensus::TxEip1559 {
+                chain_id: Network::giga_testnet_0(1).evm.chain_id,
+                nonce,
+                gas_limit: 100_000,
+                max_fee_per_gas: u128::from(axion_rpc::GAS_PRICE),
+                to,
+                ..Default::default()
+            },
+        )
+    };
+    let other = [3; 20];
+    check_read_ahead(
+        vec![
+            first,
+            call(1, TxKind::Call(other.into())),
+            call(2, TxKind::Create),
+            call(3, TxKind::Call(sender.into())),
+            transfer(&key, 4),
+        ],
+        &[[0; 20], other],
+    );
 }
 
 /// Planning a road while the next road's senders are recovered beside it,

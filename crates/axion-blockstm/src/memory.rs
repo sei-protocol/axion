@@ -64,9 +64,12 @@ pub(crate) enum Entry {
 /// The part of an account a transaction can observe through `basic`.
 pub(crate) type Seen = Option<(U256, u64, B256)>;
 
+pub(crate) fn account_fields(info: &AccountInfo) -> (U256, u64, B256) {
+    (info.balance, info.nonce, info.code_hash)
+}
+
 pub(crate) fn seen(info: &Option<AccountInfo>) -> Seen {
-    info.as_ref()
-        .map(|info| (info.balance, info.nonce, info.code_hash))
+    info.as_ref().map(account_fields)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,9 +97,30 @@ pub(crate) enum Read {
 struct Versions(Vec<(usize, Entry)>);
 
 impl Versions {
+    // Account entries are large and most keys have exactly one writer.
+    fn compact() -> Self {
+        Self(Vec::with_capacity(1))
+    }
+
+    fn publish(&mut self, tx: usize, entry: Entry) {
+        if self.0.last().is_none_or(|(writer, _)| *writer < tx) {
+            self.0.push((tx, entry));
+        } else {
+            // Replacement, estimate or out-of-order writer.
+            self.insert(tx, entry);
+        }
+    }
+
     /// The entries of writers below `tx`.
     fn below(&self, tx: usize) -> &[(usize, Entry)] {
-        &self.0[..self.0.partition_point(|(writer, _)| *writer < tx)]
+        // In-order execution sees the newest writer. Validation often
+        // finds the validating transaction's own write at the end.
+        match self.0.last() {
+            None => &[],
+            Some((last, _)) if *last < tx => &self.0,
+            Some((last, _)) if *last == tx => &self.0[..self.0.len() - 1],
+            _ => &self.0[..self.0.partition_point(|(writer, _)| *writer < tx)],
+        }
     }
 
     fn insert(&mut self, tx: usize, entry: Entry) {
@@ -147,7 +171,9 @@ fn with_credit(
 pub(crate) struct Memory<'a> {
     pre: &'a dyn PreState,
     shards: Vec<RwLock<HashMap<Location, Versions, Fx>>>,
-    written: Vec<Mutex<HashSet<Location, Fx>>>,
+    // Most calls publish once. Keep the keys for withdrawal, but build
+    // membership sets only when a later incarnation replaces a write.
+    written: Vec<Mutex<Vec<Location>>>,
     /// Whether any transaction wiped storage; until then slot reads skip it.
     resets: AtomicBool,
     /// Lowest transaction index that wrote to the SIP-5 registry (`usize::MAX`
@@ -169,15 +195,26 @@ enum Fee {
 
 impl<'a> Memory<'a> {
     pub(crate) fn new(pre: &'a dyn PreState, len: usize, coinbase: Address) -> Self {
+        let mut memory = Self::parent(pre, coinbase);
+        memory.shards = (0..SHARDS).map(|_| RwLock::default()).collect();
+        memory.written = (0..len).map(|_| Mutex::default()).collect();
+        memory.fees = (0..len).map(|_| Mutex::new(Fee::None)).collect();
+        memory
+    }
+
+    /// Private workers keep writes, including fees, in their own queues.
+    /// A retained prefix is already part of `pre`. Never use this view
+    /// for publication, which requires the tables allocated by `new`.
+    pub(super) fn parent(pre: &'a dyn PreState, coinbase: Address) -> Self {
         Self {
             pre,
-            shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
-            written: (0..len).map(|_| Mutex::default()).collect(),
+            shards: Vec::new(),
+            written: Vec::new(),
             resets: AtomicBool::new(false),
             first_registry_writer: AtomicUsize::new(usize::MAX),
             code: RwLock::default(),
             coinbase,
-            fees: (0..len).map(|_| Mutex::new(Fee::None)).collect(),
+            fees: Vec::new(),
         }
     }
 
@@ -194,12 +231,12 @@ impl<'a> Memory<'a> {
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(location)
-                .or_default()
-                .insert(tx, Entry::Estimate);
+                .or_insert_with(Versions::compact)
+                .publish(tx, Entry::Estimate);
             self.written[tx]
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(location);
+                .push(location);
         }
     }
 
@@ -221,6 +258,9 @@ impl<'a> Memory<'a> {
         tx: usize,
         read: impl FnOnce(&Entry) -> T,
     ) -> Result<Option<(usize, T)>, MemoryError> {
+        if self.shards.is_empty() {
+            return Ok(None);
+        }
         let shard = self
             .shard(&location)
             .read()
@@ -233,6 +273,15 @@ impl<'a> Memory<'a> {
             Some((writer, entry)) => Ok(Some((*writer, read(entry)))),
             None => Ok(None),
         }
+    }
+
+    /// A worker may reuse an immutable contract only when the current
+    /// transaction still reads the parent. Estimates must block as usual.
+    pub(crate) fn reads_parent(&self, address: Address, tx: usize) -> Result<bool, MemoryError> {
+        Ok(address != self.coinbase
+            && self
+                .latest(Location::Account(address), tx, |_| ())?
+                .is_none())
     }
 
     /// The account `tx` sees, and whether it came directly from immutable
@@ -459,6 +508,28 @@ impl<'a> Memory<'a> {
         Ok(None)
     }
 
+    /// Sample before starting STM workers or after they join. Keep the work
+    /// bounded even if one call produced a very large write set.
+    pub(crate) fn sample_slots(&self, tx: usize, limit: usize) -> Option<Vec<Location>> {
+        let written = self
+            .written
+            .get(tx)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if written.len() > limit {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for &key in written.iter() {
+            match key {
+                Location::Reset(_) => return None,
+                Location::Slot(..) => slots.push(key),
+                _ => {}
+            }
+        }
+        Some(slots)
+    }
+
     /// Replaces the writes of `tx`. Returns whether it wrote a location its
     /// previous incarnation did not.
     pub(crate) fn record(&self, tx: usize, mut writes: Vec<(Location, Entry)>) -> bool {
@@ -480,7 +551,7 @@ impl<'a> Memory<'a> {
         let next = writes
             .iter()
             .map(|(location, _)| *location)
-            .collect::<HashSet<_, Fx>>();
+            .collect::<Vec<_>>();
         if next
             .iter()
             .any(|location| matches!(location, Location::Reset(_)))
@@ -492,23 +563,38 @@ impl<'a> Memory<'a> {
         }) {
             self.first_registry_writer.fetch_min(tx, Ordering::SeqCst);
         }
-        for stale in written.difference(&next) {
+        let withdraw = |stale: &Location| {
             let mut shard = self.shard(stale).write().unwrap_or_else(|e| e.into_inner());
             if let Some(versions) = shard.get_mut(stale) {
                 versions.remove(tx);
             }
-        }
+        };
+        let wrote_new = if written.is_empty() {
+            !next.is_empty()
+        } else if written.len().min(next.len()) <= 4 {
+            // A sender estimate often leaves just one key. Bound the
+            // smaller side so the comparisons stay linear in total writes.
+            written
+                .iter()
+                .filter(|key| !next.contains(key))
+                .for_each(withdraw);
+            next.iter().any(|key| !written.contains(key))
+        } else {
+            let old = written.iter().copied().collect::<HashSet<_, Fx>>();
+            let new = next.iter().copied().collect::<HashSet<_, Fx>>();
+            old.difference(&new).for_each(withdraw);
+            !new.is_subset(&old)
+        };
         for (location, entry) in writes {
             self.shard(&location)
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(location)
-                .or_default()
-                .insert(tx, entry);
+                .or_insert_with(Versions::compact)
+                .publish(tx, entry);
         }
-        let wrote_new = new_fee || !next.is_subset(&written);
         *written = next;
-        wrote_new
+        new_fee || wrote_new
     }
 
     /// Marks every write of `tx` as an estimate, before it re-executes.
@@ -575,13 +661,19 @@ impl<'a> Memory<'a> {
         .ok_or(EngineError::Invariant("estimate left after scheduling"))?;
         let mut resets = HashMap::<Address, usize, Fx>::default();
         let mut infos = HashMap::<Address, Option<AccountInfo>, Fx>::default();
-        let mut slots = Vec::new();
+        let mut slots = Vec::with_capacity(latest.iter().map(|shard| shard.slots.len()).sum());
+        infos.reserve(latest.iter().map(|shard| shard.infos.len()).sum());
         for latest in latest {
             resets.extend(latest.resets);
             infos.extend(latest.infos);
             slots.extend(latest.slots);
         }
-        slots.par_sort_unstable_by_key(|&(address, slot, _, _)| (address, slot));
+        // Avoid scheduling another parallel sort for ordinary batches.
+        if slots.len() <= INLINE_LOCATIONS {
+            slots.sort_unstable_by_key(|&(address, slot, _, _)| (address, slot));
+        } else {
+            slots.par_sort_unstable_by_key(|&(address, slot, _, _)| (address, slot));
+        }
         let mut changes = BTreeMap::<Address, AccountChange>::new();
         for address in resets.keys() {
             changes.entry(*address).or_default().storage_reset = true;
@@ -635,6 +727,9 @@ impl<'a> Memory<'a> {
 
 impl Drop for Memory<'_> {
     fn drop(&mut self) {
+        if self.shards.is_empty() {
+            return;
+        }
         std::mem::take(&mut self.shards)
             .into_par_iter()
             .for_each(drop);
@@ -669,6 +764,142 @@ mod tests {
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.slot_value)
         }
+    }
+
+    #[test]
+    fn parent_view_matches_unpublished_memory_without_version_tables() {
+        let pre = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::from(7),
+        };
+        let miner = Address::repeat_byte(1);
+        let sender = Address::repeat_byte(2);
+        let parent = Memory::parent(&pre, miner);
+        let full = Memory::new(&pre, 500, miner);
+        assert!(parent.shards.is_empty() && parent.written.is_empty() && parent.fees.is_empty());
+        for tx in [0, 1, 499] {
+            for address in [miner, sender] {
+                assert_eq!(
+                    parent.reads_parent(address, tx).unwrap(),
+                    full.reads_parent(address, tx).unwrap()
+                );
+                assert_eq!(
+                    parent.account(address, tx).unwrap(),
+                    full.account(address, tx).unwrap()
+                );
+                assert_eq!(
+                    parent.storage(address, U256::ONE, tx).unwrap(),
+                    full.storage(address, U256::ONE, tx).unwrap()
+                );
+            }
+        }
+        // The ordinary publisher still sees earlier fees and writes.
+        full.record(
+            0,
+            vec![
+                (Location::Account(miner), Entry::Credit(U256::ONE)),
+                (Location::Slot(sender, U256::ONE), Entry::Slot(U256::ZERO)),
+            ],
+        );
+        assert_eq!(
+            full.account(miner, 1).unwrap().0.unwrap().balance,
+            U256::ONE
+        );
+        assert_eq!(
+            full.storage(sender, U256::ONE, 1).unwrap(),
+            (U256::ZERO, false)
+        );
+    }
+
+    #[test]
+    fn replacements_withdraw_stale_slots_and_report_only_new_locations() {
+        let pre = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::from(7),
+        };
+        let addr = Address::repeat_byte(0x20);
+        for n in [1u64, 4, 5, 64] {
+            let mut memory = Memory::new(&pre, 2, Address::ZERO);
+            let slots = |start, end| {
+                (start..end)
+                    .map(|k| (Location::Slot(addr, U256::from(k)), Entry::Slot(U256::ONE)))
+                    .collect()
+            };
+            assert!(memory.record(0, slots(0, n)));
+            memory.estimate(0);
+            assert!(!memory.record(0, slots(0, n)));
+            assert!(memory.record(0, slots(1, n + 1)));
+            assert_eq!(
+                memory.storage(addr, U256::ZERO, 1).unwrap(),
+                (U256::from(7), true)
+            );
+            assert_eq!(
+                memory.storage(addr, U256::from(n), 1).unwrap(),
+                (U256::ONE, false)
+            );
+            assert!(!memory.record(0, slots(1, n)));
+            assert!(!memory.record(0, Vec::new()));
+            assert!(memory.changes().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn changes_distinguish_deletion_from_storage_only_and_drop_pre_reset_slots() {
+        let pre = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::from(7),
+        };
+        let mut memory = Memory::new(&pre, 2, Address::ZERO);
+        let deleted = Address::repeat_byte(1);
+        let kept = Address::repeat_byte(2);
+        let slot = |a, key| (Location::Slot(a, key), Entry::Slot(U256::ONE));
+        memory.record(0, vec![slot(deleted, U256::ZERO), slot(kept, U256::ZERO)]);
+        memory.record(
+            1,
+            vec![
+                (Location::Reset(deleted), Entry::Reset),
+                (Location::Account(deleted), Entry::Account(None)),
+            ],
+        );
+        let changes = memory.changes().unwrap();
+        assert_eq!(pre.reads.load(Ordering::SeqCst), 1);
+        assert!(changes[&deleted].storage_reset);
+        assert!(changes[&deleted].storage.is_empty());
+        assert!(changes[&deleted].info.is_none());
+        assert!(changes[&kept].info.is_some());
+        assert_eq!(changes[&kept].storage[&U256::ZERO], U256::ONE);
+    }
+
+    #[test]
+    fn compact_versions_handle_reverse_order_estimates_and_withdrawals() {
+        let parent = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::from(7),
+        };
+        let memory = Memory::new(&parent, 5, Address::ZERO);
+        let addr = Address::repeat_byte(0x24);
+        let slot = U256::from(3);
+        let write = |tx, value: u64| {
+            memory.record(
+                tx,
+                vec![(Location::Slot(addr, slot), Entry::Slot(U256::from(value)))],
+            );
+        };
+        let read = |tx| memory.storage(addr, slot, tx);
+        write(3, 30);
+        write(1, 10);
+        write(2, 20);
+        assert_eq!(read(1).unwrap(), (U256::from(7), true));
+        assert_eq!(read(2).unwrap(), (U256::from(10), false));
+        assert_eq!(read(3).unwrap(), (U256::from(20), false));
+        memory.estimate(2);
+        assert!(matches!(read(3), Err(MemoryError::Blocked(2))));
+        assert_eq!(read(4).unwrap(), (U256::from(30), false));
+        write(2, 21);
+        memory.record(3, vec![]);
+        assert_eq!(read(4).unwrap(), (U256::from(21), false));
+        memory.record(2, vec![]);
+        assert_eq!(read(4).unwrap(), (U256::from(10), false));
     }
 
     #[test]

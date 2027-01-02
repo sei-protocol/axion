@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::{error::Error, fmt, io};
 
-use alloy_primitives::{address, hex, Address, Bytes, TxKind, B256, U256};
+use alloy_primitives::{address, hex, Address, TxKind, B256, U256};
 use axion_evm_tx::DecodedTx;
 use revm::{
     bytecode::opcode::SLOTNUM,
@@ -504,6 +504,8 @@ pub fn effective_gas_price(tx: &DecodedTx, base_fee: U256) -> U256 {
 }
 
 fn unsigned_env(tx: &DecodedTx) -> TxEnv {
+    use alloy_consensus::Transaction;
+
     let mut env = TxEnv {
         tx_type: tx.evm_type(),
         caller: Address::from(tx.sender),
@@ -515,7 +517,8 @@ fn unsigned_env(tx: &DecodedTx) -> TxEnv {
             .map(TxKind::Call)
             .unwrap_or(TxKind::Create),
         value: tx.value(),
-        data: Bytes::copy_from_slice(tx.input()),
+        // Both the transaction and revm keep immutable calldata.
+        data: tx.tx.input().clone(),
         nonce: tx.nonce(),
         chain_id: tx.chain_id(),
         access_list: tx.access_list().cloned().unwrap_or_default(),
@@ -743,7 +746,9 @@ pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> 
         inspector: (),
         instruction: instructions(env.spec),
         precompiles: Provider::new(env.spec, natives, env),
-        frame_stack: revm::context::FrameStack::new_prealloc(8),
+        // Keep the capacity for nested calls, but allocate interpreter stacks
+        // only for depths we visit. revm retains them across transactions.
+        frame_stack: revm::context::FrameStack::new(),
     }
 }
 
@@ -782,9 +787,74 @@ impl Engine for Sequential {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        // An empty prefix can only decline for wide fees.
+        match self.try_prefix(env, txs, state, natives, 0, |_, _| true)? {
+            Some(output) => Ok(output),
+            None => Evm2Sequential.execute(env, txs, state, natives),
+        }
+    }
+}
+
+/// How to proceed after inspecting a transaction's write set.
+pub enum PrefixAction {
+    Continue,
+    StopAfter,
+    Discard,
+}
+
+/// The outcome of inspecting the start of a sequential run. A stopped
+/// prefix is private to the caller and never a complete block result.
+pub enum PrefixRun {
+    Complete(EngineOutput),
+    Stopped(EngineOutput),
+    Unavailable,
+}
+
+impl Sequential {
+    /// Start a sequential run and inspect the first `prefix` transactions.
+    /// Declining any of their write sets or rejecting a transaction in the
+    /// prefix drops the private cache and returns no output. On acceptance
+    /// the same VM finishes the block, including its gas and batch checks.
+    /// A prefix longer than the block or a wide-fee block also returns
+    /// `None`, since the required revm write sets are unavailable.
+    pub fn try_prefix(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        prefix: usize,
+        mut accept: impl FnMut(usize, &EvmState) -> bool,
+    ) -> Result<Option<EngineOutput>, EngineError> {
+        let run = self.run_until(env, txs, state, natives, prefix, |index, writes| {
+            if accept(index, writes) {
+                PrefixAction::Continue
+            } else {
+                PrefixAction::Discard
+            }
+        })?;
+        Ok(match run {
+            PrefixRun::Complete(output) => Some(output),
+            _ => None,
+        })
+    }
+
+    /// Like [Self::try_prefix], but [PrefixAction::StopAfter] returns the
+    /// completed output through this call. No rejected member can occur
+    /// in a stopped prefix. A caller resuming execution must still account
+    /// for gas already used and all state changes, including miner credits.
+    pub fn run_until(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+        prefix: usize,
+        mut inspect: impl FnMut(usize, &EvmState) -> PrefixAction,
+    ) -> Result<PrefixRun, EngineError> {
         // Revm stores the base fee as u64 and multiplies gas_limit * gas_price in u128.
-        if needs_wide_engine(env, txs) {
-            return Evm2Sequential.execute(env, txs, state, natives);
+        if prefix > txs.len() || needs_wide_engine(env, txs) {
+            return Ok(PrefixRun::Unavailable);
         }
         let pq_active =
             axion_evm_tx::pq_active(|slot| state.storage(axion_evm_tx::PQ_REGISTRY, slot))
@@ -793,13 +863,19 @@ impl Engine for Sequential {
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
         let mut interrupted = InterruptedBatches::default();
-        for tx in txs {
+        for (index, tx) in txs.iter().enumerate() {
             if let Some(reason) = interrupted.refusal(tx) {
+                if index < prefix {
+                    return Ok(PrefixRun::Unavailable);
+                }
                 outcomes.push(Outcome::Rejected(reason));
                 continue;
             }
             if tx.gas_limit() > remaining {
                 interrupted.reject(tx);
+                if index < prefix {
+                    return Ok(PrefixRun::Unavailable);
+                }
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
@@ -834,6 +910,9 @@ impl Engine for Sequential {
                 .map_err(EngineError::State)?;
                 if let Err(reason) = verdict {
                     interrupted.reject(tx);
+                    if index < prefix {
+                        return Ok(PrefixRun::Unavailable);
+                    }
                     outcomes.push(Outcome::Rejected(Refusal::Unauthorized(reason)));
                     continue;
                 }
@@ -847,6 +926,9 @@ impl Engine for Sequential {
                 Ok(result) => ExecResultAndState::new(result, state),
                 Err(EVMError::Transaction(error)) => {
                     interrupted.reject(tx);
+                    if index < prefix {
+                        return Ok(PrefixRun::Unavailable);
+                    }
                     outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;
                 }
@@ -874,6 +956,12 @@ impl Engine for Sequential {
                 }),
                 base_fee_reward,
             )?;
+            let stop = index < prefix
+                && match inspect(index, &outcome.state) {
+                    PrefixAction::Continue => false,
+                    PrefixAction::StopAfter => true,
+                    PrefixAction::Discard => return Ok(PrefixRun::Unavailable),
+                };
             remaining = remaining.saturating_sub(gas_used);
             evm.commit(outcome.state);
             // revm pays the coinbase the tip; Giga also credits it the base fee.
@@ -890,9 +978,13 @@ impl Engine for Sequential {
                 db.insert_account_info(env.coinbase, info);
             }
             outcomes.push(Outcome::Executed(outcome.result));
+            if stop {
+                let changes = cache_changes(&evm.ctx.journaled_state.db().cache);
+                return Ok(PrefixRun::Stopped(EngineOutput { outcomes, changes }));
+            }
         }
         let changes = cache_changes(&evm.ctx.journaled_state.db().cache);
-        Ok(EngineOutput { outcomes, changes })
+        Ok(PrefixRun::Complete(EngineOutput { outcomes, changes }))
     }
 }
 
@@ -955,6 +1047,7 @@ impl DatabaseRef for StateDb<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::Bytes;
 
     #[test]
     fn a_refusal_gives_its_reason_and_error() {
@@ -1003,6 +1096,102 @@ mod tests {
         );
     }
 
+    fn test_env() -> Env {
+        Env {
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 0,
+            time_nanos: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: U256::ZERO,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        }
+    }
+
+    #[test]
+    fn lazy_frames_match_preallocated_frames_across_transactions() {
+        let env = test_env();
+        let mut db = revm::database::InMemoryDB::default();
+        let address = |i| Address::with_last_byte(i);
+        // Ten frames exceed the initial capacity. Each caller forwards the
+        // child's first output word. The leaf reverts on nonempty calldata.
+        for i in 0x80..0x89 {
+            let mut code = hex!("60205f5f5f5f60005af15060205ff3");
+            code[7] = i + 1;
+            db.insert_account_info(
+                address(i),
+                AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
+            );
+        }
+        let leaf = Bytecode::new_legacy(hex!("36156008575f5ffd5b602a5f5260205ff3").into());
+        db.insert_account_info(address(0x89), AccountInfo::default().with_code(leaf));
+        let mut lazy = evm(&env, db.clone(), &NoNatives);
+        let mut eager = evm(&env, db, &NoNatives);
+        eager.frame_stack = revm::context::FrameStack::new_prealloc(8);
+        let deep = TxKind::Call(address(0x80));
+        for (kind, data, success) in [
+            (TxKind::Call(address(0x90)), Bytes::new(), true),
+            (deep, Bytes::new(), true),
+            (TxKind::Call(address(0x89)), Bytes::from_static(&[1]), false),
+            (TxKind::Create, hex!("602a5f5360015ff3").into(), true),
+            (deep, Bytes::new(), true),
+        ] {
+            let tx = TxEnv {
+                kind,
+                data,
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                ..TxEnv::default()
+            };
+            let got = lazy.transact(tx.clone()).unwrap();
+            assert_eq!(got, eager.transact(tx).unwrap());
+            assert_eq!(got.result.is_success(), success);
+            if kind == deep {
+                assert_eq!(
+                    got.result.output().unwrap().as_ref(),
+                    U256::from(42).to_be_bytes::<32>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ethereum_identity_has_priority_over_a_native_at_the_same_address() {
+        struct Shadow([Address; 1]);
+        impl Natives for Shadow {
+            fn addresses(&self) -> &[Address] {
+                &self.0
+            }
+            fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+                unreachable!()
+            }
+            fn run(&self, _: &NativeCall<'_>, _: &mut dyn NativeState) -> NativeOutcome {
+                unreachable!()
+            }
+        }
+
+        let env = test_env();
+        let identity = Address::with_last_byte(4);
+        let natives = Shadow([identity]);
+        let mut vm = evm(&env, revm::database::InMemoryDB::default(), &natives);
+        let input = Bytes::from_static(&[1, 2, 3]);
+        let tx = TxEnv {
+            kind: TxKind::Call(identity),
+            gas_limit: 100_000,
+            gas_price: 0,
+            data: input.clone(),
+            ..TxEnv::default()
+        };
+        let result = vm.transact(tx).unwrap().result;
+        assert!(result.is_success());
+        assert_eq!(result.output(), Some(&input));
+    }
+
     #[test]
     fn ecrecover_accepts_high_s() {
         struct Empty;
@@ -1017,20 +1206,7 @@ mod tests {
                 Ok(Bytecode::default())
             }
         }
-        let env = Env {
-            chain_id: 1,
-            spec: SpecId::AMSTERDAM,
-            number: 1,
-            timestamp: 0,
-            time_nanos: 0,
-            gas_limit: 30_000_000,
-            coinbase: Address::ZERO,
-            base_fee: U256::ZERO,
-            prevrandao: B256::ZERO,
-            parent_hash: B256::ZERO,
-            epoch: None,
-            closing_epoch: None,
-        };
+        let env = test_env();
         // Private key, signing nonce and message hash are all 1.
         let r = U256::from_be_bytes(hex!(
             "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
@@ -1080,20 +1256,7 @@ mod tests {
                 Ok(self.0.clone())
             }
         }
-        let env = Env {
-            chain_id: 1,
-            spec: SpecId::AMSTERDAM,
-            number: 1,
-            timestamp: 0,
-            time_nanos: 0,
-            gas_limit: 30_000_000,
-            coinbase: Address::ZERO,
-            base_fee: U256::ZERO,
-            prevrandao: B256::ZERO,
-            parent_hash: B256::ZERO,
-            epoch: None,
-            closing_epoch: None,
-        };
+        let env = test_env();
         // SLOTNUM; a cold EXTCODESIZE; an SSTORE that sets a cold slot.
         for (code, gas) in [
             ("4b00", None),

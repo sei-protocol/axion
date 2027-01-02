@@ -18,12 +18,14 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 
 use axion_engine::StateReadError;
-use axion_flat_state::{FlatState, Row, Rows};
+use axion_flat_state::{FlatState, Layer, Row, Rows, SharedRow};
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
 use axion_lthash::LtHash;
 
-use crate::storage::{self, crash, Result, Retention, Split, State, OLD_TIP, OTHER_NETWORK};
+use crate::storage::{
+    self, crash, Result, Retention, SaveValue, Split, State, OLD_TIP, OTHER_NETWORK,
+};
 use crate::store::{array, database_byte, database_of, hashes, RedbHistory};
 use crate::Computed;
 
@@ -96,7 +98,9 @@ pub struct ChangelogState {
     pending: AtomicU64,
 }
 
-type Map = BTreeMap<Vec<u8>, Row>;
+// Saves replace whole values under the shard lock. A reader retaining the
+// old row for sealing can release the lock before the next save.
+type Map = BTreeMap<Box<[u8]>, SharedRow>;
 
 /// Every row, by shard.
 struct Shards(Vec<RwLock<Map>>);
@@ -150,16 +154,30 @@ impl ChangelogState {
         })
     }
 
+    fn write_parts<'a, V: SaveValue>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        parts: &[Part<'_, V>],
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        let seq = self.pending.load(SeqCst);
+        self.each_shard(parts, |log, _, part| log.append(seq, part, true))?;
+        self.commit(encode_tip(at, lattice, unchecked))?;
+        self.apply(parts)?;
+        Ok(self.rows.clone())
+    }
+
     /// Applies `parts` to the rows in memory and rewrites the snapshot of
     /// each shard whose log has outgrown it.
-    fn apply(&self, parts: &[Vec<(&[u8], Option<&Row>)>]) -> Result<()> {
+    fn apply<V: SaveValue>(&self, parts: &[Part<'_, V>]) -> Result<()> {
         let committed = self.pending.load(SeqCst) - 1;
         self.each_shard(parts, |log, rows, part| {
             {
                 let mut rows = rows.write().unwrap_or_else(PoisonError::into_inner);
                 for (key, row) in part {
                     match row {
-                        Some(row) => rows.insert(key.to_vec(), (*row).clone()),
+                        Some(row) => rows.insert((*key).into(), row.retain()),
                         None => rows.remove(*key),
                     };
                 }
@@ -288,17 +306,26 @@ impl State for ChangelogState {
         changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
         lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>> {
-        let parts = partition(changes);
-        let seq = self.pending.load(SeqCst);
-        self.each_shard(&parts, |log, _, part| log.append(seq, part, true))?;
-        self.commit(encode_tip(at, lattice, unchecked))?;
-        self.apply(&parts)?;
-        Ok(self.rows.clone())
+        self.write_parts(at, unchecked, &partition(changes), lattice)
+    }
+
+    fn write_layer<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        layer: &'a Layer,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.write_parts(at, unchecked, &partition(layer.shared_changes()), lattice)
     }
 }
 
 impl Rows for Shards {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        Ok(self.get_shared(key)?.map(SharedRow::unwrap_or_clone))
+    }
+
+    fn get_shared(&self, key: &[u8]) -> std::result::Result<Option<SharedRow>, StateReadError> {
         let rows = self.0[shard(key)]
             .read()
             .unwrap_or_else(PoisonError::into_inner);
@@ -313,7 +340,7 @@ impl Rows for Shards {
             found.extend(
                 range
                     .take_while(|(key, _)| key.starts_with(prefix))
-                    .map(|(key, row)| (key.clone(), row.clone())),
+                    .map(|(key, row)| (key.to_vec(), row.to_row())),
             );
         }
         found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -347,7 +374,12 @@ impl Log {
     }
 
     /// Appends `rows` as frames of save `seq`.
-    fn append(&mut self, seq: u64, rows: &[(&[u8], Option<&Row>)], sync: bool) -> Result<()> {
+    fn append<V: SaveValue>(
+        &mut self,
+        seq: u64,
+        rows: &[(&[u8], Option<&V>)],
+        sync: bool,
+    ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -558,12 +590,13 @@ fn interrupted(bytes: &[u8], at: usize, seq: u64) -> bool {
 }
 
 /// Appends a row, or its deletion for `None`.
-fn put(out: &mut Vec<u8>, key: &[u8], row: Option<&Row>) -> Result<()> {
+fn put(out: &mut Vec<u8>, key: &[u8], row: Option<&impl SaveValue>) -> Result<()> {
     out.extend_from_slice(&u16::try_from(key.len())?.to_le_bytes());
     out.extend_from_slice(key);
     match row {
-        Some((database, value)) => {
-            out.push(database_byte(*database));
+        Some(row) => {
+            let (database, value) = row.parts();
+            out.push(database_byte(database));
             out.extend_from_slice(&u32::try_from(value.len())?.to_le_bytes());
             out.extend_from_slice(value);
         }
@@ -576,15 +609,15 @@ fn put(out: &mut Vec<u8>, key: &[u8], row: Option<&Row>) -> Result<()> {
 fn apply(rows: &mut Map, mut payload: &[u8]) -> Result<()> {
     while !payload.is_empty() {
         let len = u16::from_le_bytes(array(take(&mut payload, 2)?)?);
-        let key = take(&mut payload, len.into())?.to_vec();
+        let key = take(&mut payload, len.into())?;
         let tag = take(&mut payload, 1)?[0];
         if tag == DELETED {
-            rows.remove(&key);
+            rows.remove(key);
             continue;
         }
         let len = u32::from_le_bytes(array(take(&mut payload, 4)?)?);
-        let value = take(&mut payload, usize::try_from(len)?)?.to_vec();
-        rows.insert(key, (database_of(tag)?, value));
+        let value = take(&mut payload, usize::try_from(len)?)?;
+        rows.insert(key.into(), SharedRow::from_slice(database_of(tag)?, value));
     }
     Ok(())
 }
@@ -648,11 +681,13 @@ fn decode_tip(bytes: &[u8]) -> Result<Tipped> {
     Ok((next, checked, tip, lattice, computed))
 }
 
-type Parts<'a> = Vec<Vec<(&'a [u8], Option<&'a Row>)>>;
+type Part<'a, V> = Vec<(&'a [u8], Option<&'a V>)>;
 
 /// `changes` split by shard.
-fn partition<'a>(changes: impl Iterator<Item = (&'a [u8], Option<&'a Row>)>) -> Parts<'a> {
-    let mut parts: Parts = vec![Vec::new(); SHARDS];
+fn partition<'a, V: 'a>(
+    changes: impl Iterator<Item = (&'a [u8], Option<&'a V>)>,
+) -> Vec<Part<'a, V>> {
+    let mut parts = vec![Vec::new(); SHARDS];
     for (key, row) in changes {
         parts[shard(key)].push((key, row));
     }
@@ -767,6 +802,86 @@ mod tests {
     }
 
     #[test]
+    fn saving_a_layer_retains_values_without_pinning_the_layer() {
+        use crate::storage::Store;
+        use axion_state_layout::{flat, nonce_key, storage_key};
+
+        let dir = dir("shared-save");
+        let key = |n| flat::storage_row_key(&[n; 20], &[4; 32]);
+        let write = |n, byte| flat::Write {
+            key: storage_key(&[n; 20], &[4; 32]).to_vec(),
+            value: (byte != 0).then(|| vec![byte; 32]),
+        };
+        let nonce = |n, value: u64| flat::Write {
+            key: nonce_key(&[n; 20]).to_vec(),
+            value: (value != 0).then(|| value.to_be_bytes().to_vec()),
+        };
+        let mut state = FlatState::new();
+        let store = open(&dir, Retention::ALL).unwrap();
+        let reference = ChangelogState::open(&dir.join("reference")).unwrap();
+        let save = |state: &mut FlatState, height: u64| {
+            let layer = state.freeze();
+            let weak = Arc::downgrade(&layer);
+            let held = layer.get_shared(&key(1)).unwrap().unwrap();
+            let tip = tip(height as u8);
+            let at = (height + 1, height, &tip);
+            reference
+                .write(
+                    at,
+                    &mut iter::empty(),
+                    &mut layer.changes(),
+                    state.lattice(),
+                )
+                .unwrap();
+            let base = store
+                .save_layer(at, &mut iter::empty(), &layer, state.lattice())
+                .unwrap();
+            assert!(SharedRow::ptr_eq(
+                &held,
+                &base.get_shared(&key(1)).unwrap().unwrap()
+            ));
+            state.unfreeze(&layer, base);
+            drop(layer);
+            assert!(weak.upgrade().is_none());
+            held
+        };
+        state
+            .apply(1, &[write(1, 5), write(2, 6), nonce(1, 8), nonce(2, 9)])
+            .unwrap();
+        let old = save(&mut state, 1);
+        state
+            .apply(2, &[write(1, 7), write(2, 0), nonce(1, 10), nonce(2, 0)])
+            .unwrap();
+        let new = save(&mut state, 2);
+        assert_eq!(&old.1[9..], &[5; 32]);
+        assert_eq!(&new.1[9..], &[7; 32]);
+        assert!(state.row(&key(2)).unwrap().is_none());
+        let checksum = state.checksum();
+        drop(state);
+        drop(store);
+        drop(reference);
+
+        // Both writers must produce exactly the same tip and shard frames.
+        let bytes = |path: &Path| logs(path).into_iter().map(|(_, data)| data.unwrap());
+        assert!(bytes(&dir.join(DIR)).eq(bytes(&dir.join("reference"))));
+
+        let store = open(&dir, Retention::ALL).unwrap();
+        let (next, _, _, _, loaded) = store.load().unwrap().unwrap();
+        assert_eq!(next, 3);
+        assert_eq!(loaded.checksum(), checksum);
+        assert_eq!(loaded.row(&key(1)).unwrap().unwrap().as_ref(), new.as_ref());
+        assert!(loaded.row(&key(2)).unwrap().is_none());
+        assert_eq!(loaded.nonce(&[1; 20]).unwrap(), 10);
+        assert!(loaded
+            .row(&flat::account_row_key(&[2; 20]))
+            .unwrap()
+            .is_none());
+        drop(loaded);
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn reopens_at_the_last_save() {
         let dir = dir("reopen");
         let keys = keys(40);
@@ -782,9 +897,22 @@ mod tests {
                     .map(|k| (k.clone(), Some(row(1))))
                     .collect::<Vec<_>>(),
             );
+            let removed = state.rows.get_shared(&keys[0]).unwrap().unwrap();
+            let replaced = state.rows.get_shared(&keys[20]).unwrap().unwrap();
+            assert!(SharedRow::ptr_eq(
+                &replaced,
+                &state.rows.get_shared(&keys[20]).unwrap().unwrap()
+            ));
             let mut changes: Vec<_> = keys[..10].iter().map(|k| (k.clone(), None)).collect();
             changes.push((keys[20].clone(), Some(row(2))));
             save(&state, 8, &changes);
+            assert_eq!(removed.as_ref(), &row(1));
+            assert_eq!(replaced.as_ref(), &row(1));
+            assert!(state.rows.get_shared(&keys[0]).unwrap().is_none());
+            assert_eq!(
+                state.rows.get_shared(&keys[20]).unwrap().as_deref(),
+                Some(&row(2))
+            );
         }
         let state = ChangelogState::open(&dir).unwrap();
         let (next, checked, tip, computed, _) = state.load().unwrap().unwrap();

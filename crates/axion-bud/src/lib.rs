@@ -318,12 +318,20 @@ fn read_len_prefixed(bytes: &[u8]) -> Result<(&[u8], &[u8]), BudError> {
 /// Splits a stored FlatKV value into its BUD payload (version byte and data)
 /// and the height that wrote it.
 pub fn bud_payload(stored: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let mut payload = Vec::new();
+    let height = append_bud_payload(stored, &mut payload)?;
+    Some((payload, height))
+}
+
+/// Appends a stored FlatKV value's version and data to a block buffer.
+/// Returns its height, leaving the buffer unchanged for a malformed header.
+pub fn append_bud_payload(stored: &[u8], payload: &mut Vec<u8>) -> Option<u64> {
     let (&version, rest) = stored.split_first()?;
     let (height, data) = rest.split_first_chunk::<8>()?;
-    let mut payload = Vec::with_capacity(1 + data.len());
+    payload.reserve(1 + data.len());
     payload.push(version);
     payload.extend_from_slice(data);
-    Some((payload, u64::from_be_bytes(*height)))
+    Some(u64::from_be_bytes(*height))
 }
 
 /// Computes `SHA-256("sei-bud" || u8(1) || u64be(count) || root)`.
@@ -836,6 +844,19 @@ mod tests {
 
     fn h(s: &str) -> Hash {
         hex::decode(s).unwrap().try_into().unwrap()
+    }
+
+    #[test]
+    fn appending_payloads_strips_only_the_height_and_checks_before_writing() {
+        let mut bytes = vec![0x11];
+        let stored = [[0x32].as_slice(), &129u64.to_be_bytes(), &[0xac, 0x17]].concat();
+        for len in 0..9 {
+            assert_eq!(append_bud_payload(&stored[..len], &mut bytes), None);
+            assert_eq!(bytes, [0x11]);
+        }
+        assert_eq!(append_bud_payload(&stored[..9], &mut bytes), Some(129));
+        assert_eq!(append_bud_payload(&stored, &mut bytes), Some(129));
+        assert_eq!(bytes, [0x11, 0x32, 0x32, 0xac, 0x17]);
     }
 
     #[test]

@@ -36,26 +36,40 @@ fn leaf_hash(leaf: &[u8]) -> Hash {
 }
 
 /// The Merkle root over leaf hashes `level`.
-fn root_of(mut level: Vec<Hash>) -> Hash {
+pub(super) fn root_of(mut level: Vec<Hash>) -> Hash {
     if level.is_empty() {
         return *EMPTY_ROOT;
     }
+    let hash_pair = |left: &Hash, right: &Hash| -> Hash {
+        Sha256::new()
+            .chain_update([1])
+            .chain_update(left)
+            .chain_update(right)
+            .finalize()
+            .into()
+    };
     while level.len() > 1 {
-        let parent = |pair: &[Hash]| match pair {
-            [l, r] => Sha256::new()
-                .chain_update([1])
-                .chain_update(l)
-                .chain_update(r)
-                .finalize()
-                .into(),
-            [one] => *one,
-            _ => unreachable!(),
-        };
-        level = if level.len().div_ceil(2) < PARALLEL_LEAVES {
-            level.chunks(2).map(parent).collect()
+        let n = level.len() / 2;
+        if n < PARALLEL_LEAVES {
+            // Write each parent over already consumed children. Carry the
+            // unpaired final node to the next level without hashing it.
+            for i in 0..n {
+                level[i] = hash_pair(&level[2 * i], &level[2 * i + 1]);
+            }
+            if level.len() % 2 == 1 {
+                level[n] = level[2 * n];
+            }
+            level.truncate(level.len().div_ceil(2));
         } else {
-            level.par_chunks(2).map(parent).collect()
-        };
+            let (pairs, odd) = level.as_chunks::<2>();
+            let mut next = Vec::with_capacity(n + odd.len());
+            pairs
+                .par_iter()
+                .map(|[a, b]| hash_pair(a, b))
+                .collect_into_vec(&mut next);
+            next.extend_from_slice(odd);
+            level = next;
+        }
     }
     level[0]
 }
@@ -150,11 +164,49 @@ fn log_hash(log: &Log) -> Hash {
 
 /// The receipt hash of a block's receipts, in block order (chapter 02 §2.6.2).
 pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
-    let root = root_of(map(receipts, Receipt::leaf_hash));
+    receipt_commitment(map(receipts, Receipt::leaf_hash))
+}
+
+/// Project each executed receipt as it is hashed. Only the leaf digests
+/// need to survive until the Merkle reduction.
+pub(super) fn executed_receipt_hash(
+    receipts: &[axion_executor::Receipt],
+) -> Result<Hash, &'static str> {
+    let leaf = |r: &axion_executor::Receipt| {
+        let receipt = Receipt {
+            success: r.status,
+            tx_hash: r.tx_hash,
+            gas_used: r.gas_used,
+            tx_type: r.tx_type,
+            from: r.sender,
+            to: r.to,
+            contract_address: r.contract_address,
+            effective_gas_price: effective_gas_price_u96(r.effective_gas_price)?,
+            logs: &r.logs,
+        };
+        Ok(receipt.leaf_hash())
+    };
+    let leaves = if receipts.len() < PARALLEL_LEAVES {
+        receipts
+            .iter()
+            .map(leaf)
+            .collect::<Result<_, &'static str>>()?
+    } else {
+        receipts
+            .par_iter()
+            .map(leaf)
+            .collect::<Result<_, &'static str>>()?
+    };
+    Ok(receipt_commitment(leaves))
+}
+
+fn receipt_commitment(leaves: Vec<Hash>) -> Hash {
+    let count = leaves.len() as u64;
+    let root = root_of(leaves);
     Sha256::new()
         .chain_update(b"sei-receipts")
         .chain_update([RECEIPT_VERSION])
-        .chain_update((receipts.len() as u64).to_be_bytes())
+        .chain_update(count.to_be_bytes())
         .chain_update(root)
         .finalize()
         .into()
@@ -186,6 +238,12 @@ mod tests {
             }
         }
         for n in [
+            0,
+            1,
+            2,
+            3,
+            5,
+            500,
             PARALLEL_LEAVES - 1,
             PARALLEL_LEAVES,
             PARALLEL_LEAVES + 1,
@@ -325,6 +383,24 @@ mod tests {
             })
             .collect();
         let leaves: Vec<_> = receipts.iter().map(receipt_leaf).collect();
+        let mut executed: Vec<_> = receipts
+            .iter()
+            .enumerate()
+            .map(|(i, r)| axion_executor::Receipt {
+                tx_type: r.tx_type,
+                status: r.success,
+                gas_used: r.gas_used,
+                cumulative_gas_used: 123,
+                effective_gas_price: U256::from_be_slice(&r.effective_gas_price),
+                logs: r.logs.to_vec(),
+                bloom: [0xab; 256],
+                tx_hash: r.tx_hash,
+                tx_index: i as u64,
+                sender: r.from,
+                to: r.to,
+                contract_address: r.contract_address,
+            })
+            .collect();
         for n in [
             0,
             1,
@@ -341,6 +417,22 @@ mod tests {
                 .finalize()
                 .into();
             assert_eq!(receipt_hash(&receipts[..n]), expected, "{n} receipts");
+            assert_eq!(
+                executed_receipt_hash(&executed[..n]),
+                Ok(expected),
+                "{n} executed receipts"
+            );
+        }
+        // The largest 96-bit price above is valid. One more must refuse
+        // the complete commitment in both the serial and parallel paths.
+        for n in [500, PARALLEL_LEAVES + 1] {
+            let price = executed[n - 1].effective_gas_price;
+            executed[n - 1].effective_gas_price = price + U256::from(1);
+            assert_eq!(
+                executed_receipt_hash(&executed[..n]),
+                Err("effective gas price exceeds 96 bits")
+            );
+            executed[n - 1].effective_gas_price = price;
         }
     }
 

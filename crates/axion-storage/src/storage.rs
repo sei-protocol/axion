@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use axion_flat_state::{FlatState, Row, Rows};
+use axion_flat_state::{FlatState, Layer, Row, Rows, SharedRow};
 use axion_giga::apphash::Hash;
 use axion_giga::block::Tip;
 use axion_lthash::LtHash;
@@ -44,6 +44,33 @@ pub fn valid_row_length(database: Database, len: usize) -> bool {
         Database::Code => len > 9,
         Database::Storage => len == 41,
         Database::Misc => len >= 9,
+    }
+}
+
+/// A writer borrows the stored bytes without expanding shared rows back
+/// into vectors. The changelog retains handles only after its log is durable.
+pub(crate) trait SaveValue: Sync {
+    fn parts(&self) -> (Database, &[u8]);
+
+    fn retain(&self) -> SharedRow {
+        let (database, value) = self.parts();
+        SharedRow::from_slice(database, value)
+    }
+}
+
+impl SaveValue for Row {
+    fn parts(&self) -> (Database, &[u8]) {
+        (self.0, &self.1)
+    }
+}
+
+impl SaveValue for SharedRow {
+    fn parts(&self) -> (Database, &[u8]) {
+        (self.database(), self.value())
+    }
+
+    fn retain(&self) -> SharedRow {
+        self.clone()
     }
 }
 
@@ -88,6 +115,18 @@ pub trait State: Send + Sync {
         changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
         lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>>;
+
+    /// Save a frozen layer. Stores retaining values may share them. The
+    /// default streams the same changes to the ordinary writer.
+    fn write_layer<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        layer: &'a Layer,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.write(at, unchecked, &mut layer.changes(), lattice)
+    }
 }
 
 /// The executed roads, kept for the RPC.
@@ -148,6 +187,18 @@ pub trait Store: State + History {
         self.sync()?;
         self.write(at, unchecked, changes, lattice)
     }
+
+    /// As in [`Store::save`], sync history before committing the new tip.
+    fn save_layer<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        layer: &'a Layer,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.sync()?;
+        self.write_layer(at, unchecked, layer, lattice)
+    }
 }
 
 impl<T: State + History> Store for T {}
@@ -188,6 +239,16 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
         lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>> {
         self.0.write(at, unchecked, changes, lattice)
+    }
+
+    fn write_layer<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        layer: &'a Layer,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.0.write_layer(at, unchecked, layer, lattice)
     }
 }
 

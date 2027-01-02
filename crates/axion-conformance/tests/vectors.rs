@@ -2839,6 +2839,14 @@ fn vectors() {
             if stem == "03-gov-electorate" {
                 continue;
             }
+            // axion-sedna's own tests check these.
+            if stem == "07-sedna-bundles" && case["computes"] == "solve_work" {
+                continue;
+            }
+            if !cfg!(feature = "sedna") && stem == "07-sedna-roads" {
+                skipped.push(format!("{stem}/{name}"));
+                continue;
+            }
             if !cfg!(feature = "zero-downtime-upgrades") && prefix == "06" {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
@@ -2905,6 +2913,7 @@ fn vectors() {
         .iter()
         .map(String::as_str)
         .filter(|entry| cfg!(feature = "zero-downtime-upgrades") || !entry.starts_with("06-"))
+        .filter(|entry| cfg!(feature = "sedna") || !entry.starts_with("07-sedna-roads/"))
         .filter(|entry| {
             cfg!(feature = "pq") || !(entry.starts_with("05-") || entry.ends_with("-post-quantum"))
         })

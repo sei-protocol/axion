@@ -330,7 +330,7 @@ fn run_mux(mux: &Mux, conn: Conn, aux: Option<AuxPlanes>) -> JoinHandle<Result<(
 async fn drive_mux(mux: &Mux, conn: Conn, aux: Option<AuxPlanes>) -> Result<()> {
     match aux {
         Some((bulk, sync)) => {
-            mux.run_three_planes(
+            mux.run_planes(
                 (conn.reader, conn.writer),
                 (bulk.reader, bulk.writer),
                 (sync.reader, sync.writer),

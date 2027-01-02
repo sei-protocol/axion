@@ -12,7 +12,7 @@ use axion_p2p::autobahn::ConsensusMsg;
 use axion_wal::Syncer;
 use tokio::sync::{broadcast, watch};
 
-use crate::node::kind;
+use crate::node::ConsensusKind;
 use crate::persisted::{Inner, Persisted};
 use crate::stats::Actor;
 
@@ -78,7 +78,7 @@ struct Shared {
     queue: Mutex<Queue>,
     queued: Condvar,
     /// The newest message of each kind sent.
-    last: Mutex<[Option<Arc<ConsensusMsg>>; 5]>,
+    last: Mutex<[Option<Arc<ConsensusMsg>>; ConsensusKind::NAMES.len()]>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
     #[cfg(test)]
@@ -309,7 +309,7 @@ fn run(
                 f(&m);
             }
             let m = Arc::new(m);
-            lock(&shared.last)[kind(&m)] = Some(m.clone());
+            lock(&shared.last)[ConsensusKind::of(&m) as usize] = Some(m.clone());
             let _ = out.send(m);
         }
     }

@@ -2,7 +2,7 @@
 //! Screens signatures before taking the state lock and syncs lane blocks in append order before voting.
 use super::commits::road_of;
 use super::state::State;
-use super::{kind, lane_id, lane_of, other, Node};
+use super::{lane_id, lane_of, other, ConsensusKind, Node};
 use crate::lanes::{Lanes, Pushed};
 use crate::stats::{Signed, Stats};
 use axion_p2p::autobahn::{
@@ -42,8 +42,8 @@ pub(super) struct Checked<T> {
 /// What this member has heard from a peer.
 #[derive(Clone, Debug, Default)]
 pub struct Heard {
-    /// Consensus messages received, by `kind`.
-    pub messages: [u64; 5],
+    /// Consensus messages received, by [`ConsensusKind`].
+    pub messages: [u64; ConsensusKind::NAMES.len()],
     /// When the last consensus message came.
     pub last: Option<Instant>,
     /// Outbound connections and the occupied inbound slot, if any.
@@ -770,25 +770,30 @@ impl Node {
     /// one unread message, so sharing one costs a round trip per message.
     async fn send_to(&self, mux: &Mux) -> Result<()> {
         tokio::try_join!(
-            self.send_kind(mux, 0),
-            self.send_kind(mux, 1),
-            self.send_kind(mux, 2),
-            self.send_kind(mux, 3),
-            self.send_kind(mux, 4),
+            self.send_kind(mux, ConsensusKind::Proposal),
+            self.send_kind(mux, ConsensusKind::PrepareVote),
+            self.send_kind(mux, ConsensusKind::CommitVote),
+            self.send_kind(mux, ConsensusKind::TimeoutVote),
+            self.send_kind(mux, ConsensusKind::TimeoutQc),
         )
         .map(drop)
     }
 
-    async fn send_kind(&self, mux: &Mux, k: usize) -> Result<()> {
+    async fn send_kind(&self, mux: &Mux, kind: ConsensusKind) -> Result<()> {
         let mut out = self.out.subscribe();
         let s = giga::consensus(mux).await?;
         loop {
-            for m in self.persister.last().iter().filter(|m| kind(m) == k) {
+            for m in self
+                .persister
+                .last()
+                .iter()
+                .filter(|m| ConsensusKind::of(m) == kind)
+            {
                 s.send_msg(m.as_ref()).await?;
             }
             loop {
                 match out.recv().await {
-                    Ok(m) if kind(&m) == k => s.send_msg(m.as_ref()).await?,
+                    Ok(m) if ConsensusKind::of(&m) == kind => s.send_msg(m.as_ref()).await?,
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),

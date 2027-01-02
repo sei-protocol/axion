@@ -3,7 +3,7 @@
 use super::commits::road_of;
 use super::peers::{Checked, Connected};
 use super::state::State;
-use super::{kind, lane_id, lane_of, other, Node};
+use super::{lane_id, lane_of, other, ConsensusKind, Node};
 use crate::lanes::HeldBlock;
 use crate::persister::Point;
 use crate::served::{self, Found, Served};
@@ -412,7 +412,7 @@ impl Validator for Node {
             self.refuse(&mut st, from, Signed::Consensus)?;
         }
         let heard = st.heard.entry(from).or_default();
-        heard.messages[kind(&msg)] += 1;
+        heard.messages[ConsensusKind::of(&msg) as usize] += 1;
         heard.last = Some(Instant::now());
         self.dispatch_or_hold(&mut st, from, msg)
     }

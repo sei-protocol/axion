@@ -200,13 +200,35 @@ fn vote_road(v: &SignedAppVote) -> u64 {
         .unwrap_or_default()
 }
 
-pub(crate) fn kind(m: &ConsensusMsg) -> usize {
-    match m.t {
-        Some(Msg::Proposal(_)) => 0,
-        Some(Msg::PrepareVote(_)) => 1,
-        Some(Msg::CommitVote(_)) => 2,
-        Some(Msg::TimeoutVote(_)) => 3,
-        Some(Msg::TimeoutQc(_)) | None => 4,
+/// The kinds of consensus message, each sent on its own stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsensusKind {
+    Proposal,
+    PrepareVote,
+    CommitVote,
+    TimeoutVote,
+    TimeoutQc,
+}
+
+impl ConsensusKind {
+    /// Each one's name, in order.
+    pub const NAMES: [&str; 5] = [
+        "proposal",
+        "prepare_vote",
+        "commit_vote",
+        "timeout_vote",
+        "timeout_qc",
+    ];
+
+    /// The kind of `m`; an empty message counts as a timeout QC.
+    pub(crate) fn of(m: &ConsensusMsg) -> Self {
+        match m.t {
+            Some(Msg::Proposal(_)) => Self::Proposal,
+            Some(Msg::PrepareVote(_)) => Self::PrepareVote,
+            Some(Msg::CommitVote(_)) => Self::CommitVote,
+            Some(Msg::TimeoutVote(_)) => Self::TimeoutVote,
+            Some(Msg::TimeoutQc(_)) | None => Self::TimeoutQc,
+        }
     }
 }
 

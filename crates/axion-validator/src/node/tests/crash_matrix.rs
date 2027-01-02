@@ -39,7 +39,7 @@ pub(super) fn vote(m: &ConsensusMsg) -> Option<((usize, u64, u64), Vec<u8>)> {
         }
         _ => return None,
     };
-    Some(((kind(m), view.0, view.1), signed))
+    Some(((ConsensusKind::of(m) as usize, view.0, view.1), signed))
 }
 
 /// Appends `record` to `file`, length first, and syncs it.

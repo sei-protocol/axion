@@ -25,6 +25,9 @@ fn verified(id: &B256) -> &'static Mutex<HashSet<B256>> {
 
 static VERIFIES: AtomicU64 = AtomicU64::new(0);
 static VERIFY_NANOS: AtomicU64 = AtomicU64::new(0);
+static SIG_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static SIG_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static SIG_CACHE_CLEARS: AtomicU64 = AtomicU64::new(0);
 
 pub fn debit(remaining: &mut u64, cost: u64) -> bool {
     let Some(left) = remaining.checked_sub(cost) else {
@@ -42,6 +45,15 @@ pub fn tuple_chain_matches(chain_id: u64, tuple_chain_id: u64) -> bool {
 /// nanoseconds verifying them took.
 pub fn verified_so_far() -> (u64, u64) {
     (VERIFIES.load(Relaxed), VERIFY_NANOS.load(Relaxed))
+}
+
+/// Verified-signature cache `(hits, misses, shard_clears)`.
+pub fn sig_cache_stats() -> (u64, u64, u64) {
+    (
+        SIG_CACHE_HITS.load(Relaxed),
+        SIG_CACHE_MISSES.load(Relaxed),
+        SIG_CACHE_CLEARS.load(Relaxed),
+    )
 }
 
 /// Whether `sig` is a signature of `alg` over `message` under the key `pk`.
@@ -80,8 +92,10 @@ fn verify_as(alg: u8, pk: &[u8], message: &B256, sig: &[u8], id: impl Fn(u8) -> 
     }
     let id = id(alg);
     if verified(&id).lock().unwrap().contains(&id) {
+        SIG_CACHE_HITS.fetch_add(1, Relaxed);
         return true;
     }
+    SIG_CACHE_MISSES.fetch_add(1, Relaxed);
     let started = Instant::now();
     let valid = axion_pq::account::verify(alg, pk, message.as_slice(), sig);
     VERIFIES.fetch_add(1, Relaxed);
@@ -92,6 +106,7 @@ fn verify_as(alg: u8, pk: &[u8], message: &B256, sig: &[u8], id: impl Fn(u8) -> 
     let mut verified = verified(&id).lock().unwrap();
     if verified.len() >= MAX_VERIFIED / SHARDS {
         verified.clear();
+        SIG_CACHE_CLEARS.fetch_add(1, Relaxed);
     }
     verified.insert(id);
     true

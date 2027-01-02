@@ -38,6 +38,56 @@ const COMMIT: &str = match option_env!("GIT_SHA") {
     None => "unknown",
 };
 
+/// Bounded outcome labels for `axion_sedna_rpc_bundles_total`.
+#[cfg(feature = "sedna")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SednaRpcOutcome {
+    Accepted,
+    Known,
+    InvalidWire,
+    Inactive,
+    NotMember,
+    Expired,
+    TooLarge,
+    BadAccounting,
+    BadSignature,
+    MempoolFull,
+    Stale,
+}
+
+#[cfg(feature = "sedna")]
+impl SednaRpcOutcome {
+    pub const ALL: [Self; 11] = [
+        Self::Accepted,
+        Self::Known,
+        Self::InvalidWire,
+        Self::Inactive,
+        Self::NotMember,
+        Self::Expired,
+        Self::TooLarge,
+        Self::BadAccounting,
+        Self::BadSignature,
+        Self::MempoolFull,
+        Self::Stale,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Known => "known",
+            Self::InvalidWire => "invalid_wire",
+            Self::Inactive => "inactive",
+            Self::NotMember => "not_member",
+            Self::Expired => "expired",
+            Self::TooLarge => "too_large",
+            Self::BadAccounting => "bad_accounting",
+            Self::BadSignature => "bad_signature",
+            Self::MempoolFull => "mempool_full",
+            Self::Stale => "stale",
+        }
+    }
+}
+
 pub struct Metrics {
     pub next_road: AtomicU64,
     pub checked_road: AtomicU64,
@@ -106,6 +156,44 @@ pub struct Metrics {
     pub sedna_deferred_payload_roads: AtomicU64,
     #[cfg(feature = "sedna")]
     pub sedna_checkpoint_symbol_bytes: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_verified_bytes: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_expired_payloads: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_decode_failed: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_decode_underdetermined: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_retained_ids: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_retained_symbol_bytes: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_deferred_payloads: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_decode_latency: DurationHistogram,
+    #[cfg(feature = "sedna")]
+    pub sedna_rpc_bundles: [AtomicU64; SednaRpcOutcome::ALL.len()],
+    #[cfg(feature = "sedna")]
+    pub sedna_rpc_verify_latency: DurationHistogram,
+    #[cfg(feature = "sedna")]
+    pub sedna_executed_txs: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_executed_gas: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_gas_turn_roads: [AtomicU64; axion_giga::block::sedna::GasTurn::ALL.len()],
+    #[cfg(feature = "sedna")]
+    pub sedna_retry_queue_txs: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_retry_queue_bytes: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_retry_enqueued: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_retry_released: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_retry_expired: AtomicU64,
+    #[cfg(feature = "sedna")]
+    pub sedna_retry_dropped: [AtomicU64; axion_giga::block::sedna::RetryDropReason::ALL.len()],
     /// Time the next road's plan waited for the seal beside it, and the
     /// seal for that plan.
     pub plan_seal_wait_nanos: AtomicU64,
@@ -356,6 +444,46 @@ impl Metrics {
             sedna_deferred_payload_roads: AtomicU64::new(0),
             #[cfg(feature = "sedna")]
             sedna_checkpoint_symbol_bytes: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_verified_bytes: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_expired_payloads: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_decode_failed: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_decode_underdetermined: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_retained_ids: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_retained_symbol_bytes: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_deferred_payloads: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_decode_latency: DurationHistogram::new(),
+            #[cfg(feature = "sedna")]
+            sedna_rpc_bundles: [const { AtomicU64::new(0) }; SednaRpcOutcome::ALL.len()],
+            #[cfg(feature = "sedna")]
+            sedna_rpc_verify_latency: DurationHistogram::new(),
+            #[cfg(feature = "sedna")]
+            sedna_executed_txs: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_executed_gas: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_gas_turn_roads: [const { AtomicU64::new(0) };
+                axion_giga::block::sedna::GasTurn::ALL.len()],
+            #[cfg(feature = "sedna")]
+            sedna_retry_queue_txs: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_retry_queue_bytes: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_retry_enqueued: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_retry_released: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_retry_expired: AtomicU64::new(0),
+            #[cfg(feature = "sedna")]
+            sedna_retry_dropped: [const { AtomicU64::new(0) };
+                axion_giga::block::sedna::RetryDropReason::ALL.len()],
             plan_seal_wait_nanos: AtomicU64::new(0),
             seal_plan_wait_nanos: AtomicU64::new(0),
             record_input_wait_nanos: AtomicU64::new(0),
@@ -418,11 +546,71 @@ impl Metrics {
                 &self.sedna_checkpoint_symbol_bytes,
                 outcome.checkpoint_symbol_bytes,
             ),
+            (&self.sedna_verified_bytes, outcome.verified_bytes),
+            (&self.sedna_expired_payloads, outcome.expired),
+            (&self.sedna_decode_failed, outcome.decode_failed),
+            (
+                &self.sedna_decode_underdetermined,
+                outcome.decode_underdetermined,
+            ),
         ] {
             if count != 0 {
                 counter.fetch_add(count as u64, Relaxed);
             }
         }
+        self.sedna_retained_ids
+            .store(outcome.retained_ids as u64, Relaxed);
+        self.sedna_retained_symbol_bytes
+            .store(outcome.retained_symbol_bytes as u64, Relaxed);
+        self.sedna_deferred_payloads
+            .store(outcome.deferred_payload_roads as u64, Relaxed);
+    }
+
+    #[cfg(feature = "sedna")]
+    pub(crate) fn record_sedna_road(&self, stats: &axion_giga::block::sedna::RoadStats) {
+        if stats.executed_txs != 0 {
+            self.sedna_executed_txs
+                .fetch_add(stats.executed_txs, Relaxed);
+        }
+        if stats.executed_gas != 0 {
+            self.sedna_executed_gas
+                .fetch_add(stats.executed_gas, Relaxed);
+        }
+        self.sedna_gas_turn_roads[stats.gas_turn.index()].fetch_add(1, Relaxed);
+        let retry = &stats.retry;
+        self.sedna_retry_queue_txs
+            .store(retry.queue_txs as u64, Relaxed);
+        self.sedna_retry_queue_bytes
+            .store(retry.queue_bytes as u64, Relaxed);
+        if retry.enqueued != 0 {
+            self.sedna_retry_enqueued.fetch_add(retry.enqueued, Relaxed);
+        }
+        if retry.released != 0 {
+            self.sedna_retry_released.fetch_add(retry.released, Relaxed);
+        }
+        if retry.expired != 0 {
+            self.sedna_retry_expired.fetch_add(retry.expired, Relaxed);
+        }
+        for (counter, &count) in self.sedna_retry_dropped.iter().zip(&retry.dropped) {
+            if count != 0 {
+                counter.fetch_add(count, Relaxed);
+            }
+        }
+    }
+
+    #[cfg(feature = "sedna")]
+    pub(crate) fn record_sedna_rpc(&self, outcome: SednaRpcOutcome) {
+        self.sedna_rpc_bundles[outcome as usize].fetch_add(1, Relaxed);
+    }
+
+    #[cfg(feature = "sedna")]
+    pub(crate) fn observe_sedna_rpc_verify(&self, d: Duration) {
+        self.sedna_rpc_verify_latency.observe(d);
+    }
+
+    #[cfg(feature = "sedna")]
+    pub(crate) fn observe_sedna_decode(&self, d: Duration) {
+        self.sedna_decode_latency.observe(d);
     }
 
     pub fn record_tx_status(&self, succeeded: u64, reverted: u64) {
@@ -733,6 +921,111 @@ impl Metrics {
                 "New symbol value bytes emitted for checkpoints, including indices and lane keys.",
                 self.sedna_checkpoint_symbol_bytes.load(Relaxed) as f64,
             ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_verified_bytes_total",
+                "counter",
+                "Wire bytes of verified Sedna bundles.",
+                self.sedna_verified_bytes.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_expired_payloads_total",
+                "counter",
+                "Pending and closed Sedna payload IDs pruned at expiry.",
+                self.sedna_expired_payloads.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_decode_failed_total",
+                "counter",
+                "Sedna payloads whose reconstruction failed commitment check or codec invariants.",
+                self.sedna_decode_failed.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_decode_underdetermined_total",
+                "counter",
+                "Ready Sedna payloads whose reconstruction was rank-deficient.",
+                self.sedna_decode_underdetermined.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retained_ids",
+                "gauge",
+                "Sedna payload IDs retained in the accumulator.",
+                self.sedna_retained_ids.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retained_ids_limit",
+                "gauge",
+                "Maximum Sedna payload IDs retained in the accumulator.",
+                axion_sedna::MAX_RETAINED_IDS as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retained_symbol_bytes",
+                "gauge",
+                "Sedna symbol bytes retained in the accumulator.",
+                self.sedna_retained_symbol_bytes.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retained_symbol_bytes_limit",
+                "gauge",
+                "Maximum Sedna symbol bytes retained in the accumulator.",
+                axion_sedna::MAX_RETAINED_SYMBOL_BYTES as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_deferred_payloads",
+                "gauge",
+                "Ready Sedna payloads waiting in the deferred queue at road end.",
+                self.sedna_deferred_payloads.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_executed_txs_total",
+                "counter",
+                "Sedna reconstructed and retried transactions executed.",
+                self.sedna_executed_txs.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_executed_gas_total",
+                "counter",
+                "Gas used by Sedna reconstructed and retried transactions.",
+                self.sedna_executed_gas.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retry_queue_txs",
+                "gauge",
+                "Sedna nonce-gap transactions currently held in the retry queue.",
+                self.sedna_retry_queue_txs.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retry_queue_txs_limit",
+                "gauge",
+                "Maximum Sedna nonce-gap transactions allowed in the retry queue.",
+                axion_giga::block::sedna::MAX_RETRY_WAITING as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retry_queue_bytes",
+                "gauge",
+                "Wire bytes of Sedna nonce-gap transactions held in the retry queue.",
+                self.sedna_retry_queue_bytes.load(Relaxed) as f64,
+            ),
+            #[cfg(feature = "sedna")]
+            (
+                "sedna_retry_queue_bytes_limit",
+                "gauge",
+                "Maximum wire bytes allowed in the Sedna retry queue.",
+                axion_giga::block::sedna::MAX_RETRY_BYTES as f64,
+            ),
             (
                 "app_qc_wait_seconds_total",
                 "counter",
@@ -790,6 +1083,10 @@ impl Metrics {
         }
         out += &self.latency_rows();
         out += &self.stage_latency_rows();
+        #[cfg(feature = "sedna")]
+        {
+            out += &self.sedna_rows();
+        }
         out += &self.tx_status_rows();
         out += &blockstm_rows();
         out += &build_rows(self.duty.get());
@@ -852,6 +1149,62 @@ impl Metrics {
                 name,
                 Some(&labels),
                 &self.stage_latency[stage as usize],
+            );
+        }
+        out
+    }
+
+    #[cfg(feature = "sedna")]
+    fn sedna_rows(&self) -> String {
+        let mut out = String::from(
+            "# HELP axion_sedna_rpc_bundles_total Sedna bundles processed by RPC admission, by outcome.\n\
+             # TYPE axion_sedna_rpc_bundles_total counter\n",
+        );
+        for outcome in SednaRpcOutcome::ALL {
+            let count = self.sedna_rpc_bundles[outcome as usize].load(Relaxed);
+            out += &format!(
+                "axion_sedna_rpc_bundles_total{{outcome=\"{}\"}} {count}\n",
+                outcome.label()
+            );
+        }
+        let rpc_verify = "axion_sedna_rpc_verify_seconds";
+        out += &format!(
+            "# HELP {rpc_verify} Seconds spent verifying Sedna bundle signatures per RPC batch.\n\
+             # TYPE {rpc_verify} histogram\n"
+        );
+        render_duration_histogram(&mut out, rpc_verify, None, &self.sedna_rpc_verify_latency);
+        let decode_name = "axion_sedna_decode_seconds";
+        out += &format!(
+            "# HELP {decode_name} Seconds spent reconstructing and attaching Sedna payloads per road.\n\
+             # TYPE {decode_name} histogram\n"
+        );
+        render_duration_histogram(&mut out, decode_name, None, &self.sedna_decode_latency);
+        out += "# HELP axion_sedna_gas_turn_roads_total Roads executed with Sedna active, by gas-turn priority.\n\
+                # TYPE axion_sedna_gas_turn_roads_total counter\n";
+        for turn in axion_giga::block::sedna::GasTurn::ALL {
+            let count = self.sedna_gas_turn_roads[turn.index()].load(Relaxed);
+            out += &format!(
+                "axion_sedna_gas_turn_roads_total{{turn=\"{}\"}} {count}\n",
+                turn.label()
+            );
+        }
+        out += &format!(
+            "# HELP axion_sedna_retry_events_total Sedna nonce-gap retry queue transitions.\n\
+             # TYPE axion_sedna_retry_events_total counter\n\
+             axion_sedna_retry_events_total{{event=\"enqueued\"}} {}\n\
+             axion_sedna_retry_events_total{{event=\"released\"}} {}\n\
+             axion_sedna_retry_events_total{{event=\"expired\"}} {}\n\
+             # HELP axion_sedna_retry_dropped_total Fresh Sedna nonce-gap transactions dropped before retry retention, by reason.\n\
+             # TYPE axion_sedna_retry_dropped_total counter\n",
+            self.sedna_retry_enqueued.load(Relaxed),
+            self.sedna_retry_released.load(Relaxed),
+            self.sedna_retry_expired.load(Relaxed),
+        );
+        for reason in axion_giga::block::sedna::RetryDropReason::ALL {
+            let count = self.sedna_retry_dropped[reason.index()].load(Relaxed);
+            out += &format!(
+                "axion_sedna_retry_dropped_total{{reason=\"{}\"}} {count}\n",
+                reason.label()
             );
         }
         out
@@ -1102,13 +1455,32 @@ fn recovery_rows() -> String {
     #[cfg(feature = "pq")]
     {
         let (verifies, nanos) = axion_pq_auth::auth::verified_so_far();
+        let (sig_hits, sig_misses, sig_clears) = axion_pq_auth::auth::sig_cache_stats();
+        let (key_hits, key_misses, key_evictions, key_entries, key_limit) =
+            axion_pq_auth::state::key_cache_stats();
         out += &format!(
             "# HELP axion_pq_verifies_total SIP-5 account signatures verified.\n\
          # TYPE axion_pq_verifies_total counter\n\
          axion_pq_verifies_total {verifies}\n\
          # HELP axion_pq_verify_seconds_total Time verifying SIP-5 account signatures.\n\
          # TYPE axion_pq_verify_seconds_total counter\n\
-         axion_pq_verify_seconds_total {}\n",
+         axion_pq_verify_seconds_total {}\n\
+         # HELP axion_pq_sig_cache_total SIP-5 verified-signature cache lookups and shard clears.\n\
+         # TYPE axion_pq_sig_cache_total counter\n\
+         axion_pq_sig_cache_total{{outcome=\"hit\"}} {sig_hits}\n\
+         axion_pq_sig_cache_total{{outcome=\"miss\"}} {sig_misses}\n\
+         axion_pq_sig_cache_total{{outcome=\"clear\"}} {sig_clears}\n\
+         # HELP axion_pq_key_cache_total SIP-5 public-key cache lookups and FIFO evictions.\n\
+         # TYPE axion_pq_key_cache_total counter\n\
+         axion_pq_key_cache_total{{outcome=\"hit\"}} {key_hits}\n\
+         axion_pq_key_cache_total{{outcome=\"miss\"}} {key_misses}\n\
+         axion_pq_key_cache_total{{outcome=\"eviction\"}} {key_evictions}\n\
+         # HELP axion_pq_key_cache_entries SIP-5 public keys currently cached.\n\
+         # TYPE axion_pq_key_cache_entries gauge\n\
+         axion_pq_key_cache_entries {key_entries}\n\
+         # HELP axion_pq_key_cache_limit Maximum SIP-5 public keys cached before FIFO eviction.\n\
+         # TYPE axion_pq_key_cache_limit gauge\n\
+         axion_pq_key_cache_limit {key_limit}\n",
             nanos as f64 / 1e9
         );
     }
@@ -1141,6 +1513,15 @@ fn rpc_rows(calls: &axion_rpc::Calls) -> String {
     // Unknown until the first call, rather than read as none.
     if let Some(connections) = calls.connections() {
         out += &format!("axion_rpc_connections {connections}\n");
+    }
+    #[cfg(feature = "sedna")]
+    {
+        out += &format!(
+            "# HELP axion_sedna_rpc_busy_total Sedna RPC calls rejected because all verification slots were busy.\n\
+             # TYPE axion_sedna_rpc_busy_total counter\n\
+             axion_sedna_rpc_busy_total {}\n",
+            axion_rpc::sedna_busy(),
+        );
     }
     let mut series = |name: &str, help: &str, value: &dyn Fn(&axion_rpc::Count) -> f64| {
         out += &format!("# HELP axion_{name} {help}\n# TYPE axion_{name} counter\n");
@@ -1429,7 +1810,51 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     out += &leader_rows(node.leader_stats());
     out += &lock_rows("state_lock", "the consensus state lock", &s.state_lock);
     out += &bad_signature_rows(s);
+    #[cfg(feature = "sedna")]
+    {
+        out += &validator_sedna_rows(node);
+    }
     out + &peer_rows(node.heard())
+}
+
+#[cfg(feature = "sedna")]
+fn validator_sedna_rows(node: &Node) -> String {
+    let s = node.stats();
+    let pool = node.sedna_mempool_stats();
+    format!(
+        "# HELP axion_validator_sedna_queue_bundles Verified Sedna bundles queued for this member's lane.\n\
+         # TYPE axion_validator_sedna_queue_bundles gauge\n\
+         axion_validator_sedna_queue_bundles {}\n\
+         # HELP axion_validator_sedna_pending_bundles Distinct Sedna bundles reserved in SednaPending.\n\
+         # TYPE axion_validator_sedna_pending_bundles gauge\n\
+         axion_validator_sedna_pending_bundles {}\n\
+         # HELP axion_validator_sedna_pending_bundles_limit Maximum distinct Sedna bundles allowed in SednaPending.\n\
+         # TYPE axion_validator_sedna_pending_bundles_limit gauge\n\
+         axion_validator_sedna_pending_bundles_limit {}\n\
+         # HELP axion_validator_sedna_pending_bytes Wire bytes reserved in SednaPending.\n\
+         # TYPE axion_validator_sedna_pending_bytes gauge\n\
+         axion_validator_sedna_pending_bytes {}\n\
+         # HELP axion_validator_sedna_pending_bytes_limit Maximum wire bytes allowed in SednaPending.\n\
+         # TYPE axion_validator_sedna_pending_bytes_limit gauge\n\
+         axion_validator_sedna_pending_bytes_limit {}\n\
+         # HELP axion_validator_sedna_finalised_bundles Finalised Sedna bundles waiting for execution.\n\
+         # TYPE axion_validator_sedna_finalised_bundles gauge\n\
+         axion_validator_sedna_finalised_bundles {}\n\
+         # HELP axion_validator_sedna_sealed_bundles_total Sedna bundles sealed into this member's lane blocks.\n\
+         # TYPE axion_validator_sedna_sealed_bundles_total counter\n\
+         axion_validator_sedna_sealed_bundles_total {}\n\
+         # HELP axion_validator_sedna_sealed_bytes_total Sedna bundle bytes sealed into this member's lane blocks.\n\
+         # TYPE axion_validator_sedna_sealed_bytes_total counter\n\
+         axion_validator_sedna_sealed_bytes_total {}\n",
+        pool.queued_bundles,
+        pool.pending_bundles,
+        pool.pending_bundles_limit,
+        pool.pending_bytes,
+        pool.pending_bytes_limit,
+        pool.finalised_bundles,
+        s.sedna_sealed_bundles.load(Relaxed),
+        s.sedna_sealed_bytes.load(Relaxed),
+    )
 }
 
 /// Appends Prometheus bucket, sum, and count lines for a [`DurationHistogram`].
@@ -2267,6 +2692,110 @@ mod tests {
             "axion_decode_seconds_total 0\n",
         ] {
             assert!(rendered.contains(row), "{row}");
+        }
+    }
+
+    #[cfg(feature = "sedna")]
+    #[test]
+    fn exports_sedna_rpc_decode_retry_and_execution_metrics() {
+        use axion_giga::block::sedna::{GasTurn, RetryDropReason, RetryStats, RoadStats};
+
+        let m = Metrics::new();
+        m.record_sedna(&axion_sedna::RoadOutcome {
+            verified_bytes: 4096,
+            expired: 5,
+            decode_failed: 2,
+            decode_underdetermined: 3,
+            retained_ids: 11,
+            retained_symbol_bytes: 8192,
+            deferred_payload_roads: 4,
+            ..Default::default()
+        });
+        m.observe_sedna_decode(Duration::from_millis(12));
+        m.record_sedna_rpc(SednaRpcOutcome::Accepted);
+        m.record_sedna_rpc(SednaRpcOutcome::MempoolFull);
+        m.record_sedna_rpc(SednaRpcOutcome::BadSignature);
+        m.observe_sedna_rpc_verify(Duration::from_millis(3));
+        let mut dropped = [0u64; RetryDropReason::ALL.len()];
+        dropped[RetryDropReason::QueueFull.index()] = 2;
+        dropped[RetryDropReason::NonceAhead.index()] = 1;
+        m.record_sedna_road(&RoadStats {
+            executed_txs: 17,
+            executed_gas: 357_000,
+            gas_turn: GasTurn::Payloads,
+            retry: RetryStats {
+                queue_txs: 9,
+                queue_bytes: 12_345,
+                enqueued: 4,
+                released: 2,
+                expired: 1,
+                dropped,
+            },
+        });
+        let rendered = m.render();
+        for row in [
+            "axion_sedna_verified_bytes_total 4096\n",
+            "axion_sedna_expired_payloads_total 5\n",
+            "axion_sedna_decode_failed_total 2\n",
+            "axion_sedna_decode_underdetermined_total 3\n",
+            "axion_sedna_retained_ids 11\n",
+            &format!(
+                "axion_sedna_retained_ids_limit {}\n",
+                axion_sedna::MAX_RETAINED_IDS
+            ),
+            "axion_sedna_retained_symbol_bytes 8192\n",
+            &format!(
+                "axion_sedna_retained_symbol_bytes_limit {}\n",
+                axion_sedna::MAX_RETAINED_SYMBOL_BYTES
+            ),
+            "axion_sedna_deferred_payloads 4\n",
+            "axion_sedna_decode_seconds_count 1\n",
+            "axion_sedna_rpc_bundles_total{outcome=\"accepted\"} 1\n",
+            "axion_sedna_rpc_bundles_total{outcome=\"mempool_full\"} 1\n",
+            "axion_sedna_rpc_bundles_total{outcome=\"bad_signature\"} 1\n",
+            "axion_sedna_rpc_verify_seconds_count 1\n",
+            "axion_sedna_executed_txs_total 17\n",
+            "axion_sedna_executed_gas_total 357000\n",
+            "axion_sedna_gas_turn_roads_total{turn=\"payloads\"} 1\n",
+            "axion_sedna_gas_turn_roads_total{turn=\"ordinary\"} 0\n",
+            "axion_sedna_retry_queue_txs 9\n",
+            &format!(
+                "axion_sedna_retry_queue_txs_limit {}\n",
+                axion_giga::block::sedna::MAX_RETRY_WAITING
+            ),
+            "axion_sedna_retry_queue_bytes 12345\n",
+            &format!(
+                "axion_sedna_retry_queue_bytes_limit {}\n",
+                axion_giga::block::sedna::MAX_RETRY_BYTES
+            ),
+            "axion_sedna_retry_events_total{event=\"enqueued\"} 4\n",
+            "axion_sedna_retry_events_total{event=\"released\"} 2\n",
+            "axion_sedna_retry_events_total{event=\"expired\"} 1\n",
+            "axion_sedna_retry_dropped_total{reason=\"queue_full\"} 2\n",
+            "axion_sedna_retry_dropped_total{reason=\"nonce_ahead\"} 1\n",
+        ] {
+            assert!(rendered.contains(row), "missing {row}");
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn exports_pq_sig_and_key_cache_metrics() {
+        let rendered = recovery_rows();
+        for needle in [
+            "axion_pq_sig_cache_total{outcome=\"hit\"} ",
+            "axion_pq_sig_cache_total{outcome=\"miss\"} ",
+            "axion_pq_sig_cache_total{outcome=\"clear\"} ",
+            "axion_pq_key_cache_total{outcome=\"hit\"} ",
+            "axion_pq_key_cache_total{outcome=\"miss\"} ",
+            "axion_pq_key_cache_total{outcome=\"eviction\"} ",
+            "axion_pq_key_cache_entries ",
+            &format!(
+                "axion_pq_key_cache_limit {}\n",
+                axion_pq_auth::state::MAX_CACHED_KEYS
+            ),
+        ] {
+            assert!(rendered.contains(needle), "missing {needle}");
         }
     }
 

@@ -7,6 +7,7 @@
 //! A binding is never erased, as SIP-5 requires.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
@@ -237,8 +238,10 @@ impl Binding {
     ) -> Result<Option<Arc<Vec<u8>>>, E> {
         let shard = key_shard(&self.key_hash);
         if let Some(key) = shard.get(&self.key_hash) {
+            KEY_CACHE_HITS.fetch_add(1, Relaxed);
             return Ok(Some(key));
         }
+        KEY_CACHE_MISSES.fetch_add(1, Relaxed);
         // Read and validate all the words outside the shard lock.
         let Some(key) = self.stored_key(address, slot)? else {
             return Ok(None);
@@ -293,9 +296,25 @@ impl Binding {
 }
 
 /// About 124 MiB of ML-DSA-87 keys.
-const MAX_CACHED_KEYS: usize = 50_000;
+pub const MAX_CACHED_KEYS: usize = 50_000;
 const KEY_SHARDS: usize = 64;
 type KeyHash = [u8; 32];
+
+static KEY_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static KEY_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static KEY_CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static KEY_CACHE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Public-key cache `(hits, misses, evictions, current_entries, limit)`.
+pub fn key_cache_stats() -> (u64, u64, u64, u64, usize) {
+    (
+        KEY_CACHE_HITS.load(Relaxed),
+        KEY_CACHE_MISSES.load(Relaxed),
+        KEY_CACHE_EVICTIONS.load(Relaxed),
+        KEY_CACHE_ENTRIES.load(Relaxed),
+        MAX_CACHED_KEYS,
+    )
+}
 
 struct KeyShard {
     limit: usize,
@@ -332,8 +351,10 @@ impl KeyShard {
         }
         let evicted = if entries.keys.len() == self.limit {
             let oldest = entries.fifo.pop_front().expect("full key shard");
+            KEY_CACHE_EVICTIONS.fetch_add(1, Relaxed);
             entries.keys.remove(&oldest)
         } else {
+            KEY_CACHE_ENTRIES.fetch_add(1, Relaxed);
             None
         };
         entries.fifo.push_back(hash);
@@ -486,5 +507,17 @@ mod tests {
         // A key that does not hash to the stored hash is refused.
         binding.key_hash = [5; 32];
         assert_eq!(binding.key(address, read(&store)), Ok(None));
+    }
+
+    #[test]
+    fn key_cache_stats_counts_evictions_on_fifo_rollover() {
+        let before = key_cache_stats();
+        let shard = KeyShard::new(2);
+        shard.insert([10; 32], vec![1]);
+        shard.insert([11; 32], vec![2]);
+        shard.insert([12; 32], vec![3]);
+        let after = key_cache_stats();
+        assert!(after.2 > before.2, "expected FIFO eviction to be counted");
+        assert_eq!(after.4, MAX_CACHED_KEYS);
     }
 }

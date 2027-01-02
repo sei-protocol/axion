@@ -524,6 +524,18 @@ impl Node {
             payload
         };
         let n_txs = payload.txs.len() as u64;
+        #[cfg(feature = "sedna")]
+        let (sedna_bundles, sedna_bytes) = {
+            let mut bundles = 0u64;
+            let mut bytes = 0u64;
+            for tx in &payload.txs {
+                if tx.first() == Some(&0x7e) {
+                    bundles += 1;
+                    bytes += tx.len() as u64;
+                }
+            }
+            (bundles, bytes)
+        };
         *available_since = Some(Instant::now());
         let block = st.lanes.produce(payload, st.epoch.index).map_err(other)?;
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
@@ -535,6 +547,15 @@ impl Node {
         let written = self.append_lane_block(&mut blocks, &self.key, &block)?;
         Stats::bump(&self.stats.lane_blocks);
         self.stats.produced_txs.fetch_add(n_txs, Relaxed);
+        #[cfg(feature = "sedna")]
+        if sedna_bundles != 0 {
+            self.stats
+                .sedna_sealed_bundles
+                .fetch_add(sedna_bundles, Relaxed);
+            self.stats
+                .sedna_sealed_bytes
+                .fetch_add(sedna_bytes, Relaxed);
+        }
         Ok(Some(written))
     }
 

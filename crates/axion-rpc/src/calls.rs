@@ -16,6 +16,20 @@ use crate::MAX_BATCH_RESPONSE;
 /// The calls of the methods served, from when the first server starts.
 pub static CALLS: OnceLock<Calls> = OnceLock::new();
 
+#[cfg(feature = "sedna")]
+static SEDNA_BUSY: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "sedna")]
+pub(crate) fn record_sedna_busy() {
+    SEDNA_BUSY.fetch_add(1, Relaxed);
+}
+
+/// Sedna RPC calls rejected because all verification slots were busy.
+#[cfg(feature = "sedna")]
+pub fn sedna_busy() -> u64 {
+    SEDNA_BUSY.load(Relaxed)
+}
+
 #[derive(Default)]
 pub struct Count {
     pub calls: AtomicU64,

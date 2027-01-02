@@ -329,6 +329,18 @@ struct Bundle {
 
 /// Count exact retries only once, including while a finalised bundle
 /// waits for execution. The ordinary transaction pays gas after decoding.
+/// Snapshot of Sedna bundle mempool usage and limits.
+#[cfg(feature = "sedna")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SednaMempoolStats {
+    pub queued_bundles: usize,
+    pub pending_bundles: usize,
+    pub pending_bundles_limit: usize,
+    pub pending_bytes: usize,
+    pub pending_bytes_limit: usize,
+    pub finalised_bundles: usize,
+}
+
 #[cfg(feature = "sedna")]
 struct SednaPending {
     capacity: usize,
@@ -609,6 +621,19 @@ impl Mempool {
     /// finalised, and the finalised transactions not yet executed.
     pub fn depths(&self) -> (usize, usize, usize) {
         (self.pending.len(), self.sealed.len(), self.finalised.len())
+    }
+
+    /// Sedna bundle queue, pending usage/limits, and finalised depth.
+    #[cfg(feature = "sedna")]
+    pub fn sedna_stats(&self) -> SednaMempoolStats {
+        SednaMempoolStats {
+            queued_bundles: self.sedna_queue.len(),
+            pending_bundles: self.sedna_pending.raws.len(),
+            pending_bundles_limit: self.sedna_pending.capacity,
+            pending_bytes: self.sedna_pending.bytes,
+            pending_bytes_limit: SednaPending::MAX_BYTES,
+            finalised_bundles: self.sedna_pending.finalised.len(),
+        }
     }
 
     /// The transactions the pool has taken since it opened.
@@ -3037,5 +3062,38 @@ mod tests {
         pool.finalise(1);
         pool.unseal();
         assert!(pool.seal(SystemTime::UNIX_EPOCH).txs.is_empty());
+    }
+
+    #[cfg(feature = "sedna")]
+    #[test]
+    fn sedna_stats_tracks_queue_pending_limits_and_finalised() {
+        let limits = Limits {
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+            txs: 100,
+        };
+        let mut pool = Mempool::new(limits, 8);
+        let initial = pool.sedna_stats();
+        assert_eq!(initial.queued_bundles, 0);
+        assert_eq!(initial.pending_bundles, 0);
+        assert_eq!(initial.pending_bundles_limit, 8);
+        assert_eq!(initial.pending_bytes, 0);
+        assert_eq!(initial.pending_bytes_limit, SednaPending::MAX_BYTES);
+        assert_eq!(initial.finalised_bundles, 0);
+
+        let b1 = vec![0x7e, 1, 2, 3];
+        pool.insert_sedna(b1, 1, 10, 21_000).unwrap();
+        let queued = pool.sedna_stats();
+        assert_eq!(queued.queued_bundles, 1);
+        assert_eq!(queued.pending_bundles, 1);
+        assert!(queued.pending_bytes >= 4);
+        assert_eq!(queued.finalised_bundles, 0);
+
+        let _ = pool.seal(SystemTime::UNIX_EPOCH);
+        pool.finalise(1);
+        let finalised = pool.sedna_stats();
+        assert_eq!(finalised.queued_bundles, 0);
+        assert_eq!(finalised.pending_bundles, 1);
+        assert_eq!(finalised.finalised_bundles, 1);
     }
 }

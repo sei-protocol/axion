@@ -35,7 +35,7 @@ use crate::epochs::{ConsensusParams, EpochError, EpochParams, Registry, EPOCH_KE
 mod road_gas;
 pub use road_gas::RoadGas;
 #[cfg(feature = "sedna")]
-mod sedna;
+pub mod sedna;
 #[cfg(feature = "sedna")]
 pub use sedna::{gas_after_retries, GasTurn};
 
@@ -287,6 +287,9 @@ pub struct Executed<W = Vec<Write>> {
     pub removed: Removed,
     /// Whether this road wrote an updated epoch registry row.
     pub epoch_written: bool,
+    /// Per-road Sedna execution and retry-queue stats when Sedna is active.
+    #[cfg(feature = "sedna")]
+    pub sedna_stats: Option<sedna::RoadStats>,
 }
 
 /// Why [`execute`] failed, and so what `state` holds afterwards.
@@ -539,6 +542,8 @@ pub struct Plan {
     for_follow: bool,
     removed: Removed,
     epoch_written: bool,
+    #[cfg(feature = "sedna")]
+    sedna_stats: Option<sedna::RoadStats>,
 }
 
 // Followers need only physical rows. Retain the ordered logical writes
@@ -911,6 +916,23 @@ fn finish_plan(
     }
     #[cfg(feature = "sedna")]
     sedna.retain_gaps(state, block, gaps)?;
+    #[cfg(feature = "sedna")]
+    let sedna_stats = network.sedna_active(block.height).then(|| {
+        let mut executed_txs = 0u64;
+        let mut executed_gas = 0u64;
+        for (&pos, receipt) in planned.txs.iter().zip(&planned.receipts) {
+            if pos >= sedna.first_tx {
+                executed_txs += 1;
+                executed_gas += receipt.gas_used;
+            }
+        }
+        sedna::RoadStats {
+            executed_txs,
+            executed_gas,
+            gas_turn: sedna::GasTurn::at(block.height),
+            retry: sedna.retry_stats(),
+        }
+    });
     #[cfg(not(feature = "sedna"))]
     drop(gaps);
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
@@ -965,6 +987,8 @@ fn finish_plan(
         for_follow,
         removed,
         epoch_written,
+        #[cfg(feature = "sedna")]
+        sedna_stats,
     })
 }
 
@@ -1633,6 +1657,8 @@ fn apply_inner<W>(
         changes,
         removed,
         epoch_written,
+        #[cfg(feature = "sedna")]
+        sedna_stats,
         ..
     } = plan;
     if seal.tip.block_hash != hash {
@@ -1663,6 +1689,8 @@ fn apply_inner<W>(
         base_fees,
         removed,
         epoch_written,
+        #[cfg(feature = "sedna")]
+        sedna_stats,
     })
 }
 

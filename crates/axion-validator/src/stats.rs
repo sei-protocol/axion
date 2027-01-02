@@ -116,6 +116,12 @@ pub struct Stats {
     pub lane_blocks: AtomicU64,
     /// Transactions sealed into this member's own lane blocks.
     pub produced_txs: AtomicU64,
+    /// Sedna bundles sealed into this member's own lane blocks.
+    #[cfg(feature = "sedna")]
+    pub sedna_sealed_bundles: AtomicU64,
+    /// Sedna bundle bytes sealed into this member's own lane blocks.
+    #[cfg(feature = "sedna")]
+    pub sedna_sealed_bytes: AtomicU64,
     /// Verified lane votes (or PQ tip votes) ingested.
     pub lane_votes: AtomicU64,
     /// Lane QCs formed or accepted.

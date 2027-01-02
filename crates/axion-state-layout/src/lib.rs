@@ -225,18 +225,26 @@ pub mod flat {
         /// code_hash`, truncated to 49 bytes when `code_hash` is all zero.
         /// `None` when the row is all zero.
         pub fn encode(&self, height: u64) -> Option<Vec<u8>> {
+            self.encode_with(height, <[u8]>::to_vec)
+        }
+
+        /// Pass the canonical value directly to its destination. Deletions
+        /// never invoke the destination.
+        #[inline]
+        pub fn encode_with<T>(&self, height: u64, store: impl FnOnce(&[u8]) -> T) -> Option<T> {
             if self.is_zero() {
                 return None;
             }
-            let has_code = self.code_hash != [0; 32];
-            let mut row = Vec::with_capacity(if has_code { 81 } else { 49 });
-            row.extend_from_slice(&value_header(height));
-            row.extend_from_slice(&self.balance);
-            row.extend_from_slice(&self.nonce);
-            if has_code {
-                row.extend_from_slice(&self.code_hash);
+            let mut row = [0; 81];
+            row[..9].copy_from_slice(&value_header(height));
+            row[9..41].copy_from_slice(&self.balance);
+            row[41..49].copy_from_slice(&self.nonce);
+            if self.code_hash == [0; 32] {
+                Some(store(&row[..49]))
+            } else {
+                row[49..].copy_from_slice(&self.code_hash);
+                Some(store(&row))
             }
-            Some(row)
         }
 
         /// Reads the fields of a stored row; `None` unless `row` is exactly
@@ -262,10 +270,23 @@ pub mod flat {
     /// The stored storage value `header || value`, or `None` when `value`
     /// is all zero, in which case the entry is deleted (chapter 02 §2.5).
     pub fn storage_value(height: u64, value: &[u8; 32]) -> Option<Vec<u8>> {
+        storage_value_with(height, value, <[u8]>::to_vec)
+    }
+
+    /// Encode a nonzero storage word into its final owner.
+    #[inline]
+    pub fn storage_value_with<T>(
+        height: u64,
+        value: &[u8; 32],
+        store: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
         if *value == [0; 32] {
             return None;
         }
-        Some([value_header(height).as_slice(), value].concat())
+        let mut row = [0; 41];
+        row[..9].copy_from_slice(&value_header(height));
+        row[9..].copy_from_slice(value);
+        Some(store(&row))
     }
 
     /// The stored code value `header || code`, or `None` when `code` is
@@ -327,7 +348,16 @@ pub mod flat {
         },
     }
 
-    impl Part<'_> {
+    impl<'a> Part<'a> {
+        /// Places a single write into its own update. The caller must ensure
+        /// that no other write in the block maps to this physical key.
+        pub fn into_update(self) -> Update<'a> {
+            Update {
+                key: self.key,
+                target: self.piece.into_target(),
+            }
+        }
+
         /// The physical key the write lands on.
         pub fn key(&self) -> &[u8] {
             &self.key
@@ -779,6 +809,35 @@ mod tests {
             assert_eq!(AccountRow::parse(&[0u8; 80]), None);
             assert_eq!(AccountRow::default().encode(2), None);
             assert!(AccountRow::default().is_zero());
+        }
+
+        #[test]
+        fn direct_encoding_has_canonical_bytes_and_skips_deletions() {
+            let height = 0x0102_0304_0506_0708;
+            let header = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+            let mut account = AccountRow::default();
+            let unexpected = |_: &[u8]| panic!("deletion must skip the writer");
+            assert!(account.encode_with(height, unexpected).is_none());
+            assert!(storage_value_with(height, &[0; 32], unexpected).is_none());
+            let mut expected = header.to_vec();
+            expected.extend_from_slice(&SLOT);
+            assert_eq!(
+                storage_value_with(height, &SLOT, <[u8]>::to_vec).unwrap(),
+                expected
+            );
+            account.balance = SLOT;
+            account.nonce = [0x55; 8];
+            expected.extend_from_slice(&account.nonce);
+            assert_eq!(
+                account.encode_with(height, <[u8]>::to_vec).unwrap(),
+                expected
+            );
+            account.code_hash = [0xee; 32];
+            expected.extend_from_slice(&account.code_hash);
+            assert_eq!(
+                account.encode_with(height, <[u8]>::to_vec).unwrap(),
+                expected
+            );
         }
 
         #[test]

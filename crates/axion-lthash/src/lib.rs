@@ -71,12 +71,21 @@ pub fn entry_hash(key: &[u8], value: &[u8]) -> Option<EntryHash> {
     if key.is_empty() || value.is_empty() {
         return None;
     }
-    let mut framed = Vec::with_capacity(key.len() + value.len() + 8);
-    framed.extend_from_slice(&(key.len() as u32).to_le_bytes());
-    framed.extend_from_slice(key);
-    framed.extend_from_slice(&(value.len() as u32).to_le_bytes());
-    framed.extend_from_slice(value);
-    Some(framed_entry_hash(&framed))
+    // Both storage slots and full account rows fit in two 64-byte blocks.
+    // Keep the contiguous input for the single-chunk fast path on aarch64.
+    let key_len = (key.len() as u32).to_le_bytes();
+    let value_len = (value.len() as u32).to_le_bytes();
+    let fields = [key_len.as_slice(), key, value_len.as_slice(), value];
+    let mut frame = [0; 128];
+    if key.len() + value.len() + 8 > frame.len() {
+        return Some(framed_entry_hash(&fields.concat()));
+    }
+    let mut used = 0;
+    for field in fields {
+        frame[used..used + field.len()].copy_from_slice(field);
+        used += field.len();
+    }
+    Some(framed_entry_hash(&frame[..used]))
 }
 
 impl LtHash {
@@ -179,6 +188,27 @@ mod tests {
         assert!(entry_hash(b"x", b"").is_none());
         assert!(entry_hash(b"", b"").is_none());
         assert!(entry_hash(b"x", b"y").is_some());
+    }
+
+    #[test]
+    fn entry_framing_matches_streamed_bytes_across_boundaries() {
+        for size in [63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4099] {
+            for key_len in [1, 25, size - 9] {
+                let key = vec![0x5a; key_len];
+                let value = vec![0xa5; size - key_len - 8];
+                let mut expected = [0; 2048];
+                blake3::Hasher::new()
+                    .update(&(key.len() as u32).to_le_bytes())
+                    .update(&key)
+                    .update(&(value.len() as u32).to_le_bytes())
+                    .update(&value)
+                    .finalize_xof()
+                    .fill(&mut expected);
+                let mut actual = LtHash::new();
+                actual.add(&entry_hash(&key, &value).unwrap());
+                assert_eq!(actual.to_bytes(), expected, "frame {size}, key {key_len}");
+            }
+        }
     }
 
     #[test]
